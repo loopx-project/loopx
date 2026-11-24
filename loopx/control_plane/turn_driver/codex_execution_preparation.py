@@ -136,7 +136,7 @@ def compact_execution_preparation_request(
         },
         **({"turn_instance_id": turn_instance_id} if turn_instance_id else {}),
         **({"goal_ref": dict(goal_ref)} if isinstance(goal_ref, Mapping) else {}),
-        **({"runtime_available_capabilities": runtime_capabilities} if runtime_capabilities else {}),
+        "runtime_available_capabilities": runtime_capabilities,
         **claim_binding,
     }
 
@@ -630,6 +630,13 @@ def codex_execution_preparation_readback_context(
         "receipt_command": shlex.join([*base, "todo", "receipt", "--goal-id", goal, "--operation-id", operation_id]),
         "lease_command": shlex.join([*base, "task-lease", "inspect", "--goal-id", goal, "--todo-id", todo]),
     }
+    if request.get("runtime_capability_capture_unavailable") is True:
+        return (
+            "Read the original claim receipt and current lease. Restore the private original capture with its "
+            "recorded digest so the same Turn can recover its runtime capability inputs. "
+            "Keep the original operation and Turn until the source is restored. Receipt: "
+            + json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+        )
     guidance = (
         "If a verified ready capture is available, follow its recovery command after matching the original active lease. "
         "The ready projection checks the current lease before delivery. Follow its reader after success. "

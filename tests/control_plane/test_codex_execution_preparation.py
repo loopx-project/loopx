@@ -70,6 +70,7 @@ def test_compact_request_accepts_only_exact_host_action(tmp_path: Path, turn: st
         "goal_id": GOAL,
         "agent_id": AGENT,
         "todo_id": TODO,
+        "runtime_available_capabilities": [],
         **({"turn_instance_id": turn} if turn else {}),
         "claim_args": [
             "todo", "claim", "--goal-id", GOAL, "--todo-id", TODO,

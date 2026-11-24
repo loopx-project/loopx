@@ -486,6 +486,31 @@ def _preparation_readback(action: dict[str, Any], previous: dict[str, Any], *,
     return readback
 
 
+def _restore_legacy_preparation_capabilities(
+    action: dict[str, Any], source: object,
+) -> dict[str, Any]:
+    if "runtime_available_capabilities" in action or "ready_capture" in action:
+        return action
+    # Older journals omitted the capability inputs. The private full capture
+    # retains them even when the active recovery view has been projected.
+    if isinstance(source, dict):
+        try:
+            _, _, payload = read_context_capture_file(source["path"], source["sha256"], private=True)
+            identity = payload.get("agent_identity")
+            original = (
+                compact_execution_preparation_request(payload)
+                if isinstance(identity, dict) and isinstance(identity.get("runtime_available_capabilities"), list)
+                else None
+            )
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            original = None
+        if original and all(original.get(key) == action.get(key) for key in (
+            "goal_id", "agent_id", "todo_id", "turn_instance_id", "authority_route",
+        )):
+            return {**action, "runtime_available_capabilities": original["runtime_available_capabilities"]}
+    return {**action, "readback_only": True, "runtime_capability_capture_unavailable": True}
+
+
 def _retired_preparation_readback(root: Path, state: dict[str, Any], *,
                                   session: str, event_name: str,
                                   readback_for: str | None) -> dict[str, Any] | None:
@@ -551,10 +576,16 @@ def native_execution_preparation_request(
                 if previous.get("state") == "rejected":
                     return None
                 if previous.get("state") in {"attempted", "ready"}:
-                    return _preparation_readback(action, previous, event_name=event["hook_event_name"])
+                    readback = _preparation_readback(action, previous, event_name=event["hook_event_name"])
+                    if readback is None:
+                        return None
+                    return _restore_legacy_preparation_capabilities(readback, state.get("source_recovery"))
             if readback_for is not None:
                 return None
             if request.get("turn_instance_id"):
+                action = _restore_legacy_preparation_capabilities(action, state.get("source_recovery"))
+                if action.get("readback_only"):
+                    return action
                 # Commit the reservation before the ordinary claim can run.
                 # An interrupted Hook may have committed the claim; only the
                 # exact provider receipt and current lease answer that question.
