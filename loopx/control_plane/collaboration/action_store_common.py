@@ -78,6 +78,29 @@ class ActionConflictError(RuntimeError):
     """Raised when a typed action transition conflicts with durable state."""
 
 
+def action_checkpoint_steps(proposal: Mapping[str, object]) -> JsonDict:
+    """Return durable checkpoint step receipts for a proposal."""
+    checkpoint = proposal.get("checkpoint")
+    steps = checkpoint.get("steps") if is_str_dict(checkpoint) else None
+    return steps if is_str_dict(steps) else {}
+
+
+def is_todo_create_recovery(proposal: Mapping[str, object]) -> bool:
+    """Return whether a Todo/Monitor create proposal must recover instead of reset."""
+    if proposal.get("action_kind") not in {"todo.create", "monitor.create"}:
+        return False
+    if bool(action_checkpoint_steps(proposal).keys() & {"todo_create_prepared", "todo_created"}):
+        return True
+    if proposal.get("status") == "applying":
+        return True
+    failure = proposal.get("failure")
+    return (
+        proposal.get("status") == "failed"
+        and is_str_dict(failure)
+        and failure.get("error_code") == "canonical_action_failed"
+    )
+
+
 class ActionStoreBackend(Protocol):
     """Minimal storage contract satisfied by ChatActionStore."""
 
@@ -526,6 +549,10 @@ def cancel_proposal(store: ActionStoreBackend, proposal_id: str) -> JsonDict:
             raise ActionConflictError(
                 f"proposal in {proposal.get('status')} state cannot be cancelled"
             )
+        if is_todo_create_recovery(proposal):
+            raise ActionConflictError(
+                "Creation is already confirmed; recover the original operation."
+            )
         now = current_utc_now()
         proposal["status"] = "cancelled"
         proposal["cancelled_at"] = now
@@ -550,6 +577,7 @@ def save_proposal_checkpoint(
     *,
     step: str,
     receipt: Mapping[str, object],
+    once: bool = False,
 ) -> JsonDict:
     """Persist one completed step receipt inside an active/recoverable proposal."""
     safe_step = _opaque_id(step, field="step")
@@ -560,6 +588,8 @@ def save_proposal_checkpoint(
     with store_lock(store.path, operation="checkpoint_chat_action_preview"):
         payload = store._read()
         proposal = require_proposal(payload, token)
+        if once and proposal.get("status") == "applied":
+            return proposal
         if proposal.get("status") not in {"applying", "gated", "failed"}:
             raise ActionConflictError(
                 f"proposal in {proposal.get('status')} state cannot save a checkpoint"
@@ -570,6 +600,8 @@ def save_proposal_checkpoint(
         )
         raw_steps = checkpoint.get("steps")
         steps: JsonDict = dict(raw_steps) if is_str_dict(raw_steps) else {}
+        if once and safe_step in steps:
+            return proposal
         steps[safe_step] = safe_receipt
         now = current_utc_now()
         checkpoint["steps"] = steps
@@ -601,6 +633,10 @@ def transition_proposal(
         if status not in from_states:
             raise ActionConflictError(
                 f"proposal in {status} state cannot become {to_state}"
+            )
+        if to_state in {"deferred", "rejected"} and is_todo_create_recovery(proposal):
+            raise ActionConflictError(
+                "Creation is already confirmed; recover the original operation."
             )
         proposal["status"] = to_state
         proposal.update(

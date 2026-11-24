@@ -38,6 +38,7 @@ class ActionStoreProtocol(Protocol):
         *,
         step: str,
         receipt: Mapping[str, object],
+        once: bool = False,
     ) -> dict[str, object]: ...
 
     def mark_failed(

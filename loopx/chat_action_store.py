@@ -30,7 +30,9 @@ from .control_plane.collaboration.action_store_common import (
     _opaque_id,
     _safe_json_value,
     _utc_now,
+    action_checkpoint_steps,
     is_str_dict,
+    is_todo_create_recovery,
     normalize_idempotency_key,
     safe_object_dict,
     store_idempotency,
@@ -80,8 +82,10 @@ __all__ = [
     "_opaque_id",
     "_safe_json_value",
     "_utc_now",
+    "action_checkpoint_steps",
     "atomic_write_json",
     "exclusive_file_lock",
+    "is_todo_create_recovery",
     "normalize_idempotency_key",
 ]
 
@@ -494,9 +498,10 @@ class ChatActionStore:
         *,
         step: str,
         receipt: Mapping[str, object],
+        once: bool = False,
     ) -> JsonDict:
         return _common.save_proposal_checkpoint(
-            self, proposal_id, step=step, receipt=receipt
+            self, proposal_id, step=step, receipt=receipt, once=once
         )
 
     def mark_rejected(self, proposal_id: str) -> JsonDict:

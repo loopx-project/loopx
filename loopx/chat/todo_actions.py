@@ -56,7 +56,6 @@ class ChatTodoActionMixin:
         parameters: Mapping[str, object],
     ) -> dict[str, object]:
         return apply_todo_create(self, proposal_id, proposal, parameters)
-
     def _apply_created_todo_assignment(
         self: ChatTodoActionHost,
         proposal_id: str,

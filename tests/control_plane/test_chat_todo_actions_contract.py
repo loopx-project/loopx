@@ -66,7 +66,9 @@ class _StubActionStore:
         *,
         step: str,
         receipt: Mapping[str, object],
+        once: bool = False,
     ) -> dict[str, object]:
+        _ = once
         payload = dict(receipt)
         self.checkpoints.append((proposal_id, step, payload))
         return {"proposal_id": proposal_id, "step": step, "receipt": payload}

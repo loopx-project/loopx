@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import TypedDict
 
 from ..agent_registry import registered_agent_ids_for_goal
-from ..chat import apply_todo_review_preview, build_todo_review_preview
+from ..chat import apply_prepared_todo_review, plan_reviewed_todo_create
 from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
     read_canonical_todos_if_promoted,
 )
 from ..control_plane.todos.mutation_api import update_goal_todo
-from ..control_plane.collaboration.action_store_common import _opaque_id, is_str_dict, require_str_dict
+from ..control_plane.collaboration.action_store_common import (
+    _canonical_digest,
+    _opaque_id,
+    action_checkpoint_steps,
+    is_str_dict,
+    require_str_dict,
+)
 from .todo_action_contracts import (
+    ActionStoreProtocol,
     ChatTodoActionHost,
     as_optional_str,
     raise_protected_action_gate,
@@ -25,6 +33,117 @@ from .todo_action_tasks import (
     start_confirmed_task,
 )
 from .todo_source import ChatTodoSource, ChatTodoSourceChanged, resolve_chat_todo_source
+
+
+class ReviewedCreateAuthority(TypedDict):
+    provider_revision: str
+    store_identity: str
+    source_authority: str
+
+
+def read_reviewed_create_authority(source: ChatTodoSource, goal_id: str) -> ReviewedCreateAuthority:
+    authority = read_canonical_todos_if_promoted(runtime_root=source.runtime_root, goal_id=goal_id)
+    rev = authority.get("provider_revision")
+    store_id = authority.get("store_identity")
+    source_auth = authority.get("source_authority")
+    if not (
+        isinstance(rev, str) and rev
+        and isinstance(store_id, str) and store_id
+        and isinstance(source_auth, str) and source_auth
+    ):
+        raise ValueError("The Goal's Todo authority is unavailable")
+    return ReviewedCreateAuthority(
+        provider_revision=rev,
+        store_identity=store_id,
+        source_authority=source_auth,
+    )
+
+
+def save_create_plan(
+    store: ActionStoreProtocol,
+    proposal: Mapping[str, object],
+    source: ChatTodoSource,
+    authority: ReviewedCreateAuthority,
+    *,
+    fingerprint: str,
+    metadata: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    proposal_id = str(proposal["proposal_id"])
+    receipt: dict[str, object] = {
+        "operation_id": f"chat-create:{proposal_id}",
+        "preview_id": fingerprint,
+        "source_identity": source.source_identity,
+        "source_authority": authority["source_authority"],
+        "expected_store_identity": authority["store_identity"],
+        "expected_registry_sha256": source.registry_sha256,
+        "expected_provider_revision": authority["provider_revision"],
+    }
+    if metadata:
+        receipt.update(metadata)
+    return store.save_checkpoint(proposal_id, step="todo_create_prepared", once=True, receipt=receipt)
+
+
+def prepared_create_arguments(
+    proposal: Mapping[str, object],
+    source: ChatTodoSource,
+) -> dict[str, str]:
+    plan = action_checkpoint_steps(proposal).get("todo_create_prepared")
+    if (
+        not is_str_dict(plan)
+        or plan.get("operation_id") != f"chat-create:{proposal['proposal_id']}"
+        or plan.get("preview_id") != proposal["expected_state_fingerprint"]
+        or not plan.get("source_identity")
+    ):
+        raise ValueError("The original confirmation has no complete create plan")
+    source.require_review(plan)
+    keys = (
+        "operation_id",
+        "expected_provider_revision",
+        "expected_registry_sha256",
+        "expected_store_identity",
+    )
+    resolved: dict[str, str] = {}
+    for key in keys:
+        value = plan.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError("The original confirmation has no complete create basis")
+        resolved[key] = value
+    return resolved
+
+
+def create_no_write(
+    host: ChatTodoActionHost,
+    proposal: Mapping[str, object],
+    fingerprint: str,
+) -> dict[str, object]:
+    stale = host.store.apply(str(proposal["proposal_id"]), current_state_fingerprint=fingerprint, receipt={})
+    return {"proposal": stale, "turn": host._turn_from_receipt(stale.get("receipt"))}
+
+
+def create_confirmation_conflict(
+    host: ChatTodoActionHost,
+    proposal: Mapping[str, object],
+    error: LocalCoordinationAuthorityUnavailable,
+) -> dict[str, object]:
+    if error.code == "local_authority_provider_identity_mismatch":
+        raise ChatTodoSourceChanged(
+            "The reviewed Todo store changed. Restore the original store before retrying."
+        ) from error
+    if error.code not in {"provider_revision_mismatch", "authority_source_changed"}:
+        raise error
+    # Only the same opened provider, after original receipt lookup, can
+    # conclusively reject a write that never landed.
+    return create_no_write(
+        host,
+        proposal,
+        _canonical_digest(
+            {
+                "expected": proposal["expected_state_fingerprint"],
+                "conflict": error.code,
+                "provider_revision": error.payload.get("current_provider_revision"),
+            }
+        ),
+    )
 
 
 def _raise_legacy_todo_source_gate(todo_id: str, error: Exception) -> None:
@@ -143,39 +262,48 @@ def _create_new_todo_step(
     parameters: Mapping[str, object],
     *,
     source: ChatTodoSource,
+    steps: Mapping[str, object],
     agent_id: object,
-) -> tuple[str, dict[str, object], dict[str, object], str] | dict[str, object]:
+) -> tuple[str, dict[str, object], dict[str, object], str, dict[str, object]] | dict[str, object]:
     goal_id = str(parameters["goal_id"])
+    current_fingerprint = str(proposal.get("expected_state_fingerprint") or "")
     if agent_id and agent_id not in registered_agent_ids_for_goal(source.goal):
         raise ValueError("the selected Agent is no longer registered for this Goal")
-    authority = read_canonical_todos_if_promoted(runtime_root=source.runtime_root, goal_id=goal_id)
-    if not isinstance(authority.get("store_identity"), str):
-        raise ValueError("The Goal's Todo authority identity is unavailable")
     priority = as_optional_str(parameters.get("priority"))
-    current = build_todo_review_preview(
-        registry_path=source.registry_path,
-        runtime_root_arg=str(source.runtime_root),
-        goal_id=goal_id,
-        text=str(parameters["text"]),
-        priority=priority,
-        source_identity=source.source_identity,
-    )
-    current_fingerprint = str(current["preview_id"])
-    if current_fingerprint != proposal.get("expected_state_fingerprint"):
-        stale = host.store.apply(proposal_id, current_state_fingerprint=current_fingerprint, receipt={})
-        return {"proposal": stale, "turn": None}
-    applied = apply_todo_review_preview(
-        registry_path=source.registry_path,
-        runtime_root_arg=str(source.runtime_root),
-        goal_id=goal_id,
-        text=str(parameters["text"]),
-        priority=priority,
-        preview_id=current_fingerprint,
-        expected_registry_sha256=source.registry_sha256,
-        routing_registry_witness=source.routing_registry_witness,
-        source_identity=source.source_identity,
-        return_authority_write=True,
-    )
+    if "todo_create_prepared" not in steps:
+        authority = read_reviewed_create_authority(source, goal_id)
+        fingerprint, revision = plan_reviewed_todo_create(
+            registry_path=source.registry_path,
+            runtime_root_arg=str(source.runtime_root),
+            goal_id=goal_id,
+            text=str(parameters["text"]),
+            priority=priority,
+            source_identity=source.source_identity,
+        )
+        if fingerprint != current_fingerprint:
+            return create_no_write(host, proposal, fingerprint)
+        if revision != authority["provider_revision"]:
+            # Never take a preview from one store and prepare it
+            # against an independently observed store or revision.
+            raise ChatTodoSourceChanged("The Todo store changed while confirming. Retry the original preview.")
+        proposal = save_create_plan(host.store, proposal, source, authority, fingerprint=fingerprint)
+    arguments = prepared_create_arguments(proposal, source)
+    try:
+        applied = apply_prepared_todo_review(
+            registry_path=source.registry_path,
+            runtime_root_arg=str(source.runtime_root),
+            goal_id=goal_id,
+            text=str(parameters["text"]),
+            priority=priority,
+            preview_id=current_fingerprint,
+            routing_registry_witness=source.routing_registry_witness,
+            operation_id=arguments["operation_id"],
+            expected_provider_revision=arguments["expected_provider_revision"],
+            expected_registry_sha256=arguments["expected_registry_sha256"],
+            expected_store_identity=arguments["expected_store_identity"],
+        )
+    except LocalCoordinationAuthorityUnavailable as error:
+        return create_confirmation_conflict(host, proposal, error)
     canonical_receipt = require_str_dict(applied.get("receipt"), error="Todo review receipt is malformed")
     authority_write = require_str_dict(
         applied.get("authority_write"),
@@ -185,15 +313,16 @@ def _create_new_todo_step(
     binding: dict[str, object] = {
         **authority_write,
         "source_identity": source.source_identity,
-        "store_identity": authority["store_identity"],
-        "registry_sha256": source.registry_sha256,
+        "store_identity": arguments["expected_store_identity"],
+        "registry_sha256": arguments["expected_registry_sha256"],
     }
-    host.store.save_checkpoint(
+    saved = host.store.save_checkpoint(
         proposal_id,
         step="todo_created",
+        once=True,
         receipt={"todo_id": todo_id, "canonical_receipt": canonical_receipt, "source": binding},
     )
-    return todo_id, canonical_receipt, binding, current_fingerprint
+    return todo_id, canonical_receipt, binding, current_fingerprint, action_checkpoint_steps(saved)
 
 
 def _assign_created_todo(
@@ -255,11 +384,12 @@ def apply_todo_create(
         )
     else:
         created_or_stale = _create_new_todo_step(
-            host, proposal_id, proposal, parameters, source=source, agent_id=agent_id,
+            host, proposal_id, proposal, parameters, source=source, steps=steps, agent_id=agent_id,
         )
         if isinstance(created_or_stale, dict):
             return created_or_stale
-        todo_id, canonical_receipt, binding, current_fingerprint = created_or_stale
+        todo_id, canonical_receipt, binding, current_fingerprint, steps = created_or_stale
+        assignment_completed = assignment_completed or is_str_dict(steps.get("todo_assigned"))
 
     if agent_id and not start_execution and not assignment_completed:
         _assign_created_todo(
@@ -292,4 +422,12 @@ def apply_todo_create(
     return {"proposal": stored, "turn": turn_result}
 
 
-__all__ = ["apply_todo_create"]
+__all__ = [
+    "ReviewedCreateAuthority",
+    "apply_todo_create",
+    "create_confirmation_conflict",
+    "create_no_write",
+    "prepared_create_arguments",
+    "read_reviewed_create_authority",
+    "save_create_plan",
+]
