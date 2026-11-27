@@ -842,11 +842,11 @@ def test_replacement_lease_requires_original_turn_guard_before_writeback(hard_le
     assert replacement_lease["lease_epoch"] > admitted["execution_preparation"]["lease_epoch"]
     before_retry = journal.read_bytes()
 
-    code, refused = _refresh(
-        project, runtime, registry,
+    replacement_proof = (
         "--task-lease-idempotency-key", replacement_lease["idempotency_key"],
         "--task-lease-expected-version", str(replacement_lease["version"]),
     )
+    code, refused = _refresh(project, runtime, registry, *replacement_proof)
     assert code == 1 and refused["error_code"] == "refresh_task_lease_unavailable", refused
     assert not refused["appended"]
     assert journal.read_bytes() == before_retry
@@ -864,10 +864,12 @@ def test_replacement_lease_requires_original_turn_guard_before_writeback(hard_le
     code, recovery = _guard(project, runtime, registry)
     assert code == 0 and recovery["normal_delivery_allowed"] is True, recovery
     assert recovery["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
+    assert "settlement_owed" not in recovery
     receipt = recovery["heartbeat_receipt"]
     original_receipt = admitted["heartbeat_receipt"]
     assert receipt["status"] == "upgraded"
-    assert receipt["settlement_identity"] == original_receipt["settlement_identity"]
+    identity = original_receipt["settlement_identity"]
+    assert receipt["settlement_identity"] == identity
     assert receipt["lease_takeover"]["original_receipt_event_id"] == original_receipt["event_id"]
     assert receipt["lease_takeover"]["original_lease_epoch"] == admitted["execution_preparation"]["lease_epoch"]
     assert receipt["lease_takeover"]["current_lease_epoch"] == replacement_lease["lease_epoch"]
@@ -884,6 +886,28 @@ def test_replacement_lease_requires_original_turn_guard_before_writeback(hard_le
     assert prepared.prepared_lease["prepared_lease_version"] == replacement_lease["version"]
     assert not prepared.writeback.receipts and not prepared.spend.receipts
     assert cli._spend_run_count(runtime) == 0
+
+    code, stale = _refresh(
+        project, runtime, registry,
+        "--task-lease-idempotency-key", original_proof["idempotency_key"],
+        "--task-lease-expected-version", str(original_proof["expected_version"]),
+    )
+    assert code == 1 and stale["error_code"] == "refresh_task_lease_unavailable", stale
+    assert not stale["appended"]
+    code, repeated_guard = _guard(project, runtime, registry)
+    assert code == 0 and repeated_guard["heartbeat_receipt"]["event_id"] == receipt["event_id"]
+    assert journal.read_bytes() == after_retry
+
+    closeout = (*replacement_proof, "--settle-turn", "--settlement-receipt")
+    code, settled = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and settled["settlement_result"]["ok"], settled
+    assert settled["settlement_identity"] == identity
+    assert settled["settlement_progress"]["state"] == "settled"
+    code, replay = _refresh(project, runtime, registry, *closeout)
+    assert code == 0 and replay["idempotent_replay"] and not replay["appended"], replay
+    assert replay["settlement_result"] == settled["settlement_result"]
+    assert cli._classification_count(runtime, "validated_progress") == 1
+    assert cli._spend_run_count(runtime) == 1
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
