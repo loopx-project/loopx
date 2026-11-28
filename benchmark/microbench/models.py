@@ -816,6 +816,79 @@ def _count_codex_tool_events(stdout_text: str) -> tuple[int, list[str]]:
     return tool_calls, observed
 
 
+def _extract_codex_stdout_closing_proof(
+    stdout_text: str,
+    *,
+    returncode: int,
+    timed_out: bool,
+    complete_stream: bool,
+) -> dict[str, Any]:
+    """Extract independent terminal completion proof and closing usage from Codex ``--json`` stdout."""
+    turn_completed_count = 0
+    terminal_failed = False
+    closing_usage_events: list[dict[str, int]] = []
+    usage_keys = (
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens",
+        "total_tokens",
+    )
+
+    for line in stdout_text.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, Mapping):
+            continue
+        event_type = str(event.get("type") or "")
+        if event_type in {"turn.failed", "turn.interrupted"}:
+            terminal_failed = True
+        elif event_type == "turn.completed":
+            turn_completed_count += 1
+            raw_usage = event.get("usage")
+            if isinstance(raw_usage, Mapping):
+                parsed_usage: dict[str, int] = {}
+                for key in usage_keys:
+                    val = raw_usage.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        parsed_usage[key] = val
+                closing_usage_events.append(parsed_usage)
+            else:
+                closing_usage_events.append({})
+
+    closing_usage: dict[str, int] | None = None
+    if turn_completed_count > 0 and len(closing_usage_events) == turn_completed_count:
+        common_keys = [
+            key
+            for key in usage_keys
+            if all(key in usage_map for usage_map in closing_usage_events)
+        ]
+        if common_keys:
+            closing_usage = {
+                key: sum(usage_map[key] for usage_map in closing_usage_events)
+                for key in common_keys
+            }
+
+    terminal_completed = (
+        returncode == 0
+        and not timed_out
+        and complete_stream
+        and turn_completed_count > 0
+        and not terminal_failed
+    )
+    return {
+        "terminal_completed": terminal_completed,
+        "closing_usage": closing_usage,
+        "turn_completed_count": turn_completed_count,
+        "terminal_failed": terminal_failed,
+    }
+
+
 class CodexGptMicrobenchRunner:
     """Run Tier-1 scenarios via isolated ``benchmark.runtime.codex`` + ``codex_session_usage``."""
 
@@ -1018,7 +1091,18 @@ class CodexGptMicrobenchRunner:
                 if line.strip():
                     failure_obs.observe_stderr(line)
 
-            rollout_metrics = collect_codex_rollout_metrics(codex_home / "sessions")
+            closing_proof = _extract_codex_stdout_closing_proof(
+                stdout_text,
+                returncode=returncode,
+                timed_out=timed_out,
+                complete_stream=complete_stream,
+            )
+            rollout_metrics = collect_codex_rollout_metrics(
+                codex_home / "sessions",
+                closing_usage=closing_proof["closing_usage"],
+                terminal_completed=closing_proof["terminal_completed"],
+                require_closing_proof=True,
+            )
             tool_calls, observed_cmds = _count_codex_tool_events(stdout_text)
             wall = round(time.monotonic() - started, 3)
 

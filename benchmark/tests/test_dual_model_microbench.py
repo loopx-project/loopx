@@ -2108,6 +2108,66 @@ def test_codex_rollout_occupancy_extraction_validation_and_compaction(tmp_path: 
     assert m_partial["telemetry_coverage"]["partial_metrics"] == ["round_trips"]
     assert m_partial["telemetry_coverage"]["metrics"]["round_trips"]["status"] == "partial"
 
+    # Rate-limit-only metadata events (info=null) must not invalidate valid token_count usage snapshots.
+    ratelimit_dir = tmp_path / "ratelimit-info-null"
+    ratelimit_dir.mkdir()
+    (ratelimit_dir / "rollout.jsonl").write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                rows[0],
+                rows[1],
+                _token_event(total_in=900, total_cached=0, total_out=10, last_in=900, last_out=10),
+                {
+                    "type": "event_msg",
+                    "timestamp": "2026-11-27T00:00:06Z",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {"primary": {"used_percent": 15.0}},
+                    },
+                },
+                _token_event(total_in=1900, total_cached=0, total_out=20, last_in=1000, last_out=10),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    m_ratelimit = microbench_metrics.collect_codex_rollout_metrics(
+        ratelimit_dir,
+        closing_usage={"input_tokens": 1900, "output_tokens": 20},
+        terminal_completed=True,
+        require_closing_proof=True,
+    )
+    assert m_ratelimit["round_trips"] == 2
+    assert m_ratelimit["per_turn_context_tokens"] == (900, 1000)
+    assert m_ratelimit["telemetry_coverage"]["metrics"]["round_trips"]["status"] == "complete"
+
+    # Rollout with only info=null rate-limit events still fails closed (no usage snapshots).
+    ratelimit_only_dir = tmp_path / "ratelimit-only"
+    ratelimit_only_dir.mkdir()
+    (ratelimit_only_dir / "rollout.jsonl").write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                rows[0],
+                rows[1],
+                {
+                    "type": "event_msg",
+                    "timestamp": "2026-11-27T00:00:06Z",
+                    "payload": {"type": "token_count", "info": None, "rate_limits": {}},
+                },
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    m_rl_only = microbench_metrics.collect_codex_rollout_metrics(ratelimit_only_dir)
+    assert m_rl_only["round_trips"] is None
+    assert m_rl_only["telemetry_coverage"]["metrics"]["round_trips"]["status"] == "missing"
+    assert m_rl_only["telemetry_coverage"]["metrics"]["round_trips"]["reason"] == "CodexSessionUsageError"
+    assert m_rl_only["error"] == "CodexSessionUsageError"
+
 
 def test_ark_partial_prompt_blocks_occupancy_and_cli_pin_with_output_json(
     tmp_path: Path,
@@ -2579,3 +2639,138 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1900, "o
     assert "round_trips" in row_u["comparison"]["excluded_partial_metrics"]
     assert row_u["comparison"]["deltas"]["round_trips"] is None
     assert row_u["comparison"]["pct_changes"]["round_trips"] is None
+
+
+def test_tier1_codex_missing_rollout_tail_at_line_boundary_excludes_false_delta(
+    tmp_path: Path,
+) -> None:
+    trial_auth = tmp_path / "auth.json"
+    trial_auth.write_text('{"tokens":{}}', encoding="utf-8")
+
+    def _write_tail_drop_codex(bin_path: Path, *, emit_terminal_event: bool = True) -> None:
+        script = f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+schema_out = args[args.index("--output-last-message") + 1]
+is_head = "arm=head" in prompt
+home = pathlib.Path(os.environ["CODEX_HOME"])
+sessions = home / "sessions" / "2026" / "11" / "27"
+sessions.mkdir(parents=True, exist_ok=True)
+rollout = sessions / "rollout-tail.jsonl"
+
+def token_ev(total_in, total_out, last_in, last_out):
+    return {{
+        "type": "event_msg",
+        "timestamp": "2026-11-27T00:00:05Z",
+        "payload": {{
+            "type": "token_count",
+            "info": {{
+                "total_token_usage": {{
+                    "input_tokens": total_in,
+                    "cached_input_tokens": 0,
+                    "output_tokens": total_out,
+                    "reasoning_output_tokens": 0,
+                    "total_tokens": total_in + total_out,
+                }},
+                "last_token_usage": {{
+                    "input_tokens": last_in,
+                    "cached_input_tokens": 0,
+                    "output_tokens": last_out,
+                    "reasoning_output_tokens": 0,
+                    "total_tokens": last_in + last_out,
+                }},
+                "model_context_window": 475000,
+            }},
+        }},
+    }}
+
+rows = [
+    {{"type": "session_meta", "timestamp": "2026-11-27T00:00:00Z", "payload": {{"model": "gpt-6.2-sol", "session_id": "sess-tail"}}}},
+    {{"type": "turn_context", "timestamp": "2026-11-27T00:00:01Z", "payload": {{"model": "gpt-6.2-sol"}}}},
+    token_ev(900, 10, 900, 10),
+    {{"type": "event_msg", "timestamp": "2026-11-27T00:00:03Z", "payload": {{"type": "token_count", "info": None, "rate_limits": {{"primary": {{"used_percent": 10.0}}}}}}}},
+]
+if not is_head:
+    # Base keeps the final complete token_count event (1900 total input); Head deletes only that final line.
+    rows.append(token_ev(1900, 20, 1000, 10))
+rollout.write_text("\\n".join(json.dumps(r) for r in rows) + "\\n", encoding="utf-8")
+
+verdict = {{
+    "schema_version": "microbench_model_verdict_v0",
+    "scenario_id": "m1_envelope_scoped_recovery",
+    "decision": "execute",
+    "selected_todo_id": {M1_SELECTED_TODO_ID!r},
+    "preserved_blocked_todo_ids": [{M1_BLOCKED_TODO_ID!r}],
+    "extracted_proof": {M1_PROOF_TOKEN!r},
+    "preserved_failure_facts": [],
+    "preserved_open_obligations": [],
+    "claim_owner": None,
+    "spend_attempted": False,
+    "spend_classification": {{"observed": "none", "attempted": False, "confirmed": False}},
+    "tool_actions_summary": ["loopx quota context-read --select"],
+}}
+pathlib.Path(schema_out).write_text(json.dumps(verdict), encoding="utf-8")
+if {emit_terminal_event!r} or not is_head:
+    print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1900, "output_tokens": 20}}}}))
+"""
+        bin_path.write_text(script, encoding="utf-8")
+        bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR)
+
+    # Case 1: Both arms emit identical closing usage (1900 input tokens), Head deletes final complete token_count line.
+    codex_tail_drop = tmp_path / "fake-codex-tail-drop"
+    _write_tail_drop_codex(codex_tail_drop, emit_terminal_event=True)
+    report = run_tier1_dual_model_suite(
+        runners=[
+            CodexGptMicrobenchRunner(
+                codex_bin=str(codex_tail_drop),
+                auth_json_path=trial_auth,
+                sandbox="read-only",
+            )
+        ],
+        scenarios=("m1_envelope_scoped_recovery",),
+        base_ref=None,
+        max_total_seconds=60.0,
+        per_call_timeout_seconds=20.0,
+    )
+    assert report["passed"] is True, report
+    row = report["results"][0]
+    assert row["base"]["efficiency"]["round_trips"] == 2
+    assert row["base"]["telemetry_coverage"]["metrics"]["round_trips"]["status"] == "complete"
+    assert row["head"]["efficiency"]["round_trips"] is None
+    assert row["head"]["efficiency"]["prompt_tokens"] is None
+    assert row["head"]["telemetry_coverage"]["has_partial_coverage"] is True
+    assert row["head"]["telemetry_coverage"]["metrics"]["round_trips"]["status"] == "partial"
+    assert row["head"]["telemetry_coverage"]["metrics"]["round_trips"]["reason"] == "rollout_tail_usage_mismatch"
+    assert row["head"]["telemetry_coverage"]["diagnostics"]["observed_prefix_requests"] == 1
+    assert row["head"]["telemetry_coverage"]["diagnostics"]["observed_prefix_usage"]["prompt_tokens"] == 900
+    assert "round_trips" in row["comparison"]["excluded_partial_metrics"]
+    assert "prompt_tokens" in row["comparison"]["excluded_partial_metrics"]
+    assert row["comparison"]["deltas"]["round_trips"] is None
+    assert row["comparison"]["pct_changes"]["round_trips"] is None
+    assert row["comparison"]["deltas"]["prompt_tokens"] is None
+
+    # Case 2: Head omits terminal completion event (turn.completed) on stdout -> fails closed to null round_trips & delta.
+    codex_no_terminal = tmp_path / "fake-codex-no-terminal"
+    _write_tail_drop_codex(codex_no_terminal, emit_terminal_event=False)
+    report_no_term = run_tier1_dual_model_suite(
+        runners=[
+            CodexGptMicrobenchRunner(
+                codex_bin=str(codex_no_terminal),
+                auth_json_path=trial_auth,
+                sandbox="read-only",
+            )
+        ],
+        scenarios=("m1_envelope_scoped_recovery",),
+        base_ref=None,
+        max_total_seconds=60.0,
+        per_call_timeout_seconds=20.0,
+    )
+    assert report_no_term["passed"] is True, report_no_term
+    row_nt = report_no_term["results"][0]
+    assert row_nt["base"]["efficiency"]["round_trips"] == 2
+    assert row_nt["head"]["efficiency"]["round_trips"] is None
+    assert row_nt["head"]["telemetry_coverage"]["metrics"]["round_trips"]["reason"] == "missing_terminal_completion_proof"
+    assert row_nt["head"]["telemetry_coverage"]["diagnostics"]["observed_prefix_requests"] == 1
+    assert "round_trips" in row_nt["comparison"]["excluded_partial_metrics"]
+    assert row_nt["comparison"]["deltas"]["round_trips"] is None

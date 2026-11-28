@@ -37,6 +37,13 @@ _EXTRA_SECRET_RE = re.compile(
 )
 _USER_HOME_RE = re.compile(r"(?:/Users/|/home/|C:\\Users\\)[^\s\"',;]+")
 _CODEX_COUNTER_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
+_CLOSING_USAGE_COUNTER_MAP = (
+    ("input_tokens", "prompt_tokens"),
+    ("cached_input_tokens", "cached_tokens"),
+    ("output_tokens", "completion_tokens"),
+    ("reasoning_output_tokens", "reasoning_tokens"),
+    ("total_tokens", "total_tokens"),
+)
 _TRUNCATION_EVENT_TYPES = frozenset(
     {"truncated", "context_truncated", "history_truncated", "prompt_truncated"}
 )
@@ -232,13 +239,21 @@ def _build_codex_telemetry_coverage(
     verified_requests: int | None,
     complete_record_count: int | None,
     round_trips_reason: str | None = None,
+    observed_prefix_requests: int = 0,
+    partial_prefix_only: bool = False,
+    partial_token_totals: Mapping[str, int] | None = None,
 ) -> dict[str, object]:
-    if (
+    complete_round_trips = (
         total_rollouts > 0
         and verified_request_rollouts == total_rollouts
         and verified_requests is not None
         and verified_requests > 0
-    ):
+        and not partial_prefix_only
+    )
+    partial_round_trips = (0 < verified_request_rollouts < total_rollouts) or (
+        partial_prefix_only and observed_prefix_requests > 0
+    )
+    if complete_round_trips:
         round_trips_cov: dict[str, object] = {
             "status": "complete",
             "reported_rollouts": verified_request_rollouts,
@@ -247,11 +262,12 @@ def _build_codex_telemetry_coverage(
         }
         partial_metrics: list[str] = []
         missing_metrics: list[str] = []
-    elif 0 < verified_request_rollouts < total_rollouts:
+    elif partial_round_trips:
         round_trips_cov = {
             "status": "partial",
-            "reported_rollouts": verified_request_rollouts,
+            "reported_rollouts": 0 if partial_prefix_only else verified_request_rollouts,
             "total_rollouts": total_rollouts,
+            **({"observed_prefix_requests": observed_prefix_requests} if observed_prefix_requests > 0 else {}),
             **({"reason": round_trips_reason} if round_trips_reason else {}),
         }
         partial_metrics = ["round_trips"]
@@ -266,11 +282,28 @@ def _build_codex_telemetry_coverage(
         partial_metrics = []
         missing_metrics = ["round_trips"]
 
+    metrics_cov: dict[str, dict[str, object]] = {"round_trips": round_trips_cov}
+    if partial_token_totals:
+        for metric_name, prefix_total in partial_token_totals.items():
+            metrics_cov[metric_name] = {
+                "status": "partial",
+                "observed_prefix_total": prefix_total,
+                **({"reason": round_trips_reason} if round_trips_reason else {}),
+            }
+            if metric_name not in partial_metrics:
+                partial_metrics.append(metric_name)
+
     diagnostics: dict[str, object] = {
         "complete_record_count": complete_record_count,
         "complete_record_count_scope": "bounded_tail",
         "rollout_count": total_rollouts,
     }
+    if observed_prefix_requests > 0:
+        diagnostics["observed_prefix_requests"] = observed_prefix_requests
+        if not complete_round_trips:
+            diagnostics["observed_prefix_requests_scope"] = "incomplete_prefix"
+    if partial_token_totals:
+        diagnostics["observed_prefix_usage"] = dict(partial_token_totals)
     if round_trips_reason:
         diagnostics["round_trips_reason"] = round_trips_reason
 
@@ -280,9 +313,49 @@ def _build_codex_telemetry_coverage(
         "has_partial_coverage": bool(partial_metrics),
         "partial_metrics": partial_metrics,
         "missing_metrics": missing_metrics,
-        "metrics": {"round_trips": round_trips_cov},
+        "metrics": metrics_cov,
         "diagnostics": diagnostics,
     }
+
+
+def _verify_codex_closing_proof(
+    *,
+    rollout_totals: Mapping[str, int | None],
+    closing_usage: Mapping[str, object] | None,
+    terminal_completed: bool | None,
+    require_closing_proof: bool,
+) -> tuple[bool, str | None]:
+    """Verify rollout totals against independent Codex closing-stream usage & completion proof."""
+    if terminal_completed is False or (require_closing_proof and terminal_completed is not True):
+        return False, "missing_terminal_completion_proof"
+
+    if closing_usage is None:
+        if require_closing_proof:
+            return False, "missing_closing_usage"
+        return True, None
+
+    if not isinstance(closing_usage, Mapping):
+        return False, "invalid_closing_usage"
+
+    checked_keys = 0
+    for closing_key, rollout_key in _CLOSING_USAGE_COUNTER_MAP:
+        if closing_key not in closing_usage or closing_usage.get(closing_key) is None:
+            continue
+        expected_val = closing_usage.get(closing_key)
+        if not isinstance(expected_val, int) or isinstance(expected_val, bool) or expected_val < 0:
+            return False, "invalid_closing_usage"
+        checked_keys += 1
+        actual_val = rollout_totals.get(rollout_key)
+        if actual_val is None or actual_val != expected_val:
+            return False, "rollout_tail_usage_mismatch"
+
+    if checked_keys == 0 or (
+        require_closing_proof
+        and ("input_tokens" not in closing_usage or "output_tokens" not in closing_usage)
+    ):
+        return False, "missing_closing_usage"
+
+    return True, None
 
 
 def _parse_codex_rollout_occupancy(rollout: Path) -> dict[str, object]:
@@ -327,9 +400,16 @@ def _parse_codex_rollout_occupancy(rollout: Path) -> dict[str, object]:
                 truncation_events += 1
             if kind != "event_msg" or ptype != "token_count":
                 continue
-            token_count_events += 1
             raw_info = payload.get("info")
-            info = raw_info if isinstance(raw_info, Mapping) else {}
+            if raw_info is None:
+                # Codex emits token_count with info=null for pure rate-limit metadata events.
+                continue
+            if not isinstance(raw_info, Mapping):
+                per_request_valid = False
+                occupancy_error = occupancy_error or "invalid_token_count_info"
+                continue
+            token_count_events += 1
+            info = raw_info
             win = info.get("model_context_window")
             if isinstance(win, int) and not isinstance(win, bool) and win > 0:
                 windows.add(win)
@@ -365,6 +445,7 @@ def _parse_codex_rollout_occupancy(rollout: Path) -> dict[str, object]:
 
     return {
         "per_turn_inputs": per_turn_inputs if verified_all else [],
+        "observed_request_count": len(per_turn_inputs),
         "verified_request_count": len(per_turn_inputs) if verified_all else None,
         "windows": windows,
         "compaction_events": compaction_events,
@@ -378,6 +459,9 @@ def collect_codex_rollout_metrics(
     sessions_root: Path,
     *,
     harbor_trajectories: Iterable[object] | None = None,
+    closing_usage: Mapping[str, object] | None = None,
+    terminal_completed: bool | None = None,
+    require_closing_proof: bool = False,
 ) -> dict[str, object]:
     """Extract usage metrics using ``codex_session_usage``, ``session_observation``, and Harbor."""
     if harbor_trajectories is not None:
@@ -451,6 +535,7 @@ def collect_codex_rollout_metrics(
     occupancy_valid = True
     occupancy_error: str | None = None
     verified_request_rollouts = 0
+    observed_prefix_requests = 0
 
     for rollout in rollouts:
         try:
@@ -533,6 +618,9 @@ def collect_codex_rollout_metrics(
         raw_wins = occ.get("windows")
         if isinstance(raw_wins, set):
             all_windows.update(w for w in raw_wins if isinstance(w, int))
+        raw_obs_count = occ.get("observed_request_count")
+        if isinstance(raw_obs_count, int) and not isinstance(raw_obs_count, bool) and raw_obs_count > 0:
+            observed_prefix_requests += raw_obs_count
         raw_inputs = occ.get("per_turn_inputs")
         if occ.get("per_request_valid") and isinstance(raw_inputs, list) and raw_inputs:
             verified_request_rollouts += 1
@@ -543,13 +631,47 @@ def collect_codex_rollout_metrics(
                 raw_err = occ.get("occupancy_error")
                 occupancy_error = str(raw_err) if raw_err else "invalid_per_request_usage"
 
+    rollout_totals: dict[str, int | None] = {
+        "prompt_tokens": prompt_total,
+        "cached_tokens": cached_total,
+        "completion_tokens": completion_total,
+        "reasoning_tokens": reasoning_total,
+        "total_tokens": grand_total,
+    }
+    closing_ok, closing_error = _verify_codex_closing_proof(
+        rollout_totals=rollout_totals,
+        closing_usage=closing_usage,
+        terminal_completed=terminal_completed,
+        require_closing_proof=require_closing_proof,
+    )
+
     single_window = next(iter(all_windows)) if len(all_windows) == 1 else None
     all_requests_verified = (
         occupancy_valid
+        and closing_ok
         and verified_request_rollouts == len(rollouts)
         and bool(all_per_turn_inputs)
     )
     verified_round_trips = len(all_per_turn_inputs) if all_requests_verified else None
+    resolved_occ_error = (
+        occupancy_error
+        if not occupancy_valid
+        else (closing_error if not closing_ok else None)
+    )
+    round_trips_reason = (
+        None
+        if all_requests_verified
+        else (resolved_occ_error or "invalid_per_request_usage")
+    )
+    partial_token_totals = (
+        {
+            key: val
+            for key, val in rollout_totals.items()
+            if val is not None
+        }
+        if not closing_ok
+        else None
+    )
     occ_summary = compute_occupancy_summary(
         per_turn_context_tokens=all_per_turn_inputs if all_requests_verified else None,
         effective_context_window=single_window,
@@ -563,21 +685,24 @@ def collect_codex_rollout_metrics(
         verified_request_rollouts=verified_request_rollouts,
         verified_requests=verified_round_trips,
         complete_record_count=complete_records,
-        round_trips_reason=None if all_requests_verified else (occupancy_error or "invalid_per_request_usage"),
+        round_trips_reason=round_trips_reason,
+        observed_prefix_requests=observed_prefix_requests,
+        partial_prefix_only=not closing_ok,
+        partial_token_totals=partial_token_totals,
     )
     return {
         "source": "codex_session_usage",
-        "prompt_tokens": prompt_total,
-        "completion_tokens": completion_total,
-        "cached_tokens": cached_total,
-        "reasoning_tokens": reasoning_total,
-        "total_tokens": grand_total,
+        "prompt_tokens": prompt_total if closing_ok else None,
+        "completion_tokens": completion_total if closing_ok else None,
+        "cached_tokens": cached_total if closing_ok else None,
+        "reasoning_tokens": reasoning_total if closing_ok else None,
+        "total_tokens": grand_total if closing_ok else None,
         "round_trips": verified_round_trips,
         "rollout_count": len(rollouts),
         "complete_record_count": complete_records,
         "telemetry_coverage": coverage,
         "error": None,
-        **({"occupancy_error": occupancy_error} if occupancy_error and not occupancy_valid else {}),
+        **({"occupancy_error": resolved_occ_error} if resolved_occ_error else {}),
         **occ_summary,
     }
 
