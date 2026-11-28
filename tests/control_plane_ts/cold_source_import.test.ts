@@ -330,3 +330,34 @@ test("released orphan lease bytes stay in the source witness without entering th
   assert.deepEqual(head.head.leases, []);
   assert.equal(await readFile(join(directory, "orphan.json"), "utf8"), old);
 });
+
+test("single-pass backup verification still rejects archive tampering before apply and during resumed apply or recover", async t => {
+  const f1 = await fixture(t, "file");
+  const prepared1 = await executeColdSourceImport(f1.prepare);
+  assert.equal(prepared1.status, "prepared");
+  await writeFile(join(f1.f.root, "saved.tar.gz"), "Tampered before fence");
+  const refusedApply = await executeColdSourceImport(f1.operation("apply", prepared1.plan_sha256));
+  assert.equal(refusedApply.reason_code, "cold_import_backup_changed");
+  assert.equal(refusedApply.legacy_writer_fenced, false);
+
+  const f2 = await fixture(t, "file");
+  const prepared2 = await executeColdSourceImport(f2.prepare);
+  assert.equal(prepared2.status, "prepared");
+  const fencePath = legacyCoordinationWriterFencePath(f2.f.root, "goal-a");
+  await mkdir(join(fencePath, ".."), {recursive: true});
+  await writeFile(fencePath, JSON.stringify({
+    schema_version: "loopx_cold_source_import_writer_fence_v0",
+    state: "engaged",
+    goal_id: "goal-a",
+    fence_id: `cold-import:${f2.prepare.operation_id}`,
+    import_operation_id: f2.prepare.operation_id,
+    import_plan_sha256: prepared2.plan_sha256,
+  }));
+  await writeFile(join(f2.f.root, "saved.tar.gz"), "Tampered while already fenced");
+  const refusedResumedApply = await executeColdSourceImport(f2.operation("apply", prepared2.plan_sha256));
+  assert.equal(refusedResumedApply.reason_code, "cold_import_backup_changed");
+  assert.equal(refusedResumedApply.legacy_writer_fenced, true);
+  const refusedRecover = await executeColdSourceImport(f2.operation("recover", prepared2.plan_sha256));
+  assert.equal(refusedRecover.reason_code, "cold_import_backup_changed");
+  assert.equal(refusedRecover.legacy_writer_fenced, true);
+});
