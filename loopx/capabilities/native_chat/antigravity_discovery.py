@@ -322,7 +322,9 @@ def _probe_model_config(
 def _cascade_summary_entry(resp: object, cascade_id: str) -> JsonDict | None:
     summaries = resp.get("trajectorySummaries") if _is_dict(resp) else None
     entry = summaries.get(cascade_id) if _is_dict(summaries) else None
-    return entry if _is_dict(entry) else None
+    if not _is_dict(entry) or entry.get("cascadeId", cascade_id) != cascade_id:
+        return None
+    return entry
 
 
 def _trajectory_is_idle_for(response: JsonMap, cascade_id: str) -> bool:

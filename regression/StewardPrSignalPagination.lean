@@ -3511,6 +3511,58 @@ theorem antigravity_idle_fallback_requires_status_and_identity (idle : Bool) (ta
         (nested = .omitted ∨ nested = .declared target) :=
   antigravity_cancel_ack_requires_idle_and_consistent_identity idle target top nested
 
+/- The caller looks up the target key. A declared identity independently
+   confirms that key, while older entries may omit the identity field. -/
+def checkedAntigravitySummaryIdle (key target : String) (identity : AntigravityCancelIdentity)
+    (idle : Bool) : Option Bool :=
+  if key == target && antigravityCancelIdentityAllows target identity then some idle else none
+
+theorem antigravity_checked_summary_requires_key_and_identity (key target : String)
+    (identity : AntigravityCancelIdentity) (idle : Bool) :
+    (checkedAntigravitySummaryIdle key target identity idle).isSome = true ↔
+      key = target ∧ (identity = .omitted ∨ identity = .declared target) := by
+  have guard :
+      (key == target && antigravityCancelIdentityAllows target identity) = true ↔
+        key = target ∧ (identity = .omitted ∨ identity = .declared target) := by
+    simp [antigravity_cancel_identity_acceptance_iff]
+  rw [← guard]
+  cases checked : key == target && antigravityCancelIdentityAllows target identity <;>
+    simp [checkedAntigravitySummaryIdle, checked]
+
+theorem antigravity_matching_summary_preserves_status (target : String) (idle : Bool) :
+    checkedAntigravitySummaryIdle target target (.declared target) idle = some idle := by
+  simp [checkedAntigravitySummaryIdle, antigravityCancelIdentityAllows]
+
+theorem antigravity_omitted_summary_identity_preserves_status (target : String) (idle : Bool) :
+    checkedAntigravitySummaryIdle target target .omitted idle = some idle := by
+  simp [checkedAntigravitySummaryIdle, antigravityCancelIdentityAllows]
+
+theorem antigravity_foreign_declared_summary_is_unavailable (target foreign : String)
+    (different : foreign ≠ target) (idle : Bool) :
+    checkedAntigravitySummaryIdle target target (.declared foreign) idle = none := by
+  simp [checkedAntigravitySummaryIdle, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_malformed_summary_identity_is_unavailable (target : String) (idle : Bool) :
+    checkedAntigravitySummaryIdle target target .malformed idle = none := by
+  simp [checkedAntigravitySummaryIdle, antigravityCancelIdentityAllows]
+
+theorem antigravity_foreign_summary_key_is_unavailable (key target : String)
+    (different : key ≠ target) (identity : AntigravityCancelIdentity) (idle : Bool) :
+    checkedAntigravitySummaryIdle key target identity idle = none := by
+  simp [checkedAntigravitySummaryIdle, different]
+
+theorem antigravity_foreign_summary_uses_readiness_fallback (target foreign : String)
+    (different : foreign ≠ target) (idle : Bool) (fallback : AntigravityIdleProbeFallback) :
+    antigravityIdleProbe (checkedAntigravitySummaryIdle target target (.declared foreign) idle)
+      target fallback = antigravityIdleProbe none target fallback := by
+  rw [antigravity_foreign_declared_summary_is_unavailable target foreign different idle]
+
+theorem antigravity_valid_summary_stays_decisive (target : String) (idle : Bool)
+    (fallback : AntigravityIdleProbeFallback) :
+    antigravityIdleProbe (checkedAntigravitySummaryIdle target target (.declared target) idle)
+      target fallback = idle := by
+  simp [antigravityIdleProbe, antigravity_matching_summary_preserves_status]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -3947,5 +3999,13 @@ theorem antigravity_idle_fallback_requires_status_and_identity (idle : Bool) (ta
 #print axioms antigravity_foreign_nested_fallback_is_not_idle
 #print axioms antigravity_malformed_trajectory_fallback_is_not_idle
 #print axioms antigravity_idle_fallback_requires_status_and_identity
+#print axioms antigravity_checked_summary_requires_key_and_identity
+#print axioms antigravity_matching_summary_preserves_status
+#print axioms antigravity_omitted_summary_identity_preserves_status
+#print axioms antigravity_foreign_declared_summary_is_unavailable
+#print axioms antigravity_malformed_summary_identity_is_unavailable
+#print axioms antigravity_foreign_summary_key_is_unavailable
+#print axioms antigravity_foreign_summary_uses_readiness_fallback
+#print axioms antigravity_valid_summary_stays_decisive
 
 end StewardPrSignalPagination
