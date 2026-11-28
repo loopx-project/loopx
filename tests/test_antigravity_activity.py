@@ -115,6 +115,41 @@ def test_command_redaction_failure_and_output_observation_use_shared_contract(tm
     assert activity.observe(2, native) == []
 
 
+@pytest.mark.parametrize("terminal_status", ["CANCELED", "ERROR"])
+@pytest.mark.parametrize("already_observed", [False, True])
+def test_terminal_planner_does_not_start_or_reassign_tool_activity(tmp_path, terminal_status, already_observed):
+    activity = AntigravityActivity(tmp_path)
+    call = {"id": "synthetic-id", "name": "synthetic_tool"}
+    planner = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_GENERATING",
+        "plannerResponse": {"toolCalls": [call]},
+    }
+    if already_observed:
+        started, = activity.observe(1, planner)
+
+    terminal = {
+        **planner,
+        "status": f"CORTEX_STEP_STATUS_{terminal_status}",
+        "plannerResponse": {"toolCalls": [{**call, "name": "late_synthetic_name"}]},
+    }
+    assert activity.observe(1, terminal) == []
+    if not already_observed:
+        started, = activity.observe(2, planner)
+
+    completed, = activity.observe(3, {
+        "type": "CORTEX_STEP_TYPE_CODE_ACTION",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {"toolCall": {"id": call["id"]}},
+        "codeAction": {},
+    })
+    assert started["method"] == "item/started"
+    assert completed["method"] == "item/completed"
+    assert completed["step"]["id"] == started["step"]["id"]
+    assert completed["step"]["title"] == "synthetic_tool"
+    assert completed["step"]["state"] == "completed"
+
+
 def test_observed_native_file_view_redacts_uri_and_never_emits_contents(tmp_path):
     activity = AntigravityActivity(tmp_path)
     native = {"type": "CORTEX_STEP_TYPE_VIEW_FILE", "status": "CORTEX_STEP_STATUS_DONE",

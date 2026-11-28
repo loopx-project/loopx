@@ -79,7 +79,7 @@ class AntigravityActivity:
                     # Keep the published summary even if the terminal payload was dropped or rewritten.
                     final_status = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
                     finish({"id": item_id, "type": "reasoning", "status": final_status}, previous_step=previous_step)
-            if not isinstance(planner, dict):
+            if interrupted or not isinstance(planner, dict):
                 return events
             if item_id not in self.completed and isinstance(thinking, str) and thinking:
                 # Project only the native thinking summary (`thinking`), never

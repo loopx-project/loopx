@@ -4950,6 +4950,57 @@ theorem antigravity_error_after_completed_reasoning_cannot_change_its_outcome (p
       (.errored late) = (.terminal, []) := by
   cases published <;> rfl
 
+/- The owner is the mapping for one exact native call ID. Row values stand
+   for projected declaration descriptors. The Boolean permits a declaration
+   to reach activity projection, where starts are deduplicated separately. -/
+inductive AntigravityToolActivityOwner where
+  | unknown
+  | attached (row : Nat)
+  | ambiguous
+
+def antigravityRegisterToolOwner : AntigravityToolActivityOwner → Nat → AntigravityToolActivityOwner
+  | .unknown, row => .attached row
+  | .attached previous, row => if previous = row then .attached previous else .ambiguous
+  | .ambiguous, _ => .ambiguous
+
+def antigravityObserveToolActivity (owner : AntigravityToolActivityOwner) (row : Nat)
+    (interrupted : Bool) : AntigravityToolActivityOwner × Bool :=
+  if interrupted then (owner, false) else (antigravityRegisterToolOwner owner row, true)
+
+def antigravityResolveToolOwner : AntigravityToolActivityOwner → Option Nat
+  | .attached row => some row
+  | .unknown | .ambiguous => none
+
+theorem antigravity_terminal_tool_declaration_preserves_owner (owner : AntigravityToolActivityOwner)
+    (row : Nat) : (antigravityObserveToolActivity owner row true).1 = owner := rfl
+
+theorem antigravity_terminal_tool_declaration_cannot_project_activity (owner : AntigravityToolActivityOwner)
+    (row : Nat) : (antigravityObserveToolActivity owner row true).2 = false := rfl
+
+theorem antigravity_active_tool_can_claim_id_after_terminal_declaration (terminalRow activeRow : Nat) :
+    antigravityResolveToolOwner
+      ((antigravityObserveToolActivity (antigravityObserveToolActivity .unknown terminalRow true).1
+        activeRow false).1) = some activeRow := rfl
+
+theorem antigravity_terminal_tool_rewrite_preserves_existing_result_owner (published late : Nat) :
+    antigravityResolveToolOwner (antigravityObserveToolActivity (.attached published) late true).1 = some published :=
+  rfl
+
+theorem antigravity_unknown_tool_result_retains_standalone_fallback :
+    antigravityResolveToolOwner .unknown = none := rfl
+
+theorem antigravity_ambiguous_active_tool_results_retain_standalone_fallback (first second : Nat)
+    (different : first ≠ second) :
+    antigravityResolveToolOwner (antigravityObserveToolActivity (.attached first) second false).1 = none := by
+  simp [antigravityObserveToolActivity, antigravityRegisterToolOwner, antigravityResolveToolOwner, different]
+
+theorem antigravity_repeated_active_tool_descriptor_keeps_result_owner (row : Nat) :
+    antigravityResolveToolOwner (antigravityObserveToolActivity (.attached row) row false).1 = some row := by
+  simp [antigravityObserveToolActivity, antigravityRegisterToolOwner, antigravityResolveToolOwner]
+
+theorem antigravity_ambiguous_tool_cannot_be_reassigned_by_terminal_declaration (row : Nat) :
+    antigravityResolveToolOwner (antigravityObserveToolActivity .ambiguous row true).1 = none := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5602,5 +5653,14 @@ theorem antigravity_error_after_completed_reasoning_cannot_change_its_outcome (p
 #print axioms antigravity_late_summary_cannot_reopen_errored_reasoning
 #print axioms antigravity_late_done_cannot_replace_failed_reasoning
 #print axioms antigravity_error_after_completed_reasoning_cannot_change_its_outcome
+
+#print axioms antigravity_terminal_tool_declaration_preserves_owner
+#print axioms antigravity_terminal_tool_declaration_cannot_project_activity
+#print axioms antigravity_active_tool_can_claim_id_after_terminal_declaration
+#print axioms antigravity_terminal_tool_rewrite_preserves_existing_result_owner
+#print axioms antigravity_unknown_tool_result_retains_standalone_fallback
+#print axioms antigravity_ambiguous_active_tool_results_retain_standalone_fallback
+#print axioms antigravity_repeated_active_tool_descriptor_keeps_result_owner
+#print axioms antigravity_ambiguous_tool_cannot_be_reassigned_by_terminal_declaration
 
 end StewardPrSignalPagination
