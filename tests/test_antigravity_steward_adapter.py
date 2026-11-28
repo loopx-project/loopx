@@ -2294,6 +2294,10 @@ def test_antigravity_only_new_planned_tool_ids_extend_idle_deadline(tmp_path, la
         ("changing-text", True),
         ("changing-status", True),
         ("exit-code-arrives", True),
+        ("changing-exit-objects", False),
+        ("changing-exit-booleans", False),
+        ("zero-after-false", True),
+        ("same-code-between-invalid-replies", False),
     ],
 )
 def test_antigravity_idle_progress_requires_observable_command_updates(
@@ -2320,6 +2324,14 @@ def test_antigravity_idle_progress_requires_observable_command_updates(
         run_command = {"commandLine": "synthetic-tool", "combinedOutput": output}
         if mode == "exit-code-arrives" and index >= 2:
             run_command["exitCode"] = 0
+        elif mode == "changing-exit-objects":
+            run_command["exitCode"] = {"synthetic": index}
+        elif mode == "changing-exit-booleans":
+            run_command["exitCode"] = bool(index % 2)
+        elif mode == "zero-after-false":
+            run_command["exitCode"] = False if index < 2 else 0
+        elif mode == "same-code-between-invalid-replies" and index != 3:
+            run_command["exitCode"] = (-2, {"synthetic": 0}, -2, None, -2.0)[index]
         frames.append({
             "at": at, "status": "CASCADE_RUN_STATUS_RUNNING",
             "steps": [user, {**command, "status": status, "runCommand": run_command}],

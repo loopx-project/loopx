@@ -618,7 +618,7 @@ class AntigravityAdapter:
         saw_running_or_new_step = False
         observed_native_errors: set[int] = set()
         tool_call_steps: dict[str, int] = {}
-        command_outputs: dict[int, str] = {}
+        command_progress: dict[int, tuple[str | None, int | None]] = {}
         incomplete_running_polls = 0
         observation_limit = 10.0
 
@@ -817,10 +817,10 @@ class AntigravityAdapter:
             # A repeated declaration must not reopen the error fence at a later step.
             for call_id, index in _cascade._planned_tool_call_steps(current_steps).items():
                 tool_call_steps.setdefault(call_id, index)
-            # Partial replies must not turn the same command text into repeated progress.
-            command_outputs.update(_cascade._observed_command_outputs(current_steps))
+            # Partial replies must not turn unchanged command observations into repeated progress.
+            command_progress.update(_cascade._observed_command_progress(current_steps, command_progress))
             progress = _turn_progress_snapshot(
-                current_steps, tool_plan_steps=set(tool_call_steps.values()), command_outputs=command_outputs,
+                current_steps, tool_plan_steps=set(tool_call_steps.values()), command_progress=command_progress,
             )
             now = time.monotonic()
             if (progress and progress != previous_progress) or len(tool_call_steps) > previous_tool_count:

@@ -4621,6 +4621,54 @@ theorem antigravity_command_output_updates_only_its_step (outputs : Nat → Opti
     antigravityStoreCommandOutput outputs step current lookup = outputs lookup := by
   simp [antigravityStoreCommandOutput, different]
 
+/- Only native integers update a command's exit code. JSON booleans and
+   other invalid types are represented by nonInteger. -/
+inductive AntigravityExitCode where
+  | absent
+  | nonInteger (tag : Nat)
+  | integer (code : Int)
+
+def antigravityObserveExitCode (previous : Option Int) (current : AntigravityExitCode) : Option Int :=
+  match current with
+  | .integer code => some code
+  | .absent | .nonInteger _ => previous
+
+def antigravityExitCodeProgressTime (old now : Nat) (otherProgress : Bool)
+    (previous : Option Int) (current : AntigravityExitCode) : Nat :=
+  if otherProgress || antigravityObserveExitCode previous current != previous then now else old
+
+theorem antigravity_absent_exit_code_preserves_observation (previous : Option Int) :
+    antigravityObserveExitCode previous .absent = previous := rfl
+
+theorem antigravity_noninteger_exit_code_preserves_observation (previous : Option Int) (tag : Nat) :
+    antigravityObserveExitCode previous (.nonInteger tag) = previous := rfl
+
+theorem antigravity_real_exit_code_is_observed (previous : Option Int) (code : Int) :
+    antigravityObserveExitCode previous (.integer code) = some code := rfl
+
+theorem antigravity_noninteger_exit_code_keeps_idle_time (old now tag : Nat) (previous : Option Int) :
+    antigravityExitCodeProgressTime old now false previous (.nonInteger tag) = old := by
+  simp [antigravityExitCodeProgressTime, antigravityObserveExitCode]
+
+theorem antigravity_changed_real_exit_code_advances_idle_time (old now : Nat)
+    (previous : Option Int) (code : Int) (different : some code ≠ previous) :
+    antigravityExitCodeProgressTime old now false previous (.integer code) = now := by
+  simp [antigravityExitCodeProgressTime, antigravityObserveExitCode, different]
+
+theorem antigravity_invalid_exit_code_cannot_mask_real_zero (old now tag : Nat) :
+    antigravityExitCodeProgressTime old now false
+      (antigravityObserveExitCode none (.nonInteger tag)) (.integer 0) = now := rfl
+
+theorem antigravity_exit_code_replay_after_invalid_reply_keeps_idle_time
+    (old now tag : Nat) (code : Int) :
+    antigravityExitCodeProgressTime old now false
+      (antigravityObserveExitCode (some code) (.nonInteger tag)) (.integer code) = old := by
+  simp [antigravityExitCodeProgressTime, antigravityObserveExitCode]
+
+theorem antigravity_other_progress_advances_time_with_exit_code (old now : Nat)
+    (previous : Option Int) (current : AntigravityExitCode) :
+    antigravityExitCodeProgressTime old now true previous current = now := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5213,5 +5261,14 @@ theorem antigravity_command_output_updates_only_its_step (outputs : Nat → Opti
 #print axioms antigravity_command_output_replay_after_invalid_reply_keeps_idle_time
 #print axioms antigravity_other_progress_advances_time_with_command_output
 #print axioms antigravity_command_output_updates_only_its_step
+
+#print axioms antigravity_absent_exit_code_preserves_observation
+#print axioms antigravity_noninteger_exit_code_preserves_observation
+#print axioms antigravity_real_exit_code_is_observed
+#print axioms antigravity_noninteger_exit_code_keeps_idle_time
+#print axioms antigravity_changed_real_exit_code_advances_idle_time
+#print axioms antigravity_invalid_exit_code_cannot_mask_real_zero
+#print axioms antigravity_exit_code_replay_after_invalid_reply_keeps_idle_time
+#print axioms antigravity_other_progress_advances_time_with_exit_code
 
 end StewardPrSignalPagination
