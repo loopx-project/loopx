@@ -153,7 +153,10 @@ def language_server(monkeypatch):
                 }}
                 response = {"trajectorySummaries": summaries}
             elif method == "GetCascadeTrajectory":
-                if state.get("frames") is not None:
+                cancel_frames = state.get("cancel_trajectory_frames")
+                if state["cancelled"].is_set() and cancel_frames:
+                    response = cancel_frames.pop(0)
+                elif state.get("frames") is not None:
                     if state["active"]:
                         if state["frames"]:
                             state["frame"] = state["frames"].pop(0)
@@ -513,6 +516,69 @@ def test_cancel_failure_cannot_replace_the_original_provider_error(tmp_path, lan
     with pytest.raises(CodexChatAgentError, match="SendUserCascadeMessage failed with HTTP 503") as error:
         adapter.start_turn("Original input")
     assert any("cancellation remains unconfirmed" in note for note in error.value.__notes__)
+
+
+@pytest.mark.parametrize(
+    ("identity_fields", "followup_reads"),
+    [
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade"}}, 1, id="matching-id"),
+        pytest.param({}, 1, id="legacy-status-only"),
+        pytest.param({"trajectory": {}}, 1, id="omitted-nested-id"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, 2, id="foreign-nested-id"),
+        pytest.param(
+            {"cascadeId": "synthetic-other", "trajectory": {"cascadeId": "synthetic-cascade"}},
+            2,
+            id="foreign-top-level-id",
+        ),
+        pytest.param({"trajectory": None}, 2, id="malformed-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": None}}, 2, id="null-declared-id"),
+    ],
+)
+def test_antigravity_cancel_confirmation_checks_target_identity(
+    tmp_path, language_server, identity_fields, followup_reads,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    adapter = adapter_for(tmp_path)
+    idle = "CASCADE_RUN_STATUS_IDLE"
+    language_server.update(send_failure=True, cancel_trajectory_frames=[
+        {"status": idle, **identity_fields},
+        {"status": idle, "trajectory": {"cascadeId": adapter.cascade_id}},
+    ])
+    language_server["calls"].clear()
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn")
+
+    assert failure.value.error_code == "antigravity_rpc_error"
+    assert not getattr(failure.value, "__notes__", [])
+    calls = language_server["calls"]
+    assert [method for method, _ in calls[:3]] == [
+        "GetCascadeTrajectory", "SendUserCascadeMessage", "CancelCascadeInvocation",
+    ]
+    assert calls[3:] == [("GetCascadeTrajectory", {"cascadeId": adapter.cascade_id})] * followup_reads
+
+
+def test_antigravity_cancel_does_not_confirm_foreign_identity_at_deadline(tmp_path, language_server, monkeypatch):
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.chat_agent import CodexChatAgentError
+
+    adapter = adapter_for(tmp_path)
+    readings = iter([0.0, 5.0])
+    monkeypatch.setattr(provider, "time", SimpleNamespace(monotonic=lambda: next(readings), sleep=time.sleep))
+    language_server.update(send_failure=True, cancel_trajectory_frames=[
+        {"status": "CASCADE_RUN_STATUS_IDLE", "trajectory": {"cascadeId": "synthetic-other"}},
+    ])
+    language_server["calls"].clear()
+
+    with pytest.raises(CodexChatAgentError, match="SendUserCascadeMessage failed with HTTP 503") as failure:
+        adapter.start_turn("synthetic turn")
+
+    assert failure.value.error_code == "antigravity_rpc_error"
+    assert any("cancellation remains unconfirmed" in note for note in getattr(failure.value, "__notes__", []))
+    assert [method for method, _ in language_server["calls"]] == [
+        "GetCascadeTrajectory", "SendUserCascadeMessage", "CancelCascadeInvocation", "GetCascadeTrajectory",
+    ]
 
 
 @pytest.mark.parametrize("layout", ["legacy", "user-first"])

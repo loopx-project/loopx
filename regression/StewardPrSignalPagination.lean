@@ -3405,6 +3405,59 @@ theorem antigravity_poll_observation_requires_checked_count (primary alias : Ant
   | none => simp [classifyAntigravityPollCount, checked] at observed
   | some value => simpa [classifyAntigravityPollCount, checked] using observed
 
+/- Cancellation is polled through a request already scoped to the target.
+   Older replies may omit identity. Any declared identity must match. -/
+inductive AntigravityCancelIdentity where
+  | omitted
+  | declared (cascadeId : String)
+  | malformed
+
+def antigravityCancelIdentityAllows (target : String) : AntigravityCancelIdentity → Bool
+  | .omitted => true
+  | .declared seen => seen == target
+  | .malformed => false
+
+def antigravityCancelAcknowledged (idle : Bool) (target : String)
+    (top nested : AntigravityCancelIdentity) : Bool :=
+  idle && antigravityCancelIdentityAllows target top && antigravityCancelIdentityAllows target nested
+
+theorem antigravity_cancel_identity_acceptance_iff (target : String) (identity : AntigravityCancelIdentity) :
+    antigravityCancelIdentityAllows target identity = true ↔
+      identity = .omitted ∨ identity = .declared target := by
+  cases identity <;> simp [antigravityCancelIdentityAllows]
+
+theorem antigravity_cancel_ack_requires_idle_and_consistent_identity (idle : Bool) (target : String)
+    (top nested : AntigravityCancelIdentity) :
+    antigravityCancelAcknowledged idle target top nested = true ↔
+      idle = true ∧ (top = .omitted ∨ top = .declared target) ∧
+        (nested = .omitted ∨ nested = .declared target) := by
+  simp [antigravityCancelAcknowledged, antigravity_cancel_identity_acceptance_iff, and_assoc]
+
+theorem antigravity_matching_idle_identity_confirms_cancel (target : String) :
+    antigravityCancelAcknowledged true target (.declared target) (.declared target) = true := by
+  simp [antigravityCancelAcknowledged, antigravityCancelIdentityAllows]
+
+theorem antigravity_status_only_idle_reply_can_confirm_cancel (target : String) :
+    antigravityCancelAcknowledged true target .omitted .omitted = true := rfl
+
+theorem antigravity_active_status_never_confirms_cancel (target : String) (top nested : AntigravityCancelIdentity) :
+    antigravityCancelAcknowledged false target top nested = false := rfl
+
+theorem antigravity_foreign_top_level_identity_cannot_confirm_cancel (target foreign : String)
+    (different : foreign ≠ target) (nested : AntigravityCancelIdentity) :
+    antigravityCancelAcknowledged true target (.declared foreign) nested = false := by
+  simp [antigravityCancelAcknowledged, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_foreign_nested_identity_cannot_confirm_cancel (target foreign : String)
+    (different : foreign ≠ target) (top : AntigravityCancelIdentity) :
+    antigravityCancelAcknowledged true target top (.declared foreign) = false := by
+  simp [antigravityCancelAcknowledged, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_malformed_trajectory_identity_cannot_confirm_cancel (target : String)
+    (top : AntigravityCancelIdentity) :
+    antigravityCancelAcknowledged true target top .malformed = false := by
+  simp [antigravityCancelAcknowledged, antigravityCancelIdentityAllows]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -3824,5 +3877,13 @@ theorem antigravity_poll_observation_requires_checked_count (primary alias : Ant
 #print axioms antigravity_explicit_poll_zero_takes_precedence
 #print axioms antigravity_valid_trajectory_poll_preserves_count
 #print axioms antigravity_poll_observation_requires_checked_count
+#print axioms antigravity_cancel_identity_acceptance_iff
+#print axioms antigravity_cancel_ack_requires_idle_and_consistent_identity
+#print axioms antigravity_matching_idle_identity_confirms_cancel
+#print axioms antigravity_status_only_idle_reply_can_confirm_cancel
+#print axioms antigravity_active_status_never_confirms_cancel
+#print axioms antigravity_foreign_top_level_identity_cannot_confirm_cancel
+#print axioms antigravity_foreign_nested_identity_cannot_confirm_cancel
+#print axioms antigravity_malformed_trajectory_identity_cannot_confirm_cancel
 
 end StewardPrSignalPagination

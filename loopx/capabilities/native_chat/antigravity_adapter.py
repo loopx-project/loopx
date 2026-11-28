@@ -887,7 +887,14 @@ class AntigravityAdapter:
                     trajectory = self._post(
                         "GetCascadeTrajectory", {"cascadeId": target_cascade_id}, timeout=2.0,
                     )
-                    if trajectory.get("status") == "CASCADE_RUN_STATUS_IDLE":
+                    # Legacy replies to the scoped request can omit identity.
+                    details = trajectory.get("trajectory", {})
+                    if (
+                        trajectory.get("status") == "CASCADE_RUN_STATUS_IDLE"
+                        and trajectory.get("cascadeId", target_cascade_id) == target_cascade_id
+                        and _is_dict(details)
+                        and details.get("cascadeId", target_cascade_id) == target_cascade_id
+                    ):
                         break
                     if time.monotonic() >= deadline:
                         raise CodexChatAgentError(
