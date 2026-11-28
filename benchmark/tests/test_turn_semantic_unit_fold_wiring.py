@@ -389,8 +389,8 @@ def test_harbor_install_chowns_runtime_and_control_dirs_for_non_root(
     tmp_path: Path, monkeypatch, defer_codex_home: bool
 ):
     pytest.importorskip("harbor")
-    from benchmark.runtime.harbor import BenchmarkCodex, CodexOffline
-    from benchmark.runtime.layout import _CODEX_HOME, _CONTROL, _LOOPX_RUNTIME, _PROFILE, _SRC
+    from benchmark.runtime.harbor import BenchmarkCodex, CodexOffline, _PROFILE
+    from benchmark.runtime.layout import _CODEX_HOME, _CONTROL, _LOOPX_RUNTIME, _SRC
 
     wake_root = tmp_path / "wakes"
     wake_root.mkdir()
@@ -569,3 +569,115 @@ def test_real_core_cli_turn_resume_semantic_unit_fold_omitted_disabled_enabled(
         assert fold_store_dir.is_dir()
         assert any(fold_store_dir.glob("*.json"))
         assert (runtime / "goals" / goal / "turn_prefetch_state.sqlite").is_file()
+
+
+def _write_retry_fixture_cli(tmp_path: Path, calls_log: Path) -> Path:
+    cli = tmp_path / "loopx"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(calls_log)!r})\n"
+        "first = not log.exists()\n"
+        'with log.open("a", encoding="utf-8") as handle:\n'
+        '    handle.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+        'print(json.dumps({"ok": not first, "resume_turn_key": "sha256:" + "a" * 64}))\n'
+        "sys.exit(1 if first else 0)\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+    return cli
+
+
+def test_pending_turn_retry_refuses_omitted_to_enabled_fold_before_core(tmp_path: Path):
+    calls_log = tmp_path / "calls.jsonl"
+    cli = _write_retry_fixture_cli(tmp_path, calls_log)
+    env = _base_turn_env(tmp_path) | {"LOOPX_CLI": str(cli)}
+
+    first = run_once(env)
+    assert first["ok"] is False
+    pending_path = tmp_path / "runtime" / "benchmark-pending-turn.json"
+    pending_before = json.loads(pending_path.read_text(encoding="utf-8"))
+    assert pending_before["semantic_unit_fold_sha256"] is None
+    assert pending_before["resume_turn_key"] == "sha256:" + "a" * 64
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    with pytest.raises(ValueError, match="original semantic_unit_fold configuration"):
+        run_once(env | {LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: json.dumps({"enabled": True})})
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert json.loads(pending_path.read_text(encoding="utf-8")) == pending_before
+
+
+def test_pending_turn_retry_refuses_threshold_change_and_allows_matching_config(tmp_path: Path):
+    calls_log = tmp_path / "calls.jsonl"
+    cli = _write_retry_fixture_cli(tmp_path, calls_log)
+    fold_64 = json.dumps({"enabled": True, "min_reclaim_chars": 64})
+    fold_128 = json.dumps({"enabled": True, "min_reclaim_chars": 128})
+    sha_64 = hashlib.sha256(fold_64.encode("utf-8")).hexdigest()
+    env = _base_turn_env(tmp_path) | {
+        "LOOPX_CLI": str(cli),
+        LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: fold_64,
+    }
+
+    first = run_once(env)
+    assert first["ok"] is False
+    pending_path = tmp_path / "runtime" / "benchmark-pending-turn.json"
+    pending_before = json.loads(pending_path.read_text(encoding="utf-8"))
+    assert pending_before["semantic_unit_fold_sha256"] == sha_64
+    assert pending_before["semantic_unit_fold_json"] == fold_64
+    assert pending_before["resume_turn_key"] == "sha256:" + "a" * 64
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    with pytest.raises(ValueError, match="original semantic_unit_fold configuration"):
+        run_once(env | {LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: fold_128})
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert json.loads(pending_path.read_text(encoding="utf-8")) == pending_before
+
+    retry = run_once(env)
+    assert retry["ok"] is True
+    assert retry["turn_instance_id"] == pending_before["turn_instance_id"]
+    assert retry["semantic_unit_fold_sha256"] == sha_64
+    assert not pending_path.exists()
+    calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 2
+    assert calls[1][calls[1].index("--resume-turn-key") + 1] == pending_before["resume_turn_key"]
+    assert calls[1][calls[1].index("--semantic-unit-fold-json") + 1] == fold_64
+
+
+def test_historical_pending_turn_missing_fold_sha256_defaults_to_omitted(tmp_path: Path):
+    calls_log = tmp_path / "calls.jsonl"
+    cli = _write_retry_fixture_cli(tmp_path, calls_log)
+    # Force first CLI invocation via retry directly from a historical pending record.
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(calls_log)!r})\n"
+        'with log.open("a", encoding="utf-8") as handle:\n'
+        '    handle.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+        'print(json.dumps({"ok": True, "resume_turn_key": "sha256:" + "b" * 64}))\n',
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+    env = _base_turn_env(tmp_path) | {"LOOPX_CLI": str(cli)}
+    execution = Execution(mode="turn", validation_command=("python", "validator.py"))
+    pending_path = tmp_path / "runtime" / "benchmark-pending-turn.json"
+    pending_path.parent.mkdir(parents=True, exist_ok=True)
+    historical = {
+        "turn_instance_id": "wake-historical-1",
+        "resume_turn_key": "sha256:" + "b" * 64,
+        **execution.validation_receipt(),
+    }
+    pending_path.write_text(json.dumps(historical), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="original semantic_unit_fold configuration"):
+        run_once(env | {LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: json.dumps({"enabled": True})})
+    assert not calls_log.exists()
+    assert json.loads(pending_path.read_text(encoding="utf-8")) == historical
+
+    retry = run_once(env)
+    assert retry["ok"] is True
+    assert retry["turn_instance_id"] == "wake-historical-1"
+    assert not pending_path.exists()
+    calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("--resume-turn-key") + 1] == "sha256:" + "b" * 64
+    assert "--semantic-unit-fold-json" not in calls[0]
