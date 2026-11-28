@@ -156,6 +156,8 @@ def language_server(monkeypatch):
                 cancel_frames = state.get("cancel_trajectory_frames")
                 if state["cancelled"].is_set() and cancel_frames:
                     response = cancel_frames.pop(0)
+                elif state["active"] and "polled_trajectory_response" in state:
+                    response = state["polled_trajectory_response"]
                 elif state.get("frames") is not None:
                     if state["active"]:
                         if state["frames"]:
@@ -3526,4 +3528,51 @@ def test_antigravity_active_polling_checks_step_count(
     assert ("GetAllCascadeTrajectories" in calls) is (surface == "summary")
     assert calls.count("GetCascadeTrajectorySteps") == (1 if kind == "alias-only" else 0)
     assert calls[-2:] == ["CancelCascadeInvocation", "GetCascadeTrajectory"]
+    assert language_server["cancelled"].is_set()
+
+
+@pytest.mark.parametrize(
+    ("fields", "can_read_steps"),
+    [
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade"}}, True, id="matching-identity"),
+        pytest.param({}, True, id="legacy-status-only"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, id="foreign-nested"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-cascade"}, "cascadeId": "synthetic-other"},
+            False,
+            id="foreign-top-level",
+        ),
+        pytest.param({"trajectory": None}, False, id="malformed-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": None}}, False, id="null-declared-id"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "status": "CASCADE_RUN_STATUS_IDLE",
+             "numTotalSteps": 0},
+            False,
+            id="foreign-idle-without-steps",
+        ),
+    ],
+)
+def test_antigravity_polled_trajectory_checks_target_identity(tmp_path, language_server, fields, can_read_steps):
+    from loopx.chat_agent import CodexChatAgentError
+
+    adapter = adapter_for(tmp_path, hard_timeout_sec=2)
+    language_server["polled_trajectory_response"] = {
+        "status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": 1, **fields,
+    }
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectorySteps": (503, b"{}")}
+    language_server["calls"].clear()
+    events = []
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn", lambda kind, _data: events.append(kind))
+
+    expected_error = "antigravity_rpc_error" if can_read_steps else "antigravity_transport_error"
+    assert failure.value.error_code == expected_error
+    calls = ["GetCascadeTrajectory", "SendUserCascadeMessage", "GetCascadeTrajectory"]
+    if can_read_steps:
+        calls.append("GetCascadeTrajectorySteps")
+    else:
+        assert events == ["turn.started"]
+    calls.extend(["CancelCascadeInvocation", "GetCascadeTrajectory"])
+    assert [method for method, _ in language_server["calls"]] == calls
     assert language_server["cancelled"].is_set()

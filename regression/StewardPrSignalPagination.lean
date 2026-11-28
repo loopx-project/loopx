@@ -3689,6 +3689,59 @@ theorem antigravity_matching_identity_preserves_pre_send_count_rules (target : S
       antigravityPreSendAnchor idle declared eligible limit := by
   simp [antigravityScopedPreSendAnchor, matched]
 
+/- A direct poll occurs after dispatch. Foreign identity blocks the count
+   before it can drive reads or progress and enters the cancellation path. -/
+def antigravityScopedPollCount (target : String) (top nested : AntigravityCancelIdentity)
+    (declared : AntigravityDeclaredCount) : AntigravityPollOutcome :=
+  if antigravityTrajectoryIdentityMatches target top nested then
+    classifyAntigravityPollCount declared .missing
+  else .rejectAndCancel
+
+theorem antigravity_foreign_nested_poll_identity_cancels (target foreign : String)
+    (different : foreign ≠ target) (top : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount) :
+    antigravityScopedPollCount target top (.declared foreign) declared = .rejectAndCancel := by
+  simp [antigravityScopedPollCount, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_foreign_top_level_poll_identity_cancels (target foreign : String)
+    (different : foreign ≠ target) (nested : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount) :
+    antigravityScopedPollCount target (.declared foreign) nested declared = .rejectAndCancel := by
+  simp [antigravityScopedPollCount, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_malformed_poll_trajectory_identity_cancels (target : String)
+    (top : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount) :
+    antigravityScopedPollCount target top .malformed declared = .rejectAndCancel := by
+  simp [antigravityScopedPollCount, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
+
+theorem antigravity_matching_poll_identity_preserves_count (target : String) :
+    antigravityScopedPollCount target .omitted (.declared target) (.integer 3) = .observe 3 := by
+  simp [antigravityScopedPollCount, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, antigravity_valid_trajectory_poll_preserves_count]
+
+theorem antigravity_omitted_poll_identity_preserves_count (target : String) :
+    antigravityScopedPollCount target .omitted .omitted (.integer 3) = .observe 3 := rfl
+
+theorem antigravity_matching_poll_identity_still_checks_count (target : String)
+    (top nested : AntigravityCancelIdentity)
+    (matched : antigravityTrajectoryIdentityMatches target top nested = true) :
+    antigravityScopedPollCount target top nested .malformed = .rejectAndCancel := by
+  simp [antigravityScopedPollCount, matched, antigravity_malformed_trajectory_poll_count_cancels]
+
+theorem antigravity_poll_observation_requires_matching_identity (target : String)
+    (top nested : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount) (count : Nat)
+    (observed : antigravityScopedPollCount target top nested declared = .observe count) :
+    antigravityTrajectoryIdentityMatches target top nested = true := by
+  cases checked : antigravityTrajectoryIdentityMatches target top nested with
+  | false => simp [antigravityScopedPollCount, checked] at observed
+  | true => rfl
+
+theorem antigravity_scoped_poll_observation_preserves_checked_count (target : String)
+    (top nested : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount) (count : Nat)
+    (observed : antigravityScopedPollCount target top nested declared = .observe count) :
+    checkedAntigravityPollCount declared .missing = some count := by
+  have matched := antigravity_poll_observation_requires_matching_identity target top nested declared count observed
+  apply antigravity_poll_observation_requires_checked_count declared .missing count
+  simpa [antigravityScopedPollCount, matched] using observed
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4149,5 +4202,13 @@ theorem antigravity_matching_identity_preserves_pre_send_count_rules (target : S
 #print axioms antigravity_matching_pre_send_rollover_keeps_zero_anchor
 #print axioms antigravity_scoped_pre_send_anchor_requires_identity
 #print axioms antigravity_matching_identity_preserves_pre_send_count_rules
+#print axioms antigravity_foreign_nested_poll_identity_cancels
+#print axioms antigravity_foreign_top_level_poll_identity_cancels
+#print axioms antigravity_malformed_poll_trajectory_identity_cancels
+#print axioms antigravity_matching_poll_identity_preserves_count
+#print axioms antigravity_omitted_poll_identity_preserves_count
+#print axioms antigravity_matching_poll_identity_still_checks_count
+#print axioms antigravity_poll_observation_requires_matching_identity
+#print axioms antigravity_scoped_poll_observation_preserves_checked_count
 
 end StewardPrSignalPagination

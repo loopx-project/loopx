@@ -741,6 +741,11 @@ class AntigravityAdapter:
                 traj = observe("GetCascadeTrajectory", {}, final_read_deadline)
                 if traj is None:
                     continue
+                if not _trajectory_identity_matches(traj, target_cascade_id):
+                    raise CodexChatAgentError(
+                        "Antigravity returned trajectory data with an incompatible conversation identity while polling.",
+                        gate=None, error_code="antigravity_transport_error",
+                    )
             status = str(traj.get("status") or "")
             total_steps = _checked_poll_step_count(traj.get("numTotalSteps"))
             if status == "CASCADE_RUN_STATUS_RUNNING" or total_steps > start_step_index:
