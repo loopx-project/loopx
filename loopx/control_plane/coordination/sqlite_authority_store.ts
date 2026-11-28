@@ -430,9 +430,9 @@ export class SqliteAuthorityStore implements AuthorityStore {
     }
     const projection = canonicalAuthorityObject(this.parseJson(row.projection, "SQLite head projection"),
       "SQLite head projection");
-    const projectionJson = JSON.stringify(projection);
+    const projectionBytes = Buffer.from(JSON.stringify(projection), "utf8");
     const digest = this.requireDigest(row.state_digest, "SQLite head state digest");
-    if (createHash("sha256").update(projectionJson, "utf8").digest("hex") !== digest) {
+    if (createHash("sha256").update(projectionBytes).digest("hex") !== digest) {
       protocol("SQLite authority head digest mismatch");
     }
     const retained = db.prepare(`SELECT ${COMMIT_COLUMNS} FROM commits WHERE cursor = ?`).get(row.sequence);
@@ -448,7 +448,7 @@ export class SqliteAuthorityStore implements AuthorityStore {
     }
     if (newest.commit_digest !== hashCanonicalCommitEnvelope(
       commitFields(identity, cursor, newest.operation_id, newest.events, newest.receipts),
-      (hash) => { hash.update(projectionJson, "utf8"); },
+      (hash) => { hash.update(projectionBytes); },
     )) {
       protocol("SQLite committed row digest mismatch");
     }
@@ -615,10 +615,11 @@ export class SqliteAuthorityStore implements AuthorityStore {
         protocol("SQLite authority state delta does not reconstruct its commit");
       }
       const nextStateJson = JSON.stringify(nextState);
-      const stateDigest = createHash("sha256").update(nextStateJson, "utf8").digest("hex");
+      const nextStateBytes = Buffer.from(nextStateJson, "utf8");
+      const stateDigest = createHash("sha256").update(nextStateBytes).digest("hex");
       const nextCommitDigest = hashCanonicalCommitEnvelope(
         commitFields(identity, next, normalized.operation_id, normalized.events, normalized.receipts),
-        (hash) => { hash.update(nextStateJson, "utf8"); },
+        (hash) => { hash.update(nextStateBytes); },
       );
       if (isAuthorityStateCheckpoint(next)) {
         db.prepare("INSERT INTO checkpoints VALUES (?, ?, ?)")
