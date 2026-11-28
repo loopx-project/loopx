@@ -58,8 +58,8 @@ from .antigravity_discovery import (
     ANTIGRAVITY_MODEL_OPTIONS,
     ANTIGRAVITY_MODEL_PLACEHOLDERS,
     EventSink,
-    _as_int,
     _cascade_summary_entry,
+    _checked_poll_step_count,
     _is_dict,
     _is_strict_int,
     _local_url as _local_url,
@@ -713,7 +713,7 @@ class AntigravityAdapter:
                 summary = _cascade_summary_entry(summaries_resp, target_cascade_id)
                 if summary is not None:
                     s_status = str(summary.get("status") or "")
-                    s_total = _as_int(summary.get("stepCount") or summary.get("numTotalSteps"))
+                    s_total = _checked_poll_step_count(summary.get("stepCount", summary.get("numTotalSteps")))
                     mod_key = (s_status, s_total, summary.get("lastModifiedTime"))
                     now = time.monotonic()
                     if s_status == "CASCADE_RUN_STATUS_RUNNING":
@@ -735,7 +735,7 @@ class AntigravityAdapter:
                 if traj is None:
                     continue
             status = str(traj.get("status") or "")
-            total_steps = _as_int(traj.get("numTotalSteps"))
+            total_steps = _checked_poll_step_count(traj.get("numTotalSteps"))
             if status == "CASCADE_RUN_STATUS_RUNNING" or total_steps > start_step_index:
                 saw_running_or_new_step = True
 

@@ -3356,6 +3356,55 @@ theorem antigravity_input_anchor_requires_idle_and_valid_count (idle eligible : 
     | none => simp [antigravityPreSendAnchor, checked] at emitted
     | some count => simp
 
+/- A missing summary stepCount may use numTotalSteps. For a direct read,
+   the alias is absent. Rejection hands the active turn to cancellation. -/
+def checkedAntigravityPollCount (primary alias : AntigravityDeclaredCount) : Option Nat :=
+  checkedAntigravityResumeCount (checkedAntigravityResumeCount none alias) primary
+
+inductive AntigravityPollOutcome where
+  | observe (count : Nat)
+  | rejectAndCancel
+
+def classifyAntigravityPollCount (primary alias : AntigravityDeclaredCount) : AntigravityPollOutcome :=
+  match checkedAntigravityPollCount primary alias with
+  | some count => .observe count
+  | none => .rejectAndCancel
+
+theorem antigravity_malformed_trajectory_poll_count_cancels :
+    classifyAntigravityPollCount .malformed .missing = .rejectAndCancel := rfl
+
+theorem antigravity_missing_trajectory_poll_count_cancels :
+    classifyAntigravityPollCount .missing .missing = .rejectAndCancel := rfl
+
+theorem antigravity_malformed_summary_poll_count_cannot_use_alias (alias : AntigravityDeclaredCount) :
+    classifyAntigravityPollCount .malformed alias = .rejectAndCancel := rfl
+
+theorem antigravity_negative_poll_count_cannot_use_alias (alias : AntigravityDeclaredCount)
+    (count : Int) (negative : count < 0) :
+    classifyAntigravityPollCount (.integer count) alias = .rejectAndCancel := by
+  have rejected : ¬ 0 ≤ count := by omega
+  simp [classifyAntigravityPollCount, checkedAntigravityPollCount,
+    checkedAntigravityResumeCount, rejected]
+
+theorem antigravity_missing_summary_poll_count_can_use_valid_alias :
+    classifyAntigravityPollCount .missing (.integer 4) = .observe 4 := rfl
+
+theorem antigravity_malformed_summary_alias_cancels :
+    classifyAntigravityPollCount .missing .malformed = .rejectAndCancel := rfl
+
+theorem antigravity_explicit_poll_zero_takes_precedence (alias : AntigravityDeclaredCount) :
+    classifyAntigravityPollCount (.integer 0) alias = .observe 0 := rfl
+
+theorem antigravity_valid_trajectory_poll_preserves_count :
+    classifyAntigravityPollCount (.integer 3) .missing = .observe 3 := rfl
+
+theorem antigravity_poll_observation_requires_checked_count (primary alias : AntigravityDeclaredCount)
+    (count : Nat) (observed : classifyAntigravityPollCount primary alias = .observe count) :
+    checkedAntigravityPollCount primary alias = some count := by
+  cases checked : checkedAntigravityPollCount primary alias with
+  | none => simp [classifyAntigravityPollCount, checked] at observed
+  | some value => simpa [classifyAntigravityPollCount, checked] using observed
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -3766,5 +3815,14 @@ theorem antigravity_input_anchor_requires_idle_and_valid_count (idle eligible : 
 #print axioms antigravity_valid_count_below_limit_preserves_input_anchor
 #print axioms antigravity_rollover_resets_admitted_input_anchor
 #print axioms antigravity_input_anchor_requires_idle_and_valid_count
+#print axioms antigravity_malformed_trajectory_poll_count_cancels
+#print axioms antigravity_missing_trajectory_poll_count_cancels
+#print axioms antigravity_malformed_summary_poll_count_cannot_use_alias
+#print axioms antigravity_negative_poll_count_cannot_use_alias
+#print axioms antigravity_missing_summary_poll_count_can_use_valid_alias
+#print axioms antigravity_malformed_summary_alias_cancels
+#print axioms antigravity_explicit_poll_zero_takes_precedence
+#print axioms antigravity_valid_trajectory_poll_preserves_count
+#print axioms antigravity_poll_observation_requires_checked_count
 
 end StewardPrSignalPagination

@@ -99,12 +99,13 @@ def _is_real_number(value: object) -> TypeGuard[int | float]:
     return type(value) in (int, float)
 
 
-def _as_int(value: object) -> int:
-    if not value:
-        return 0
-    if isinstance(value, (int, float, str)):
-        return int(value)
-    raise TypeError("expected integer")
+def _checked_poll_step_count(value: object) -> int:
+    if not _is_strict_int(value) or value < 0:
+        raise CodexChatAgentError(
+            "Antigravity returned an invalid step count while polling.",
+            gate=None, error_code="antigravity_transport_error",
+        )
+    return value
 
 
 def _opt_dict(value: object) -> JsonDict:

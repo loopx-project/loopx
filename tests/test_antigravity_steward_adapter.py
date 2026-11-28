@@ -3176,3 +3176,62 @@ def test_antigravity_rejects_invalid_trajectory_counts_before_dispatch(
     assert failure.value.error_code == "resume_failed"
     assert "turn.started" not in events
     assert language_server["calls"] == [("GetCascadeTrajectory", {"cascadeId": adapter.cascade_id})]
+
+
+@pytest.mark.parametrize(
+    ("surface", "kind", "error_code"),
+    [
+        pytest.param(surface, kind, "antigravity_transport_error", id=f"{surface}-{kind}")
+        for surface in ("trajectory", "summary")
+        for kind in ("stringified", "text", "object", "boolean", "fractional", "negative", "null")
+    ] + [
+        pytest.param("summary", "alias-only", "antigravity_rpc_error", id="summary-absent-primary-uses-alias"),
+        pytest.param("summary", "explicit-zero", "response_timeout", id="summary-zero-wins-over-alias"),
+    ],
+)
+def test_antigravity_active_polling_checks_step_count(
+    tmp_path, language_server, monkeypatch, surface, kind, error_code,
+):
+    from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "0")
+    adapter = adapter_for(tmp_path, hard_timeout_sec=1.25)
+    anchor = 0
+    if surface == "summary":
+        language_server["sent_count"] = (ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD + 1) // 2
+        anchor = language_server["sent_count"] * 2
+
+    counts = {
+        "stringified": str(anchor + 1),
+        "text": "pending",
+        "object": {"state": "pending"},
+        "boolean": True,
+        "fractional": anchor + 1.25,
+        "negative": -1,
+        "null": None,
+        "explicit-zero": 0,
+    }
+    running = "CASCADE_RUN_STATUS_RUNNING"
+    responses = {"GetCascadeTrajectorySteps": (503, b"{}")}
+    if surface == "summary":
+        entry = {"status": running, "numTotalSteps": anchor + 1}
+        if kind != "alias-only":
+            entry["stepCount"] = counts[kind]
+        body = {"trajectorySummaries": {adapter.cascade_id: entry}}
+        responses["GetAllCascadeTrajectories"] = (200, json.dumps(body).encode())
+    else:
+        language_server["frames"] = [{"at": 0, "status": running, "steps": [], "total": counts[kind]}]
+    language_server["raw_rpc_responses"] = responses
+    language_server["calls"].clear()
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn")
+
+    assert failure.value.error_code == error_code
+    calls = [method for method, _ in language_server["calls"]]
+    assert calls[:2] == ["GetCascadeTrajectory", "SendUserCascadeMessage"]
+    assert ("GetAllCascadeTrajectories" in calls) is (surface == "summary")
+    assert calls.count("GetCascadeTrajectorySteps") == (1 if kind == "alias-only" else 0)
+    assert calls[-2:] == ["CancelCascadeInvocation", "GetCascadeTrajectory"]
+    assert language_server["cancelled"].is_set()
