@@ -2286,6 +2286,82 @@ def test_antigravity_only_new_planned_tool_ids_extend_idle_deadline(tmp_path, la
 
 
 @pytest.mark.parametrize(
+    ("mode", "timeout_at"),
+    [
+        ("canceled-tool-growth", 302.0),
+        ("canceled-tool-before-retry", 302.0),
+        ("canceled-id-then-active", None),
+        ("admitted-id-survives-cancel", 402.0),
+        ("command-output-after-cancel", None),
+    ],
+)
+def test_antigravity_canceled_planner_tools_respect_first_admission(
+    tmp_path, language_server, monkeypatch, mode, timeout_at
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def native_step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    def planner(index, status, **content):
+        return native_step(index, "PLANNER_RESPONSE", status, plannerResponse=content)
+
+    def declaration(index):
+        return {"id": f"synthetic-{index}", "name": "synthetic_tool"}
+
+    user = native_step(0, "USER_INPUT", "DONE")
+    retry_history = [
+        user,
+        native_step(1, "ERROR_MESSAGE", "DONE"),
+        planner(2, "DONE", thinking="Synthetic settled retry."),
+        native_step(3, "ERROR_MESSAGE", "DONE"),
+        planner(4, "CANCELED", toolCalls=[declaration(0)]),
+    ]
+    poll_times = (1.0, 101.0, 201.0, 301.0, 302.0)
+    if mode == "admitted-id-survives-cancel":
+        poll_times = (1.0, 101.0, 201.0, 301.0, 401.0, 402.0)
+    frames = []
+    for index, at in enumerate(poll_times):
+        if mode == "canceled-tool-before-retry":
+            prior_steps = retry_history
+            active = planner(5, "GENERATING", thinking=f"Synthetic retry {index}.")
+        elif mode in {"canceled-id-then-active", "admitted-id-survives-cancel"}:
+            first_status = "GENERATING" if mode == "admitted-id-survives-cancel" and index == 0 else "CANCELED"
+            prior_steps = [user, planner(1, first_status, toolCalls=[declaration(0)])]
+            replay = [declaration(0)] if index >= 2 else []
+            active = planner(2, "GENERATING", toolCalls=replay)
+        else:
+            prior_steps = [user, planner(1, "CANCELED", toolCalls=[declaration(i) for i in range(index + 1)])]
+            cmd = {"commandLine": "synthetic-tool"}
+            if mode == "command-output-after-cancel" and index >= 2:
+                cmd["combinedOutput"] = "Synthetic observed output."
+            active = native_step(2, "RUN_COMMAND", "GENERATING", runCommand=cmd)
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": [*prior_steps, active]})
+
+    final = planner(len(prior_steps), "DONE", response="Synthetic completed reply",
+                    stopReason="STOP_REASON_STOP_PATTERN")
+    final_poll = poll_times[-1] + 1
+    frames.append({"at": final_poll, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [*prior_steps, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    if timeout_at is None:
+        result = adapter.start_turn("Synthetic canceled tool plan")
+        assert result["message"] == "Synthetic completed reply"
+        assert language_server["now"] == final_poll
+    else:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic canceled tool plan")
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == timeout_at
+    assert language_server["cancelled"].is_set() == (timeout_at is not None)
+
+
+@pytest.mark.parametrize(
     ("mode", "completes"),
     [
         ("changing-objects", False),

@@ -377,7 +377,10 @@ def _check_hard_timeout(value: float | None) -> None:
 def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> dict[str, int]:
     call_steps: dict[str, int] = {}
     for index, step in current_steps:
-        if step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+        if (
+            step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+            or step.get("status") == "CORTEX_STEP_STATUS_CANCELED"
+        ):
             continue
         planner = step.get("plannerResponse")
         calls = planner.get("toolCalls") if _is_dict(planner) else None

@@ -4722,6 +4722,60 @@ theorem antigravity_canceled_answer_cannot_admit_another_fenced_retry
 theorem antigravity_active_nonblank_answer_can_leave_error_fence (settledRetries : Nat) :
     antigravityPlannerAllowedByErrorFence true settledRetries false (some .nonblank) false = true := rfl
 
+/- Only declarations on noncanceled planners enter the per-turn set.
+   An earlier accepted ID stays bound to its first step after cancellation. -/
+def antigravityObserveToolOnPlanner (seen : List (Nat × Nat)) (step : Nat)
+    (callId : Option Nat) (hasUsableName canceled : Bool) : List (Nat × Nat) :=
+  if canceled then seen else antigravityObservePlannedTool seen step callId hasUsableName
+
+def antigravityToolStepAdmitsRetry (seen : List (Nat × Nat)) (step : Nat) : Bool :=
+  seen.any (fun entry => entry.2 == step)
+
+theorem antigravity_canceled_tool_preserves_observations (seen : List (Nat × Nat))
+    (step : Nat) (callId : Option Nat) (hasUsableName : Bool) :
+    antigravityObserveToolOnPlanner seen step callId hasUsableName true = seen := rfl
+
+theorem antigravity_canceled_tool_keeps_idle_time (seen : List (Nat × Nat))
+    (old now step : Nat) (callId : Option Nat) (hasUsableName : Bool) :
+    antigravityPlannedToolProgressTime old now false seen
+      (antigravityObserveToolOnPlanner seen step callId hasUsableName true) = old := by
+  simp [antigravityPlannedToolProgressTime, antigravityObserveToolOnPlanner]
+
+theorem antigravity_canceled_tool_preserves_retry_decision (seen : List (Nat × Nat))
+    (plannerStep fencedStep : Nat) (callId : Option Nat) (hasUsableName : Bool) :
+    antigravityToolStepAdmitsRetry (antigravityObserveToolOnPlanner seen plannerStep callId hasUsableName true)
+      fencedStep = antigravityToolStepAdmitsRetry seen fencedStep := rfl
+
+theorem antigravity_noncanceled_tool_preserves_admission_rules (seen : List (Nat × Nat))
+    (step : Nat) (callId : Option Nat) (hasUsableName : Bool) :
+    antigravityObserveToolOnPlanner seen step callId hasUsableName false =
+      antigravityObservePlannedTool seen step callId hasUsableName := rfl
+
+theorem antigravity_tool_id_first_seen_canceled_can_enter_on_active_step (seen : List (Nat × Nat))
+    (id canceledStep activeStep : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    antigravityObserveToolOnPlanner (antigravityObserveToolOnPlanner seen canceledStep (some id) true true)
+      activeStep (some id) true false = (id, activeStep) :: seen :=
+  antigravity_new_tool_id_records_first_step seen id activeStep fresh
+
+theorem antigravity_valid_tool_after_canceled_observation_advances_time (seen : List (Nat × Nat))
+    (old now id canceledStep activeStep : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    antigravityPlannedToolProgressTime old now false seen
+      (antigravityObserveToolOnPlanner (antigravityObserveToolOnPlanner seen canceledStep (some id) true true)
+        activeStep (some id) true false) = now :=
+  antigravity_new_tool_id_advances_idle_time seen old now id activeStep fresh
+
+theorem antigravity_admitted_tool_id_survives_cancellation_and_replay
+    (seen : List (Nat × Nat)) (id first later : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    let admitted := antigravityObserveToolOnPlanner seen first (some id) true false
+    antigravityObserveToolOnPlanner (antigravityObserveToolOnPlanner admitted first (some id) true true)
+      later (some id) true false = admitted :=
+  antigravity_tool_id_replay_cannot_record_a_second_step seen id first later fresh
+
+theorem antigravity_canceled_tool_does_not_override_other_progress
+    (seen : List (Nat × Nat)) (old now step : Nat) (callId : Option Nat) (hasUsableName : Bool) :
+    antigravityPlannedToolProgressTime old now true seen
+      (antigravityObserveToolOnPlanner seen step callId hasUsableName true) = now := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5332,5 +5386,14 @@ theorem antigravity_active_nonblank_answer_can_leave_error_fence (settledRetries
 #print axioms antigravity_canceled_answer_preserves_tool_fence_decision
 #print axioms antigravity_canceled_answer_cannot_admit_another_fenced_retry
 #print axioms antigravity_active_nonblank_answer_can_leave_error_fence
+
+#print axioms antigravity_canceled_tool_preserves_observations
+#print axioms antigravity_canceled_tool_keeps_idle_time
+#print axioms antigravity_canceled_tool_preserves_retry_decision
+#print axioms antigravity_noncanceled_tool_preserves_admission_rules
+#print axioms antigravity_tool_id_first_seen_canceled_can_enter_on_active_step
+#print axioms antigravity_valid_tool_after_canceled_observation_advances_time
+#print axioms antigravity_admitted_tool_id_survives_cancellation_and_replay
+#print axioms antigravity_canceled_tool_does_not_override_other_progress
 
 end StewardPrSignalPagination
