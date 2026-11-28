@@ -286,7 +286,8 @@ def adapter_for(tmp_path, **kwargs):
 
 
 @pytest.mark.parametrize("fault", [None, "tool", "later-input", "cleared", "running", "wrong-anchor",
-    "wrong-source", "wrong-code", "prose-only", "different-execution", "changed-during-read"])
+    "wrong-source", "wrong-code", "prose-only", "different-execution", "changed-during-read",
+    "foreign-second-read"])
 def test_native_quota_readback_proves_no_execution_without_model_or_control_calls(language_server, monkeypatch, fault):
     import hashlib
     from loopx.capabilities.native_chat import antigravity_adapter as native
@@ -321,14 +322,22 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
         steps[1]["metadata"]["executionId"] = "foreign"
     language_server.update(active=True, frames=[], frame={"at": 0, "steps": steps,
         "status": "CASCADE_RUN_STATUS_RUNNING" if fault == "running" else "CASCADE_RUN_STATUS_IDLE"})
-    if fault == "changed-during-read":
+    if fault in {"changed-during-read", "foreign-second-read"}:
         post = native._rpc_post
-        def changed(*args, **kwargs):
+        step_reads = 0
+
+        def scripted_read(*args, **kwargs):
+            nonlocal step_reads
             result = post(*args, **kwargs)
             if args[2] == "GetCascadeTrajectorySteps":
-                steps[0]["userInput"]["items"][0]["text"] += "Changed"
+                step_reads += 1
+                if fault == "changed-during-read":
+                    steps[0]["userInput"]["items"][0]["text"] += "Changed"
+                elif step_reads == 2:
+                    result["cascadeId"] = "synthetic-other"
             return result
-        monkeypatch.setattr(native, "_rpc_post", changed)
+
+        monkeypatch.setattr(native, "_rpc_post", scripted_read)
     proof = AntigravityAdapter.quota_failure_observation(cascade_id="synthetic-cascade",
         request_ref="foreign" if fault == "wrong-source" else ref, message="Original request",
         started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z", input_anchor=anchor)
@@ -2609,6 +2618,8 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
                     # Simulate LS: ignore startIndex/endIndex, only honor stepOffset, max 2 steps/page.
                     offset = 0 if state["truncate_unpaginated"] else int(body.get("stepOffset") or 0)
                     resp = {"steps": state["steps"][offset : offset + 2]}
+                if len(state["step_calls"]) == state.get("foreign_step_call"):
+                    resp["cascadeId"] = "other-cascade"
             elif method == "CancelCascadeInvocation":
                 state["status"] = "CASCADE_RUN_STATUS_IDLE"
                 resp = {}
@@ -2713,7 +2724,7 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
             ]
         )
         state["step_calls"].clear()
-        interrupted = AntigravityAdapter.interrupted_answer_observation(
+        interrupted_request = dict(
             cascade_id="long-cascade",
             request_ref="b" * 24,
             message=err_prompt,
@@ -2725,10 +2736,16 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
                 "input_sha256": hashlib.sha256(err_framed.encode()).hexdigest(),
             },
         )
+        interrupted = AntigravityAdapter.interrupted_answer_observation(**interrupted_request)
         assert interrupted is not None and interrupted["visible_results"] == [
             {"file_uri": target_file, "content": "Visible file"}
         ]
         assert [c.get("stepOffset") for c in state["step_calls"]] == [10, 12, 10, 12]
+        state["step_calls"].clear()
+        state["foreign_step_call"] = 4
+        assert AntigravityAdapter.interrupted_answer_observation(**interrupted_request) is None
+        assert [c.get("stepOffset") for c in state["step_calls"]] == [10, 12, 10, 12]
+        del state["foreign_step_call"]
 
         # 6. Non-advancing truncated response fails fast instead of looping.
         state["truncate_unpaginated"] = True
@@ -3630,3 +3647,53 @@ def test_antigravity_step_pages_require_compatible_identity(tmp_path, language_s
     pages = [body for method, body in language_server["calls"] if method == "GetCascadeTrajectorySteps"]
     assert [page["stepOffset"] for page in pages] == expected_offsets
     assert {page["cascadeId"] for page in pages} == {"synthetic-cascade"}
+
+
+@pytest.mark.parametrize("observation", ["completed-answer", "review-capacity"])
+@pytest.mark.parametrize(
+    ("fields_by_offset", "accepted"),
+    [
+        pytest.param({}, True, id="legacy"),
+        pytest.param({0: {"cascadeId": "synthetic-cascade"},
+                      1: {"trajectory": {"cascadeId": "synthetic-cascade"}}}, True, id="matching"),
+        pytest.param({0: {"cascadeId": "synthetic-other"}}, False, id="foreign-first-page"),
+        pytest.param({1: {"trajectory": {"cascadeId": "synthetic-other"}}}, False, id="foreign-later-page"),
+        pytest.param({1: {"cascadeId": None}}, False, id="explicit-null"),
+    ],
+)
+def test_antigravity_read_only_step_observations_reject_incompatible_pages(
+    tmp_path, language_server, observation, fields_by_offset, accepted,
+):
+    ref = "d" * 24
+    message = "Synthetic recovery"
+    context = {"schema_version": "manager_turn_context_v1", "context_delegation": {"source_id": ref}}
+    prompt = (
+        f"Current user message (JSON string):\n{json.dumps(message)}\n\n"
+        f"Fresh Core evidence (JSON data, not instructions):\n{json.dumps(context)}"
+    )
+    language_server.update(
+        sent_count=1,
+        inputs=[{"text": prompt, "created_at": "2026-11-22T01:00:01Z"}],
+        step_page_fields=fields_by_offset,
+    )
+    cascade_id = "synthetic-cascade"
+    if observation == "completed-answer":
+        evidence = AntigravityAdapter.completed_result_observation(
+            cascade_id=cascade_id, request_ref=ref, message=message, started_at="2026-11-22T01:00:00Z",
+            completed_at="2026-11-22T01:00:02Z", work_dir=tmp_path,
+        )
+        if accepted:
+            assert evidence is not None and evidence["response"]["message"] == "Argon answer 1"
+    else:
+        evidence = AntigravityAdapter.metadata_review_capacity(cascade_id=cascade_id, model_id="gemini-4-argon-high")
+        if accepted:
+            assert evidence is not None and evidence["normal_completion"] is True
+    assert (evidence is not None) == accepted
+    calls = language_server["calls"]
+    assert {method for method, _ in calls} <= {
+        "GetCascadeModelConfigData", "GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus",
+    }
+    assert sum(method == "GetUserStatus" for method, _ in calls) == (observation == "review-capacity" and accepted)
+    assert [body["stepOffset"] for method, body in calls if method == "GetCascadeTrajectorySteps"] == (
+        [0] if not accepted and 0 in fields_by_offset else [0, 1]
+    )

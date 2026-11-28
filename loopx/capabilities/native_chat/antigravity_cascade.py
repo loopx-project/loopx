@@ -35,6 +35,7 @@ from .antigravity_discovery import (
     _opt_dict,
     _rpc_post,
     _subdict,
+    _trajectory_identity_matches,
     discover_antigravity_language_server,
 )
 from .manager_input import manager_input_matches
@@ -482,13 +483,16 @@ def _open_idle_cascade(
     url, token = str(found["url"]), str(found["csrf_token"])
 
     def read(method: str, **payload: object) -> AntigravityRpcResponseDict:
-        return rpc_post_fn(
+        response = rpc_post_fn(
             url,
             token,
             method,
             {"cascadeId": cascade_id, **payload},
             timeout=timeout,
         )
+        if method == "GetCascadeTrajectorySteps" and not _trajectory_identity_matches(response, cascade_id):
+            raise ValueError("Antigravity returned step evidence for an incompatible conversation.")
+        return response
 
     before = read("GetCascadeTrajectory")
     total = _idle_total(before, cascade_id)

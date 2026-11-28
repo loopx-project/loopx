@@ -3814,6 +3814,62 @@ theorem antigravity_step_batch_acceptance_requires_all_page_identities (target :
         · exact ⟨top, nested, firstPage, matched⟩
         · exact ih tailAccepted page laterPage
 
+/- The reader checks the envelope before handing its steps to either the
+   pagination decoder or a direct confirmation read. The remaining proof
+   rules, including stable rereads and native anchors, are represented by verified. -/
+def antigravityReadOnlyStepProof (target : String)
+    (initial confirmation : List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity)))
+    (verified : Bool) : Bool :=
+  match antigravityStepPageBatch target (initial ++ confirmation) with
+  | .accept => verified
+  | .retry | .rejectAndCancel => false
+
+theorem antigravity_read_only_foreign_first_page_withholds_proof (target foreign : String)
+    (different : foreign ≠ target)
+    (remaining : List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity))) :
+    antigravityReadOnlyStepProof target [some (.declared foreign, .omitted)] remaining true = false := by
+  simp [antigravityReadOnlyStepProof, antigravityStepPageBatch, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
+
+theorem antigravity_read_only_foreign_confirmation_withholds_proof (target foreign : String)
+    (different : foreign ≠ target) :
+    antigravityReadOnlyStepProof target [some (.declared target, .omitted)]
+      [some (.omitted, .declared foreign)] true = false := by
+  simp [antigravityReadOnlyStepProof, antigravityStepPageBatch, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
+
+theorem antigravity_read_only_malformed_confirmation_withholds_proof (target : String) :
+    antigravityReadOnlyStepProof target [some (.omitted, .omitted)]
+      [some (.malformed, .omitted)] true = false := rfl
+
+theorem antigravity_read_only_unavailable_confirmation_withholds_proof (target : String) :
+    antigravityReadOnlyStepProof target [some (.omitted, .omitted)] [none] true = false := rfl
+
+theorem antigravity_read_only_legacy_pages_preserve_proof (target : String) :
+    antigravityReadOnlyStepProof target [some (.omitted, .omitted)] [some (.omitted, .omitted)] true = true := rfl
+
+theorem antigravity_read_only_matching_pages_preserve_proof (target : String) :
+    antigravityReadOnlyStepProof target [some (.declared target, .omitted)]
+      [some (.omitted, .declared target)] true = true := by
+  simp [antigravityReadOnlyStepProof, antigravityStepPageBatch, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows]
+
+theorem antigravity_read_only_proof_requires_other_evidence (target : String)
+    (initial confirmation : List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity))) :
+    antigravityReadOnlyStepProof target initial confirmation false = false := by
+  cases pages : antigravityStepPageBatch target (initial ++ confirmation) <;>
+    simp [antigravityReadOnlyStepProof, pages]
+
+theorem antigravity_read_only_proof_requires_all_page_identities (target : String)
+    (initial confirmation : List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity)))
+    (verified : Bool) (emitted : antigravityReadOnlyStepProof target initial confirmation verified = true) :
+    ∀ page ∈ initial ++ confirmation, ∃ top nested,
+      page = some (top, nested) ∧ antigravityTrajectoryIdentityMatches target top nested = true := by
+  cases pages : antigravityStepPageBatch target (initial ++ confirmation) with
+  | accept => exact antigravity_step_batch_acceptance_requires_all_page_identities target _ pages
+  | retry => simp [antigravityReadOnlyStepProof, pages] at emitted
+  | rejectAndCancel => simp [antigravityReadOnlyStepProof, pages] at emitted
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4290,5 +4346,13 @@ theorem antigravity_step_batch_acceptance_requires_all_page_identities (target :
 #print axioms antigravity_late_foreign_step_page_discards_partial_read
 #print axioms antigravity_late_transient_step_page_retries
 #print axioms antigravity_step_batch_acceptance_requires_all_page_identities
+#print axioms antigravity_read_only_foreign_first_page_withholds_proof
+#print axioms antigravity_read_only_foreign_confirmation_withholds_proof
+#print axioms antigravity_read_only_malformed_confirmation_withholds_proof
+#print axioms antigravity_read_only_unavailable_confirmation_withholds_proof
+#print axioms antigravity_read_only_legacy_pages_preserve_proof
+#print axioms antigravity_read_only_matching_pages_preserve_proof
+#print axioms antigravity_read_only_proof_requires_other_evidence
+#print axioms antigravity_read_only_proof_requires_all_page_identities
 
 end StewardPrSignalPagination
