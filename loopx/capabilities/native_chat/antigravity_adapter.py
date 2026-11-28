@@ -537,7 +537,13 @@ class AntigravityAdapter:
                     "The original Antigravity conversation is still active. Stop it in Antigravity before retrying.",
                     gate=None, error_code="resume_failed",
                 )
-            start_step_index = _as_int(before_traj.get("numTotalSteps"))
+            step_count = before_traj.get("numTotalSteps")
+            if not _is_strict_int(step_count) or step_count < 0:
+                raise CodexChatAgentError(
+                    "Antigravity returned an invalid trajectory step count.",
+                    gate=None, error_code="resume_failed",
+                )
+            start_step_index = step_count
             if (
                 not self._read_only_review
                 and self._max_cascade_steps > 0

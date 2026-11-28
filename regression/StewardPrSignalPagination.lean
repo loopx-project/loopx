@@ -3309,6 +3309,53 @@ theorem antigravity_summary_rotation_checks_threshold (declared : AntigravityDec
       simpa [classifyAntigravitySummaryResume, count, antigravityResumeMayRotate] using rotated
     exact ⟨steps, rfl, allowed⟩
 
+/- Before dispatch on an existing cascade, only a declared count can
+   locate the input anchor. A rollover starts a separate anchor at zero. -/
+def antigravityPreSendAnchor (idle : Bool) (declared : AntigravityDeclaredCount)
+    (eligible : Bool) (limit : Nat) : Option Nat :=
+  if idle then
+    (checkedAntigravityResumeCount none declared).map fun steps =>
+      if antigravityResumeMayRotate eligible limit steps then 0 else steps
+  else none
+
+theorem antigravity_malformed_count_cannot_emit_input_anchor (idle eligible : Bool) (limit : Nat) :
+    antigravityPreSendAnchor idle .malformed eligible limit = none := by
+  cases idle <;> rfl
+
+theorem antigravity_missing_count_cannot_emit_input_anchor (idle eligible : Bool) (limit : Nat) :
+    antigravityPreSendAnchor idle .missing eligible limit = none := by
+  cases idle <;> rfl
+
+theorem antigravity_negative_count_cannot_emit_input_anchor (idle eligible : Bool) (limit : Nat)
+    (count : Int) (negative : count < 0) :
+    antigravityPreSendAnchor idle (.integer count) eligible limit = none := by
+  have rejected : ¬ 0 ≤ count := by omega
+  simp [antigravityPreSendAnchor, checkedAntigravityResumeCount, rejected]
+
+theorem antigravity_active_cascade_cannot_emit_input_anchor (declared : AntigravityDeclaredCount)
+    (eligible : Bool) (limit : Nat) :
+    antigravityPreSendAnchor false declared eligible limit = none := rfl
+
+theorem antigravity_explicit_zero_is_valid_input_anchor :
+    antigravityPreSendAnchor true (.integer 0) true 1 = some 0 := rfl
+
+theorem antigravity_valid_count_below_limit_preserves_input_anchor :
+    antigravityPreSendAnchor true (.integer 2) true 3 = some 2 := rfl
+
+theorem antigravity_rollover_resets_admitted_input_anchor :
+    antigravityPreSendAnchor true (.integer 3) true 3 = some 0 := rfl
+
+theorem antigravity_input_anchor_requires_idle_and_valid_count (idle eligible : Bool)
+    (declared : AntigravityDeclaredCount) (limit anchor : Nat)
+    (emitted : antigravityPreSendAnchor idle declared eligible limit = some anchor) :
+    idle = true ∧ (checkedAntigravityResumeCount none declared).isSome = true := by
+  cases idle with
+  | false => simp [antigravityPreSendAnchor] at emitted
+  | true =>
+    cases checked : checkedAntigravityResumeCount none declared with
+    | none => simp [antigravityPreSendAnchor, checked] at emitted
+    | some count => simp
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -3711,5 +3758,13 @@ theorem antigravity_summary_rotation_checks_threshold (declared : AntigravityDec
 #print axioms antigravity_valid_count_at_limit_rotates_on_both_reads
 #print axioms antigravity_ineligible_rotation_preserves_only_trajectory_resume
 #print axioms antigravity_summary_rotation_checks_threshold
+#print axioms antigravity_malformed_count_cannot_emit_input_anchor
+#print axioms antigravity_missing_count_cannot_emit_input_anchor
+#print axioms antigravity_negative_count_cannot_emit_input_anchor
+#print axioms antigravity_active_cascade_cannot_emit_input_anchor
+#print axioms antigravity_explicit_zero_is_valid_input_anchor
+#print axioms antigravity_valid_count_below_limit_preserves_input_anchor
+#print axioms antigravity_rollover_resets_admitted_input_anchor
+#print axioms antigravity_input_anchor_requires_idle_and_valid_count
 
 end StewardPrSignalPagination

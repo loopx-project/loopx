@@ -3138,3 +3138,41 @@ def test_antigravity_resume_validates_step_count_before_rollover(tmp_path, langu
     if expected == "rotate":
         calls.append("StartCascade")
     assert [method for method, _ in language_server["calls"]] == calls
+
+
+@pytest.mark.parametrize(
+    "count_fields",
+    [
+        pytest.param({}, id="missing-count"),
+        pytest.param({"numTotalSteps": None}, id="null-count"),
+        pytest.param({"numTotalSteps": -1}, id="negative-count"),
+        pytest.param({"numTotalSteps": True}, id="boolean-count"),
+        pytest.param({"numTotalSteps": 1.25}, id="fractional-count"),
+        pytest.param({"numTotalSteps": "0"}, id="stringified-count"),
+        pytest.param({"numTotalSteps": "pending"}, id="text-count"),
+        pytest.param({"numTotalSteps": {"state": "pending"}}, id="object-count"),
+    ],
+)
+def test_antigravity_rejects_invalid_trajectory_counts_before_dispatch(
+    tmp_path, language_server, monkeypatch, count_fields,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "1")
+    adapter = adapter_for(tmp_path)
+    trajectory = {
+        "trajectory": {"cascadeId": adapter.cascade_id},
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        **count_fields,
+    }
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(trajectory).encode())}
+    language_server["send_failure"] = True
+    language_server["calls"].clear()
+    events = []
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn", lambda kind, data: events.append(kind))
+
+    assert failure.value.error_code == "resume_failed"
+    assert "turn.started" not in events
+    assert language_server["calls"] == [("GetCascadeTrajectory", {"cascadeId": adapter.cascade_id})]
