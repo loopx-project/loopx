@@ -4065,6 +4065,73 @@ theorem antigravity_timeout_already_retried_cannot_retry (observation nativeTime
     antigravityTimeoutRetryAllowed observation nativeTimeout quotaAvailable true = false := by
   simp [antigravityTimeoutRetryAllowed]
 
+/- Missing page evidence includes timeouts, malformed or foreign pages and
+   incomplete index coverage. Snapshot confirmation binds idle, identity and
+   count; confirmed inline data can independently show a final answer. -/
+def antigravityTimeoutPagedCapacityAllowed (initial : Bool) (total : Nat) (inlineCovered : Bool)
+    (pages : Option (List AntigravityTimeoutInlineStep)) (sameSnapshot : Bool)
+    (confirmedInline : List AntigravityTimeoutInlineStep) : Bool :=
+  initial && (if total != 0 && !inlineCovered then
+    match pages with
+    | none => false
+    | some steps => !antigravityTimeoutInlineShowsFinal steps && sameSnapshot &&
+        !antigravityTimeoutInlineShowsFinal confirmedInline
+  else true)
+
+theorem antigravity_timeout_legacy_without_paging_preserves_inline_guard (initial : Bool) :
+    antigravityTimeoutPagedCapacityAllowed initial 0 false none false [] = initial := by
+  simp [antigravityTimeoutPagedCapacityAllowed]
+
+theorem antigravity_timeout_verified_inline_coverage_does_not_require_pages (initial : Bool) (total : Nat) :
+    antigravityTimeoutPagedCapacityAllowed initial total true none false [] = initial := by
+  simp [antigravityTimeoutPagedCapacityAllowed]
+
+theorem antigravity_timeout_unavailable_required_pages_withhold_capacity (initial : Bool) (additionalSteps : Nat) :
+    antigravityTimeoutPagedCapacityAllowed initial (additionalSteps + 1) false none true [] = false := by
+  simp [antigravityTimeoutPagedCapacityAllowed]
+
+theorem antigravity_timeout_paged_final_answer_withholds_capacity (initial sameSnapshot : Bool)
+    (additionalSteps : Nat) (rest : List AntigravityTimeoutInlineStep) :
+    antigravityTimeoutPagedCapacityAllowed initial (additionalSteps + 1) false
+      (some (.plannerAnswer :: rest)) sameSnapshot [] = false := by
+  simp [antigravityTimeoutPagedCapacityAllowed, antigravityTimeoutInlineShowsFinal]
+
+theorem antigravity_timeout_paged_modified_answer_withholds_capacity (initial sameSnapshot : Bool)
+    (additionalSteps : Nat) (rest : List AntigravityTimeoutInlineStep) :
+    antigravityTimeoutPagedCapacityAllowed initial (additionalSteps + 1) false
+      (some (.nonFinal :: .modifiedPlannerAnswer :: rest)) sameSnapshot [] = false := by
+  simp [antigravityTimeoutPagedCapacityAllowed, antigravityTimeoutInlineShowsFinal]
+
+theorem antigravity_timeout_changed_snapshot_withholds_capacity (initial : Bool) (additionalSteps : Nat)
+    (steps : List AntigravityTimeoutInlineStep) :
+    antigravityTimeoutPagedCapacityAllowed initial (additionalSteps + 1) false (some steps) false [] = false := by
+  simp [antigravityTimeoutPagedCapacityAllowed]
+
+theorem antigravity_timeout_late_final_answer_withholds_capacity (initial : Bool) (additionalSteps : Nat)
+    (steps : List AntigravityTimeoutInlineStep) :
+    antigravityTimeoutPagedCapacityAllowed initial (additionalSteps + 1) false
+      (some steps) true [.plannerAnswer] = false := by
+  simp [antigravityTimeoutPagedCapacityAllowed, antigravityTimeoutInlineShowsFinal]
+
+theorem antigravity_timeout_valid_paged_evidence_preserves_inline_guard (initial : Bool) (additionalSteps : Nat) :
+    antigravityTimeoutPagedCapacityAllowed initial (additionalSteps + 1) false
+      (some [.nonFinal, .toolProgress]) true [] = initial := by
+  simp [antigravityTimeoutPagedCapacityAllowed, antigravityTimeoutInlineShowsFinal]
+
+theorem antigravity_timeout_paged_retry_requires_complete_confirmed_evidence
+    (initial sameSnapshot : Bool) (additionalSteps : Nat)
+    (pages : Option (List AntigravityTimeoutInlineStep)) (confirmedInline : List AntigravityTimeoutInlineStep)
+    (accepted : antigravityTimeoutRetryAllowed
+      (antigravityTimeoutPagedCapacityAllowed initial (additionalSteps + 1) false pages sameSnapshot confirmedInline)
+      true true false = true) :
+    ∃ steps, pages = some steps ∧ antigravityTimeoutInlineShowsFinal steps = false ∧
+      sameSnapshot = true ∧ antigravityTimeoutInlineShowsFinal confirmedInline = false := by
+  cases pages with
+  | none => simp [antigravityTimeoutRetryAllowed, antigravityTimeoutPagedCapacityAllowed] at accepted
+  | some steps =>
+    simp [antigravityTimeoutRetryAllowed, antigravityTimeoutPagedCapacityAllowed] at accepted
+    exact ⟨steps, rfl, accepted.2.1.1, accepted.2.1.2, accepted.2.2⟩
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4574,5 +4641,14 @@ theorem antigravity_timeout_already_retried_cannot_retry (observation nativeTime
 #print axioms antigravity_timeout_observation_requires_compatible_idle_snapshot
 #print axioms antigravity_timeout_retry_rechecks_timeout_and_quota
 #print axioms antigravity_timeout_already_retried_cannot_retry
+#print axioms antigravity_timeout_legacy_without_paging_preserves_inline_guard
+#print axioms antigravity_timeout_verified_inline_coverage_does_not_require_pages
+#print axioms antigravity_timeout_unavailable_required_pages_withhold_capacity
+#print axioms antigravity_timeout_paged_final_answer_withholds_capacity
+#print axioms antigravity_timeout_paged_modified_answer_withholds_capacity
+#print axioms antigravity_timeout_changed_snapshot_withholds_capacity
+#print axioms antigravity_timeout_late_final_answer_withholds_capacity
+#print axioms antigravity_timeout_valid_paged_evidence_preserves_inline_guard
+#print axioms antigravity_timeout_paged_retry_requires_complete_confirmed_evidence
 
 end StewardPrSignalPagination

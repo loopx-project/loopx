@@ -487,8 +487,14 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
                 resp = {
                     "trajectory": {"cascadeId": body["cascadeId"]},
                     "status": "CASCADE_RUN_STATUS_IDLE",
-                    "numTotalSteps": 4,
+                    "numTotalSteps": 2,
                 }
+            elif method == "GetCascadeTrajectorySteps":
+                assert body["stepOffset"] == 0 and body["endIndex"] == 2
+                resp = {"cascadeId": body["cascadeId"], "steps": [
+                    {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
+                    {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
+                ]}
             else:
                 raise AssertionError(method)
             payload = json.dumps(resp).encode()

@@ -3707,6 +3707,21 @@ def test_antigravity_read_only_step_observations_reject_incompatible_replies(
     assert [body["stepOffset"] for method, body in calls if method == "GetCascadeTrajectorySteps"] == expected_offsets
 
 
+def _build_synthetic_antigravity_timeout_request():
+    from loopx.capabilities.native_chat.report_failure_proof import build_report_timeout_request
+
+    return build_report_timeout_request(
+        {
+            "turn_id": "synthetic-turn",
+            "upstream_turn_id": "agy_turn_synthetic",
+            "loopx_request": {"turn_instance_id": "synthetic-report", "work_kind": "report"},
+        },
+        observe_fn=lambda row: AntigravityAdapter.failed_report_observation(
+            cascade_id="synthetic-cascade", turn_id=row["upstream_turn_id"], native_timeout=True,
+        ),
+    )
+
+
 @pytest.mark.parametrize(
     ("fields", "accepted"),
     [
@@ -3738,28 +3753,108 @@ def test_antigravity_read_only_step_observations_reject_incompatible_replies(
     ],
 )
 def test_antigravity_timeout_recovery_respects_snapshot_evidence_before_quota(language_server, fields, accepted):
-    from loopx.capabilities.native_chat.report_failure_proof import build_report_timeout_request
-
     snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", **fields}
     language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(snapshot).encode())}
-    original = {
-        "turn_id": "synthetic-turn",
-        "upstream_turn_id": "agy_turn_synthetic",
-        "loopx_request": {"turn_instance_id": "synthetic-report", "work_kind": "report"},
-    }
-    request = build_report_timeout_request(
-        original,
-        observe_fn=lambda row: AntigravityAdapter.failed_report_observation(
-            cascade_id="synthetic-cascade", turn_id=row["upstream_turn_id"], native_timeout=True,
-        ),
-    )
+    request = _build_synthetic_antigravity_timeout_request()
     assert (request is not None) == accepted
     if request is not None:
         assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
         recovery = request["report_timeout_recovery"]
-        assert recovery["original_turn_id"] == original["turn_id"]
+        assert recovery["original_turn_id"] == "synthetic-turn"
         assert recovery["native_observation"]["no_final_response"] is True
     calls = [method for method, _ in language_server["calls"]]
     assert "GetCascadeTrajectory" in calls
     assert ("GetUserStatus" in calls) == accepted
     assert set(calls) <= {"GetCascadeModelConfigData", "GetCascadeTrajectory", "GetUserStatus"}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_pages", "expected_snapshots", "accepted"),
+    [
+        ("verified-timeout", [0, 1], 2, True),
+        ("final", [0, 1], 1, False),
+        ("modified-final", [0, 1], 1, False),
+        ("duplicate-inline-indices", [0, 1], 1, False),
+        ("short-pages", [0, 1], 1, False),
+        ("foreign-page", [0, 1], 1, False),
+        ("unavailable-page", [0], 1, False),
+        ("count-changed", [0, 1], 2, False),
+        ("final-on-confirmation", [0, 1], 2, False),
+        ("invalid-count", [], 1, False),
+    ],
+)
+def test_antigravity_timeout_recovery_checks_paged_evidence(
+    language_server, case, expected_pages, expected_snapshots, accepted,
+):
+    target = "synthetic-cascade"
+    final = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
+        "plannerResponse": {"response": "Synthetic completed report"},
+    }
+    steps = [
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}},
+        {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
+    ]
+    if case in {"final", "duplicate-inline-indices"}:
+        steps[1] = final
+    elif case == "modified-final":
+        steps[1] = {**final, "plannerResponse": {"modifiedResponse": "Synthetic revised report"}}
+    elif case == "short-pages":
+        steps.pop()
+    language_server.update(
+        active=True,
+        frames=[],
+        frame={"steps": steps},
+        polled_trajectory_response={
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "numTotalSteps": "2" if case == "invalid-count" else 2,
+            "trajectory": {"cascadeId": target},
+        },
+        step_page_fields={1: {"cascadeId": "other-cascade"}} if case == "foreign-page" else {},
+    )
+    if case == "unavailable-page":
+        language_server["raw_rpc_responses"] = {"GetCascadeTrajectorySteps": (503, b"{}")}
+    if case == "duplicate-inline-indices":
+        language_server["polled_trajectory_response"]["trajectory"]["steps"] = [steps[0], steps[0]]
+    if case == "count-changed":
+        language_server["snapshot_fields_by_read"] = {2: {"numTotalSteps": 3}}
+    elif case == "final-on-confirmation":
+        language_server["snapshot_fields_by_read"] = {2: {"trajectory": {"cascadeId": target, "steps": [*steps, final]}}}
+
+    request = _build_synthetic_antigravity_timeout_request()
+    assert (request is not None) == accepted
+    if request is not None:
+        assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
+    calls = [(method, payload) for method, payload in language_server["calls"] if method != "GetCascadeModelConfigData"]
+    assert [payload["stepOffset"] for method, payload in calls if method == "GetCascadeTrajectorySteps"] == expected_pages
+    assert sum(method == "GetCascadeTrajectory" for method, _ in calls) == expected_snapshots
+    assert sum(method == "GetUserStatus" for method, _ in calls) == accepted
+    assert {method for method, _ in calls} <= {"GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus"}
+
+
+def test_antigravity_timeout_page_deadline_withholds_recovery_before_quota():
+    from loopx.capabilities.native_chat.antigravity_observations import observe_failed_report
+
+    target = "synthetic-cascade"
+    clock = iter((0.0, 1.0, 2.0, 6.0))
+    calls = []
+
+    def rpc(_url, _token, method, payload, *, timeout):
+        calls.append((method, timeout))
+        assert payload["cascadeId"] == target
+        if method == "GetCascadeTrajectory":
+            return {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
+        return {"steps": [{"metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}]}
+
+    result = observe_failed_report(
+        cascade_id=target, turn_id="agy_turn_synthetic", native_timeout=True,
+        discover_fn=lambda **_: {"url": "http://127.0.0.1:1", "csrf_token": "synthetic-token"},
+        rpc_post_fn=rpc, monotonic_fn=lambda: next(clock),
+        endpoint_capacity_fn=lambda **_: pytest.fail("quota read after page deadline"),
+    )
+    assert result is None
+    assert calls == [("GetCascadeTrajectory", 2.5), ("GetCascadeTrajectorySteps", 4.0)]
