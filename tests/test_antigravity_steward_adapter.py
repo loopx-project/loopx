@@ -3934,3 +3934,83 @@ def test_antigravity_timeout_page_deadline_withholds_recovery_before_quota():
     )
     assert result is None
     assert calls == [("GetCascadeTrajectory", 2.5), ("GetCascadeTrajectorySteps", 4.0)]
+
+
+@pytest.mark.parametrize("layout", ["paged", "running-snapshot"])
+@pytest.mark.parametrize(
+    ("planner", "expected"),
+    [
+        pytest.param({"response": "Synthetic original"}, "Synthetic original", id="original"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": "Synthetic revision"},
+                     "Synthetic revision", id="revision"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": None},
+                     "Synthetic original", id="optional-null"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": ""},
+                     "Synthetic original", id="optional-empty"),
+        pytest.param({"response": {"debug": "Synthetic malformed original"}}, None, id="object-original"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": {"debug": "Synthetic malformed revision"}},
+                     None, id="object-revision"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": 0}, None, id="falsey-revision"),
+        pytest.param({"response": [], "modifiedResponse": "Synthetic revision"}, None, id="invalid-original-with-revision"),
+        pytest.param(["Synthetic malformed planner"], None, id="nonobject-planner"),
+    ],
+)
+def test_antigravity_rejects_nontext_visible_answer_fields(tmp_path, language_server, monkeypatch, layout, planner, expected):
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+    from loopx.chat_agent import CodexChatAgentError
+
+    original_post = native._rpc_post
+    supplied_inline = False
+    planner_body = (
+        {**planner, "stopReason": "STOP_REASON_STOP_PATTERN", "thinking": "Synthetic planning"}
+        if isinstance(planner, dict) else planner
+    )
+
+    def post(url, token, method, payload, *, timeout=15.0):
+        nonlocal supplied_inline
+        result = original_post(url, token, method, payload, timeout=timeout)
+        if method == "GetCascadeTrajectorySteps":
+            for step in result["steps"]:
+                if step.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+                    step["plannerResponse"] = planner_body
+        elif (
+            method == "GetCascadeTrajectory"
+            and layout == "running-snapshot"
+            and language_server["active"]
+            and not supplied_inline
+        ):
+            supplied_inline = True
+            sent = language_server["inputs"][0]
+            result["status"] = "CASCADE_RUN_STATUS_RUNNING"
+            result["trajectory"]["steps"] = [
+                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+                 "userInput": {"items": [{"text": sent["text"]}]},
+                 "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}},
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
+                 "plannerResponse": planner_body, "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
+            ]
+        return result
+
+    monkeypatch.setattr(native, "_rpc_post", post)
+    adapter = adapter_for(tmp_path, hard_timeout_sec=3.0)
+    events = []
+
+    def sink(kind, payload):
+        events.append((kind, payload))
+
+    if expected is None:
+        with pytest.raises(CodexChatAgentError) as caught:
+            adapter.start_turn("Synthetic visible answer request", event_sink=sink)
+        assert caught.value.error_code == "antigravity_transport_error"
+        assert not {kind for kind, _ in events} & {"answer.delta", "answer.final", "turn.native_result"}
+        assert language_server["cancelled"].is_set()
+        if layout == "running-snapshot" and isinstance(planner, dict):
+            assert not any(method == "GetCascadeTrajectorySteps" for method, _ in language_server["calls"])
+    else:
+        result = adapter.start_turn("Synthetic visible answer request", event_sink=sink)
+        assert result["message"] == expected
+        assert "".join(payload["text"] for kind, payload in events if kind == "answer.delta") == expected
+        assert [kind for kind, _ in events].count("answer.final") == 1
+        assert any(kind == "agent.phase" for kind, _ in events)
+        assert not language_server["cancelled"].is_set()
+    assert supplied_inline == (layout == "running-snapshot")

@@ -4253,6 +4253,97 @@ theorem antigravity_legacy_malformed_modification_masks_original_counterexample 
       antigravityPlannerHasFinalEvidence false .nonblank .truthyMalformed = true := by
   constructor <;> rfl
 
+/- Missing and null fields represent optional text, while an explicitly
+   malformed value invalidates the reply. The terminal model treats the
+   provider's remaining completion checks as a supplied Boolean. -/
+inductive AntigravityVisibleField where
+  | omitted
+  | null
+  | text (value : String)
+  | malformed
+
+inductive AntigravityVisiblePlanner where
+  | absent
+  | nonObject
+  | fields (original modified : AntigravityVisibleField)
+
+def antigravityVisibleFieldText : AntigravityVisibleField → Option String
+  | .omitted | .null => some ""
+  | .text value => some value
+  | .malformed => none
+
+def antigravityVisiblePlannerText : AntigravityVisiblePlanner → Option String
+  | .absent => some ""
+  | .nonObject => none
+  | .fields original modified => do
+      let originalText ← antigravityVisibleFieldText original
+      let modifiedText ← antigravityVisibleFieldText modified
+      pure (if modifiedText.isEmpty then originalText else modifiedText)
+
+def antigravityVisibleMayStream (planner : AntigravityVisiblePlanner) : Bool :=
+  match antigravityVisiblePlannerText planner with
+  | none => false
+  | some text => !text.isEmpty
+
+def antigravityVisibleMayComplete (planner : AntigravityVisiblePlanner) (normalStop : Bool) : Bool :=
+  normalStop && antigravityVisibleMayStream planner
+
+theorem antigravity_malformed_original_blocks_visible_events (modified : AntigravityVisibleField) :
+    antigravityVisibleMayStream (.fields .malformed modified) = false ∧
+      antigravityVisibleMayComplete (.fields .malformed modified) true = false := by
+  constructor <;> rfl
+
+theorem antigravity_malformed_modification_blocks_visible_events (original : AntigravityVisibleField) :
+    antigravityVisibleMayStream (.fields original .malformed) = false ∧
+      antigravityVisibleMayComplete (.fields original .malformed) true = false := by
+  cases original <;> constructor <;> rfl
+
+theorem antigravity_nonobject_planner_blocks_visible_events :
+    antigravityVisibleMayStream .nonObject = false ∧
+      antigravityVisibleMayComplete .nonObject true = false := by
+  constructor <;> rfl
+
+theorem antigravity_null_modification_selects_original_text (original : String) :
+    antigravityVisiblePlannerText (.fields (.text original) .null) = some original := rfl
+
+theorem antigravity_empty_modification_selects_original_text (original : String) :
+    antigravityVisiblePlannerText (.fields (.text original) (.text "")) = some original := rfl
+
+theorem antigravity_nonempty_valid_modification_takes_precedence (original modified : String)
+    (nonempty : modified ≠ "") :
+    antigravityVisiblePlannerText (.fields (.text original) (.text modified)) = some modified := by
+  simp [antigravityVisiblePlannerText, antigravityVisibleFieldText, nonempty]
+
+theorem antigravity_missing_planner_text_does_not_stream :
+    antigravityVisibleMayStream (.fields .omitted .null) = false ∧
+      antigravityVisibleMayStream .absent = false := by
+  constructor <;> rfl
+
+theorem antigravity_visible_text_does_not_override_terminal_checks (planner : AntigravityVisiblePlanner) :
+    antigravityVisibleMayComplete planner false = false := rfl
+
+def antigravityActivePlannerMayStream (cancelled : Bool) (planner : AntigravityVisiblePlanner) : Bool :=
+  !cancelled && antigravityVisibleMayStream planner
+
+theorem antigravity_cancelled_step_cannot_emit_visible_text (planner : AntigravityVisiblePlanner) :
+    antigravityActivePlannerMayStream true planner = false := rfl
+
+theorem antigravity_stream_requires_valid_nonempty_text (planner : AntigravityVisiblePlanner)
+    (emitted : antigravityVisibleMayStream planner = true) :
+    ∃ text, antigravityVisiblePlannerText planner = some text ∧ text.isEmpty = false := by
+  cases decoded : antigravityVisiblePlannerText planner with
+  | none => simp [antigravityVisibleMayStream, decoded] at emitted
+  | some text =>
+    simp [antigravityVisibleMayStream, decoded] at emitted
+    exact ⟨text, rfl, emitted⟩
+
+theorem antigravity_completion_requires_visible_text_and_terminal_checks
+    (planner : AntigravityVisiblePlanner) (normalStop : Bool)
+    (completed : antigravityVisibleMayComplete planner normalStop = true) :
+    normalStop = true ∧ ∃ text, antigravityVisiblePlannerText planner = some text ∧ text.isEmpty = false := by
+  have checks := Bool.and_eq_true_iff.mp completed
+  exact ⟨checks.1, antigravity_stream_requires_valid_nonempty_text planner checks.2⟩
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4789,5 +4880,16 @@ theorem antigravity_legacy_malformed_modification_masks_original_counterexample 
 #print axioms antigravity_final_evidence_requires_usable_text_without_tools
 #print axioms antigravity_legacy_whitespace_masks_original_counterexample
 #print axioms antigravity_legacy_malformed_modification_masks_original_counterexample
+#print axioms antigravity_malformed_original_blocks_visible_events
+#print axioms antigravity_malformed_modification_blocks_visible_events
+#print axioms antigravity_nonobject_planner_blocks_visible_events
+#print axioms antigravity_null_modification_selects_original_text
+#print axioms antigravity_empty_modification_selects_original_text
+#print axioms antigravity_nonempty_valid_modification_takes_precedence
+#print axioms antigravity_missing_planner_text_does_not_stream
+#print axioms antigravity_visible_text_does_not_override_terminal_checks
+#print axioms antigravity_cancelled_step_cannot_emit_visible_text
+#print axioms antigravity_stream_requires_valid_nonempty_text
+#print axioms antigravity_completion_requires_visible_text_and_terminal_checks
 
 end StewardPrSignalPagination

@@ -590,6 +590,24 @@ def _verify_anchored_user_step(
     return execution, created_at, digest
 
 
+def _planner_visible_text(planner: object) -> str:
+    if planner is None:
+        return ""
+    if _is_dict(planner):
+        original = planner.get("response")
+        modified = planner.get("modifiedResponse")
+        if (
+            (original is None or isinstance(original, str))
+            and (modified is None or isinstance(modified, str))
+        ):
+            return modified or original or ""
+    raise CodexChatAgentError(
+        "Antigravity returned malformed planner answer data.",
+        gate=None,
+        error_code="antigravity_transport_error",
+    )
+
+
 def _stream_planner_step(
     *,
     step_idx: int,
@@ -718,7 +736,7 @@ def _process_turn_steps(
                 },
                 error_code="host_tool_gate",
             )
-        pr = step.get("plannerResponse") or {}
+        pr = step.get("plannerResponse")
         if (
             step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
             and _is_dict(pr)
@@ -730,6 +748,11 @@ def _process_turn_steps(
                 gate=None,
                 error_code="unsupported_configuration",
             )
+        text = (
+            _planner_visible_text(pr)
+            if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and step_status != "CORTEX_STEP_STATUS_CANCELED"
+            else ""
+        )
         if event_sink is not None:
             raw_phases: object = activity.observe(step_idx, step)
             if isinstance(raw_phases, list):
@@ -737,9 +760,6 @@ def _process_turn_steps(
                     if _is_dict(phase):
                         event_sink("agent.phase", phase)
         if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            if not _is_dict(pr):
-                continue
-            text = str(pr.get("modifiedResponse") or pr.get("response") or "")
             if text:
                 latest_response_text = text
                 if _stream_planner_step(
@@ -857,7 +877,7 @@ def _verify_idle_terminal(
         or final.get("status") != "CORTEX_STEP_STATUS_DONE"
         or planner.get("toolCalls")
         or not _turn_steps_allow_completion(current_steps, final=final)
-        or not str(planner.get("modifiedResponse") or planner.get("response") or "").strip()
+        or not _planner_visible_text(planner).strip()
         or planner.get("stopReason") != "STOP_REASON_STOP_PATTERN"
     ):
         raise CodexChatAgentError(
