@@ -7,6 +7,7 @@ import time
 from typing import Protocol, cast
 
 from ...chat_agent import CodexChatAgentError
+from .antigravity_cascade import _antigravity_has_final_response as _antigravity_has_final_response
 
 ProofObject = dict[str, object]
 ProofMapping = Mapping[str, object]
@@ -264,19 +265,6 @@ def _antigravity_trajectory_steps(
 
 def _antigravity_has_running_step(steps: Sequence[ProofMapping]) -> bool:
     return any(step.get("status") == "CORTEX_STEP_STATUS_RUNNING" for step in steps)
-
-
-def _antigravity_has_final_response(steps: Sequence[ProofMapping]) -> bool:
-    for step in steps:
-        if step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            continue
-        planner = step.get("plannerResponse")
-        if not isinstance(planner, Mapping) or planner.get("toolCalls"):
-            continue
-        answer = planner.get("modifiedResponse") or planner.get("response")
-        if isinstance(answer, str) and answer.strip():
-            return True
-    return False
 
 
 def _probe_antigravity_report_failure(

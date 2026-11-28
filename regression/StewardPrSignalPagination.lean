@@ -3999,6 +3999,72 @@ theorem antigravity_running_failure_snapshot_cannot_read_capacity (target : Stri
     (top nested : AntigravityCancelIdentity) :
     antigravityFailureSnapshotAllowsCapacity target top nested false = false := rfl
 
+/- This models explicit nonblank planner answers in inline steps. Omitted
+   inline steps follow the existing legacy observation. The request builder
+   still enforces timeout, quota and the original retry limit. -/
+inductive AntigravityTimeoutInlineStep where
+  | nonFinal
+  | toolProgress
+  | plannerAnswer
+  | modifiedPlannerAnswer
+
+def antigravityTimeoutInlineShowsFinal : List AntigravityTimeoutInlineStep → Bool
+  | [] => false
+  | .plannerAnswer :: _ => true
+  | .modifiedPlannerAnswer :: _ => true
+  | _ :: rest => antigravityTimeoutInlineShowsFinal rest
+
+def antigravityTimeoutCapacityAllowed (target : String) (top nested : AntigravityCancelIdentity)
+    (idle : Bool) (inlineSteps : List AntigravityTimeoutInlineStep) : Bool :=
+  antigravityFailureSnapshotAllowsCapacity target top nested idle && !antigravityTimeoutInlineShowsFinal inlineSteps
+
+def antigravityTimeoutRetryAllowed (observation nativeTimeout quotaAvailable alreadyRetried : Bool) : Bool :=
+  observation && nativeTimeout && quotaAvailable && !alreadyRetried
+
+theorem antigravity_timeout_final_answer_suppresses_capacity (target : String)
+    (top nested : AntigravityCancelIdentity) (idle : Bool) (rest : List AntigravityTimeoutInlineStep) :
+    antigravityTimeoutCapacityAllowed target top nested idle (.plannerAnswer :: rest) = false := by
+  simp [antigravityTimeoutCapacityAllowed, antigravityTimeoutInlineShowsFinal]
+
+theorem antigravity_timeout_modified_answer_suppresses_capacity (target : String)
+    (top nested : AntigravityCancelIdentity) (idle : Bool) (rest : List AntigravityTimeoutInlineStep) :
+    antigravityTimeoutCapacityAllowed target top nested idle (.nonFinal :: .modifiedPlannerAnswer :: rest) =
+      false := by
+  simp [antigravityTimeoutCapacityAllowed, antigravityTimeoutInlineShowsFinal]
+
+theorem antigravity_timeout_tool_progress_preserves_observation (target : String)
+    (top nested : AntigravityCancelIdentity) (idle : Bool) :
+    antigravityTimeoutCapacityAllowed target top nested idle [.nonFinal, .toolProgress] =
+      antigravityFailureSnapshotAllowsCapacity target top nested idle := by
+  simp [antigravityTimeoutCapacityAllowed, antigravityTimeoutInlineShowsFinal]
+
+theorem antigravity_timeout_status_only_legacy_retry_is_available (target : String) :
+    antigravityTimeoutRetryAllowed (antigravityTimeoutCapacityAllowed target .omitted .omitted true [])
+      true true false = true := rfl
+
+theorem antigravity_timeout_final_evidence_suppresses_retry (target : String)
+    (top nested : AntigravityCancelIdentity) (idle : Bool) (inlineSteps : List AntigravityTimeoutInlineStep)
+    (shown : antigravityTimeoutInlineShowsFinal inlineSteps = true) :
+    antigravityTimeoutRetryAllowed (antigravityTimeoutCapacityAllowed target top nested idle inlineSteps)
+      true true false = false := by
+  simp [antigravityTimeoutRetryAllowed, antigravityTimeoutCapacityAllowed, shown]
+
+theorem antigravity_timeout_observation_requires_compatible_idle_snapshot (target : String)
+    (top nested : AntigravityCancelIdentity) (idle : Bool) (inlineSteps : List AntigravityTimeoutInlineStep)
+    (allowed : antigravityTimeoutCapacityAllowed target top nested idle inlineSteps = true) :
+    antigravityFailureSnapshotAllowsCapacity target top nested idle = true := by
+  exact (Bool.and_eq_true_iff.mp allowed).1
+
+theorem antigravity_timeout_retry_rechecks_timeout_and_quota (observation nativeTimeout quotaAvailable : Bool)
+    (allowed : antigravityTimeoutRetryAllowed observation nativeTimeout quotaAvailable false = true) :
+    nativeTimeout = true ∧ quotaAvailable = true := by
+  simp [antigravityTimeoutRetryAllowed] at allowed
+  exact ⟨allowed.1.2, allowed.2⟩
+
+theorem antigravity_timeout_already_retried_cannot_retry (observation nativeTimeout quotaAvailable : Bool) :
+    antigravityTimeoutRetryAllowed observation nativeTimeout quotaAvailable true = false := by
+  simp [antigravityTimeoutRetryAllowed]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4500,5 +4566,13 @@ theorem antigravity_running_failure_snapshot_cannot_read_capacity (target : Stri
 #print axioms antigravity_legacy_failure_snapshot_can_read_capacity
 #print axioms antigravity_incompatible_failure_snapshot_cannot_read_capacity
 #print axioms antigravity_running_failure_snapshot_cannot_read_capacity
+#print axioms antigravity_timeout_final_answer_suppresses_capacity
+#print axioms antigravity_timeout_modified_answer_suppresses_capacity
+#print axioms antigravity_timeout_tool_progress_preserves_observation
+#print axioms antigravity_timeout_status_only_legacy_retry_is_available
+#print axioms antigravity_timeout_final_evidence_suppresses_retry
+#print axioms antigravity_timeout_observation_requires_compatible_idle_snapshot
+#print axioms antigravity_timeout_retry_rechecks_timeout_and_quota
+#print axioms antigravity_timeout_already_retried_cannot_retry
 
 end StewardPrSignalPagination

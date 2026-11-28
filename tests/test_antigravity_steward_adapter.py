@@ -3717,17 +3717,48 @@ def test_antigravity_read_only_step_observations_reject_incompatible_replies(
         pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, id="foreign-nested"),
         pytest.param({"cascadeId": None}, False, id="null-top"),
         pytest.param({"trajectory": None}, False, id="null-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
+        ]}}, True, id="timeout-without-final"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+             "plannerResponse": {"response": "Tool progress", "toolCalls": [{"id": "synthetic-call"}]}},
+        ]}}, True, id="tool-progress"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Synthetic final answer",
+                                 "stopReason": "STOP_REASON_STOP_PATTERN"}},
+        ]}}, False, id="inline-final"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"modifiedResponse": "Synthetic revised answer",
+                                 "stopReason": "STOP_REASON_STOP_PATTERN"}},
+        ]}}, False, id="inline-modified-final"),
     ],
 )
-def test_antigravity_failed_report_rejects_conflicting_snapshot_before_quota(language_server, fields, accepted):
+def test_antigravity_timeout_recovery_respects_snapshot_evidence_before_quota(language_server, fields, accepted):
+    from loopx.capabilities.native_chat.report_failure_proof import build_report_timeout_request
+
     snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", **fields}
     language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(snapshot).encode())}
-    evidence = AntigravityAdapter.failed_report_observation(
-        cascade_id="synthetic-cascade", turn_id="agy_turn_synthetic", native_timeout=True,
+    original = {
+        "turn_id": "synthetic-turn",
+        "upstream_turn_id": "agy_turn_synthetic",
+        "loopx_request": {"turn_instance_id": "synthetic-report", "work_kind": "report"},
+    }
+    request = build_report_timeout_request(
+        original,
+        observe_fn=lambda row: AntigravityAdapter.failed_report_observation(
+            cascade_id="synthetic-cascade", turn_id=row["upstream_turn_id"], native_timeout=True,
+        ),
     )
-    assert (evidence is not None) == accepted
-    if evidence is not None:
-        assert evidence["cascade_idle"] is True and evidence["quota_available"] is True
+    assert (request is not None) == accepted
+    if request is not None:
+        assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
+        recovery = request["report_timeout_recovery"]
+        assert recovery["original_turn_id"] == original["turn_id"]
+        assert recovery["native_observation"]["no_final_response"] is True
     calls = [method for method, _ in language_server["calls"]]
     assert "GetCascadeTrajectory" in calls
     assert ("GetUserStatus" in calls) == accepted

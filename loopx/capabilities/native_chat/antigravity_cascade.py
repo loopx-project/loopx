@@ -138,6 +138,19 @@ def _start_cascade(
     return cascade_id
 
 
+def _antigravity_has_final_response(steps: Sequence[object]) -> bool:
+    for step in steps:
+        if not isinstance(step, Mapping) or step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            continue
+        planner = step.get("plannerResponse")
+        if not isinstance(planner, Mapping) or planner.get("toolCalls"):
+            continue
+        answer = planner.get("modifiedResponse") or planner.get("response")
+        if isinstance(answer, str) and answer.strip():
+            return True
+    return False
+
+
 def _step_allows_completed_turn(step: JsonMap, *, final: JsonMap) -> bool:
     """Only a settled intermediate step may precede a final planner answer."""
     error = step.get("errorMessage") or {}

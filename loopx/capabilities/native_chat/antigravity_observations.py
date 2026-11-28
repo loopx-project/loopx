@@ -14,6 +14,7 @@ from ...chat import parse_agent_response
 from ...chat_agent import CodexChatAgentError
 from .antigravity_cascade import (
     ManagerInputMatcher,
+    _antigravity_has_final_response,
     _idle_total,
     _native_completion_facts,
     _observed_turn_steps,
@@ -449,6 +450,9 @@ def observe_failed_report(
     except CodexChatAgentError:
         return None
     if traj.get("status") != "CASCADE_RUN_STATUS_IDLE" or not _trajectory_identity_matches(traj, cascade_id):
+        return None
+    inline_steps = _subdict(traj, "trajectory").get("steps")
+    if isinstance(inline_steps, list) and _antigravity_has_final_response(inline_steps):
         return None
     cap_fn = endpoint_capacity_fn or observe_endpoint_model_capacity
     cap = cap_fn(
