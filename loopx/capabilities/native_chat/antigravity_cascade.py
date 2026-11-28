@@ -374,10 +374,35 @@ def _check_hard_timeout(value: float | None) -> None:
     _check_positive_timeout(value, "hard")
 
 
+def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> dict[str, int]:
+    call_steps: dict[str, int] = {}
+    for index, step in current_steps:
+        if step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            continue
+        planner = step.get("plannerResponse")
+        calls = planner.get("toolCalls") if _is_dict(planner) else None
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not _is_dict(call):
+                continue
+            call_id, name = call.get("id"), call.get("name")
+            if (
+                isinstance(call_id, str) and call_id and call_id == call_id.strip()
+                and isinstance(name, str) and name.strip()
+            ):
+                call_steps.setdefault(call_id, index)
+    return call_steps
+
+
 def _turn_progress_snapshot(
     current_steps: Sequence[tuple[int, JsonMap]],
+    *,
+    tool_plan_steps: set[int] | None = None,
 ) -> list[tuple[object, ...]]:
     """Project turn progress while bounding repeated error -> thinking-only retry loops."""
+    if tool_plan_steps is None:
+        tool_plan_steps = set(_planned_tool_call_steps(current_steps).values())
     progress: list[tuple[object, ...]] = []
     error_fence_active, settled_thinking_only_retries = False, 0
     for index, step in current_steps:
@@ -390,7 +415,7 @@ def _turn_progress_snapshot(
         planner_dict = planner if _is_dict(planner) else {}
         response_text = planner_dict.get("modifiedResponse") or planner_dict.get("response")
         if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            if (isinstance(response_text, str) and response_text.strip()) or planner_dict.get("toolCalls"):
+            if (isinstance(response_text, str) and response_text.strip()) or index in tool_plan_steps:
                 error_fence_active, settled_thinking_only_retries = False, 0
             elif error_fence_active:
                 if settled_thinking_only_retries >= 1:

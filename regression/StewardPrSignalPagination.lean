@@ -4504,6 +4504,63 @@ theorem antigravity_empty_summary_preserves_existing_activity_choice (normalize 
   simp [antigravityNormalizedThinkingChanged, antigravityNormalizedThinkingText,
     antigravityThinkingProjectsActivity, antigravityThinkingText, nonempty, emptySummary]
 
+/- Opaque eligible IDs are represented by Nat. The decoder supplies none for
+   missing or malformed IDs. Only the first planner step can use an ID as
+   evidence to leave the repeated-error fence. -/
+def antigravityPlannedToolId (callId : Option Nat) (hasUsableName : Bool) : Option Nat :=
+  if hasUsableName then callId else none
+
+def antigravityObservePlannedTool (seen : List (Nat × Nat)) (step : Nat)
+    (callId : Option Nat) (hasUsableName : Bool) : List (Nat × Nat) :=
+  match antigravityPlannedToolId callId hasUsableName with
+  | none => seen
+  | some id => if seen.any (fun observed => observed.1 == id) then seen else (id, step) :: seen
+
+def antigravityPlannedToolProgressTime (old now : Nat) (otherProgress : Bool)
+    (seen observed : List (Nat × Nat)) : Nat :=
+  if otherProgress || observed.length > seen.length then now else old
+
+theorem antigravity_missing_tool_id_cannot_record_a_step (seen : List (Nat × Nat))
+    (step : Nat) (hasUsableName : Bool) :
+    antigravityObservePlannedTool seen step none hasUsableName = seen := by
+  cases hasUsableName <;> rfl
+
+theorem antigravity_missing_tool_name_cannot_record_a_step (seen : List (Nat × Nat))
+    (step : Nat) (callId : Option Nat) :
+    antigravityObservePlannedTool seen step callId false = seen := rfl
+
+theorem antigravity_new_tool_id_records_first_step (seen : List (Nat × Nat))
+    (id step : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    antigravityObservePlannedTool seen step (some id) true = (id, step) :: seen := by
+  simp [antigravityObservePlannedTool, antigravityPlannedToolId, fresh]
+
+theorem antigravity_known_tool_id_keeps_first_step (seen : List (Nat × Nat))
+    (id step : Nat) (known : (seen.any fun entry => entry.1 == id) = true) :
+    antigravityObservePlannedTool seen step (some id) true = seen := by
+  simp [antigravityObservePlannedTool, antigravityPlannedToolId, known]
+
+theorem antigravity_tool_id_replay_cannot_record_a_second_step (seen : List (Nat × Nat))
+    (id first later : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    let recorded := antigravityObservePlannedTool seen first (some id) true
+    antigravityObservePlannedTool recorded later (some id) true = recorded := by
+  simp [antigravityObservePlannedTool, antigravityPlannedToolId, fresh]
+
+theorem antigravity_new_tool_id_advances_idle_time (seen : List (Nat × Nat))
+    (old now id step : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    antigravityPlannedToolProgressTime old now false seen
+      (antigravityObservePlannedTool seen step (some id) true) = now := by
+  simp [antigravityPlannedToolProgressTime, antigravity_new_tool_id_records_first_step, fresh]
+
+theorem antigravity_replayed_tool_id_keeps_idle_time (seen : List (Nat × Nat))
+    (old now id step : Nat) (known : (seen.any fun entry => entry.1 == id) = true) :
+    antigravityPlannedToolProgressTime old now false seen
+      (antigravityObservePlannedTool seen step (some id) true) = old := by
+  simp [antigravityPlannedToolProgressTime, antigravity_known_tool_id_keeps_first_step, known]
+
+theorem antigravity_other_progress_advances_time_with_tool_declarations (seen observed : List (Nat × Nat))
+    (old now : Nat) :
+    antigravityPlannedToolProgressTime old now true seen observed = now := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5077,5 +5134,14 @@ theorem antigravity_empty_summary_preserves_existing_activity_choice (normalize 
 #print axioms antigravity_other_progress_keeps_precedence_over_cosmetic_thinking
 #print axioms antigravity_raw_thinking_comparison_has_cosmetic_counterexample
 #print axioms antigravity_empty_summary_preserves_existing_activity_choice
+
+#print axioms antigravity_missing_tool_id_cannot_record_a_step
+#print axioms antigravity_missing_tool_name_cannot_record_a_step
+#print axioms antigravity_new_tool_id_records_first_step
+#print axioms antigravity_known_tool_id_keeps_first_step
+#print axioms antigravity_tool_id_replay_cannot_record_a_second_step
+#print axioms antigravity_new_tool_id_advances_idle_time
+#print axioms antigravity_replayed_tool_id_keeps_idle_time
+#print axioms antigravity_other_progress_advances_time_with_tool_declarations
 
 end StewardPrSignalPagination

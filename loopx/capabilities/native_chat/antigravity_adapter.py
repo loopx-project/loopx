@@ -617,6 +617,7 @@ class AntigravityAdapter:
         previous_progress: list[tuple[object, ...]] | None = None
         saw_running_or_new_step = False
         observed_native_errors: set[int] = set()
+        tool_call_steps: dict[str, int] = {}
         incomplete_running_polls = 0
         observation_limit = 10.0
 
@@ -811,9 +812,13 @@ class AntigravityAdapter:
                     if step_emitted:
                         emitted_visible_delta = True
 
-            progress = _turn_progress_snapshot(current_steps)
+            previous_tool_count = len(tool_call_steps)
+            # A repeated declaration must not reopen the error fence at a later step.
+            for call_id, index in _cascade._planned_tool_call_steps(current_steps).items():
+                tool_call_steps.setdefault(call_id, index)
+            progress = _turn_progress_snapshot(current_steps, tool_plan_steps=set(tool_call_steps.values()))
             now = time.monotonic()
-            if progress and progress != previous_progress:
+            if (progress and progress != previous_progress) or len(tool_call_steps) > previous_tool_count:
                 previous_progress, last_progress_at = progress, now
                 idle_status_since = now if status == "CASCADE_RUN_STATUS_IDLE" else None
             elif status == "CASCADE_RUN_STATUS_IDLE":

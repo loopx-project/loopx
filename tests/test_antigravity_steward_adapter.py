@@ -2228,6 +2228,63 @@ def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
     assert not language_server["cancelled"].is_set()
 
 
+@pytest.mark.parametrize("mode", ["new", "reordered", "reappearing", "renamed", "malformed"])
+def test_antigravity_only_new_planned_tool_ids_extend_idle_deadline(tmp_path, language_server, monkeypatch, mode):
+    from loopx.chat_agent import CodexChatAgentError
+
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
+    planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
+               "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}}
+    first = {"id": "synthetic-first", "name": "synthetic_tool"}
+    second = {"id": "synthetic-second", "name": "synthetic_tool"}
+    frames = []
+    for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
+        if mode == "new":
+            calls = [{"id": f"synthetic-{n}", "name": "synthetic_tool"} for n in range(index + 1)]
+        elif mode == "reordered":
+            calls = [second, first, first] if index % 2 else [first, second]
+        elif mode == "reappearing":
+            calls = [] if index % 2 else [first]
+        elif mode == "renamed":
+            calls = [{**first, "name": f"synthetic_tool_{index}"}]
+        else:
+            calls = [
+                {"id": index, "name": "synthetic_tool"},
+                {"id": f"synthetic-id-{index}", "name": " "},
+                {"id": " " * (index + 1), "name": "synthetic_tool"},
+                {"name": f"unanchored_tool_{index}"},
+            ]
+        frames.append({
+            "at": at, "status": "CASCADE_RUN_STATUS_RUNNING",
+            "steps": [user, {**planner, "plannerResponse": {"toolCalls": calls}}],
+        })
+    frames.append({
+        "at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE",
+        "steps": [user, {**planner, "status": "CORTEX_STEP_STATUS_DONE", "plannerResponse": {
+            "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+        }}],
+    })
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    events = []
+
+    def run():
+        return adapter.start_turn("Synthetic tool plan", event_sink=lambda kind, payload: events.append((kind, payload)))
+
+    if mode == "new":
+        assert run()["message"] == "Synthetic completed reply"
+        assert language_server["now"] == 303.0
+        assert not language_server["cancelled"].is_set()
+        assert sum(kind == "agent.phase" and data.get("step", {}).get("kind") == "tool" for kind, data in events) >= 5
+    else:
+        with pytest.raises(CodexChatAgentError) as error:
+            run()
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+        assert language_server["cancelled"].is_set()
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:
@@ -2263,6 +2320,8 @@ def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_aft
     post_think = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
                   "plannerResponse": {"thinking": "resumed thinking"}}
     assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, sys_msg, post_think])))) == 2
+    malformed = {**post_think, "plannerResponse": {"toolCalls": [{"id": 3, "name": "synthetic_tool"}]}}
+    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, sys_msg, malformed])))) == 2
     assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, generic_tool, post_think])))) == 4
     tool_planner = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
