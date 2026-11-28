@@ -2124,16 +2124,27 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
 
 
 @pytest.mark.parametrize(
-    ("thinking_values", "keeps_progress"),
+    ("thinking_values", "keeps_progress", "expected_reasoning_events"),
     [
-        pytest.param([None] * 5, False, id="absent"),
-        pytest.param([{"counter": index} for index in range(5)], False, id="malformed-object"),
-        pytest.param([1, 2, 3, 4, 5], False, id="malformed-integer"),
-        pytest.param([f"Synthetic planning {index}" for index in range(5)], True, id="text-progress"),
+        pytest.param([None] * 5, False, 0, id="absent"),
+        pytest.param([{"counter": index} for index in range(5)], False, 0, id="malformed-object"),
+        pytest.param([1, 2, 3, 4, 5], False, 0, id="malformed-integer"),
+        pytest.param([f"Synthetic planning {index}" for index in range(5)], True, 5, id="text-progress"),
+        pytest.param(
+            ["Synthetic plan", " Synthetic plan ", "\tSynthetic plan", "Synthetic plan\n", "\nSynthetic plan\t"],
+            False, 1, id="equivalent-whitespace",
+        ),
+        pytest.param([
+            "Thinking through how to approach this.",
+            "I'm thinking through how to approach this.",
+            " THINKING THROUGH HOW TO APPROACH THIS. ",
+            "  I'm thinking through how to approach this.",
+            "Thinking through how to approach this.\n",
+        ], False, 1, id="equivalent-boilerplate"),
     ],
 )
-def test_antigravity_thinking_requires_text_to_extend_idle_deadline(
-    tmp_path, language_server, monkeypatch, thinking_values, keeps_progress,
+def test_antigravity_idle_deadline_follows_thinking_summary(
+    tmp_path, language_server, monkeypatch, thinking_values, keeps_progress, expected_reasoning_events,
 ):
     from loopx.chat_agent import CodexChatAgentError
 
@@ -2174,7 +2185,7 @@ def test_antigravity_thinking_requires_text_to_extend_idle_deadline(
         payload for kind, payload in events
         if kind == "agent.phase" and payload.get("step", {}).get("kind") == "reasoning"
     ]
-    assert bool(reasoning) == keeps_progress
+    assert len(reasoning) == expected_reasoning_events
 
 
 def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(

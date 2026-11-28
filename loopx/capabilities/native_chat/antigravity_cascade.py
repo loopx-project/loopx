@@ -18,7 +18,7 @@ from ...chat import (
     parse_agent_response,
 )
 from ...chat_agent import CodexChatAgentError
-from .antigravity_activity import AntigravityActivity
+from .antigravity_activity import AntigravityActivity, _clean_thinking_summary
 from .antigravity_contracts import (
     AntigravityRpcResponseDict,
     IndexedStep,
@@ -407,12 +407,11 @@ def _turn_progress_snapshot(
             continue
         run_cmd = step.get("runCommand")
         cmd_dict = run_cmd if _is_dict(run_cmd) else {}
-        thinking = planner_dict.get("thinking")
         progress.append((
             index,
             step.get("status"),
             response_text,
-            thinking if isinstance(thinking, str) else None,
+            _clean_thinking_summary(planner_dict.get("thinking")),
             cmd_dict.get("combinedOutput"),
             cmd_dict.get("exitCode"),
         ))

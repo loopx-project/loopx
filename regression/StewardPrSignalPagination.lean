@@ -4444,6 +4444,66 @@ theorem antigravity_other_progress_still_extends_time (lastProgress observedAt :
     (previous current : AntigravityThinkingField) :
     antigravityThinkingProgressTime lastProgress observedAt true previous current = observedAt := rfl
 
+/- The normalizer represents the activity projector's summary cleanup. Idle
+   progress compares those summaries while status and tools remain separate. -/
+def antigravityNormalizedThinkingText (normalize : String → String) (field : AntigravityThinkingField) : String :=
+  match antigravityThinkingText field with
+  | none => ""
+  | some text => normalize text
+
+def antigravityNormalizedThinkingChanged (normalize : String → String)
+    (previous current : AntigravityThinkingField) : Bool :=
+  antigravityNormalizedThinkingText normalize previous != antigravityNormalizedThinkingText normalize current
+
+def antigravityNormalizedThinkingProgressTime (normalize : String → String) (lastProgress observedAt : Nat)
+    (otherProgress : Bool) (previous current : AntigravityThinkingField) : Nat :=
+  if otherProgress || antigravityNormalizedThinkingChanged normalize previous current then observedAt else lastProgress
+
+theorem antigravity_equivalent_thinking_summaries_are_not_progress (normalize : String → String)
+    (previous current : String) (same : normalize previous = normalize current) :
+    antigravityNormalizedThinkingChanged normalize (.text previous) (.text current) = false := by
+  simp [antigravityNormalizedThinkingChanged, antigravityNormalizedThinkingText, antigravityThinkingText, same]
+
+theorem antigravity_empty_normalized_thinking_is_absent (normalize : String → String)
+    (text : String) (emptySummary : normalize text = "") :
+    antigravityNormalizedThinkingText normalize (.text text) = antigravityNormalizedThinkingText normalize .absent := by
+  simp [antigravityNormalizedThinkingText, antigravityThinkingText, emptySummary]
+
+theorem antigravity_malformed_thinking_remains_absent_after_normalization (normalize : String → String) (tag : Nat) :
+    antigravityNormalizedThinkingText normalize (.nonText tag) = antigravityNormalizedThinkingText normalize .absent :=
+  rfl
+
+theorem antigravity_distinct_normalized_summaries_are_progress (normalize : String → String)
+    (previous current : String) (different : normalize previous ≠ normalize current) :
+    antigravityNormalizedThinkingChanged normalize (.text previous) (.text current) = true := by
+  simp [antigravityNormalizedThinkingChanged, antigravityNormalizedThinkingText, antigravityThinkingText, different]
+
+theorem antigravity_cosmetic_thinking_keeps_last_progress_time (normalize : String → String)
+    (lastProgress observedAt : Nat) (previous current : String) (same : normalize previous = normalize current) :
+    antigravityNormalizedThinkingProgressTime normalize lastProgress observedAt false (.text previous) (.text current) =
+      lastProgress := by
+  simp [antigravityNormalizedThinkingProgressTime, antigravity_equivalent_thinking_summaries_are_not_progress, same]
+
+theorem antigravity_other_progress_keeps_precedence_over_cosmetic_thinking (normalize : String → String)
+    (lastProgress observedAt : Nat) (previous current : AntigravityThinkingField) :
+    antigravityNormalizedThinkingProgressTime normalize lastProgress observedAt true previous current = observedAt :=
+  rfl
+
+theorem antigravity_raw_thinking_comparison_has_cosmetic_counterexample (normalize : String → String)
+    (previous current : String) (different : previous ≠ current) (same : normalize previous = normalize current) :
+    antigravityThinkingChanged (.text previous) (.text current) = true ∧
+      antigravityNormalizedThinkingChanged normalize (.text previous) (.text current) = false := by
+  constructor
+  · simp [antigravityThinkingChanged, antigravityThinkingText, different]
+  · exact antigravity_equivalent_thinking_summaries_are_not_progress normalize previous current same
+
+theorem antigravity_empty_summary_preserves_existing_activity_choice (normalize : String → String)
+    (text : String) (nonempty : text.isEmpty = false) (emptySummary : normalize text = "") :
+    antigravityNormalizedThinkingChanged normalize .absent (.text text) = false ∧
+      antigravityThinkingProjectsActivity (.text text) = true := by
+  simp [antigravityNormalizedThinkingChanged, antigravityNormalizedThinkingText,
+    antigravityThinkingProjectsActivity, antigravityThinkingText, nonempty, emptySummary]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5009,5 +5069,13 @@ theorem antigravity_other_progress_still_extends_time (lastProgress observedAt :
 #print axioms antigravity_text_thinking_projects_normal_activity
 #print axioms antigravity_malformed_thinking_keeps_last_progress_time
 #print axioms antigravity_other_progress_still_extends_time
+#print axioms antigravity_equivalent_thinking_summaries_are_not_progress
+#print axioms antigravity_empty_normalized_thinking_is_absent
+#print axioms antigravity_malformed_thinking_remains_absent_after_normalization
+#print axioms antigravity_distinct_normalized_summaries_are_progress
+#print axioms antigravity_cosmetic_thinking_keeps_last_progress_time
+#print axioms antigravity_other_progress_keeps_precedence_over_cosmetic_thinking
+#print axioms antigravity_raw_thinking_comparison_has_cosmetic_counterexample
+#print axioms antigravity_empty_summary_preserves_existing_activity_choice
 
 end StewardPrSignalPagination
