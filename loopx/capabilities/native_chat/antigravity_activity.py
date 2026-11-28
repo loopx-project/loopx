@@ -65,18 +65,20 @@ class AntigravityActivity:
             item_id = f"agy_think_{index}"
             planner = native.get("plannerResponse")
             thinking = planner.get("thinking") if isinstance(planner, dict) else None
+            interrupted = status in {"CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_ERROR"}
             summary = (
                 _clean_thinking_summary(thinking)
-                if status != "CORTEX_STEP_STATUS_CANCELED" and item_id not in self.completed
+                if not interrupted and item_id not in self.completed
                 else ""
             )
-            if status in {"CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_DONE"} and not summary:
+            if interrupted or (status == "CORTEX_STEP_STATUS_DONE" and not summary):
                 previous_step = self.reasoning_steps.get(item_id)
                 if previous_step is None:
                     self.completed.add(item_id)
                 else:
                     # Keep the published summary even if the terminal payload was dropped or rewritten.
-                    finish({"id": item_id, "type": "reasoning"}, previous_step=previous_step)
+                    final_status = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
+                    finish({"id": item_id, "type": "reasoning", "status": final_status}, previous_step=previous_step)
             if not isinstance(planner, dict):
                 return events
             if item_id not in self.completed and isinstance(thinking, str) and thinking:

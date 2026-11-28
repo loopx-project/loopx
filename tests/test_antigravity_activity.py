@@ -63,9 +63,12 @@ def test_thinking_summary_drops_a_boilerplate_only_preamble(tmp_path):
         pytest.param("DONE", {"response": "Synthetic answer."}, id="done-answer-only"),
         pytest.param("DONE", {"thinking": "I'm thinking through how to approach this."}, id="done-boilerplate"),
         pytest.param("DONE", {"thinking": []}, id="done-malformed-summary"),
+        pytest.param("ERROR", None, id="error-omitted"),
+        pytest.param("ERROR", {}, id="error-empty"),
+        pytest.param("ERROR", {"thinking": "Late failed summary."}, id="error-with-summary"),
     ],
 )
-def test_terminal_planner_without_usable_summary_finishes_only_observed_reasoning(tmp_path, status, terminal_body):
+def test_terminal_planner_preserves_last_observed_reasoning(tmp_path, status, terminal_body):
     activity = AntigravityActivity(tmp_path)
     observed = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
@@ -85,7 +88,7 @@ def test_terminal_planner_without_usable_summary_finishes_only_observed_reasonin
     assert updated["method"] == "item/reasoning/summaryTextDelta"
     assert terminal["method"] == "item/completed"
     assert terminal["step"]["id"] == started["step"]["id"]
-    assert terminal["step"]["state"] == "completed"
+    assert terminal["step"]["state"] == ("failed" if status == "ERROR" else "completed")
     assert terminal["step"]["reasoning_summary"] is True
     assert terminal["step"]["detail"] == "Checking source.txt"
     assert str(tmp_path) not in json.dumps(terminal)

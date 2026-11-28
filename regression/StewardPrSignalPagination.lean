@@ -4826,7 +4826,8 @@ theorem antigravity_cancellation_status_change_advances_time (normalize : String
 
 /- Each phase is keyed by one native planner step. Summary values represent
    redacted presentation text. DONE without usable text keeps the last
-   published summary. Cancellation ignores the terminal payload. -/
+   published summary. Cancellation and failure ignore the terminal payload.
+   A failed event carries the last published summary, with the failed state. -/
 inductive AntigravityReasoningActivityState where
   | unseen
   | running (summary : Option String)
@@ -4836,11 +4837,13 @@ inductive AntigravityReasoningActivityObservation where
   | summary (redacted : Option String)
   | done (redacted : Option String)
   | canceled (late : Option String)
+  | errored (late : Option String)
 
 inductive AntigravityReasoningActivityEvent where
   | started (summary : Option String)
   | updated (summary : Option String)
   | ended (summary : Option String)
+  | failed (summary : Option String)
 
 def antigravityReasoningActivityStep :
     AntigravityReasoningActivityState → AntigravityReasoningActivityObservation →
@@ -4848,6 +4851,8 @@ def antigravityReasoningActivityStep :
   | .terminal, _ => (.terminal, [])
   | .unseen, .canceled _ => (.terminal, [])
   | .running summary, .canceled _ => (.terminal, [.ended summary])
+  | .unseen, .errored _ => (.terminal, [])
+  | .running summary, .errored _ => (.terminal, [.failed summary])
   | .unseen, .summary summary => (.running summary, [.started summary])
   | .running previous, .summary summary =>
     (.running summary, if previous == summary then [] else [.updated summary])
@@ -4916,6 +4921,34 @@ theorem antigravity_done_with_matching_summary_ends_once (summary : String) :
     antigravityReasoningActivityStep (.running (some summary)) (.done (some summary)) =
       (.terminal, [.ended (some summary)]) := by
   simp [antigravityReasoningActivityStep]
+
+theorem antigravity_first_seen_error_emits_no_reasoning (late : Option String) :
+    antigravityReasoningActivityStep .unseen (.errored late) = (.terminal, []) := rfl
+
+theorem antigravity_error_ends_reasoning_as_failed_with_last_summary (published late : Option String) :
+    antigravityReasoningActivityStep (.running published) (.errored late) = (.terminal, [.failed published]) :=
+  rfl
+
+theorem antigravity_error_without_body_ends_observed_reasoning (published : Option String) :
+    antigravityReasoningActivityStep (.running published) (.errored none) = (.terminal, [.failed published]) :=
+  rfl
+
+theorem antigravity_error_replay_has_no_second_failed_event (published late replay : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep (.running published) (.errored late)).1
+      (.errored replay) = (.terminal, []) := rfl
+
+theorem antigravity_late_summary_cannot_reopen_errored_reasoning (published late replay : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep (.running published) (.errored late)).1
+      (.summary replay) = (.terminal, []) := rfl
+
+theorem antigravity_late_done_cannot_replace_failed_reasoning (published late replay : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep (.running published) (.errored late)).1
+      (.done replay) = (.terminal, []) := rfl
+
+theorem antigravity_error_after_completed_reasoning_cannot_change_its_outcome (published late : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep .unseen (.done published)).1
+      (.errored late) = (.terminal, []) := by
+  cases published <;> rfl
 
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
@@ -5561,5 +5594,13 @@ theorem antigravity_done_with_matching_summary_ends_once (summary : String) :
 #print axioms antigravity_late_done_summary_cannot_replace_published_completion
 #print axioms antigravity_first_done_with_summary_publishes_reasoning
 #print axioms antigravity_done_with_matching_summary_ends_once
+
+#print axioms antigravity_first_seen_error_emits_no_reasoning
+#print axioms antigravity_error_ends_reasoning_as_failed_with_last_summary
+#print axioms antigravity_error_without_body_ends_observed_reasoning
+#print axioms antigravity_error_replay_has_no_second_failed_event
+#print axioms antigravity_late_summary_cannot_reopen_errored_reasoning
+#print axioms antigravity_late_done_cannot_replace_failed_reasoning
+#print axioms antigravity_error_after_completed_reasoning_cannot_change_its_outcome
 
 end StewardPrSignalPagination
