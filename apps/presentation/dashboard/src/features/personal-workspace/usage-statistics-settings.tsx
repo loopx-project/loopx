@@ -43,9 +43,10 @@ export function UsageStatisticsSettings() {
       </label>
       <p>{zh ? "实际生效：" : "Effective: "}{state.effective_context ?? "unknown"} · {state.context_source ?? "default"}.
         {zh ? " 环境变量优先；设置用途不会开启统计或改变安装标识，已记录的每日标签不改写。" : " Environment overrides the device label. This setting does not enable statistics or change the ID; recorded daily labels are not rewritten."}</p>
-      <label><input type="checkbox" checked={state.consent === "enabled" || (state.consent === "default" && !state.notice_required)} disabled={busy}
+      <label><input type="checkbox" checked={state.consent === "enabled" || (state.consent === "default" && !state.notice_required)} disabled={busy || state.blocked_by === "byoc_zero_egress"}
         onChange={event => void update(event.target.checked)} /> {zh ? "允许基础使用统计（整台机器）" : "Allow basic usage statistics (this machine)"}</label>
       <p role="status">{state.sending ? (zh ? "已允许发送" : "Sending allowed")
+        : state.blocked_by === "byoc_zero_egress" ? (zh ? "BYOC 零出域模式已暂停统计发送" : "BYOC zero egress suspends usage reporting")
         : state.blocked_by === "temporary_path" ? (zh ? "临时环境不发送统计" : "Not sending in a temporary environment")
         : state.blocked_by === "notice_required" ? (zh ? "等待首次告知确认；尚未发送" : "Awaiting first-use acknowledgment; not sending")
           : (zh ? `当前不发送：${({disabled:"已关闭",CI:"CI 环境",DO_NOT_TRACK:"请勿追踪开关",LOOPX_USAGE_PING:"环境变量已关闭",consent_required:"需要明确同意",invalid_policy:"策略配置无效",invalid_endpoint:"接收地址无效",notice_required:"需要重新告知"} as Record<string,string>)[state.blocked_by ?? ""] ?? "请检查配置"}` : `Not sending: ${state.blocked_by}`)}</p>
