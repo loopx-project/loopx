@@ -289,6 +289,50 @@ def test_canceled_code_action_finishes_only_its_observed_row(tmp_path, case):
         assert ended["step"]["id"] == existing_id
 
 
+@pytest.mark.parametrize("kind", ["RUN_COMMAND", "VIEW_FILE"])
+@pytest.mark.parametrize("case", ["old-row-missing-body", "old-row-changed-body", "unseen-canceled"])
+def test_canceled_native_io_preserves_only_the_observed_redacted_row(tmp_path, kind, case):
+    activity = AntigravityActivity(tmp_path)
+    if kind == "RUN_COMMAND":
+        body = {"runCommand": {"commandLine": f"synthetic-tool {tmp_path}/report.txt --token private-token"}}
+        changed = {"runCommand": {"commandLine": "synthetic-disallowed-title", "combinedOutput": "late-private-output"}}
+        verb = "run"
+    else:
+        body = {"viewFile": {"absolutePathUri": (tmp_path / "report.txt").as_uri()}}
+        changed = {"viewFile": {"absolutePathUri": (tmp_path / "late-private-path.txt").as_uri(),
+                                "content": "late-private-output"}}
+        verb = "read"
+
+    base = {"type": f"CORTEX_STEP_TYPE_{kind}"}
+    active = {**base, "status": "CORTEX_STEP_STATUS_RUNNING", **body}
+    if case != "unseen-canceled":
+        started, = activity.observe(1, active)
+        assert started["method"] == "item/started"
+
+    terminal_body = {} if case == "old-row-missing-body" else changed
+    canceled = {**base, "status": "CORTEX_STEP_STATUS_CANCELED", **terminal_body}
+    events = activity.observe(1, canceled)
+    if case == "unseen-canceled":
+        assert events == []
+    else:
+        ended, = events
+        assert ended["method"] == "item/completed"
+        step = ended["step"]
+        assert step["state"] == "completed"
+        assert step["id"] == started["step"]["id"]
+        assert step["title"] == started["step"]["title"]
+        assert step["verb"] == verb
+        assert step["duration_ms"] >= 0
+        assert "report.txt" in step["title"]
+        serialized = json.dumps(ended)
+        assert str(tmp_path) not in serialized and "private-token" not in serialized
+        assert "late-private" not in serialized and "synthetic-disallowed-title" not in serialized
+
+    assert activity.observe(1, canceled) == []
+    assert activity.observe(1, active) == []
+    assert activity.observe(1, {**active, "status": "CORTEX_STEP_STATUS_DONE"}) == []
+
+
 def test_observed_native_file_view_redacts_uri_and_never_emits_contents(tmp_path):
     activity = AntigravityActivity(tmp_path)
     native = {"type": "CORTEX_STEP_TYPE_VIEW_FILE", "status": "CORTEX_STEP_STATUS_DONE",

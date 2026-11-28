@@ -186,8 +186,18 @@ class CodexActivitySteps:
             isinstance(exit_code, int) and exit_code != 0
         )
         step = self._step(item, step_id, "failed" if failed else "completed")
+        return self._complete_step(step, item.get("durationMs"))
+
+    def complete_observed(self, item_id: str) -> dict[str, Any] | None:
+        """End a published activity using the redacted step already shown."""
+        step = self._active.get(_step_id(item_id))
+        if step is None:
+            return None
+        return self._complete_step({**step, "state": "completed"})
+
+    def _complete_step(self, step: dict[str, Any], duration: Any = None) -> dict[str, Any]:
+        step_id = step["id"]
         started = self._started.pop(step_id, None)
-        duration = item.get("durationMs")
         if isinstance(duration, int) and duration >= 0:
             step["duration_ms"] = duration
         elif started is not None:

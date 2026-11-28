@@ -5232,6 +5232,71 @@ theorem antigravity_late_running_snapshot_cannot_reopen_canceled_action
     antigravityCodeActionCanProject (antigravityObserveActionCancellation false observed owner available openRow).1 =
       false := rfl
 
+/- A row holds only redacted presentation fields for one native command or
+   file observation. Cancellation keeps that row and ignores its payload. -/
+structure AntigravityNativeIoRow where
+  id : Nat
+  verb : String
+  title : String
+
+inductive AntigravityNativeIoActivity where
+  | unseen
+  | running (published : AntigravityNativeIoRow)
+  | terminal
+
+inductive AntigravityNativeIoObservation where
+  | active (published : AntigravityNativeIoRow)
+  | canceled (late : Option AntigravityNativeIoRow)
+  | done (published : AntigravityNativeIoRow)
+  | failed (published : AntigravityNativeIoRow)
+
+inductive AntigravityNativeIoEvent where
+  | started (row : AntigravityNativeIoRow)
+  | ended (row : AntigravityNativeIoRow)
+  | failed (row : AntigravityNativeIoRow)
+
+def antigravityNativeIoActivityStep :
+    AntigravityNativeIoActivity → AntigravityNativeIoObservation →
+      AntigravityNativeIoActivity × List AntigravityNativeIoEvent
+  | .terminal, _ => (.terminal, [])
+  | .unseen, .canceled _ => (.terminal, [])
+  | .running published, .canceled _ => (.terminal, [.ended published])
+  | .unseen, .active row => (.running row, [.started row])
+  | .running published, .active _ => (.running published, [])
+  | .unseen, .done row => (.terminal, [.started row, .ended row])
+  | .running _, .done row => (.terminal, [.ended row])
+  | .unseen, .failed row => (.terminal, [.started row, .failed row])
+  | .running _, .failed row => (.terminal, [.failed row])
+
+theorem antigravity_unseen_canceled_io_has_no_phantom_row (late : Option AntigravityNativeIoRow) :
+    antigravityNativeIoActivityStep .unseen (.canceled late) = (.terminal, []) := rfl
+
+theorem antigravity_io_cancel_without_body_ends_published_row (row : AntigravityNativeIoRow) :
+    antigravityNativeIoActivityStep (.running row) (.canceled none) = (.terminal, [.ended row]) := rfl
+
+theorem antigravity_io_cancel_preserves_redacted_projection (row late : AntigravityNativeIoRow) :
+    antigravityNativeIoActivityStep (.running row) (.canceled (some late)) = (.terminal, [.ended row]) := rfl
+
+theorem antigravity_io_cancel_replay_emits_no_duplicate (row : AntigravityNativeIoRow)
+    (late replay : Option AntigravityNativeIoRow) :
+    antigravityNativeIoActivityStep (antigravityNativeIoActivityStep (.running row) (.canceled late)).1
+      (.canceled replay) = (.terminal, []) := rfl
+
+theorem antigravity_active_replay_cannot_open_canceled_io (row : AntigravityNativeIoRow)
+    (late : Option AntigravityNativeIoRow) :
+    antigravityNativeIoActivityStep (antigravityNativeIoActivityStep .unseen (.canceled late)).1
+      (.active row) = (.terminal, []) := rfl
+
+theorem antigravity_done_replay_cannot_replace_canceled_io (published done : AntigravityNativeIoRow) :
+    antigravityNativeIoActivityStep (antigravityNativeIoActivityStep (.running published) (.canceled none)).1
+      (.done done) = (.terminal, []) := rfl
+
+theorem antigravity_normal_io_done_ends_observed_row (published done : AntigravityNativeIoRow) :
+    antigravityNativeIoActivityStep (.running published) (.done done) = (.terminal, [.ended done]) := rfl
+
+theorem antigravity_normal_io_error_reports_failed_row (published failed : AntigravityNativeIoRow) :
+    antigravityNativeIoActivityStep (.running published) (.failed failed) = (.terminal, [.failed failed]) := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5933,5 +5998,14 @@ theorem antigravity_late_running_snapshot_cannot_reopen_canceled_action
 #print axioms antigravity_cancel_after_completion_has_no_second_event
 #print axioms antigravity_repeated_action_cancel_has_no_second_event
 #print axioms antigravity_late_running_snapshot_cannot_reopen_canceled_action
+
+#print axioms antigravity_unseen_canceled_io_has_no_phantom_row
+#print axioms antigravity_io_cancel_without_body_ends_published_row
+#print axioms antigravity_io_cancel_preserves_redacted_projection
+#print axioms antigravity_io_cancel_replay_emits_no_duplicate
+#print axioms antigravity_active_replay_cannot_open_canceled_io
+#print axioms antigravity_done_replay_cannot_replace_canceled_io
+#print axioms antigravity_normal_io_done_ends_observed_row
+#print axioms antigravity_normal_io_error_reports_failed_row
 
 end StewardPrSignalPagination

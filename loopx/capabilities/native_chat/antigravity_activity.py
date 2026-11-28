@@ -212,35 +212,38 @@ class AntigravityActivity:
             if status in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}:
                 final_status = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
                 finish({**item, "status": final_status})
-        elif kind == "CORTEX_STEP_TYPE_VIEW_FILE":
-            view = native.get("viewFile")
-            if not isinstance(view, dict):
+        elif kind in {"CORTEX_STEP_TYPE_VIEW_FILE", "CORTEX_STEP_TYPE_RUN_COMMAND"}:
+            is_view = kind == "CORTEX_STEP_TYPE_VIEW_FILE"
+            item_id = f"agy_{'read' if is_view else 'cmd'}_{index}"
+            if item_id in self.completed:
                 return events
-            uri = view.get("absolutePathUri")
-            name = unquote(uri[7:]) if isinstance(uri, str) and uri.startswith("file:///") else "[local-path]"
-            item = {"id": f"agy_read_{index}", "type": "commandExecution", "command": "",
-                    "commandActions": [{"type": "read", "name": name}]}
-            start(item)
-            if status in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}:
-                item["status"] = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
-                finish(item)
-        elif kind == "CORTEX_STEP_TYPE_RUN_COMMAND":
-            command = native.get("runCommand")
-            if not isinstance(command, dict):
+            if status == "CORTEX_STEP_STATUS_CANCELED":
+                self.completed.add(item_id)
+                emit("item/completed", self.steps.complete_observed(item_id))
                 return events
-            item = {"id": f"agy_cmd_{index}", "type": "commandExecution",
-                    "command": command.get("commandLine") or command.get("command") or "command"}
+
+            body = native.get("viewFile" if is_view else "runCommand")
+            if not isinstance(body, dict):
+                return events
+            if is_view:
+                uri = body.get("absolutePathUri")
+                name = unquote(uri[7:]) if isinstance(uri, str) and uri.startswith("file:///") else "[local-path]"
+                item = {"id": item_id, "type": "commandExecution", "command": "",
+                        "commandActions": [{"type": "read", "name": name}]}
+            else:
+                item = {"id": item_id, "type": "commandExecution",
+                        "command": body.get("commandLine") or body.get("command") or "command"}
             start(item)
-            output = command.get("combinedOutput")
-            if isinstance(output, str) and output and item["id"] not in self.completed:
+            output = body.get("combinedOutput") if not is_view else None
+            if isinstance(output, str) and output:
                 digest = hashlib.sha256(output.encode()).hexdigest()
-                if self.output_digests.get(item["id"]) != digest:
-                    self.output_digests[item["id"]] = digest
+                if self.output_digests.get(item_id) != digest:
+                    self.output_digests[item_id] = digest
                     # Only the observation travels, never stdout/stderr.
                     emit("item/commandExecution/outputDelta", self.steps.activity_delta(
-                        item["id"], "observed", kind="command"))
+                        item_id, "observed", kind="command"))
             if status in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}:
-                exit_code = command.get("exitCode")
+                exit_code = body.get("exitCode") if not is_view else None
                 if type(exit_code) is int:
                     item["exitCode"] = exit_code
                 item["status"] = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
