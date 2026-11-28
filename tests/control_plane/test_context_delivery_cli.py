@@ -4,8 +4,10 @@ These tests qualify the CLI and RPC, not native Host retention observation.
 """
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,15 +18,68 @@ import sys
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
 from loopx.control_plane.quota.turn_envelope import (
     build_turn_envelope, prepare_context_delivery, restore_context_delivery,
 )
+from loopx.entrypoint import main as loopx_cli_main
 from test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, TODO_ID,
-    _heartbeat_receipt_count, _run_cli, _spend_run_count, _write_fixture,
+    AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID,
+    _heartbeat_receipt_count, _spend_run_count, _write_fixture,
 )
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = REPO_ROOT,
+    raw_guard: bool = True,
+) -> tuple[int, dict]:
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry", str(registry_path),
+        "--runtime-root", str(runtime),
+        "--format", "json",
+        *args,
+    ]
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(cwd)
+        with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = int(loopx_cli_main(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.chdir(previous_cwd)
+    raw = stdout_buf.getvalue().strip()
+    assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
+    return code, json.loads(raw)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("context-delivery-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
 
 
 def _native_reader_args(command):
@@ -37,7 +92,6 @@ def _native_reader_args(command):
 
 
 def test_relocated_current_source_overlay_crosses_the_real_typed_codec(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     scope = dict(goal_id="fixture", agent_id="reader", session_id="native", context_epoch="epoch")
     acceptance = {"outcome_requirements": {"revision": 1, "outcomes": [{"id": "outcome",
         "requirements": [{"id": f"r{i}", "description": "Preserve exact evidence and the original stop. " * 8,
@@ -75,7 +129,6 @@ def test_relocated_current_source_overlay_crosses_the_real_typed_codec(tmp_path,
 def test_reader_rejects_budget_too_small_for_reader_program_metadata(
     tmp_path, monkeypatch, body,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     capture = tmp_path / "original.json"
     raw = (json.dumps({"requirements": body}, ensure_ascii=False) + "\n").encode()
@@ -104,7 +157,6 @@ def test_reader_rejects_budget_too_small_for_reader_program_metadata(
 @pytest.mark.parametrize("body", ["plain text " * 900, '汉🙂"\\\t\n' * 700])
 @pytest.mark.parametrize("limit", [4096, 7000])
 def test_reader_bounds_actual_json_stdout_and_preserves_every_byte(tmp_path, monkeypatch, body, limit):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     capture = tmp_path / "original.json"
     raw = (json.dumps({"requirements": body}, ensure_ascii=False) + "\n").encode()
@@ -204,7 +256,6 @@ def test_bounded_continuation_rechecks_original_capture_and_utf8_cursor(tmp_path
     (["--codex-app", "--context-delivery", "on"], -1, "must be positive"),
 ])
 def test_page_output_budget_rejects_guard_use_without_admission(tmp_path, monkeypatch, extra, limit, reason):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     code, result = _run_cli(registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID,
         "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", "invalid-page-budget-guard",
@@ -217,7 +268,6 @@ def test_page_output_budget_rejects_guard_use_without_admission(tmp_path, monkey
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("profile", ["codex_app", "generic_cli"])
 def test_resumed_task_keeps_its_condition_without_expanding_diagnostic_siblings(tmp_path, monkeypatch, provider, profile):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, required_capability="shell")
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     template = read_fixture_todos(state)[0]
@@ -266,7 +316,6 @@ def test_resumed_task_keeps_its_condition_without_expanding_diagnostic_siblings(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("profile", ["codex_app", "generic_cli"])
 def test_cli_capture_exact_delta_and_same_capture_recovery(tmp_path: Path, monkeypatch, provider, profile):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     body = "Preserve every source row and cancellation condition. " * 500
@@ -357,7 +406,6 @@ def test_real_cli_host_rendezvous_sends_delta_and_keeps_same_capture_full(tmp_pa
     from concurrent.futures import ThreadPoolExecutor
     from test_quota_settlement_cli import _heartbeat_receipt_count
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     body = "Retain full task evidence and permission boundaries. " * 800 + "Stop before publication."
@@ -500,7 +548,6 @@ def test_c1_work_opening_carries_current_inputs_or_preserves_the_reader(tmp_path
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
     from test_quota_settlement_cli import _initialize_fixture_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     if case == "large_todo":
         source = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
@@ -558,7 +605,6 @@ def test_native_context_cli_without_retention_exposes_files_and_preserves_receip
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
     from test_quota_settlement_cli import _heartbeat_receipt_count
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("CODEX_THREAD_ID", "native-session")
     monkeypatch.delenv("CODEX_ROLLOUT_TRACE_ROOT", raising=False)
     project, runtime, registry = _write_fixture(tmp_path)
@@ -630,7 +676,6 @@ def test_native_fresh_work_turn_reads_current_full_without_old_recovery(tmp_path
     from loopx.cli_commands.quota_capture import read_context_capture
     from loopx.control_plane.turn_driver import codex_context as context
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("CODEX_THREAD_ID", "native-fresh-session")
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
@@ -767,7 +812,6 @@ def test_native_projection_never_layers_host_projection(tmp_path, monkeypatch, n
 
 
 def test_explicit_off_returns_inline_guard_without_native_transport(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     initialize_canonical_authority(runtime, GOAL_ID,
@@ -932,7 +976,6 @@ def test_default_json_reader_and_generated_recovery_use_large_pages(tmp_path):
     1e-7, 1e-6, 0.1, 1.0000000000000002, 5e-324, -5e-324,
     sys.float_info.min, sys.float_info.max])
 def test_context_codec_keeps_original_numbers_through_full_delta_and_recovery(tmp_path, monkeypatch, number):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     scope = dict(goal_id="fixture", agent_id="reader", session_id="native", context_epoch="epoch")
     original = {"registry": {"body": "Preserve original evidence. " * 600, "measurement": number},
         "current_control": {"measurement": number, "state": "original"}}
@@ -953,7 +996,6 @@ def test_context_codec_keeps_original_numbers_through_full_delta_and_recovery(tm
 
 @pytest.mark.parametrize("before,after", [(1, 1.0), (0, -0.0), (2**60, 2**60 + 1)])
 def test_context_codec_rejects_numeric_delta_collisions(tmp_path, monkeypatch, before, after):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     scope = dict(goal_id="fixture", agent_id="reader", session_id="native", context_epoch="epoch")
     original = {"registry": {"body": "Keep numeric evidence distinct. " * 600, "measurement": before}}
     current = deepcopy(original)
@@ -980,7 +1022,6 @@ def test_context_codec_rejects_numeric_delta_collisions(tmp_path, monkeypatch, b
 
 @pytest.mark.parametrize("continuity", ["native_hook_assumption", "captured_file"])
 def test_context_numeric_source_reordering_and_grouped_literals(tmp_path, monkeypatch, continuity):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     scope = dict(goal_id="fixture", agent_id="reader", session_id="native", context_epoch="epoch")
     body = "Keep source numbers, original ordering and metadata. " * 400
     original = {"registry": {"body": body, "observations": [1.0, -0.0, 2**60 + 1]},
@@ -1016,7 +1057,6 @@ def test_fractional_observations_keep_complete_codec_cost_proportional(tmp_path,
     """Count both sides of the real RPC, including full and recovery paths."""
     from loopx.control_plane.quota import turn_envelope
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     original_rpc = turn_envelope.effect_runtime_projection_result
     costs = []
 

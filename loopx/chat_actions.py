@@ -13,6 +13,7 @@ from .agent_registry import (
     agent_profile_for_goal,
     registered_agent_ids_for_goal,
 )
+from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.projects.identity import GoalCreationConflictError
 from .control_plane.coordination.new_goal_storage_transport import initialize_goal_storage_target
 from .chat import build_todo_review_preview
@@ -1268,6 +1269,10 @@ class ChatActionService(
         )
 
     def preview(self, request: Mapping[str, object]) -> dict[str, object]:
+        with effect_runtime_request_scope():
+            return self._preview_scoped(request)
+
+    def _preview_scoped(self, request: Mapping[str, object]) -> dict[str, object]:
         unknown = set(request) - {
             "action_kind",
             "summary",
@@ -1556,8 +1561,9 @@ class ChatActionService(
 
     def apply(self, proposal_id: str, *, steward_context: dict[str, object] | None = None,
               steward_confirmed_at: str | None = None) -> dict[str, object]:
-        result = self._apply_owner_action(proposal_id, steward_context=steward_context,
-            steward_confirmed_at=steward_confirmed_at)
+        with effect_runtime_request_scope():
+            result = self._apply_owner_action(proposal_id, steward_context=steward_context,
+                steward_confirmed_at=steward_confirmed_at)
         # A committed action changes current facts. Existing queue readers may
         # reobserve their retained requests; this content-free hint performs no
         # transport, Task admission, permission change or new submission.

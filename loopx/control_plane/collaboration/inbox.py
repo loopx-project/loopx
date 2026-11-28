@@ -215,12 +215,15 @@ def pending(
     operation_cursor: str | None = None, request_id: str | None = None,
     scope: CollaborationGoalScope | None = None,
 ) -> dict:
-    snapshot = read_inbox_transaction(runtime_root, {
-        "operation": "pending", "goal_id": goal_id, "agent_id": agent_id,
-        "cursor": cursor, "operation_cursor": operation_cursor, "request_id": request_id,
-    }, scope=scope)
-    snapshot.update(goal_id=goal_id, agent_id=agent_id)
-    return _pending_result(runtime_root, snapshot, scope, operation_cursor)
+    from ..effect_runtime import effect_runtime_request_scope
+
+    with effect_runtime_request_scope():
+        snapshot = read_inbox_transaction(runtime_root, {
+            "operation": "pending", "goal_id": goal_id, "agent_id": agent_id,
+            "cursor": cursor, "operation_cursor": operation_cursor, "request_id": request_id,
+        }, scope=scope)
+        snapshot.update(goal_id=goal_id, agent_id=agent_id)
+        return _pending_result(runtime_root, snapshot, scope, operation_cursor)
 
 
 def _pending_result(root, snapshot, scope, operation_cursor):
@@ -261,6 +264,38 @@ def controlled_request_readback(root: Path, row: dict[str, Any]) -> dict[str, An
 
 
 def acknowledge(
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    request_id: str,
+    decision: str,
+    reason: str,
+    *,
+    registry: Path | None = None,
+    caller_goal_ref: dict[str, str] | None = None,
+    scope: CollaborationGoalScope | None = None,
+    request_revision: int | None = None,
+    request_revision_digest: str | None = None,
+) -> dict:
+    from ..effect_runtime import effect_runtime_request_scope
+
+    with effect_runtime_request_scope():
+        return _acknowledge_scoped(
+            runtime_root,
+            goal_id,
+            agent_id,
+            request_id,
+            decision,
+            reason,
+            registry=registry,
+            caller_goal_ref=caller_goal_ref,
+            scope=scope,
+            request_revision=request_revision,
+            request_revision_digest=request_revision_digest,
+        )
+
+
+def _acknowledge_scoped(
     runtime_root: Path,
     goal_id: str,
     agent_id: str,
@@ -457,6 +492,36 @@ def record_result(
     remaining_work: dict[str, str] | None = None,
 ):
     """Persist a receiver conclusion; the transport adapter validates its audience."""
+    from ..effect_runtime import effect_runtime_request_scope
+
+    with effect_runtime_request_scope():
+        return _record_result_scoped(
+            root,
+            row,
+            phase,
+            text,
+            scope=scope,
+            route=route,
+            update_id=update_id,
+            attachments=attachments,
+            request_revision=request_revision,
+            remaining_work=remaining_work,
+        )
+
+
+def _record_result_scoped(
+    root,
+    row,
+    phase,
+    text,
+    *,
+    scope: CollaborationGoalScope | None = None,
+    route: dict[str, Any] | None = None,
+    update_id: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
+    request_revision: int | None = None,
+    remaining_work: dict[str, str] | None = None,
+):
     request_id = row["request_id"]
     if scope is not None:
         from .goal_instance_scope import decide_collaboration_lifecycle
