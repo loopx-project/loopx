@@ -771,7 +771,14 @@ class AntigravityAdapter:
                             {"stepOffset": offset, "startIndex": offset, "endIndex": end},
                             final_read_deadline,
                         )
-                        return None if steps_resp is None else steps_resp.get("steps", _MISSING_STEPS)
+                        if steps_resp is None:
+                            return None
+                        if not _trajectory_identity_matches(steps_resp, target_cascade_id):
+                            raise CodexChatAgentError(
+                                "Antigravity returned a step page with an incompatible conversation identity.",
+                                gate=None, error_code="antigravity_transport_error",
+                            )
+                        return steps_resp.get("steps", _MISSING_STEPS)
 
                     try:
                         loaded = _read_trajectory_steps(

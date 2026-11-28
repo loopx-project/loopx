@@ -240,6 +240,13 @@ def language_server(monkeypatch):
                             response["steps"][-2]["userInput"] = {"userResponse": native["text"]}
                         elif fault == "extra-input":
                             response["steps"][-2]["userInput"]["items"].append({"text": "Different input"})
+                if state.get("step_page_fields") is not None:
+                    offset = body["startIndex"]
+                    response["steps"] = [
+                        step for step in response["steps"]
+                        if step["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] == offset
+                    ]
+                    response.update(state["step_page_fields"].get(offset, {}))
                 if state.get("native_indices"):
                     for offset, step in enumerate(response["steps"]):
                         step["metadata"] = {"sourceTrajectoryStepInfo": {"stepIndex": offset}}
@@ -3576,3 +3583,50 @@ def test_antigravity_polled_trajectory_checks_target_identity(tmp_path, language
     calls.extend(["CancelCascadeInvocation", "GetCascadeTrajectory"])
     assert [method for method, _ in language_server["calls"]] == calls
     assert language_server["cancelled"].is_set()
+
+
+@pytest.mark.parametrize(
+    ("fields_by_offset", "rejected_offset"),
+    [
+        pytest.param({0: {"cascadeId": "synthetic-cascade"},
+                      1: {"trajectory": {"cascadeId": "synthetic-cascade"}}}, None, id="matching-pages"),
+        pytest.param({}, None, id="legacy-pages"),
+        pytest.param({0: {"cascadeId": "synthetic-other"}}, 0, id="foreign-top-level"),
+        pytest.param({0: {"trajectory": {"cascadeId": "synthetic-other"}}}, 0, id="foreign-nested"),
+        pytest.param({0: {"cascadeId": None}}, 0, id="null-top-level"),
+        pytest.param({0: {"trajectory": {"cascadeId": None}}}, 0, id="null-nested"),
+        pytest.param({0: {"trajectory": None}}, 0, id="malformed-trajectory"),
+        pytest.param({0: {"cascadeId": "synthetic-cascade"},
+                      1: {"cascadeId": "synthetic-other"}}, 1, id="foreign-later-page"),
+    ],
+)
+def test_antigravity_step_pages_require_compatible_identity(tmp_path, language_server, fields_by_offset, rejected_offset):
+    from loopx.chat_agent import CodexChatAgentError
+
+    adapter = adapter_for(tmp_path, hard_timeout_sec=2)
+    language_server["step_page_fields"] = fields_by_offset
+    language_server["calls"].clear()
+    events = []
+
+    def sink(kind, _data):
+        events.append(kind)
+
+    if rejected_offset is None:
+        result = adapter.start_turn("synthetic turn", sink)
+        assert result["message"] == "Argon answer 1"
+        assert events[-1] == "answer.final"
+        assert not language_server["cancelled"].is_set()
+        expected_offsets = [0, 1]
+    else:
+        with pytest.raises(CodexChatAgentError) as failure:
+            adapter.start_turn("synthetic turn", sink)
+        assert failure.value.error_code == "antigravity_transport_error"
+        assert events == ["turn.started"]
+        assert language_server["cancelled"].is_set()
+        methods = [method for method, _ in language_server["calls"]]
+        assert methods[-2:] == ["CancelCascadeInvocation", "GetCascadeTrajectory"]
+        expected_offsets = list(range(rejected_offset + 1))
+
+    pages = [body for method, body in language_server["calls"] if method == "GetCascadeTrajectorySteps"]
+    assert [page["stepOffset"] for page in pages] == expected_offsets
+    assert {page["cascadeId"] for page in pages} == {"synthetic-cascade"}

@@ -3742,6 +3742,78 @@ theorem antigravity_scoped_poll_observation_preserves_checked_count (target : St
   apply antigravity_poll_observation_requires_checked_count declared .missing count
   simpa [antigravityScopedPollCount, matched] using observed
 
+/- An active-turn read hands the caller a batch only after validating every
+   page. This models reply identity and transport retry. Existing coverage
+   checks still govern the decoded step indices. -/
+inductive AntigravityStepPageOutcome where
+  | accept
+  | retry
+  | rejectAndCancel
+
+def antigravityStepPageBatch (target : String) :
+    List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity)) → AntigravityStepPageOutcome
+  | [] => .accept
+  | none :: _ => .retry
+  | some (top, nested) :: rest =>
+    if antigravityTrajectoryIdentityMatches target top nested then
+      antigravityStepPageBatch target rest
+    else .rejectAndCancel
+
+theorem antigravity_foreign_top_level_step_page_cancels (target foreign : String)
+    (different : foreign ≠ target) (nested : AntigravityCancelIdentity) :
+    antigravityStepPageBatch target [some (.declared foreign, nested)] = .rejectAndCancel := by
+  simp [antigravityStepPageBatch, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_foreign_nested_step_page_cancels (target foreign : String)
+    (different : foreign ≠ target) (top : AntigravityCancelIdentity) :
+    antigravityStepPageBatch target [some (top, .declared foreign)] = .rejectAndCancel := by
+  simp [antigravityStepPageBatch, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_malformed_step_page_cancels (target : String)
+    (otherIdentity : AntigravityCancelIdentity) :
+    antigravityStepPageBatch target [some (.malformed, otherIdentity)] = .rejectAndCancel ∧
+    antigravityStepPageBatch target [some (otherIdentity, .malformed)] = .rejectAndCancel := by
+  simp [antigravityStepPageBatch, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
+
+theorem antigravity_matching_step_pages_are_accepted (target : String) :
+    antigravityStepPageBatch target [some (.declared target, .omitted), some (.omitted, .declared target)] = .accept := by
+  simp [antigravityStepPageBatch, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
+
+theorem antigravity_legacy_step_pages_are_accepted (target : String) :
+    antigravityStepPageBatch target [some (.omitted, .omitted), some (.omitted, .omitted)] = .accept := rfl
+
+theorem antigravity_late_foreign_step_page_discards_partial_read (target foreign : String)
+    (different : foreign ≠ target) :
+    antigravityStepPageBatch target [some (.declared target, .omitted), some (.declared foreign, .omitted)] =
+      .rejectAndCancel := by
+  simp [antigravityStepPageBatch, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_late_transient_step_page_retries (target : String) :
+    antigravityStepPageBatch target [some (.declared target, .omitted), none] = .retry := by
+  simp [antigravityStepPageBatch, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
+
+theorem antigravity_step_batch_acceptance_requires_all_page_identities (target : String)
+    (pages : List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity)))
+    (accepted : antigravityStepPageBatch target pages = .accept) :
+    ∀ page ∈ pages, ∃ top nested,
+      page = some (top, nested) ∧ antigravityTrajectoryIdentityMatches target top nested = true := by
+  induction pages with
+  | nil => simp
+  | cons first rest ih =>
+    cases first with
+    | none => simp [antigravityStepPageBatch] at accepted
+    | some identities =>
+      obtain ⟨top, nested⟩ := identities
+      cases matched : antigravityTrajectoryIdentityMatches target top nested with
+      | false => simp [antigravityStepPageBatch, matched] at accepted
+      | true =>
+        have tailAccepted : antigravityStepPageBatch target rest = .accept := by
+          simpa [antigravityStepPageBatch, matched] using accepted
+        intro page member
+        rcases List.mem_cons.mp member with firstPage | laterPage
+        · exact ⟨top, nested, firstPage, matched⟩
+        · exact ih tailAccepted page laterPage
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4210,5 +4282,13 @@ theorem antigravity_scoped_poll_observation_preserves_checked_count (target : St
 #print axioms antigravity_matching_poll_identity_still_checks_count
 #print axioms antigravity_poll_observation_requires_matching_identity
 #print axioms antigravity_scoped_poll_observation_preserves_checked_count
+#print axioms antigravity_foreign_top_level_step_page_cancels
+#print axioms antigravity_foreign_nested_step_page_cancels
+#print axioms antigravity_malformed_step_page_cancels
+#print axioms antigravity_matching_step_pages_are_accepted
+#print axioms antigravity_legacy_step_pages_are_accepted
+#print axioms antigravity_late_foreign_step_page_discards_partial_read
+#print axioms antigravity_late_transient_step_page_retries
+#print axioms antigravity_step_batch_acceptance_requires_all_page_identities
 
 end StewardPrSignalPagination
