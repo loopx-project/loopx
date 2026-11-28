@@ -65,6 +65,7 @@ from .antigravity_discovery import (
     _local_url as _local_url,
     _rpc_post as _rpc_post,
     _subdict,
+    _trajectory_is_idle_for,
     resolve_antigravity_model_placeholder,
 )
 
@@ -887,14 +888,7 @@ class AntigravityAdapter:
                     trajectory = self._post(
                         "GetCascadeTrajectory", {"cascadeId": target_cascade_id}, timeout=2.0,
                     )
-                    # Legacy replies to the scoped request can omit identity.
-                    details = trajectory.get("trajectory", {})
-                    if (
-                        trajectory.get("status") == "CASCADE_RUN_STATUS_IDLE"
-                        and trajectory.get("cascadeId", target_cascade_id) == target_cascade_id
-                        and _is_dict(details)
-                        and details.get("cascadeId", target_cascade_id) == target_cascade_id
-                    ):
+                    if _trajectory_is_idle_for(trajectory, target_cascade_id):
                         break
                     if time.monotonic() >= deadline:
                         raise CodexChatAgentError(

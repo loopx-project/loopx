@@ -325,6 +325,17 @@ def _cascade_summary_entry(resp: object, cascade_id: str) -> JsonDict | None:
     return entry if _is_dict(entry) else None
 
 
+def _trajectory_is_idle_for(response: JsonMap, cascade_id: str) -> bool:
+    # Legacy replies to a cascade-scoped request may omit identity.
+    details = response.get("trajectory", {})
+    return (
+        response.get("status") == "CASCADE_RUN_STATUS_IDLE"
+        and response.get("cascadeId", cascade_id) == cascade_id
+        and _is_dict(details)
+        and details.get("cascadeId", cascade_id) == cascade_id
+    )
+
+
 def probe_cascade_idle(
     url: str,
     csrf_token: str,
@@ -352,7 +363,7 @@ def probe_cascade_idle(
         )
     except CodexChatAgentError:
         return False
-    return _is_dict(traj) and traj.get("status") == "CASCADE_RUN_STATUS_IDLE"
+    return _is_dict(traj) and _trajectory_is_idle_for(traj, cascade_id)
 
 
 def _default_run_command(cmd: list[str], *, timeout: float) -> str:

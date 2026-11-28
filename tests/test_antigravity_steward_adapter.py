@@ -3103,6 +3103,47 @@ def test_probe_cascade_idle_uses_summary_and_falls_back_on_rpc_error(monkeypatch
     assert seen_methods == [("GetAllCascadeTrajectories", 2.5), ("GetCascadeTrajectory", 5.0)]
 
 
+@pytest.mark.parametrize(
+    ("identity_fields", "missing_summary_entry", "idle"),
+    [
+        pytest.param({"trajectory": {"cascadeId": "synthetic-target"}}, False, True, id="matching-nested"),
+        pytest.param({"cascadeId": "synthetic-target"}, False, True, id="matching-top-level"),
+        pytest.param({}, False, True, id="legacy-status-only"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, False, id="foreign-nested"),
+        pytest.param(
+            {"cascadeId": "synthetic-other", "trajectory": {"cascadeId": "synthetic-target"}},
+            False,
+            False,
+            id="foreign-top-level",
+        ),
+        pytest.param({"trajectory": None}, False, False, id="malformed-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": None}}, False, False, id="null-declared-id"),
+        pytest.param({"cascadeId": "synthetic-other"}, True, False, id="missing-summary-entry"),
+    ],
+)
+def test_antigravity_idle_probe_checks_trajectory_fallback_identity(
+    language_server, identity_fields, missing_summary_entry, idle,
+):
+    from loopx.capabilities.native_chat.antigravity_adapter import probe_cascade_idle
+
+    target = "synthetic-target"
+    summary_response = (
+        (200, b'{"trajectorySummaries":{"synthetic-other":{"status":"CASCADE_RUN_STATUS_IDLE"}}}')
+        if missing_summary_entry else (503, b"{}")
+    )
+    trajectory = {"status": "CASCADE_RUN_STATUS_IDLE", **identity_fields}
+    language_server["raw_rpc_responses"] = {
+        "GetAllCascadeTrajectories": summary_response,
+        "GetCascadeTrajectory": (200, json.dumps(trajectory).encode()),
+    }
+
+    assert probe_cascade_idle(language_server["url"], "synthetic-csrf-token", target) is idle
+    assert language_server["calls"] == [
+        ("GetAllCascadeTrajectories", {}),
+        ("GetCascadeTrajectory", {"cascadeId": target}),
+    ]
+
+
 def test_antigravity_start_rolls_over_via_summary_when_trajectory_read_times_out(tmp_path, monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
     from loopx.chat_agent import CodexChatAgentError

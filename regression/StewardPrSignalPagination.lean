@@ -3417,7 +3417,7 @@ def antigravityCancelIdentityAllows (target : String) : AntigravityCancelIdentit
   | .declared seen => seen == target
   | .malformed => false
 
-def antigravityCancelAcknowledged (idle : Bool) (target : String)
+def antigravityScopedTrajectoryIdle (idle : Bool) (target : String)
     (top nested : AntigravityCancelIdentity) : Bool :=
   idle && antigravityCancelIdentityAllows target top && antigravityCancelIdentityAllows target nested
 
@@ -3428,35 +3428,88 @@ theorem antigravity_cancel_identity_acceptance_iff (target : String) (identity :
 
 theorem antigravity_cancel_ack_requires_idle_and_consistent_identity (idle : Bool) (target : String)
     (top nested : AntigravityCancelIdentity) :
-    antigravityCancelAcknowledged idle target top nested = true ↔
+    antigravityScopedTrajectoryIdle idle target top nested = true ↔
       idle = true ∧ (top = .omitted ∨ top = .declared target) ∧
         (nested = .omitted ∨ nested = .declared target) := by
-  simp [antigravityCancelAcknowledged, antigravity_cancel_identity_acceptance_iff, and_assoc]
+  simp [antigravityScopedTrajectoryIdle, antigravity_cancel_identity_acceptance_iff, and_assoc]
 
 theorem antigravity_matching_idle_identity_confirms_cancel (target : String) :
-    antigravityCancelAcknowledged true target (.declared target) (.declared target) = true := by
-  simp [antigravityCancelAcknowledged, antigravityCancelIdentityAllows]
+    antigravityScopedTrajectoryIdle true target (.declared target) (.declared target) = true := by
+  simp [antigravityScopedTrajectoryIdle, antigravityCancelIdentityAllows]
 
 theorem antigravity_status_only_idle_reply_can_confirm_cancel (target : String) :
-    antigravityCancelAcknowledged true target .omitted .omitted = true := rfl
+    antigravityScopedTrajectoryIdle true target .omitted .omitted = true := rfl
 
 theorem antigravity_active_status_never_confirms_cancel (target : String) (top nested : AntigravityCancelIdentity) :
-    antigravityCancelAcknowledged false target top nested = false := rfl
+    antigravityScopedTrajectoryIdle false target top nested = false := rfl
 
 theorem antigravity_foreign_top_level_identity_cannot_confirm_cancel (target foreign : String)
     (different : foreign ≠ target) (nested : AntigravityCancelIdentity) :
-    antigravityCancelAcknowledged true target (.declared foreign) nested = false := by
-  simp [antigravityCancelAcknowledged, antigravityCancelIdentityAllows, different]
+    antigravityScopedTrajectoryIdle true target (.declared foreign) nested = false := by
+  simp [antigravityScopedTrajectoryIdle, antigravityCancelIdentityAllows, different]
 
 theorem antigravity_foreign_nested_identity_cannot_confirm_cancel (target foreign : String)
     (different : foreign ≠ target) (top : AntigravityCancelIdentity) :
-    antigravityCancelAcknowledged true target top (.declared foreign) = false := by
-  simp [antigravityCancelAcknowledged, antigravityCancelIdentityAllows, different]
+    antigravityScopedTrajectoryIdle true target top (.declared foreign) = false := by
+  simp [antigravityScopedTrajectoryIdle, antigravityCancelIdentityAllows, different]
 
 theorem antigravity_malformed_trajectory_identity_cannot_confirm_cancel (target : String)
     (top : AntigravityCancelIdentity) :
-    antigravityCancelAcknowledged true target top .malformed = false := by
-  simp [antigravityCancelAcknowledged, antigravityCancelIdentityAllows]
+    antigravityScopedTrajectoryIdle true target top .malformed = false := by
+  simp [antigravityScopedTrajectoryIdle, antigravityCancelIdentityAllows]
+
+/- A keyed summary remains decisive. A trajectory fetched for the target
+   shares the same idle and identity check as cancellation confirmation. -/
+inductive AntigravityIdleProbeFallback where
+  | unavailable
+  | trajectory (idle : Bool) (top nested : AntigravityCancelIdentity)
+
+def antigravityIdleProbe (summaryIdle : Option Bool) (target : String)
+    (fallback : AntigravityIdleProbeFallback) : Bool :=
+  match summaryIdle with
+  | some idle => idle
+  | none =>
+    match fallback with
+    | .unavailable => false
+    | .trajectory idle top nested => antigravityScopedTrajectoryIdle idle target top nested
+
+theorem antigravity_idle_summary_is_decisive (target : String) (fallback : AntigravityIdleProbeFallback) :
+    antigravityIdleProbe (some true) target fallback = true := rfl
+
+theorem antigravity_running_summary_is_decisive (target : String) (fallback : AntigravityIdleProbeFallback) :
+    antigravityIdleProbe (some false) target fallback = false := rfl
+
+theorem antigravity_unavailable_idle_probe_is_not_idle (target : String) :
+    antigravityIdleProbe none target .unavailable = false := rfl
+
+theorem antigravity_status_only_fallback_can_report_idle (target : String) :
+    antigravityIdleProbe none target (.trajectory true .omitted .omitted) = true := rfl
+
+theorem antigravity_matching_trajectory_fallback_can_report_idle (target : String) :
+    antigravityIdleProbe none target (.trajectory true (.declared target) (.declared target)) = true :=
+  antigravity_matching_idle_identity_confirms_cancel target
+
+theorem antigravity_foreign_top_level_fallback_is_not_idle (target foreign : String)
+    (different : foreign ≠ target) (nested : AntigravityCancelIdentity) :
+    antigravityIdleProbe none target (.trajectory true (.declared foreign) nested) = false :=
+  antigravity_foreign_top_level_identity_cannot_confirm_cancel target foreign different nested
+
+theorem antigravity_foreign_nested_fallback_is_not_idle (target foreign : String)
+    (different : foreign ≠ target) (top : AntigravityCancelIdentity) :
+    antigravityIdleProbe none target (.trajectory true top (.declared foreign)) = false :=
+  antigravity_foreign_nested_identity_cannot_confirm_cancel target foreign different top
+
+theorem antigravity_malformed_trajectory_fallback_is_not_idle (target : String)
+    (top : AntigravityCancelIdentity) :
+    antigravityIdleProbe none target (.trajectory true top .malformed) = false :=
+  antigravity_malformed_trajectory_identity_cannot_confirm_cancel target top
+
+theorem antigravity_idle_fallback_requires_status_and_identity (idle : Bool) (target : String)
+    (top nested : AntigravityCancelIdentity) :
+    antigravityIdleProbe none target (.trajectory idle top nested) = true ↔
+      idle = true ∧ (top = .omitted ∨ top = .declared target) ∧
+        (nested = .omitted ∨ nested = .declared target) :=
+  antigravity_cancel_ack_requires_idle_and_consistent_identity idle target top nested
 
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
@@ -3885,5 +3938,14 @@ theorem antigravity_malformed_trajectory_identity_cannot_confirm_cancel (target 
 #print axioms antigravity_foreign_top_level_identity_cannot_confirm_cancel
 #print axioms antigravity_foreign_nested_identity_cannot_confirm_cancel
 #print axioms antigravity_malformed_trajectory_identity_cannot_confirm_cancel
+#print axioms antigravity_idle_summary_is_decisive
+#print axioms antigravity_running_summary_is_decisive
+#print axioms antigravity_unavailable_idle_probe_is_not_idle
+#print axioms antigravity_status_only_fallback_can_report_idle
+#print axioms antigravity_matching_trajectory_fallback_can_report_idle
+#print axioms antigravity_foreign_top_level_fallback_is_not_idle
+#print axioms antigravity_foreign_nested_fallback_is_not_idle
+#print axioms antigravity_malformed_trajectory_fallback_is_not_idle
+#print axioms antigravity_idle_fallback_requires_status_and_identity
 
 end StewardPrSignalPagination
