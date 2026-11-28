@@ -1931,6 +1931,11 @@ def test_codex_cli_prompt_prohibits_absolute_local_paths_and_renders_capability_
     assert "/home/..." in prompt
     assert "/Users/..." in prompt
     assert "/opt/..." in prompt
+    assert "internal/private/loopback/metadata addresses" in prompt
+    assert "raw SSH targets" in prompt
+    assert "file:// URLs" in prompt
+    assert "remote URLs/SSH targets" not in prompt
+    assert "Verified ordinary public URLs required by the task" in prompt
     assert "work_evidence" in prompt
     assert "validation_evidence" in prompt
     assert "workspace-relative paths" in prompt
@@ -1947,5 +1952,7 @@ def test_codex_cli_prompt_prohibits_absolute_local_paths_and_renders_capability_
     generic_prompt = render_prompt(
         extract_turn_authority({**request, "turn_envelope": envelope})
     )
+    assert "Verified ordinary public URLs required by the task" in generic_prompt
+    assert "remote URLs/SSH targets" not in generic_prompt
     assert "Retry remediation: replace /tmp/ paths with workspace-relative paths." in generic_prompt
     assert "_capability_instructions" not in generic_prompt

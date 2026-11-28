@@ -4445,8 +4445,10 @@ def test_retry_failed_validation_injects_remediation_instruction_for_private_wor
         assert "host_result.work_evidence[1] contains a private-looking value" in joined
         assert "/tmp/..." in joined
         assert "Do NOT replay the rejected JSON result verbatim" in joined
+        assert "verified ordinary public URLs required by the task remain allowed" in joined
         codex_prompt = _prompt(request)
         assert "host_result.work_evidence[1] contains a private-looking value" in codex_prompt
+        assert "verified ordinary public URLs required by the task remain allowed" in codex_prompt
         generic_prompt = render_prompt(
             {
                 "primary_action": "Advance one public fixture",
@@ -4454,6 +4456,7 @@ def test_retry_failed_validation_injects_remediation_instruction_for_private_wor
             }
         )
         assert "host_result.work_evidence[1] contains a private-looking value" in generic_prompt
+        assert "verified ordinary public URLs required by the task remain allowed" in generic_prompt
         result["work_evidence"] = [
             "Updated candidate implementation",
             "initial/solution-validated.py preserves candidate",
@@ -4510,3 +4513,73 @@ def test_retry_failed_validation_injects_remediation_instruction_for_private_wor
     assert calls["spend"] == 1
     assert len(seen_requests) == 2
     assert "capability_instructions" not in seen_requests[0]
+
+
+def test_ordinary_public_urls_in_evidence_pass_host_result_contract_and_task_postcondition(
+    tmp_path: Path,
+) -> None:
+    plan = _plan()
+    result = _host_result(plan, kind="validated_completion")
+    result["summary"] = "Published https://github.com/loopx-project/loopx/pull/9572."
+    result["work_evidence"] = [
+        "Updated turn-driver prompt and retry remediation",
+        "https://github.com/loopx-project/loopx/pull/9572",
+    ]
+    result["validation_evidence"] = [
+        "Checked https://docs.python.org/3/library/re.html and pytest passed",
+    ]
+
+    validated = validate_loopx_turn_host_result(
+        plan,
+        result,
+        completion_lifecycle_configured=True,
+    )
+    assert validated["ok"] is True, validated
+    assert validated["result"]["work_evidence"] == result["work_evidence"]
+    assert validated["result"]["validation_evidence"] == result["validation_evidence"]
+
+    calls = {"host": 0, "writeback": 0, "completion": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
+        calls["completion"] += 1
+        return {
+            "ok": True,
+            "appended": True,
+            "completion": {
+                "todo_id": "todo_fixture0001",
+                "continuation": "active_goal",
+            },
+        }
+
+    settled = run_loopx_turn_once(
+        plan,
+        host_runner=lambda _request: result,
+        project=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="fixture-goal",
+        timeout_seconds=5,
+        execute=True,
+        task_validator=_passing_validator,
+        writeback=writeback,
+        completion_writeback=completion_writeback,
+        completion_intent=lambda _result: {
+            "todo_id": "todo_fixture0001",
+            "continuation": "active_goal",
+        },
+        terminal_closeout=lambda _result: {
+            "ok": True,
+            "appended": True,
+            "completion": {
+                "todo_id": "todo_fixture0001",
+                "continuation": "no_followup",
+            },
+        },
+        spend=spend,
+        scheduler=scheduler,
+    )
+    assert settled["ok"] is True
+    assert settled["status"] == "committed"
+    assert settled["result_kind"] == "validated_completion"
+    assert calls["completion"] == 1
+    assert calls["spend"] == 1

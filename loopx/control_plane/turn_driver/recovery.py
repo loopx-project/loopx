@@ -163,10 +163,12 @@ def inject_failed_turn_validation_remediation(
         f"{safe_stage} validation ({safe_reason}). Do NOT replay the rejected JSON "
         "result verbatim. For host_result_contract private-looking-value errors, "
         "replace any /tmp/..., /home/..., /Users/..., or /opt/... local paths, "
-        "remote URLs, or credential-like tokens in summary, recommended_action, "
+        "file:// URLs, internal/private/loopback/metadata addresses, raw SSH "
+        "targets, or credential-like tokens in summary, recommended_action, "
         "next_action, vision_unchanged_reason, work_evidence, and "
         "validation_evidence with workspace-relative paths or logical artifact "
-        "names before returning the corrected JSON result."
+        "names before returning the corrected JSON result (verified ordinary public "
+        "URLs required by the task remain allowed)."
     )
     updated_request["capability_instructions"] = [
         *(updated_request.get("capability_instructions") or ()),
