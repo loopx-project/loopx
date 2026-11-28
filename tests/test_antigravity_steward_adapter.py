@@ -2357,6 +2357,83 @@ def test_antigravity_idle_progress_requires_observable_command_updates(
         assert language_server["cancelled"].is_set()
 
 
+@pytest.mark.parametrize(
+    ("mode", "times_out"),
+    [
+        ("canceled-response", True),
+        ("canceled-nontext-fields", True),
+        ("canceled-answer-before-retry", True),
+        ("active-answer-after-errors", False),
+        ("native-status", False),
+    ],
+)
+def test_antigravity_canceled_planner_answers_preserve_idle_deadline(
+    tmp_path, language_server, monkeypatch, mode, times_out
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def native_step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    def planner(index, status, **answer):
+        return native_step(index, "PLANNER_RESPONSE", status, plannerResponse=answer)
+
+    user = native_step(0, "USER_INPUT", "DONE")
+    retry_history = [
+        user,
+        native_step(1, "ERROR_MESSAGE", "DONE"),
+        planner(2, "DONE", thinking="Synthetic settled retry."),
+        native_step(3, "ERROR_MESSAGE", "DONE"),
+        planner(4, "CANCELED", modifiedResponse="Synthetic stale answer."),
+    ]
+    frames = []
+    for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
+        if mode in {"canceled-answer-before-retry", "active-answer-after-errors"}:
+            prior_steps = retry_history
+            if mode == "active-answer-after-errors":
+                active = planner(5, "GENERATING", response="Synthetic active text.\n" * (index + 1))
+            else:
+                active = planner(5, "GENERATING", thinking=f"Synthetic retry {index}.")
+        else:
+            if mode == "canceled-nontext-fields":
+                canceled = planner(1, "CANCELED", response={"synthetic": index}, modifiedResponse=[index])
+            else:
+                response = f"Synthetic stale text {index}." if mode == "canceled-response" else "Synthetic stale text."
+                canceled = planner(1, "CANCELED", response=response)
+            prior_steps = [user, canceled]
+            status = "RUNNING" if mode == "native-status" and index >= 2 else "GENERATING"
+            active = native_step(2, "RUN_COMMAND", status, runCommand={"commandLine": "synthetic-tool"})
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": [*prior_steps, active]})
+
+    final = planner(len(prior_steps), "DONE", response="Synthetic completed reply",
+                    stopReason="STOP_REASON_STOP_PATTERN")
+    frames.append({"at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [*prior_steps, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    preview = []
+
+    def sink(kind, payload):
+        if kind == "answer.delta" and language_server["now"] < 303.0:
+            preview.append(payload["text"])
+
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic canceled answer observation", event_sink=sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        result = adapter.start_turn("Synthetic canceled answer observation", event_sink=sink)
+        assert result["message"] == "Synthetic completed reply"
+        assert language_server["now"] == 303.0
+    assert language_server["cancelled"].is_set() == times_out
+    assert bool(preview) == (mode == "active-answer-after-errors")
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:

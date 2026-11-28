@@ -4669,6 +4669,59 @@ theorem antigravity_other_progress_advances_time_with_exit_code (old now : Nat)
     (previous : Option Int) (current : AntigravityExitCode) :
     antigravityExitCodeProgressTime old now true previous current = now := rfl
 
+/- Native answer selection occurs before this projection. The cancellation
+   guard applies to any selected field, including malformed JSON. Other
+   progress represents independently observed status or activity changes. -/
+def antigravityPlannerProgressAnswer {α : Type} (canceled : Bool) (answer : Option α) : Option α :=
+  if canceled then none else answer
+
+def antigravityPlannerAnswerProgressTime {α : Type} [BEq α] (old now : Nat)
+    (otherProgress canceled : Bool) (before after : Option α) : Nat :=
+  if otherProgress ||
+      antigravityPlannerProgressAnswer canceled before != antigravityPlannerProgressAnswer canceled after
+  then now else old
+
+def antigravityPlannerReopensErrorFence (canceled : Bool) (answer : Option AntigravityReportAnswerField)
+    (toolPlan : Bool) : Bool :=
+  toolPlan || (antigravityPlannerProgressAnswer canceled answer).any antigravityReportAnswerIsNonblank
+
+def antigravityPlannerAllowedByErrorFence (fenceActive : Bool) (settledRetries : Nat)
+    (canceled : Bool) (answer : Option AntigravityReportAnswerField) (toolPlan : Bool) : Bool :=
+  antigravityPlannerReopensErrorFence canceled answer toolPlan || !fenceActive || settledRetries < 1
+
+theorem antigravity_canceled_progress_answer_is_absent {α : Type} (answer : Option α) :
+    antigravityPlannerProgressAnswer true answer = none := rfl
+
+theorem antigravity_active_progress_answer_preserves_selection {α : Type} (answer : Option α) :
+    antigravityPlannerProgressAnswer false answer = answer := rfl
+
+theorem antigravity_canceled_answer_changes_keep_idle_time {α : Type} [BEq α] (old now : Nat)
+    (before after : Option α) :
+    antigravityPlannerAnswerProgressTime old now false true before after = old := rfl
+
+theorem antigravity_canceled_answer_preserves_other_idle_progress {α : Type} [BEq α] (old now : Nat)
+    (before after : Option α) :
+    antigravityPlannerAnswerProgressTime old now true true before after = now := rfl
+
+theorem antigravity_changed_active_answer_advances_idle_time (old now : Nat)
+    (before after : String) (different : before ≠ after) :
+    antigravityPlannerAnswerProgressTime old now false false (some before) (some after) = now := by
+  simp [antigravityPlannerAnswerProgressTime, antigravityPlannerProgressAnswer, different]
+
+theorem antigravity_canceled_answer_preserves_tool_fence_decision (answer : Option AntigravityReportAnswerField)
+    (toolPlan : Bool) :
+    antigravityPlannerReopensErrorFence true answer toolPlan = toolPlan := by
+  cases toolPlan <;> rfl
+
+theorem antigravity_canceled_answer_cannot_admit_another_fenced_retry
+    (settledRetries : Nat) (alreadySettled : 1 ≤ settledRetries) (answer : Option AntigravityReportAnswerField) :
+    antigravityPlannerAllowedByErrorFence true settledRetries true answer false = false := by
+  simp [antigravityPlannerAllowedByErrorFence, antigravity_canceled_answer_preserves_tool_fence_decision,
+    Nat.not_lt.mpr alreadySettled]
+
+theorem antigravity_active_nonblank_answer_can_leave_error_fence (settledRetries : Nat) :
+    antigravityPlannerAllowedByErrorFence true settledRetries false (some .nonblank) false = true := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5270,5 +5323,14 @@ theorem antigravity_other_progress_advances_time_with_exit_code (old now : Nat)
 #print axioms antigravity_invalid_exit_code_cannot_mask_real_zero
 #print axioms antigravity_exit_code_replay_after_invalid_reply_keeps_idle_time
 #print axioms antigravity_other_progress_advances_time_with_exit_code
+
+#print axioms antigravity_canceled_progress_answer_is_absent
+#print axioms antigravity_active_progress_answer_preserves_selection
+#print axioms antigravity_canceled_answer_changes_keep_idle_time
+#print axioms antigravity_canceled_answer_preserves_other_idle_progress
+#print axioms antigravity_changed_active_answer_advances_idle_time
+#print axioms antigravity_canceled_answer_preserves_tool_fence_decision
+#print axioms antigravity_canceled_answer_cannot_admit_another_fenced_retry
+#print axioms antigravity_active_nonblank_answer_can_leave_error_fence
 
 end StewardPrSignalPagination

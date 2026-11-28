@@ -438,6 +438,9 @@ def _turn_progress_snapshot(
         planner_dict = planner if _is_dict(planner) else {}
         response_text = planner_dict.get("modifiedResponse") or planner_dict.get("response")
         if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            # A canceled answer cannot admit another thinking-only retry.
+            if step_status == "CORTEX_STEP_STATUS_CANCELED":
+                response_text = None
             if (isinstance(response_text, str) and response_text.strip()) or index in tool_plan_steps:
                 error_fence_active, settled_thinking_only_retries = False, 0
             elif error_fence_active:
