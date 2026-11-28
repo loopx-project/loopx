@@ -32,6 +32,7 @@ class AntigravityActivity:
         self.reasoning_steps: dict[str, dict[str, Any]] = {}
         self.output_digests: dict[str, str] = {}
         self.tool_calls: dict[str, dict[str, Any] | None] = {}
+        self.tool_row_slots: dict[int, dict[tuple[str | None, str | int], int]] = {}
 
     def observe(self, index: int, native: dict[str, Any]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -103,15 +104,24 @@ class AntigravityActivity:
                 if status == "CORTEX_STEP_STATUS_DONE":
                     finish(item)
             calls = planner.get("toolCalls")
+            declared_ids: set[str] = set()
             for offset, call in enumerate(calls if isinstance(calls, list) else []):
-                if isinstance(call, dict) and isinstance(call.get("name"), str):
-                    item = {"id": f"agy_call_{index}_{offset}", "type": "dynamicToolCall", "tool": call["name"]}
-                    call_id = call.get("id")
-                    if isinstance(call_id, str) and call_id:
-                        previous = self.tool_calls.setdefault(call_id, item)
-                        if previous != item:
-                            self.tool_calls[call_id] = None  # Ambiguous IDs cannot close another call.
-                    start(item)
+                if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                    continue
+                call_id, name = call.get("id"), call["name"]
+                if not isinstance(call_id, str) or not call_id:
+                    call_id = None
+                # First-observed slots stay reserved when a later snapshot reorders or grows.
+                slots = self.tool_row_slots.setdefault(index, {})
+                key = (None, offset) if call_id is None else (call_id, name)
+                slot = slots.setdefault(key, len(slots))
+                item = {"id": f"agy_call_{index}_{slot}", "type": "dynamicToolCall", "tool": name}
+                if call_id is not None:
+                    previous = self.tool_calls.setdefault(call_id, item)
+                    if previous != item or call_id in declared_ids:
+                        self.tool_calls[call_id] = None  # Ambiguous IDs cannot close another call.
+                    declared_ids.add(call_id)
+                start(item)
             # A finished planner has only requested the tool.
             #  never fabricate that transition.
         elif kind == "CORTEX_STEP_TYPE_CODE_ACTION":

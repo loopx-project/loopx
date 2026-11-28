@@ -5001,6 +5001,66 @@ theorem antigravity_repeated_active_tool_descriptor_keeps_result_owner (row : Na
 theorem antigravity_ambiguous_tool_cannot_be_reassigned_by_terminal_declaration (row : Nat) :
     antigravityResolveToolOwner (antigravityObserveToolActivity .ambiguous row true).1 = none := rfl
 
+/- Descriptors stand for exact call ID and name within a planner, or
+   for an unlinked declaration's position in a separate key namespace.
+   Each planner reserves a row slot on the first observation. -/
+structure AntigravityToolRowSlots where
+  lookup : Nat → Option Nat
+  next : Nat
+
+def antigravityReserveToolRow (slots : AntigravityToolRowSlots) (descriptor : Nat) :
+    AntigravityToolRowSlots × Nat :=
+  match slots.lookup descriptor with
+  | some row => (slots, row)
+  | none => (⟨fun other => if other = descriptor then some slots.next else slots.lookup other,
+      slots.next + 1⟩, slots.next)
+
+def antigravityRegisterObservedToolOwner (owner : AntigravityToolActivityOwner) (row : Nat)
+    (repeatedInSnapshot : Bool) : AntigravityToolActivityOwner :=
+  if repeatedInSnapshot then .ambiguous else antigravityRegisterToolOwner owner row
+
+theorem antigravity_replayed_tool_descriptor_reuses_row (slots : AntigravityToolRowSlots)
+    (descriptor row : Nat) (known : slots.lookup descriptor = some row) :
+    antigravityReserveToolRow slots descriptor = (slots, row) := by
+  simp [antigravityReserveToolRow, known]
+
+theorem antigravity_inserting_tool_descriptor_preserves_prior_lookup (slots : AntigravityToolRowSlots)
+    (prior incoming row : Nat) (known : slots.lookup prior = some row) :
+    (antigravityReserveToolRow slots incoming).1.lookup prior = some row := by
+  by_cases same : prior = incoming
+  · subst incoming
+    simp [antigravityReserveToolRow, known]
+  · cases found : slots.lookup incoming <;> simp [antigravityReserveToolRow, found, same, known]
+
+theorem antigravity_fresh_tool_descriptor_allocates_distinct_row (slots : AntigravityToolRowSlots)
+    (incoming oldRow : Nat) (fresh : slots.lookup incoming = none) (older : oldRow < slots.next) :
+    (antigravityReserveToolRow slots incoming).2 ≠ oldRow := by
+  simpa [antigravityReserveToolRow, fresh] using (Nat.ne_of_lt older).symm
+
+theorem antigravity_fresh_tool_descriptor_registers_allocated_row (slots : AntigravityToolRowSlots)
+    (incoming : Nat) (fresh : slots.lookup incoming = none) :
+    (antigravityReserveToolRow slots incoming).1.lookup incoming = some slots.next := by
+  simp [antigravityReserveToolRow, fresh]
+
+theorem antigravity_reordered_tool_descriptor_keeps_result_owner (slots : AntigravityToolRowSlots)
+    (descriptor row : Nat) (known : slots.lookup descriptor = some row) :
+    antigravityResolveToolOwner
+      (antigravityRegisterObservedToolOwner (.attached row) (antigravityReserveToolRow slots descriptor).2 false) =
+      some row := by
+  simp [antigravityReserveToolRow, known, antigravityRegisterObservedToolOwner,
+    antigravityRegisterToolOwner, antigravityResolveToolOwner]
+
+theorem antigravity_incompatible_tool_descriptor_still_falls_back (first second : Nat)
+    (different : first ≠ second) :
+    antigravityResolveToolOwner (antigravityRegisterObservedToolOwner (.attached first) second false) = none :=
+  antigravity_ambiguous_active_tool_results_retain_standalone_fallback first second different
+
+theorem antigravity_same_id_repeated_in_snapshot_falls_back (owner : AntigravityToolActivityOwner) (row : Nat) :
+    antigravityResolveToolOwner (antigravityRegisterObservedToolOwner owner row true) = none := rfl
+
+theorem antigravity_previously_ambiguous_tool_stays_unlinked_on_replay (row : Nat) :
+    antigravityResolveToolOwner (antigravityRegisterObservedToolOwner .ambiguous row false) = none := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5662,5 +5722,14 @@ theorem antigravity_ambiguous_tool_cannot_be_reassigned_by_terminal_declaration 
 #print axioms antigravity_ambiguous_active_tool_results_retain_standalone_fallback
 #print axioms antigravity_repeated_active_tool_descriptor_keeps_result_owner
 #print axioms antigravity_ambiguous_tool_cannot_be_reassigned_by_terminal_declaration
+
+#print axioms antigravity_replayed_tool_descriptor_reuses_row
+#print axioms antigravity_inserting_tool_descriptor_preserves_prior_lookup
+#print axioms antigravity_fresh_tool_descriptor_allocates_distinct_row
+#print axioms antigravity_fresh_tool_descriptor_registers_allocated_row
+#print axioms antigravity_reordered_tool_descriptor_keeps_result_owner
+#print axioms antigravity_incompatible_tool_descriptor_still_falls_back
+#print axioms antigravity_same_id_repeated_in_snapshot_falls_back
+#print axioms antigravity_previously_ambiguous_tool_stays_unlinked_on_replay
 
 end StewardPrSignalPagination

@@ -150,6 +150,50 @@ def test_terminal_planner_does_not_start_or_reassign_tool_activity(tmp_path, ter
     assert completed["step"]["state"] == "completed"
 
 
+@pytest.mark.parametrize("mode", ["reorder", "prefix", "anonymous-prefix", "renamed", "duplicate"])
+def test_active_tool_declarations_keep_first_observed_rows(tmp_path, mode):
+    activity = AntigravityActivity(tmp_path)
+    first = {"id": "synthetic-first", "name": "synthetic_first"}
+    second = {"id": "synthetic-second", "name": "synthetic_second"}
+    planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
+               "plannerResponse": {"toolCalls": [first, second]}}
+    initial = activity.observe(1, planner)
+    initial_ids = [event["step"]["id"] for event in initial]
+    assert len(initial_ids) == 2
+
+    new_tool = {"id": "synthetic-new", "name": "synthetic_new"}
+    renamed = {**first, "name": "synthetic_renamed"}
+    changed = {
+        "reorder": [second, first],
+        "prefix": [new_tool, first, second],
+        "anonymous-prefix": [{"name": "legacy_tool"}, first, second],
+        "renamed": [renamed, second],
+        "duplicate": [first, first, second],
+    }[mode]
+    planner["plannerResponse"]["toolCalls"] = changed
+    delta = activity.observe(1, planner)
+    expected_titles = {"prefix": ["synthetic_new"], "anonymous-prefix": ["legacy_tool"],
+                       "renamed": ["synthetic_renamed"]}
+    assert [row["step"]["title"] for row in delta] == expected_titles.get(mode, [])
+    assert all(row["step"]["id"] not in initial_ids for row in delta)
+    assert activity.observe(1, planner) == []
+
+    for index, call in enumerate([first, second], start=2):
+        result = activity.observe(index, {
+            "type": "CORTEX_STEP_TYPE_CODE_ACTION",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"toolCall": {"id": call["id"]}},
+            "codeAction": {},
+        })
+        if index == 2 and mode in {"renamed", "duplicate"}:
+            assert [row["method"] for row in result] == ["item/started", "item/completed"]
+            assert result[-1]["step"]["id"] not in initial_ids
+        else:
+            assert [row["method"] for row in result] == ["item/completed"]
+            assert result[0]["step"]["id"] == initial_ids[index - 2]
+        assert result[-1]["step"]["state"] == "completed"
+
+
 def test_observed_native_file_view_redacts_uri_and_never_emits_contents(tmp_path):
     activity = AntigravityActivity(tmp_path)
     native = {"type": "CORTEX_STEP_TYPE_VIEW_FILE", "status": "CORTEX_STEP_STATUS_DONE",
