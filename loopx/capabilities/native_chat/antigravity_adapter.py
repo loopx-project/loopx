@@ -528,6 +528,11 @@ class AntigravityAdapter:
             before_traj = self._post(
                 "GetCascadeTrajectory", {"cascadeId": target_cascade_id}, timeout=10.0,
             )
+            if not _trajectory_identity_matches(before_traj, target_cascade_id):
+                raise CodexChatAgentError(
+                    "Antigravity returned trajectory data with an incompatible conversation identity.",
+                    gate=None, error_code="resume_failed",
+                )
             if before_traj.get("status") != "CASCADE_RUN_STATUS_IDLE":
                 if event_sink is not None:
                     event_sink("agent.phase", {

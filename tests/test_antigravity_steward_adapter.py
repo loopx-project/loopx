@@ -3421,6 +3421,56 @@ def test_antigravity_rejects_invalid_trajectory_counts_before_dispatch(
 
 
 @pytest.mark.parametrize(
+    ("fields", "can_send"),
+    [
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade"}}, True, id="matching-identity"),
+        pytest.param({}, True, id="legacy-status-only"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, id="foreign-nested"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-cascade"}, "cascadeId": "synthetic-other", "numTotalSteps": 2},
+            False,
+            id="foreign-top-level-at-limit",
+        ),
+        pytest.param({"trajectory": None}, False, id="malformed-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": None}}, False, id="null-declared-id"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "status": "CASCADE_RUN_STATUS_RUNNING"},
+            False,
+            id="foreign-running",
+        ),
+    ],
+)
+def test_antigravity_pre_send_checks_trajectory_identity(tmp_path, language_server, monkeypatch, fields, can_send):
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "2")
+    adapter = adapter_for(tmp_path)
+    # A rejected synthetic send still exercises the existing cancellation path.
+    readings = iter([0.0, 5.0])
+    monkeypatch.setattr(provider, "time", SimpleNamespace(monotonic=lambda: next(readings), sleep=time.sleep))
+    response = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0, **fields}
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(response).encode())}
+    language_server["send_failure"] = True
+    language_server["calls"].clear()
+    events = []
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn", lambda kind, data: events.append((kind, data)))
+
+    if can_send:
+        assert failure.value.error_code == "antigravity_rpc_error"
+        assert [method for method, _ in language_server["calls"]] == [
+            "GetCascadeTrajectory", "SendUserCascadeMessage", "CancelCascadeInvocation", "GetCascadeTrajectory",
+        ]
+        assert [event["native_input"]["start_step_index"] for kind, event in events if kind == "turn.started"] == [0]
+    else:
+        assert failure.value.error_code == "resume_failed"
+        assert events == []
+        assert language_server["calls"] == [("GetCascadeTrajectory", {"cascadeId": adapter.cascade_id})]
+
+
+@pytest.mark.parametrize(
     ("surface", "kind", "error_code"),
     [
         pytest.param(surface, kind, "antigravity_transport_error", id=f"{surface}-{kind}")

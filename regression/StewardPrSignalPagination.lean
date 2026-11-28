@@ -3632,6 +3632,63 @@ theorem antigravity_direct_rotation_requires_compatible_identity (target : Strin
   | false => simp [classifyAntigravityDirectResume, checked] at rotated
   | true => rfl
 
+/- The pre-send identity check gates even a valid idle snapshot. Rollover
+   and anchor selection are still governed by the checked count and status. -/
+def antigravityScopedPreSendAnchor (target : String) (top nested : AntigravityCancelIdentity)
+    (idle : Bool) (declared : AntigravityDeclaredCount) (eligible : Bool) (limit : Nat) : Option Nat :=
+  if antigravityTrajectoryIdentityMatches target top nested then
+    antigravityPreSendAnchor idle declared eligible limit
+  else none
+
+theorem antigravity_foreign_nested_pre_send_identity_blocks_anchor (target foreign : String)
+    (different : foreign ≠ target) (top : AntigravityCancelIdentity)
+    (idle eligible : Bool) (declared : AntigravityDeclaredCount) (limit : Nat) :
+    antigravityScopedPreSendAnchor target top (.declared foreign) idle declared eligible limit = none := by
+  simp [antigravityScopedPreSendAnchor, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
+
+theorem antigravity_foreign_top_level_pre_send_identity_blocks_anchor (target foreign : String)
+    (different : foreign ≠ target) (nested : AntigravityCancelIdentity)
+    (idle eligible : Bool) (declared : AntigravityDeclaredCount) (limit : Nat) :
+    antigravityScopedPreSendAnchor target (.declared foreign) nested idle declared eligible limit = none := by
+  simp [antigravityScopedPreSendAnchor, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
+
+theorem antigravity_malformed_pre_send_identity_blocks_anchor (target : String)
+    (top : AntigravityCancelIdentity) (idle eligible : Bool) (declared : AntigravityDeclaredCount) (limit : Nat) :
+    antigravityScopedPreSendAnchor target top .malformed idle declared eligible limit = none := by
+  simp [antigravityScopedPreSendAnchor, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
+
+theorem antigravity_legacy_pre_send_reply_keeps_zero_anchor (target : String) :
+    antigravityScopedPreSendAnchor target .omitted .omitted true (.integer 0) true 2 = some 0 := rfl
+
+theorem antigravity_matching_active_pre_send_reply_blocks_anchor (target : String)
+    (declared : AntigravityDeclaredCount) (eligible : Bool) (limit : Nat) :
+    antigravityScopedPreSendAnchor target .omitted (.declared target) false declared eligible limit = none := by
+  simp [antigravityScopedPreSendAnchor, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, antigravityPreSendAnchor]
+
+theorem antigravity_matching_pre_send_rollover_keeps_zero_anchor (target : String) :
+    antigravityScopedPreSendAnchor target .omitted (.declared target) true (.integer 3) true 3 = some 0 := by
+  simp [antigravityScopedPreSendAnchor, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, antigravity_rollover_resets_admitted_input_anchor]
+
+theorem antigravity_scoped_pre_send_anchor_requires_identity (target : String)
+    (top nested : AntigravityCancelIdentity) (idle eligible : Bool) (declared : AntigravityDeclaredCount)
+    (limit anchor : Nat)
+    (emitted : antigravityScopedPreSendAnchor target top nested idle declared eligible limit = some anchor) :
+    antigravityTrajectoryIdentityMatches target top nested = true := by
+  cases checked : antigravityTrajectoryIdentityMatches target top nested with
+  | false => simp [antigravityScopedPreSendAnchor, checked] at emitted
+  | true => rfl
+
+theorem antigravity_matching_identity_preserves_pre_send_count_rules (target : String)
+    (top nested : AntigravityCancelIdentity) (idle eligible : Bool) (declared : AntigravityDeclaredCount) (limit : Nat)
+    (matched : antigravityTrajectoryIdentityMatches target top nested = true) :
+    antigravityScopedPreSendAnchor target top nested idle declared eligible limit =
+      antigravityPreSendAnchor idle declared eligible limit := by
+  simp [antigravityScopedPreSendAnchor, matched]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4084,5 +4141,13 @@ theorem antigravity_direct_rotation_requires_compatible_identity (target : Strin
 #print axioms antigravity_omitted_identity_keeps_resume_list_fallback
 #print axioms antigravity_direct_resume_requires_compatible_identity
 #print axioms antigravity_direct_rotation_requires_compatible_identity
+#print axioms antigravity_foreign_nested_pre_send_identity_blocks_anchor
+#print axioms antigravity_foreign_top_level_pre_send_identity_blocks_anchor
+#print axioms antigravity_malformed_pre_send_identity_blocks_anchor
+#print axioms antigravity_legacy_pre_send_reply_keeps_zero_anchor
+#print axioms antigravity_matching_active_pre_send_reply_blocks_anchor
+#print axioms antigravity_matching_pre_send_rollover_keeps_zero_anchor
+#print axioms antigravity_scoped_pre_send_anchor_requires_identity
+#print axioms antigravity_matching_identity_preserves_pre_send_count_rules
 
 end StewardPrSignalPagination
