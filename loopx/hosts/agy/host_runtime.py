@@ -156,6 +156,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
         discover_antigravity_language_server,
     )
     from ...capabilities.native_chat.antigravity_cascade import _require_step_page_identity
+    from ...capabilities.native_chat.antigravity_discovery import _trajectory_has_required_identity
 
     address = os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_LS_URL")
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
@@ -172,14 +173,12 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
         before = _rpc_post(url, token, "GetCascadeTrajectory", payload, timeout=2)
         total = before.get("numTotalSteps")
         status = before.get("status")
-        trajectory = before.get("trajectory")
         if (
             type(total) is not int
             or total < 1
             or not isinstance(status, str)
             or status not in {"CASCADE_RUN_STATUS_IDLE", "CASCADE_RUN_STATUS_RUNNING"}
-            or not isinstance(trajectory, dict)
-            or trajectory.get("cascadeId") != args.conversation_id
+            or not _trajectory_has_required_identity(before, args.conversation_id)
         ):
             return None
 
@@ -217,14 +216,12 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
         after = _rpc_post(url, token, "GetCascadeTrajectory", payload, timeout=2)
     except (ValueError, CodexChatAgentError, OSError):
         return None
-    trajectory = after.get("trajectory")
     if (
         not inputs
         or covered != total
         or after.get("status") != status
         or after.get("numTotalSteps") != total
-        or not isinstance(trajectory, dict)
-        or trajectory.get("cascadeId") != args.conversation_id
+        or not _trajectory_has_required_identity(after, args.conversation_id)
     ):
         return None
     index, user = inputs[-1]

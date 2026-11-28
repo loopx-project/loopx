@@ -369,15 +369,20 @@ def test_hooks_migrate_only_an_unchanged_owned_legacy_entry(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("page_fields", "accepted"),
+    ("page_fields", "snapshot_fields", "expected_offsets", "accepted"),
     [
-        pytest.param({}, True, id="omitted"),
-        pytest.param({"cascadeId": "native-chat"}, True, id="matching"),
-        pytest.param({"trajectory": {"cascadeId": "other-cascade"}}, False, id="foreign-later-page"),
-        pytest.param({"cascadeId": None}, False, id="null-later-page"),
+        pytest.param({}, {}, [12, 72, 132], True, id="omitted"),
+        pytest.param({"cascadeId": "native-chat"}, {1: {"cascadeId": "native-chat"}}, [12, 72, 132], True, id="matching"),
+        pytest.param({"trajectory": {"cascadeId": "other-cascade"}}, {}, [12, 72], False, id="foreign-later-page"),
+        pytest.param({"cascadeId": None}, {}, [12, 72], False, id="null-later-page"),
+        pytest.param({}, {1: {"cascadeId": "other-cascade"}}, [], False, id="foreign-first-snapshot"),
+        pytest.param({}, {2: {"cascadeId": None}}, [12, 72, 132], False, id="null-final-snapshot"),
+        pytest.param({}, {1: {"cascadeId": "native-chat", "trajectory": {}}}, [], False, id="missing-required-nested"),
     ],
 )
-def test_native_retry_input_paginates_only_compatible_pages_from_tail(tmp_path, monkeypatch, page_fields, accepted):
+def test_native_retry_input_uses_only_compatible_replies(
+    tmp_path, monkeypatch, page_fields, snapshot_fields, expected_offsets, accepted,
+):
     from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
@@ -406,17 +411,22 @@ def test_native_retry_input_paginates_only_compatible_pages_from_tail(tmp_path, 
         }
     )
     step_offsets = []
+    snapshots_read = 0
 
     def read(_url, _token, method, payload, **_):
+        nonlocal snapshots_read
         assert payload["cascadeId"] == "native-chat"
         if method == "GetCascadeTrajectorySteps":
             offset = int(payload["stepOffset"])
             step_offsets.append(offset)
             return {"steps": steps[offset : offset + 60], **(page_fields if offset == 72 else {})}
+        assert method == "GetCascadeTrajectory"
+        snapshots_read += 1
         return {
             "trajectory": {"cascadeId": "native-chat"},
             "status": "CASCADE_RUN_STATUS_IDLE",
             "numTotalSteps": len(steps),
+            **snapshot_fields.get(snapshots_read, {}),
         }
 
     monkeypatch.setattr(provider, "_rpc_post", read)
@@ -424,12 +434,11 @@ def test_native_retry_input_paginates_only_compatible_pages_from_tail(tmp_path, 
     if accepted:
         result = runtime._native_input(args, text)
         assert result is not None and result[1:] == ("CASCADE_RUN_STATUS_IDLE", 140)
-        assert step_offsets == [12, 72, 132]
     else:
         def forbidden(*_):
-            pytest.fail("a conflicting page must stop before retry admission")
+            pytest.fail("a conflicting reply must stop before retry admission")
 
         monkeypatch.setattr(runtime, "_admitted", forbidden)
         assert runtime.stop_hook(args, event(lastUserInput=text)) == {}
-        assert step_offsets == [12, 72]
         assert not Path(args.state_dir).exists()
+    assert step_offsets == expected_offsets

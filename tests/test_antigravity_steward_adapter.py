@@ -175,6 +175,9 @@ def language_server(monkeypatch):
                                    and state["active"] else "CASCADE_RUN_STATUS_IDLE")}
                 if state.get("missing_resume"):
                     response.pop("trajectory")
+                if snapshot_fields := state.get("snapshot_fields_by_read"):
+                    ordinal = sum(name == method for name, _ in state["calls"])
+                    response.update(snapshot_fields.get(ordinal, {}))
             elif method == "SendUserCascadeMessage":
                 if state.get("send_failure"):
                     self.send_response(503)
@@ -3651,18 +3654,23 @@ def test_antigravity_step_pages_require_compatible_identity(tmp_path, language_s
 
 @pytest.mark.parametrize("observation", ["completed-answer", "review-capacity"])
 @pytest.mark.parametrize(
-    ("fields_by_offset", "accepted"),
+    ("fields_by_offset", "snapshot_fields", "expected_offsets", "accepted"),
     [
-        pytest.param({}, True, id="legacy"),
+        pytest.param({}, {}, [0, 1], True, id="legacy"),
         pytest.param({0: {"cascadeId": "synthetic-cascade"},
-                      1: {"trajectory": {"cascadeId": "synthetic-cascade"}}}, True, id="matching"),
-        pytest.param({0: {"cascadeId": "synthetic-other"}}, False, id="foreign-first-page"),
-        pytest.param({1: {"trajectory": {"cascadeId": "synthetic-other"}}}, False, id="foreign-later-page"),
-        pytest.param({1: {"cascadeId": None}}, False, id="explicit-null"),
+                      1: {"trajectory": {"cascadeId": "synthetic-cascade"}}},
+                     {1: {"cascadeId": "synthetic-cascade"}, 2: {"cascadeId": "synthetic-cascade"}},
+                     [0, 1], True, id="matching"),
+        pytest.param({0: {"cascadeId": "synthetic-other"}}, {}, [0], False, id="foreign-first-page"),
+        pytest.param({1: {"trajectory": {"cascadeId": "synthetic-other"}}}, {}, [0, 1], False, id="foreign-later-page"),
+        pytest.param({1: {"cascadeId": None}}, {}, [0, 1], False, id="null-page"),
+        pytest.param({}, {1: {"cascadeId": "synthetic-other"}}, [], False, id="foreign-first-snapshot"),
+        pytest.param({}, {2: {"cascadeId": None}}, [0, 1], False, id="null-final-snapshot"),
+        pytest.param({}, {1: {"cascadeId": "synthetic-cascade", "trajectory": {}}}, [], False, id="missing-required-nested"),
     ],
 )
-def test_antigravity_read_only_step_observations_reject_incompatible_pages(
-    tmp_path, language_server, observation, fields_by_offset, accepted,
+def test_antigravity_read_only_step_observations_reject_incompatible_replies(
+    tmp_path, language_server, observation, fields_by_offset, snapshot_fields, expected_offsets, accepted,
 ):
     ref = "d" * 24
     message = "Synthetic recovery"
@@ -3675,6 +3683,7 @@ def test_antigravity_read_only_step_observations_reject_incompatible_pages(
         sent_count=1,
         inputs=[{"text": prompt, "created_at": "2026-11-22T01:00:01Z"}],
         step_page_fields=fields_by_offset,
+        snapshot_fields_by_read=snapshot_fields,
     )
     cascade_id = "synthetic-cascade"
     if observation == "completed-answer":
@@ -3693,7 +3702,33 @@ def test_antigravity_read_only_step_observations_reject_incompatible_pages(
     assert {method for method, _ in calls} <= {
         "GetCascadeModelConfigData", "GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus",
     }
-    assert sum(method == "GetUserStatus" for method, _ in calls) == (observation == "review-capacity" and accepted)
-    assert [body["stepOffset"] for method, body in calls if method == "GetCascadeTrajectorySteps"] == (
-        [0] if not accepted and 0 in fields_by_offset else [0, 1]
+    quota_requested = observation == "review-capacity" and (accepted or 2 in snapshot_fields)
+    assert sum(method == "GetUserStatus" for method, _ in calls) == quota_requested
+    assert [body["stepOffset"] for method, body in calls if method == "GetCascadeTrajectorySteps"] == expected_offsets
+
+
+@pytest.mark.parametrize(
+    ("fields", "accepted"),
+    [
+        pytest.param({}, True, id="legacy-status-only"),
+        pytest.param({"cascadeId": "synthetic-cascade"}, True, id="matching-top"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade"}}, True, id="matching-nested"),
+        pytest.param({"cascadeId": "synthetic-other"}, False, id="foreign-top"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, id="foreign-nested"),
+        pytest.param({"cascadeId": None}, False, id="null-top"),
+        pytest.param({"trajectory": None}, False, id="null-trajectory"),
+    ],
+)
+def test_antigravity_failed_report_rejects_conflicting_snapshot_before_quota(language_server, fields, accepted):
+    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", **fields}
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(snapshot).encode())}
+    evidence = AntigravityAdapter.failed_report_observation(
+        cascade_id="synthetic-cascade", turn_id="agy_turn_synthetic", native_timeout=True,
     )
+    assert (evidence is not None) == accepted
+    if evidence is not None:
+        assert evidence["cascade_idle"] is True and evidence["quota_available"] is True
+    calls = [method for method, _ in language_server["calls"]]
+    assert "GetCascadeTrajectory" in calls
+    assert ("GetUserStatus" in calls) == accepted
+    assert set(calls) <= {"GetCascadeModelConfigData", "GetCascadeTrajectory", "GetUserStatus"}

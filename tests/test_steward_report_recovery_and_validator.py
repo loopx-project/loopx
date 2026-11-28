@@ -734,6 +734,9 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
                     "status": entry.get("status", "CASCADE_RUN_STATUS_IDLE"),
                     "numTotalSteps": entry.get("numTotalSteps", len(entry.get("steps", []))),
                 }
+                if snapshot_fields := entry.get("snapshot_fields_by_read"):
+                    entry["snapshot_reads"] = entry.get("snapshot_reads", 0) + 1
+                    resp.update(snapshot_fields.get(entry["snapshot_reads"], {}))
             elif method == "GetCascadeTrajectorySteps":
                 cid = body["cascadeId"]
                 offset = int(body.get("stepOffset", body.get("startIndex", 0)))
@@ -1066,6 +1069,17 @@ def test_steward_antigravity_report_failure_verification_fails_closed_on_running
             calls.clear()
             assert host.report_window_failure_verified(initial, old) is False
             assert [call["offset"] for call in calls] == [0, 1]
+            assert not (old_folder / REPORT_FAILURE_PROOF).exists()
+            assert not contradiction_ledger.exists()
+            assert reports.current_window(owner)[1]["window_id"] == old["window_id"]
+
+        del paged_snapshot["step_page_fields"]
+        for read_index, identity, expected_offsets in ((1, "other-cascade", []), (2, None, [0, 1])):
+            paged_snapshot.update(snapshot_reads=0, snapshot_fields_by_read={read_index: {"cascadeId": identity}})
+            calls = ctx["ls_state"]["step_rpc_calls"]
+            calls.clear()
+            assert host.report_window_failure_verified(initial, old) is False
+            assert [call["offset"] for call in calls] == expected_offsets
             assert not (old_folder / REPORT_FAILURE_PROOF).exists()
             assert not contradiction_ledger.exists()
             assert reports.current_window(owner)[1]["window_id"] == old["window_id"]

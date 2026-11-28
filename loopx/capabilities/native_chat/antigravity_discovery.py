@@ -337,6 +337,14 @@ def _trajectory_identity_matches(response: JsonMap, cascade_id: str) -> bool:
     )
 
 
+def _trajectory_has_required_identity(response: JsonMap, cascade_id: str) -> bool:
+    """Require the nested declaration and check any top-level declaration."""
+    return (
+        _trajectory_identity_matches(response, cascade_id)
+        and _subdict(response, "trajectory").get("cascadeId") == cascade_id
+    )
+
+
 def _trajectory_is_idle_for(response: JsonMap, cascade_id: str) -> bool:
     return response.get("status") == "CASCADE_RUN_STATUS_IDLE" and _trajectory_identity_matches(response, cascade_id)
 

@@ -3932,6 +3932,73 @@ theorem antigravity_independent_step_observation_requires_all_page_identities
   | false => simp [antigravityIndependentStepObservation, checked] at emitted
   | true => simpa using antigravity_read_only_proof_requires_all_page_identities target pages [] verified checked
 
+/- Evidence readers that already bind a snapshot through its nested ID require
+   that declaration alongside any optional top-level ID. The standalone
+   status probe also accepts a scoped legacy reply with no declaration. -/
+def antigravityRequiredSnapshotIdentity (target : String) (top nested : AntigravityCancelIdentity) : Bool :=
+  match nested with
+  | .declared _ => antigravityTrajectoryIdentityMatches target top nested
+  | _ => false
+
+def antigravityScopedSnapshotPair (target : String) (beforeTop beforeNested afterTop afterNested :
+    AntigravityCancelIdentity) (otherChecks : Bool) : Bool :=
+  antigravityRequiredSnapshotIdentity target beforeTop beforeNested &&
+    antigravityRequiredSnapshotIdentity target afterTop afterNested && otherChecks
+
+def antigravityFailureSnapshotAllowsCapacity (target : String) (top nested : AntigravityCancelIdentity)
+    (idle : Bool) : Bool :=
+  idle && antigravityTrajectoryIdentityMatches target top nested
+
+theorem antigravity_foreign_initial_snapshot_has_no_evidence (target foreign : String)
+    (different : foreign ≠ target) (afterTop afterNested : AntigravityCancelIdentity) (otherChecks : Bool) :
+    antigravityScopedSnapshotPair target (.declared foreign) (.declared target) afterTop afterNested otherChecks =
+      false := by
+  simp [antigravityScopedSnapshotPair, antigravityRequiredSnapshotIdentity, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
+
+theorem antigravity_foreign_final_snapshot_has_no_evidence (target foreign : String)
+    (different : foreign ≠ target) (beforeTop beforeNested : AntigravityCancelIdentity) (otherChecks : Bool) :
+    antigravityScopedSnapshotPair target beforeTop beforeNested (.declared foreign) (.declared target) otherChecks =
+      false := by
+  simp [antigravityScopedSnapshotPair, antigravityRequiredSnapshotIdentity, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
+
+theorem antigravity_null_final_snapshot_has_no_evidence (target : String)
+    (beforeTop beforeNested : AntigravityCancelIdentity) (otherChecks : Bool) :
+    antigravityScopedSnapshotPair target beforeTop beforeNested .malformed (.declared target) otherChecks =
+      false := by
+  simp [antigravityScopedSnapshotPair, antigravityRequiredSnapshotIdentity, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows]
+
+theorem antigravity_top_level_match_cannot_replace_required_nested_identity (target : String) :
+    antigravityRequiredSnapshotIdentity target (.declared target) .omitted = false := rfl
+
+theorem antigravity_compatible_snapshots_preserve_other_checks (target : String) (otherChecks : Bool) :
+    antigravityScopedSnapshotPair target .omitted (.declared target) (.declared target) (.declared target)
+      otherChecks = otherChecks := by
+  simp [antigravityScopedSnapshotPair, antigravityRequiredSnapshotIdentity, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows]
+
+theorem antigravity_snapshot_evidence_requires_both_boundaries (target : String)
+    (beforeTop beforeNested afterTop afterNested : AntigravityCancelIdentity) (otherChecks : Bool)
+    (accepted : antigravityScopedSnapshotPair target beforeTop beforeNested afterTop afterNested otherChecks = true) :
+    (antigravityRequiredSnapshotIdentity target beforeTop beforeNested = true ∧
+      antigravityRequiredSnapshotIdentity target afterTop afterNested = true) ∧ otherChecks = true := by
+  simpa [antigravityScopedSnapshotPair, Bool.and_eq_true] using accepted
+
+theorem antigravity_legacy_failure_snapshot_can_read_capacity (target : String) :
+    antigravityFailureSnapshotAllowsCapacity target .omitted .omitted true = true := rfl
+
+theorem antigravity_incompatible_failure_snapshot_cannot_read_capacity (target : String)
+    (top nested : AntigravityCancelIdentity) (idle : Bool)
+    (conflict : antigravityTrajectoryIdentityMatches target top nested = false) :
+    antigravityFailureSnapshotAllowsCapacity target top nested idle = false := by
+  simp [antigravityFailureSnapshotAllowsCapacity, conflict]
+
+theorem antigravity_running_failure_snapshot_cannot_read_capacity (target : String)
+    (top nested : AntigravityCancelIdentity) :
+    antigravityFailureSnapshotAllowsCapacity target top nested false = false := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4424,5 +4491,14 @@ theorem antigravity_independent_step_observation_requires_all_page_identities
 #print axioms antigravity_independent_matching_step_pages_preserve_evidence
 #print axioms antigravity_independent_step_observation_requires_other_evidence
 #print axioms antigravity_independent_step_observation_requires_all_page_identities
+#print axioms antigravity_foreign_initial_snapshot_has_no_evidence
+#print axioms antigravity_foreign_final_snapshot_has_no_evidence
+#print axioms antigravity_null_final_snapshot_has_no_evidence
+#print axioms antigravity_top_level_match_cannot_replace_required_nested_identity
+#print axioms antigravity_compatible_snapshots_preserve_other_checks
+#print axioms antigravity_snapshot_evidence_requires_both_boundaries
+#print axioms antigravity_legacy_failure_snapshot_can_read_capacity
+#print axioms antigravity_incompatible_failure_snapshot_cannot_read_capacity
+#print axioms antigravity_running_failure_snapshot_cannot_read_capacity
 
 end StewardPrSignalPagination

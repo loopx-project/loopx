@@ -43,6 +43,7 @@ from .antigravity_discovery import (
     _opt_dict,
     _rpc_post,
     _subdict,
+    _trajectory_identity_matches,
     discover_antigravity_language_server,
     resolve_antigravity_model_placeholder,
 )
@@ -447,7 +448,7 @@ def observe_failed_report(
         )
     except CodexChatAgentError:
         return None
-    if traj.get("status") != "CASCADE_RUN_STATUS_IDLE":
+    if traj.get("status") != "CASCADE_RUN_STATUS_IDLE" or not _trajectory_identity_matches(traj, cascade_id):
         return None
     cap_fn = endpoint_capacity_fn or observe_endpoint_model_capacity
     cap = cap_fn(

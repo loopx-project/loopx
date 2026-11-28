@@ -211,10 +211,11 @@ def _antigravity_trajectory_steps(
     """Load complete trajectory steps from an idle Antigravity cascade."""
     from .antigravity_adapter import _read_trajectory_steps, _rpc_post
     from .antigravity_cascade import _require_step_page_identity
+    from .antigravity_discovery import _trajectory_has_required_identity
 
-    trajectory = _mapping(traj.get("trajectory"))
-    if trajectory.get("cascadeId") != cascade_id:
+    if not _trajectory_has_required_identity(traj, cascade_id):
         return None
+    trajectory = _mapping(traj.get("trajectory"))
     total = traj.get("numTotalSteps")
     inline_steps = trajectory.get("steps")
     if type(total) is int and total > 0:
@@ -252,7 +253,7 @@ def _antigravity_trajectory_steps(
         if (
             after.get("status") != "CASCADE_RUN_STATUS_IDLE"
             or after.get("numTotalSteps") != total
-            or _mapping(after.get("trajectory")).get("cascadeId") != cascade_id
+            or not _trajectory_has_required_identity(after, cascade_id)
         ):
             return None
         return [cast(ProofObject, step) for _, step in loaded[0]]
@@ -291,6 +292,7 @@ def _probe_antigravity_report_failure(
         return None
     _, cascade_id, _ = extracted
     from .antigravity_adapter import _rpc_post, discover_antigravity_language_server
+    from .antigravity_discovery import _trajectory_has_required_identity
 
     found = discover_antigravity_language_server(
         include_model_config=False,
@@ -306,7 +308,7 @@ def _probe_antigravity_report_failure(
         )
     except (CodexChatAgentError, OSError, ValueError):
         return [cascade_id], None
-    if _mapping(traj.get("trajectory")).get("cascadeId") != cascade_id:
+    if not _trajectory_has_required_identity(traj, cascade_id):
         return [cascade_id], None
     base_proof: ProofObject = {
         "adapter_kind": "antigravity_ls",

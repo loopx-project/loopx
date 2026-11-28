@@ -35,6 +35,7 @@ from .antigravity_discovery import (
     _opt_dict,
     _rpc_post,
     _subdict,
+    _trajectory_has_required_identity,
     _trajectory_identity_matches,
     discover_antigravity_language_server,
 )
@@ -472,7 +473,7 @@ def _idle_total(snapshot: JsonMap, cascade_id: str) -> int | None:
     if (
         snapshot.get("status") == "CASCADE_RUN_STATUS_IDLE"
         and _is_strict_int(total)
-        and _subdict(snapshot, "trajectory").get("cascadeId") == cascade_id
+        and _trajectory_has_required_identity(snapshot, cascade_id)
     ):
         return total
     return None
