@@ -4344,6 +4344,57 @@ theorem antigravity_completion_requires_visible_text_and_terminal_checks
   have checks := Bool.and_eq_true_iff.mp completed
   exact ⟨checks.1, antigravity_stream_requires_valid_nonempty_text planner checks.2⟩
 
+/- Each step supplies the characters of its previous raw text to the prefix
+   guard. The pause applies to the whole preview. Terminal processing retains
+   the validated final text and only flushes buffered data when still appending. -/
+def antigravityAppendPreviewStep (paused : Bool) (previous incoming : List Char) : Bool × List Char :=
+  if paused then (true, [])
+  else if previous.isPrefixOf incoming then (false, incoming.drop previous.length)
+  else (true, [])
+
+def antigravityFinishAppendPreview (paused priorEmitted normalTerminal : Bool)
+    (buffer finalText : String) : String × Option String :=
+  if normalTerminal then
+    (if paused then "" else if priorEmitted || !buffer.isEmpty then buffer else finalText, some finalText)
+  else ("", none)
+
+theorem antigravity_nonprefix_revision_pauses_preview (previous incoming : List Char)
+    (rewritten : previous.isPrefixOf incoming = false) :
+    antigravityAppendPreviewStep false previous incoming = (true, []) := by
+  simp [antigravityAppendPreviewStep, rewritten]
+
+theorem antigravity_paused_preview_emits_no_further_deltas (previous incoming : List Char) :
+    antigravityAppendPreviewStep true previous incoming = (true, []) := rfl
+
+theorem antigravity_ordinary_prefix_emits_only_suffix (previous incoming : List Char)
+    (appended : previous.isPrefixOf incoming = true) :
+    antigravityAppendPreviewStep false previous incoming = (false, incoming.drop previous.length) := by
+  simp [antigravityAppendPreviewStep, appended]
+
+theorem antigravity_repeated_snapshot_emits_no_delta :
+    antigravityAppendPreviewStep false ['a', 'b'] ['a', 'b'] = (false, []) := by decide
+
+theorem antigravity_new_step_can_start_an_unpaused_preview (incoming : List Char) :
+    antigravityAppendPreviewStep false [] incoming = (false, incoming) := rfl
+
+theorem antigravity_suffix_after_rewrite_stays_paused (previous replacement nextPrevious incoming : List Char)
+    (rewritten : previous.isPrefixOf replacement = false) :
+    antigravityAppendPreviewStep (antigravityAppendPreviewStep false previous replacement).1 nextPrevious incoming =
+      (true, []) := by
+  simp [antigravityAppendPreviewStep, rewritten]
+
+theorem antigravity_paused_preview_drops_buffer_at_completion (emitted : Bool) (buffer finalText : String) :
+    (antigravityFinishAppendPreview true emitted true buffer finalText).1 = "" := rfl
+
+theorem antigravity_paused_preview_never_falls_back_to_delta (finalText : String) :
+    antigravityFinishAppendPreview true false true "" finalText = ("", some finalText) := rfl
+
+theorem antigravity_unpaused_completion_keeps_buffer_and_final (buffer finalText : String) :
+    antigravityFinishAppendPreview false true true buffer finalText = (buffer, some finalText) := rfl
+
+theorem antigravity_failed_turn_never_flushes_or_adopts_final (paused emitted : Bool) (buffer finalText : String) :
+    antigravityFinishAppendPreview paused emitted false buffer finalText = ("", none) := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4891,5 +4942,15 @@ theorem antigravity_completion_requires_visible_text_and_terminal_checks
 #print axioms antigravity_cancelled_step_cannot_emit_visible_text
 #print axioms antigravity_stream_requires_valid_nonempty_text
 #print axioms antigravity_completion_requires_visible_text_and_terminal_checks
+#print axioms antigravity_nonprefix_revision_pauses_preview
+#print axioms antigravity_paused_preview_emits_no_further_deltas
+#print axioms antigravity_ordinary_prefix_emits_only_suffix
+#print axioms antigravity_repeated_snapshot_emits_no_delta
+#print axioms antigravity_new_step_can_start_an_unpaused_preview
+#print axioms antigravity_suffix_after_rewrite_stays_paused
+#print axioms antigravity_paused_preview_drops_buffer_at_completion
+#print axioms antigravity_paused_preview_never_falls_back_to_delta
+#print axioms antigravity_unpaused_completion_keeps_buffer_and_final
+#print axioms antigravity_failed_turn_never_flushes_or_adopts_final
 
 end StewardPrSignalPagination

@@ -4014,3 +4014,99 @@ def test_antigravity_rejects_nontext_visible_answer_fields(tmp_path, language_se
         assert any(kind == "agent.phase" for kind, _ in events)
         assert not language_server["cancelled"].is_set()
     assert supplied_inline == (layout == "running-snapshot")
+
+
+@pytest.mark.parametrize(
+    ("frames", "preview", "final", "rewrite"),
+    [
+        pytest.param([["Ordinary。\n"], ["Ordinary。\n"], ["Ordinary。\nNew suffix"]],
+                     "Ordinary。\nNew suffix", "Ordinary。\nNew suffix", False, id="repeat-and-append"),
+        pytest.param([["First section。\n"], ["First section。\n", "Second section"]],
+                     "First section。\n\nSecond section", "Second section", False, id="new-step"),
+        pytest.param([["Earlier draft。\n"], ["Revision"], ["Revision with a suffix"]],
+                     "Earlier draft。\n", "Revision with a suffix", True, id="replace-then-grow"),
+        pytest.param([["Draft header。\nStale buffered tail"], ["Draft header。"]],
+                     "Draft header。\n", "Draft header。", True, id="shorten-with-buffered-tail"),
+        pytest.param([["Short buffered draft"], ["Replacement"]],
+                     "", "Replacement", True, id="rewrite-before-first-delta"),
+        pytest.param([
+            ["Earlier draft。\n"],
+            ["Replacement\n<loopx-rev"],
+            ['Replacement\n<loopx-review-json>{"message":"Replacement","synthetic":"PRIVATE_SYNTHETIC_MARKER"}</loopx-review-json>'],
+        ], "Earlier draft。\n", "Replacement", True, id="rewrite-across-control-fragments"),
+        pytest.param([["Earlier draft。\n"], ["Revision"], ["Revision before cancellation"]],
+                     "Earlier draft。\n", None, True, id="cancel-after-rewrite"),
+    ],
+)
+def test_antigravity_stream_pauses_after_nonappend_revision(tmp_path, monkeypatch, frames, preview, final, rewrite):
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+    from loopx.chat_agent import CodexChatAgentError
+
+    target = "synthetic-cascade"
+    sent = None
+    frame = -1
+    methods = []
+    events = []
+
+    def steps():
+        rows = [{
+            "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+            "userInput": {"items": [{"text": sent}]},
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
+        }]
+        terminal = frame == len(frames) - 1
+        for index, text in enumerate(frames[frame], 1):
+            status = "CORTEX_STEP_STATUS_DONE" if terminal else "CORTEX_STEP_STATUS_GENERATING"
+            if terminal and final is None:
+                status = "CORTEX_STEP_STATUS_CANCELED"
+            rows.append({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": status,
+                "plannerResponse": {"response": text, "thinking": f"Synthetic activity for frame {frame}",
+                                    **({"stopReason": "STOP_REASON_STOP_PATTERN"} if terminal else {})},
+                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            })
+        return rows
+
+    def post(url, _token, method, payload, *, timeout=15.0):
+        nonlocal sent, frame
+        assert url == "http://127.0.0.1:1" and payload["cascadeId"] == target and timeout > 0
+        methods.append(method)
+        if method == "SendUserCascadeMessage":
+            sent = payload["items"][0]["text"]
+            return {}
+        if method == "GetCascadeTrajectory":
+            if sent is None:
+                return {"trajectory": {"cascadeId": target}, "status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
+            frame += 1
+            rows = steps()
+            if frame == len(frames) - 1:
+                return {"trajectory": {"cascadeId": target}, "status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": len(rows)}
+            return {"trajectory": {"cascadeId": target, "steps": rows},
+                    "status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": len(rows)}
+        assert method == "GetCascadeTrajectorySteps"
+        return {"cascadeId": target, "steps": steps()[payload["startIndex"]:payload["endIndex"]]}
+
+    monkeypatch.setattr(native, "_rpc_post", post)
+    adapter = native.AntigravityAdapter(
+        work_dir=tmp_path, objective="Synthetic report", cascade_id=target, ls_url="http://127.0.0.1:1",
+        csrf_token="synthetic-token", model_id="gemini-4-argon-high", model_placeholder="MODEL_PLACEHOLDER_M417",
+        hard_timeout_sec=4.0,
+    )
+
+    def run():
+        return adapter.start_turn("Synthetic planner revision", event_sink=lambda kind, payload: events.append((frame, kind, payload)))
+
+    if final is None:
+        with pytest.raises(CodexChatAgentError) as error:
+            run()
+        assert error.value.error_code == "upstream_transport_failure"
+        assert not any(kind in {"answer.final", "turn.native_result"} for _, kind, _ in events)
+    else:
+        assert run()["message"] == final
+        assert [payload["response"]["message"] for _, kind, payload in events if kind == "answer.final"] == [final]
+    assert methods.count("SendUserCascadeMessage") == methods.count("GetCascadeTrajectorySteps") == 1
+    assert "CancelCascadeInvocation" not in methods
+    assert "".join(payload["text"] for _, kind, payload in events if kind == "answer.delta") == preview
+    if rewrite:
+        assert not any(index >= 1 and kind == "answer.delta" for index, kind, _ in events)
+        assert any(index >= 1 and kind == "agent.phase" for index, kind, _ in events)

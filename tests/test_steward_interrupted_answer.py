@@ -265,6 +265,7 @@ def test_native_running_poll_reuses_only_complete_steps_for_the_current_input(
         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
         "userInput": {"items": [{"text": "An earlier request"}]}}
     frames = _native_frames()
+    frames[0]["steps"][-1]["plannerResponse"]["response"] = "progress 0\n"
     for frame in frames:
         for index, step in enumerate(frame["steps"], start=1):
             step["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = index
@@ -316,7 +317,7 @@ def test_native_running_poll_reuses_only_complete_steps_for_the_current_input(
 
     result = adapter.start_turn("Return the original result", event_sink=event_sink)
     assert result["message"] == "native final"
-    assert any(kind == "answer.delta" and "progress" in data["text"] for kind, data in events)
+    assert "".join(data["text"] for kind, data in events if kind == "answer.delta") == "progress 0\n"
     assert "Stale embedded final" not in json.dumps(events)
     assert detail_reads.count("CASCADE_RUN_STATUS_IDLE") == 1
     assert detail_reads.count("CASCADE_RUN_STATUS_RUNNING") == (0 if embedded == "complete" else 4)

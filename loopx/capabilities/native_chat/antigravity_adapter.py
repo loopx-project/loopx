@@ -14,7 +14,6 @@ from typing import Callable, Mapping, Sequence
 import uuid
 
 from ...chat import (
-    VisibleResponseStreamFilter,
     _turn_prompt,
     parse_agent_response as parse_agent_response,
 )
@@ -591,9 +590,8 @@ class AntigravityAdapter:
                     self._system_primed = True
                     self._pending_history.clear()
 
-        stream_filter = VisibleResponseStreamFilter()
+        answer_stream = _cascade._AntigravityAnswerStream()
         emitted_visible_delta = False
-        emitted_text_by_step: dict[int, str] = {}
         activity = AntigravityActivity(self.work_dir)
         latest_response_text = ""
         effective_idle_timeout = (
@@ -804,8 +802,7 @@ class AntigravityAdapter:
                         read_only_review=self._read_only_review,
                         event_sink=event_sink,
                         activity=activity,
-                        stream_filter=stream_filter,
-                        emitted_text_by_step=emitted_text_by_step,
+                        answer_stream=answer_stream,
                         observed_native_errors=observed_native_errors,
                         on_retire_active_turn=self._retire_active_turn,
                     )
@@ -854,10 +851,11 @@ class AntigravityAdapter:
                 **_native_completion_facts(target_cascade_id, current_steps),
                 "upstream_turn_id": turn_id,
             })
-            tail = stream_filter.finish()
-            if tail:
-                emitted_visible_delta = True
-                event_sink("answer.delta", {"text": tail})
+            if not answer_stream.paused:
+                tail = answer_stream.filter.finish()
+                if tail:
+                    emitted_visible_delta = True
+                    event_sink("answer.delta", {"text": tail})
 
         if not latest_response_text.strip():
             raise CodexChatAgentError(
@@ -876,7 +874,7 @@ class AntigravityAdapter:
                 {"role": "assistant", "content": str(parsed.get("message") or "")},
             ])
         if event_sink is not None:
-            if not emitted_visible_delta and str(parsed.get("message") or "").strip():
+            if not answer_stream.paused and not emitted_visible_delta and str(parsed.get("message") or "").strip():
                 event_sink("answer.delta", {"text": str(parsed["message"])})
             event_sink("answer.final", {"response": parsed})
         return parsed

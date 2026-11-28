@@ -608,21 +608,33 @@ def _planner_visible_text(planner: object) -> str:
     )
 
 
+class _AntigravityAnswerStream:
+    def __init__(self) -> None:
+        self.filter = VisibleResponseStreamFilter()
+        self.text_by_step: dict[int, str] = {}
+        self.paused = False
+
+
 def _stream_planner_step(
     *,
     step_idx: int,
     step_status: str,
     text: str,
     event_sink: EventSink | None,
-    stream_filter: VisibleResponseStreamFilter,
-    emitted_text_by_step: dict[int, str],
+    answer_stream: _AntigravityAnswerStream,
 ) -> bool:
-    prev_text = emitted_text_by_step.get(step_idx, "")
-    delta_chunk = text[len(prev_text) :] if text.startswith(prev_text) else text
+    if answer_stream.paused:
+        return False
+    prev_text = answer_stream.text_by_step.get(step_idx, "")
+    if not text.startswith(prev_text):
+        # The terminal response replaces the append-only preview.
+        answer_stream.paused = True
+        return False
+    delta_chunk = text[len(prev_text) :]
     emitted = False
     if delta_chunk and event_sink is not None:
         if not prev_text:
-            combined_marker = stream_filter.marker_pending + delta_chunk.lstrip()
+            combined_marker = answer_stream.filter.marker_pending + delta_chunk.lstrip()
             continues_control_tag = bool(
                 combined_marker
                 and (
@@ -637,7 +649,7 @@ def _stream_planner_step(
             ):
                 return False
             prior_texts = [
-                val for idx, val in sorted(emitted_text_by_step.items()) if idx != step_idx and val
+                val for idx, val in sorted(answer_stream.text_by_step.items()) if idx != step_idx and val
             ]
             if prior_texts and not delta_chunk.startswith("\n") and not continues_control_tag:
                 last_prior = prior_texts[-1]
@@ -648,11 +660,11 @@ def _stream_planner_step(
                     if not last_prior.endswith("\n\n")
                     else ""
                 ) + delta_chunk
-        visible_delta = stream_filter.feed(delta_chunk)
+        visible_delta = answer_stream.filter.feed(delta_chunk)
         if visible_delta:
             emitted = True
             event_sink("answer.delta", {"text": visible_delta})
-    emitted_text_by_step[step_idx] = text
+    answer_stream.text_by_step[step_idx] = text
     return emitted
 
 
@@ -698,8 +710,7 @@ def _process_turn_steps(
     read_only_review: bool,
     event_sink: EventSink | None,
     activity: AntigravityActivity,
-    stream_filter: VisibleResponseStreamFilter,
-    emitted_text_by_step: dict[int, str],
+    answer_stream: _AntigravityAnswerStream,
     observed_native_errors: set[int],
     on_retire_active_turn: Callable[[], None],
 ) -> tuple[str, bool]:
@@ -767,8 +778,7 @@ def _process_turn_steps(
                     step_status=step_status,
                     text=text,
                     event_sink=event_sink,
-                    stream_filter=stream_filter,
-                    emitted_text_by_step=emitted_text_by_step,
+                    answer_stream=answer_stream,
                 ):
                     emitted_visible_delta = True
         elif step_type == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
