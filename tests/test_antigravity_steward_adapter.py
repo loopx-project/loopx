@@ -2130,7 +2130,7 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
         pytest.param("GENERATING", [{"counter": index} for index in range(5)], False, 0, id="malformed-object"),
         pytest.param("GENERATING", [1, 2, 3, 4, 5], False, 0, id="malformed-integer"),
         pytest.param("GENERATING", [f"Synthetic planning {index}" for index in range(5)], True, 5, id="text-progress"),
-        pytest.param("CANCELED", [f"Synthetic canceled summary {index}" for index in range(5)], False, 5,
+        pytest.param("CANCELED", [f"Synthetic canceled summary {index}" for index in range(5)], False, 0,
                      id="canceled-summary"),
         pytest.param(
             "GENERATING",

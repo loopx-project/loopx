@@ -1,6 +1,8 @@
 """Native observations become bounded owner activity, never a transcript."""
 import json
 
+import pytest
+
 from loopx.capabilities.native_chat.antigravity_activity import AntigravityActivity
 
 
@@ -47,6 +49,35 @@ def test_thinking_summary_drops_a_boilerplate_only_preamble(tmp_path):
     assert [(row["method"], row["step"]["kind"]) for row in events] == [("item/started", "reasoning")]
     assert events[0]["step"].get("reasoning_summary") is None
     assert events[0]["step"]["title"] == ""
+
+
+@pytest.mark.parametrize("canceled_body", [None, {}, "malformed", {"thinking": "Late canceled summary."}])
+def test_cancellation_finishes_only_observed_reasoning_without_adding_text(tmp_path, canceled_body):
+    activity = AntigravityActivity(tmp_path)
+    observed = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_GENERATING",
+        "plannerResponse": {"thinking": f"Reading {tmp_path}/source.txt"},
+    }
+    observed_update = {**observed, "plannerResponse": {"thinking": f"Checking {tmp_path}/source.txt"}}
+    canceled = {**observed, "status": "CORTEX_STEP_STATUS_CANCELED", "plannerResponse": canceled_body}
+
+    assert activity.observe(9, canceled) == []
+    assert activity.observe(9, observed) == []
+
+    started, = activity.observe(1, observed)
+    updated, = activity.observe(1, observed_update)
+    terminal, = activity.observe(1, canceled)
+    assert started["method"] == "item/started"
+    assert updated["method"] == "item/reasoning/summaryTextDelta"
+    assert terminal["method"] == "item/completed"
+    assert terminal["step"]["id"] == started["step"]["id"]
+    assert terminal["step"]["state"] == "completed"
+    assert terminal["step"]["reasoning_summary"] is True
+    assert terminal["step"]["detail"] == "Checking source.txt"
+    assert str(tmp_path) not in json.dumps(terminal)
+    assert activity.observe(1, canceled) == []
+    assert activity.observe(1, observed) == []
 
 
 def test_command_redaction_failure_and_output_observation_use_shared_contract(tmp_path):

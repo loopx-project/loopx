@@ -4824,6 +4824,67 @@ theorem antigravity_cancellation_status_change_advances_time (normalize : String
     (old now : Nat) (previous current : AntigravityThinkingField) :
     antigravityCanceledThinkingProgressTime normalize old now true false true previous current = now := rfl
 
+/- Each phase is keyed by one native planner step. Summary values represent
+   redacted presentation text. Cancellation keeps that presentation and
+   ignores the canceled payload, including an omitted planner body. -/
+inductive AntigravityReasoningActivityState where
+  | unseen
+  | running (summary : Option String)
+  | terminal
+
+inductive AntigravityReasoningActivityObservation where
+  | summary (redacted : Option String)
+  | done (redacted : Option String)
+  | canceled (late : Option String)
+
+inductive AntigravityReasoningActivityEvent where
+  | started (summary : Option String)
+  | updated (summary : Option String)
+  | ended (summary : Option String)
+
+def antigravityReasoningActivityStep :
+    AntigravityReasoningActivityState → AntigravityReasoningActivityObservation →
+      AntigravityReasoningActivityState × List AntigravityReasoningActivityEvent
+  | .terminal, _ => (.terminal, [])
+  | .unseen, .canceled _ => (.terminal, [])
+  | .running summary, .canceled _ => (.terminal, [.ended summary])
+  | .unseen, .summary summary => (.running summary, [.started summary])
+  | .running previous, .summary summary =>
+    (.running summary, if previous == summary then [] else [.updated summary])
+  | .unseen, .done summary => (.terminal, [.started summary, .ended summary])
+  | .running previous, .done summary =>
+    (.terminal, if previous == summary then [.ended summary] else [.updated summary, .ended summary])
+
+theorem antigravity_first_seen_cancel_emits_no_reasoning (late : Option String) :
+    antigravityReasoningActivityStep .unseen (.canceled late) = (.terminal, []) := rfl
+
+theorem antigravity_cancel_ends_reasoning_with_last_summary (observed late : Option String) :
+    antigravityReasoningActivityStep (.running observed) (.canceled late) = (.terminal, [.ended observed]) := rfl
+
+theorem antigravity_cancel_without_planner_body_ends_reasoning (observed : Option String) :
+    antigravityReasoningActivityStep (.running observed) (.canceled none) = (.terminal, [.ended observed]) := rfl
+
+theorem antigravity_cancel_replay_has_no_second_terminal_event (observed late replay : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep (.running observed) (.canceled late)).1
+      (.canceled replay) = (.terminal, []) := rfl
+
+theorem antigravity_late_summary_cannot_reopen_canceled_reasoning (late replay : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep .unseen (.canceled late)).1
+      (.summary replay) = (.terminal, []) := rfl
+
+theorem antigravity_active_reasoning_starts_normally (summary : Option String) :
+    antigravityReasoningActivityStep .unseen (.summary summary) = (.running summary, [.started summary]) := rfl
+
+theorem antigravity_done_reasoning_uses_new_valid_summary
+    (previous summary : Option String) (different : previous ≠ summary) :
+    antigravityReasoningActivityStep (.running previous) (.done summary) =
+      (.terminal, [.updated summary, .ended summary]) := by
+  simp [antigravityReasoningActivityStep, different]
+
+theorem antigravity_cancel_after_done_has_no_duplicate_event (observed late : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep .unseen (.done observed)).1
+      (.canceled late) = (.terminal, []) := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5451,5 +5512,14 @@ theorem antigravity_cancellation_status_change_advances_time (normalize : String
 #print axioms antigravity_changed_active_summary_advances_idle_time
 #print axioms antigravity_other_progress_advances_time_with_canceled_summaries
 #print axioms antigravity_cancellation_status_change_advances_time
+
+#print axioms antigravity_first_seen_cancel_emits_no_reasoning
+#print axioms antigravity_cancel_ends_reasoning_with_last_summary
+#print axioms antigravity_cancel_without_planner_body_ends_reasoning
+#print axioms antigravity_cancel_replay_has_no_second_terminal_event
+#print axioms antigravity_late_summary_cannot_reopen_canceled_reasoning
+#print axioms antigravity_active_reasoning_starts_normally
+#print axioms antigravity_done_reasoning_uses_new_valid_summary
+#print axioms antigravity_cancel_after_done_has_no_duplicate_event
 
 end StewardPrSignalPagination

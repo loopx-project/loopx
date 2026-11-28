@@ -29,6 +29,7 @@ class AntigravityActivity:
         self.started: set[str] = set()
         self.completed: set[str] = set()
         self.thinking_digests: dict[str, str] = {}
+        self.reasoning_steps: dict[str, dict[str, Any]] = {}
         self.output_digests: dict[str, str] = {}
         self.tool_calls: dict[str, dict[str, Any] | None] = {}
 
@@ -37,6 +38,8 @@ class AntigravityActivity:
 
         def emit(method: str, step: dict[str, Any] | None) -> None:
             if step:
+                if step["kind"] == "reasoning" and step["state"] == "running":
+                    self.reasoning_steps[step["id"]] = step.copy()
                 label = ({"reasoning": "Agent 正在思考", "command": "Agent 正在执行命令",
                           "tool": "Agent 正在调用工具"}[step["kind"]]
                          if method != "item/completed" else "Agent 返回了处理状态")
@@ -47,23 +50,34 @@ class AntigravityActivity:
                 self.started.add(item["id"])
                 emit("item/started", self.steps.started(item))
 
-        def finish(item: dict[str, Any]) -> None:
+        def finish(item: dict[str, Any], *, previous_step: dict[str, Any] | None = None) -> None:
             if item["id"] not in self.completed:
                 self.completed.add(item["id"])
-                emit("item/completed", self.steps.completed(item))
+                step = self.steps.completed(item)
+                if step is not None and previous_step is not None:
+                    step = {**previous_step, **step, "title": previous_step["title"]}
+                self.reasoning_steps.pop(item["id"], None)
+                emit("item/completed", step)
 
         kind = native.get("type")
         status = native.get("status")
         if kind == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            item_id = f"agy_think_{index}"
+            if status == "CORTEX_STEP_STATUS_CANCELED":
+                previous_step = self.reasoning_steps.get(item_id)
+                if previous_step is None:
+                    self.completed.add(item_id)
+                else:
+                    # Keep the published summary even if the terminal payload was dropped or rewritten.
+                    finish({"id": item_id, "type": "reasoning"}, previous_step=previous_step)
             planner = native.get("plannerResponse")
             if not isinstance(planner, dict):
                 return events
             thinking = planner.get("thinking")
-            if isinstance(thinking, str) and thinking:
+            if item_id not in self.completed and isinstance(thinking, str) and thinking:
                 summary = _clean_thinking_summary(thinking)
                 # Project only the native thinking summary (`thinking`), never
                 # `rawThinking`, through the shared path/secret redacting owner.
-                item_id = f"agy_think_{index}"
                 item: dict[str, Any] = {
                     "id": item_id,
                     "type": "reasoning",
@@ -74,7 +88,7 @@ class AntigravityActivity:
                     if digest:
                         self.thinking_digests[item_id] = digest
                     start(item)
-                elif digest and self.thinking_digests.get(item_id) != digest and item_id not in self.completed:
+                elif digest and self.thinking_digests.get(item_id) != digest:
                     self.thinking_digests[item_id] = digest
                     emit(
                         "item/reasoning/summaryTextDelta",
