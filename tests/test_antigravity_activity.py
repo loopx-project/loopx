@@ -240,6 +240,55 @@ def test_late_tool_declaration_preserves_observed_action_row(tmp_path, mode):
         assert other_done["step"]["id"] == other["step"]["id"]
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["linked", "omitted-body", "unseen", "pending-linked", "competing-index", "already-completed"],
+)
+def test_canceled_code_action_finishes_only_its_observed_row(tmp_path, case):
+    activity = AntigravityActivity(tmp_path)
+    call_id = "synthetic-id"
+    linked = case in {"linked", "pending-linked", "competing-index", "already-completed"}
+    metadata = {"toolCall": {"id": call_id}} if linked else {}
+    if linked:
+        planned, = activity.observe(1, {
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "plannerResponse": {"toolCalls": [{"id": call_id, "name": "synthetic_tool"}]},
+        })
+        existing_id = planned["step"]["id"]
+
+    active = {
+        "type": "CORTEX_STEP_TYPE_CODE_ACTION",
+        "status": "CORTEX_STEP_STATUS_RUNNING",
+        "metadata": metadata,
+        "codeAction": {},
+    }
+    if case == "already-completed":
+        activity.observe(2, {**active, "status": "CORTEX_STEP_STATUS_DONE"})
+    elif case not in {"unseen", "pending-linked"}:
+        for event in activity.observe(2, active):
+            existing_id = event["step"]["id"]
+
+    canceled = {**active, "status": "CORTEX_STEP_STATUS_CANCELED"}
+    if case == "omitted-body":
+        canceled.pop("codeAction")
+    action_index = 3 if case == "competing-index" else 2
+    result = activity.observe(action_index, canceled)
+
+    if case in {"unseen", "competing-index", "already-completed"}:
+        assert result == []
+    else:
+        ended, = result
+        assert ended["method"] == "item/completed"
+        assert ended["step"]["id"] == existing_id
+        assert ended["step"]["state"] == "completed"
+    assert activity.observe(action_index, canceled) == []
+    assert activity.observe(action_index, active) == []
+    if case == "competing-index":
+        ended, = activity.observe(2, {**active, "status": "CORTEX_STEP_STATUS_DONE"})
+        assert ended["step"]["id"] == existing_id
+
+
 def test_observed_native_file_view_redacts_uri_and_never_emits_contents(tmp_path):
     activity = AntigravityActivity(tmp_path)
     native = {"type": "CORTEX_STEP_TYPE_VIEW_FILE", "status": "CORTEX_STEP_STATUS_DONE",

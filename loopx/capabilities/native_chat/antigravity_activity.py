@@ -44,13 +44,17 @@ class AntigravityActivity:
         self.tool_row_slots: dict[int, dict[tuple[str | None, str | int], int]] = {}
         self.code_actions: dict[int, tuple[str | None, dict[str, Any]]] = {}
         self.code_action_indices: dict[str, int | None] = {}
+        self.canceled_code_actions: set[int] = set()
 
     def observe_code_action_ids(self, steps: Iterable[tuple[int, dict[str, Any]]]) -> None:
         """Record exact call IDs before planner declarations are projected."""
         for index, step in steps:
+            status = step.get("status")
             if (
                 step.get("type") == "CORTEX_STEP_TYPE_CODE_ACTION"
-                and step.get("status") != "CORTEX_STEP_STATUS_WAITING"
+                and status != "CORTEX_STEP_STATUS_WAITING"
+                and index not in self.canceled_code_actions
+                and (status != "CORTEX_STEP_STATUS_CANCELED" or index not in self.code_actions)
                 and isinstance(step.get("codeAction"), dict)
             ):
                 self._record_code_action_id(index, _code_action_call_id(step))
@@ -175,9 +179,22 @@ class AntigravityActivity:
             # A finished planner has only requested the tool.
             #  never fabricate that transition.
         elif kind == "CORTEX_STEP_TYPE_CODE_ACTION":
-            if not isinstance(native.get("codeAction"), dict):
+            if index in self.canceled_code_actions:
                 return events
             call_id = _code_action_call_id(native)
+            if status == "CORTEX_STEP_STATUS_CANCELED":
+                self.canceled_code_actions.add(index)
+                observed = self.code_actions.get(index)
+                canceled_item: dict[str, Any] | None = None
+                if observed is not None:
+                    canceled_item = observed[1]
+                elif call_id is not None and self.code_action_indices.get(call_id, index) == index:
+                    canceled_item = self.tool_calls.get(call_id)
+                if canceled_item is not None and canceled_item["id"] in self.started:
+                    finish(canceled_item)
+                return events
+            if not isinstance(native.get("codeAction"), dict):
+                return events
             self._record_code_action_id(index, call_id)
             observed = self.code_actions.get(index)
             if observed is None:

@@ -5187,6 +5187,51 @@ theorem antigravity_replacement_batch_id_cannot_claim_conflicting_action (row pr
     antigravitySameBatchDeclarationMatches ⟨row, .known previous⟩ (some current) current true = false := by
   simp [antigravitySameBatchDeclarationMatches, antigravityObserveLateCallId, antigravityEnrichActionCall, different]
 
+/- Each cancellation refers to one validated native action coordinate.
+   The target is its published row or a uniquely associated declared row.
+   Open visibility abstracts the producer's started and completed sets. -/
+def antigravityCanceledActionTarget (observed : Option Nat) (owner : AntigravityToolActivityOwner)
+    (available : Bool) : Option Nat :=
+  match observed with
+  | some row => some row
+  | none => if available then antigravityResolveToolOwner owner else none
+
+def antigravityObserveActionCancellation (alreadyCanceled : Bool) (observed : Option Nat)
+    (owner : AntigravityToolActivityOwner) (available openRow : Bool) : Bool × Option Nat :=
+  if alreadyCanceled then (true, none)
+  else (true, if openRow then antigravityCanceledActionTarget observed owner available else none)
+
+def antigravityCodeActionCanProject (alreadyCanceled : Bool) : Bool :=
+  !alreadyCanceled
+
+theorem antigravity_cancel_action_closes_observed_row_even_without_body
+    (row : Nat) (owner : AntigravityToolActivityOwner) (available : Bool) :
+    antigravityObserveActionCancellation false (some row) owner available true = (true, some row) := rfl
+
+theorem antigravity_first_cancel_closes_exact_pending_tool_row (row : Nat) :
+    antigravityObserveActionCancellation false none (.attached row) true true = (true, some row) := rfl
+
+theorem antigravity_unseen_canceled_action_does_not_invent_row :
+    antigravityObserveActionCancellation false none .unknown true false = (true, none) := rfl
+
+theorem antigravity_competing_action_cannot_close_pending_tool_row (row : Nat) :
+    antigravityObserveActionCancellation false none (.attached row) false true = (true, none) := rfl
+
+theorem antigravity_ambiguous_canceled_action_cannot_close_tool_row :
+    antigravityObserveActionCancellation false none .ambiguous true true = (true, none) := rfl
+
+theorem antigravity_cancel_after_completion_has_no_second_event (row : Nat) :
+    antigravityObserveActionCancellation false (some row) .unknown true false = (true, none) := rfl
+
+theorem antigravity_repeated_action_cancel_has_no_second_event
+    (observed : Option Nat) (owner : AntigravityToolActivityOwner) (available openRow : Bool) :
+    antigravityObserveActionCancellation true observed owner available openRow = (true, none) := rfl
+
+theorem antigravity_late_running_snapshot_cannot_reopen_canceled_action
+    (observed : Option Nat) (owner : AntigravityToolActivityOwner) (available openRow : Bool) :
+    antigravityCodeActionCanProject (antigravityObserveActionCancellation false observed owner available openRow).1 =
+      false := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5879,5 +5924,14 @@ theorem antigravity_replacement_batch_id_cannot_claim_conflicting_action (row pr
 #print axioms antigravity_conflicting_batch_id_cannot_claim_action
 
 #print axioms antigravity_replacement_batch_id_cannot_claim_conflicting_action
+
+#print axioms antigravity_cancel_action_closes_observed_row_even_without_body
+#print axioms antigravity_first_cancel_closes_exact_pending_tool_row
+#print axioms antigravity_unseen_canceled_action_does_not_invent_row
+#print axioms antigravity_competing_action_cannot_close_pending_tool_row
+#print axioms antigravity_ambiguous_canceled_action_cannot_close_tool_row
+#print axioms antigravity_cancel_after_completion_has_no_second_event
+#print axioms antigravity_repeated_action_cancel_has_no_second_event
+#print axioms antigravity_late_running_snapshot_cannot_reopen_canceled_action
 
 end StewardPrSignalPagination

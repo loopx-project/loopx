@@ -142,7 +142,7 @@ def test_original_queue_returns_missing_final_message_from_retained_native_resul
 
 @pytest.mark.parametrize("status, expected", [
     ("DONE", "completed"), ("ERROR", "failed"), ("RUNNING", None),
-    ("GENERATING", None), ("WAITING", None), ("CANCELED", None), ("CLEARED", None),
+    ("GENERATING", None), ("WAITING", None), ("CANCELED", "completed"), ("CLEARED", None),
 ])
 def test_native_code_action_reports_only_its_observed_tool_result(tmp_path, status, expected):
     from loopx.capabilities.native_chat.antigravity_activity import AntigravityActivity
