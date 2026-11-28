@@ -3234,6 +3234,81 @@ theorem antigravity_timeout_validation_never_leaks_arithmetic_error (check : Ant
   | finite positive => cases positive <;> decide
   | _ => decide
 
+/- The RPC decoder distinguishes an absent field, a JSON integer and every
+   other representation. Rotation eligibility abstracts history and status. -/
+inductive AntigravityDeclaredCount where
+  | missing
+  | integer (value : Int)
+  | malformed
+
+inductive AntigravityResumeOutcome where
+  | resume
+  | rotate
+  | resumeFailed
+
+def checkedAntigravityResumeCount (fallback : Option Nat) : AntigravityDeclaredCount → Option Nat
+  | .missing => fallback
+  | .integer value => if 0 ≤ value then some value.toNat else none
+  | .malformed => none
+
+def antigravityResumeMayRotate (eligible : Bool) (limit steps : Nat) : Bool :=
+  eligible && decide (0 < limit ∧ limit ≤ steps)
+
+def classifyAntigravityTrajectoryResume (declared : AntigravityDeclaredCount) (listLength : Nat)
+    (eligible : Bool) (limit : Nat) : AntigravityResumeOutcome :=
+  match checkedAntigravityResumeCount (some listLength) declared with
+  | none => .resumeFailed
+  | some steps => if antigravityResumeMayRotate eligible limit steps then .rotate else .resume
+
+def classifyAntigravitySummaryResume (declared : AntigravityDeclaredCount)
+    (eligible : Bool) (limit : Nat) : AntigravityResumeOutcome :=
+  match checkedAntigravityResumeCount none declared with
+  | none => .resumeFailed
+  | some steps => if antigravityResumeMayRotate eligible limit steps then .rotate else .resumeFailed
+
+theorem antigravity_malformed_trajectory_count_never_rotates (listLength limit : Nat) (eligible : Bool) :
+    classifyAntigravityTrajectoryResume .malformed listLength eligible limit = .resumeFailed := rfl
+
+theorem antigravity_malformed_summary_count_never_rotates (limit : Nat) (eligible : Bool) :
+    classifyAntigravitySummaryResume .malformed eligible limit = .resumeFailed := rfl
+
+theorem antigravity_negative_count_blocks_both_resume_reads (value : Int) (negative : value < 0)
+    (listLength limit : Nat) (eligible : Bool) :
+    classifyAntigravityTrajectoryResume (.integer value) listLength eligible limit = .resumeFailed ∧
+      classifyAntigravitySummaryResume (.integer value) eligible limit = .resumeFailed := by
+  have rejected : ¬ 0 ≤ value := by omega
+  simp [classifyAntigravityTrajectoryResume, classifyAntigravitySummaryResume,
+    checkedAntigravityResumeCount, rejected]
+
+theorem antigravity_explicit_zero_count_ignores_nonempty_list (listLength : Nat) :
+    classifyAntigravityTrajectoryResume (.integer 0) listLength true 1 = .resume := rfl
+
+theorem antigravity_missing_trajectory_count_uses_step_list :
+    classifyAntigravityTrajectoryResume .missing 3 true 3 = .rotate := rfl
+
+theorem antigravity_missing_summary_count_never_rotates (limit : Nat) (eligible : Bool) :
+    classifyAntigravitySummaryResume .missing eligible limit = .resumeFailed := rfl
+
+theorem antigravity_valid_count_at_limit_rotates_on_both_reads :
+    classifyAntigravityTrajectoryResume (.integer 3) 0 true 3 = .rotate ∧
+      classifyAntigravitySummaryResume (.integer 3) true 3 = .rotate := ⟨rfl, rfl⟩
+
+theorem antigravity_ineligible_rotation_preserves_only_trajectory_resume :
+    classifyAntigravityTrajectoryResume (.integer 3) 0 false 3 = .resume ∧
+      classifyAntigravitySummaryResume (.integer 3) false 3 = .resumeFailed := ⟨rfl, rfl⟩
+
+theorem antigravity_summary_rotation_checks_threshold (declared : AntigravityDeclaredCount)
+    (eligible : Bool) (limit : Nat)
+    (rotated : classifyAntigravitySummaryResume declared eligible limit = .rotate) :
+    ∃ steps, checkedAntigravityResumeCount none declared = some steps ∧
+      eligible = true ∧ 0 < limit ∧ limit ≤ steps := by
+  cases count : checkedAntigravityResumeCount none declared with
+  | none => simp [classifyAntigravitySummaryResume, count] at rotated
+  | some steps =>
+    have allowed : eligible = true ∧ 0 < limit ∧ limit ≤ steps := by
+      simpa [classifyAntigravitySummaryResume, count, antigravityResumeMayRotate] using rotated
+    exact ⟨steps, rfl, allowed⟩
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -3627,5 +3702,14 @@ theorem antigravity_timeout_validation_never_leaks_arithmetic_error (check : Ant
 #print axioms antigravity_timeout_rejects_nonnumeric_value
 #print axioms antigravity_timeout_normalizes_overflow_to_invalid_argument
 #print axioms antigravity_timeout_validation_never_leaks_arithmetic_error
+#print axioms antigravity_malformed_trajectory_count_never_rotates
+#print axioms antigravity_malformed_summary_count_never_rotates
+#print axioms antigravity_negative_count_blocks_both_resume_reads
+#print axioms antigravity_explicit_zero_count_ignores_nonempty_list
+#print axioms antigravity_missing_trajectory_count_uses_step_list
+#print axioms antigravity_missing_summary_count_never_rotates
+#print axioms antigravity_valid_count_at_limit_rotates_on_both_reads
+#print axioms antigravity_ineligible_rotation_preserves_only_trajectory_resume
+#print axioms antigravity_summary_rotation_checks_threshold
 
 end StewardPrSignalPagination

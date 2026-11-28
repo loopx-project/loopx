@@ -61,6 +61,7 @@ from .antigravity_discovery import (
     _as_int,
     _cascade_summary_entry,
     _is_dict,
+    _is_strict_int,
     _local_url as _local_url,
     _rpc_post as _rpc_post,
     _subdict,
@@ -347,15 +348,16 @@ class AntigravityAdapter:
                     {"cascadeId": cascade_id}, timeout=10.0,
                 )
                 if _is_dict(traj) and traj.get("trajectory"):
-                    resumed = True
                     raw_steps = _subdict(traj, "trajectory").get("steps")
                     fallback_len = len(raw_steps) if isinstance(raw_steps, list) else 0
-                    total_steps = _as_int(traj.get("numTotalSteps")) or fallback_len
-                    rotate_now = (
-                        max_steps > 0 and total_steps >= max_steps
-                        and traj.get("status") != "CASCADE_RUN_STATUS_RUNNING"
-                        and history is not None
-                    )
+                    total_steps = traj.get("numTotalSteps", fallback_len)
+                    if _is_strict_int(total_steps) and total_steps >= 0:
+                        resumed = True
+                        rotate_now = (
+                            max_steps > 0 and total_steps >= max_steps
+                            and traj.get("status") != "CASCADE_RUN_STATUS_RUNNING"
+                            and history is not None
+                        )
             except CodexChatAgentError as exc:
                 resumed = False
                 if (
@@ -369,9 +371,11 @@ class AntigravityAdapter:
                         )
                     except CodexChatAgentError:
                         entry = None
+                    summary_steps = entry.get("stepCount") if entry is not None else None
                     if (
                         entry is not None
-                        and _as_int(entry.get("stepCount")) >= max_steps
+                        and _is_strict_int(summary_steps)
+                        and summary_steps >= max_steps
                         and entry.get("status") != "CASCADE_RUN_STATUS_RUNNING"
                     ):
                         rotate_now = True

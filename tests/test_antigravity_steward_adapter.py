@@ -109,8 +109,9 @@ def language_server(monkeypatch):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method = self.path.rsplit("/", 1)[-1]
             state["calls"].append((method, body))
-            if "raw_rpc_response" in state:
-                status, raw_body = state["raw_rpc_response"]
+            raw_response = state.get("raw_rpc_responses", {}).get(method, state.get("raw_rpc_response"))
+            if raw_response is not None:
+                status, raw_body = raw_response
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(raw_body)))
                 self.end_headers()
@@ -3081,3 +3082,59 @@ def test_antigravity_start_rolls_over_via_summary_when_trajectory_read_times_out
             history=[{"role": "user", "content": "prior req"}],
         )
     assert small_err.value.error_code == "resume_failed"
+
+
+@pytest.mark.parametrize(
+    ("source", "count_fields", "expected"),
+    [
+        pytest.param("trajectory", {}, "rotate", id="missing-count-uses-step-list"),
+        pytest.param("trajectory", {"numTotalSteps": 0}, "resume", id="explicit-zero-wins"),
+        pytest.param("trajectory", {"numTotalSteps": None}, "resume_failed", id="null-cannot-use-step-list"),
+        pytest.param("trajectory", {"numTotalSteps": -1}, "resume_failed", id="negative-count"),
+        pytest.param("trajectory", {"numTotalSteps": True}, "resume_failed", id="boolean-count"),
+        pytest.param("trajectory", {"numTotalSteps": 1.25}, "resume_failed", id="fractional-count"),
+        pytest.param("trajectory", {"numTotalSteps": "1"}, "resume_failed", id="stringified-count"),
+        pytest.param("trajectory", {"numTotalSteps": "pending"}, "resume_failed", id="text-count"),
+        pytest.param("trajectory", {"numTotalSteps": {"state": "pending"}}, "resume_failed", id="object-count"),
+        pytest.param("summary", {"stepCount": "1"}, "resume_failed", id="summary-stringified-count"),
+        pytest.param("summary", {"stepCount": 1.25}, "resume_failed", id="summary-fractional-count"),
+        pytest.param("summary", {"stepCount": True}, "resume_failed", id="summary-boolean-count"),
+        pytest.param("summary", {"stepCount": "pending"}, "resume_failed", id="summary-text-count"),
+    ],
+)
+def test_antigravity_resume_validates_step_count_before_rollover(tmp_path, language_server, source, count_fields, expected):
+    from loopx.chat_agent import CodexChatAgentError
+
+    cascade_id = "synthetic-existing"
+    idle = "CASCADE_RUN_STATUS_IDLE"
+    calls = ["GetCascadeModelConfigData", "GetCascadeTrajectory"]
+    if source == "trajectory":
+        trajectory = {"trajectory": {"cascadeId": cascade_id, "steps": [{}]}, "status": idle, **count_fields}
+        language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(trajectory).encode())}
+    else:
+        summary = {"trajectorySummaries": {cascade_id: {"status": idle, **count_fields}}}
+        language_server["raw_rpc_responses"] = {
+            "GetCascadeTrajectory": (200, b"[]"),
+            "GetAllCascadeTrajectories": (200, json.dumps(summary).encode()),
+        }
+        calls.append("GetAllCascadeTrajectories")
+
+    options = {
+        "resume_thread_id": cascade_id,
+        "history": [],
+        "env": {
+            "ANTIGRAVITY_LS_URL": language_server["url"],
+            "ANTIGRAVITY_CSRF_TOKEN": "synthetic-csrf-token",
+            "LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS": "1",
+        },
+    }
+    if expected == "resume_failed":
+        with pytest.raises(CodexChatAgentError) as failure:
+            adapter_for(tmp_path, **options)
+        assert failure.value.error_code == "resume_failed"
+    else:
+        adapter = adapter_for(tmp_path, **options)
+        assert adapter.cascade_id == (cascade_id if expected == "resume" else "synthetic-cascade")
+    if expected == "rotate":
+        calls.append("StartCascade")
+    assert [method for method, _ in language_server["calls"]] == calls
