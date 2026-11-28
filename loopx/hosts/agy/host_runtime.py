@@ -155,6 +155,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
         _rpc_post,
         discover_antigravity_language_server,
     )
+    from ...capabilities.native_chat.antigravity_cascade import _require_step_page_identity
 
     address = os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_LS_URL")
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
@@ -183,13 +184,15 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
             return None
 
         def fetch_steps(offset: int, end: int) -> Any:
-            return _rpc_post(
+            response = _rpc_post(
                 url,
                 token,
                 "GetCascadeTrajectorySteps",
                 {**payload, "stepOffset": offset, "startIndex": offset, "endIndex": end},
                 timeout=2,
-            ).get("steps")
+            )
+            _require_step_page_identity(response, args.conversation_id)
+            return response.get("steps")
 
         start = max(0, total - 128)
         loaded = _read_trajectory_steps(fetch_steps, start=start, total=total)

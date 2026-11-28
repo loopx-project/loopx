@@ -210,6 +210,7 @@ def _antigravity_trajectory_steps(
 ) -> list[ProofObject] | None:
     """Load complete trajectory steps from an idle Antigravity cascade."""
     from .antigravity_adapter import _read_trajectory_steps, _rpc_post
+    from .antigravity_cascade import _require_step_page_identity
 
     trajectory = _mapping(traj.get("trajectory"))
     if trajectory.get("cascadeId") != cascade_id:
@@ -223,23 +224,24 @@ def _antigravity_trajectory_steps(
             and all(isinstance(step, dict) for step in inline_steps)
         ):
             return [cast(ProofObject, step) for step in inline_steps]
-        try:
-            loaded = _read_trajectory_steps(
-                lambda offset, end: _rpc_post(
-                    url,
-                    csrf_token,
-                    "GetCascadeTrajectorySteps",
-                    {
-                        "cascadeId": cascade_id,
-                        "stepOffset": offset,
-                        "startIndex": offset,
-                        "endIndex": end,
-                    },
-                    timeout=5.0,
-                ).get("steps"),
-                start=0,
-                total=total,
+        def fetch_page(offset: int, end: int) -> object:
+            response = _rpc_post(
+                url,
+                csrf_token,
+                "GetCascadeTrajectorySteps",
+                {
+                    "cascadeId": cascade_id,
+                    "stepOffset": offset,
+                    "startIndex": offset,
+                    "endIndex": end,
+                },
+                timeout=5.0,
             )
+            _require_step_page_identity(response, cascade_id)
+            return response.get("steps")
+
+        try:
+            loaded = _read_trajectory_steps(fetch_page, start=0, total=total)
             if loaded is None:
                 return None
             after = _rpc_post(

@@ -757,7 +757,8 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
                             },
                         }
                         for idx, step in enumerate(all_steps[offset:slice_end], start=offset)
-                    ]
+                    ],
+                    **entry.get("step_page_fields", {}).get(offset, {}),
                 }
             else:
                 raise AssertionError(method)
@@ -1050,6 +1051,24 @@ def test_steward_antigravity_report_failure_verification_fails_closed_on_running
         assert not (old_folder / REPORT_FAILURE_PROOF).exists()
         assert not contradiction_ledger.exists()
         ctx["ls_state"]["steps_error"] = False
+
+        paged_snapshot = ctx["ls_state"]["trajectories"]["ag-guard-1"]
+        paged_snapshot.update(omit_inline_steps=True, numTotalSteps=2, steps=[
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
+        ])
+        for conflicting_identity in ({"trajectory": {"cascadeId": "other-cascade"}}, {"cascadeId": None}):
+            paged_snapshot["step_page_fields"] = {
+                0: {"cascadeId": "ag-guard-1"},
+                1: conflicting_identity,
+            }
+            calls = ctx["ls_state"]["step_rpc_calls"]
+            calls.clear()
+            assert host.report_window_failure_verified(initial, old) is False
+            assert [call["offset"] for call in calls] == [0, 1]
+            assert not (old_folder / REPORT_FAILURE_PROOF).exists()
+            assert not contradiction_ledger.exists()
+            assert reports.current_window(owner)[1]["window_id"] == old["window_id"]
 
         # 2. Running cascade status or running step holds safely without writing durable contradiction.
         ctx["ls_state"]["trajectories"]["ag-guard-1"] = {

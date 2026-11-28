@@ -234,6 +234,14 @@ def _observed_turn_steps(
     return current, covered
 
 
+def _require_step_page_identity(response: JsonMap, cascade_id: str) -> None:
+    if not _trajectory_identity_matches(response, cascade_id):
+        raise CodexChatAgentError(
+            "Antigravity returned a step page with an incompatible conversation identity.",
+            gate=None, error_code="antigravity_transport_error",
+        )
+
+
 def _read_trajectory_steps(
     fetch_page: Callable[[int, int], object],
     *,
@@ -490,8 +498,8 @@ def _open_idle_cascade(
             {"cascadeId": cascade_id, **payload},
             timeout=timeout,
         )
-        if method == "GetCascadeTrajectorySteps" and not _trajectory_identity_matches(response, cascade_id):
-            raise ValueError("Antigravity returned step evidence for an incompatible conversation.")
+        if method == "GetCascadeTrajectorySteps":
+            _require_step_page_identity(response, cascade_id)
         return response
 
     before = read("GetCascadeTrajectory")

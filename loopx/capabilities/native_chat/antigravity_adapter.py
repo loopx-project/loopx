@@ -37,6 +37,7 @@ from .antigravity_cascade import (
     _max_cascade_steps,
     _native_completion_facts,
     _read_trajectory_steps as _read_trajectory_steps,
+    _require_step_page_identity,
     _rollover_history,
     _running_snapshot_steps,
     _turn_progress_snapshot as _turn_progress_snapshot,
@@ -773,11 +774,7 @@ class AntigravityAdapter:
                         )
                         if steps_resp is None:
                             return None
-                        if not _trajectory_identity_matches(steps_resp, target_cascade_id):
-                            raise CodexChatAgentError(
-                                "Antigravity returned a step page with an incompatible conversation identity.",
-                                gate=None, error_code="antigravity_transport_error",
-                            )
+                        _require_step_page_identity(steps_resp, target_cascade_id)
                         return steps_resp.get("steps", _MISSING_STEPS)
 
                     try:

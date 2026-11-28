@@ -3870,6 +3870,68 @@ theorem antigravity_read_only_proof_requires_all_page_identities (target : Strin
   | retry => simp [antigravityReadOnlyStepProof, pages] at emitted
   | rejectAndCancel => simp [antigravityReadOnlyStepProof, pages] at emitted
 
+/- Both independent readers check each page before decoding it. The remaining
+   predicates include coverage and stable snapshots; retry input also matches
+   the original text. An earlier retained report proof is outside this fresh read. -/
+inductive AntigravityIndependentStepEvidence where
+  | failedReport
+  | retryInput
+
+def antigravityIndependentStepObservation (kind : AntigravityIndependentStepEvidence) (target : String)
+    (pages : List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity)))
+    (verified : Bool) : Option AntigravityIndependentStepEvidence :=
+  if antigravityReadOnlyStepProof target pages [] verified then some kind else none
+
+theorem antigravity_foreign_step_page_withholds_failed_report (target foreign : String)
+    (different : foreign ≠ target) :
+    antigravityIndependentStepObservation .failedReport target
+      [some (.declared foreign, .omitted)] true = none := by
+  simp [antigravityIndependentStepObservation, antigravity_read_only_foreign_first_page_withholds_proof, different]
+
+theorem antigravity_later_foreign_step_page_withholds_retry_input (target foreign : String)
+    (different : foreign ≠ target) :
+    antigravityIndependentStepObservation .retryInput target
+      [some (.declared target, .omitted), some (.omitted, .declared foreign)] true = none := by
+  simp [antigravityIndependentStepObservation, antigravityReadOnlyStepProof, antigravityStepPageBatch,
+    antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows, different]
+
+theorem antigravity_independent_malformed_step_page_withholds_evidence
+    (kind : AntigravityIndependentStepEvidence) (target : String) :
+    antigravityIndependentStepObservation kind target
+      [some (.omitted, .omitted), some (.malformed, .omitted)] true = none := rfl
+
+theorem antigravity_independent_unavailable_step_page_withholds_evidence
+    (kind : AntigravityIndependentStepEvidence) (target : String) :
+    antigravityIndependentStepObservation kind target [some (.omitted, .omitted), none] true = none := rfl
+
+theorem antigravity_independent_legacy_step_pages_preserve_evidence
+    (kind : AntigravityIndependentStepEvidence) (target : String) :
+    antigravityIndependentStepObservation kind target
+      [some (.omitted, .omitted), some (.omitted, .omitted)] true = some kind := rfl
+
+theorem antigravity_independent_matching_step_pages_preserve_evidence
+    (kind : AntigravityIndependentStepEvidence) (target : String) :
+    antigravityIndependentStepObservation kind target
+      [some (.declared target, .omitted), some (.omitted, .declared target)] true = some kind := by
+  simp [antigravityIndependentStepObservation, antigravityReadOnlyStepProof, antigravityStepPageBatch,
+    antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
+
+theorem antigravity_independent_step_observation_requires_other_evidence
+    (kind : AntigravityIndependentStepEvidence) (target : String)
+    (pages : List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity))) :
+    antigravityIndependentStepObservation kind target pages false = none := by
+  simp [antigravityIndependentStepObservation, antigravity_read_only_proof_requires_other_evidence]
+
+theorem antigravity_independent_step_observation_requires_all_page_identities
+    (kind emittedKind : AntigravityIndependentStepEvidence) (target : String)
+    (pages : List (Option (AntigravityCancelIdentity × AntigravityCancelIdentity)))
+    (verified : Bool) (emitted : antigravityIndependentStepObservation kind target pages verified = some emittedKind) :
+    ∀ page ∈ pages, ∃ top nested,
+      page = some (top, nested) ∧ antigravityTrajectoryIdentityMatches target top nested = true := by
+  cases checked : antigravityReadOnlyStepProof target pages [] verified with
+  | false => simp [antigravityIndependentStepObservation, checked] at emitted
+  | true => simpa using antigravity_read_only_proof_requires_all_page_identities target pages [] verified checked
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4354,5 +4416,13 @@ theorem antigravity_read_only_proof_requires_all_page_identities (target : Strin
 #print axioms antigravity_read_only_matching_pages_preserve_proof
 #print axioms antigravity_read_only_proof_requires_other_evidence
 #print axioms antigravity_read_only_proof_requires_all_page_identities
+#print axioms antigravity_foreign_step_page_withholds_failed_report
+#print axioms antigravity_later_foreign_step_page_withholds_retry_input
+#print axioms antigravity_independent_malformed_step_page_withholds_evidence
+#print axioms antigravity_independent_unavailable_step_page_withholds_evidence
+#print axioms antigravity_independent_legacy_step_pages_preserve_evidence
+#print axioms antigravity_independent_matching_step_pages_preserve_evidence
+#print axioms antigravity_independent_step_observation_requires_other_evidence
+#print axioms antigravity_independent_step_observation_requires_all_page_identities
 
 end StewardPrSignalPagination
