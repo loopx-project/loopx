@@ -144,6 +144,11 @@ def extract_turn_authority(
                                         include_model_context=True)
     except RuntimeError as exc:
         raise ValueError("complete Turn contract rejected") from exc
+    capability_instructions = [
+        str(item).strip()
+        for item in (request.get("capability_instructions") or ())
+        if isinstance(item, str) and item.strip()
+    ]
     if checked is not None:
         primary_action = checked["primary_action"]
         if not isinstance(primary_action, str) or not primary_action.strip():
@@ -151,7 +156,7 @@ def extract_turn_authority(
         # Keep the old detached authority value without echoing its complete
         # bytes through the checked-source RPC.
         decision = deepcopy(_mapping(request["work_contract"]))
-        return {**decision, "primary_action": primary_action,
+        authority_out: dict[str, Any] = {**decision, "primary_action": primary_action,
             "execution_profile": _mapping(decision.get("execution_profile")),
             "replan_action_packet": decision.get("replan_action_packet") if checked["replan_admitted"] else None,
             "_ordinary_work_segment_guidance": checked.get("ordinary_work_segment_guidance") is True,
@@ -159,6 +164,9 @@ def extract_turn_authority(
             "_work_identity": dict(checked["work_identity"]),
             **({"_session_lineage": dict(checked["session_lineage"])} if include_session_lineage else {}),
             "_model_input": projected_host_model_input(request, checked)}
+        if capability_instructions:
+            authority_out["_capability_instructions"] = capability_instructions
+        return authority_out
 
     envelope = _mapping(request.get("turn_envelope"))
     signature = _mapping(envelope.get("action_signature"))
@@ -273,6 +281,8 @@ def extract_turn_authority(
             if key not in {"replan_action_packet", "replan_read_argv", "core_goal", "planning_horizon", "acceptance_index"}}
         authority["action_signature"] = signature
     authority.update(host_context_projection(request))
+    if capability_instructions:
+        authority["_capability_instructions"] = capability_instructions
     return authority
 
 
@@ -364,8 +374,16 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
                 model_input["epoch_prefetch"]
             ),
         }
+    cap_instructions = [
+        str(item).strip()
+        for item in (authority.get("_capability_instructions") or authority.get("capability_instructions") or ())
+        if isinstance(item, str) and item.strip()
+    ]
+    capability_instruction = "".join(f"{item}\n" for item in cap_instructions)
     authority_json = json.dumps(
-        model_input if model_input is not None else dict(authority),
+        model_input
+        if model_input is not None
+        else {key: value for key, value in authority.items() if key != "_capability_instructions"},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -411,6 +429,7 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             "evidence and reads grant no permissions. Do not write LoopX state, spend "
             "quota or apply scheduler changes; the outer Turn executor owns those effects.\n"
             + replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
+            + capability_instruction
             + "Turn request:\n" + authority_json + "\n\n"
         )
     else:
@@ -470,6 +489,7 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             f"{replan_instruction}"
             f"{acceptance_instruction}"
             f"{work_instruction}"
+            f"{capability_instruction}"
             f"Turn authority JSON:\n{authority_json}\n\n"
         )
     return (
@@ -512,7 +532,11 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
         "wait/user_action_required when no material write is safe, and "
         "iteration_failed when this iteration failed without authorizing a "
         "retry or successor. "
-        "Do not include raw transcripts, credentials, or absolute local paths."
+        "Do not include raw transcripts, credentials, remote URLs/SSH targets, "
+        "or absolute local paths (such as /tmp/..., /home/..., /Users/..., or /opt/...) "
+        "in summary, recommended_action, next_action, vision_unchanged_reason, "
+        "work_evidence, or validation_evidence; use workspace-relative paths or "
+        "logical artifact labels instead."
         + (
             " Because execution_profile is present, every material result must "
             "also return work_evidence and validation_evidence as separate arrays "

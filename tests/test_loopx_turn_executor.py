@@ -4402,3 +4402,111 @@ def test_real_host_duration_is_observed_but_settlement_replay_is_not(
     time.sleep(0.15)
     assert json.loads(local.read_text()) == before
     assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
+
+
+def test_retry_failed_validation_injects_remediation_instruction_for_private_work_evidence(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.turn_driver.codex_cli import _prompt
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+
+    plan = _plan()
+    calls = {"host": 0, "writeback": 0, "completion": 0, "spend": 0, "scheduler": 0}
+    seen_requests: list[dict[str, object]] = []
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
+        calls["completion"] += 1
+        return {
+            "ok": True,
+            "appended": True,
+            "completion": {
+                "todo_id": "todo_fixture0001",
+                "continuation": "active_goal",
+            },
+        }
+
+    def host(request: dict[str, object]) -> dict[str, object]:
+        calls["host"] += 1
+        seen_requests.append(dict(request))
+        result = _host_result(plan, kind="validated_completion")
+        result["validation_evidence"] = ["uv run pytest passed"]
+        if calls["host"] == 1:
+            result["work_evidence"] = [
+                "Updated candidate implementation",
+                "/tmp/loopx-benchmark-research/initial/solution-validated.py preserves candidate",
+            ]
+            return result
+        instructions = request.get("capability_instructions")
+        assert isinstance(instructions, list) and instructions
+        joined = "\n".join(str(item) for item in instructions)
+        assert "attempt #1" in joined
+        assert "host_result_contract" in joined
+        assert "host_result.work_evidence[1] contains a private-looking value" in joined
+        assert "/tmp/..." in joined
+        assert "Do NOT replay the rejected JSON result verbatim" in joined
+        codex_prompt = _prompt(request)
+        assert "host_result.work_evidence[1] contains a private-looking value" in codex_prompt
+        generic_prompt = render_prompt(
+            {
+                "primary_action": "Advance one public fixture",
+                "_capability_instructions": instructions,
+            }
+        )
+        assert "host_result.work_evidence[1] contains a private-looking value" in generic_prompt
+        result["work_evidence"] = [
+            "Updated candidate implementation",
+            "initial/solution-validated.py preserves candidate",
+        ]
+        return result
+
+    common = {
+        "host_runner": host,
+        "project": tmp_path,
+        "runtime_root": tmp_path / "runtime",
+        "goal_id": "fixture-goal",
+        "timeout_seconds": 5,
+        "execute": True,
+        "task_validator": _passing_validator,
+        "writeback": writeback,
+        "completion_writeback": completion_writeback,
+        "completion_intent": lambda _result: {
+            "todo_id": "todo_fixture0001",
+            "continuation": "active_goal",
+        },
+        "terminal_closeout": lambda _result: {
+            "ok": True,
+            "appended": True,
+            "completion": {
+                "todo_id": "todo_fixture0001",
+                "continuation": "no_followup",
+            },
+        },
+        "spend": spend,
+        "scheduler": scheduler,
+    }
+
+    failed = run_loopx_turn_once(plan, **common)
+    assert failed["ok"] is False
+    assert failed["status"] == "failed"
+    assert failed["result_kind"] == "validation_failed"
+    assert failed["validation_stage"] == "host_result_contract"
+    assert "work_evidence[1] contains a private-looking value" in str(failed["reason"])
+    assert "capability_instructions" not in plan
+
+    recovered = run_loopx_turn_once(plan, retry_failed=True, **common)
+    assert recovered["ok"] is True
+    assert recovered["status"] == "committed"
+    assert recovered["result_kind"] == "validated_completion"
+    assert recovered["effects"] == {
+        "host_invoked": True,
+        "state_written": True,
+        "quota_spent": True,
+        "scheduler_acknowledged": False,
+    }
+    assert calls["host"] == 2
+    assert calls["writeback"] == 0
+    assert calls["completion"] == 1
+    assert calls["spend"] == 1
+    assert len(seen_requests) == 2
+    assert "capability_instructions" not in seen_requests[0]

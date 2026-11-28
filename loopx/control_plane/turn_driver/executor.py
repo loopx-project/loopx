@@ -54,7 +54,6 @@ from .epoch_prefetch import (
     attach_epoch_metadata_to_journal,
     attach_turn_replay_epoch_metadata,
     prepare_turn_execution_epoch_context,
-    reset_failed_turn_journal_with_epoch_metadata,
     strip_internal_epoch_prefetch_audit_fields,
 )
 from .quiet_turn_store import (
@@ -83,6 +82,7 @@ from .lane_fence import single_executor_per_turn_lane
 from .recovery import (
     assess_existing_turn_recovery,
     build_turn_recovery_audit,
+    prepare_failed_turn_retry,
     require_turn_recovery_continuation,
 )
 from .post_settlement import PostSettlement, recover_post_settlement, run_post_settlement_callback
@@ -1877,7 +1877,8 @@ def run_loopx_turn_once(
             persist_journal(journal)
 
         if journal and journal.get("status") == "failed":
-            reset_failed_turn_journal_with_epoch_metadata(
+            request = prepare_failed_turn_retry(
+                request,
                 journal,
                 validation_reinvokes_host=validation_reinvokes_host,
                 completed_prefix=list(TRANSACTION_PHASES[:2]),

@@ -6,10 +6,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
+from .epoch_prefetch import reset_failed_turn_journal_with_epoch_metadata
 from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
 )
+from .turn_contract_generated import LoopXTurnResultKind
 from .turn_journal_runtime import interpret_turn_journal_projection
 
 
@@ -124,3 +127,73 @@ def build_turn_recovery_audit(
             "host_invoked": host_invoked,
         },
     }
+
+
+def inject_failed_turn_validation_remediation(
+    request: Mapping[str, Any],
+    journal: Mapping[str, Any],
+    *,
+    validation_reinvokes_host: bool,
+) -> dict[str, Any]:
+    """Attach public-safe retry remediation before clearing validation failure metadata."""
+
+    updated_request = dict(request)
+    if (
+        not validation_reinvokes_host
+        or journal.get("result_kind") != LoopXTurnResultKind.VALIDATION_FAILED.value
+    ):
+        return updated_request
+    attempt_no = int(journal.get("host_attempt_count") or 1)
+    prior_stage = str(journal.get("validation_stage") or "validation")
+    safe_stage = (
+        prior_stage
+        if prior_stage
+        and classify_private_text(prior_stage, categories=TEXT_OWNER_CATEGORIES) is None
+        else "validation"
+    )
+    raw_reason = " ".join(str(journal.get("reason") or "").split())[:240]
+    safe_reason = (
+        raw_reason
+        if raw_reason
+        and classify_private_text(raw_reason, categories=TEXT_OWNER_CATEGORIES) is None
+        else "prior Turn validation failed"
+    )
+    remediation = (
+        f"Retry remediation: prior attempt #{attempt_no} on this Turn failed "
+        f"{safe_stage} validation ({safe_reason}). Do NOT replay the rejected JSON "
+        "result verbatim. For host_result_contract private-looking-value errors, "
+        "replace any /tmp/..., /home/..., /Users/..., or /opt/... local paths, "
+        "remote URLs, or credential-like tokens in summary, recommended_action, "
+        "next_action, vision_unchanged_reason, work_evidence, and "
+        "validation_evidence with workspace-relative paths or logical artifact "
+        "names before returning the corrected JSON result."
+    )
+    updated_request["capability_instructions"] = [
+        *(updated_request.get("capability_instructions") or ()),
+        remediation,
+    ]
+    return updated_request
+
+
+def prepare_failed_turn_retry(
+    request: Mapping[str, Any],
+    journal: dict[str, Any],
+    *,
+    validation_reinvokes_host: bool,
+    completed_prefix: list[str],
+    epoch_metadata: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Inject validation retry remediation before resetting failed journal fields."""
+
+    updated_request = inject_failed_turn_validation_remediation(
+        request,
+        journal,
+        validation_reinvokes_host=validation_reinvokes_host,
+    )
+    reset_failed_turn_journal_with_epoch_metadata(
+        journal,
+        validation_reinvokes_host=validation_reinvokes_host,
+        completed_prefix=completed_prefix,
+        epoch_metadata=epoch_metadata,
+    )
+    return updated_request

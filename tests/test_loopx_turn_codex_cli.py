@@ -1912,3 +1912,40 @@ def test_codex_host_rejects_unknown_contract_version_before_process(tmp_path, mo
                            codex_bin=str(executable), timeout_seconds=5)
     assert not log.exists()
     assert not _session_files(tmp_path / "runtime")
+
+
+def test_codex_cli_prompt_prohibits_absolute_local_paths_and_renders_capability_instructions() -> None:
+    from loopx.control_plane.quota.turn_envelope import turn_envelope_action_signature_document
+    from loopx.control_plane.turn_driver.host_candidate import (
+        _canonical_hash,
+        extract_turn_authority,
+        render_prompt,
+    )
+
+    request = _request()
+    request["capability_instructions"] = [
+        "Retry remediation: replace /tmp/ paths with workspace-relative paths."
+    ]
+    prompt = _prompt(request)
+    assert "/tmp/..." in prompt
+    assert "/home/..." in prompt
+    assert "/Users/..." in prompt
+    assert "/opt/..." in prompt
+    assert "work_evidence" in prompt
+    assert "validation_evidence" in prompt
+    assert "workspace-relative paths" in prompt
+    assert "Retry remediation: replace /tmp/ paths with workspace-relative paths." in prompt
+
+    envelope = dict(request["turn_envelope"])
+    envelope["action"]["primary_action"] = "Advance one public fixture"
+    sig_hash = _canonical_hash(turn_envelope_action_signature_document(envelope))
+    envelope["action_signature"] = {
+        "matches": True,
+        "source_hash": sig_hash,
+        "envelope_hash": sig_hash,
+    }
+    generic_prompt = render_prompt(
+        extract_turn_authority({**request, "turn_envelope": envelope})
+    )
+    assert "Retry remediation: replace /tmp/ paths with workspace-relative paths." in generic_prompt
+    assert "_capability_instructions" not in generic_prompt
