@@ -4395,6 +4395,55 @@ theorem antigravity_unpaused_completion_keeps_buffer_and_final (buffer finalText
 theorem antigravity_failed_turn_never_flushes_or_adopts_final (paused emitted : Bool) (buffer finalText : String) :
     antigravityFinishAppendPreview paused emitted false buffer finalText = ("", none) := rfl
 
+/- Malformed tags distinguish non-text JSON values that used to enter the
+   progress tuple. Both timeout and activity decisions first read optional text. -/
+inductive AntigravityThinkingField where
+  | absent
+  | nonText (tag : Nat)
+  | text (value : String)
+
+def antigravityThinkingText : AntigravityThinkingField → Option String
+  | .text value => some value
+  | _ => none
+
+def antigravityThinkingChanged (previous current : AntigravityThinkingField) : Bool :=
+  antigravityThinkingText previous != antigravityThinkingText current
+
+def antigravityThinkingProjectsActivity (field : AntigravityThinkingField) : Bool :=
+  match antigravityThinkingText field with
+  | none => false
+  | some text => !text.isEmpty
+
+def antigravityThinkingProgressTime (lastProgress observedAt : Nat)
+    (otherProgress : Bool) (previous current : AntigravityThinkingField) : Nat :=
+  if otherProgress || antigravityThinkingChanged previous current then observedAt else lastProgress
+
+theorem antigravity_nontext_thinking_is_absent (tag : Nat) :
+    antigravityThinkingText (.nonText tag) = antigravityThinkingText .absent := rfl
+
+theorem antigravity_changing_nontext_thinking_is_not_progress (previous current : Nat) :
+    antigravityThinkingChanged (.nonText previous) (.nonText current) = false := rfl
+
+theorem antigravity_nontext_thinking_cannot_replace_absence_in_progress (tag : Nat) :
+    antigravityThinkingChanged .absent (.nonText tag) = false := rfl
+
+theorem antigravity_nontext_thinking_projects_no_activity (tag : Nat) :
+    antigravityThinkingProjectsActivity (.nonText tag) = false := rfl
+
+theorem antigravity_text_thinking_preserves_normal_comparison (previous current : String) :
+    antigravityThinkingChanged (.text previous) (.text current) = (some previous != some current) := rfl
+
+theorem antigravity_text_thinking_projects_normal_activity (text : String) :
+    antigravityThinkingProjectsActivity (.text text) = !text.isEmpty := rfl
+
+theorem antigravity_malformed_thinking_keeps_last_progress_time (lastProgress observedAt previous current : Nat) :
+    antigravityThinkingProgressTime lastProgress observedAt false (.nonText previous) (.nonText current) =
+      lastProgress := rfl
+
+theorem antigravity_other_progress_still_extends_time (lastProgress observedAt : Nat)
+    (previous current : AntigravityThinkingField) :
+    antigravityThinkingProgressTime lastProgress observedAt true previous current = observedAt := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4952,5 +5001,13 @@ theorem antigravity_failed_turn_never_flushes_or_adopts_final (paused emitted : 
 #print axioms antigravity_paused_preview_never_falls_back_to_delta
 #print axioms antigravity_unpaused_completion_keeps_buffer_and_final
 #print axioms antigravity_failed_turn_never_flushes_or_adopts_final
+#print axioms antigravity_nontext_thinking_is_absent
+#print axioms antigravity_changing_nontext_thinking_is_not_progress
+#print axioms antigravity_nontext_thinking_cannot_replace_absence_in_progress
+#print axioms antigravity_nontext_thinking_projects_no_activity
+#print axioms antigravity_text_thinking_preserves_normal_comparison
+#print axioms antigravity_text_thinking_projects_normal_activity
+#print axioms antigravity_malformed_thinking_keeps_last_progress_time
+#print axioms antigravity_other_progress_still_extends_time
 
 end StewardPrSignalPagination

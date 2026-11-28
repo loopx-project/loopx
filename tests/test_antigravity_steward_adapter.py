@@ -2123,6 +2123,60 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
     assert language_server["cancelled"].is_set()
 
 
+@pytest.mark.parametrize(
+    ("thinking_values", "keeps_progress"),
+    [
+        pytest.param([None] * 5, False, id="absent"),
+        pytest.param([{"counter": index} for index in range(5)], False, id="malformed-object"),
+        pytest.param([1, 2, 3, 4, 5], False, id="malformed-integer"),
+        pytest.param([f"Synthetic planning {index}" for index in range(5)], True, id="text-progress"),
+    ],
+)
+def test_antigravity_thinking_requires_text_to_extend_idle_deadline(
+    tmp_path, language_server, monkeypatch, thinking_values, keeps_progress,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
+    planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
+               "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}}
+    frames = [
+        {"at": at, "steps": [user, {**planner, "plannerResponse": {} if value is None else {"thinking": value}}],
+         "status": "CASCADE_RUN_STATUS_RUNNING"}
+        for at, value in zip((1.0, 101.0, 201.0, 301.0, 302.0), thinking_values, strict=True)
+    ]
+    frames.append({
+        "at": 303.0,
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        "steps": [user, {**planner, "status": "CORTEX_STEP_STATUS_DONE", "plannerResponse": {
+            "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+        }}],
+    })
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, idle_timeout_sec=300.0)
+    events = []
+
+    def run():
+        return adapter.start_turn("Synthetic progress request", event_sink=lambda kind, payload: events.append((kind, payload)))
+
+    if keeps_progress:
+        assert run()["message"] == "Synthetic completed reply"
+        assert language_server["now"] == 303.0
+        assert not language_server["cancelled"].is_set()
+    else:
+        with pytest.raises(CodexChatAgentError) as error:
+            run()
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+        assert language_server["cancelled"].is_set()
+    reasoning = [
+        payload for kind, payload in events
+        if kind == "agent.phase" and payload.get("step", {}).get("kind") == "reasoning"
+    ]
+    assert bool(reasoning) == keeps_progress
+
+
 def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
     tmp_path, language_server, monkeypatch
 ) -> None:

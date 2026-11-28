@@ -58,8 +58,9 @@ class AntigravityActivity:
             planner = native.get("plannerResponse")
             if not isinstance(planner, dict):
                 return events
-            summary = _clean_thinking_summary(planner.get("thinking"))
-            if summary or planner.get("thinking"):
+            thinking = planner.get("thinking")
+            if isinstance(thinking, str) and thinking:
+                summary = _clean_thinking_summary(thinking)
                 # Project only the native thinking summary (`thinking`), never
                 # `rawThinking`, through the shared path/secret redacting owner.
                 item_id = f"agy_think_{index}"
