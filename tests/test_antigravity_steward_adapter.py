@@ -1402,10 +1402,32 @@ def test_explicit_deadline_and_default_no_progress_timeout_still_stop(tmp_path, 
 
 
 @pytest.mark.parametrize("field", ["hard_timeout_sec", "idle_timeout_sec"])
-@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), True])
+@pytest.mark.parametrize("value", [
+    0, -1, float("nan"), float("inf"), True,
+    pytest.param(10**400, id="oversized-positive-integer"),
+    pytest.param(-(10**400), id="oversized-negative-integer"),
+])
 def test_invalid_hard_timeout_creates_no_native_invocation(tmp_path, language_server, field, value):
     with pytest.raises(ValueError, match="finite and positive"):
         adapter_for(tmp_path, **{field: value})
+    assert language_server["calls"] == []
+
+
+def test_antigravity_accepts_integer_timeout_that_rounds_to_a_finite_float(tmp_path, language_server):
+    timeout = int(sys.float_info.max) + 1
+    adapter = adapter_for(tmp_path, hard_timeout_sec=timeout)
+
+    assert adapter.hard_timeout_sec == timeout
+    assert adapter.idle_timeout_sec is None
+    assert [method for method, _ in language_server["calls"]] == ["GetCascadeModelConfigData", "StartCascade"]
+
+
+def test_oversized_idle_timeout_override_does_not_invoke_native_turn(tmp_path, language_server):
+    adapter = adapter_for(tmp_path)
+    language_server["calls"].clear()
+
+    with pytest.raises(ValueError, match="idle timeout must be finite and positive"):
+        adapter.start_turn("synthetic fixture", idle_timeout_sec=10**400)
     assert language_server["calls"] == []
 
 

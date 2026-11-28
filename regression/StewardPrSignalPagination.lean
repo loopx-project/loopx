@@ -3184,6 +3184,56 @@ theorem antigravity_quota_rejects_nonfinite_and_nonnumeric_values :
 theorem antigravity_omitted_quota_fraction_preserves_zero_default :
     checkedAntigravityQuotaFraction .omitted = some 0 := rfl
 
+/- Finite conversion is a host observation. The model checks the validation
+   result before the adapter can attempt native discovery or start a turn. -/
+inductive AntigravityTimeoutCheck where
+  | omitted
+  | nonNumber
+  | finite (positive : Bool)
+  | nonFinite
+  | overflow
+  deriving DecidableEq
+
+inductive AntigravityTimeoutOutcome where
+  | accepted
+  | invalidArgument
+  | arithmeticError
+  deriving DecidableEq
+
+def classifyAntigravityTimeout : AntigravityTimeoutCheck → AntigravityTimeoutOutcome
+  | .omitted | .finite true => .accepted
+  | .nonNumber | .finite false | .nonFinite | .overflow => .invalidArgument
+
+theorem antigravity_timeout_acceptance_iff (check : AntigravityTimeoutCheck) :
+    classifyAntigravityTimeout check = .accepted ↔ check = .omitted ∨ check = .finite true := by
+  cases check with
+  | finite positive => cases positive <;> decide
+  | _ => decide
+
+theorem antigravity_timeout_preserves_omission :
+    classifyAntigravityTimeout .omitted = .accepted := rfl
+
+theorem antigravity_timeout_preserves_positive_finite_conversion :
+    classifyAntigravityTimeout (.finite true) = .accepted := rfl
+
+theorem antigravity_timeout_rejects_nonpositive_finite_value :
+    classifyAntigravityTimeout (.finite false) = .invalidArgument := rfl
+
+theorem antigravity_timeout_rejects_nonfinite_value :
+    classifyAntigravityTimeout .nonFinite = .invalidArgument := rfl
+
+theorem antigravity_timeout_rejects_nonnumeric_value :
+    classifyAntigravityTimeout .nonNumber = .invalidArgument := rfl
+
+theorem antigravity_timeout_normalizes_overflow_to_invalid_argument :
+    classifyAntigravityTimeout .overflow = .invalidArgument := rfl
+
+theorem antigravity_timeout_validation_never_leaks_arithmetic_error (check : AntigravityTimeoutCheck) :
+    classifyAntigravityTimeout check ≠ .arithmeticError := by
+  cases check with
+  | finite positive => cases positive <;> decide
+  | _ => decide
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -3569,5 +3619,13 @@ theorem antigravity_omitted_quota_fraction_preserves_zero_default :
 #print axioms antigravity_finite_quota_rejects_values_out_of_range
 #print axioms antigravity_quota_rejects_nonfinite_and_nonnumeric_values
 #print axioms antigravity_omitted_quota_fraction_preserves_zero_default
+#print axioms antigravity_timeout_acceptance_iff
+#print axioms antigravity_timeout_preserves_omission
+#print axioms antigravity_timeout_preserves_positive_finite_conversion
+#print axioms antigravity_timeout_rejects_nonpositive_finite_value
+#print axioms antigravity_timeout_rejects_nonfinite_value
+#print axioms antigravity_timeout_rejects_nonnumeric_value
+#print axioms antigravity_timeout_normalizes_overflow_to_invalid_argument
+#print axioms antigravity_timeout_validation_never_leaks_arithmetic_error
 
 end StewardPrSignalPagination

@@ -331,9 +331,13 @@ def _running_snapshot_steps(
 
 
 def _check_positive_timeout(value: float | None, label: str = "hard") -> None:
-    if value is not None and (
-        type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-    ):
+    try:
+        invalid = value is not None and (
+            type(value) not in (int, float) or value <= 0 or not math.isfinite(value)
+        )
+    except OverflowError:
+        invalid = True
+    if invalid:
         raise ValueError(f"Antigravity {label} timeout must be finite and positive")
 
 
