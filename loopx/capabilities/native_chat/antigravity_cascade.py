@@ -395,14 +395,29 @@ def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> di
     return call_steps
 
 
+def _observed_command_outputs(current_steps: Sequence[tuple[int, JsonMap]]) -> dict[int, str]:
+    outputs: dict[int, str] = {}
+    for index, step in current_steps:
+        command = step.get("runCommand")
+        if step.get("type") != "CORTEX_STEP_TYPE_RUN_COMMAND" or not _is_dict(command):
+            continue
+        output = command.get("combinedOutput")
+        if isinstance(output, str) and output:
+            outputs[index] = output
+    return outputs
+
+
 def _turn_progress_snapshot(
     current_steps: Sequence[tuple[int, JsonMap]],
     *,
     tool_plan_steps: set[int] | None = None,
+    command_outputs: Mapping[int, str] | None = None,
 ) -> list[tuple[object, ...]]:
     """Project turn progress while bounding repeated error -> thinking-only retry loops."""
     if tool_plan_steps is None:
         tool_plan_steps = set(_planned_tool_call_steps(current_steps).values())
+    if command_outputs is None:
+        command_outputs = _observed_command_outputs(current_steps)
     progress: list[tuple[object, ...]] = []
     error_fence_active, settled_thinking_only_retries = False, 0
     for index, step in current_steps:
@@ -437,7 +452,7 @@ def _turn_progress_snapshot(
             step.get("status"),
             response_text,
             _clean_thinking_summary(planner_dict.get("thinking")),
-            cmd_dict.get("combinedOutput"),
+            command_outputs.get(index) if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND" else None,
             cmd_dict.get("exitCode"),
         ))
     return progress

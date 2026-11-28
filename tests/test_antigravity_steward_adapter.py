@@ -2285,6 +2285,66 @@ def test_antigravity_only_new_planned_tool_ids_extend_idle_deadline(tmp_path, la
         assert language_server["cancelled"].is_set()
 
 
+@pytest.mark.parametrize(
+    ("mode", "completes"),
+    [
+        ("changing-objects", False),
+        ("changing-integers", False),
+        ("same-text-between-invalid-replies", False),
+        ("changing-text", True),
+        ("changing-status", True),
+        ("exit-code-arrives", True),
+    ],
+)
+def test_antigravity_idle_progress_requires_observable_command_updates(
+    tmp_path, language_server, monkeypatch, mode, completes
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
+    command = {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_GENERATING",
+               "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}}
+    frames = []
+    for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
+        output = ""
+        if mode == "changing-objects":
+            output = {"synthetic": index}
+        elif mode == "changing-integers":
+            output = index
+        elif mode == "same-text-between-invalid-replies":
+            output = ("observed text", {"synthetic": 1}, "observed text", None, "")[index]
+        elif mode == "changing-text":
+            output = f"observed {index}"
+        status = "CORTEX_STEP_STATUS_RUNNING" if mode == "changing-status" and index % 2 else command["status"]
+        run_command = {"commandLine": "synthetic-tool", "combinedOutput": output}
+        if mode == "exit-code-arrives" and index >= 2:
+            run_command["exitCode"] = 0
+        frames.append({
+            "at": at, "status": "CASCADE_RUN_STATUS_RUNNING",
+            "steps": [user, {**command, "status": status, "runCommand": run_command}],
+        })
+    frames.append({
+        "at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE",
+        "steps": [user, {
+            **command, "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+            "plannerResponse": {"response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN"},
+        }],
+    })
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    if completes:
+        assert adapter.start_turn("Synthetic command observation")["message"] == "Synthetic completed reply"
+        assert language_server["now"] == 303.0
+        assert not language_server["cancelled"].is_set()
+    else:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic command observation")
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+        assert language_server["cancelled"].is_set()
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:

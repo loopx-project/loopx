@@ -4561,6 +4561,66 @@ theorem antigravity_other_progress_advances_time_with_tool_declarations (seen ob
     (old now : Nat) :
     antigravityPlannedToolProgressTime old now true seen observed = now := rfl
 
+/- The command projection remembers the last nonempty text for each native
+   step. Status and exit-code changes enter the idle decision separately. -/
+inductive AntigravityCommandOutput where
+  | absent
+  | nonText (tag : Nat)
+  | text (content : String)
+
+def antigravityObserveCommandOutput (previous : Option String)
+    (current : AntigravityCommandOutput) : Option String :=
+  match current with
+  | .text content => if content.isEmpty then previous else some content
+  | .absent | .nonText _ => previous
+
+def antigravityCommandOutputProgressTime (old now : Nat) (otherProgress : Bool)
+    (previous : Option String) (current : AntigravityCommandOutput) : Nat :=
+  if otherProgress || antigravityObserveCommandOutput previous current != previous then now else old
+
+def antigravityStoreCommandOutput (outputs : Nat → Option String) (step : Nat)
+    (current : AntigravityCommandOutput) (lookup : Nat) : Option String :=
+  if lookup = step then antigravityObserveCommandOutput (outputs step) current else outputs lookup
+
+theorem antigravity_absent_command_output_preserves_observed_text (previous : Option String) :
+    antigravityObserveCommandOutput previous .absent = previous := rfl
+
+theorem antigravity_nontext_command_output_preserves_observed_text (previous : Option String) (tag : Nat) :
+    antigravityObserveCommandOutput previous (.nonText tag) = previous := rfl
+
+theorem antigravity_empty_command_output_preserves_observed_text (previous : Option String) :
+    antigravityObserveCommandOutput previous (.text "") = previous := rfl
+
+theorem antigravity_first_nonempty_command_output_records_text (content : String)
+    (nonempty : content.isEmpty = false) :
+    antigravityObserveCommandOutput none (.text content) = some content := by
+  simp [antigravityObserveCommandOutput, nonempty]
+
+theorem antigravity_new_nonempty_command_output_advances_time (old now : Nat)
+    (previous : Option String) (content : String) (nonempty : content.isEmpty = false)
+    (different : some content ≠ previous) :
+    antigravityCommandOutputProgressTime old now false previous (.text content) = now := by
+  simp [antigravityCommandOutputProgressTime, antigravityObserveCommandOutput, nonempty, different]
+
+theorem antigravity_nontext_command_output_keeps_idle_time (old now tag : Nat) (previous : Option String) :
+    antigravityCommandOutputProgressTime old now false previous (.nonText tag) = old := by
+  simp [antigravityCommandOutputProgressTime, antigravityObserveCommandOutput]
+
+theorem antigravity_command_output_replay_after_invalid_reply_keeps_idle_time
+    (old now tag : Nat) (content : String) :
+    antigravityCommandOutputProgressTime old now false
+      (antigravityObserveCommandOutput (some content) (.nonText tag)) (.text content) = old := by
+  simp [antigravityCommandOutputProgressTime, antigravityObserveCommandOutput]
+
+theorem antigravity_other_progress_advances_time_with_command_output (old now : Nat)
+    (previous : Option String) (current : AntigravityCommandOutput) :
+    antigravityCommandOutputProgressTime old now true previous current = now := rfl
+
+theorem antigravity_command_output_updates_only_its_step (outputs : Nat → Option String)
+    (step lookup : Nat) (different : lookup ≠ step) (current : AntigravityCommandOutput) :
+    antigravityStoreCommandOutput outputs step current lookup = outputs lookup := by
+  simp [antigravityStoreCommandOutput, different]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5143,5 +5203,15 @@ theorem antigravity_other_progress_advances_time_with_tool_declarations (seen ob
 #print axioms antigravity_new_tool_id_advances_idle_time
 #print axioms antigravity_replayed_tool_id_keeps_idle_time
 #print axioms antigravity_other_progress_advances_time_with_tool_declarations
+
+#print axioms antigravity_absent_command_output_preserves_observed_text
+#print axioms antigravity_nontext_command_output_preserves_observed_text
+#print axioms antigravity_empty_command_output_preserves_observed_text
+#print axioms antigravity_first_nonempty_command_output_records_text
+#print axioms antigravity_new_nonempty_command_output_advances_time
+#print axioms antigravity_nontext_command_output_keeps_idle_time
+#print axioms antigravity_command_output_replay_after_invalid_reply_keeps_idle_time
+#print axioms antigravity_other_progress_advances_time_with_command_output
+#print axioms antigravity_command_output_updates_only_its_step
 
 end StewardPrSignalPagination
