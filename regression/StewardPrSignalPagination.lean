@@ -4776,6 +4776,54 @@ theorem antigravity_canceled_tool_does_not_override_other_progress
     antigravityPlannedToolProgressTime old now true seen
       (antigravityObserveToolOnPlanner seen step callId hasUsableName true) = now := rfl
 
+/- Canceled planner summaries project as absent. Other progress covers
+   independently observed status, tool, and command changes. -/
+def antigravityIdleThinkingText (normalize : String → String) (canceled : Bool)
+    (field : AntigravityThinkingField) : String :=
+  if canceled then "" else antigravityNormalizedThinkingText normalize field
+
+def antigravityCanceledThinkingProgressTime (normalize : String → String) (old now : Nat)
+    (otherProgress previousCanceled currentCanceled : Bool)
+    (previous current : AntigravityThinkingField) : Nat :=
+  if otherProgress ||
+      antigravityIdleThinkingText normalize previousCanceled previous !=
+        antigravityIdleThinkingText normalize currentCanceled current
+  then now else old
+
+theorem antigravity_canceled_summary_projects_as_absent (normalize : String → String)
+    (field : AntigravityThinkingField) :
+    antigravityIdleThinkingText normalize true field = "" := rfl
+
+theorem antigravity_noncanceled_summary_keeps_normalization (normalize : String → String)
+    (field : AntigravityThinkingField) :
+    antigravityIdleThinkingText normalize false field = antigravityNormalizedThinkingText normalize field := rfl
+
+theorem antigravity_canceled_summary_change_keeps_idle_time (normalize : String → String)
+    (old now : Nat) (previous current : AntigravityThinkingField) :
+    antigravityCanceledThinkingProgressTime normalize old now false true true previous current = old := rfl
+
+theorem antigravity_equivalent_active_summaries_keep_idle_time (normalize : String → String)
+    (old now : Nat) (previous current : String) (same : normalize previous = normalize current) :
+    antigravityCanceledThinkingProgressTime normalize old now false false false (.text previous) (.text current) =
+      old := by
+  simp [antigravityCanceledThinkingProgressTime, antigravityIdleThinkingText,
+    antigravityNormalizedThinkingText, antigravityThinkingText, same]
+
+theorem antigravity_changed_active_summary_advances_idle_time (normalize : String → String)
+    (old now : Nat) (previous current : String) (different : normalize previous ≠ normalize current) :
+    antigravityCanceledThinkingProgressTime normalize old now false false false (.text previous) (.text current) =
+      now := by
+  simp [antigravityCanceledThinkingProgressTime, antigravityIdleThinkingText,
+    antigravityNormalizedThinkingText, antigravityThinkingText, different]
+
+theorem antigravity_other_progress_advances_time_with_canceled_summaries (normalize : String → String)
+    (old now : Nat) (previous current : AntigravityThinkingField) :
+    antigravityCanceledThinkingProgressTime normalize old now true true true previous current = now := rfl
+
+theorem antigravity_cancellation_status_change_advances_time (normalize : String → String)
+    (old now : Nat) (previous current : AntigravityThinkingField) :
+    antigravityCanceledThinkingProgressTime normalize old now true false true previous current = now := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5395,5 +5443,13 @@ theorem antigravity_canceled_tool_does_not_override_other_progress
 #print axioms antigravity_valid_tool_after_canceled_observation_advances_time
 #print axioms antigravity_admitted_tool_id_survives_cancellation_and_replay
 #print axioms antigravity_canceled_tool_does_not_override_other_progress
+
+#print axioms antigravity_canceled_summary_projects_as_absent
+#print axioms antigravity_noncanceled_summary_keeps_normalization
+#print axioms antigravity_canceled_summary_change_keeps_idle_time
+#print axioms antigravity_equivalent_active_summaries_keep_idle_time
+#print axioms antigravity_changed_active_summary_advances_idle_time
+#print axioms antigravity_other_progress_advances_time_with_canceled_summaries
+#print axioms antigravity_cancellation_status_change_advances_time
 
 end StewardPrSignalPagination

@@ -2124,17 +2124,20 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
 
 
 @pytest.mark.parametrize(
-    ("thinking_values", "keeps_progress", "expected_reasoning_events"),
+    ("planner_status", "thinking_values", "keeps_progress", "expected_reasoning_events"),
     [
-        pytest.param([None] * 5, False, 0, id="absent"),
-        pytest.param([{"counter": index} for index in range(5)], False, 0, id="malformed-object"),
-        pytest.param([1, 2, 3, 4, 5], False, 0, id="malformed-integer"),
-        pytest.param([f"Synthetic planning {index}" for index in range(5)], True, 5, id="text-progress"),
+        pytest.param("GENERATING", [None] * 5, False, 0, id="absent"),
+        pytest.param("GENERATING", [{"counter": index} for index in range(5)], False, 0, id="malformed-object"),
+        pytest.param("GENERATING", [1, 2, 3, 4, 5], False, 0, id="malformed-integer"),
+        pytest.param("GENERATING", [f"Synthetic planning {index}" for index in range(5)], True, 5, id="text-progress"),
+        pytest.param("CANCELED", [f"Synthetic canceled summary {index}" for index in range(5)], False, 5,
+                     id="canceled-summary"),
         pytest.param(
+            "GENERATING",
             ["Synthetic plan", " Synthetic plan ", "\tSynthetic plan", "Synthetic plan\n", "\nSynthetic plan\t"],
             False, 1, id="equivalent-whitespace",
         ),
-        pytest.param([
+        pytest.param("GENERATING", [
             "Thinking through how to approach this.",
             "I'm thinking through how to approach this.",
             " THINKING THROUGH HOW TO APPROACH THIS. ",
@@ -2144,13 +2147,13 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
     ],
 )
 def test_antigravity_idle_deadline_follows_thinking_summary(
-    tmp_path, language_server, monkeypatch, thinking_values, keeps_progress, expected_reasoning_events,
+    tmp_path, language_server, monkeypatch, planner_status, thinking_values, keeps_progress, expected_reasoning_events,
 ):
     from loopx.chat_agent import CodexChatAgentError
 
     user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
             "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
-    planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
+    planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": f"CORTEX_STEP_STATUS_{planner_status}",
                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}}
     frames = [
         {"at": at, "steps": [user, {**planner, "plannerResponse": {} if value is None else {"thinking": value}}],
