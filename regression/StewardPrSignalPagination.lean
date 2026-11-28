@@ -3133,6 +3133,57 @@ theorem antigravity_http_failure_precedes_scalar_validation (strings : Antigravi
 theorem antigravity_scalar_validation_preserves_invalid_reply (strings : AntigravityDecodedStrings) :
     classifyAntigravityScalarReply .invalidResponse strings = .invalidResponse := rfl
 
+/- The decoder supplies exact integers. Finite floats are represented by
+   their rational values, since quota admission uses only order and zero. -/
+inductive AntigravityQuotaFraction where
+  | integer (value : Int)
+  | finiteFloat (value : Rat)
+  | nonFiniteFloat
+  | nonNumber
+  | omitted
+
+def checkedAntigravityQuotaFraction : AntigravityQuotaFraction → Option Rat
+  | .integer value => if 0 ≤ value ∧ value ≤ 1 then some (Rat.ofInt value) else none
+  | .finiteFloat value => if 0 ≤ value ∧ value ≤ 1 then some value else none
+  | .nonFiniteFloat | .nonNumber => none
+  | .omitted => some 0
+
+theorem antigravity_integer_quota_accepted_iff_zero_or_one (value : Int) :
+    (checkedAntigravityQuotaFraction (.integer value)).isSome = true ↔ value = 0 ∨ value = 1 := by
+  by_cases inRange : 0 ≤ value ∧ value ≤ 1 <;>
+    simp [checkedAntigravityQuotaFraction, inRange] <;> omega
+
+theorem antigravity_integer_quota_rejects_values_above_one (value : Int) (outside : 1 < value) :
+    checkedAntigravityQuotaFraction (.integer value) = none := by
+  simp [checkedAntigravityQuotaFraction]
+  omega
+
+theorem antigravity_integer_quota_rejects_negative_values (value : Int) (outside : value < 0) :
+    checkedAntigravityQuotaFraction (.integer value) = none := by
+  simp [checkedAntigravityQuotaFraction]
+  omega
+
+theorem antigravity_integer_quota_preserves_zero_and_one :
+    checkedAntigravityQuotaFraction (.integer 0) = some 0 ∧
+      checkedAntigravityQuotaFraction (.integer 1) = some 1 := ⟨rfl, rfl⟩
+
+theorem antigravity_finite_quota_keeps_exact_value_in_range (value : Rat)
+    (inRange : 0 ≤ value ∧ value ≤ 1) :
+    checkedAntigravityQuotaFraction (.finiteFloat value) = some value := by
+  simp [checkedAntigravityQuotaFraction, inRange]
+
+theorem antigravity_finite_quota_rejects_values_out_of_range (value : Rat)
+    (outside : ¬ (0 ≤ value ∧ value ≤ 1)) :
+    checkedAntigravityQuotaFraction (.finiteFloat value) = none := by
+  simp [checkedAntigravityQuotaFraction, outside]
+
+theorem antigravity_quota_rejects_nonfinite_and_nonnumeric_values :
+    checkedAntigravityQuotaFraction .nonFiniteFloat = none ∧
+      checkedAntigravityQuotaFraction .nonNumber = none := ⟨rfl, rfl⟩
+
+theorem antigravity_omitted_quota_fraction_preserves_zero_default :
+    checkedAntigravityQuotaFraction .omitted = some 0 := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -3510,5 +3561,13 @@ theorem antigravity_scalar_validation_preserves_invalid_reply (strings : Antigra
 #print axioms antigravity_blank_reply_has_no_scalar_validation_failure
 #print axioms antigravity_http_failure_precedes_scalar_validation
 #print axioms antigravity_scalar_validation_preserves_invalid_reply
+#print axioms antigravity_integer_quota_accepted_iff_zero_or_one
+#print axioms antigravity_integer_quota_rejects_values_above_one
+#print axioms antigravity_integer_quota_rejects_negative_values
+#print axioms antigravity_integer_quota_preserves_zero_and_one
+#print axioms antigravity_finite_quota_keeps_exact_value_in_range
+#print axioms antigravity_finite_quota_rejects_values_out_of_range
+#print axioms antigravity_quota_rejects_nonfinite_and_nonnumeric_values
+#print axioms antigravity_omitted_quota_fraction_preserves_zero_default
 
 end StewardPrSignalPagination

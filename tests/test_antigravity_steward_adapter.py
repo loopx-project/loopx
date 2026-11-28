@@ -1935,6 +1935,37 @@ def test_antigravity_endpoint_model_capacity_resolves_short_aliases_and_rejects_
     assert len(language_server["calls"]) == calls_before
 
 
+@pytest.mark.parametrize(
+    ("fraction", "expected"),
+    [
+        (10**400, None),
+        (-(10**400), None),
+        (0, 0.0),
+        (1, 1.0),
+        (0.42, 0.42),
+        (True, None),
+        (-0.25, None),
+        (1.25, None),
+    ],
+    ids=["large-positive-int", "large-negative-int", "zero", "one", "fraction",
+         "boolean", "negative-float", "float-above-one"],
+)
+def test_antigravity_endpoint_model_capacity_validates_fraction(language_server, fraction, expected):
+    language_server["quota_fraction"] = fraction
+    observed = AntigravityAdapter.endpoint_model_capacity(
+        model_id=ANTIGRAVITY_DEFAULT_MODEL,
+        discovered={"url": language_server["url"], "csrf_token": "synthetic-csrf-token"},
+    )
+    if expected is None:
+        assert observed is None
+    else:
+        assert observed is not None
+        assert observed["remaining_fraction"] == expected
+        assert observed["quota_exhausted"] is (expected == 0.0)
+        assert observed["normal_completion"] is (expected > 0.0)
+    assert language_server["calls"] == [("GetUserStatus", {})]
+
+
 def test_discover_antigravity_ls_address_with_explicit_token(language_server, monkeypatch) -> None:
     from loopx.capabilities.native_chat.antigravity_adapter import discover_antigravity_language_server
 

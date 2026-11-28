@@ -675,7 +675,6 @@ def _extract_user_model_quota(
     fraction, reset = quota.get("remainingFraction", 0), quota.get("resetTime")
     if (
         not _is_real_number(fraction)
-        or not math.isfinite(fraction)
         or not 0 <= fraction <= 1
         or not isinstance(reset, str)
         or datetime.fromisoformat(reset).tzinfo is None
