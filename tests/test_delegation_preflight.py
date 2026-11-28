@@ -1166,3 +1166,33 @@ def test_http_team_readback_uses_original_scope_without_a_new_turn(service, vali
         thread.join(timeout=5)
         server.server_close()
         controller.close()
+
+
+def test_delegation_validation_reuses_effect_runtime_request_scope(service, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import delegation_validation
+
+    _root, runner = service
+    binding = runner.binding("analysis", require_active=True)
+    fingerprints: list[str] = []
+    original = effect_runtime._runtime_fingerprint
+
+    def count_fingerprint(*args, **kwargs):
+        value = original(*args, **kwargs)
+        fingerprints.append(value)
+        return value
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_fingerprint)
+    captured = delegation_validation.capture(runner, binding)
+    assert captured["plan"]["state"] == "ready"
+    assert len(fingerprints) == 1
+
+    fingerprints.clear()
+    monkeypatch.setattr(
+        runner, "_cli",
+        lambda *args, **kwargs: _structured_turn_preview(runner, *args, **kwargs),
+    )
+    preflight = delegation_validation.inspect_binding(runner, "analysis")
+    assert preflight["authority_ready"] is True
+    assert preflight["acceptance_ready"] is True
+    assert len(fingerprints) == 1

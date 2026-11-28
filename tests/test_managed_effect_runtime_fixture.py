@@ -367,3 +367,36 @@ def test_regular_locator_copy_cannot_authorize_foreign_runtime_shutdown(tmp_path
             assert response["result"]["pid"] == info["pid"]
         finally:
             effect_runtime._stop_effect_runtime(locator, info, timeout=5, wait_for_process_exit=True)
+
+
+def test_capture_prunes_heavy_non_runtime_and_nested_runtime_subtrees(tmp_path, monkeypatch):
+    retained = tmp_path / "nested" / "loopx-effect-runtime-live" / "runtime-live.json"
+    retained.parent.mkdir(parents=True)
+    retained.write_text("synthetic locator", encoding="utf-8")
+    runtime_sub = retained.parent / "nested-inside-runtime"
+    runtime_sub.mkdir()
+    (runtime_sub / "runtime-ignored.json").write_text("ignored", encoding="utf-8")
+    pruned_dirs = [
+        tmp_path / "repo" / ".git" / "objects",
+        tmp_path / "pkg" / "__pycache__" / "sub",
+        tmp_path / "web" / "node_modules" / "dep",
+    ]
+    for path in pruned_dirs:
+        path.mkdir(parents=True)
+        (path / "file.txt").write_text("data", encoding="utf-8")
+
+    scandir = os.scandir
+    scanned: list[Path] = []
+
+    def observe_scandir(path):
+        if isinstance(path, (str, bytes, os.PathLike)):
+            scanned.append(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", observe_scandir)
+    captured = capture_disposable_effect_runtimes(tmp_path)
+    assert captured == [(retained, "synthetic locator")]
+    assert runtime_sub not in scanned
+    for path in pruned_dirs:
+        assert path.parent not in scanned
+        assert path not in scanned

@@ -22,7 +22,7 @@ from ...file_lock import (
 )
 from ...registry import find_registry_goal
 from ...state_refresh import now_local
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..runtime.public_safety import validate_public_safe_value
 from ..coordination.local_authority import (
     CanonicalAuthorityRequired,
@@ -85,20 +85,21 @@ def team_plan_state_fingerprint(
         state_digest: str | None = hashlib.sha256(state_file.read_bytes()).hexdigest()
     except OSError:
         state_digest = None
-    try:
-        canonical = read_canonical_todos_if_promoted(
-            runtime_root=effective_runtime_root(registry_path, None), goal_id=goal_id)
-    except CanonicalAuthorityRequired:
-        require_canonical_authority(goal_id=goal_id, operation="team_plan")
-    payload = {
-        "registry": registry_digest,
-        "provider_revision": canonical.get("provider_revision"),
-        "goal_id": goal_id,
-        "active_state": state_digest,
-        "intent_basis": steward_team_plan_source_basis(
-            goal_id=goal_id, goal=goal, registry_path=registry_path,
-            agent_id=basis_agent_id),
-    }
+    with effect_runtime_request_scope():
+        try:
+            canonical = read_canonical_todos_if_promoted(
+                runtime_root=effective_runtime_root(registry_path, None), goal_id=goal_id)
+        except CanonicalAuthorityRequired:
+            require_canonical_authority(goal_id=goal_id, operation="team_plan")
+        payload = {
+            "registry": registry_digest,
+            "provider_revision": canonical.get("provider_revision"),
+            "goal_id": goal_id,
+            "active_state": state_digest,
+            "intent_basis": steward_team_plan_source_basis(
+                goal_id=goal_id, goal=goal, registry_path=registry_path,
+                agent_id=basis_agent_id),
+        }
     encoded = json.dumps(payload, allow_nan=False, ensure_ascii=False,
                          sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -129,6 +130,22 @@ def settle_team_plan(
 
 
 def apply_team_plan(
+    *, registry_path: Path, goal_id: str, agent_id: str | None,
+    proposal: Mapping[str, Any], expected_state_fingerprint: str | None = None,
+    read_fingerprint: Callable[[], str] | None = None,
+) -> dict[str, Any]:
+    with effect_runtime_request_scope():
+        return _apply_team_plan_scoped(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            proposal=proposal,
+            expected_state_fingerprint=expected_state_fingerprint,
+            read_fingerprint=read_fingerprint,
+        )
+
+
+def _apply_team_plan_scoped(
     *, registry_path: Path, goal_id: str, agent_id: str | None,
     proposal: Mapping[str, Any], expected_state_fingerprint: str | None = None,
     read_fingerprint: Callable[[], str] | None = None,
