@@ -51,8 +51,21 @@ def test_thinking_summary_drops_a_boilerplate_only_preamble(tmp_path):
     assert events[0]["step"]["title"] == ""
 
 
-@pytest.mark.parametrize("canceled_body", [None, {}, "malformed", {"thinking": "Late canceled summary."}])
-def test_cancellation_finishes_only_observed_reasoning_without_adding_text(tmp_path, canceled_body):
+@pytest.mark.parametrize(
+    ("status", "terminal_body"),
+    [
+        pytest.param("CANCELED", None, id="canceled-omitted"),
+        pytest.param("CANCELED", {}, id="canceled-empty"),
+        pytest.param("CANCELED", "malformed", id="canceled-malformed"),
+        pytest.param("CANCELED", {"thinking": "Late canceled summary."}, id="canceled-with-summary"),
+        pytest.param("DONE", None, id="done-omitted"),
+        pytest.param("DONE", {"thinking": ""}, id="done-empty-summary"),
+        pytest.param("DONE", {"response": "Synthetic answer."}, id="done-answer-only"),
+        pytest.param("DONE", {"thinking": "I'm thinking through how to approach this."}, id="done-boilerplate"),
+        pytest.param("DONE", {"thinking": []}, id="done-malformed-summary"),
+    ],
+)
+def test_terminal_planner_without_usable_summary_finishes_only_observed_reasoning(tmp_path, status, terminal_body):
     activity = AntigravityActivity(tmp_path)
     observed = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
@@ -60,14 +73,14 @@ def test_cancellation_finishes_only_observed_reasoning_without_adding_text(tmp_p
         "plannerResponse": {"thinking": f"Reading {tmp_path}/source.txt"},
     }
     observed_update = {**observed, "plannerResponse": {"thinking": f"Checking {tmp_path}/source.txt"}}
-    canceled = {**observed, "status": "CORTEX_STEP_STATUS_CANCELED", "plannerResponse": canceled_body}
+    ended = {**observed, "status": f"CORTEX_STEP_STATUS_{status}", "plannerResponse": terminal_body}
 
-    assert activity.observe(9, canceled) == []
+    assert activity.observe(9, ended) == []
     assert activity.observe(9, observed) == []
 
     started, = activity.observe(1, observed)
     updated, = activity.observe(1, observed_update)
-    terminal, = activity.observe(1, canceled)
+    terminal, = activity.observe(1, ended)
     assert started["method"] == "item/started"
     assert updated["method"] == "item/reasoning/summaryTextDelta"
     assert terminal["method"] == "item/completed"
@@ -76,7 +89,7 @@ def test_cancellation_finishes_only_observed_reasoning_without_adding_text(tmp_p
     assert terminal["step"]["reasoning_summary"] is True
     assert terminal["step"]["detail"] == "Checking source.txt"
     assert str(tmp_path) not in json.dumps(terminal)
-    assert activity.observe(1, canceled) == []
+    assert activity.observe(1, ended) == []
     assert activity.observe(1, observed) == []
 
 

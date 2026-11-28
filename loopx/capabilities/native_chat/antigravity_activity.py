@@ -63,19 +63,23 @@ class AntigravityActivity:
         status = native.get("status")
         if kind == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             item_id = f"agy_think_{index}"
-            if status == "CORTEX_STEP_STATUS_CANCELED":
+            planner = native.get("plannerResponse")
+            thinking = planner.get("thinking") if isinstance(planner, dict) else None
+            summary = (
+                _clean_thinking_summary(thinking)
+                if status != "CORTEX_STEP_STATUS_CANCELED" and item_id not in self.completed
+                else ""
+            )
+            if status in {"CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_DONE"} and not summary:
                 previous_step = self.reasoning_steps.get(item_id)
                 if previous_step is None:
                     self.completed.add(item_id)
                 else:
                     # Keep the published summary even if the terminal payload was dropped or rewritten.
                     finish({"id": item_id, "type": "reasoning"}, previous_step=previous_step)
-            planner = native.get("plannerResponse")
             if not isinstance(planner, dict):
                 return events
-            thinking = planner.get("thinking")
             if item_id not in self.completed and isinstance(thinking, str) and thinking:
-                summary = _clean_thinking_summary(thinking)
                 # Project only the native thinking summary (`thinking`), never
                 # `rawThinking`, through the shared path/secret redacting owner.
                 item: dict[str, Any] = {

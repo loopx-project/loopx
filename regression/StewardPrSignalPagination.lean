@@ -4825,8 +4825,8 @@ theorem antigravity_cancellation_status_change_advances_time (normalize : String
     antigravityCanceledThinkingProgressTime normalize old now true false true previous current = now := rfl
 
 /- Each phase is keyed by one native planner step. Summary values represent
-   redacted presentation text. Cancellation keeps that presentation and
-   ignores the canceled payload, including an omitted planner body. -/
+   redacted presentation text. DONE without usable text keeps the last
+   published summary. Cancellation ignores the terminal payload. -/
 inductive AntigravityReasoningActivityState where
   | unseen
   | running (summary : Option String)
@@ -4851,9 +4851,12 @@ def antigravityReasoningActivityStep :
   | .unseen, .summary summary => (.running summary, [.started summary])
   | .running previous, .summary summary =>
     (.running summary, if previous == summary then [] else [.updated summary])
-  | .unseen, .done summary => (.terminal, [.started summary, .ended summary])
-  | .running previous, .done summary =>
-    (.terminal, if previous == summary then [.ended summary] else [.updated summary, .ended summary])
+  | .unseen, .done none => (.terminal, [])
+  | .running previous, .done none => (.terminal, [.ended previous])
+  | .unseen, .done (some summary) => (.terminal, [.started (some summary), .ended (some summary)])
+  | .running previous, .done (some summary) =>
+    (.terminal, if previous == some summary then [.ended (some summary)]
+      else [.updated (some summary), .ended (some summary)])
 
 theorem antigravity_first_seen_cancel_emits_no_reasoning (late : Option String) :
     antigravityReasoningActivityStep .unseen (.canceled late) = (.terminal, []) := rfl
@@ -4876,14 +4879,43 @@ theorem antigravity_active_reasoning_starts_normally (summary : Option String) :
     antigravityReasoningActivityStep .unseen (.summary summary) = (.running summary, [.started summary]) := rfl
 
 theorem antigravity_done_reasoning_uses_new_valid_summary
-    (previous summary : Option String) (different : previous ≠ summary) :
-    antigravityReasoningActivityStep (.running previous) (.done summary) =
-      (.terminal, [.updated summary, .ended summary]) := by
+    (previous : Option String) (summary : String) (different : previous ≠ some summary) :
+    antigravityReasoningActivityStep (.running previous) (.done (some summary)) =
+      (.terminal, [.updated (some summary), .ended (some summary)]) := by
   simp [antigravityReasoningActivityStep, different]
 
 theorem antigravity_cancel_after_done_has_no_duplicate_event (observed late : Option String) :
     antigravityReasoningActivityStep (antigravityReasoningActivityStep .unseen (.done observed)).1
-      (.canceled late) = (.terminal, []) := rfl
+      (.canceled late) = (.terminal, []) := by
+  cases observed <;> rfl
+
+theorem antigravity_first_done_without_summary_emits_no_reasoning :
+    antigravityReasoningActivityStep .unseen (.done none) = (.terminal, []) := rfl
+
+theorem antigravity_done_without_summary_retains_last_reasoning (published : Option String) :
+    antigravityReasoningActivityStep (.running published) (.done none) = (.terminal, [.ended published]) := rfl
+
+theorem antigravity_done_without_summary_replay_adds_no_event (published : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep (.running published) (.done none)).1
+      (.done none) = (.terminal, []) := rfl
+
+theorem antigravity_late_active_summary_cannot_reopen_done_reasoning (late : Option String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep .unseen (.done none)).1
+      (.summary late) = (.terminal, []) := rfl
+
+theorem antigravity_late_done_summary_cannot_replace_published_completion (published : Option String)
+    (late : String) :
+    antigravityReasoningActivityStep (antigravityReasoningActivityStep (.running published) (.done none)).1
+      (.done (some late)) = (.terminal, []) := rfl
+
+theorem antigravity_first_done_with_summary_publishes_reasoning (summary : String) :
+    antigravityReasoningActivityStep .unseen (.done (some summary)) =
+      (.terminal, [.started (some summary), .ended (some summary)]) := rfl
+
+theorem antigravity_done_with_matching_summary_ends_once (summary : String) :
+    antigravityReasoningActivityStep (.running (some summary)) (.done (some summary)) =
+      (.terminal, [.ended (some summary)]) := by
+  simp [antigravityReasoningActivityStep]
 
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
@@ -5521,5 +5553,13 @@ theorem antigravity_cancel_after_done_has_no_duplicate_event (observed late : Op
 #print axioms antigravity_active_reasoning_starts_normally
 #print axioms antigravity_done_reasoning_uses_new_valid_summary
 #print axioms antigravity_cancel_after_done_has_no_duplicate_event
+
+#print axioms antigravity_first_done_without_summary_emits_no_reasoning
+#print axioms antigravity_done_without_summary_retains_last_reasoning
+#print axioms antigravity_done_without_summary_replay_adds_no_event
+#print axioms antigravity_late_active_summary_cannot_reopen_done_reasoning
+#print axioms antigravity_late_done_summary_cannot_replace_published_completion
+#print axioms antigravity_first_done_with_summary_publishes_reasoning
+#print axioms antigravity_done_with_matching_summary_ends_once
 
 end StewardPrSignalPagination

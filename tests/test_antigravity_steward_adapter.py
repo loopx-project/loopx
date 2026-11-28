@@ -2129,7 +2129,7 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
         pytest.param("GENERATING", [None] * 5, False, 0, id="absent"),
         pytest.param("GENERATING", [{"counter": index} for index in range(5)], False, 0, id="malformed-object"),
         pytest.param("GENERATING", [1, 2, 3, 4, 5], False, 0, id="malformed-integer"),
-        pytest.param("GENERATING", [f"Synthetic planning {index}" for index in range(5)], True, 5, id="text-progress"),
+        pytest.param("GENERATING", [f"Synthetic planning {index}" for index in range(5)], True, 6, id="text-progress"),
         pytest.param("CANCELED", [f"Synthetic canceled summary {index}" for index in range(5)], False, 0,
                      id="canceled-summary"),
         pytest.param(
@@ -2189,6 +2189,9 @@ def test_antigravity_idle_deadline_follows_thinking_summary(
         if kind == "agent.phase" and payload.get("step", {}).get("kind") == "reasoning"
     ]
     assert len(reasoning) == expected_reasoning_events
+    if keeps_progress:
+        assert reasoning[-1]["method"] == "item/completed"
+        assert reasoning[-1]["step"]["detail"] == thinking_values[-1]
 
 
 def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
