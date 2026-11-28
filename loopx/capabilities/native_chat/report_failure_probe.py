@@ -8,6 +8,7 @@ from typing import Protocol, cast
 
 from ...chat_agent import CodexChatAgentError
 from .antigravity_cascade import _antigravity_has_final_response as _antigravity_has_final_response
+from .antigravity_cascade import _antigravity_has_running_step as _antigravity_has_running_step
 
 ProofObject = dict[str, object]
 ProofMapping = Mapping[str, object]
@@ -261,10 +262,6 @@ def _antigravity_trajectory_steps(
     if total == 0 or (total is None and isinstance(inline_steps, list) and len(inline_steps) == 0):
         return []
     return None
-
-
-def _antigravity_has_running_step(steps: Sequence[ProofMapping]) -> bool:
-    return any(step.get("status") == "CORTEX_STEP_STATUS_RUNNING" for step in steps)
 
 
 def _probe_antigravity_report_failure(

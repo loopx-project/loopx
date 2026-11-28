@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 import uuid
 
@@ -15,6 +15,7 @@ from ...chat_agent import CodexChatAgentError
 from .antigravity_cascade import (
     ManagerInputMatcher,
     _antigravity_has_final_response,
+    _antigravity_has_running_step,
     _idle_total,
     _native_completion_facts,
     _observed_turn_steps,
@@ -423,6 +424,61 @@ def observe_endpoint_model_capacity(
         return None
 
 
+def _steps_block_report_timeout(steps: Sequence[object]) -> bool:
+    return _antigravity_has_running_step(steps) or _antigravity_has_final_response(steps)
+
+
+def _read_report_timeout_snapshot(
+    cascade_id: str,
+    post: Callable[[str, JsonMap, float], AntigravityRpcResponseDict],
+    monotonic_fn: Callable[[], float],
+) -> AntigravityRpcResponseDict | None:
+    try:
+        traj = post("GetCascadeTrajectory", {}, 2.5)
+    except CodexChatAgentError:
+        return None
+    if not _trajectory_is_idle_for(traj, cascade_id):
+        return None
+    inline_steps = _subdict(traj, "trajectory").get("steps")
+    if isinstance(inline_steps, list) and _steps_block_report_timeout(inline_steps):
+        return None
+    total = traj.get("numTotalSteps", 0)
+    if not _is_strict_int(total) or total < 0:
+        return None
+    inline_covered = 0
+    if total and isinstance(inline_steps, list) and len(inline_steps) == total:
+        try:
+            _, inline_covered = _observed_turn_steps(inline_steps, 0, total)
+        except ValueError:
+            pass
+    if total and inline_covered != total:
+        deadline = monotonic_fn() + 5.0
+
+        def read(method: str, **payload: object) -> AntigravityRpcResponseDict:
+            remaining = deadline - monotonic_fn()
+            if remaining <= 0:
+                raise ValueError("Antigravity timeout recovery step observation expired")
+            response = post(method, payload, remaining)
+            if method == "GetCascadeTrajectorySteps":
+                _require_step_page_identity(response, cascade_id)
+            return response
+
+        try:
+            loaded = _read_cascade_steps(read, start=0, total=total)
+            if loaded is None or loaded[1] != total or _steps_block_report_timeout([step for _, step in loaded[0]]):
+                return None
+            after = read("GetCascadeTrajectory")
+        except (CodexChatAgentError, OSError, ValueError):
+            return None
+        confirmed_total = after.get("numTotalSteps")
+        if not _trajectory_is_idle_for(after, cascade_id) or not _is_strict_int(confirmed_total) or confirmed_total != total:
+            return None
+        confirmed_steps = _subdict(after, "trajectory").get("steps")
+        if isinstance(confirmed_steps, list) and _steps_block_report_timeout(confirmed_steps):
+            return None
+    return traj
+
+
 def observe_failed_report(
     *,
     cascade_id: str,
@@ -442,55 +498,13 @@ def observe_failed_report(
     if found is None:
         return None
     url, token = str(found["url"]), str(found["csrf_token"])
-    try:
-        traj = rpc_post_fn(
-            url,
-            token,
-            "GetCascadeTrajectory",
-            {"cascadeId": cascade_id},
-            timeout=2.5,
-        )
-    except CodexChatAgentError:
-        return None
-    if not _trajectory_is_idle_for(traj, cascade_id):
-        return None
-    inline_steps = _subdict(traj, "trajectory").get("steps")
-    if isinstance(inline_steps, list) and _antigravity_has_final_response(inline_steps):
-        return None
-    total = traj.get("numTotalSteps", 0)
-    if not _is_strict_int(total) or total < 0:
-        return None
-    inline_covered = 0
-    if total and isinstance(inline_steps, list) and len(inline_steps) == total:
-        try:
-            _, inline_covered = _observed_turn_steps(inline_steps, 0, total)
-        except ValueError:
-            pass
-    if total and inline_covered != total:
-        deadline = monotonic_fn() + 5.0
 
-        def read(method: str, **payload: object) -> AntigravityRpcResponseDict:
-            remaining = deadline - monotonic_fn()
-            if remaining <= 0:
-                raise ValueError("Antigravity timeout recovery step observation expired")
-            response = rpc_post_fn(url, token, method, {"cascadeId": cascade_id, **payload}, timeout=remaining)
-            if method == "GetCascadeTrajectorySteps":
-                _require_step_page_identity(response, cascade_id)
-            return response
+    def post(method: str, payload: JsonMap, timeout: float) -> AntigravityRpcResponseDict:
+        return rpc_post_fn(url, token, method, {"cascadeId": cascade_id, **payload}, timeout=timeout)
 
-        try:
-            loaded = _read_cascade_steps(read, start=0, total=total)
-            if loaded is None or loaded[1] != total or _antigravity_has_final_response([step for _, step in loaded[0]]):
-                return None
-            after = read("GetCascadeTrajectory")
-        except (CodexChatAgentError, OSError, ValueError):
-            return None
-        confirmed_total = after.get("numTotalSteps")
-        if not _trajectory_is_idle_for(after, cascade_id) or not _is_strict_int(confirmed_total) or confirmed_total != total:
-            return None
-        confirmed_steps = _subdict(after, "trajectory").get("steps")
-        if isinstance(confirmed_steps, list) and _antigravity_has_final_response(confirmed_steps):
-            return None
+    before = _read_report_timeout_snapshot(cascade_id, post, monotonic_fn)
+    if before is None:
+        return None
     cap_fn = endpoint_capacity_fn or observe_endpoint_model_capacity
     cap = cap_fn(
         model_id=str(model_id or ANTIGRAVITY_DEFAULT_MODEL),
@@ -498,6 +512,12 @@ def observe_failed_report(
         env=env,
         discovered=found,
     )
+    quota_available = bool(cap and cap.get("normal_completion") is True)
+    quota_observed_at = now_epoch_fn()
+    if native_timeout and quota_available:
+        after = _read_report_timeout_snapshot(cascade_id, post, monotonic_fn)
+        if after is None or before.get("numTotalSteps") != after.get("numTotalSteps"):
+            return None
     return {
         "adapter_kind": "antigravity_ls",
         "turn_id": turn_id,
@@ -505,8 +525,8 @@ def observe_failed_report(
         "cascade_idle": True,
         "no_final_response": True,
         "native_timeout": native_timeout,
-        "quota_available": bool(cap and cap.get("normal_completion") is True),
-        "quota_observed_at": now_epoch_fn(),
+        "quota_available": quota_available,
+        "quota_observed_at": quota_observed_at,
     }
 
 

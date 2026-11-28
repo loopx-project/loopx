@@ -138,6 +138,12 @@ def _start_cascade(
     return cascade_id
 
 
+def _antigravity_has_running_step(steps: Sequence[object]) -> bool:
+    return any(
+        isinstance(step, Mapping) and step.get("status") == "CORTEX_STEP_STATUS_RUNNING" for step in steps
+    )
+
+
 def _antigravity_has_final_response(steps: Sequence[object]) -> bool:
     for step in steps:
         if not isinstance(step, Mapping) or step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":

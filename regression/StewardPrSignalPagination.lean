@@ -4132,6 +4132,68 @@ theorem antigravity_timeout_paged_retry_requires_complete_confirmed_evidence
     simp [antigravityTimeoutRetryAllowed, antigravityTimeoutPagedCapacityAllowed] at accepted
     exact ⟨steps, rfl, accepted.2.1.1, accepted.2.1.2, accepted.2.2⟩
 
+/- The second read applies the same scoped inline or paged checks as the
+   first. An eligible read is idle and contains no final or running step;
+   its declared count must still match the one observed before quota. -/
+inductive AntigravityTimeoutRecheckedEvidence where
+  | unavailable
+  | active
+  | answered
+  | eligible (count : Option Nat)
+
+def antigravityTimeoutRetryAfterQuota (before nativeTimeout quotaAvailable alreadyRetried : Bool)
+    (beforeCount : Option Nat) (after : AntigravityTimeoutRecheckedEvidence) : Bool :=
+  match after with
+  | .eligible afterCount =>
+    antigravityTimeoutRetryAllowed before nativeTimeout quotaAvailable alreadyRetried && (beforeCount == afterCount)
+  | _ => false
+
+theorem antigravity_timeout_answer_during_quota_blocks_retry (beforeCount : Option Nat) :
+    antigravityTimeoutRetryAfterQuota true true true false beforeCount .answered = false := rfl
+
+theorem antigravity_timeout_activity_during_quota_blocks_retry (beforeCount : Option Nat) :
+    antigravityTimeoutRetryAfterQuota true true true false beforeCount .active = false := rfl
+
+theorem antigravity_timeout_missing_post_quota_evidence_blocks_retry (beforeCount : Option Nat) :
+    antigravityTimeoutRetryAfterQuota true true true false beforeCount .unavailable = false := rfl
+
+theorem antigravity_timeout_count_change_during_quota_blocks_retry (beforeCount afterCount : Nat)
+    (different : beforeCount ≠ afterCount) :
+    antigravityTimeoutRetryAfterQuota true true true false (some beforeCount) (.eligible (some afterCount)) =
+      false := by
+  simp [antigravityTimeoutRetryAfterQuota, antigravityTimeoutRetryAllowed, different]
+
+theorem antigravity_timeout_count_omission_cannot_replace_declared_count (beforeCount : Nat) :
+    antigravityTimeoutRetryAfterQuota true true true false (some beforeCount) (.eligible none) = false := rfl
+
+theorem antigravity_timeout_unchanged_legacy_status_can_retry :
+    antigravityTimeoutRetryAfterQuota true true true false none (.eligible none) = true := rfl
+
+theorem antigravity_timeout_stable_declared_count_can_retry (count : Nat) :
+    antigravityTimeoutRetryAfterQuota true true true false (some count) (.eligible (some count)) = true := by
+  simp [antigravityTimeoutRetryAfterQuota, antigravityTimeoutRetryAllowed]
+
+theorem antigravity_timeout_missing_quota_still_blocks_retry (count : Option Nat) :
+    antigravityTimeoutRetryAfterQuota true true false false count (.eligible count) = false := by
+  simp [antigravityTimeoutRetryAfterQuota, antigravityTimeoutRetryAllowed]
+
+theorem antigravity_timeout_recheck_preserves_retry_limit (count : Option Nat) :
+    antigravityTimeoutRetryAfterQuota true true true true count (.eligible count) = false := by
+  simp [antigravityTimeoutRetryAfterQuota, antigravityTimeoutRetryAllowed]
+
+theorem antigravity_timeout_retry_requires_matching_post_quota_evidence
+    (before nativeTimeout quotaAvailable alreadyRetried : Bool) (beforeCount : Option Nat)
+    (after : AntigravityTimeoutRecheckedEvidence)
+    (allowed : antigravityTimeoutRetryAfterQuota before nativeTimeout quotaAvailable alreadyRetried beforeCount after =
+      true) :
+    after = .eligible beforeCount ∧ antigravityTimeoutRetryAllowed before nativeTimeout quotaAvailable alreadyRetried =
+      true := by
+  cases after with
+  | unavailable | active | answered => simp [antigravityTimeoutRetryAfterQuota] at allowed
+  | eligible afterCount =>
+    simp [antigravityTimeoutRetryAfterQuota] at allowed
+    exact ⟨congrArg AntigravityTimeoutRecheckedEvidence.eligible allowed.2.symm, allowed.1⟩
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4650,5 +4712,15 @@ theorem antigravity_timeout_paged_retry_requires_complete_confirmed_evidence
 #print axioms antigravity_timeout_late_final_answer_withholds_capacity
 #print axioms antigravity_timeout_valid_paged_evidence_preserves_inline_guard
 #print axioms antigravity_timeout_paged_retry_requires_complete_confirmed_evidence
+#print axioms antigravity_timeout_answer_during_quota_blocks_retry
+#print axioms antigravity_timeout_activity_during_quota_blocks_retry
+#print axioms antigravity_timeout_missing_post_quota_evidence_blocks_retry
+#print axioms antigravity_timeout_count_change_during_quota_blocks_retry
+#print axioms antigravity_timeout_count_omission_cannot_replace_declared_count
+#print axioms antigravity_timeout_unchanged_legacy_status_can_retry
+#print axioms antigravity_timeout_stable_declared_count_can_retry
+#print axioms antigravity_timeout_missing_quota_still_blocks_retry
+#print axioms antigravity_timeout_recheck_preserves_retry_limit
+#print axioms antigravity_timeout_retry_requires_matching_post_quota_evidence
 
 end StewardPrSignalPagination

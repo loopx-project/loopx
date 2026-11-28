@@ -3763,7 +3763,7 @@ def test_antigravity_timeout_recovery_respects_snapshot_evidence_before_quota(la
         assert recovery["original_turn_id"] == "synthetic-turn"
         assert recovery["native_observation"]["no_final_response"] is True
     calls = [method for method, _ in language_server["calls"]]
-    assert "GetCascadeTrajectory" in calls
+    assert calls.count("GetCascadeTrajectory") == (2 if accepted else 1)
     assert ("GetUserStatus" in calls) == accepted
     assert set(calls) <= {"GetCascadeModelConfigData", "GetCascadeTrajectory", "GetUserStatus"}
 
@@ -3771,7 +3771,7 @@ def test_antigravity_timeout_recovery_respects_snapshot_evidence_before_quota(la
 @pytest.mark.parametrize(
     ("case", "expected_pages", "expected_snapshots", "accepted"),
     [
-        ("verified-timeout", [0, 1], 2, True),
+        ("verified-timeout", [0, 1, 0, 1], 4, True),
         ("final", [0, 1], 1, False),
         ("modified-final", [0, 1], 1, False),
         ("duplicate-inline-indices", [0, 1], 1, False),
@@ -3834,6 +3834,67 @@ def test_antigravity_timeout_recovery_checks_paged_evidence(
     assert sum(method == "GetCascadeTrajectory" for method, _ in calls) == expected_snapshots
     assert sum(method == "GetUserStatus" for method, _ in calls) == accepted
     assert {method for method, _ in calls} <= {"GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus"}
+
+
+@pytest.mark.parametrize("layout", ["inline", "paged"])
+@pytest.mark.parametrize("transition", [
+    "stable", "final", "resumed", "running-step", "count-changed", "count-missing", "unavailable", "quota-exhausted",
+])
+def test_antigravity_timeout_recovery_rechecks_native_evidence_after_quota(language_server, monkeypatch, layout, transition):
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+
+    target = "synthetic-cascade"
+    steps = [
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}},
+        {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
+    ]
+    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2, "trajectory": {"cascadeId": target}}
+    if layout == "inline":
+        snapshot["trajectory"]["steps"] = steps
+    language_server.update(
+        active=True, frames=[], frame={"steps": steps}, polled_trajectory_response=snapshot, step_page_fields={},
+    )
+    if transition == "quota-exhausted":
+        language_server["quota_fraction"] = 0.0
+    original_post = native._rpc_post
+
+    def post(url, token, method, payload, *, timeout=15.0):
+        response = original_post(url, token, method, payload, timeout=timeout)
+        if method == "GetUserStatus":
+            if transition == "final":
+                steps[1] = {**steps[1], "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                            "plannerResponse": {"modifiedResponse": "Synthetic final at quota completion"}}
+            elif transition == "resumed":
+                snapshot["status"] = "CASCADE_RUN_STATUS_RUNNING"
+            elif transition == "running-step":
+                steps[1]["status"] = "CORTEX_STEP_STATUS_RUNNING"
+            elif transition == "count-changed":
+                steps.append({"type": "CORTEX_STEP_TYPE_CHECKPOINT",
+                              "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2}}})
+                snapshot["numTotalSteps"] = len(steps)
+            elif transition == "count-missing":
+                del snapshot["numTotalSteps"]
+            elif transition == "unavailable":
+                language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (503, b"{}")}
+        return response
+
+    monkeypatch.setattr(native, "_rpc_post", post)
+    request = _build_synthetic_antigravity_timeout_request()
+    assert (request is not None) == (transition == "stable")
+    if request is not None:
+        assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
+    calls = [method for method, _ in language_server["calls"] if method != "GetCascadeModelConfigData"]
+    assert set(calls) <= {"GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus"}
+    assert calls.count("GetUserStatus") == 1
+    after_quota = calls[calls.index("GetUserStatus") + 1:]
+    if transition == "quota-exhausted":
+        assert not after_quota
+    else:
+        assert after_quota and after_quota[0] == "GetCascadeTrajectory"
+        if layout == "paged" and transition in {"stable", "final", "running-step"}:
+            assert after_quota.count("GetCascadeTrajectorySteps") == 2
 
 
 def test_antigravity_timeout_page_deadline_withholds_recovery_before_quota():
