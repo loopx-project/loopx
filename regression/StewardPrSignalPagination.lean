@@ -3417,9 +3417,13 @@ def antigravityCancelIdentityAllows (target : String) : AntigravityCancelIdentit
   | .declared seen => seen == target
   | .malformed => false
 
+def antigravityTrajectoryIdentityMatches (target : String)
+    (top nested : AntigravityCancelIdentity) : Bool :=
+  antigravityCancelIdentityAllows target top && antigravityCancelIdentityAllows target nested
+
 def antigravityScopedTrajectoryIdle (idle : Bool) (target : String)
     (top nested : AntigravityCancelIdentity) : Bool :=
-  idle && antigravityCancelIdentityAllows target top && antigravityCancelIdentityAllows target nested
+  idle && antigravityTrajectoryIdentityMatches target top nested
 
 theorem antigravity_cancel_identity_acceptance_iff (target : String) (identity : AntigravityCancelIdentity) :
     antigravityCancelIdentityAllows target identity = true ↔
@@ -3431,11 +3435,12 @@ theorem antigravity_cancel_ack_requires_idle_and_consistent_identity (idle : Boo
     antigravityScopedTrajectoryIdle idle target top nested = true ↔
       idle = true ∧ (top = .omitted ∨ top = .declared target) ∧
         (nested = .omitted ∨ nested = .declared target) := by
-  simp [antigravityScopedTrajectoryIdle, antigravity_cancel_identity_acceptance_iff, and_assoc]
+  simp [antigravityScopedTrajectoryIdle, antigravityTrajectoryIdentityMatches,
+    antigravity_cancel_identity_acceptance_iff]
 
 theorem antigravity_matching_idle_identity_confirms_cancel (target : String) :
     antigravityScopedTrajectoryIdle true target (.declared target) (.declared target) = true := by
-  simp [antigravityScopedTrajectoryIdle, antigravityCancelIdentityAllows]
+  simp [antigravityScopedTrajectoryIdle, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
 
 theorem antigravity_status_only_idle_reply_can_confirm_cancel (target : String) :
     antigravityScopedTrajectoryIdle true target .omitted .omitted = true := rfl
@@ -3446,17 +3451,19 @@ theorem antigravity_active_status_never_confirms_cancel (target : String) (top n
 theorem antigravity_foreign_top_level_identity_cannot_confirm_cancel (target foreign : String)
     (different : foreign ≠ target) (nested : AntigravityCancelIdentity) :
     antigravityScopedTrajectoryIdle true target (.declared foreign) nested = false := by
-  simp [antigravityScopedTrajectoryIdle, antigravityCancelIdentityAllows, different]
+  simp [antigravityScopedTrajectoryIdle, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
 
 theorem antigravity_foreign_nested_identity_cannot_confirm_cancel (target foreign : String)
     (different : foreign ≠ target) (top : AntigravityCancelIdentity) :
     antigravityScopedTrajectoryIdle true target top (.declared foreign) = false := by
-  simp [antigravityScopedTrajectoryIdle, antigravityCancelIdentityAllows, different]
+  simp [antigravityScopedTrajectoryIdle, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
 
 theorem antigravity_malformed_trajectory_identity_cannot_confirm_cancel (target : String)
     (top : AntigravityCancelIdentity) :
     antigravityScopedTrajectoryIdle true target top .malformed = false := by
-  simp [antigravityScopedTrajectoryIdle, antigravityCancelIdentityAllows]
+  simp [antigravityScopedTrajectoryIdle, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
 
 /- A keyed summary remains decisive. A trajectory fetched for the target
    shares the same idle and identity check as cancellation confirmation. -/
@@ -3562,6 +3569,68 @@ theorem antigravity_valid_summary_stays_decisive (target : String) (idle : Bool)
     antigravityIdleProbe (checkedAntigravitySummaryIdle target target (.declared target) idle)
       target fallback = idle := by
   simp [antigravityIdleProbe, antigravity_matching_summary_preserves_status]
+
+/- Direct resume already requires a trajectory. Its identity gates both
+   outcomes. Running status only rules out rotation. -/
+def classifyAntigravityDirectResume (target : String) (top nested : AntigravityCancelIdentity)
+    (declared : AntigravityDeclaredCount) (listLength limit : Nat) (hasHistory running : Bool) :
+    AntigravityResumeOutcome :=
+  if antigravityTrajectoryIdentityMatches target top nested then
+    classifyAntigravityTrajectoryResume declared listLength (hasHistory && !running) limit
+  else .resumeFailed
+
+theorem antigravity_foreign_nested_identity_blocks_direct_resume (target foreign : String)
+    (different : foreign ≠ target) (top : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount)
+    (listLength limit : Nat) (hasHistory running : Bool) :
+    classifyAntigravityDirectResume target top (.declared foreign) declared
+      listLength limit hasHistory running = .resumeFailed := by
+  simp [classifyAntigravityDirectResume, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
+
+theorem antigravity_foreign_top_level_identity_blocks_direct_resume (target foreign : String)
+    (different : foreign ≠ target) (nested : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount)
+    (listLength limit : Nat) (hasHistory running : Bool) :
+    classifyAntigravityDirectResume target (.declared foreign) nested declared
+      listLength limit hasHistory running = .resumeFailed := by
+  simp [classifyAntigravityDirectResume, antigravityTrajectoryIdentityMatches,
+    antigravityCancelIdentityAllows, different]
+
+theorem antigravity_malformed_nested_identity_blocks_direct_resume (target : String)
+    (top : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount)
+    (listLength limit : Nat) (hasHistory running : Bool) :
+    classifyAntigravityDirectResume target top .malformed declared listLength limit hasHistory running = .resumeFailed := by
+  simp [classifyAntigravityDirectResume, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows]
+
+theorem antigravity_matching_running_identity_can_resume_at_the_limit (target : String) :
+    classifyAntigravityDirectResume target .omitted (.declared target) (.integer 2) 0 2 true true = .resume := by
+  simp [classifyAntigravityDirectResume, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows,
+    classifyAntigravityTrajectoryResume, checkedAntigravityResumeCount, antigravityResumeMayRotate]
+
+theorem antigravity_matching_idle_identity_can_rotate_at_the_limit (target : String) :
+    classifyAntigravityDirectResume target .omitted (.declared target) (.integer 2) 0 2 true false = .rotate := by
+  simp [classifyAntigravityDirectResume, antigravityTrajectoryIdentityMatches, antigravityCancelIdentityAllows,
+    classifyAntigravityTrajectoryResume, checkedAntigravityResumeCount, antigravityResumeMayRotate]
+
+theorem antigravity_omitted_identity_keeps_resume_list_fallback (target : String) :
+    classifyAntigravityDirectResume target .omitted .omitted .missing 2 2 true false = .rotate := rfl
+
+theorem antigravity_direct_resume_requires_compatible_identity (target : String)
+    (top nested : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount)
+    (listLength limit : Nat) (hasHistory running : Bool)
+    (resumed : classifyAntigravityDirectResume target top nested declared listLength limit hasHistory running = .resume) :
+    antigravityTrajectoryIdentityMatches target top nested = true := by
+  cases checked : antigravityTrajectoryIdentityMatches target top nested with
+  | false => simp [classifyAntigravityDirectResume, checked] at resumed
+  | true => rfl
+
+theorem antigravity_direct_rotation_requires_compatible_identity (target : String)
+    (top nested : AntigravityCancelIdentity) (declared : AntigravityDeclaredCount)
+    (listLength limit : Nat) (hasHistory running : Bool)
+    (rotated : classifyAntigravityDirectResume target top nested declared listLength limit hasHistory running = .rotate) :
+    antigravityTrajectoryIdentityMatches target top nested = true := by
+  cases checked : antigravityTrajectoryIdentityMatches target top nested with
+  | false => simp [classifyAntigravityDirectResume, checked] at rotated
+  | true => rfl
 
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
@@ -4007,5 +4076,13 @@ theorem antigravity_valid_summary_stays_decisive (target : String) (idle : Bool)
 #print axioms antigravity_foreign_summary_key_is_unavailable
 #print axioms antigravity_foreign_summary_uses_readiness_fallback
 #print axioms antigravity_valid_summary_stays_decisive
+#print axioms antigravity_foreign_nested_identity_blocks_direct_resume
+#print axioms antigravity_foreign_top_level_identity_blocks_direct_resume
+#print axioms antigravity_malformed_nested_identity_blocks_direct_resume
+#print axioms antigravity_matching_running_identity_can_resume_at_the_limit
+#print axioms antigravity_matching_idle_identity_can_rotate_at_the_limit
+#print axioms antigravity_omitted_identity_keeps_resume_list_fallback
+#print axioms antigravity_direct_resume_requires_compatible_identity
+#print axioms antigravity_direct_rotation_requires_compatible_identity
 
 end StewardPrSignalPagination

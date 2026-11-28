@@ -65,6 +65,7 @@ from .antigravity_discovery import (
     _local_url as _local_url,
     _rpc_post as _rpc_post,
     _subdict,
+    _trajectory_identity_matches,
     _trajectory_is_idle_for,
     resolve_antigravity_model_placeholder,
 )
@@ -348,7 +349,7 @@ class AntigravityAdapter:
                     ls_url, csrf_token, "GetCascadeTrajectory",
                     {"cascadeId": cascade_id}, timeout=10.0,
                 )
-                if _is_dict(traj) and traj.get("trajectory"):
+                if _is_dict(traj) and traj.get("trajectory") and _trajectory_identity_matches(traj, cascade_id):
                     raw_steps = _subdict(traj, "trajectory").get("steps")
                     fallback_len = len(raw_steps) if isinstance(raw_steps, list) else 0
                     total_steps = traj.get("numTotalSteps", fallback_len)

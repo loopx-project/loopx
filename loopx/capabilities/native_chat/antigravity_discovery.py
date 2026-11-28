@@ -327,15 +327,18 @@ def _cascade_summary_entry(resp: object, cascade_id: str) -> JsonDict | None:
     return entry
 
 
-def _trajectory_is_idle_for(response: JsonMap, cascade_id: str) -> bool:
+def _trajectory_identity_matches(response: JsonMap, cascade_id: str) -> bool:
     # Legacy replies to a cascade-scoped request may omit identity.
     details = response.get("trajectory", {})
     return (
-        response.get("status") == "CASCADE_RUN_STATUS_IDLE"
-        and response.get("cascadeId", cascade_id) == cascade_id
+        response.get("cascadeId", cascade_id) == cascade_id
         and _is_dict(details)
         and details.get("cascadeId", cascade_id) == cascade_id
     )
+
+
+def _trajectory_is_idle_for(response: JsonMap, cascade_id: str) -> bool:
+    return response.get("status") == "CASCADE_RUN_STATUS_IDLE" and _trajectory_identity_matches(response, cascade_id)
 
 
 def probe_cascade_idle(

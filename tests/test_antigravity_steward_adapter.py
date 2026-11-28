@@ -3325,6 +3325,64 @@ def test_antigravity_resume_validates_step_count_before_rollover(tmp_path, langu
 
 
 @pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-existing"}, "numTotalSteps": 2,
+             "status": "CASCADE_RUN_STATUS_RUNNING"},
+            "resume",
+            id="matching-running",
+        ),
+        pytest.param({"trajectory": {"steps": [{}, {}]}}, "rotate", id="legacy-step-list"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "numTotalSteps": 1},
+            "resume_failed",
+            id="foreign-below-limit",
+        ),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "numTotalSteps": 2},
+            "resume_failed",
+            id="foreign-at-limit",
+        ),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-existing"}, "cascadeId": "synthetic-other", "numTotalSteps": 2},
+            "resume_failed",
+            id="foreign-top-level",
+        ),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "numTotalSteps": 2,
+             "status": "CASCADE_RUN_STATUS_RUNNING"},
+            "resume_failed",
+            id="foreign-running",
+        ),
+        pytest.param({"trajectory": {"cascadeId": None}, "numTotalSteps": 1}, "resume_failed", id="null-identity"),
+        pytest.param({"trajectory": ["pending"], "numTotalSteps": 2}, "resume_failed", id="malformed-trajectory"),
+    ],
+)
+def test_antigravity_direct_resume_checks_trajectory_identity(
+    tmp_path, language_server, monkeypatch, fields, expected,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    target = "synthetic-existing"
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "2")
+    response = {"status": "CASCADE_RUN_STATUS_IDLE", **fields}
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(response).encode())}
+    calls = ["GetCascadeModelConfigData", "GetCascadeTrajectory"]
+
+    if expected == "resume_failed":
+        with pytest.raises(CodexChatAgentError) as failure:
+            adapter_for(tmp_path, resume_thread_id=target, history=[])
+        assert failure.value.error_code == "resume_failed"
+    else:
+        adapter = adapter_for(tmp_path, resume_thread_id=target, history=[])
+        assert adapter.cascade_id == (target if expected == "resume" else "synthetic-cascade")
+    if expected == "rotate":
+        calls.append("StartCascade")
+    assert [method for method, _ in language_server["calls"]] == calls
+
+
+@pytest.mark.parametrize(
     "count_fields",
     [
         pytest.param({}, id="missing-count"),
