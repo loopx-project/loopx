@@ -1133,7 +1133,7 @@ def test_steward_antigravity_report_failure_verification_fails_closed_on_running
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
-                    "plannerResponse": {"response": "Finished full report draft."},
+                    "plannerResponse": {"response": "Finished full report draft.", "modifiedResponse": " \t "},
                 },
             ],
         }

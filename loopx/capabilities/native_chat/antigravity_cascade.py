@@ -151,9 +151,9 @@ def _antigravity_has_final_response(steps: Sequence[object]) -> bool:
         planner = step.get("plannerResponse")
         if not isinstance(planner, Mapping) or planner.get("toolCalls"):
             continue
-        answer = planner.get("modifiedResponse") or planner.get("response")
-        if isinstance(answer, str) and answer.strip():
-            return True
+        for answer in (planner.get("response"), planner.get("modifiedResponse")):
+            if isinstance(answer, str) and answer.strip():
+                return True
     return False
 
 

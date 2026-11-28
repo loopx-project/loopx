@@ -3750,6 +3750,18 @@ def _build_synthetic_antigravity_timeout_request():
              "plannerResponse": {"modifiedResponse": "Synthetic revised answer",
                                  "stopReason": "STOP_REASON_STOP_PATTERN"}},
         ]}}, False, id="inline-modified-final"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Synthetic original answer", "modifiedResponse": " \t "}},
+        ]}}, False, id="inline-blank-modification"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Synthetic original answer", "modifiedResponse": {"preview": "Invalid"}}},
+        ]}}, False, id="inline-malformed-modification"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": " ", "modifiedResponse": " \t "}},
+        ]}}, True, id="inline-no-answer"),
     ],
 )
 def test_antigravity_timeout_recovery_respects_snapshot_evidence_before_quota(language_server, fields, accepted):
@@ -3774,6 +3786,7 @@ def test_antigravity_timeout_recovery_respects_snapshot_evidence_before_quota(la
         ("verified-timeout", [0, 1, 0, 1], 4, True),
         ("final", [0, 1], 1, False),
         ("modified-final", [0, 1], 1, False),
+        ("blank-modification", [0, 1], 1, False),
         ("duplicate-inline-indices", [0, 1], 1, False),
         ("short-pages", [0, 1], 1, False),
         ("foreign-page", [0, 1], 1, False),
@@ -3803,6 +3816,8 @@ def test_antigravity_timeout_recovery_checks_paged_evidence(
         steps[1] = final
     elif case == "modified-final":
         steps[1] = {**final, "plannerResponse": {"modifiedResponse": "Synthetic revised report"}}
+    elif case == "blank-modification":
+        steps[1] = {**final, "plannerResponse": {**final["plannerResponse"], "modifiedResponse": " \t "}}
     elif case == "short-pages":
         steps.pop()
     language_server.update(

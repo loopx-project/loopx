@@ -4194,6 +4194,65 @@ theorem antigravity_timeout_retry_requires_matching_post_quota_evidence
     simp [antigravityTimeoutRetryAfterQuota] at allowed
     exact ⟨congrArg AntigravityTimeoutRecheckedEvidence.eligible allowed.2.symm, allowed.1⟩
 
+/- The categories represent native fields after decoding and trimming.
+   This decides evidence of a final answer; visible rendering is separate. -/
+inductive AntigravityReportAnswerField where
+  | absent
+  | empty
+  | whitespace
+  | truthyMalformed
+  | nonblank
+
+def antigravityReportAnswerIsNonblank : AntigravityReportAnswerField → Bool
+  | .nonblank => true
+  | _ => false
+
+def antigravityLegacySelectedAnswer (original modified : AntigravityReportAnswerField) :
+    AntigravityReportAnswerField :=
+  match modified with
+  | .absent | .empty => original
+  | _ => modified
+
+def antigravityPlannerHasFinalEvidence (toolProgress : Bool)
+    (original modified : AntigravityReportAnswerField) : Bool :=
+  !toolProgress && (antigravityReportAnswerIsNonblank original || antigravityReportAnswerIsNonblank modified)
+
+theorem antigravity_whitespace_modification_preserves_original_final_evidence :
+    antigravityPlannerHasFinalEvidence false .nonblank .whitespace = true := rfl
+
+theorem antigravity_malformed_modification_preserves_original_final_evidence :
+    antigravityPlannerHasFinalEvidence false .nonblank .truthyMalformed = true := rfl
+
+theorem antigravity_valid_modified_answer_alone_is_final_evidence :
+    antigravityPlannerHasFinalEvidence false .absent .nonblank = true := rfl
+
+theorem antigravity_tool_progress_cannot_be_final_evidence (original modified : AntigravityReportAnswerField) :
+    antigravityPlannerHasFinalEvidence true original modified = false := rfl
+
+theorem antigravity_two_unusable_answer_fields_are_not_final (toolProgress : Bool)
+    (original modified : AntigravityReportAnswerField)
+    (originalUnusable : antigravityReportAnswerIsNonblank original = false)
+    (modifiedUnusable : antigravityReportAnswerIsNonblank modified = false) :
+    antigravityPlannerHasFinalEvidence toolProgress original modified = false := by
+  simp [antigravityPlannerHasFinalEvidence, originalUnusable, modifiedUnusable]
+
+theorem antigravity_final_evidence_requires_usable_text_without_tools (toolProgress : Bool)
+    (original modified : AntigravityReportAnswerField) :
+    antigravityPlannerHasFinalEvidence toolProgress original modified = true ↔
+      toolProgress = false ∧ (antigravityReportAnswerIsNonblank original = true ∨
+        antigravityReportAnswerIsNonblank modified = true) := by
+  simp [antigravityPlannerHasFinalEvidence]
+
+theorem antigravity_legacy_whitespace_masks_original_counterexample :
+    antigravityReportAnswerIsNonblank (antigravityLegacySelectedAnswer .nonblank .whitespace) = false ∧
+      antigravityPlannerHasFinalEvidence false .nonblank .whitespace = true := by
+  constructor <;> rfl
+
+theorem antigravity_legacy_malformed_modification_masks_original_counterexample :
+    antigravityReportAnswerIsNonblank (antigravityLegacySelectedAnswer .nonblank .truthyMalformed) = false ∧
+      antigravityPlannerHasFinalEvidence false .nonblank .truthyMalformed = true := by
+  constructor <;> rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -4722,5 +4781,13 @@ theorem antigravity_timeout_retry_requires_matching_post_quota_evidence
 #print axioms antigravity_timeout_missing_quota_still_blocks_retry
 #print axioms antigravity_timeout_recheck_preserves_retry_limit
 #print axioms antigravity_timeout_retry_requires_matching_post_quota_evidence
+#print axioms antigravity_whitespace_modification_preserves_original_final_evidence
+#print axioms antigravity_malformed_modification_preserves_original_final_evidence
+#print axioms antigravity_valid_modified_answer_alone_is_final_evidence
+#print axioms antigravity_tool_progress_cannot_be_final_evidence
+#print axioms antigravity_two_unusable_answer_fields_are_not_final
+#print axioms antigravity_final_evidence_requires_usable_text_without_tools
+#print axioms antigravity_legacy_whitespace_masks_original_counterexample
+#print axioms antigravity_legacy_malformed_modification_masks_original_counterexample
 
 end StewardPrSignalPagination
