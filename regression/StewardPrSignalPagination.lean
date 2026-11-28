@@ -5061,6 +5061,64 @@ theorem antigravity_same_id_repeated_in_snapshot_falls_back (owner : Antigravity
 theorem antigravity_previously_ambiguous_tool_stays_unlinked_on_replay (row : Nat) :
     antigravityResolveToolOwner (antigravityRegisterObservedToolOwner .ambiguous row false) = none := rfl
 
+/- These states refer to one exact nonempty native call ID. Rows are
+   presentation identities, and an observed action retains its published row.
+   Missing or conflicting evidence cannot suppress a distinct declaration. -/
+inductive AntigravityCodeActionEvidence where
+  | unobserved
+  | unique (step : Nat)
+  | conflicting
+
+def antigravityRecordCodeAction : AntigravityCodeActionEvidence → Nat → AntigravityCodeActionEvidence
+  | .unobserved, step => .unique step
+  | .unique previous, step => if previous = step then .unique step else .conflicting
+  | .conflicting, _ => .conflicting
+
+def antigravityPickCodeActionRow (preserved : Option Nat) (evidence : AntigravityCodeActionEvidence)
+    (owner : AntigravityToolActivityOwner) (fallback : Nat) : Nat :=
+  let candidate := match evidence with
+    | .unique _ => (antigravityResolveToolOwner owner).getD fallback
+    | _ => fallback
+  match preserved with
+  | some row => row
+  | none => candidate
+
+def antigravitySuppressLateToolDeclaration (owner : AntigravityToolActivityOwner)
+    (evidence : AntigravityCodeActionEvidence) (observedStandalone : Bool) : Bool :=
+  match owner, evidence with
+  | .attached _, .unique _ => observedStandalone
+  | _, _ => false
+
+theorem antigravity_replayed_code_action_preserves_unique_evidence (step : Nat) :
+    antigravityRecordCodeAction (.unique step) step = .unique step := by
+  simp [antigravityRecordCodeAction]
+
+theorem antigravity_two_code_actions_for_one_id_are_conflicting (first second : Nat)
+    (distinct : first ≠ second) :
+    antigravityRecordCodeAction (.unique first) second = .conflicting := by
+  simp [antigravityRecordCodeAction, distinct]
+
+theorem antigravity_late_declaration_preserves_observed_action_row (oldRow declaredRow step : Nat) :
+    antigravityPickCodeActionRow (some oldRow) (.unique step) (.attached declaredRow) oldRow = oldRow := rfl
+
+theorem antigravity_existing_declaration_supplies_first_action_row (declaredRow fallback step : Nat) :
+    antigravityPickCodeActionRow none (.unique step) (.attached declaredRow) fallback = declaredRow := rfl
+
+theorem antigravity_second_conflicting_action_uses_separate_row (declaredRow fallback : Nat) :
+    antigravityPickCodeActionRow none .conflicting (.attached declaredRow) fallback = fallback := rfl
+
+theorem antigravity_unique_standalone_action_suppresses_duplicate_declaration (declaredRow step : Nat) :
+    antigravitySuppressLateToolDeclaration (.attached declaredRow) (.unique step) true = true := rfl
+
+theorem antigravity_conflicting_actions_preserve_declaration (declaredRow : Nat) :
+    antigravitySuppressLateToolDeclaration (.attached declaredRow) .conflicting true = false := rfl
+
+theorem antigravity_ambiguous_declaration_stays_visible (step : Nat) :
+    antigravitySuppressLateToolDeclaration .ambiguous (.unique step) true = false := rfl
+
+theorem antigravity_unobserved_action_preserves_declaration (declaredRow : Nat) :
+    antigravitySuppressLateToolDeclaration (.attached declaredRow) .unobserved true = false := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5731,5 +5789,15 @@ theorem antigravity_previously_ambiguous_tool_stays_unlinked_on_replay (row : Na
 #print axioms antigravity_incompatible_tool_descriptor_still_falls_back
 #print axioms antigravity_same_id_repeated_in_snapshot_falls_back
 #print axioms antigravity_previously_ambiguous_tool_stays_unlinked_on_replay
+
+#print axioms antigravity_replayed_code_action_preserves_unique_evidence
+#print axioms antigravity_two_code_actions_for_one_id_are_conflicting
+#print axioms antigravity_late_declaration_preserves_observed_action_row
+#print axioms antigravity_existing_declaration_supplies_first_action_row
+#print axioms antigravity_second_conflicting_action_uses_separate_row
+#print axioms antigravity_unique_standalone_action_suppresses_duplicate_declaration
+#print axioms antigravity_conflicting_actions_preserve_declaration
+#print axioms antigravity_ambiguous_declaration_stays_visible
+#print axioms antigravity_unobserved_action_preserves_declaration
 
 end StewardPrSignalPagination

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -33,6 +34,8 @@ class AntigravityActivity:
         self.output_digests: dict[str, str] = {}
         self.tool_calls: dict[str, dict[str, Any] | None] = {}
         self.tool_row_slots: dict[int, dict[tuple[str | None, str | int], int]] = {}
+        self.code_actions: dict[int, tuple[str | None, dict[str, Any]]] = {}
+        self.code_action_indices: dict[str, int | None] = {}
 
     def observe(self, index: int, native: dict[str, Any]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -104,8 +107,14 @@ class AntigravityActivity:
                 if status == "CORTEX_STEP_STATUS_DONE":
                     finish(item)
             calls = planner.get("toolCalls")
-            declared_ids: set[str] = set()
-            for offset, call in enumerate(calls if isinstance(calls, list) else []):
+            if not isinstance(calls, list):
+                return events
+            declaration_counts = Counter(
+                call["id"] for call in calls
+                if isinstance(call, dict) and isinstance(call.get("name"), str)
+                and isinstance(call.get("id"), str) and call["id"]
+            )
+            for offset, call in enumerate(calls):
                 if not isinstance(call, dict) or not isinstance(call.get("name"), str):
                     continue
                 call_id, name = call.get("id"), call["name"]
@@ -118,9 +127,16 @@ class AntigravityActivity:
                 item = {"id": f"agy_call_{index}_{slot}", "type": "dynamicToolCall", "tool": name}
                 if call_id is not None:
                     previous = self.tool_calls.setdefault(call_id, item)
-                    if previous != item or call_id in declared_ids:
+                    if previous != item or declaration_counts[call_id] > 1:
                         self.tool_calls[call_id] = None  # Ambiguous IDs cannot close another call.
-                    declared_ids.add(call_id)
+                    else:
+                        action_index = self.code_action_indices.get(call_id)
+                        if (
+                            action_index is not None
+                            and self.code_actions[action_index][1]["id"] == f"agy_edit_{action_index}"
+                        ):
+                            # The observed execution already owns a published row.
+                            continue
                 start(item)
             # A finished planner has only requested the tool.
             #  never fabricate that transition.
@@ -130,15 +146,28 @@ class AntigravityActivity:
             metadata = native.get("metadata")
             call = metadata.get("toolCall") if isinstance(metadata, dict) else None
             call_id = call.get("id") if isinstance(call, dict) else None
-            requested = self.tool_calls.get(call_id) if isinstance(call_id, str) else None
-            # Match the provider's exact call identity, not its name, path or
-            # arguments. An unlinked action has its own observed activity row.
-            item = dict(requested) if requested else {
-                "id": f"agy_edit_{index}", "type": "dynamicToolCall", "tool": "native.codeAction"}
+            if not isinstance(call_id, str) or not call_id:
+                call_id = None
+            observed = self.code_actions.get(index)
+            if observed is None:
+                requested = None
+                if call_id is not None:
+                    if self.code_action_indices.setdefault(call_id, index) == index:
+                        requested = self.tool_calls.get(call_id)
+                    else:
+                        self.code_action_indices[call_id] = None
+                item = dict(requested) if requested else {
+                    "id": f"agy_edit_{index}", "type": "dynamicToolCall", "tool": "native.codeAction"}
+                self.code_actions[index] = (call_id, item)
+            else:
+                first_id, item = observed
+                if first_id is not None and call_id is not None and first_id != call_id:
+                    self.code_action_indices[first_id] = None
+                    self.code_action_indices[call_id] = None
             start(item)
             if status in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}:
-                item["status"] = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
-                finish(item)
+                final_status = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
+                finish({**item, "status": final_status})
         elif kind == "CORTEX_STEP_TYPE_VIEW_FILE":
             view = native.get("viewFile")
             if not isinstance(view, dict):

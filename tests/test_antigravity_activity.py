@@ -194,6 +194,52 @@ def test_active_tool_declarations_keep_first_observed_rows(tmp_path, mode):
         assert result[-1]["step"]["state"] == "completed"
 
 
+@pytest.mark.parametrize("mode", ["running", "completed", "two-actions", "conflicting-declarations", "changed-id"])
+def test_late_tool_declaration_preserves_observed_action_row(tmp_path, mode):
+    activity = AntigravityActivity(tmp_path)
+    call = {"id": "synthetic-id", "name": "synthetic_tool"}
+    action = {
+        "type": "CORTEX_STEP_TYPE_CODE_ACTION",
+        "status": "CORTEX_STEP_STATUS_DONE" if mode == "completed" else "CORTEX_STEP_STATUS_RUNNING",
+        "metadata": {"toolCall": {"id": call["id"]}},
+        "codeAction": {},
+    }
+    first = activity.observe(2, action)
+    row_id = first[0]["step"]["id"]
+    assert first[0]["method"] == "item/started"
+    if mode == "two-actions":
+        other, = activity.observe(3, action)
+        assert other["step"]["id"] != row_id
+    if mode == "changed-id":
+        conflicting_action = {**action, "metadata": {"toolCall": {"id": "different-synthetic-id"}}}
+        assert activity.observe(2, conflicting_action) == []
+
+    calls = [call]
+    if mode == "conflicting-declarations":
+        calls.append({**call, "name": "other_synthetic_name"})
+    planner = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "plannerResponse": {"toolCalls": calls},
+    }
+    declared = activity.observe(1, planner)
+    expected_titles = {"two-actions": ["synthetic_tool"], "changed-id": ["synthetic_tool"],
+                       "conflicting-declarations": ["synthetic_tool", "other_synthetic_name"]}
+    assert [row["step"]["title"] for row in declared] == expected_titles.get(mode, [])
+
+    done = {**action, "status": "CORTEX_STEP_STATUS_DONE"}
+    if mode == "completed":
+        assert activity.observe(2, done) == []
+    else:
+        completed, = activity.observe(2, done)
+        assert completed["method"] == "item/completed"
+        assert completed["step"]["id"] == row_id
+    if mode == "two-actions":
+        other_done, = activity.observe(3, done)
+        assert other_done["method"] == "item/completed"
+        assert other_done["step"]["id"] == other["step"]["id"]
+
+
 def test_observed_native_file_view_redacts_uri_and_never_emits_contents(tmp_path):
     activity = AntigravityActivity(tmp_path)
     native = {"type": "CORTEX_STEP_TYPE_VIEW_FILE", "status": "CORTEX_STEP_STATUS_DONE",
