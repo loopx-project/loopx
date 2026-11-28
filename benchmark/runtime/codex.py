@@ -14,7 +14,28 @@ from pathlib import Path
 # New benchmark runs and the product both default to six settled work Turns.
 DEFAULT_REPLAN_AFTER_TURNS = 6
 LOOPX_BENCHMARK_CLAIM_TTL_ENV = "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS"
+LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV = "LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_JSON"
 _MAX_CLAIM_TTL_SECONDS = 86400
+
+
+def normalize_semantic_unit_fold_json(value: str | None) -> str | None:
+    """Validate optional opt-in semantic-unit fold JSON object string."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("semantic_unit_fold_json must be a JSON object string")
+    text = value.strip()
+    if not text:
+        raise ValueError("semantic_unit_fold_json must be a JSON object string")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("semantic_unit_fold_json must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("semantic_unit_fold_json must be a JSON object")
+    if "enabled" in parsed and type(parsed["enabled"]) is not bool:
+        raise ValueError("semantic_unit_fold_json 'enabled' must be a boolean")
+    return text
 
 
 def normalize_claim_ttl_seconds(value: int | None) -> int | None:
@@ -57,6 +78,7 @@ class Execution:
     native_child_limit: int | None = None
     complete_turn: bool = False
     official_stop_hook: bool = False
+    semantic_unit_fold_json: str | None = None
 
     def __post_init__(self) -> None:
         if self.native_child_limit is not None and (
@@ -98,12 +120,25 @@ class Execution:
             raise ValueError("mode=turn requires an independent validation_command")
         if self.mode != "turn" and self.validation_command:
             raise ValueError("validation_command is only used by mode=turn")
+        normalized_fold = normalize_semantic_unit_fold_json(self.semantic_unit_fold_json)
+        object.__setattr__(self, "semantic_unit_fold_json", normalized_fold)
+        if normalized_fold is not None and self.mode != "turn":
+            raise ValueError("semantic_unit_fold_json requires mode=turn")
 
     def validation_receipt(self) -> dict[str, str]:
         if self.mode != "turn":
             return {}
         encoded = json.dumps(self.validation_command, separators=(",", ":")).encode()
         return {"validation_argv_sha256": hashlib.sha256(encoded).hexdigest()}
+
+    def semantic_unit_fold_receipt(self) -> dict[str, str]:
+        if self.semantic_unit_fold_json is None:
+            return {}
+        return {
+            "semantic_unit_fold_sha256": hashlib.sha256(
+                self.semantic_unit_fold_json.encode("utf-8")
+            ).hexdigest(),
+        }
 
     @property
     def uses_loopx(self) -> bool:
@@ -350,9 +385,17 @@ def _prepend_existing_runtime_dirs(env: dict[str, str]) -> None:
 
 
 def process_environment(
-    home: Path, *, base: Mapping[str, str] | None = None
+    home: Path,
+    *,
+    base: Mapping[str, str] | None = None,
+    semantic_unit_fold_json: str | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     env["CODEX_HOME"] = str(home)
+    normalized_fold = normalize_semantic_unit_fold_json(semantic_unit_fold_json)
+    if normalized_fold is not None:
+        env[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV] = normalized_fold
+    else:
+        env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
     _prepend_existing_runtime_dirs(env)
     return env

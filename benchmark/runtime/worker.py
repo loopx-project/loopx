@@ -19,7 +19,9 @@ from collections.abc import Mapping
 
 from benchmark.runtime.codex import (
     Execution,
+    LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     claim_ttl_seconds_from_env,
+    normalize_semantic_unit_fold_json,
     reject_retired_turn_display,
     prepare_codex_home,
     process_environment,
@@ -339,6 +341,12 @@ def turn_command(
         address = ["--resume-turn-key", resume_turn_key, "--retry-failed-turn"]
     elif recover_instance:
         address = ["--resume-turn-instance-id", turn_id, "--retry-failed-turn"]
+    fold_json = normalize_semantic_unit_fold_json(
+        execution.semantic_unit_fold_json
+        or (env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None)
+    )
+    if fold_json is not None and execution.mode != "turn":
+        raise ValueError("semantic_unit_fold_json requires mode=turn")
     return loopx_command(env) + [
         "turn",
         "run-once",
@@ -371,6 +379,7 @@ def turn_command(
           if execution.timeout_seconds is not None else []),
         "--validation-command-json",
         json.dumps(execution.validation_command),
+        *(["--semantic-unit-fold-json", fold_json] if fold_json is not None else []),
         "--available-capability",
         "shell",
         "--available-capability",
@@ -588,6 +597,7 @@ def run_once(env: dict[str, str]) -> dict:
         native_child_limit=(int(env["LOOPX_NATIVE_CHILD_LIMIT"])
                             if env.get("LOOPX_NATIVE_CHILD_LIMIT") else None),
         official_stop_hook=stop_hook == "1",
+        semantic_unit_fold_json=(env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None),
     )
     request_admission = False
     if env.get("LOOPX_PROVIDER_REQUEST_ADMISSION", "off") != "off":
@@ -608,7 +618,11 @@ def run_once(env: dict[str, str]) -> dict:
     wake.mkdir(parents=True, exist_ok=False)
     stdout_path, stderr_path = host_output_paths(wake)
     home = Path(env["LOOPX_CODEX_HOME"])
-    env = process_environment(home, base=env)
+    env = process_environment(
+        home,
+        base=env,
+        semantic_unit_fold_json=execution.semantic_unit_fold_json,
+    )
     if env.get("LOOPX_RUNTIME_ROOT"):
         env["LOOPX_RUNTIME_ROOT"] = _normalize_runtime_root(
             env["LOOPX_RUNTIME_ROOT"], env["LOOPX_PROJECT"]
@@ -633,6 +647,7 @@ def run_once(env: dict[str, str]) -> dict:
         "turn_id": turn_id,
         "mode": execution.mode,
         **execution.validation_receipt(),
+        **execution.semantic_unit_fold_receipt(),
         "context": execution.context,
         "task_entry": execution.task_entry,
         **({"execution_observation": observation_producer}
@@ -866,7 +881,23 @@ def run_once(env: dict[str, str]) -> dict:
                     temporary.write_text(json.dumps(receipt["planning"]))
                     temporary.replace(target)
                 elif execution.mode == "turn" and stage == "execute":
-                    result = read_json(stdout_path.read_text())
+                    raw_stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+                    try:
+                        result = read_json(raw_stdout)
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        stderr_tail = (
+                            " ".join(
+                                stderr_path.read_text(encoding="utf-8", errors="replace").split()
+                            )[-300:]
+                            if stderr_path.is_file()
+                            else ""
+                        )
+                        stdout_tail = " ".join(raw_stdout.split())[-200:]
+                        raise RuntimeError(
+                            "Turn CLI returned non-JSON output "
+                            f"(returncode={receipt.get('return_code')}, "
+                            f"stdout={stdout_tail!r}, stderr={stderr_tail!r})"
+                        ) from exc
                     receipt["turn_execution"] = result
                     receipt["ok"] = receipt["ok"] and result.get("ok") is True
                     if receipt["ok"]:

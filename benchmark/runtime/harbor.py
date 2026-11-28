@@ -21,7 +21,12 @@ from loopx.control_plane.work_items.stride_policy_codec import LIVE_STRIDE_STRAT
 from loopx.control_plane.goals.goal_vision_policy import DEFAULT_PLANNING_HORIZON_GOAL
 
 from .codex_offline import MODEL_CATALOG_REMOTE, CodexOffline, stage_portable_python
-from .codex import DEFAULT_REPLAN_AFTER_TURNS, Execution, normalize_claim_ttl_seconds
+from .codex import (
+    DEFAULT_REPLAN_AFTER_TURNS,
+    Execution,
+    LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
+    normalize_claim_ttl_seconds,
+)
 from .layout import _ROOT, _SRC, _CONTROL, _CODEX_HOME, _REGISTRY, _LOOPX_RUNTIME
 from .scheduler import phase_work_reserve
 
@@ -85,6 +90,7 @@ class BenchmarkCodex(CodexOffline):
         complete_turn=False,
         official_stop_hook=False,
         claim_ttl_seconds=None,
+        semantic_unit_fold_json=None,
         **kwargs,
     ):
         if "research_loop" in kwargs:
@@ -112,6 +118,7 @@ class BenchmarkCodex(CodexOffline):
             native_child_limit,
             complete_turn=complete_turn,
             official_stop_hook=official_stop_hook,
+            semantic_unit_fold_json=semantic_unit_fold_json,
         )
         if type(provider_request_admission) is not bool:
             raise ValueError("provider_request_admission must be a boolean opt-in")
@@ -342,6 +349,18 @@ class BenchmarkCodex(CodexOffline):
         await stage_portable_python(environment, _PYTHON)
         if self.execution.uses_loopx:
             await environment.upload_dir(node_root, _NODE)
+        owner = shlex.quote(str(environment.default_user or "root"))
+        owned_dirs = " ".join(
+            path
+            for path in (
+                _SRC,
+                _LOOPX_RUNTIME,
+                _CONTROL,
+                _PROFILE,
+                None if self.defer_codex_home else _CODEX_HOME,
+            )
+            if path
+        )
         await self.exec_as_root(
             environment,
             command=(
@@ -351,7 +370,9 @@ class BenchmarkCodex(CodexOffline):
                 f"-name '*.dist-info' \\) -exec rm -rf {{}} +; "
                 # The formal source installer builds generated frontend assets
                 # as the environment user; the archive is extracted by root.
-                f"chown -R {shlex.quote(str(environment.default_user or 'root'))} {_SRC}; "
+                # Runtime, control, profile, and Codex home dirs must also stay
+                # owned by the environment user so atomic 0o700 writes succeed.
+                f"chown -R {owner} {owned_dirs}; "
                 f"chmod -R a+rX {_SRC} {_PYTHON} {_NODE}; "
                 f"chmod -R a+rwX {_PROFILE} {_CONTROL} {'' if self.defer_codex_home else _CODEX_HOME} {_WAKE_LOG_DIR}"
             ),
@@ -673,6 +694,8 @@ class BenchmarkCodex(CodexOffline):
         env = self._profile_env()
         if not self.execution.uses_loopx:
             env["PATH"] = self._task_path
+        if self.execution.semantic_unit_fold_json is None:
+            env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
         env.update(
             {
                 "PYTHONPATH": _SRC,
@@ -710,6 +733,8 @@ class BenchmarkCodex(CodexOffline):
                    if self.execution.timeout_seconds is not None else {}),
                 **({"LOOPX_BENCHMARK_CLAIM_TTL_SECONDS": str(self.claim_ttl_seconds)}
                    if self.claim_ttl_seconds is not None else {}),
+                **({LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: self.execution.semantic_unit_fold_json}
+                   if self.execution.semantic_unit_fold_json is not None else {}),
                 "CODEX_BIN": "/usr/local/bin/codex",
                 "MODEL_NAME": (self.model_name or "").split("/", 1)[-1],
                 "REASONING_EFFORT": str(
