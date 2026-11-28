@@ -6,7 +6,7 @@ of their remaining callers, or full Goal history recovery.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 import gzip
 import hashlib
 import io
@@ -22,9 +22,12 @@ from types import SimpleNamespace
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime
-from loopx.control_plane import effect_runtime
 from loopx.control_plane.coordination.cold_source_backup import read_cold_source_backup
 from loopx.state_backup import build_state_backup_plan, execute_state_backup_plan
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 from test_canonical_todo_writer_isolation import (
     isolated_todo_distribution, retirement_wheel,  # noqa: F401 -- distribution fixtures
 )
@@ -46,11 +49,11 @@ def _isolated_cold_import_environment(tmp_path_factory: pytest.TempPathFactory):
     try:
         yield
     finally:
-        with suppress(Exception):
-            effect_runtime.restart_effect_runtime(wait_for_process_exit=True)
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
         _READONLY_RECEIVERS.clear()
         _READONLY_RECEIVERS_ROOT[0] = None
         monkeypatch.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
 
 
 def canonical_todos(runtime, receiver, env, cwd):
