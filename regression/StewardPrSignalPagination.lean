@@ -5119,6 +5119,74 @@ theorem antigravity_ambiguous_declaration_stays_visible (step : Nat) :
 theorem antigravity_unobserved_action_preserves_declaration (declaredRow : Nat) :
     antigravitySuppressLateToolDeclaration (.attached declaredRow) .unobserved true = false := rfl
 
+/- A binding refers to one validated CODE_ACTION coordinate in the current
+   turn. ID state describes effective evidence: once conflicting, its
+   candidate IDs remain ineligible. The row was already published. -/
+inductive AntigravityActionCallEvidence where
+  | missing
+  | known (id : Nat)
+  | conflicting
+
+def antigravityEnrichActionCall : AntigravityActionCallEvidence → Option Nat → AntigravityActionCallEvidence
+  | evidence, none => evidence
+  | .missing, some id => .known id
+  | .known previous, some id => if previous = id then .known previous else .conflicting
+  | .conflicting, some _ => .conflicting
+
+structure AntigravityPublishedAction where
+  row : Nat
+  callEvidence : AntigravityActionCallEvidence
+
+def antigravityObserveLateCallId (action : AntigravityPublishedAction) (incoming : Option Nat) :
+    AntigravityPublishedAction :=
+  {action with callEvidence := antigravityEnrichActionCall action.callEvidence incoming}
+
+def antigravitySameBatchDeclarationMatches (action : AntigravityPublishedAction) (incoming : Option Nat)
+    (declared : Nat) (uniqueAcrossActions : Bool) : Bool :=
+  uniqueAcrossActions && match (antigravityObserveLateCallId action incoming).callEvidence with
+    | .known id => id == declared
+    | _ => false
+
+theorem antigravity_late_call_id_fills_absent_evidence (id : Nat) :
+    antigravityEnrichActionCall .missing (some id) = .known id := rfl
+
+theorem antigravity_missing_snapshot_field_preserves_action_evidence (evidence : AntigravityActionCallEvidence) :
+    antigravityEnrichActionCall evidence none = evidence := rfl
+
+theorem antigravity_repeated_action_id_preserves_evidence (id : Nat) :
+    antigravityEnrichActionCall (.known id) (some id) = .known id := by
+  simp [antigravityEnrichActionCall]
+
+theorem antigravity_incompatible_action_id_is_conflicting (previous current : Nat) (different : previous ≠ current) :
+    antigravityEnrichActionCall (.known previous) (some current) = .conflicting := by
+  simp [antigravityEnrichActionCall, different]
+
+theorem antigravity_conflicting_action_evidence_stays_ineligible (id : Nat) :
+    antigravityEnrichActionCall .conflicting (some id) = .conflicting := rfl
+
+theorem antigravity_late_call_observation_never_moves_published_row
+    (action : AntigravityPublishedAction) (incoming : Option Nat) :
+    (antigravityObserveLateCallId action incoming).row = action.row := rfl
+
+theorem antigravity_exact_call_id_can_match_declaration_in_same_batch (row id : Nat) :
+    antigravitySameBatchDeclarationMatches ⟨row, .missing⟩ (some id) id true = true := by
+  simp [antigravitySameBatchDeclarationMatches, antigravityObserveLateCallId, antigravityEnrichActionCall]
+
+theorem antigravity_absent_or_ambiguous_batch_cannot_claim_action (row id : Nat) :
+    antigravitySameBatchDeclarationMatches ⟨row, .missing⟩ none id true = false ∧
+      antigravitySameBatchDeclarationMatches ⟨row, .known id⟩ none id false = false := by
+  constructor <;> rfl
+
+theorem antigravity_conflicting_batch_id_cannot_claim_action (row previous current : Nat)
+    (different : previous ≠ current) :
+    antigravitySameBatchDeclarationMatches ⟨row, .known previous⟩ (some current) previous true = false := by
+  simp [antigravitySameBatchDeclarationMatches, antigravityObserveLateCallId, antigravityEnrichActionCall, different]
+
+theorem antigravity_replacement_batch_id_cannot_claim_conflicting_action (row previous current : Nat)
+    (different : previous ≠ current) :
+    antigravitySameBatchDeclarationMatches ⟨row, .known previous⟩ (some current) current true = false := by
+  simp [antigravitySameBatchDeclarationMatches, antigravityObserveLateCallId, antigravityEnrichActionCall, different]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -5799,5 +5867,17 @@ theorem antigravity_unobserved_action_preserves_declaration (declaredRow : Nat) 
 #print axioms antigravity_conflicting_actions_preserve_declaration
 #print axioms antigravity_ambiguous_declaration_stays_visible
 #print axioms antigravity_unobserved_action_preserves_declaration
+
+#print axioms antigravity_late_call_id_fills_absent_evidence
+#print axioms antigravity_missing_snapshot_field_preserves_action_evidence
+#print axioms antigravity_repeated_action_id_preserves_evidence
+#print axioms antigravity_incompatible_action_id_is_conflicting
+#print axioms antigravity_conflicting_action_evidence_stays_ineligible
+#print axioms antigravity_late_call_observation_never_moves_published_row
+#print axioms antigravity_exact_call_id_can_match_declaration_in_same_batch
+#print axioms antigravity_absent_or_ambiguous_batch_cannot_claim_action
+#print axioms antigravity_conflicting_batch_id_cannot_claim_action
+
+#print axioms antigravity_replacement_batch_id_cannot_claim_conflicting_action
 
 end StewardPrSignalPagination

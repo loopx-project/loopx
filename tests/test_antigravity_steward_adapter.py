@@ -2368,6 +2368,75 @@ def test_antigravity_canceled_planner_tools_respect_first_admission(
 
 
 @pytest.mark.parametrize(
+    "case",
+    ["metadata-before-declaration", "metadata-with-declaration", "no-id", "first-id", "conflicting-id",
+     "competing-actions"],
+)
+def test_late_action_id_reuses_the_published_tool_row(tmp_path, language_server, monkeypatch, case):
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    call = {"id": "synthetic-call", "name": "synthetic_tool"}
+    user = step(0, "USER_INPUT", "DONE")
+
+    def planner(declared):
+        return step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={"toolCalls": [call] if declared else []})
+
+    def action(status, include_id):
+        observed = step(2, "CODE_ACTION", status, codeAction={})
+        if include_id:
+            observed["metadata"]["toolCall"] = {"id": call["id"]}
+        return observed
+
+    first = [user, planner(False), action("RUNNING", case in {"first-id", "conflicting-id"})]
+    intermediate = [user, planner(False), action("RUNNING", case in {"first-id", "metadata-before-declaration", "conflicting-id"})]
+    settled = [user, planner(True), action("DONE", case != "no-id")]
+    if case == "conflicting-id":
+        settled[-1]["metadata"]["toolCall"]["id"] = "conflicting-synthetic-id"
+    if case == "competing-actions":
+        competing = step(3, "CODE_ACTION", "DONE", codeAction={})
+        competing["metadata"]["toolCall"] = {"id": call["id"]}
+        settled.append(competing)
+    final = step(len(settled), "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames = [
+        {"at": 1.0, "steps": first, "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {"at": 51.0, "steps": intermediate, "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {"at": 101.0, "steps": settled, "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {"at": 201.0, "steps": [*settled, final], "status": "CASCADE_RUN_STATUS_IDLE"},
+    ]
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    latest = []
+    declaration_starts = []
+
+    def sink(kind, payload):
+        view = payload.get("step", {})
+        if kind == "agent.phase" and view.get("kind") == "tool":
+            latest.append((view["id"], view["state"]))
+            if view["id"] == "agy_call_1_0" and payload["method"] == "item/started":
+                declaration_starts.append(language_server["now"])
+
+    assert adapter.start_turn("Synthetic tool action metadata", event_sink=sink)["message"] == "Synthetic completed reply"
+
+    expected = {"agy_edit_2": "completed"}
+    independent = case in {"no-id", "conflicting-id", "competing-actions"}
+    if independent:
+        expected["agy_call_1_0"] = "running"
+    if case == "competing-actions":
+        expected["agy_edit_3"] = "completed"
+    assert dict(latest) == expected
+    assert declaration_starts == ([101.0] if independent else [])
+    assert latest.count(("agy_edit_2", "completed")) == 1
+
+
+@pytest.mark.parametrize(
     ("mode", "completes"),
     [
         ("changing-objects", False),

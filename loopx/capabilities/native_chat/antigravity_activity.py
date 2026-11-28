@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -24,6 +25,13 @@ def _clean_thinking_summary(value: Any) -> str:
     return "\n\n".join(lines).strip()
 
 
+def _code_action_call_id(native: dict[str, Any]) -> str | None:
+    metadata = native.get("metadata")
+    call = metadata.get("toolCall") if isinstance(metadata, dict) else None
+    call_id = call.get("id") if isinstance(call, dict) else None
+    return call_id if isinstance(call_id, str) and call_id else None
+
+
 class AntigravityActivity:
     def __init__(self, work_dir: Path) -> None:
         self.steps = CodexActivitySteps(protected_paths=[work_dir])
@@ -36,6 +44,31 @@ class AntigravityActivity:
         self.tool_row_slots: dict[int, dict[tuple[str | None, str | int], int]] = {}
         self.code_actions: dict[int, tuple[str | None, dict[str, Any]]] = {}
         self.code_action_indices: dict[str, int | None] = {}
+
+    def observe_code_action_ids(self, steps: Iterable[tuple[int, dict[str, Any]]]) -> None:
+        """Record exact call IDs before planner declarations are projected."""
+        for index, step in steps:
+            if (
+                step.get("type") == "CORTEX_STEP_TYPE_CODE_ACTION"
+                and step.get("status") != "CORTEX_STEP_STATUS_WAITING"
+                and isinstance(step.get("codeAction"), dict)
+            ):
+                self._record_code_action_id(index, _code_action_call_id(step))
+
+    def _record_code_action_id(self, index: int, call_id: str | None) -> None:
+        if call_id is None:
+            return
+        observed = self.code_actions.get(index)
+        if observed is not None:
+            first_id, item = observed
+            if first_id is None:
+                self.code_actions[index] = (call_id, item)
+            elif first_id != call_id:
+                self.code_action_indices[first_id] = None
+                self.code_action_indices[call_id] = None
+                return
+        if self.code_action_indices.setdefault(call_id, index) != index:
+            self.code_action_indices[call_id] = None
 
     def observe(self, index: int, native: dict[str, Any]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -131,9 +164,10 @@ class AntigravityActivity:
                         self.tool_calls[call_id] = None  # Ambiguous IDs cannot close another call.
                     else:
                         action_index = self.code_action_indices.get(call_id)
+                        observed_action = self.code_actions.get(action_index) if action_index is not None else None
                         if (
-                            action_index is not None
-                            and self.code_actions[action_index][1]["id"] == f"agy_edit_{action_index}"
+                            observed_action is not None
+                            and observed_action[1]["id"] == f"agy_edit_{action_index}"
                         ):
                             # The observed execution already owns a published row.
                             continue
@@ -143,27 +177,20 @@ class AntigravityActivity:
         elif kind == "CORTEX_STEP_TYPE_CODE_ACTION":
             if not isinstance(native.get("codeAction"), dict):
                 return events
-            metadata = native.get("metadata")
-            call = metadata.get("toolCall") if isinstance(metadata, dict) else None
-            call_id = call.get("id") if isinstance(call, dict) else None
-            if not isinstance(call_id, str) or not call_id:
-                call_id = None
+            call_id = _code_action_call_id(native)
+            self._record_code_action_id(index, call_id)
             observed = self.code_actions.get(index)
             if observed is None:
-                requested = None
-                if call_id is not None:
-                    if self.code_action_indices.setdefault(call_id, index) == index:
-                        requested = self.tool_calls.get(call_id)
-                    else:
-                        self.code_action_indices[call_id] = None
+                requested = (
+                    self.tool_calls.get(call_id)
+                    if call_id is not None and self.code_action_indices.get(call_id) == index
+                    else None
+                )
                 item = dict(requested) if requested else {
                     "id": f"agy_edit_{index}", "type": "dynamicToolCall", "tool": "native.codeAction"}
                 self.code_actions[index] = (call_id, item)
             else:
-                first_id, item = observed
-                if first_id is not None and call_id is not None and first_id != call_id:
-                    self.code_action_indices[first_id] = None
-                    self.code_action_indices[call_id] = None
+                _, item = observed
             start(item)
             if status in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}:
                 final_status = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"

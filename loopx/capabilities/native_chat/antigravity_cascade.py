@@ -781,6 +781,8 @@ def _process_turn_steps(
         )
     latest_response_text = ""
     emitted_visible_delta = False
+    if event_sink is not None and not read_only_review:
+        activity.observe_code_action_ids(current_steps)
     for step_idx, step in current_steps:
         step_type, step_status = str(step.get("type") or ""), str(step.get("status") or "")
         if read_only_review and step_type not in {
