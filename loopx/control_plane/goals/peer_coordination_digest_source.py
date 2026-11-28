@@ -726,35 +726,28 @@ def _selection_digest_byte_spans(
                             )
                         )
                 elif ptr in ("", "/work_opening") and isinstance(val, Mapping):
-                    nested_spans = _top_level_digest_byte_spans(
-                        raw_text[elem_start:elem_end], expected
-                    )
-                    if not nested_spans:
-                        # Handle wrapper object {"pointer":..., "value":{...}} by walking into "value"
-                        val_match_pos = _skip_json_ws(raw_text, elem_start + 1)
-                        while val_match_pos < elem_end:
-                            val_match_pos = _skip_json_ws(raw_text, val_match_pos)
-                            if raw_text[val_match_pos] == ",":
-                                val_match_pos = _skip_json_ws(raw_text, val_match_pos + 1)
-                            if raw_text[val_match_pos] == "}":
-                                break
-                            ekey, val_match_pos = decoder.raw_decode(raw_text, val_match_pos)
-                            val_match_pos = _skip_json_ws(raw_text, val_match_pos)
-                            if raw_text[val_match_pos] != ":":
-                                break
+                    # Handle wrapper object {"pointer":..., "value":{...}} by walking into "value"
+                    val_match_pos = _skip_json_ws(raw_text, elem_start + 1)
+                    while val_match_pos < elem_end:
+                        val_match_pos = _skip_json_ws(raw_text, val_match_pos)
+                        if raw_text[val_match_pos] == ",":
                             val_match_pos = _skip_json_ws(raw_text, val_match_pos + 1)
-                            if ekey == "value":
-                                for s_start, s_end in _top_level_digest_byte_spans(
-                                    raw_text[val_match_pos:elem_end], expected
-                                ):
-                                    spans.append(
-                                        (
-                                            len(raw_text[: val_match_pos + s_start].encode("utf-8")),
-                                            len(raw_text[: val_match_pos + s_end].encode("utf-8")),
-                                        )
-                                    )
-                                break
-                            _ev, val_match_pos = decoder.raw_decode(raw_text, val_match_pos)
+                        if raw_text[val_match_pos] == "}":
+                            break
+                        ekey, val_match_pos = decoder.raw_decode(raw_text, val_match_pos)
+                        val_match_pos = _skip_json_ws(raw_text, val_match_pos)
+                        if raw_text[val_match_pos] != ":":
+                            break
+                        val_match_pos = _skip_json_ws(raw_text, val_match_pos + 1)
+                        if ekey == "value":
+                            _val_obj, val_obj_end = decoder.raw_decode(raw_text, val_match_pos)
+                            val_base_bytes = len(raw_text[:val_match_pos].encode("utf-8"))
+                            for s_start, s_end in _top_level_digest_byte_spans(
+                                raw_text[val_match_pos:val_obj_end], expected
+                            ):
+                                spans.append((val_base_bytes + s_start, val_base_bytes + s_end))
+                            break
+                        _ev, val_match_pos = decoder.raw_decode(raw_text, val_match_pos)
             arr_pos = elem_end
         pos = arr_pos
     return spans

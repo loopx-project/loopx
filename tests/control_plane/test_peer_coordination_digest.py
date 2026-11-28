@@ -1079,3 +1079,280 @@ def test_tail_only_raw_and_selected_context_read_preserve_cursor_until_full_dige
     assert read_peer_coordination_cursor_state(
         paths["runtime"], goal_id=GOAL_ID, agent_id="agent-a"
     ) == ([next_digest["items"][0]["id"]], ["turn-after-tail"])
+
+
+def _setup_utf8_root_selection_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    provider: str,
+    select_pointer: str,
+    turn_id: str,
+) -> tuple[dict[str, Path], Path, str, str, int, dict[str, Any]]:
+    import hashlib
+
+    from loopx.cli_commands import quota_result_delivery
+    from loopx.control_plane.quota.error_codes import QuotaDecisionTransportError
+    from loopx.control_plane.turn_driver.decision_capture import context_selection_view
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    chinese_prefix = "中文多字节前缀核验协作提示游标边界" * 8
+    todos = _sample_multi_agent_todos()
+    todos[0] = _canonical_record(
+        todo_id="todo_a_work",
+        text=f"[P0] {chinese_prefix} verify PR slice on turn envelope",
+        status="open",
+        task_class="advancement_task",
+        action_kind="verify",
+        task_domain="control_plane",
+        task_repository="https://github.com/loopx-project/loopx.git",
+        target_key="turn-envelope",
+        required_write_scopes=["loopx/control_plane/quota/"],
+        claimed_by="agent-a",
+        priority="P0",
+        index=1,
+    )
+    todos[1] = _canonical_record(
+        todo_id="todo_b_collide",
+        text=f"[P0] {chinese_prefix} refactor turn envelope allocation",
+        status="open",
+        task_class="advancement_task",
+        action_kind="refactor",
+        task_domain="control_plane",
+        task_repository="git:github.com/loopx-project/loopx",
+        target_key="turn-envelope",
+        required_write_scopes=["loopx/control_plane/quota/turn_envelope.ts"],
+        completion_validation_required=True,
+        claimed_by="agent-b",
+        priority="P0",
+        index=2,
+    )
+
+    paths = _write_m1_fixture(
+        tmp_path,
+        agents=("agent-a", "agent-b"),
+        todos=todos,
+        provider=provider,
+    )
+    cursor = peer_coordination_cursor_path(
+        paths["runtime"], goal_id=GOAL_ID, agent_id="agent-a"
+    )
+
+    with monkeypatch.context() as patch:
+        def _fail_handoff(*_args: Any, **_kwargs: Any) -> Any:
+            raise QuotaDecisionTransportError("simulated handoff transport failure")
+
+        patch.setattr(quota_result_delivery, "handoff_decision", _fail_handoff)
+        fail_code, fail_payload = _run_should_run(
+            registry=paths["registry"],
+            runtime=paths["runtime"],
+            agent_id="agent-a",
+            extra_args=(
+                "--turn-instance-id",
+                turn_id,
+                "--decision-output-dir",
+                str(tmp_path / f"cap-{turn_id}"),
+            ),
+        )
+    assert fail_code == 1 and fail_payload["error_code"] == "quota_decision_transport_failed"
+    assert not cursor.exists()
+
+    captured_ref = fail_payload["captured_decision"]
+    original_doc = json.loads(Path(captured_ref["path"]).read_text(encoding="utf-8"))
+    if select_pointer == "/work_opening":
+        target_doc = {
+            **{k: v for k, v in original_doc.items() if k != "peer_coordination_digest"},
+            "work_opening": {
+                "note": chinese_prefix,
+                "selected_todo": original_doc.get("selected_todo"),
+                "peer_coordination_digest": original_doc["peer_coordination_digest"],
+            },
+        }
+        capture_path = tmp_path / f"cap-work-opening-{turn_id}.json"
+        capture_bytes = (
+            json.dumps(target_doc, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        capture_path.write_bytes(capture_bytes)
+        capture_sha = hashlib.sha256(capture_bytes).hexdigest()
+    else:
+        target_doc = original_doc
+        capture_path = Path(captured_ref["path"])
+        capture_sha = captured_ref["sha256"]
+
+    _plan, selected_raw, selection_sha = context_selection_view(
+        target_doc,
+        select=[select_pointer],
+        initial_read=False,
+        list_fields=False,
+        list_depth=None,
+        expected_sha256=None,
+    )
+    assert selected_raw is not None and selection_sha is not None
+    digest_start = selected_raw.index(b'"peer_coordination_digest"')
+    prefix_bytes = selected_raw[:digest_start]
+    assert chinese_prefix.encode("utf-8") in prefix_bytes
+    assert len(prefix_bytes) > len(prefix_bytes.decode("utf-8"))
+    mid_offset = digest_start + (len(selected_raw) - digest_start) // 2
+    while mid_offset < len(selected_raw) and (selected_raw[mid_offset] & 0xC0) == 0x80:
+        mid_offset += 1
+    assert digest_start < mid_offset < len(selected_raw)
+    return paths, capture_path, capture_sha, selection_sha, mid_offset, original_doc
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("select_pointer", ["", "/work_opening"])
+def test_root_and_work_opening_selection_with_utf8_prefix_requires_full_digest_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    select_pointer: str,
+) -> None:
+    paths, capture_path, capture_sha, selection_sha, mid_offset, original_doc = (
+        _setup_utf8_root_selection_capture(
+            tmp_path,
+            monkeypatch,
+            provider=provider,
+            select_pointer=select_pointer,
+            turn_id="turn-utf8-root-fail",
+        )
+    )
+    cursor = peer_coordination_cursor_path(
+        paths["runtime"], goal_id=GOAL_ID, agent_id="agent-a"
+    )
+    collision_id = original_doc["peer_coordination_digest"]["items"][0]["id"]
+
+    # 1. Partial page covering only the second half of the digest must NOT commit cursor.
+    partial_code, partial_payload = _run_quota_cli(
+        registry=paths["registry"],
+        runtime=paths["runtime"],
+        subcommand="context-read",
+        extra_args=(
+            "--capture-file",
+            str(capture_path),
+            "--capture-sha256",
+            capture_sha,
+            "--select",
+            select_pointer,
+            "--selection-sha256",
+            selection_sha,
+            "--offset",
+            str(mid_offset),
+            "--page-bytes",
+            "65536",
+            "--max-page-output-bytes",
+            "65536",
+        ),
+    )
+    assert partial_code == 0 and partial_payload["ok"] is True and partial_payload["eof"] is True
+    assert not cursor.exists()
+
+    # 2. Full page covering the complete digest commits once, and replaying it is idempotent.
+    full_code1, full_payload1 = _run_quota_cli(
+        registry=paths["registry"],
+        runtime=paths["runtime"],
+        subcommand="context-read",
+        extra_args=(
+            "--capture-file",
+            str(capture_path),
+            "--capture-sha256",
+            capture_sha,
+            "--select",
+            select_pointer,
+            "--page-bytes",
+            "65536",
+            "--max-page-output-bytes",
+            "65536",
+        ),
+    )
+    assert full_code1 == 0 and full_payload1["ok"] is True and full_payload1["eof"] is True
+    assert read_peer_coordination_cursor_state(
+        paths["runtime"], goal_id=GOAL_ID, agent_id="agent-a"
+    ) == ([collision_id], ["turn-utf8-root-fail"])
+
+    full_code2, full_payload2 = _run_quota_cli(
+        registry=paths["registry"],
+        runtime=paths["runtime"],
+        subcommand="context-read",
+        extra_args=(
+            "--capture-file",
+            str(capture_path),
+            "--capture-sha256",
+            capture_sha,
+            "--select",
+            select_pointer,
+            "--page-bytes",
+            "65536",
+            "--max-page-output-bytes",
+            "65536",
+        ),
+    )
+    assert full_code2 == 0 and full_payload2["ok"] is True and full_payload2["eof"] is True
+    assert full_payload2["content"] == full_payload1["content"]
+    assert read_peer_coordination_cursor_state(
+        paths["runtime"], goal_id=GOAL_ID, agent_id="agent-a"
+    ) == ([collision_id], ["turn-utf8-root-fail"])
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("select_pointer", ["", "/work_opening"])
+def test_partial_root_or_work_opening_selection_keeps_collision_for_next_live_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    select_pointer: str,
+) -> None:
+    paths, capture_path, capture_sha, selection_sha, mid_offset, original_doc = (
+        _setup_utf8_root_selection_capture(
+            tmp_path,
+            monkeypatch,
+            provider=provider,
+            select_pointer=select_pointer,
+            turn_id="turn-utf8-live-fail",
+        )
+    )
+    cursor = peer_coordination_cursor_path(
+        paths["runtime"], goal_id=GOAL_ID, agent_id="agent-a"
+    )
+    expected_collision_id = original_doc["peer_coordination_digest"]["items"][0]["id"]
+
+    partial_code, partial_payload = _run_quota_cli(
+        registry=paths["registry"],
+        runtime=paths["runtime"],
+        subcommand="context-read",
+        extra_args=(
+            "--capture-file",
+            str(capture_path),
+            "--capture-sha256",
+            capture_sha,
+            "--select",
+            select_pointer,
+            "--selection-sha256",
+            selection_sha,
+            "--offset",
+            str(mid_offset),
+            "--page-bytes",
+            "65536",
+            "--max-page-output-bytes",
+            "65536",
+        ),
+    )
+    assert partial_code == 0 and partial_payload["ok"] is True and partial_payload["eof"] is True
+    assert not cursor.exists()
+
+    # Subsequent live Turn must still emit the same unseen collision opportunity.
+    next_code, next_payload = _run_should_run(
+        registry=paths["registry"],
+        runtime=paths["runtime"],
+        agent_id="agent-a",
+        extra_args=("--turn-instance-id", "turn-after-partial-utf8"),
+    )
+    assert next_code == 0 and next_payload["ok"] is True
+    next_digest = next_payload["peer_coordination_digest"]
+    assert [item["kind"] for item in next_digest["items"]] == ["collision"]
+    assert next_digest["items"][0]["id"] == expected_collision_id
+    assert next_digest.get("omitted") == 1
+    assert read_peer_coordination_cursor_state(
+        paths["runtime"], goal_id=GOAL_ID, agent_id="agent-a"
+    ) == ([expected_collision_id], ["turn-after-partial-utf8"])
