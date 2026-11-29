@@ -72,7 +72,6 @@ interface Props {
   /** Where a matter waiting for confirmation is looked at, when not the plans page: her desk's new finds. */
   onOpenFinds?: () => void;
   beforeItems?: ReactNode;
-  chain?: boolean;
   observeOlder?: boolean;
   olderLabel?: string;
   olderError?: string;
@@ -156,7 +155,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -194,9 +193,9 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
     if (!historyApi || !historyThreadId) return undefined;
     const client = new HistoryClient(historyApi, historyThreadId, (ref, work) => {
       if (work.files) setLoadedFiles(previous => ({ client, files: new Map(previous.client === client ? previous.files : []).set(`${ref.turnId}:e${ref.id}`, work.files!) }));
-    }, chain);
+    });
     return client;
-  }, [historyApi, historyThreadId, chain]);
+  }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
   const [lightbox, setLightbox] = useState<{ url: string; name?: string } | null>(null);
   const show = useCallback((url: string, name?: string) => setLightbox({ url, name }), []);
@@ -268,7 +267,6 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
     // A prepend or collapsing a long handover can move the scrollbar too. Only user navigation
     // may cross another segment; consume each gesture before inserting the next page.
     const reach = () => {
-      if (chain && !upward) return;
       upward = false;
       reachTop.current();
     };
@@ -277,15 +275,8 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       if (top < lastTop && top < NEAR_TOP_PX) reach();
       lastTop = top;
     };
-    const nestedScrollConsumesUp = (target: EventTarget | null) => {
-      if (!chain) return false;
-      for (let el = target instanceof Element ? target : null; el && el !== scroller; el = el.parentElement) {
-        if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight) return true;
-      }
-      return false;
-    };
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY >= 0 || nestedScrollConsumesUp(e.target)) return;
+      if (e.deltaY >= 0) return;
       upward = true;
       if (scroller.scrollTop < NEAR_TOP_PX) reach();
     };
@@ -294,7 +285,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       const y = e.touches[0]?.clientY;
       if (y === undefined) return;
       if (y < touchY) { touchY = y; return; }
-      if (y <= touchY + 10 || nestedScrollConsumesUp(e.target)) return;
+      if (y <= touchY + 10) return;
       upward = true;
       if (scroller.scrollTop < NEAR_TOP_PX) reach();
     };
@@ -319,7 +310,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       scroller.removeEventListener('keydown', onKeyDown);
       scroller.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [chain]);
+  }, []);
   // A fork from the last answer copies the whole thread (or opens handoff while a newer turn is
   // running). Where the agent can end a copy at an earlier turn, every answer offers one.
   const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;

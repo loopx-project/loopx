@@ -152,11 +152,20 @@ export class PersonalService {
     if (!info?.available) throw new HttpError(409, 'agent is not available');
     if (thread && thread.agent !== agent) {
       if (busy()) throw new HttpError(409, 'the assistant is answering; switch after this turn');
-      const successor = await this.manager.takeOver(thread.id, agent, model, undefined);
-      this.router.adopt(successor.id);
+      const adapter = this.adapters.get(agent)!;
+      const hasTurns = this.store.listTurns(thread.id).length > 0;
+      const fresh = await this.manager.createThread({
+        agent,
+        cwd: thread.cwd,
+        title: '助手',
+        permissionMode: adapter.capabilities.defaultPermissionMode,
+        ...(model ? { model } : {}),
+        ...(hasTurns ? { forkedFrom: thread.id } : {}),
+      });
+      this.router.adopt(fresh.id);
       // The setting matches the thread exactly, or the Router would replace it on the next message.
-      this.putSettings({ agent, model: successor.model ?? null });
-      return { threadId: successor.id, settings: this.settings() };
+      this.putSettings({ agent, model: fresh.model ?? null });
+      return { threadId: fresh.id, settings: this.settings() };
     }
     this.putSettings({ agent, model: model ?? null });
     return { threadId: current, settings: this.settings() };

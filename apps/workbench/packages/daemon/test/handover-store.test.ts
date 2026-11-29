@@ -6,35 +6,48 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.js';
 
-test('legacy handovers recover only from explicit local first-turn coordinates and survive source deletion', () => {
-  const root = mkdtempSync(join(tmpdir(), 'loochat-handover-store-'));
+test('legacy handover chains migrate idempotently into fork_group and forked_from', () => {
+  const root = mkdtempSync(join(tmpdir(), 'loochat-handover-migrate-'));
   let store = new Store(root);
   try {
-    const create = (id: string, cwd = '/project') => store.createThread({ id, cwd, agent: 'test', title: 'Same title', permissionMode: 'auto_edit', model: null, effort: null });
-    create('source');
-    const envelope = '# 交接信息\n\n- Hub 对话 ID：source\n\n## 接手要求\nContinue';
-    for (const [id, text, cwd] of [
-      ['valid', '来源机器：本机（当前 hub）\n\n' + envelope, '/project'],
-      ['remote', '来源机器：开发机\n\n' + envelope, '/project'],
-      ['quoted', 'Here is an example:\n' + envelope, '/project'],
-      ['other-dir', envelope, '/other'],
-      ['later', 'ordinary request', '/project'],
-    ]) {
-      create(id, cwd);
-      store.appendEvent(id, 'one', 'turn.started', { text });
-    }
-    store.appendEvent('later', 'two', 'turn.started', { text: envelope });
+    const create = (id: string, title = 'Task') =>
+      store.createThread({ id, cwd: '/project', agent: 'test', title, permissionMode: 'auto_edit', model: null, effort: null });
+    create('root', '主任务');
+    create('mid', '主任务（接手）');
+    create('leaf', '主任务（接手）');
+    create('detached', '取消接力的任务');
+    create('assistant-1', '助手');
+    create('assistant-2', '助手（接手）');
     store.close();
+
+    // Seed legacy handover JSON and clear the migration marker so reopen runs the one-time migration.
     const db = new DatabaseSync(join(root, 'hub.db'));
-    db.exec("UPDATE threads SET created_at = '2020-01-01' WHERE id = 'source'; ALTER TABLE threads DROP COLUMN handover;");
+    db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ sourceId: 'root', title: '主任务', agent: 'test', mode: 'continue' }), 'mid');
+    db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ sourceId: 'mid', title: '主任务（接手）', agent: 'test', mode: 'continue' }), 'leaf');
+    db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ sourceId: 'root', title: '主任务', agent: 'test', mode: 'continue', detached: true }), 'detached');
+    db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ sourceId: 'assistant-1', title: '助手', agent: 'test', mode: 'branch' }), 'assistant-2');
+    db.prepare("DELETE FROM hub_settings WHERE key = 'migration.legacyHandoversToForkGroup'").run();
     db.close();
+
     store = new Store(root);
-    assert.deepEqual(store.getThread('valid')?.handover, { sourceId: 'source', title: 'Same title', agent: 'test' });
-    for (const id of ['remote', 'quoted', 'other-dir', 'later']) assert.equal(store.getThread(id)?.handover, null);
-    store.deleteThread('source');
+    assert.equal(store.getThread('mid')?.forkedFrom, 'root');
+    assert.equal(store.getThread('mid')?.forkGroup, 'root');
+    assert.equal(store.getThread('mid')?.forkKind, 'handoff');
+
+    assert.equal(store.getThread('leaf')?.forkedFrom, 'mid');
+    assert.equal(store.getThread('leaf')?.forkGroup, 'root', 'multi-hop chains flatten under the root thread');
+    assert.equal(store.getThread('leaf')?.forkKind, 'handoff');
+
+    assert.equal(store.getThread('detached')?.forkedFrom, null, 'detached legacy handovers remain independent');
+    assert.equal(store.getThread('detached')?.forkGroup, null);
+
+    assert.equal(store.getThread('assistant-2')?.forkedFrom, 'assistant-1', 'assistant handovers keep history lineage');
+    assert.equal(store.getThread('assistant-2')?.forkGroup, null, 'assistant threads do not fold into a sidebar fork group');
+
+    // Reopening a second time is a no-op (marker recorded).
     store.close();
     store = new Store(root);
-    assert.equal(store.getThread('valid')?.handover?.title, 'Same title');
+    assert.equal(store.getThread('leaf')?.forkGroup, 'root');
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

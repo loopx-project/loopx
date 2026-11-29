@@ -226,9 +226,7 @@ export interface CoordinationMessage {
   resultFile?: { name: string; size: number; truncated?: boolean };
 }
 export interface HandoverTarget { agent: string; model?: string }
-/** Legacy compatibility type retained for older daemons. */
-export type HandoverMethod = 'resume' | 'summary';
-export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean; method?: HandoverMethod }
+export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean }
 /** A watch waiting for the thread's agent quota to reset; the daemon then resends the failed turn. */
 export interface ResumeView { origin: 'user' | 'global'; resetsAt: string | null; nextCheckAt: string; lastError?: string }
 /** A transient failure the daemon is retrying by itself (`turn.retry` marks each attempt). */
@@ -1459,17 +1457,12 @@ export class Api {
   }
 
   /** `forward` reads the eight turns after `after`, from the conversation's beginning on; otherwise the newest eight before `before`. */
-  historyPage(id: string, before?: number, after?: number, chain = false, signal?: AbortSignal, forward = false): Promise<HistoryPage> {
+  historyPage(id: string, before?: number, after?: number, signal?: AbortSignal, forward = false): Promise<HistoryPage> {
     const params = new URLSearchParams();
     if (before) params.set('before', String(before));
     if (after) params.set('after', String(after));
-    if (chain) params.set('chain', '1');
     if (forward) params.set('forward', '1');
     return this.request('GET', `/api/threads/${id}/history${params.size ? `?${params}` : ''}`, undefined, { signal });
-  }
-
-  historyHandover(id: string, full = false): Promise<{ source: { sourceId: string; agent: string; title: string }; method: 'resume' | 'summary' | null; turnId: string | null; reason: string | null; size: number; preview: string; text?: string }> {
-    return this.request('GET', `/api/threads/${id}/history/handover${full ? '?text=1' : ''}`);
   }
 
   historySummary(id: string, turn: string, cursor?: number, version?: number): Promise<{ prompt: string; text: string; snapshotSeq: number; nextOffset: number | null }> {
@@ -1480,8 +1473,8 @@ export class Api {
     return this.request('GET', `/api/threads/${id}/history?head=1`);
   }
 
-  historyWork(id: string, ref: DetailRef, cursor?: number, chain = false): Promise<HistoryWork> {
-    return this.request('GET', `/api/threads/${id}/history/work?${chain ? 'chain=1&' : ''}turn=${encodeURIComponent(ref.turnId)}&id=${ref.id}${cursor ? `&cursor=${cursor}&version=${ref.version}` : ''}`);
+  historyWork(id: string, ref: DetailRef, cursor?: number): Promise<HistoryWork> {
+    return this.request('GET', `/api/threads/${id}/history/work?turn=${encodeURIComponent(ref.turnId)}&id=${ref.id}${cursor ? `&cursor=${cursor}&version=${ref.version}` : ''}`);
   }
 
   historyDetail(id: string, ref: DetailRef, cursor?: number, path?: string): Promise<HistoryDetail> {
@@ -1914,32 +1907,9 @@ export class Api {
   cancelAutoHandover(id: string): Promise<AutoHandoverView> { return this.request('DELETE', `/api/threads/${id}/auto-handover`); }
   setCollaborationHandover(id: string, enabled: boolean): Promise<Coordination> { return this.request('PATCH', `/api/threads/${id}/collaboration-handover`, { enabled }); }
 
-  createHandoverThread(threadId: string, agent: string, model?: string, mode?: 'continue' | 'branch', takeTeam?: boolean): Promise<Thread> {
-    return this.request('POST', `/api/threads/${threadId}/handover-thread`, { agent, model, mode, ...(takeTeam === false ? { takeTeam: false } : {}) });
-  }
-  /** Hands the thread to `target` now: its conversation, queue and any collaboration lead. */
-  takeOver(threadId: string, target: string | HandoverTarget, note?: string, references: string[] = []): Promise<Thread> {
-    const body: HandoverTarget & { note?: string; references: string[] } = { ...(typeof target === 'string' ? { agent: target } : target), references };
-    if (note !== undefined) body.note = note;
-    return this.request('POST', `/api/threads/${threadId}/takeover`, body);
-  }
-  detachAutomaticHandover(threadId: string): Promise<{ detached: string[]; thread: Thread }> {
-    return this.request('DELETE', `/api/threads/${threadId}/handover-link`);
-  }
-
-  /** Asks the thread's agent to write a handover summary for another agent, in its own session. */
-  startHandover(threadId: string, target: string): Promise<{ turnId: string }> {
-    return this.request('POST', `/api/threads/${threadId}/handover`, { target });
-  }
-
-  /** The handover summary: `{ pending: true }` while the handover turn is still running. */
-  handoverSummary(
-    threadId: string,
-    turn = '',
-    target = '',
-  ): Promise<{ pending: true } | { summary: string; source: 'agent' | 'log' }> {
-    const q = `turn=${encodeURIComponent(turn)}&target=${encodeURIComponent(target)}`;
-    return this.request('GET', `/api/threads/${threadId}/handover?${q}`);
+  /** Read-only 0-token handover brief for copying to another tool or agent. */
+  handoverSummary(threadId: string): Promise<{ summary: string; source: 'log' }> {
+    return this.request('GET', `/api/threads/${threadId}/handover`);
   }
 
   /** CLIs on PATH that look like another copy of a known agent, offered for adding. */

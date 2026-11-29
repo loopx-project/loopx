@@ -74,8 +74,8 @@ test('an exhausted Codex account auto-forks to a lightweight continuation on the
   } finally { await manager.shutdown(); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('taking over by hand via POST /takeover still copies a Claude session for legacy callers', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-resume-handover-'));
+test('manual cross-account continuation via POST /fork carries the failed ask with 0-token anchor; legacy POST /takeover returns 404', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-cross-fork-'));
   mkdirSync(join(dir, 'account-two'));
   const store = new Store(dir);
   const loads = join(dir, 'loads.log');
@@ -98,15 +98,23 @@ test('taking over by hand via POST /takeover still copies a Claude session for l
     const thread = await manager.createThread({ agent: 'claude', cwd: dir });
     await manager.startTurn(thread.id, { text: 'warm up' }); await done(thread.id);
     await manager.startTurn(thread.id, { text: 'out of plan: finish the report' }); await done(thread.id);
-    assert.equal(manager.listThreads().filter(t => t.handover).length, 0, 'automatic continuation is off');
-    const res = await api(`/api/threads/${thread.id}/takeover`, 'POST', { agent: 'claude2', note: 'keep it short' });
+    assert.equal((await api(`/api/threads/${thread.id}/takeover`, 'POST', { agent: 'claude2' })).status, 404);
+    const res = await api(`/api/threads/${thread.id}/fork`, 'POST', {
+      agent: 'claude2',
+      grouped: true,
+      lightweight: true,
+      continueFromSource: true,
+      firstMessage: 'keep it short',
+    });
     assert.equal(res.status, 201);
-    await wait(() => manager.listThreads().some(t => t.handover?.sourceId === thread.id));
-    const next = manager.listThreads().find(t => t.handover?.sourceId === thread.id)!;
+    const next = await res.json() as { id: string; agent: string; forkedFrom: string; forkGroup: string };
+    assert.equal(next.agent, 'claude2');
+    assert.equal(next.forkedFrom, thread.id);
+    assert.equal(next.forkGroup, thread.id);
     await wait(() => store.listEvents(next.id, 0, -1).some(e => e.type === 'turn.done' || e.type === 'turn.error'));
-    assert.equal(next.handover?.mode, 'continue');
-    assert.ok(readFileSync(loads, 'utf8').includes(`${accounts.claude2}\t${next.agentSessionId}\n`));
     const start = store.listEvents(next.id, 0, -1).find(e => e.type === 'turn.started')!;
-    assert.equal(start.data.text, 'out of plan: finish the report\n\nkeep it short');
+    assert.match(String(start.data.text), /out of plan: finish the report/);
+    assert.match(String(start.data.text), /keep it short/);
+    assert.match(String(start.data.text), /<loochat-fork-anchor>/);
   } finally { await manager.shutdown(); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

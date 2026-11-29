@@ -5,7 +5,6 @@ import { referenceMachine, useReferenceMachine } from '../reference-input';
 import { folderName } from '../paths';
 import { Dialog } from './Dialog';
 import { ForkSubchatDialog } from './ForkSubchatDialog';
-import { HandoverChainDialog } from './HandoverTrail';
 import { Menu, type MenuEntry } from './Menu';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
 import { IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
@@ -48,14 +47,6 @@ interface Deps {
   autotitle?: boolean;
   /** The board extension is installed and on: threads can be placed in its columns. */
   board?: boolean;
-  /** The handover chain record, offered on threads that belong to one. */
-  chain?: {
-    threads: Thread[];
-    isMerged: (thread: Thread) => boolean;
-    onToggle: (thread: Thread) => void;
-    onSelect: (id: string) => void;
-    onRefresh: () => void;
-  };
 }
 
 type MenuState = { x: number; y: number; where: 'list' | 'page' } & ({ thread: Thread } | { section: Section });
@@ -71,9 +62,7 @@ type DialogState =
   | { kind: 'fork-tag'; thread: Thread }
   | { kind: 'new-section'; thread: Thread | null }
   | { kind: 'rename-section'; section: Section }
-  | { kind: 'delete-section'; section: Section }
-  /** The audit trail of a handover chain this thread belongs to. */
-  | { kind: 'chain'; thread: Thread };
+  | { kind: 'delete-section'; section: Section };
 
 export type ThreadAction = 'rename' | 'pin' | 'fork' | 'handoff' | 'fork-lightweight' | 'fork-subchat' | 'fork-tag' | 'archive' | 'restore' | 'delete';
 
@@ -92,16 +81,13 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, sections, todos, chain, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, autotitle, board } = deps;
+  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, autotitle, board } = deps;
   const machineId = useReferenceMachine(api?.demo ? null : api);
   const warmReferenceMachine = () => { if (api && !api.demo) void referenceMachine(api).catch(() => {}); };
   const copyReference = async (thread: Thread) => {
     if (!machineId) { warmReferenceMachine(); onError(t('references.copyUnavailable')); return; }
     if (!await copyText(conversationPointer(thread, undefined, machineId))) onError(t('actions.copyFailed'));
   };
-  /** The chain record when this thread belongs to any handover chain, automatic or manual. */
-  const chainOf = (thread: Thread) => chain && (thread.handover
-    || chain.threads.some(x => x.handover?.sourceId === thread.id)) ? chain : undefined;
 
   // The agent chosen in the auto-titles settings names the thread now, by the person's rules. The
   // title itself says when it lands; until then the thread says it is busy naming it.
@@ -415,9 +401,6 @@ export function useThreadActions(deps: Deps) {
           { id: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, onSelect: () => run('handoff', thread) },
         ]
       : []),
-    ...(chainOf(thread)
-      ? [{ id: 'chain', label: t('handover.trail.title'), icon: IconHandover, onSelect: () => setDialog({ kind: 'chain', thread }) }]
-      : []),
     // A phone reaches the trace from the overview instead, so the bar keeps no button of its own.
     ...(onOpenTrace ? [{ id: 'trace', label: t('trace.openTrace'), icon: IconTrace, onSelect: onOpenTrace }] : []),
     'separator',
@@ -587,14 +570,6 @@ export function useThreadActions(deps: Deps) {
           onCancel={close}
         />
       );
-    } else if (dialog.kind === 'chain') {
-      const record = chainOf(dialog.thread);
-      const { thread } = dialog;
-      dialogNode = record && (
-        <HandoverChainDialog api={api} thread={thread} threads={record.threads} agentLabel={(id) => agents.find(a => a.id === id)?.label ?? id}
-          merged={record.isMerged(thread)} onToggle={() => record.onToggle(thread)} onSelect={record.onSelect}
-          onRefresh={record.onRefresh} onClose={close} />
-      );
     } else {
       const { section } = dialog;
       dialogNode = (
@@ -646,24 +621,6 @@ export function useThreadActions(deps: Deps) {
     autoHandover: (thread: Thread) => void openForkSheet(thread, 'handoff'),
     /** One-click lightweight fork continuation onto a target agent/model. */
     forkContinue,
-    /** Opens the handover chain, where an automatic takeover can be called off. */
-    chain: (thread: Thread) => setDialog({ kind: 'chain', thread }),
-    /** Whether the thread is part of a handover chain, so the chain dialog applies to it. */
-    inChain: (thread: Thread) => Boolean(chainOf(thread)),
-    /**
-     * Hands the thread to `target` at once: the hub continues it in a new conversation in the same
-     * place, with its queue and collaboration lead. For when the thread's own agent cannot go on, so
-     * it is not asked. `note` is what the person adds for the successor.
-     */
-    takeOver: async (thread: Thread, target: string | HandoverTarget, note?: string, references: string[] = []) => {
-      if (!api) return;
-      try {
-        onThreadOpen(await api.takeOver(thread.id, target, note, references));
-      } catch (e) {
-        onError(e);
-        throw e;
-      }
-    },
     /** Codex-style 1-click native fork (or fallback handoff sheet while running / unsupported). */
     forkAt: (thread: Thread, turnId?: string) => void forkDirect(thread, turnId),
     /** Opens the "Continue in new chat" composer sheet (0-token anchor + cross-Agent/Model switching). */

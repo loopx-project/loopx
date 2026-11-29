@@ -139,7 +139,15 @@ test('grouped fork keeps same cwd, supports optional firstMessage and forkTag, a
     assert.equal(askedText(rawPrompt), '主线继续');
     assert.equal(h.store.getThread(root.id)!.preview, '主线继续');
 
-    const handed = await h.manager.takeOver(forkB.id, 'pi-b', undefined, '继续写代码');
+    const handed = await h.manager.forkThread(forkB.id, {
+      agent: 'pi-b',
+      grouped: true,
+      lightweight: true,
+      continueFromSource: true,
+      forkKind: 'handoff',
+      forkTag: forkB.forkTag,
+      firstMessage: '继续写代码',
+    });
     await h.idle(handed.id);
     assert.equal(handed.forkGroup, root.id);
     assert.equal(handed.forkTag, '写代码');

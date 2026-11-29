@@ -124,3 +124,52 @@ for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
     } finally { await context.close(); }
   });
 }
+
+test('a turn stopped by a plan that ran out offers another account of the same type, which forks and continues in one click', async () => {
+  const hub = await startDaemon({
+    LOOCHAT_CLAUDE_QUOTA_BIN: join(repoRoot, 'daemon', 'test', 'fixtures', 'fake-claude-usage.sh'),
+    FAKE_CLAUDE_SESSION_USED: '10',
+    LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [
+      { id: 'claude', adapter: 'claude', command: ['fake-claude'] },
+      { id: 'claude2', adapter: 'claude', label: 'Claude 备用', command: ['fake-claude'] },
+    ] }),
+  });
+  let claudeBrowser;
+  try {
+    await api(hub, '/api/handover-settings', { method: 'PUT', body: JSON.stringify({ enabled: false, threshold: 90, orders: {} }) });
+    const res = await api(hub, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: hub.workdir, title: '额度用完的任务' }) });
+    const source = await res.json();
+    await api(hub, `/api/threads/${source.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'out of plan' }) });
+    claudeBrowser = await launchBrowser();
+    for (const phone of [true, false]) for (const theme of ['light', 'dark']) {
+      const context = await claudeBrowser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 960 }, isMobile: phone, hasTouch: phone, colorScheme: theme });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await openUi(page, hub);
+      if (phone) await page.locator('.menu-btn').click();
+      await page.locator('.thread-item').filter({ hasText: '额度用完的任务' }).first().click();
+      const go = page.locator('.exhausted-note .exhausted-hand');
+      await go.waitFor();
+      assert.match(await page.locator('.exhausted-note').innerText(), /额度用尽/);
+      assert.match(await go.innerText(), /用 .+ 分叉继续/);
+      await page.waitForTimeout(400);
+      await page.screenshot({ path: join(shots, `exhausted-${phone ? 'phone' : 'desktop'}-${theme}.png`) });
+      if (phone || theme === 'light') { await context.close(); continue; }
+      const [forkRes] = await Promise.all([page.waitForResponse(r => r.url().endsWith('/fork') && r.request().method() === 'POST'), go.click()]);
+      assert.equal(forkRes.request().postDataJSON().agent, 'claude2');
+      assert.equal(forkRes.request().postDataJSON().lightweight, true);
+      assert.equal(forkRes.request().postDataJSON().continueFromSource, true);
+      const forked = await forkRes.json();
+      assert.equal(forked.agent, 'claude2');
+      assert.equal(forked.forkedFrom, source.id);
+      assert.equal(forked.forkGroup, source.id);
+      await page.locator('.topbar-title').filter({ hasText: '（继续）' }).waitFor();
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+  } finally {
+    await claudeBrowser?.close();
+    await hub.stop();
+  }
+});

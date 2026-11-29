@@ -1,5 +1,4 @@
 import { HttpError } from './errors.js';
-import { effectiveHandoverMode, handoverSourceMoved, type HandoverLink } from './handover-mode.js';
 import { mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -72,7 +71,8 @@ export interface ThreadRecord {
   forkKind?: ForkKind | null;
   /** Short purpose label for a forked sub-conversation (e.g. "analyze one-pager", "write code"). */
   forkTag?: string | null;
-  handover?: HandoverLink | null;
+  /** Read-only legacy handover metadata kept for older DB rows before migration. */
+  handover?: { sourceId: string; title?: string; agent?: string; detached?: boolean } | null;
   /** Set when the thread runs in a git worktree the hub made for it, or shares one with the thread it was forked from. */
   worktree: ThreadWorktree | null;
   /** A turn finished and nobody has looked at the result yet. */
@@ -688,7 +688,7 @@ export class Store {
     if (!schedCols.some((c) => c.name === 'catch_up')) {
       this.db.exec('ALTER TABLE schedules ADD COLUMN catch_up INTEGER NOT NULL DEFAULT 0');
     }
-    if (!cols.some((c) => c.name === 'handover')) this.recoverHandovers();
+    this.migrateLegacyHandovers();
     // What was said in each turn, whole: the user's words and the agent's. An answer is stored as
     // it streamed, a few characters an event, so nothing can be found in the log itself.
     const indexed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_text'").get();
@@ -833,24 +833,45 @@ export class Store {
     return hits;
   }
 
-  /** Recover only the hub's explicit local handover envelope, never title similarity. */
-  private recoverHandovers(): void {
-    const candidates = this.db.prepare(`SELECT t.id, t.cwd, t.created_at,
-      (SELECT e.data FROM events e WHERE e.thread_id = t.id AND e.type = 'turn.started' ORDER BY e.seq LIMIT 1) AS first_turn
-      FROM threads t WHERE t.handover IS NULL AND t.forked_from IS NULL`).all() as Array<{ id: string; cwd: string; created_at: string; first_turn: string | null }>;
-    for (const candidate of candidates) {
-      if (!candidate.first_turn) continue;
-      let text: unknown;
-      try { text = (JSON.parse(candidate.first_turn) as { text?: unknown }).text; } catch { continue; }
-      if (typeof text !== 'string') continue;
-      const envelope = text.match(/^(?:来源机器：本机（当前 hub）\s+)?# 交接信息\r?\n([\s\S]*?)\r?\n## 接手要求(?:\r?\n|$)/);
-      if (!envelope) continue;
-      const ids = [...envelope[1].matchAll(/^- Hub 对话 ID：([^\r\n]+)$/gm)];
-      if (ids.length !== 1) continue;
-      const source = this.getThread(ids[0][1].trim());
-      if (!source || source.id === candidate.id || source.cwd !== candidate.cwd || source.createdAt >= candidate.created_at) continue;
-      this.db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ sourceId: source.id, title: source.title, agent: source.agent }), candidate.id);
+  /** One-time migration: fold legacy non-detached handover chains into the unified forkGroup drawer. */
+  private migrateLegacyHandovers(): void {
+    if (this.hubSetting('migration.legacyHandoversToForkGroup', false)) return;
+    const rows = this.db.prepare('SELECT id, title, forked_from, fork_group, handover FROM threads WHERE handover IS NOT NULL').all() as Array<{
+      id: string; title: string; forked_from: string | null; fork_group: string | null; handover: string | null;
+    }>;
+    if (rows.length) {
+      const existing = new Set((this.db.prepare('SELECT id FROM threads').all() as Array<{ id: string }>).map((r) => r.id));
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const parsed = new Map<string, { sourceId?: string; detached?: boolean }>();
+      for (const row of rows) {
+        try { parsed.set(row.id, JSON.parse(row.handover!) as { sourceId?: string; detached?: boolean }); } catch { /* ignore */ }
+      }
+      const updateFork = this.db.prepare('UPDATE threads SET forked_from = ?, fork_group = ?, fork_kind = ? WHERE id = ?');
+      const updateSource = this.db.prepare('UPDATE threads SET forked_from = ? WHERE id = ?');
+      this.transaction(() => {
+        for (const row of rows) {
+          if (row.fork_group || row.forked_from) continue;
+          const link = parsed.get(row.id);
+          if (!link?.sourceId || link.detached || link.sourceId === row.id || !existing.has(link.sourceId)) continue;
+          // Assistant threads only keep the parent pointer for "earlier talk", never a topic drawer.
+          if (/^助手(?:（接手）)*$/.test(row.title)) {
+            updateSource.run(link.sourceId, row.id);
+            continue;
+          }
+          // Walk up to the chain root, guarding against cycles.
+          let root = link.sourceId;
+          const seen = new Set<string>([row.id, root]);
+          while (byId.has(root)) {
+            const parent = parsed.get(root);
+            if (!parent?.sourceId || parent.detached || seen.has(parent.sourceId) || !existing.has(parent.sourceId)) break;
+            seen.add(parent.sourceId);
+            root = parent.sourceId;
+          }
+          updateFork.run(link.sourceId, root, 'handoff', row.id);
+        }
+      });
     }
+    this.saveHubSetting('migration.legacyHandoversToForkGroup', true);
   }
 
   teamRecords(): Array<{ id: string; data: string }> {
@@ -1002,23 +1023,9 @@ export class Store {
     return this.getThread(t.id)!;
   }
 
-  handoverMode(thread: ThreadRecord) {
-    return thread.handover ? effectiveHandoverMode(this.db, thread.handover, thread.createdAt) : null;
-  }
-
-  /** Whether the source of this thread's handover has had a turn since; null without a handover. */
-  handoverSourceMoved(thread: ThreadRecord): boolean | null {
-    return thread.handover ? handoverSourceMoved(this.db, thread.handover, thread.createdAt) : null;
-  }
-
-  setHandover(id: string, link: HandoverLink | null): void {
-    this.db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(link ? JSON.stringify(link) : null, id);
-  }
-
-  detachHandover(id: string): void {
-    const thread = this.getThread(id);
-    if (!thread?.handover) return;
-    this.db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ ...thread.handover, detached: true }), id);
+  /** Re-parents grouped forks when a collaboration lead auto-forks to a new lead thread. */
+  reparentForkGroup(fromId: string, toId: string): void {
+    this.db.prepare('UPDATE threads SET fork_group = ? WHERE fork_group = ? AND id != ?').run(toId, fromId, toId);
   }
 
   getThread(id: string): ThreadRecord | null {

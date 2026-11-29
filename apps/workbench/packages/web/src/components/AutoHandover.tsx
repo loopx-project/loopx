@@ -1,26 +1,10 @@
 import { useEffect, useState } from 'react';
-import type { AgentInfo, Api, AutoHandoverView, HandoverSettings, HandoverTarget, ModelOption, Thread } from '../api';
+import type { AgentInfo, Api, HandoverSettings, HandoverTarget, ModelOption, Thread } from '../api';
 import { t } from '../i18n';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { Popover } from './Popover';
 import { AgentPicker } from './Pickers';
 import { AgentMark, IconChevron, IconFork, IconGrip, IconMore } from './icons';
-
-export function AutoHandoverChoice({ api, thread }: { api: Api; thread: Thread }) {
-  const [value, setValue] = useState<AutoHandoverView | undefined>(thread.autoHandover);
-  const [error, setError] = useState('');
-  useEffect(() => { setValue(thread.autoHandover); }, [thread.autoHandover]);
-  if (api.demo) return null;
-  return <div className="auto-choice">
-    <span>{t('auto.title')}</span>
-    <Popover triggerClassName="context-btn" label={t('auto.title')} trigger={<>{value ? t(value.enabled ? 'auto.on' : 'auto.off') : t('common.loading')} · {value && t(`auto.source.${value.source}`)}</>}>
-      {close => <div role="menu">{([null, true, false] as const).map(enabled => <button type="button" className="pop-item compact" role="menuitemradio" aria-checked={value?.override === enabled} key={String(enabled)} onClick={() => {
-        void api.setAutoHandover(thread.id, enabled).then(v => { setValue(v); setError(''); close(); }).catch(e => setError(String(e)));
-      }}>{t(enabled === null ? 'auto.inherit' : enabled ? 'auto.on' : 'auto.off')}</button>)}</div>}
-    </Popover>
-    {error && <span role="alert" className="panel-error">{error}</span>}
-  </div>;
-}
 
 export function AutoHandoverNotice({ api, thread, agents, onOpenThread }: { api: Api; thread: Thread; agents: AgentInfo[]; onOpenThread?: (id: string) => void }) {
   const state = thread.autoHandover;

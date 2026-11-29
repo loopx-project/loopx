@@ -5,16 +5,12 @@ import type { ResumeView } from './quota-resume.js';
 import { HttpError } from './errors.js';
 
 export interface HandoverTarget { agent: string; model?: string }
-/** Legacy compatibility type retained for manual handover callers. */
-export type HandoverMethod = 'resume' | 'summary';
 export interface HandoverSettings {
   enabled: boolean;
   /** Used by candidate health filtering and QuotaResume recovery checks (default 90). */
   threshold: number;
   orders: Record<string, HandoverTarget[]>;
   resume: boolean;
-  /** Legacy field preserved for backward-compatible manual takeover reads. */
-  method?: HandoverMethod;
 }
 export interface AutoHandoverView {
   enabled: boolean;
@@ -31,7 +27,7 @@ export interface AutoHandoverView {
 }
 type Attempt = { turnId: string; cancelled: boolean; view: Partial<AutoHandoverView> };
 type Block = HandoverTarget & { at: string; used?: number; resetsAt?: string };
-const defaults = (): HandoverSettings => ({ enabled: false, threshold: 90, orders: {}, resume: false, method: 'resume' });
+const defaults = (): HandoverSettings => ({ enabled: false, threshold: 90, orders: {}, resume: false });
 /** What `settled` did with an exhausted turn: moved the work, parked it, or nothing to do. */
 export type SettledOutcome = 'moved' | 'parked' | 'none';
 
@@ -67,11 +63,10 @@ export class AutoHandover {
   settings(): HandoverSettings {
     const stored = this.store.hubSetting<Partial<HandoverSettings>>('handover.settings', defaults());
     return {
-      ...defaults(),
-      ...stored,
+      enabled: stored.enabled === true,
       threshold: typeof stored.threshold === 'number' && Number.isFinite(stored.threshold) ? stored.threshold : 90,
+      orders: stored.orders && typeof stored.orders === 'object' && !Array.isArray(stored.orders) ? stored.orders : {},
       resume: stored.resume === true,
-      method: stored.method === 'summary' ? 'summary' : 'resume',
     };
   }
 
@@ -82,7 +77,6 @@ export class AutoHandover {
     if (typeof v.enabled !== 'boolean'
       || !Number.isFinite(threshold) || threshold < 1 || threshold > 99
       || v.resume !== undefined && typeof v.resume !== 'boolean'
-      || v.method !== undefined && v.method !== 'resume' && v.method !== 'summary'
       || !v.orders || typeof v.orders !== 'object' || Array.isArray(v.orders)) {
       throw new HttpError(400, 'invalid handover settings');
     }
@@ -104,7 +98,6 @@ export class AutoHandover {
       threshold,
       orders,
       resume: v.resume === true,
-      method: v.method ?? this.settings().method,
     };
     this.store.saveHubSetting('handover.settings', settings);
     for (const id of this.attempts.keys()) if (!this.view(id).enabled) this.cancel(id);

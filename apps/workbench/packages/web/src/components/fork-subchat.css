@@ -208,12 +208,6 @@
   color: var(--text);
 }
 
-.handover-member .fork-handed-mark {
-  flex: none;
-  display: inline-flex;
-  color: var(--faint);
-}
-
 .handover-members .fork-add-row {
   display: flex;
   align-items: center;

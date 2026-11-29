@@ -34,7 +34,8 @@ export function personalFixture(text) {
   const explore = command === '由 LoopX 发起的一键配置探索。';
   const clarification = process.env.FAKE_PERSONAL_DELEGATE_CLARIFY === '1' && command.startsWith('这是一件新交给你的事，不是交接');
   const review = process.env.FAKE_PERSONAL_REVIEW && (command === '由 LoopX 发起的私人事项盘点。' || command.startsWith('开始 '));
-  if (!router && !review && !clarification && !proactive && !explore && !['personal-ui', 'personal-start', 'personal-notify', 'personal-quiet', 'personal-wish', '由 LoopX 发起的事项跟进。', '由 LoopX 发起的近期总结。', '# 交接信息', '# 接手'].includes(command)) return null;
+  const forkContinue = command === '接着上面的事情继续做' && text.includes('<loochat-todo>');
+  if (!router && !review && !clarification && !proactive && !explore && !forkContinue && !['personal-ui', 'personal-start', 'personal-notify', 'personal-quiet', 'personal-wish', '由 LoopX 发起的事项跟进。', '由 LoopX 发起的近期总结。', '# 交接信息', '# 接手'].includes(command)) return null;
   // A handover first turn, in the old coordinate format or the clean brief, carrying open todos.
   if ((command === '# 交接信息' || command === '# 接手') && !text.includes('## 关联事项与接续说明')) return null;
   if (explore) {

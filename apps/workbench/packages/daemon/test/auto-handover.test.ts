@@ -83,7 +83,7 @@ test('settings API validates and persists machine config; thread overrides are s
     assert.equal((await (await h.api('/api/handover-settings')).json()).enabled, false);
     const settings = { enabled: true, threshold: 93, orders: { agy: [{ agent: 'agy2', model: 'gemini-pro' }] } };
     assert.equal((await h.api('/api/handover-settings', 'PUT', settings)).status, 200);
-    assert.deepEqual(h.store.hubSetting('handover.settings', null), { ...settings, resume: false, method: 'resume' });
+    assert.deepEqual(h.store.hubSetting('handover.settings', null), { ...settings, resume: false });
     assert.equal((await h.api('/api/handover-settings', 'PUT', { ...settings, resume: 'yes' })).status, 400);
     for (const bad of [{ ...settings, threshold: 100 }, { ...settings, enabled: 'true' }, { ...settings, orders: { agy: [{ agent: 'missing' }] } }]) {
       assert.equal((await h.api('/api/handover-settings', 'PUT', bad)).status, 400);
@@ -235,20 +235,50 @@ test('TRAE fixture produces the real usage-limit message through its app-server'
   } finally { await session.close(); }
 });
 
-test('manual POST /takeover still preserves collaboration lead and failed ask for legacy callers', async () => {
+test('auto-fork migrates collaboration lead seat, workers, and grouped forks when lead hits plan exhaustion', async () => {
   const h = await setup();
   try {
+    h.config([{ agent: 'agy2', model: 'gemini-pro' }]);
     await h.team.enable(h.thread.id);
-    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy3', model: 'gemini-pro', text: 'hello', requestId: 'spawn-take' }) as { to: string };
+    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy3', model: 'gemini-pro', text: 'hello', requestId: 'spawn-lead' }) as { to: string };
     await h.done(job.to); await h.done();
-    await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' }); await h.done();
-    const res = await h.api(`/api/threads/${h.thread.id}/takeover`, 'POST', { agent: 'agy2', note: '继续处理' });
-    assert.equal(res.status, 201);
-    const next = await res.json() as { id: string; agent: string; handover: { mode: string; sourceId: string } };
-    assert.equal(next.agent, 'agy2');
-    assert.equal(next.handover.mode, 'continue');
-    await h.done(next.id);
-    assert.equal(h.team.view(job.to)?.rootId, next.id);
+    const sub = await h.manager.forkThread(h.thread.id, { grouped: true, lightweight: true, forkTag: '子任务' });
+    assert.equal(sub.forkGroup, h.thread.id);
+
+    await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' });
+    await h.done();
+    const fork = h.manager.listThreads().find(t => t.forkedFrom === h.thread.id && t.id !== sub.id)!;
+    assert.ok(fork, 'lead auto-forked onto agy2');
+    assert.equal(fork.agent, 'agy2');
+    assert.equal(fork.forkGroup, null, 'collaboration lead takeover is not folded as a sub-fork');
+    await h.done(fork.id);
+
+    assert.equal(h.team.metadata(h.thread.id)?.retired, true, 'old lead retires its seat');
+    assert.equal(h.team.metadata(fork.id)?.rootId, fork.id, 'new fork leads the collaboration');
+    assert.equal(h.team.view(job.to)?.rootId, fork.id, 'existing worker now reports to the new lead');
+    assert.equal(h.manager.getThread(sub.id).forkGroup, fork.id, 'grouped sub-forks reparent under the new lead');
+  } finally { await h.close(); }
+});
+
+test('auto-fork migrates collaboration member seat and delivers result back to lead when member hits plan exhaustion', async () => {
+  const h = await setup();
+  try {
+    h.manager.autoHandover.configure({ enabled: true, threshold: 90, orders: { agy2: [{ agent: 'agy3', model: 'gemini-pro' }] } });
+    await h.team.enable(h.thread.id);
+    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy2', model: 'gemini-pro', text: 'quota-exhausted', requestId: 'spawn-member' }) as { to: string };
+    const originalMemberId = job.to;
+    await wait(() => h.manager.listThreads().some(t => t.forkedFrom === originalMemberId));
+    const replacement = h.manager.listThreads().find(t => t.forkedFrom === originalMemberId)!;
+    assert.equal(replacement.agent, 'agy3');
+    assert.equal(replacement.forkGroup, null, 'collaboration member takeover stays in the member roster');
+    await h.done(replacement.id);
+    await h.done(h.thread.id);
+
+    assert.equal(h.team.metadata(originalMemberId)?.retired, true, 'exhausted member retires');
+    assert.equal(h.team.metadata(replacement.id)?.rootId, h.thread.id, 'replacement joins the lead collaboration');
+    const view = h.team.view(h.thread.id)!;
+    assert.ok(view.members.some(m => m.id === replacement.id && m.name === 'worker'), 'member seat transferred to replacement');
+    assert.ok(view.messages.some(m => m.kind === 'result' && m.from === replacement.id && m.to === h.thread.id), 'replacement delivered result back to lead');
   } finally { await h.close(); }
 });
 
