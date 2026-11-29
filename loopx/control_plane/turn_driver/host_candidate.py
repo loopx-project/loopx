@@ -272,6 +272,9 @@ def extract_turn_authority(
         authority["detail_ref"] = {key: value for key, value in detail.items()
             if key not in {"replan_action_packet", "replan_read_argv", "core_goal", "planning_horizon", "acceptance_index"}}
         authority["action_signature"] = signature
+    remediation = request.get("retry_remediation")
+    if isinstance(remediation, str) and remediation.strip():
+        authority["retry_remediation"] = remediation.strip()
     authority.update(host_context_projection(request))
     return authority
 
@@ -503,7 +506,12 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
         "Reuse the current checkpoint with vision_unchanged_reason and no "
         "agent_vision_json, or record new progress/completion evidence in a fresh "
         "agent_vision_json packet with path_delta.outcome continue or no_change "
-        "and no vision_unchanged_reason. These fields "
+        "and no vision_unchanged_reason. When stride_control is present, in "
+        "agent_vision.stride_decision omit previous_review when "
+        "stride_control.previous_decision_ref is null (include it with "
+        "reference_decision_ref and lesson only when non-null), and omit "
+        "explore_review when stride_control.explore_basis is null (include it "
+        "with revision and reason only when non-null). These fields "
         "describe the result only; they grant no authority. For stop results "
         "(wait, user_action_required, iteration_failed), omit both "
         "path_delta_mode and agent_vision_json.\n"
@@ -522,6 +530,12 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             "evidence. Omit both fields for wait, user_action_required and "
             "iteration_failed."
             if authority.get("execution_profile") else ""
+        )
+        + (
+            f"\nRetry remediation: {authority['retry_remediation']}"
+            if isinstance(authority.get("retry_remediation"), str)
+            and authority["retry_remediation"].strip()
+            else ""
         )
     )
 

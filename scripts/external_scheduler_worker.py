@@ -55,6 +55,14 @@ from loopx.control_plane.todos.contract import (  # noqa: E402
     normalize_todo_claimed_by,
     normalize_todo_replan_obligation_id,
 )
+from loopx.control_plane.turn_driver.journal_store import (  # noqa: E402
+    TURN_KEY_RE,
+    load_turn_journal,
+    turn_journal_path,
+)
+from loopx.control_plane.turn_driver.turn_journal_runtime import (  # noqa: E402
+    interpret_turn_journal_projection,
+)
 
 SCHEDULER_DETAIL_KEY = "local_scheduler"
 LOCAL_SCHEDULER_STOP_DIRECTIVE = "stop"
@@ -244,11 +252,15 @@ def _load_state(path: Path | None, *, strict: bool = False) -> dict[str, Any]:
         raise ValueError("worker replan_attempts must be a list")
     for attempt in attempts:
         if (not isinstance(attempt, dict) or not isinstance(attempt.get("status"), str)
-                or attempt["status"] not in {"started", "returned", "unknown"}):
+                or attempt["status"] not in {"started", "returned", "unknown", "turn_retryable"}):
             raise ValueError("worker replan attempt is invalid; recover the original work")
         _attempt_scope(attempt)
         if not normalize_todo_replan_obligation_id(attempt.get("obligation_id")):
             raise ValueError("worker replan attempt is missing its original obligation")
+        if attempt["status"] == "turn_retryable":
+            turn_key = attempt.get("resume_turn_key")
+            if not isinstance(turn_key, str) or not TURN_KEY_RE.fullmatch(turn_key):
+                raise ValueError("worker retryable Turn replan attempt is missing resume_turn_key")
         if attempt.get("settlement_identity") is not None:
             _attempt_settlement_identity(attempt)
     return raw
@@ -376,12 +388,158 @@ def _replan_attempt(payload: dict[str, Any], args: argparse.Namespace) -> dict[s
 def _pending_replan_attempt(state: dict[str, Any], payload: dict[str, Any], args: argparse.Namespace) -> bool:
     """Unknown original effects cannot acquire another wake under a new id."""
     unresolved = [attempt for attempt in state.get("replan_attempts", [])
-                  if attempt["status"] in {"started", "unknown"}]
+                  if attempt["status"] in {"started", "unknown", "turn_retryable"}]
     if not unresolved:
         return False
     # Absence of a fresh lifecycle is not evidence that the old one ended.
     scope = _admission_scope(payload, args)
     return any(_same_replan_scope(attempt, scope) for attempt in unresolved)
+
+
+def _parse_turn_execution_resume_key(wake_result: CappedProcessResult) -> str | None:
+    raw = getattr(wake_result, "stdout", b"")
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    try:
+        parsed = json.loads(bytes(raw).decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    exec_payload = (
+        parsed["turn_execution"]
+        if isinstance(parsed.get("turn_execution"), dict)
+        else parsed
+    )
+    if exec_payload.get("schema_version") != "loopx_turn_execution_v0":
+        return None
+    turn_key = exec_payload.get("resume_turn_key")
+    if isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key):
+        return turn_key
+    return None
+
+
+def _inspect_turn_replan_journal(
+    *,
+    runtime_root: str | Path,
+    goal_id: str,
+    agent_id: str,
+    obligation_id: str,
+    turn_key: str,
+) -> str | None:
+    if not TURN_KEY_RE.fullmatch(turn_key):
+        return None
+    try:
+        journal = load_turn_journal(
+            turn_journal_path(Path(runtime_root), goal_id=goal_id, turn_key=turn_key)
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(journal, dict):
+        return None
+    if journal.get("goal_id") != goal_id or journal.get("turn_key") != turn_key:
+        return None
+    identity = _mapping(
+        _mapping(_mapping(journal.get("plan")).get("transaction")).get("settlement_plan")
+    ).get("identity")
+    identity_map = _mapping(identity)
+    if (
+        identity_map.get("goal_id") != goal_id
+        or identity_map.get("agent_id") != agent_id
+        or identity_map.get("replan_obligation_id") != obligation_id
+    ):
+        return None
+    try:
+        inspection = interpret_turn_journal_projection(
+            journal,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            turn_key=turn_key,
+            retry_failed=True,
+            session_recovery_check=None,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if inspection.get("ok") is not True or inspection.get("journal_consistent") is not True:
+        return None
+    status = journal.get("status")
+    if status == "committed":
+        return "committed"
+    failed_phase = _mapping(journal.get("receipt")).get("failed_phase")
+    recovery_action = _mapping(inspection.get("recovery_decision")).get("action")
+    if status == "failed" and failed_phase == "validation" and recovery_action == "continue":
+        return "retryable"
+    return None
+
+
+def _turn_retry_replan(
+    state: dict[str, Any], payload: dict[str, Any], args: argparse.Namespace,
+) -> dict[str, Any] | None:
+    """Reuse a journal-verified retryable Turn replan without bypassing holds."""
+    current = _replan_attempt(payload, args)
+    if current is None:
+        return None
+    pending = [
+        attempt for attempt in state.get("replan_attempts", [])
+        if attempt["status"] in {"started", "unknown", "turn_retryable"}
+        and _same_replan_scope(attempt, current)
+    ]
+    if (
+        len(pending) != 1
+        or pending[0]["status"] != "turn_retryable"
+        or pending[0]["obligation_id"] != current["obligation_id"]
+        or _attempt_scope(pending[0]) != _attempt_scope(current)
+    ):
+        return None
+    turn_key = pending[0].get("resume_turn_key")
+    if not isinstance(turn_key, str):
+        return None
+    outcome = _inspect_turn_replan_journal(
+        runtime_root=pending[0]["runtime_root"],
+        goal_id=pending[0]["goal_id"],
+        agent_id=pending[0]["agent_id"],
+        obligation_id=pending[0]["obligation_id"],
+        turn_key=turn_key,
+    )
+    return pending[0] if outcome == "retryable" else None
+
+
+def _classify_wake_replan_attempt(
+    attempt: dict[str, Any],
+    wake_result: CappedProcessResult,
+    *,
+    expected_stop: bool,
+    host_guard: bool,
+) -> dict[str, Any]:
+    wake_rc = wake_result.returncode
+    wake_failure_kind = wake_result.failure_kind
+    if wake_failure_kind is None and (wake_rc == 0 or expected_stop):
+        return {"status": "returned", "wake_rc": wake_rc, "failure_kind": wake_failure_kind}
+    if not host_guard and wake_failure_kind is None and wake_rc != 0:
+        turn_key = _parse_turn_execution_resume_key(wake_result)
+        if turn_key is not None:
+            outcome = _inspect_turn_replan_journal(
+                runtime_root=attempt["runtime_root"],
+                goal_id=attempt["goal_id"],
+                agent_id=attempt["agent_id"],
+                obligation_id=attempt["obligation_id"],
+                turn_key=turn_key,
+            )
+            if outcome == "committed":
+                return {
+                    "status": "returned",
+                    "resume_turn_key": turn_key,
+                    "wake_rc": wake_rc,
+                    "failure_kind": None,
+                }
+            if outcome == "retryable":
+                return {
+                    "status": "turn_retryable",
+                    "resume_turn_key": turn_key,
+                    "wake_rc": wake_rc,
+                    "failure_kind": None,
+                }
+    return {"status": "unknown", "wake_rc": wake_rc, "failure_kind": wake_failure_kind}
 
 
 def _host_retry_replan(state: dict[str, Any], payload: dict[str, Any],
@@ -424,7 +582,13 @@ def _read_resolved_replan_attempts(
                       attempt["status"] in {"started", "unknown"}
                       or (retry_obligation == attempt["obligation_id"]
                           and attempt.get("recovery") == "original_settlement_verified"))]
-    if not candidates:
+    turn_candidates = [
+        attempt for attempt in state.get("replan_attempts", [])
+        if not attempt.get("settlement_identity")
+        and attempt["status"] in {"started", "unknown", "turn_retryable"}
+        and isinstance(attempt.get("resume_turn_key"), str)
+    ]
+    if not candidates and not turn_candidates:
         return []
     scope = _admission_scope(payload, args)
     resolved: list[dict[str, Any]] = []
@@ -444,6 +608,18 @@ def _read_resolved_replan_attempts(
                 and readback.replay_phase == "settled" and readback.settlement.failure is None
                 and readback.settlement.value is not None):
             attempt.update(status="returned", recovery="original_settlement_verified")
+            resolved.append(attempt)
+    for attempt in turn_candidates:
+        if not _same_replan_scope(attempt, scope):
+            continue
+        if _inspect_turn_replan_journal(
+            runtime_root=attempt["runtime_root"],
+            goal_id=attempt["goal_id"],
+            agent_id=attempt["agent_id"],
+            obligation_id=attempt["obligation_id"],
+            turn_key=attempt["resume_turn_key"],
+        ) == "committed":
+            attempt.update(status="returned", recovery="turn_journal_committed")
             resolved.append(attempt)
     return resolved
 
@@ -911,6 +1087,8 @@ def _run_worker_locked(
                     if resolved_replans:
                         _save_state(state_path, state)
                     retry_replan = _host_retry_replan(state, payload, args, prior) if host_guard and prior else None
+                    if retry_replan is None and not host_guard:
+                        retry_replan = _turn_retry_replan(state, payload, args)
                     if prior.get("replan_obligation_id") and retry_replan is None:
                         scope_now = _admission_scope(payload, args)
                         bound = [attempt for attempt in state.get("replan_attempts", [])
@@ -923,7 +1101,7 @@ def _run_worker_locked(
                     if _pending_replan_attempt(state, payload, args) and retry_replan is None:
                         replan_scope = _admission_scope(payload, args)
                         original = next(previous for previous in state["replan_attempts"]
-                                        if previous["status"] in {"started", "unknown"}
+                                        if previous["status"] in {"started", "unknown", "turn_retryable"}
                                         and _same_replan_scope(previous, replan_scope))
                         _observe_worker_replan(payload, args, original, "replan_outcome_unknown")
                         _log("status=replan_outcome_unknown next=use_original_host_recovery "
@@ -986,9 +1164,14 @@ def _run_worker_locked(
                     if attempt is not None:
                         # This records process transport only. It is neither a
                         # semantic ACK nor a completion/spend receipt.
-                        attempt.update(status="returned" if wake_failure_kind is None and
-                                       (wake_rc == 0 or expected_stop) else "unknown",
-                                       wake_rc=wake_rc, failure_kind=wake_failure_kind)
+                        attempt.update(
+                            _classify_wake_replan_attempt(
+                                attempt,
+                                wake_result,
+                                expected_stop=expected_stop,
+                                host_guard=host_guard,
+                            )
+                        )
                         _save_state(state_path, state)
                         if attempt["status"] == "unknown":
                             _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")

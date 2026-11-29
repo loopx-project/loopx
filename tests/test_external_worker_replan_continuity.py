@@ -336,3 +336,163 @@ def test_host_hold_or_backoff_does_not_consume_a_new_replan(tmp_path, monkeypatc
     # No Host dispatch was admitted: the independent semantic replan owner must
     # not acquire a phantom started attempt while provider work is held.
     assert "replan_attempts" not in json.loads(Path(args.state_file).read_text())
+
+
+def _create_real_failed_replan_turn(tmp_path: Path, *, obligation_id: str = OBLIGATION) -> tuple[dict[str, object], dict[str, object]]:
+    from loopx.control_plane.quota.settlement import build_turn_scoped_cli_settlement_plan
+    from loopx.control_plane.quota.turn_envelope import build_turn_envelope
+    from loopx.control_plane.turn_driver import LOOPX_TURN_RESULT_SCHEMA_VERSION, run_loopx_turn_once
+    from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
+    from loopx.control_plane.turn_driver.transaction import TRANSACTION_PHASES
+
+    turn_id = "turn-periodic-replan-1"
+    settlement = build_turn_scoped_cli_settlement_plan(
+        goal_id="goal", agent_id="agent", replan_obligation_id=obligation_id,
+        turn_instance_id=turn_id, command_prefix="loopx", scoped_cli_args="", lifecycle_actor_args="",
+    ).as_dict()
+    envelope = build_turn_envelope({
+        "ok": True, "goal_id": "goal", "agent_id": "agent", "decision": "run", "should_run": True,
+        "effective_action": "autonomous_replan_required",
+        "replan_action_packet": {"schema_version": "replan_action_packet_v0", "decision": "replan_required", "obligation_id": obligation_id},
+        "interaction_contract": {
+            "schema_version": "loopx_interaction_contract_v0", "mode": "autonomous_replan",
+            "user_channel": {"action_required": False, "notify": "DONT_NOTIFY"},
+            "agent_channel": {"must_attempt": True, "delivery_allowed": False, "quiet_noop_allowed": False},
+            "cli_channel": {"spend_after_validation": True, "settlement_plan": settlement},
+        },
+    })
+    plan = build_loopx_turn_plan(
+        envelope, host="codex-cli", execution_mode="isolated-headless",
+        session_scope="agent", turn_instance_id=turn_id,
+    )
+    bad = {
+        "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+        "turn_key": plan["transaction"]["turn_key"],
+        "result_kind": "replan_required",
+        "completed_phases": list(TRANSACTION_PHASES[:2]),
+        "classification": "bad_vision",
+        "recommended_action": "Retry",
+        "next_action": "Retry",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "agent_vision_json": "{bad",
+        "vision_unchanged_reason": "",
+        "summary": "Invalid vision packet.",
+    }
+    failed = run_loopx_turn_once(
+        plan,
+        host_runner=lambda _r: bad,
+        project=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="goal",
+        timeout_seconds=5,
+        execute=True,
+        task_validator=lambda _p, _r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+        writeback=lambda _r, *, effect_ref: {"ok": True, "appended": True, "effect_ref": effect_ref, "classification": "ok"},
+        spend=lambda *, effect_ref: {"ok": True, "appended": True, "effect_ref": effect_ref},
+        scheduler=lambda _p: {"disposition": "ok", "completed": True, "acknowledged": True},
+    )
+    assert failed["status"] == "failed"
+    return plan, failed
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_turn_validation_failure_retries_cleanly_via_canonical_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wrapped: bool,
+) -> None:
+    _plan, failed = _create_real_failed_replan_turn(tmp_path)
+    packet = replan_packet()
+    packet.pop("goal_ref")
+    stdout_payload = {"turn_execution": failed} if wrapped else failed
+    wake1 = CappedProcessResult(
+        returncode=1, stdout=json.dumps(stdout_payload).encode("utf-8"), failure_kind=None,
+    )
+    args, calls = setup_worker(tmp_path, monkeypatch, packet, wake1)
+    assert worker.run_worker(args) == 1
+    out1 = capsys.readouterr().out
+    assert "replan_outcome_unknown" not in out1
+    state = json.loads(Path(args.state_file).read_text())
+    assert state["replan_attempts"][0]["status"] == "turn_retryable"
+    assert state["replan_attempts"][0]["resume_turn_key"] == failed["resume_turn_key"]
+
+    monkeypatch.setattr(worker, "_run_wake", lambda *a, **kw: calls.append(1) or result(0))
+    assert worker.run_worker(args) == 0
+    assert calls == [1, 1]
+    after = json.loads(Path(args.state_file).read_text())
+    assert after["replan_attempts"][0]["status"] == "returned"
+
+
+@pytest.mark.parametrize("case", ["missing_journal", "other_obligation", "not_validation_phase", "committed_externally"])
+def test_turn_retryable_fail_closed_and_committed_readback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    from loopx.control_plane.turn_driver import LOOPX_TURN_RESULT_SCHEMA_VERSION, run_loopx_turn_once
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from loopx.control_plane.turn_driver.transaction import TRANSACTION_PHASES
+
+    plan, failed = _create_real_failed_replan_turn(tmp_path)
+    packet = replan_packet()
+    packet.pop("goal_ref")
+    wake1 = CappedProcessResult(
+        returncode=1, stdout=json.dumps(failed).encode("utf-8"), failure_kind=None,
+    )
+    args, calls = setup_worker(tmp_path, monkeypatch, packet, wake1)
+    assert worker.run_worker(args) == 1
+    capsys.readouterr()
+
+    journal_file = turn_journal_path(
+        tmp_path / "runtime", goal_id="goal", turn_key=str(failed["resume_turn_key"]),
+    )
+    if case == "missing_journal":
+        journal_file.unlink()
+    elif case == "other_obligation":
+        packet["autonomous_replan_obligation"]["obligation_id"] = "replan-" + "2" * 16
+    elif case == "not_validation_phase":
+        j = json.loads(journal_file.read_text())
+        j["status"] = "in_progress"
+        j["host_attempt_count"] = 1
+        j["completed_phases"] = []
+        j.pop("receipt", None)
+        journal_file.write_text(json.dumps(j))
+    elif case == "committed_externally":
+        ok_res = {
+            "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+            "turn_key": plan["transaction"]["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": list(TRANSACTION_PHASES[:2]),
+            "classification": "replan_ok",
+            "recommended_action": "Next",
+            "next_action": "Next",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Valid.",
+            "summary": "Committed.",
+        }
+        committed = run_loopx_turn_once(
+            plan,
+            retry_failed=True,
+            host_runner=lambda _r: ok_res,
+            project=tmp_path,
+            runtime_root=tmp_path / "runtime",
+            goal_id="goal",
+            timeout_seconds=5,
+            execute=True,
+            task_validator=lambda _p, _r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+            writeback=lambda _r, *, effect_ref: {"ok": True, "appended": True, "effect_ref": effect_ref, "classification": "ok"},
+            spend=lambda *, effect_ref: {"ok": True, "appended": True, "effect_ref": effect_ref},
+            scheduler=lambda _p: {"disposition": "ok", "completed": True, "acknowledged": True},
+        )
+        assert committed["status"] == "committed"
+
+    rc = worker.run_worker(args)
+    out2 = capsys.readouterr().out
+    assert calls == [1]
+    if case == "committed_externally":
+        assert rc == 0 and "status=replan_paused" in out2
+        saved = json.loads(Path(args.state_file).read_text())
+        assert saved["replan_attempts"][0]["status"] == "returned"
+        assert saved["replan_attempts"][0]["recovery"] == "turn_journal_committed"
+    else:
+        assert rc == 2 and "status=replan_outcome_unknown" in out2

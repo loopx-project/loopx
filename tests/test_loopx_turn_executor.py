@@ -4402,3 +4402,86 @@ def test_real_host_duration_is_observed_but_settlement_replay_is_not(
     time.sleep(0.15)
     assert json.loads(local.read_text()) == before
     assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
+
+
+def test_unchanged_path_delta_with_invalid_agent_vision_json_avoids_cascade_error() -> None:
+    plan = _plan()
+    result = {
+        **_host_result(plan),
+        "path_delta_mode": "unchanged",
+        "agent_vision_json": "{not-valid-json",
+        "vision_unchanged_reason": "",
+    }
+    checked = validate_loopx_turn_host_result(plan, result)
+    assert not checked["ok"]
+    joined = " | ".join(checked["errors"])
+    assert "invalid agent_vision_json:" in joined
+    assert "unchanged path_delta_mode requires vision_unchanged_reason" not in joined
+
+
+def test_host_result_contract_retry_injects_stride_review_remediation_and_prompt_guidance(
+    tmp_path: Path,
+) -> None:
+    from loopx.control_plane.turn_driver.codex_cli import _render_prompt
+    from loopx.control_plane.turn_driver.host_candidate import render_prompt
+
+    plan = _plan()
+    seen_remediations: list[str] = []
+    calls = {"host": 0, "writeback": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def host_runner(request: Mapping[str, object]) -> dict[str, object]:
+        calls["host"] += 1
+        seen_remediations.append(str(request.get("retry_remediation") or ""))
+        if calls["host"] == 1:
+            return {
+                **_host_result(plan),
+                "path_delta_mode": "unchanged",
+                "agent_vision_json": "{bad-json",
+                "vision_unchanged_reason": "",
+            }
+        return _host_result(plan)
+
+    common = dict(
+        host_runner=host_runner,
+        project=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id="fixture-goal",
+        timeout_seconds=5,
+        execute=True,
+        task_validator=_passing_validator,
+        writeback=writeback,
+        spend=spend,
+        scheduler=scheduler,
+    )
+    failed = run_loopx_turn_once(plan, **common)
+    assert failed["status"] == "failed"
+    assert failed["validation_stage"] == "host_result_contract"
+    assert "unchanged path_delta_mode requires vision_unchanged_reason" not in failed["reason"]
+
+    recovered = run_loopx_turn_once(plan, retry_failed=True, **common)
+    assert recovered["status"] == "committed", recovered
+    assert calls == {"host": 2, "writeback": 1, "spend": 1, "scheduler": 1}
+    assert "previous_review when stride_control.previous_decision_ref is null" in seen_remediations[1]
+    assert "explore_review when stride_control.explore_basis is null" in seen_remediations[1]
+
+    codex_prompt = _render_prompt(
+        {
+            "schema_version": "loopx_turn_host_request_v0",
+            "turn_key": plan["transaction"]["turn_key"],
+            "turn_envelope": plan["turn_envelope"],
+            "retry_remediation": seen_remediations[1],
+        },
+        checked=None,
+    )
+    assert "omit previous_review when stride_control.previous_decision_ref is null" in codex_prompt
+    assert "Retry remediation:" in codex_prompt
+
+    dsh_prompt = render_prompt({
+        "primary_action": "Replan",
+        "write_scope": ["docs/**"],
+        "workspace_guard": {"allowed": True},
+        "retry_remediation": seen_remediations[1],
+    })
+    assert "omit previous_review when stride_control.previous_decision_ref is null" in dsh_prompt
+    assert "Retry remediation:" in dsh_prompt

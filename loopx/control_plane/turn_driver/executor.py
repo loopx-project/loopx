@@ -423,7 +423,7 @@ def _normalize_host_path_delta(
                 )
             if unchanged_reason:
                 errors.append("fresh agent_vision cannot also declare vision_unchanged_reason")
-        elif not unchanged_reason:
+        elif not agent_vision_json and not unchanged_reason:
             errors.append("unchanged path_delta_mode requires vision_unchanged_reason")
 
     return path_delta_mode, agent_vision

@@ -34,6 +34,35 @@ class TurnRecoveryAssessment:
     error: ValueError | None
 
 
+def host_result_contract_retry_remediation(journal: Mapping[str, Any]) -> str | None:
+    """Build bounded retry guidance when a failed Turn violated host_result_contract."""
+    if journal.get("status") != "failed" or journal.get("validation_stage") != "host_result_contract":
+        return None
+    reason = " ".join(str(journal.get("reason") or "").split())[:300]
+    parts = [
+        f"Previous Turn attempt failed host_result_contract: {reason}."
+        if reason else "Previous Turn attempt failed host_result_contract."
+    ]
+    if any(tok in reason for tok in ("invalid agent_vision_json", "previous_review", "explore_review", "stride_decision")):
+        parts.append(
+            "In agent_vision.stride_decision, omit previous_review when stride_control.previous_decision_ref is null "
+            "(include it with reference_decision_ref and lesson only when non-null), and omit explore_review when "
+            "stride_control.explore_basis is null (include it with revision and reason only when non-null)."
+        )
+    return " ".join(parts)
+
+
+def inject_failed_turn_validation_remediation(
+    request: Mapping[str, Any],
+    journal: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Attach bounded host_result_contract retry guidance onto the retry request."""
+    remediation = host_result_contract_retry_remediation(journal)
+    if not remediation:
+        return dict(request)
+    return {**request, "retry_remediation": remediation}
+
+
 def assess_existing_turn_recovery(
     journal: Mapping[str, Any],
     request: Mapping[str, Any],
@@ -63,6 +92,10 @@ def assess_existing_turn_recovery(
                 journal,
                 session_binding_resolver=session_binding_resolver,
             )
+        )
+    if journal.get("status") == "failed" and retry_failed:
+        resolved_request = inject_failed_turn_validation_remediation(
+            resolved_request, journal,
         )
     inspection = interpret_turn_journal_projection(
         journal,
