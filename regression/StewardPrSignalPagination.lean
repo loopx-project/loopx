@@ -5864,13 +5864,18 @@ theorem antigravity_native_io_canceled_without_terminal_does_not_claim_status
     confirmed key = none ∧ antigravityNativeIoIdleEvidence confirmed key .canceled = (key, .canceled) := by
   simp [antigravityRememberNativeIoTerminal, antigravityRememberCommandTerminal, antigravityNativeIoIdleEvidence]
 
-/- The native step cache keeps the first DONE or ERROR for a planner.
+/- The native step cache keeps the first DONE, ERROR, or CANCELED for a planner.
    The projected state governs idle and the retry fence. Tool declarations
    additionally require an eligible reported state, so a stale running
    reply cannot admit tools after an observed error. -/
+def antigravityRememberPlannerTerminal (confirmed : Option AntigravityNativeCommandStatus)
+    (reported : AntigravityNativeCommandStatus) : Option AntigravityNativeCommandStatus :=
+  if reported = .canceled then confirmed.or (some .canceled)
+  else antigravityRememberCommandTerminal confirmed reported
+
 def antigravityPlannerIdleStatus (confirmed : Option AntigravityNativeCommandStatus)
     (reported : AntigravityNativeCommandStatus) : AntigravityNativeCommandStatus :=
-  antigravityCommandIdleStatus confirmed reported
+  (antigravityRememberPlannerTerminal confirmed reported).getD reported
 
 def antigravityInterruptedPlannerStatus : AntigravityNativeCommandStatus → Bool
   | .canceled | .error => true
@@ -5973,6 +5978,56 @@ theorem antigravity_repeated_stale_planner_tools_preserve_activity_owner
   | nil => rfl
   | cons row rest ih =>
     simpa [List.foldl, antigravity_late_running_after_planner_error_preserves_tool_owner] using ih
+
+/- Preview input uses the reported and retained status. Verified final
+   text is read from the native completion independently of this gate;
+   verified abstracts the existing raw completion and text checks. -/
+def antigravityPlannerAllowsPreview (confirmed : Option AntigravityNativeCommandStatus)
+    (reported : AntigravityNativeCommandStatus) : Bool :=
+  decide (reported ≠ .canceled ∧ confirmed ≠ some .canceled)
+
+def antigravityVerifiedPlannerText (verified : Bool) (nativeAnswer : Option String) : Option String :=
+  if verified then nativeAnswer else none
+
+theorem antigravity_planner_remembers_first_canceled_status :
+    antigravityRememberPlannerTerminal none .canceled = some .canceled := rfl
+
+theorem antigravity_planner_first_cancel_advances_idle_time (old now : Nat) :
+    antigravityPlannerStatusIdleTime old now .running none .canceled false = now := rfl
+
+theorem antigravity_canceled_planner_running_replay_keeps_idle_time (old now : Nat) :
+    let confirmed := antigravityRememberPlannerTerminal none .canceled
+    antigravityPlannerStatusIdleTime old now .canceled confirmed .running false = old := rfl
+
+theorem antigravity_canceled_planner_late_done_does_not_replace_idle_status :
+    let confirmed := antigravityRememberPlannerTerminal none .canceled
+    antigravityPlannerIdleStatus confirmed .done = .canceled := rfl
+
+theorem antigravity_canceled_planner_running_replay_preserves_tool_owner
+    (owner : AntigravityToolActivityOwner) (row : Nat) :
+    let confirmed := antigravityRememberPlannerTerminal none .canceled
+    antigravityObserveAdmittedPlannerTool owner row confirmed .running = (owner, false) := rfl
+
+theorem antigravity_distinct_planner_can_claim_tool_after_canceled_replay (stale fresh : Nat) :
+    let confirmed := antigravityRememberPlannerTerminal none .canceled
+    let prior := antigravityObserveAdmittedPlannerTool .unknown stale confirmed .running
+    antigravityObserveAdmittedPlannerTool prior.1 fresh none .running = (.attached fresh, true) := rfl
+
+theorem antigravity_canceled_planner_replay_cannot_publish_preview :
+    let confirmed := antigravityRememberPlannerTerminal none .canceled
+    antigravityPlannerAllowsPreview confirmed .running = false := rfl
+
+theorem antigravity_reported_cancel_still_blocks_preview_after_confirmed_done :
+    antigravityPlannerAllowsPreview (some .done) .canceled = false := rfl
+
+theorem antigravity_verified_final_text_is_independent_of_canceled_preview (text : String) :
+    let confirmed := antigravityRememberPlannerTerminal none .canceled
+    antigravityPlannerAllowsPreview confirmed .done = false ∧
+      antigravityVerifiedPlannerText true (some text) = some text := by
+  exact ⟨rfl, rfl⟩
+
+theorem antigravity_blocked_preview_cannot_supply_unverified_result (text : String) :
+    antigravityVerifiedPlannerText false (some text) = none := rfl
 
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
@@ -6776,5 +6831,16 @@ theorem antigravity_repeated_stale_planner_tools_preserve_activity_owner
 #print axioms antigravity_stale_planner_rewrite_preserves_code_action_target
 #print axioms antigravity_two_eligible_planners_still_leave_conflicting_id_unresolved
 #print axioms antigravity_repeated_stale_planner_tools_preserve_activity_owner
+
+#print axioms antigravity_planner_remembers_first_canceled_status
+#print axioms antigravity_planner_first_cancel_advances_idle_time
+#print axioms antigravity_canceled_planner_running_replay_keeps_idle_time
+#print axioms antigravity_canceled_planner_late_done_does_not_replace_idle_status
+#print axioms antigravity_canceled_planner_running_replay_preserves_tool_owner
+#print axioms antigravity_distinct_planner_can_claim_tool_after_canceled_replay
+#print axioms antigravity_canceled_planner_replay_cannot_publish_preview
+#print axioms antigravity_reported_cancel_still_blocks_preview_after_confirmed_done
+#print axioms antigravity_verified_final_text_is_independent_of_canceled_preview
+#print axioms antigravity_blocked_preview_cannot_supply_unverified_result
 
 end StewardPrSignalPagination

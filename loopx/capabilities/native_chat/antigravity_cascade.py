@@ -427,9 +427,10 @@ def _observed_native_step_progress(
     for index, step in current_steps:
         step_type = str(step.get("type") or "")
         status = step.get("status")
-        if step_type not in _NATIVE_PROGRESS_STEP_TYPES or status == "CORTEX_STEP_STATUS_CANCELED":
+        canceled = status == "CORTEX_STEP_STATUS_CANCELED"
+        if step_type not in _NATIVE_PROGRESS_STEP_TYPES or (canceled and step_type != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"):
             continue
-        settled = status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
+        settled = canceled or status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
         key = (index, step_type)
         prior = previous.get(key, _NativeStepProgress())
         if prior.terminal_status is not None and not settled:
@@ -805,7 +806,7 @@ def _process_turn_steps(
     answer_stream: _AntigravityAnswerStream,
     observed_native_errors: set[int],
     on_retire_active_turn: Callable[[], None],
-) -> tuple[str, bool]:
+) -> bool:
     """Validate observed steps and emit bounded activity/delta events."""
     if sum(step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, step in current_steps) > 1:
         on_retire_active_turn()
@@ -814,7 +815,6 @@ def _process_turn_steps(
             gate=None,
             error_code="upstream_transport_failure",
         )
-    latest_response_text = ""
     emitted_visible_delta = False
     if event_sink is not None and not read_only_review:
         activity.observe_code_action_ids(current_steps)
@@ -853,32 +853,30 @@ def _process_turn_steps(
                 gate=None,
                 error_code="unsupported_configuration",
             )
+        observed = native_step_progress.get((step_idx, step_type))
+        terminal_status = observed.terminal_status if observed else None
         text = (
             _planner_visible_text(pr)
-            if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and step_status != "CORTEX_STEP_STATUS_CANCELED"
+            if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+            and "CORTEX_STEP_STATUS_CANCELED" not in (step_status, terminal_status)
             else ""
         )
         # Accepted reasoning drives idle timing even when there is no event subscriber.
         if event_sink is not None or step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            observed = native_step_progress.get((step_idx, step_type))
-            raw_phases: object = activity.observe(
-                step_idx, step, terminal_status=observed.terminal_status if observed else None,
-            )
+            raw_phases: object = activity.observe(step_idx, step, terminal_status=terminal_status)
             if event_sink is not None and isinstance(raw_phases, list):
                 for phase in raw_phases:
                     if _is_dict(phase):
                         event_sink("agent.phase", phase)
         if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            if text:
-                latest_response_text = text
-                if _stream_planner_step(
-                    step_idx=step_idx,
-                    step_status=step_status,
-                    text=text,
-                    event_sink=event_sink,
-                    answer_stream=answer_stream,
-                ):
-                    emitted_visible_delta = True
+            if text and _stream_planner_step(
+                step_idx=step_idx,
+                step_status=step_status,
+                text=text,
+                event_sink=event_sink,
+                answer_stream=answer_stream,
+            ):
+                emitted_visible_delta = True
         elif step_type == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
             if (
                 step_status != "CORTEX_STEP_STATUS_CLEARED"
@@ -890,7 +888,7 @@ def _process_turn_steps(
                         "agent.phase",
                         {"method": "native/error", "label": "原生助手记录了调用错误"},
                     )
-    return latest_response_text, emitted_visible_delta
+    return emitted_visible_delta
 
 
 def _verify_idle_terminal(
@@ -901,8 +899,8 @@ def _verify_idle_terminal(
     idle_expired: bool,
     timeout_fn: Callable[[str], None],
     on_retire_active_turn: Callable[[], None],
-) -> bool:
-    """Evaluate terminal idle status, tolerating cleared retries until answer settles."""
+) -> str | None:
+    """Read the verified final response, allowing cleared retries to settle."""
     final = current_steps[-1][1] if current_steps else {}
     final_is_error = final.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
     error_message = _subdict(final, "errorMessage") if final_is_error else {}
@@ -959,7 +957,7 @@ def _verify_idle_terminal(
     ):
         if idle_expired:
             timeout_fn("idle")
-        return False
+        return None
     if read_only_review:
         inputs = [
             step for _, step in current_steps if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
@@ -980,17 +978,18 @@ def _verify_idle_terminal(
                 gate=None,
                 error_code="upstream_transport_failure",
             )
-    if (
-        final.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-        or final.get("status") != "CORTEX_STEP_STATUS_DONE"
-        or planner.get("toolCalls")
-        or not _turn_steps_allow_completion(current_steps, final=final)
-        or not _planner_visible_text(planner).strip()
-        or planner.get("stopReason") != "STOP_REASON_STOP_PATTERN"
-    ):
+    final_text = (
+        _planner_visible_text(planner)
+        if final.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+        and final.get("status") == "CORTEX_STEP_STATUS_DONE"
+        and not planner.get("toolCalls")
+        and _turn_steps_allow_completion(current_steps, final=final)
+        else ""
+    )
+    if not final_text.strip() or planner.get("stopReason") != "STOP_REASON_STOP_PATTERN":
         raise CodexChatAgentError(
             "Antigravity ended without a verified final response; execution may have occurred.",
             gate=None,
             error_code="upstream_transport_failure",
         )
-    return True
+    return final_text

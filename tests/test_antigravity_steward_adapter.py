@@ -2974,6 +2974,9 @@ def test_native_io_idle_counts_first_terminal_and_new_step_kind(
         ("active-status", ("GENERATING", "GENERATING", "RUNNING", "RUNNING", "RUNNING"), False),
         ("first-done", ("RUNNING", "RUNNING", "DONE", "DONE", "DONE"), False),
         ("admitted-answer-after-done", ("DONE",) * 5, False),
+        ("canceled-answer-replay", ("CANCELED", "RUNNING", "CANCELED", "RUNNING", "CANCELED"), True),
+        ("canceled-malformed-replay", ("CANCELED", "RUNNING", "RUNNING", "RUNNING", "RUNNING"), True),
+        ("canceled-then-verified", ("CANCELED", "RUNNING", "RUNNING", "RUNNING", "RUNNING"), False),
     ],
 )
 def test_planner_idle_retains_terminal_status_and_substantive_progress(
@@ -2992,8 +2995,16 @@ def test_planner_idle_retains_terminal_status_and_substantive_progress(
     user = step(0, "USER_INPUT", "DONE")
     history = [user, step(1, "ERROR_MESSAGE", "DONE")] if mode == "retry-fence" else [user]
     frames = []
-    for index, (at, status) in enumerate(zip((1.0, 101.0, 201.0, 301.0, 302.0), statuses, strict=True)):
+    poll_times = (1.0, 51.0, 101.0, 151.0, 201.0) if mode == "canceled-then-verified" else (
+        1.0, 101.0, 201.0, 301.0, 302.0,
+    )
+    final_time = poll_times[-1] + 1.0
+    for index, (at, status) in enumerate(zip(poll_times, statuses, strict=True)):
         planner = {"thinking": "Stable synthetic reasoning."}
+        if mode.startswith("canceled-") and status == "RUNNING":
+            planner["response"] = "Synthetic stale answer.\n\n"
+            if mode == "canceled-malformed-replay":
+                planner["modifiedResponse"] = {"invalid": True}
         if (
             mode == "stale-running-tools-after-error" and status == "RUNNING"
             or mode == "raw-error-tools-after-done" and status == "ERROR"
@@ -3013,13 +3024,13 @@ def test_planner_idle_retains_terminal_status_and_substantive_progress(
     terminal = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
         "response": "Synthetic verified reply", "stopReason": "STOP_REASON_STOP_PATTERN",
     })
-    frames.append({"at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, terminal]})
+    frames.append({"at": final_time, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, terminal]})
     _native_clock(monkeypatch, language_server, frames)
     adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
     events = []
 
     def sink(kind, payload):
-        if language_server["now"] < 303.0:
+        if language_server["now"] < final_time:
             events.append((language_server["now"], kind, payload))
 
     event_sink = None if mode == "bodyless-without-sink" else sink
@@ -3031,8 +3042,10 @@ def test_planner_idle_retains_terminal_status_and_substantive_progress(
     else:
         answer = adapter.start_turn("Synthetic planner status observation", event_sink=event_sink)
         assert answer["message"] == "Synthetic verified reply"
-        assert language_server["now"] == 303.0
+        assert language_server["now"] == final_time
     assert language_server["cancelled"].is_set() == times_out
+    if mode.startswith("canceled-"):
+        assert all(kind != "answer.delta" for _, kind, _ in events)
     if mode == "admitted-answer-after-done":
         assert any(at == 201.0 and kind == "answer.delta" for at, kind, _ in events)
     if mode == "first-done":
@@ -3042,19 +3055,20 @@ def test_planner_idle_retains_terminal_status_and_substantive_progress(
         )
 
 
+@pytest.mark.parametrize("interruption", ["ERROR", "CANCELED"])
 @pytest.mark.parametrize(
     ("mode", "times_out", "starts", "completions"),
     [
         ("stale-running", True, (), ()),
-        ("raw-error", True, (), ()),
+        ("reported-interruption", True, (), ()),
         ("late-done", False, ("agy_call_1_0",), ()),
         ("new-step", False, ("agy_call_2_0",), ()),
         ("new-owner-after-stale-id", False, ("agy_call_2_0",), ("agy_call_2_0",)),
         ("preserve-existing-owner", False, ("agy_call_1_0",), ("agy_call_1_0",)),
     ],
 )
-def test_planner_error_replays_cannot_publish_or_claim_tool_activity(
-    tmp_path, language_server, monkeypatch, mode, times_out, starts, completions,
+def test_interrupted_planner_replays_cannot_publish_or_claim_tool_activity(
+    tmp_path, language_server, monkeypatch, mode, times_out, starts, completions, interruption,
 ):
     from loopx.chat_agent import CodexChatAgentError
 
@@ -3070,19 +3084,19 @@ def test_planner_error_replays_cannot_publish_or_claim_tool_activity(
     user = step(0, "USER_INPUT", "DONE")
     frames = []
     for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
-        status = "ERROR"
+        status = interruption
         calls = []
         if mode == "late-done":
             status = "DONE"
             calls = [shared_call] if index >= 2 else []
         elif mode == "preserve-existing-owner":
-            status = ("GENERATING", "ERROR", "RUNNING", "RUNNING", "RUNNING")[index]
+            status = ("GENERATING", interruption, "RUNNING", "RUNNING", "RUNNING")[index]
             if index == 0:
                 calls = [shared_call]
             elif index >= 2:
                 calls = [{**shared_call, "name": "stale_different_name"}]
-        elif mode in {"stale-running", "raw-error", "new-owner-after-stale-id"} and index:
-            status = "ERROR" if mode == "raw-error" else "RUNNING"
+        elif mode in {"stale-running", "reported-interruption", "new-owner-after-stale-id"} and index:
+            status = interruption if mode == "reported-interruption" else "RUNNING"
             calls = (
                 [shared_call] if mode == "new-owner-after-stale-id"
                 else [{"id": f"synthetic-stale-{index}", "name": "synthetic_tool"}]

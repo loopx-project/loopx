@@ -593,7 +593,6 @@ class AntigravityAdapter:
         answer_stream = _cascade._AntigravityAnswerStream()
         emitted_visible_delta = False
         activity = AntigravityActivity(self.work_dir)
-        latest_response_text = ""
         effective_idle_timeout = (
             self.idle_timeout_sec if idle_timeout_sec is None else idle_timeout_sec
         )
@@ -799,7 +798,7 @@ class AntigravityAdapter:
                     current_steps, observed_total = loaded
                 if current_steps:
                     native_step_progress.update(_cascade._observed_native_step_progress(current_steps, native_step_progress))
-                    text_now, step_emitted = _cascade._process_turn_steps(
+                    step_emitted = _cascade._process_turn_steps(
                         current_steps,
                         runtime_profile=self.runtime_profile,
                         read_only_review=self._read_only_review,
@@ -810,8 +809,6 @@ class AntigravityAdapter:
                         observed_native_errors=observed_native_errors,
                         on_retire_active_turn=self._retire_active_turn,
                     )
-                    if text_now:
-                        latest_response_text = text_now
                     if step_emitted:
                         emitted_visible_delta = True
 
@@ -847,14 +844,15 @@ class AntigravityAdapter:
                 and status == "CASCADE_RUN_STATUS_IDLE"
                 and observed_total == total_steps
             ):
-                if _cascade._verify_idle_terminal(
+                final_response_text = _cascade._verify_idle_terminal(
                     current_steps,
                     full_prompt=full_prompt,
                     read_only_review=self._read_only_review,
                     idle_expired=idle_expired,
                     timeout_fn=timeout,
                     on_retire_active_turn=self._retire_active_turn,
-                ):
+                )
+                if final_response_text is not None:
                     break
             elif idle_expired:
                 timeout("idle")
@@ -871,15 +869,10 @@ class AntigravityAdapter:
                     emitted_visible_delta = True
                     event_sink("answer.delta", {"text": tail})
 
-        if not latest_response_text.strip():
-            raise CodexChatAgentError(
-                "Antigravity cascade finished without a planner response",
-                gate=None, error_code="empty_agent_response",
-            )
         if self._read_only_review:
-            _validate_review_envelope(latest_response_text)
+            _validate_review_envelope(final_response_text)
         parsed = _parse_native_final_response(
-            latest_response_text, work_dir=self.work_dir, team_plan_context=self.team_plan_context,
+            final_response_text, work_dir=self.work_dir, team_plan_context=self.team_plan_context,
         )
         if not isolated_cascade and not self._read_only_review:
             self._recent_history = _rollover_history([
