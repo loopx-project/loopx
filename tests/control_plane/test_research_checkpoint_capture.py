@@ -62,17 +62,16 @@ def _run_cli_inprocess(
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     previous_cwd = Path.cwd()
+    target_cwd = cli.REPO_ROOT if cwd is None else cwd
     try:
-        if cwd is not None:
-            os.chdir(cwd)
+        os.chdir(target_cwd)
         with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
             try:
                 code = int(loopx_cli_main(argv))
             except SystemExit as exc:
                 code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
     finally:
-        if cwd is not None:
-            os.chdir(previous_cwd)
+        os.chdir(previous_cwd)
     raw = stdout_buf.getvalue().strip()
     assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
     return code, json.loads(raw)
