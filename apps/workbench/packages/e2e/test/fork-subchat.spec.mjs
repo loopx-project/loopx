@@ -165,6 +165,9 @@ test('reply-footer fork icon does Codex 1-click native fork and nests under pare
   assert.equal(await page.locator('.fork-subchat-dialog').count(), 0);
   await page.locator('.topbar-title', { hasText: '两轮对话（分叉）' }).waitFor({ timeout: 10_000 });
   await page.getByText('hi there 第一轮问题').waitFor({ timeout: 5_000 });
+  const topicToggle = page.locator('.sidebar-inner .handover-group', { hasText: '两轮对话' }).locator('.handover-toggle').first();
+  await topicToggle.locator('.stack-line .stack-chip').first().waitFor({ timeout: 5_000 });
+  assert.equal(await topicToggle.getByText(/并行/).count(), 0, 'drawer toggle uses Coding Agent icon stack instead of text label');
   await page.locator('.sidebar-inner .handover-member .fork-kind-ico[aria-label="原生分叉"]').first().waitFor({ timeout: 5_000 });
 
   const shotDir = process.env.LOOCHAT_FORK_SHOTS;
@@ -176,6 +179,25 @@ test('reply-footer fork icon does Codex 1-click native fork and nests under pare
     await page.waitForTimeout(200);
     await page.screenshot({ path: `${shotDir}/desktop-drawer-dark.png`, animations: 'disabled' });
     await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+
+    const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    try {
+      const pPage = await phoneCtx.newPage();
+      await openUi(pPage, daemon);
+      await pPage.locator('.topbar button').first().click();
+      const pToggle = pPage.locator('.sidebar-inner .handover-group', { hasText: '两轮对话' }).locator('.handover-toggle').first();
+      await pToggle.locator('.stack-line .stack-chip').first().waitFor({ timeout: 5_000 });
+      if ((await pToggle.getAttribute('aria-expanded')) !== 'true') await pToggle.click();
+      await pPage.locator('.sidebar-inner .handover-member .fork-kind-ico[aria-label="原生分叉"]').first().waitFor({ timeout: 5_000 });
+      assert.equal(await pPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, 'no horizontal overflow on expanded phone drawer');
+      await pPage.waitForTimeout(200);
+      await pPage.screenshot({ path: `${shotDir}/phone-drawer-light.png`, animations: 'disabled' });
+      await pPage.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+      await pPage.waitForTimeout(200);
+      await pPage.screenshot({ path: `${shotDir}/phone-drawer-dark.png`, animations: 'disabled' });
+    } finally {
+      await phoneCtx.close();
+    }
   }
 
   const forked = (await (await api(daemon, '/api/threads')).json()).find((t) => t.title === '两轮对话（分叉）');
