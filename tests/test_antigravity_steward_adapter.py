@@ -2585,6 +2585,75 @@ def test_antigravity_canceled_planner_answers_preserve_idle_deadline(
     assert bool(preview) == (mode == "active-answer-after-errors")
 
 
+@pytest.mark.parametrize(
+    "case", ["canceled-output", "canceled-exit", "active-output", "status-transition", "partial-replay"],
+)
+def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_path, language_server, monkeypatch, case):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    frames = []
+    times = (1.0, 101.0, 201.0, 301.0, 501.0, 502.0) if case == "partial-replay" else (
+        1.0, 101.0, 201.0, 301.0, 302.0)
+    prior = {"combinedOutput": "Synthetic pre-cancel output.", "exitCode": 0}
+    late = {"combinedOutput": "Synthetic canceled update.", "exitCode": 4}
+    for index, at in enumerate(times):
+        status = "CANCELED"
+        values = {}
+        if case == "canceled-output":
+            values = {"combinedOutput": f"Synthetic stale output {index}."}
+        elif case == "canceled-exit":
+            values = {"exitCode": index}
+        elif case == "active-output":
+            status = "RUNNING"
+            values = {"combinedOutput": f"Synthetic active output {index}."}
+        elif case == "status-transition":
+            status = "RUNNING" if index < 2 else "CANCELED"
+            values = prior if index < 2 else late
+        else:
+            status = "CANCELED" if at == 101.0 else "RUNNING"
+            values = late if at == 101.0 else {} if at == 201.0 else prior
+        command = step(1, "RUN_COMMAND", status,
+                       runCommand={"commandLine": "synthetic-tool", **values})
+        frames.append({"at":at, "status":"CASCADE_RUN_STATUS_RUNNING", "steps":[user,command]})
+
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at":times[-1]+1, "status":"CASCADE_RUN_STATUS_IDLE", "steps":[user,final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    canceled_update = case in {"canceled-output","canceled-exit"}
+    should_expire = canceled_update or case == "partial-replay"
+    command_events = []
+
+    def sink(kind, payload):
+        if kind == "agent.phase" and payload.get("step", {}).get("kind") == "command":
+            command_events.append(payload["step"]["state"])
+
+    if should_expire:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic cancellation progress observation", event_sink=sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == times[-1]
+    else:
+        answer = adapter.start_turn("Synthetic cancellation progress observation", event_sink=sink)
+        assert answer["message"] == "Synthetic completed reply"
+        assert language_server["now"] == times[-1] + 1
+    if canceled_update:
+        assert not command_events
+    if case == "status-transition":
+        assert command_events == ["running","completed"]
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:

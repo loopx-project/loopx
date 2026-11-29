@@ -405,7 +405,11 @@ def _observed_command_progress(
     observations: dict[int, tuple[str | None, int | None]] = {}
     for index, step in current_steps:
         command = step.get("runCommand")
-        if step.get("type") != "CORTEX_STEP_TYPE_RUN_COMMAND" or not _is_dict(command):
+        if (
+            step.get("type") != "CORTEX_STEP_TYPE_RUN_COMMAND"
+            or step.get("status") == "CORTEX_STEP_STATUS_CANCELED"
+            or not _is_dict(command)
+        ):
             continue
         output, exit_code = previous.get(index, (None, None))
         reported_output, reported_exit_code = command.get("combinedOutput"), command.get("exitCode")

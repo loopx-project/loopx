@@ -5297,6 +5297,68 @@ theorem antigravity_normal_io_done_ends_observed_row (published done : Antigravi
 theorem antigravity_normal_io_error_reports_failed_row (published failed : AntigravityNativeIoRow) :
     antigravityNativeIoActivityStep (.running published) (.failed failed) = (.terminal, [.failed failed]) := rfl
 
+/- This cache stores the last accepted typed fields for one command step.
+   Cancellation blocks writes, while independently observed status changes
+   remain eligible to advance time. -/
+def antigravityObserveCommandCache (previous : Option String × Option Int) (canceled : Bool)
+    (output : AntigravityCommandOutput) (exitCode : AntigravityExitCode) : Option String × Option Int :=
+  if canceled then previous else
+    (antigravityObserveCommandOutput previous.1 output, antigravityObserveExitCode previous.2 exitCode)
+
+def antigravityCommandCacheProgressTime (old now : Nat) (otherProgress : Bool)
+    (previous current : Option String × Option Int) : Nat :=
+  if otherProgress || previous != current then now else old
+
+theorem antigravity_canceled_command_cache_preserves_previous
+    (previous : Option String × Option Int) (output : AntigravityCommandOutput) (exitCode : AntigravityExitCode) :
+    antigravityObserveCommandCache previous true output exitCode = previous := rfl
+
+theorem antigravity_canceled_command_without_observation_keeps_empty_cache (output : String) (exitCode : Int) :
+    antigravityObserveCommandCache (none, none) true (.text output) (.integer exitCode) = (none, none) := rfl
+
+theorem antigravity_canceled_command_fields_do_not_extend_idle_time
+    (old now : Nat) (previous : Option String × Option Int)
+    (output : AntigravityCommandOutput) (exitCode : AntigravityExitCode) :
+    antigravityCommandCacheProgressTime old now false previous
+      (antigravityObserveCommandCache previous true output exitCode) = old := by
+  simp [antigravityCommandCacheProgressTime, antigravityObserveCommandCache]
+
+theorem antigravity_real_status_progress_advances_time_with_canceled_command
+    (old now : Nat) (previous : Option String × Option Int)
+    (output : AntigravityCommandOutput) (exitCode : AntigravityExitCode) :
+    antigravityCommandCacheProgressTime old now true previous
+      (antigravityObserveCommandCache previous true output exitCode) = now := rfl
+
+theorem antigravity_active_command_output_still_extends_time
+    (old now : Nat) (previousCode : Option Int) (text : String) (nonempty : text.isEmpty = false) :
+    antigravityCommandCacheProgressTime old now false (none, previousCode)
+      (antigravityObserveCommandCache (none, previousCode) false (.text text) .absent) = now := by
+  simp [antigravityCommandCacheProgressTime, antigravityObserveCommandCache,
+    antigravityObserveCommandOutput, antigravityObserveExitCode, nonempty]
+
+theorem antigravity_active_command_exit_code_still_extends_time
+    (old now : Nat) (previousOutput : Option String) (code : Int) :
+    antigravityCommandCacheProgressTime old now false (previousOutput, none)
+      (antigravityObserveCommandCache (previousOutput, none) false .absent (.integer code)) = now := by
+  simp [antigravityCommandCacheProgressTime, antigravityObserveCommandCache,
+    antigravityObserveCommandOutput, antigravityObserveExitCode]
+
+theorem antigravity_partial_replay_preserves_accepted_command_cache
+    (previous : Option String × Option Int) (lateOutput : AntigravityCommandOutput) (lateExit : AntigravityExitCode) :
+    antigravityObserveCommandCache (antigravityObserveCommandCache previous true lateOutput lateExit)
+      false .absent .absent = previous := rfl
+
+theorem antigravity_replayed_command_fields_keep_deadline_after_cancellation
+    (old now : Nat) (text : String) (code : Int) (nonempty : text.isEmpty = false)
+    (lateOutput : AntigravityCommandOutput) (lateExit : AntigravityExitCode) :
+    let previous := (some text, some code)
+    let replayed := antigravityObserveCommandCache (antigravityObserveCommandCache previous true lateOutput lateExit)
+      false .absent .absent
+    antigravityCommandCacheProgressTime old now false replayed
+      (antigravityObserveCommandCache replayed false (.text text) (.integer code)) = old := by
+  simp [antigravityCommandCacheProgressTime, antigravityObserveCommandCache,
+    antigravityObserveCommandOutput, antigravityObserveExitCode, nonempty]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -6007,5 +6069,14 @@ theorem antigravity_normal_io_error_reports_failed_row (published failed : Antig
 #print axioms antigravity_done_replay_cannot_replace_canceled_io
 #print axioms antigravity_normal_io_done_ends_observed_row
 #print axioms antigravity_normal_io_error_reports_failed_row
+
+#print axioms antigravity_canceled_command_cache_preserves_previous
+#print axioms antigravity_canceled_command_without_observation_keeps_empty_cache
+#print axioms antigravity_canceled_command_fields_do_not_extend_idle_time
+#print axioms antigravity_real_status_progress_advances_time_with_canceled_command
+#print axioms antigravity_active_command_output_still_extends_time
+#print axioms antigravity_active_command_exit_code_still_extends_time
+#print axioms antigravity_partial_replay_preserves_accepted_command_cache
+#print axioms antigravity_replayed_command_fields_keep_deadline_after_cancellation
 
 end StewardPrSignalPagination
