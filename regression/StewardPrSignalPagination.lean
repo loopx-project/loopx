@@ -5927,6 +5927,53 @@ theorem antigravity_planner_independent_answer_progress_still_advances_idle_time
     (confirmed : Option AntigravityNativeCommandStatus) :
     antigravityPlannerStatusIdleTime old now previous confirmed reported true = now := rfl
 
+/- Activity and idle checks share planner admission. A false result
+   reaches neither the row allocator nor the exact-ID owner registry.
+   The owner is for one exact ID, and row numbers abstract the complete
+   activity identities across native steps. -/
+def antigravityObserveAdmittedPlannerTool (owner : AntigravityToolActivityOwner) (row : Nat)
+    (confirmed : Option AntigravityNativeCommandStatus) (reported : AntigravityNativeCommandStatus) :
+      AntigravityToolActivityOwner × Bool :=
+  antigravityObserveToolActivity owner row (!antigravityPlannerAdmitsNewTool confirmed reported)
+
+theorem antigravity_late_running_after_planner_error_preserves_tool_owner
+    (owner : AntigravityToolActivityOwner) (row : Nat) :
+    antigravityObserveAdmittedPlannerTool owner row (some .error) .running = (owner, false) := rfl
+
+theorem antigravity_reported_planner_error_cannot_publish_tool_after_done
+    (owner : AntigravityToolActivityOwner) (row : Nat) :
+    antigravityObserveAdmittedPlannerTool owner row (some .done) .error = (owner, false) := rfl
+
+theorem antigravity_reported_planner_cancel_cannot_publish_tool_after_done
+    (owner : AntigravityToolActivityOwner) (row : Nat) :
+    antigravityObserveAdmittedPlannerTool owner row (some .done) .canceled = (owner, false) := rfl
+
+theorem antigravity_late_done_planner_can_register_tool_activity (row : Nat) :
+    antigravityObserveAdmittedPlannerTool .unknown row (some .done) .done = (.attached row, true) := rfl
+
+theorem antigravity_stale_planner_tool_does_not_claim_id_before_new_planner (stale fresh : Nat) :
+    let prior := antigravityObserveAdmittedPlannerTool .unknown stale (some .error) .running
+    antigravityObserveAdmittedPlannerTool prior.1 fresh none .running = (.attached fresh, true) := rfl
+
+theorem antigravity_stale_planner_rewrite_preserves_code_action_target (published stale action fallback : Nat) :
+    let owner := (antigravityObserveAdmittedPlannerTool (.attached published) stale (some .error) .running).1
+    antigravityPickCodeActionRow none (.unique action) owner fallback = published := rfl
+
+theorem antigravity_two_eligible_planners_still_leave_conflicting_id_unresolved
+    (published conflicting : Nat) (distinct : published ≠ conflicting) :
+    antigravityResolveToolOwner
+      (antigravityObserveAdmittedPlannerTool (.attached published) conflicting none .running).1 = none :=
+  antigravity_ambiguous_active_tool_results_retain_standalone_fallback published conflicting distinct
+
+theorem antigravity_repeated_stale_planner_tools_preserve_activity_owner
+    (owner : AntigravityToolActivityOwner) (rows : List Nat) :
+    rows.foldl (fun current row => (antigravityObserveAdmittedPlannerTool current row (some .error) .running).1)
+      owner = owner := by
+  induction rows with
+  | nil => rfl
+  | cons row rest ih =>
+    simpa [List.foldl, antigravity_late_running_after_planner_error_preserves_tool_owner] using ih
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -6720,5 +6767,14 @@ theorem antigravity_planner_independent_answer_progress_still_advances_idle_time
 #print axioms antigravity_planner_late_done_tool_remains_admissible
 #print axioms antigravity_planner_done_tool_survives_conflicting_error_snapshot
 #print axioms antigravity_planner_independent_answer_progress_still_advances_idle_time
+
+#print axioms antigravity_late_running_after_planner_error_preserves_tool_owner
+#print axioms antigravity_reported_planner_error_cannot_publish_tool_after_done
+#print axioms antigravity_reported_planner_cancel_cannot_publish_tool_after_done
+#print axioms antigravity_late_done_planner_can_register_tool_activity
+#print axioms antigravity_stale_planner_tool_does_not_claim_id_before_new_planner
+#print axioms antigravity_stale_planner_rewrite_preserves_code_action_target
+#print axioms antigravity_two_eligible_planners_still_leave_conflicting_id_unresolved
+#print axioms antigravity_repeated_stale_planner_tools_preserve_activity_owner
 
 end StewardPrSignalPagination

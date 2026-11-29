@@ -26,6 +26,7 @@ from .antigravity_contracts import (
     JsonDict,
     JsonMap,
     JsonSeq,
+    planner_tool_declarations_allowed,
 )
 from .antigravity_discovery import (
     DiscoverFn,
@@ -389,10 +390,10 @@ def _planned_tool_call_steps(
     call_steps: dict[str, int] = {}
     for index, step in current_steps:
         step_type = step.get("type")
-        if step_type != "CORTEX_STEP_TYPE_PLANNER_RESPONSE" or step.get("status") in INTERRUPTED_PLANNER_STATUSES:
+        if step_type != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             continue
         observed = native_step_progress.get((index, step_type))
-        if observed is not None and observed.terminal_status in INTERRUPTED_PLANNER_STATUSES:
+        if not planner_tool_declarations_allowed(step.get("status"), observed.terminal_status if observed else None):
             continue
         planner = step.get("plannerResponse")
         calls = planner.get("toolCalls") if _is_dict(planner) else None
@@ -800,6 +801,7 @@ def _process_turn_steps(
     read_only_review: bool,
     event_sink: EventSink | None,
     activity: AntigravityActivity,
+    native_step_progress: Mapping[tuple[int, str], _NativeStepProgress],
     answer_stream: _AntigravityAnswerStream,
     observed_native_errors: set[int],
     on_retire_active_turn: Callable[[], None],
@@ -858,7 +860,10 @@ def _process_turn_steps(
         )
         # Accepted reasoning drives idle timing even when there is no event subscriber.
         if event_sink is not None or step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            raw_phases: object = activity.observe(step_idx, step)
+            observed = native_step_progress.get((step_idx, step_type))
+            raw_phases: object = activity.observe(
+                step_idx, step, terminal_status=observed.terminal_status if observed else None,
+            )
             if event_sink is not None and isinstance(raw_phases, list):
                 for phase in raw_phases:
                     if _is_dict(phase):

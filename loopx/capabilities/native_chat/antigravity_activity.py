@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from ...presentation.codex_activity import CodexActivitySteps
-from .antigravity_contracts import INTERRUPTED_PLANNER_STATUSES
+from .antigravity_contracts import INTERRUPTED_PLANNER_STATUSES, planner_tool_declarations_allowed
 
 _BOILERPLATE_THINKING_PREFIXES = (
     "i'm thinking through how to approach this.",
@@ -75,7 +75,9 @@ class AntigravityActivity:
         if self.code_action_indices.setdefault(call_id, index) != index:
             self.code_action_indices[call_id] = None
 
-    def observe(self, index: int, native: dict[str, Any]) -> list[dict[str, Any]]:
+    def observe(
+        self, index: int, native: dict[str, Any], *, terminal_status: str | None = None,
+    ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
 
         def emit(method: str, step: dict[str, Any] | None) -> None:
@@ -144,6 +146,8 @@ class AntigravityActivity:
                     )
                 if status == "CORTEX_STEP_STATUS_DONE":
                     finish(item)
+            if not planner_tool_declarations_allowed(status, terminal_status):
+                return events
             calls = planner.get("toolCalls")
             if not isinstance(calls, list):
                 return events

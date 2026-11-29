@@ -798,12 +798,14 @@ class AntigravityAdapter:
                     incomplete_running_polls = 0
                     current_steps, observed_total = loaded
                 if current_steps:
+                    native_step_progress.update(_cascade._observed_native_step_progress(current_steps, native_step_progress))
                     text_now, step_emitted = _cascade._process_turn_steps(
                         current_steps,
                         runtime_profile=self.runtime_profile,
                         read_only_review=self._read_only_review,
                         event_sink=event_sink,
                         activity=activity,
+                        native_step_progress=native_step_progress,
                         answer_stream=answer_stream,
                         observed_native_errors=observed_native_errors,
                         on_retire_active_turn=self._retire_active_turn,
@@ -813,7 +815,6 @@ class AntigravityAdapter:
                     if step_emitted:
                         emitted_visible_delta = True
 
-            native_step_progress.update(_cascade._observed_native_step_progress(current_steps, native_step_progress))
             previous_tool_count = len(tool_call_steps)
             # A repeated declaration must not reopen the error fence at a later step.
             for call_id, index in _cascade._planned_tool_call_steps(current_steps, native_step_progress).items():

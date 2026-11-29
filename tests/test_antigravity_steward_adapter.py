@@ -3042,6 +3042,91 @@ def test_planner_idle_retains_terminal_status_and_substantive_progress(
         )
 
 
+@pytest.mark.parametrize(
+    ("mode", "times_out", "starts", "completions"),
+    [
+        ("stale-running", True, (), ()),
+        ("raw-error", True, (), ()),
+        ("late-done", False, ("agy_call_1_0",), ()),
+        ("new-step", False, ("agy_call_2_0",), ()),
+        ("new-owner-after-stale-id", False, ("agy_call_2_0",), ("agy_call_2_0",)),
+        ("preserve-existing-owner", False, ("agy_call_1_0",), ("agy_call_1_0",)),
+    ],
+)
+def test_planner_error_replays_cannot_publish_or_claim_tool_activity(
+    tmp_path, language_server, monkeypatch, mode, times_out, starts, completions,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    shared_call = {"id": "synthetic-shared", "name": "synthetic_tool"}
+    user = step(0, "USER_INPUT", "DONE")
+    frames = []
+    for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
+        status = "ERROR"
+        calls = []
+        if mode == "late-done":
+            status = "DONE"
+            calls = [shared_call] if index >= 2 else []
+        elif mode == "preserve-existing-owner":
+            status = ("GENERATING", "ERROR", "RUNNING", "RUNNING", "RUNNING")[index]
+            if index == 0:
+                calls = [shared_call]
+            elif index >= 2:
+                calls = [{**shared_call, "name": "stale_different_name"}]
+        elif mode in {"stale-running", "raw-error", "new-owner-after-stale-id"} and index:
+            status = "ERROR" if mode == "raw-error" else "RUNNING"
+            calls = (
+                [shared_call] if mode == "new-owner-after-stale-id"
+                else [{"id": f"synthetic-stale-{index}", "name": "synthetic_tool"}]
+            )
+
+        first = step(1, "PLANNER_RESPONSE", status, plannerResponse={"toolCalls": calls})
+        steps = [user, first]
+        if mode in {"new-step", "new-owner-after-stale-id"} and index >= 2:
+            steps.append(step(2, "PLANNER_RESPONSE", "RUNNING", plannerResponse={"toolCalls": [shared_call]}))
+        if mode in {"new-owner-after-stale-id", "preserve-existing-owner"} and index >= 3:
+            action = step(len(steps), "CODE_ACTION", "DONE", codeAction={})
+            action["metadata"]["toolCall"] = {"id": shared_call["id"]}
+            steps.append(action)
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": steps})
+
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic verified reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    tool_events = []
+
+    def sink(kind, payload):
+        activity = payload.get("step", {})
+        if kind == "agent.phase" and activity.get("kind") == "tool":
+            tool_events.append((payload["method"], activity["id"], activity["state"]))
+
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic planner tool activity", event_sink=sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        reply = adapter.start_turn("Synthetic planner tool activity", event_sink=sink)
+        assert reply["message"] == "Synthetic verified reply"
+        assert language_server["now"] == 303.0
+    assert language_server["cancelled"].is_set() == times_out
+    assert tool_events == [
+        *(("item/started", item_id, "running") for item_id in starts),
+        *(("item/completed", item_id, "completed") for item_id in completions),
+    ]
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:
