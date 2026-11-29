@@ -376,3 +376,242 @@ print(json.dumps({{'type':'turn.completed'}}),flush=True)
     else:
         assert receipt["ok"] and receipt["return_code"] == 0
         assert "host_failure" not in receipt
+
+
+
+def _turn_phase_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    work_seconds: float,
+    independent: float | None = None,
+    cli_payload: dict[str, object],
+    cli_advance_clock_seconds: float = 0.0,
+) -> tuple[dict[str, str], list[float]]:
+    skills = tmp_path / "skills"
+    skills.mkdir(exist_ok=True)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(exist_ok=True)
+    wake_logs = tmp_path / "wakes"
+    wake_logs.mkdir(exist_ok=True)
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    task_doc = tmp_path / "task.md"
+    task_doc.write_text("synthetic turn work\n", encoding="utf-8")
+    clock = [1000.0]
+    monotonic_clock = [500.0]
+    monkeypatch.setattr(
+        worker,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock[0],
+            time_ns=time.time_ns,
+            monotonic=lambda: monotonic_clock[0],
+        ),
+    )
+    cli = tmp_path / "turn-loopx-cli"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"print(json.dumps({cli_payload!r}))\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+    if cli_advance_clock_seconds:
+        original = worker.native_child_process
+
+        @contextmanager
+        def advancing(*args, **kwargs):
+            with original(*args, **kwargs) as process:
+                clock[0] += cli_advance_clock_seconds
+                monotonic_clock[0] += cli_advance_clock_seconds
+                yield process
+
+        monkeypatch.setattr(worker, "native_child_process", advancing)
+
+    env = worker_env(project)
+    env.update(
+        LOOPX_EXECUTION_MODE="turn",
+        LOOPX_ITERATION_CONTEXT="resume",
+        LOOPX_TASK_ENTRY="loopx-planned",
+        LOOPX_TASK_STAGE="execute",
+        LOOPX_CONTEXT_DELIVERY="off",
+        LOOPX_SHARED_SKILLS=str(skills),
+        LOOPX_RUNTIME_ROOT=str(runtime),
+        LOOPX_REGISTRY=str(tmp_path / "registry.json"),
+        LOOPX_GOAL_ID="goal-turn-budget",
+        LOOPX_AGENT_ID="agent-turn-budget",
+        LOOPX_TASK_DOC=str(task_doc),
+        LOOPX_WAKE_LOG_DIR=str(wake_logs),
+        LOOPX_CLI=str(cli),
+        LOOPX_VALIDATION_COMMAND_JSON=json.dumps(["python", "validator.py"]),
+        LOOPX_PHASE_DEADLINE_EPOCH=str(1000.0 + 160.0 + work_seconds),
+    )
+    env.pop("LOOPX_CODEX_TURN_TIMEOUT_SEC", None)
+    if independent is not None:
+        env["LOOPX_CODEX_TURN_TIMEOUT_SEC"] = str(independent)
+    return env, clock
+
+
+@pytest.mark.parametrize(
+    "cli_payload",
+    [
+        {"ok": False, "result_kind": "host_failure", "reason": "codex_cli_timeout"},
+        {
+            "ok": False,
+            "result_kind": "host_failure",
+            "reason": "other_reason",
+            "host_failure": {"kind": "timeout"},
+        },
+    ],
+    ids=["codex_cli_timeout", "host_failure_kind_timeout"],
+)
+def test_turn_phase_selected_timeout_sets_budget_exhausted_and_exits_75(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_payload: dict[str, object]
+):
+    env, _clock = _turn_phase_env(
+        tmp_path, monkeypatch, work_seconds=30.0, cli_payload=cli_payload
+    )
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    rc = worker.main()
+    assert rc == 75
+    receipt = _receipt(env)
+    assert receipt["ok"] is False
+    assert receipt["budget_exhausted"] is True
+
+
+def test_turn_phase_stop_unconfirmed_at_deadline_exits_75_and_scheduler_replan_stops_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from tests import test_external_scheduler_worker as scheduler_fixture
+
+    scheduler = scheduler_fixture.worker
+    payload = {
+        "ok": False,
+        "result_kind": "host_failure",
+        "reason": "codex_cli_stop_unconfirmed",
+        "quota_slot_spend_count": 0,
+    }
+    env, _clock = _turn_phase_env(
+        tmp_path,
+        monkeypatch,
+        work_seconds=30.0,
+        cli_payload=payload,
+    )
+    repo_root = str(Path(__file__).resolve().parents[2])
+    entry = tmp_path / "turn_phase_worker.py"
+    entry.write_text(
+        "import os, sys, time\n"
+        f"sys.path.insert(0, {repo_root!r})\n"
+        "from contextlib import contextmanager\n"
+        "from types import SimpleNamespace\n"
+        "from benchmark.runtime import worker\n"
+        f"deadline = float({env['LOOPX_PHASE_DEADLINE_EPOCH']!r})\n"
+        "clock = [deadline - 190.0]\n"
+        "worker.time = SimpleNamespace(time=lambda: clock[0], time_ns=time.time_ns, monotonic=time.monotonic)\n"
+        "orig = worker.native_child_process\n"
+        "@contextmanager\n"
+        "def advancing(*a, **kw):\n"
+        "    with orig(*a, **kw) as proc:\n"
+        "        yield proc\n"
+        "        clock[0] += 29.5\n"
+        "worker.native_child_process = advancing\n"
+        "raise SystemExit(worker.main())\n",
+        encoding="utf-8",
+    )
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    args, _ = scheduler_fixture._guarded_host(tmp_path / "scheduler")
+    args.goal_id = env["LOOPX_GOAL_ID"]
+    args.agent_id = env["LOOPX_AGENT_ID"]
+    args.wake_cmd = shlex.join([sys.executable, str(entry)])
+    args.wake_stop_exit_code = 75
+    args.wake_timeout_seconds = None
+    args.once = True
+    replan_hint = scheduler_fixture._hint_payload(should_run=True) | {
+        "goal_ref": {"goal_id": env["LOOPX_GOAL_ID"], "goal_instance_id": "ginst_" + "a" * 32},
+        "agent_identity": {"agent_id": env["LOOPX_AGENT_ID"]},
+        "effective_action": "autonomous_replan_required",
+        "autonomous_replan_obligation": {
+            "schema_version": "autonomous_replan_obligation_v0",
+            "required": True,
+            "agent_id": env["LOOPX_AGENT_ID"],
+            "obligation_id": "replan-" + "1" * 16,
+        },
+        "runtime_root": env["LOOPX_RUNTIME_ROOT"],
+    }
+    observed_statuses: list[str] = []
+    monkeypatch.setattr(scheduler, "run_quota_should_run", lambda *a, **kw: replan_hint)
+    monkeypatch.setattr(
+        scheduler,
+        "_observe_worker_replan",
+        lambda _p, _a, _att, status: observed_statuses.append(status) if status else None,
+    )
+    assert scheduler.run_worker(args) == 0
+    assert observed_statuses == []
+    receipt = _receipt(env)
+    assert receipt["budget_exhausted"] is True
+    assert receipt["ok"] is False
+    out = capsys.readouterr().out
+    assert "status=wake_requested_stop wake_rc=75" in out
+    assert "replan_outcome_unknown" not in out
+
+
+def test_turn_independent_earlier_timeout_does_not_set_budget_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env, _clock = _turn_phase_env(
+        tmp_path,
+        monkeypatch,
+        work_seconds=300.0,
+        independent=10.0,
+        cli_payload={"ok": False, "result_kind": "host_failure", "reason": "codex_cli_timeout"},
+        cli_advance_clock_seconds=10.0,
+    )
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    rc = worker.main()
+    assert rc == 1
+    receipt = _receipt(env)
+    assert not receipt.get("budget_exhausted")
+
+
+@pytest.mark.parametrize(
+    "cli_payload",
+    [
+        {
+            "ok": False,
+            "result_kind": "host_failure",
+            "reason": "auth_failed",
+            "host_failure": {"kind": "auth_failed"},
+        },
+        {
+            "ok": False,
+            "result_kind": "host_failure",
+            "reason": "codex_cli_stop_unconfirmed",
+            "quota_slot_spend_count": 0,
+        },
+        {
+            "ok": False,
+            "result_kind": "validation_failed",
+            "reason": "validation_failed",
+            "resume_turn_key": "sha256:" + "c" * 64,
+        },
+    ],
+    ids=["auth_failed", "early_stop_unconfirmed", "validation_failed"],
+)
+def test_turn_early_non_budget_failures_exit_1_without_budget_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_payload: dict[str, object]
+):
+    env, _clock = _turn_phase_env(
+        tmp_path,
+        monkeypatch,
+        work_seconds=100.0,
+        cli_payload=cli_payload,
+        cli_advance_clock_seconds=0.5,
+    )
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    rc = worker.main()
+    assert rc == 1
+    receipt = _receipt(env)
+    assert not receipt.get("budget_exhausted")

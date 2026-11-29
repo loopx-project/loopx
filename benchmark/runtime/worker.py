@@ -669,6 +669,9 @@ def run_once(env: dict[str, str]) -> dict:
             phase_deadline_epoch=env.get("LOOPX_PHASE_DEADLINE_EPOCH"))
     session_wake = None
     phase_work_deadline = None
+    phase_selected_turn_timeout = False
+    turn_timeout_budget: float | None = None
+    turn_work_deadline: float | None = None
     official_worker_deadline = (
         time.time() + execution.timeout_seconds
         if execution.official_stop_hook and execution.timeout_seconds is not None
@@ -697,6 +700,15 @@ def run_once(env: dict[str, str]) -> dict:
                 return receipt
             if execution.mode == "heartbeat" or execution.official_stop_hook:
                 phase_work_deadline = phase_deadline - reserve
+            elif execution.mode == "turn" and math.isfinite(phase_deadline):
+                phase_work_deadline = phase_deadline
+                turn_work_budget = remaining - reserve
+                turn_work_deadline = phase_deadline - reserve
+                phase_selected_turn_timeout = (
+                    execution.timeout_seconds is None
+                    or turn_work_budget <= execution.timeout_seconds
+                )
+                turn_timeout_budget = turn_work_budget if phase_selected_turn_timeout else None
             execution = replace(
                 execution, timeout_seconds=(remaining - reserve if execution.timeout_seconds is None
                                              else min(execution.timeout_seconds, remaining - reserve))
@@ -920,6 +932,27 @@ def run_once(env: dict[str, str]) -> dict:
                         from loopx.control_plane.runtime.document_io import atomic_write_private_json
 
                         atomic_write_private_json(pending_path, pending)
+                    if not receipt["ok"] and phase_selected_turn_timeout:
+                        host_failure = (
+                            result.get("host_failure")
+                            if isinstance(result.get("host_failure"), Mapping)
+                            else {}
+                        )
+                        reason = result.get("reason")
+                        if result.get("result_kind") == "host_failure" and (
+                            reason == "codex_cli_timeout"
+                            or host_failure.get("kind") == "timeout"
+                            or (
+                                reason == "codex_cli_stop_unconfirmed"
+                                and turn_timeout_budget is not None
+                                and turn_work_deadline is not None
+                                and (
+                                    time.time() >= turn_work_deadline - 1.0
+                                    or work_wall_seconds >= max(0.0, turn_timeout_budget - 1.0)
+                                )
+                            )
+                        ):
+                            receipt["budget_exhausted"] = True
     except subprocess.TimeoutExpired:
         receipt["ok"] = False
         receipt["timed_out"] = True
