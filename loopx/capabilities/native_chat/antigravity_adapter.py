@@ -820,7 +820,10 @@ class AntigravityAdapter:
             # Partial replies must not turn unchanged command observations into repeated progress.
             command_progress.update(_cascade._observed_command_progress(current_steps, command_progress))
             progress = _turn_progress_snapshot(
-                current_steps, tool_plan_steps=set(tool_call_steps.values()), command_progress=command_progress,
+                current_steps,
+                thinking_digests=activity.thinking_digests,
+                tool_plan_steps=set(tool_call_steps.values()),
+                command_progress=command_progress,
             )
             now = time.monotonic()
             if (progress and progress != previous_progress) or len(tool_call_steps) > previous_tool_count:

@@ -5521,6 +5521,77 @@ theorem antigravity_real_status_progress_advances_time_with_final_command
     antigravityCommandCacheProgressTime old now true (antigravitySettledCommandFields previous)
       (antigravitySettledCommandFields (antigravityObserveSettledCommand previous .settled output code)) = now := rfl
 
+/- For idle progress, the existing reasoning observer retains the last digest
+   of a nonempty normalized summary per native planner index. Here some
+   represents that digest, and none represents absent or unusable input.
+   The native status is compared separately from the retained digest. -/
+structure AntigravityReasoningProgress where
+  settled : Bool
+  digest : Option String
+
+def antigravityObserveReasoningProgress (prior : AntigravityReasoningProgress)
+    (observation : AntigravityReasoningActivityObservation) : AntigravityReasoningProgress :=
+  if prior.settled then prior else
+    match observation with
+    | .summary digest => ⟨false, digest.or prior.digest⟩
+    | .done digest => ⟨true, digest.or prior.digest⟩
+    | .canceled _ | .errored _ => ⟨true, prior.digest⟩
+
+def antigravityObservedReasoningTime (old now : Nat) (otherProgress : Bool)
+    (before after : AntigravityReasoningProgress) : Nat :=
+  if otherProgress || before.digest != after.digest then now else old
+
+theorem antigravity_failed_reasoning_ignores_terminal_payload (published late : Option String) :
+    antigravityObserveReasoningProgress ⟨false, published⟩ (.errored late) = ⟨true, published⟩ := rfl
+
+theorem antigravity_canceled_reasoning_keeps_observed_digest (published late : Option String) :
+    antigravityObserveReasoningProgress ⟨false, published⟩ (.canceled late) = ⟨true, published⟩ := rfl
+
+theorem antigravity_done_reasoning_records_first_usable_digest (published : Option String) (digest : String) :
+    antigravityObserveReasoningProgress ⟨false, published⟩ (.done (some digest)) = ⟨true, some digest⟩ := rfl
+
+theorem antigravity_done_without_summary_keeps_evidence (published : Option String) :
+    antigravityObserveReasoningProgress ⟨false, published⟩ (.done none) = ⟨true, published⟩ := rfl
+
+theorem antigravity_settled_reasoning_replays_preserve_digest
+    (replays : List AntigravityReasoningActivityObservation) (published : Option String) :
+    replays.foldl antigravityObserveReasoningProgress ⟨true, published⟩ = ⟨true, published⟩ := by
+  induction replays with
+  | nil => rfl
+  | cons observation rest ih =>
+    simpa [List.foldl, antigravityObserveReasoningProgress] using ih
+
+theorem antigravity_done_reasoning_rewrite_keeps_idle_time (old now : Nat) (original rewrite : String) :
+    let accepted := antigravityObserveReasoningProgress ⟨false, none⟩ (.done (some original))
+    antigravityObservedReasoningTime old now false accepted
+      (antigravityObserveReasoningProgress accepted (.done (some rewrite))) = old := by
+  simp [antigravityObservedReasoningTime, antigravityObserveReasoningProgress]
+
+theorem antigravity_failed_reasoning_rewrite_keeps_idle_time (old now : Nat) (published late : Option String) :
+    let prior : AntigravityReasoningProgress := ⟨false, published⟩
+    antigravityObservedReasoningTime old now false prior (antigravityObserveReasoningProgress prior (.errored late)) =
+      old := by
+  simp [antigravityObservedReasoningTime, antigravityObserveReasoningProgress]
+
+theorem antigravity_partial_active_summary_replay_keeps_idle_time (old now : Nat) (digest : String) :
+    let prior : AntigravityReasoningProgress := ⟨false, some digest⟩
+    let partialPoll := antigravityObserveReasoningProgress prior (.summary none)
+    antigravityObservedReasoningTime old now false partialPoll
+      (antigravityObserveReasoningProgress partialPoll (.summary (some digest))) = old := by
+  simp [antigravityObservedReasoningTime, antigravityObserveReasoningProgress]
+
+theorem antigravity_new_active_reasoning_digest_advances_idle_time (old now : Nat)
+    (published digest : String) (changed : published ≠ digest) :
+    let prior : AntigravityReasoningProgress := ⟨false, some published⟩
+    antigravityObservedReasoningTime old now false prior
+      (antigravityObserveReasoningProgress prior (.summary (some digest))) = now := by
+  simp [antigravityObservedReasoningTime, antigravityObserveReasoningProgress, changed]
+
+theorem antigravity_native_status_progress_keeps_precedence_over_reasoning
+    (old now : Nat) (prior : AntigravityReasoningProgress) (observation : AntigravityReasoningActivityObservation) :
+    antigravityObservedReasoningTime old now true prior (antigravityObserveReasoningProgress prior observation) =
+      now := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -6260,5 +6331,16 @@ theorem antigravity_real_status_progress_advances_time_with_final_command
 #print axioms antigravity_admitted_tool_id_survives_error_and_replay
 #print axioms antigravity_done_planner_first_tool_still_advances_time
 #print axioms antigravity_error_tool_keeps_independent_status_progress
+
+#print axioms antigravity_failed_reasoning_ignores_terminal_payload
+#print axioms antigravity_canceled_reasoning_keeps_observed_digest
+#print axioms antigravity_done_reasoning_records_first_usable_digest
+#print axioms antigravity_done_without_summary_keeps_evidence
+#print axioms antigravity_settled_reasoning_replays_preserve_digest
+#print axioms antigravity_done_reasoning_rewrite_keeps_idle_time
+#print axioms antigravity_failed_reasoning_rewrite_keeps_idle_time
+#print axioms antigravity_partial_active_summary_replay_keeps_idle_time
+#print axioms antigravity_new_active_reasoning_digest_advances_idle_time
+#print axioms antigravity_native_status_progress_keeps_precedence_over_reasoning
 
 end StewardPrSignalPagination

@@ -2132,6 +2132,18 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
         pytest.param("GENERATING", [f"Synthetic planning {index}" for index in range(5)], True, 6, id="text-progress"),
         pytest.param("CANCELED", [f"Synthetic canceled summary {index}" for index in range(5)], False, 0,
                      id="canceled-summary"),
+        pytest.param("ERROR", [f"Synthetic failed summary {index}" for index in range(5)], False, 0,
+                     id="error-summary"),
+        pytest.param("DONE", [f"Synthetic completed summary {index}" for index in range(5)], False, 2,
+                     id="done-summary-rewrite"),
+        pytest.param("DONE", [f"Synthetic completed summary {index}" for index in range(5)], False, None,
+                     id="done-summary-rewrite-without-events"),
+        pytest.param("DONE", [None, None, "Synthetic late summary", None, "Synthetic rewrite"], False, 0,
+                     id="done-without-initial-summary"),
+        pytest.param("GENERATING", ["Synthetic observed summary", None, "Synthetic observed summary", "", None],
+                     False, 1, id="unchanged-summary-after-partial-poll"),
+        pytest.param("GENERATING", [f"Synthetic planning {index}" for index in range(5)], True, None,
+                     id="text-progress-without-events"),
         pytest.param(
             "GENERATING",
             ["Synthetic plan", " Synthetic plan ", "\tSynthetic plan", "Synthetic plan\n", "\nSynthetic plan\t"],
@@ -2171,8 +2183,13 @@ def test_antigravity_idle_deadline_follows_thinking_summary(
     adapter = adapter_for(tmp_path, idle_timeout_sec=300.0)
     events = []
 
+    def sink(kind, payload):
+        events.append((kind, payload))
+
     def run():
-        return adapter.start_turn("Synthetic progress request", event_sink=lambda kind, payload: events.append((kind, payload)))
+        return adapter.start_turn(
+            "Synthetic progress request", event_sink=sink if expected_reasoning_events is not None else None,
+        )
 
     if keeps_progress:
         assert run()["message"] == "Synthetic completed reply"
@@ -2188,8 +2205,11 @@ def test_antigravity_idle_deadline_follows_thinking_summary(
         payload for kind, payload in events
         if kind == "agent.phase" and payload.get("step", {}).get("kind") == "reasoning"
     ]
-    assert len(reasoning) == expected_reasoning_events
-    if keeps_progress:
+    assert len(reasoning) == (expected_reasoning_events or 0)
+    if reasoning and planner_status == "DONE":
+        assert [event["method"] for event in reasoning] == ["item/started", "item/completed"]
+        assert reasoning[-1]["step"]["detail"] == thinking_values[0]
+    elif reasoning and keeps_progress:
         assert reasoning[-1]["method"] == "item/completed"
         assert reasoning[-1]["step"]["detail"] == thinking_values[-1]
 
@@ -2779,10 +2799,16 @@ def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_aft
     generic_tool = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_DONE"}
     post_think = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
                   "plannerResponse": {"thinking": "resumed thinking"}}
-    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, sys_msg, post_think])))) == 2
+    assert len(_turn_progress_snapshot(
+        list(enumerate([user, err1, retry1_done, err2, sys_msg, post_think])), thinking_digests={},
+    )) == 2
     malformed = {**post_think, "plannerResponse": {"toolCalls": [{"id": 3, "name": "synthetic_tool"}]}}
-    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, sys_msg, malformed])))) == 2
-    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, generic_tool, post_think])))) == 4
+    assert len(_turn_progress_snapshot(
+        list(enumerate([user, err1, retry1_done, err2, sys_msg, malformed])), thinking_digests={},
+    )) == 2
+    assert len(_turn_progress_snapshot(
+        list(enumerate([user, err1, retry1_done, err2, generic_tool, post_think])), thinking_digests={},
+    )) == 4
     tool_planner = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
         "status": "CORTEX_STEP_STATUS_DONE",

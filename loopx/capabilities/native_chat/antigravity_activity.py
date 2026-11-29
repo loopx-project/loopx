@@ -38,7 +38,7 @@ class AntigravityActivity:
         self.steps = CodexActivitySteps(protected_paths=[work_dir])
         self.started: set[str] = set()
         self.completed: set[str] = set()
-        self.thinking_digests: dict[str, str] = {}
+        self.thinking_digests: dict[int, str] = {}
         self.reasoning_steps: dict[str, dict[str, Any]] = {}
         self.output_digests: dict[str, str] = {}
         self.tool_calls: dict[str, dict[str, Any] | None] = {}
@@ -134,10 +134,10 @@ class AntigravityActivity:
                 digest = hashlib.sha256(summary.encode("utf-8")).hexdigest() if summary else ""
                 if item_id not in self.started:
                     if digest:
-                        self.thinking_digests[item_id] = digest
+                        self.thinking_digests[index] = digest
                     start(item)
-                elif digest and self.thinking_digests.get(item_id) != digest:
-                    self.thinking_digests[item_id] = digest
+                elif digest and self.thinking_digests.get(index) != digest:
+                    self.thinking_digests[index] = digest
                     emit(
                         "item/reasoning/summaryTextDelta",
                         self.steps._reasoning_step(item_id, "running", [summary]),

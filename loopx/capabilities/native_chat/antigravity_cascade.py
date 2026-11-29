@@ -18,7 +18,7 @@ from ...chat import (
     parse_agent_response,
 )
 from ...chat_agent import CodexChatAgentError
-from .antigravity_activity import AntigravityActivity, _clean_thinking_summary
+from .antigravity_activity import AntigravityActivity
 from .antigravity_contracts import (
     INTERRUPTED_PLANNER_STATUSES,
     AntigravityRpcResponseDict,
@@ -438,6 +438,7 @@ def _observed_command_progress(
 def _turn_progress_snapshot(
     current_steps: Sequence[tuple[int, JsonMap]],
     *,
+    thinking_digests: Mapping[int, str],
     tool_plan_steps: set[int] | None = None,
     command_progress: Mapping[int, _CommandProgress] | None = None,
 ) -> list[tuple[object, ...]]:
@@ -457,12 +458,10 @@ def _turn_progress_snapshot(
         planner = step.get("plannerResponse")
         planner_dict = planner if _is_dict(planner) else {}
         response_text = planner_dict.get("modifiedResponse") or planner_dict.get("response")
-        thinking = planner_dict.get("thinking")
         if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             # A canceled answer cannot admit another thinking-only retry.
             if step_status == "CORTEX_STEP_STATUS_CANCELED":
                 response_text = None
-                thinking = None
             # Keep previously admitted IDs for deduplication without reopening retries on a failed plan.
             has_tool_plan = step_status not in INTERRUPTED_PLANNER_STATUSES and index in tool_plan_steps
             if (isinstance(response_text, str) and response_text.strip()) or has_tool_plan:
@@ -485,7 +484,7 @@ def _turn_progress_snapshot(
             index,
             step.get("status"),
             response_text,
-            _clean_thinking_summary(thinking),
+            thinking_digests.get(index) if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" else None,
             command.output if command else None,
             command.exit_code if command else None,
         ))
@@ -840,9 +839,10 @@ def _process_turn_steps(
             if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and step_status != "CORTEX_STEP_STATUS_CANCELED"
             else ""
         )
-        if event_sink is not None:
+        # Accepted reasoning drives idle timing even when there is no event subscriber.
+        if event_sink is not None or step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             raw_phases: object = activity.observe(step_idx, step)
-            if isinstance(raw_phases, list):
+            if event_sink is not None and isinstance(raw_phases, list):
                 for phase in raw_phases:
                     if _is_dict(phase):
                         event_sink("agent.phase", phase)
