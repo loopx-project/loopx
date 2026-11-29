@@ -5864,6 +5864,69 @@ theorem antigravity_native_io_canceled_without_terminal_does_not_claim_status
     confirmed key = none ∧ antigravityNativeIoIdleEvidence confirmed key .canceled = (key, .canceled) := by
   simp [antigravityRememberNativeIoTerminal, antigravityRememberCommandTerminal, antigravityNativeIoIdleEvidence]
 
+/- The native step cache keeps the first DONE or ERROR for a planner.
+   The projected state governs idle and the retry fence. Tool declarations
+   additionally require an eligible reported state, so a stale running
+   reply cannot admit tools after an observed error. -/
+def antigravityPlannerIdleStatus (confirmed : Option AntigravityNativeCommandStatus)
+    (reported : AntigravityNativeCommandStatus) : AntigravityNativeCommandStatus :=
+  antigravityCommandIdleStatus confirmed reported
+
+def antigravityInterruptedPlannerStatus : AntigravityNativeCommandStatus → Bool
+  | .canceled | .error => true
+  | _ => false
+
+def antigravityPlannerAdmitsNewTool (confirmed : Option AntigravityNativeCommandStatus)
+    (reported : AntigravityNativeCommandStatus) : Bool :=
+  !antigravityInterruptedPlannerStatus reported &&
+    !antigravityInterruptedPlannerStatus (antigravityPlannerIdleStatus confirmed reported)
+
+def antigravityPlannerUsesAcceptedTool (confirmed : Option AntigravityNativeCommandStatus)
+    (reported : AntigravityNativeCommandStatus) (accepted : Bool) : Bool :=
+  accepted && !antigravityInterruptedPlannerStatus (antigravityPlannerIdleStatus confirmed reported)
+
+def antigravityPlannerCountsAsSettled : AntigravityNativeCommandStatus → Bool
+  | .generating | .running => false
+  | _ => true
+
+def antigravityPlannerStatusIdleTime (old now : Nat) (previous : AntigravityNativeCommandStatus)
+    (confirmed : Option AntigravityNativeCommandStatus) (reported : AntigravityNativeCommandStatus)
+    (otherProgress : Bool) : Nat :=
+  if otherProgress || decide (previous ≠ antigravityPlannerIdleStatus confirmed reported) then now else old
+
+theorem antigravity_planner_replayed_running_keeps_done_idle_time (old now : Nat) :
+    antigravityPlannerStatusIdleTime old now .done (some .done) .running false = old := rfl
+
+theorem antigravity_planner_replayed_running_keeps_error_idle_time (old now : Nat) :
+    antigravityPlannerStatusIdleTime old now .error (some .error) .running false = old := rfl
+
+theorem antigravity_planner_forward_active_status_advances_idle_time (old now : Nat) :
+    antigravityPlannerStatusIdleTime old now .generating none .running false = now := rfl
+
+theorem antigravity_planner_first_terminal_advances_idle_time (old now : Nat) :
+    antigravityPlannerStatusIdleTime old now .running none .done false = now := rfl
+
+theorem antigravity_planner_terminal_replay_keeps_retry_fence_closed :
+    let settled := antigravityPlannerCountsAsSettled (antigravityPlannerIdleStatus (some .done) .running)
+    antigravityPlannerAllowedByErrorFence true (if settled then 1 else 0) false none false = false := rfl
+
+theorem antigravity_planner_remembered_error_rejects_late_running_tool :
+    antigravityPlannerAdmitsNewTool (some .error) .running = false := rfl
+
+theorem antigravity_planner_reported_error_rejects_tool_after_done :
+    antigravityPlannerAdmitsNewTool (some .done) .error = false := rfl
+
+theorem antigravity_planner_late_done_tool_remains_admissible :
+    antigravityPlannerAdmitsNewTool (some .done) .done = true := rfl
+
+theorem antigravity_planner_done_tool_survives_conflicting_error_snapshot :
+    antigravityPlannerUsesAcceptedTool (some .done) .error true = true := rfl
+
+theorem antigravity_planner_independent_answer_progress_still_advances_idle_time
+    (old now : Nat) (previous reported : AntigravityNativeCommandStatus)
+    (confirmed : Option AntigravityNativeCommandStatus) :
+    antigravityPlannerStatusIdleTime old now previous confirmed reported true = now := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -6646,5 +6709,16 @@ theorem antigravity_native_io_canceled_without_terminal_does_not_claim_status
 #print axioms antigravity_native_io_first_terminal_advances_idle
 #print axioms antigravity_native_io_kind_change_advances_idle_with_same_status
 #print axioms antigravity_native_io_canceled_without_terminal_does_not_claim_status
+
+#print axioms antigravity_planner_replayed_running_keeps_done_idle_time
+#print axioms antigravity_planner_replayed_running_keeps_error_idle_time
+#print axioms antigravity_planner_forward_active_status_advances_idle_time
+#print axioms antigravity_planner_first_terminal_advances_idle_time
+#print axioms antigravity_planner_terminal_replay_keeps_retry_fence_closed
+#print axioms antigravity_planner_remembered_error_rejects_late_running_tool
+#print axioms antigravity_planner_reported_error_rejects_tool_after_done
+#print axioms antigravity_planner_late_done_tool_remains_admissible
+#print axioms antigravity_planner_done_tool_survives_conflicting_error_snapshot
+#print axioms antigravity_planner_independent_answer_progress_still_advances_idle_time
 
 end StewardPrSignalPagination

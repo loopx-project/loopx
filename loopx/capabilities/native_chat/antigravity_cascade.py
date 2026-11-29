@@ -56,7 +56,8 @@ _SETTLED_STEP_STATUSES = {
     "CORTEX_STEP_STATUS_CLEARED",
 }
 
-_NATIVE_IO_STEP_TYPES = {
+_NATIVE_PROGRESS_STEP_TYPES = {
+    "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
     "CORTEX_STEP_TYPE_RUN_COMMAND",
     "CORTEX_STEP_TYPE_VIEW_FILE",
     "CORTEX_STEP_TYPE_CODE_ACTION",
@@ -381,13 +382,17 @@ def _check_hard_timeout(value: float | None) -> None:
     _check_positive_timeout(value, "hard")
 
 
-def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> dict[str, int]:
+def _planned_tool_call_steps(
+    current_steps: Sequence[tuple[int, JsonMap]],
+    native_step_progress: Mapping[tuple[int, str], _NativeStepProgress],
+) -> dict[str, int]:
     call_steps: dict[str, int] = {}
     for index, step in current_steps:
-        if (
-            step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-            or step.get("status") in INTERRUPTED_PLANNER_STATUSES
-        ):
+        step_type = step.get("type")
+        if step_type != "CORTEX_STEP_TYPE_PLANNER_RESPONSE" or step.get("status") in INTERRUPTED_PLANNER_STATUSES:
+            continue
+        observed = native_step_progress.get((index, step_type))
+        if observed is not None and observed.terminal_status in INTERRUPTED_PLANNER_STATUSES:
             continue
         planner = step.get("plannerResponse")
         calls = planner.get("toolCalls") if _is_dict(planner) else None
@@ -405,7 +410,7 @@ def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> di
     return call_steps
 
 
-class _NativeIoProgress(NamedTuple):
+class _NativeStepProgress(NamedTuple):
     output: str | None = None
     exit_code: int | None = None
     terminal_status: str | None = None
@@ -413,19 +418,19 @@ class _NativeIoProgress(NamedTuple):
     exit_code_final: bool = False
 
 
-def _observed_native_io_progress(
+def _observed_native_step_progress(
     current_steps: Sequence[tuple[int, JsonMap]],
-    previous: Mapping[tuple[int, str], _NativeIoProgress],
-) -> dict[tuple[int, str], _NativeIoProgress]:
-    observations: dict[tuple[int, str], _NativeIoProgress] = {}
+    previous: Mapping[tuple[int, str], _NativeStepProgress],
+) -> dict[tuple[int, str], _NativeStepProgress]:
+    observations: dict[tuple[int, str], _NativeStepProgress] = {}
     for index, step in current_steps:
         step_type = str(step.get("type") or "")
         status = step.get("status")
-        if step_type not in _NATIVE_IO_STEP_TYPES or status == "CORTEX_STEP_STATUS_CANCELED":
+        if step_type not in _NATIVE_PROGRESS_STEP_TYPES or status == "CORTEX_STEP_STATUS_CANCELED":
             continue
         settled = status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
         key = (index, step_type)
-        prior = previous.get(key, _NativeIoProgress())
+        prior = previous.get(key, _NativeStepProgress())
         if prior.terminal_status is not None and not settled:
             continue
         output, exit_code = prior.output, prior.exit_code
@@ -441,7 +446,7 @@ def _observed_native_io_progress(
         # Native replays cannot replace the first terminal state.
         terminal_status = prior.terminal_status or (str(status) if settled else None)
         if terminal_status is not None or output is not None or exit_code is not None:
-            observations[key] = _NativeIoProgress(output, exit_code, terminal_status, output_final, exit_code_final)
+            observations[key] = _NativeStepProgress(output, exit_code, terminal_status, output_final, exit_code_final)
     return observations
 
 
@@ -451,17 +456,22 @@ def _turn_progress_snapshot(
     answer_text_by_step: Mapping[int, str],
     thinking_digests: Mapping[int, str],
     tool_plan_steps: set[int] | None = None,
-    native_io_progress: Mapping[tuple[int, str], _NativeIoProgress] | None = None,
+    native_step_progress: Mapping[tuple[int, str], _NativeStepProgress] | None = None,
 ) -> list[tuple[object, ...]]:
     """Project turn progress while bounding repeated error -> thinking-only retry loops."""
+    if native_step_progress is None:
+        native_step_progress = _observed_native_step_progress(current_steps, {})
     if tool_plan_steps is None:
-        tool_plan_steps = set(_planned_tool_call_steps(current_steps).values())
-    if native_io_progress is None:
-        native_io_progress = _observed_native_io_progress(current_steps, {})
+        tool_plan_steps = set(_planned_tool_call_steps(current_steps, native_step_progress).values())
     progress: list[tuple[object, ...]] = []
     error_fence_active, settled_thinking_only_retries = False, 0
     for index, step in current_steps:
-        step_type, step_status = str(step.get("type") or ""), str(step.get("status") or "")
+        step_type = str(step.get("type") or "")
+        key = (index, step_type)
+        observed = native_step_progress.get(key)
+        terminal_status = observed.terminal_status if observed else None
+        status = terminal_status or step.get("status")
+        step_status = str(status or "")
         if step_type == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
             if step_status != "CORTEX_STEP_STATUS_CLEARED":
                 error_fence_active = True
@@ -487,16 +497,13 @@ def _turn_progress_snapshot(
             and step_type != "CORTEX_STEP_TYPE_USER_INPUT"
         ):
             continue
-        key = (index, step_type)
-        native_io = native_io_progress.get(key)
-        terminal_status = native_io.terminal_status if native_io else None
         progress.append((
-            key if step_type in _NATIVE_IO_STEP_TYPES else index,
-            terminal_status if terminal_status is not None else step.get("status"),
+            key if step_type in _NATIVE_PROGRESS_STEP_TYPES else index,
+            status,
             response_text,
             thinking_digests.get(index) if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" else None,
-            native_io.output if native_io else None,
-            native_io.exit_code if native_io else None,
+            observed.output if observed else None,
+            observed.exit_code if observed else None,
         ))
     return progress
 

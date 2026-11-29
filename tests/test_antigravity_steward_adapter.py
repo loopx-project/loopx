@@ -2961,6 +2961,87 @@ def test_native_io_idle_counts_first_terminal_and_new_step_kind(
         assert not late_events
 
 
+@pytest.mark.parametrize(
+    ("mode", "statuses", "times_out"),
+    [
+        ("stable-done", ("DONE",) * 5, True),
+        ("done-replay", ("DONE", "RUNNING", "DONE", "RUNNING", "DONE"), True),
+        ("error-replay", ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR"), True),
+        ("retry-fence", ("DONE", "RUNNING", "DONE", "RUNNING", "DONE"), True),
+        ("stale-running-tools-after-error", ("ERROR", "RUNNING", "RUNNING", "RUNNING", "RUNNING"), True),
+        ("raw-error-tools-after-done", ("DONE", "ERROR", "DONE", "ERROR", "DONE"), True),
+        ("bodyless-without-sink", ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR"), True),
+        ("active-status", ("GENERATING", "GENERATING", "RUNNING", "RUNNING", "RUNNING"), False),
+        ("first-done", ("RUNNING", "RUNNING", "DONE", "DONE", "DONE"), False),
+        ("admitted-answer-after-done", ("DONE",) * 5, False),
+    ],
+)
+def test_planner_idle_retains_terminal_status_and_substantive_progress(
+    tmp_path, language_server, monkeypatch, mode, statuses, times_out,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, step_type, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{step_type}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    history = [user, step(1, "ERROR_MESSAGE", "DONE")] if mode == "retry-fence" else [user]
+    frames = []
+    for index, (at, status) in enumerate(zip((1.0, 101.0, 201.0, 301.0, 302.0), statuses, strict=True)):
+        planner = {"thinking": "Stable synthetic reasoning."}
+        if (
+            mode == "stale-running-tools-after-error" and status == "RUNNING"
+            or mode == "raw-error-tools-after-done" and status == "ERROR"
+        ):
+            planner["toolCalls"] = [{"id": f"synthetic-{index}", "name": "synthetic_tool"}]
+        if mode == "admitted-answer-after-done" and index >= 2:
+            planner["response"] = "Synthetic admitted answer prefix.\n\n"
+        body = {} if mode == "bodyless-without-sink" else {"plannerResponse": planner}
+        observation = step(len(history), "PLANNER_RESPONSE", status, **body)
+        steps = [*history, observation]
+        if mode == "retry-fence":
+            steps.append(step(len(steps), "PLANNER_RESPONSE", "GENERATING", plannerResponse={
+                "thinking": f"Synthetic later retry {index}",
+            }))
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": steps})
+
+    terminal = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic verified reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, terminal]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    events = []
+
+    def sink(kind, payload):
+        if language_server["now"] < 303.0:
+            events.append((language_server["now"], kind, payload))
+
+    event_sink = None if mode == "bodyless-without-sink" else sink
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic planner status observation", event_sink=event_sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        answer = adapter.start_turn("Synthetic planner status observation", event_sink=event_sink)
+        assert answer["message"] == "Synthetic verified reply"
+        assert language_server["now"] == 303.0
+    assert language_server["cancelled"].is_set() == times_out
+    if mode == "admitted-answer-after-done":
+        assert any(at == 201.0 and kind == "answer.delta" for at, kind, _ in events)
+    if mode == "first-done":
+        assert any(
+            at == 201.0 and kind == "agent.phase" and payload.get("step", {}).get("state") == "completed"
+            for at, kind, payload in events
+        )
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:
