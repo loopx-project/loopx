@@ -1229,3 +1229,52 @@ def test_retention_does_not_advance_the_derived_head(tmp_path: Path) -> None:
     assert second["admission"] == "admitted"
     assert second["admission_facts"] == ["base_source_basis_unverifiable"]
     assert _canonical_tree_snapshot(paths) == before_tree
+
+
+def test_admit_goal_amendment_proposal_shares_effect_runtime_request_scope_and_unwind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    paths = _write_fixture(tmp_path, provider="file")
+    proposal = _proposal(paths)
+    failing_proposal = _proposal(paths, {"proposal_id": "gap_stage2_scoped_fail"})
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_req = effect_runtime.effect_runtime_request
+
+    def counting_req(method: str, params: dict, **kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        return original_req(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", counting_req)
+
+    record = admit_goal_amendment_proposal(
+        proposal=proposal,
+        project=paths["project"],
+    )
+    assert record["admission"] == "admitted"
+    assert rpc_calls >= 2
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_req(*_args, **_kwargs):
+        raise RuntimeError("synthetic proposal admission failure")
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", failing_req)
+    with pytest.raises(RuntimeError, match="synthetic proposal admission failure"):
+        admit_goal_amendment_proposal(
+            proposal=failing_proposal,
+            project=paths["project"],
+        )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

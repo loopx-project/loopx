@@ -184,3 +184,47 @@ def test_full_page_preserves_accepted_references_above_inline_transport_budget(s
     assert [row["artifacts"] for row in page["items"]] == [
         [{"ref": f"output-{index}.json", "sha256": "a" * 64}] for index in range(50)
     ]
+
+
+def test_read_delegation_inventory_shares_effect_runtime_request_scope_and_unwind(
+    service, monkeypatch,
+):
+    from loopx.control_plane import effect_runtime
+
+    _, runner = service
+    monkeypatch.setattr(runner, "_spawn", lambda _: None)
+    for name in ["scoped-a", "scoped-b"]:
+        runner.start("analysis", name, brief())
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_req = effect_runtime.effect_runtime_request
+
+    def counting_req(method: str, params: dict, **kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        return original_req(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", counting_req)
+
+    page = runner.operations(limit=2)
+    assert len(page["items"]) == 2
+    assert rpc_calls >= 3
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_req(*_args, **_kwargs):
+        raise RuntimeError("synthetic delegation inventory failure")
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", failing_req)
+    with pytest.raises(RuntimeError, match="synthetic delegation inventory failure"):
+        runner.operations(limit=2)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

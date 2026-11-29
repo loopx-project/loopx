@@ -1,6 +1,8 @@
 """Real CLI admission, successor and writeback paths with synthetic evidence."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 import shlex
@@ -10,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from loopx.cli import main as cli_main
+from loopx.control_plane import effect_runtime
 from loopx.capabilities.explore.research_evidence import append_research_observation
 from loopx.capabilities.explore.result_log import (
     append_explore_result_event, build_explore_edge_event, build_explore_node_event, explore_result_log_path,
@@ -22,6 +26,8 @@ from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.capabilities.explore.research_frontier import prepare_research_replan_evidence
 from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import _run_generated_cli
+
+REPO = Path(__file__).resolve().parents[2]
 
 GOAL = "research-gate-fixture"
 AGENT = "fixture-agent"
@@ -41,7 +47,8 @@ def observation(node: str, target: str | None = None) -> dict:
 
 @pytest.fixture(params=["file", "sqlite"])
 def fixture(tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if request.param == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     state = tmp_path / "ACTIVE_GOAL_STATE.md"
     state.write_text('---\nstatus: active\nowner_mode: goal\nobjective: "Test the explicit research boundary."\n'
@@ -68,19 +75,51 @@ def fixture(tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.
         append_explore_result_event(log, build_explore_edge_event(goal_id=GOAL, from_node="joint", to_node=name, edge_type="depends_on"))
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=request.param)
 
-    def cli(*args: str, success: bool = True) -> dict:
-        result = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
-                                 "--runtime-root", str(runtime), *args], capture_output=True, text=True, check=False,
-                                cwd=Path(__file__).resolve().parents[2])
-        assert (result.returncode == 0) is success, result.stdout + result.stderr
+    def cli(*args: str, success: bool = True, via_subprocess: bool = False) -> dict:
+        argv = [
+            "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
+            *(str(arg) for arg in args),
+        ]
+        if via_subprocess:
+            result = subprocess.run(
+                [sys.executable, "-m", "loopx.cli", *argv],
+                capture_output=True, text=True, check=False, cwd=REPO,
+            )
+            assert (result.returncode == 0) is success, result.stdout + result.stderr
+            stdout_text = result.stdout
+        else:
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(REPO)
+                with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                    try:
+                        code = cli_main(argv)
+                    except SystemExit as exc:
+                        if exc.code is None:
+                            code = 0
+                        elif isinstance(exc.code, int):
+                            code = exc.code
+                        else:
+                            stderr_buf.write(str(exc.code))
+                            code = 1
+            finally:
+                os.chdir(prev_cwd)
+            stdout_text = stdout_buf.getvalue()
+            assert (code == 0) is success, stdout_text + stderr_buf.getvalue()
         if args[:2] == ("quota", "should-run"):
-            return QuotaToolContext.from_output(result.stdout).packet
-        return json.loads(result.stdout)
+            return QuotaToolContext.from_output(stdout_text).packet
+        return json.loads(stdout_text)
 
     try:
         yield cli, log, runtime, registry, state
     finally:
-        restart_effect_runtime(wait_for_exit=True)
+        if request.param == "sqlite":
+            scoped_dir = effect_runtime._runtime_dir()
+            if any(scoped_dir.glob("runtime-*.json")):
+                restart_effect_runtime(wait_for_exit=True)
+            effect_runtime.close_stale_cleanup_sweeps(runtime_dir=scoped_dir)
 
 
 def activate(cli) -> None:
@@ -102,7 +141,7 @@ def test_real_guard_and_successor_share_the_current_gap(fixture) -> None:
     cli, log, runtime, registry, state = fixture
     old = cli("quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id", "fixture-off")
     assert old.get("effective_action") != "autonomous_replan_required"
-    assert "research_execution_frontier" not in cli("explore", "summary", "--goal-id", GOAL)
+    assert "research_execution_frontier" not in cli("explore", "summary", "--goal-id", GOAL, via_subprocess=True)
     off_status = cli("status", "--goal-id", GOAL, "--agent-id", AGENT)
     assert all("bounded_research_frontier" not in item.get("project_asset", {})
                for item in off_status["attention_queue"]["items"])
