@@ -1,10 +1,7 @@
 """Public CLI proof transport and recovery across business/quota authority."""
 from __future__ import annotations
 
-from contextlib import redirect_stdout
-import io
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime, run_json_cli_inprocess
 from test_native_monitor_poll import _canonical
 from test_monitor_followthrough_contract import GOAL_ID, AGENT_ID, _write_fixture
 from loopx.control_plane.coordination.local_authority import (
@@ -22,8 +19,6 @@ from loopx.control_plane.coordination.local_authority import (
 from loopx.control_plane.quota.error_codes import QuotaCommandValidationError
 from loopx.control_plane.quota.monitor_poll_lease_transport import current_monitor_lease_proof
 from loopx.control_plane.scheduler.monitor_poll_writeback import write_monitor_poll_todo_state
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -39,35 +34,13 @@ def run_json_cli_result(
     runtime_root: Path | None = None,
     cwd: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    from loopx.cli import main as cli_main
-
-    command = [
-        "--registry",
-        str(registry_path),
-        "--format",
-        "json",
+    return run_json_cli_inprocess(
         *args,
-    ]
-    if runtime_root is not None:
-        command[2:2] = ["--runtime-root", str(runtime_root)]
-    buffer = io.StringIO()
-    target_cwd = _REPO_ROOT if cwd is None else cwd
-    previous_cwd = Path.cwd()
-    previous_delivery = os.environ.get("LOOPX_CONTEXT_DELIVERY")
-    os.environ["LOOPX_CONTEXT_DELIVERY"] = "off"
-    os.chdir(target_cwd)
-    try:
-        with redirect_stdout(buffer):
-            rc = cli_main(command)
-    finally:
-        os.chdir(previous_cwd)
-        if previous_delivery is None:
-            os.environ.pop("LOOPX_CONTEXT_DELIVERY", None)
-        else:
-            os.environ["LOOPX_CONTEXT_DELIVERY"] = previous_delivery
-    payload = json.loads(buffer.getvalue())
-    assert isinstance(payload, dict)
-    return rc, payload
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        cwd=cwd,
+        env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
+    )
 
 
 def run_json_cli(

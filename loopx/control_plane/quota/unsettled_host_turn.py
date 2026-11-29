@@ -457,6 +457,7 @@ def apply_unsettled_host_turn_recovery_if_required(
         return True
 
 
+@effect_runtime_request_scope()
 def apply_receipt_bound_wait_recovery(
     payload: dict[str, Any], *, registry_path: Path, runtime_root: Path,
     goal_id: str, agent_id: str, todo_id: str, turn_instance_id: str,
@@ -468,34 +469,6 @@ def apply_receipt_bound_wait_recovery(
     heartbeat_receipt: Mapping[str, Any] | None = None,
 ) -> bool:
     """Read full provider facts only when a replay lost its executable binding."""
-    with effect_runtime_request_scope():
-        return _apply_receipt_bound_wait_recovery_scoped(
-            payload,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            todo_id=todo_id,
-            turn_instance_id=turn_instance_id,
-            available_capabilities=available_capabilities,
-            scheduler_execution_context=scheduler_execution_context,
-            monitor_phase=monitor_phase,
-            settlement_progress=settlement_progress,
-            replay_phase=replay_phase,
-            heartbeat_receipt=heartbeat_receipt,
-        )
-
-
-def _apply_receipt_bound_wait_recovery_scoped(
-    payload: dict[str, Any], *, registry_path: Path, runtime_root: Path,
-    goal_id: str, agent_id: str, todo_id: str, turn_instance_id: str,
-    available_capabilities: list[str] | None,
-    scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution | None,
-    monitor_phase: str | None = None,
-    settlement_progress: dict[str, Any] | None = None,
-    replay_phase: ReceiptBoundReplayPhase | None = None,
-    heartbeat_receipt: Mapping[str, Any] | None = None,
-) -> bool:
     from ..todos.list_readback import list_goal_todos
     from .blocked_retry import compact_settlement_wait_todos
     from ..runtime.time import now_utc_iso

@@ -1,8 +1,6 @@
 """Capture is a transport readback, never a second guard or fresh admission."""
 import argparse
-from contextlib import redirect_stdout
 from hashlib import sha256
-import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +17,7 @@ from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_source_fixture,
     managed_module_sqlite_runtime,
     read_fixture_todos,
+    run_json_cli_inprocess,
 )
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID,
@@ -29,8 +28,6 @@ from tests.control_plane.test_quota_settlement_cli import (
     _heartbeat_receipt_count,
     _write_fixture,
 )
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -47,29 +44,14 @@ def _run_cli(
     cwd: Path | None = None,
     raw_guard: bool = True,
 ) -> tuple[int, dict[str, Any]]:
-    from loopx.cli import main as cli_main
-
     if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
         args = (*args, "--context-delivery", "off")
-    argv = [
-        "--registry",
-        str(registry_path),
-        "--runtime-root",
-        str(runtime),
-        "--format",
-        "json",
+    return run_json_cli_inprocess(
         *args,
-    ]
-    buffer = io.StringIO()
-    target_cwd = _REPO_ROOT if cwd is None else cwd
-    previous_cwd = Path.cwd()
-    os.chdir(target_cwd)
-    try:
-        with redirect_stdout(buffer):
-            rc = cli_main(argv)
-    finally:
-        os.chdir(previous_cwd)
-    return rc, json.loads(buffer.getvalue())
+        registry_path=registry_path,
+        runtime_root=runtime,
+        cwd=cwd,
+    )
 
 
 def request(path, **overrides):
