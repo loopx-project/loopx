@@ -210,6 +210,7 @@ def _link_arguments(
     )
 
 
+@effect_runtime_request_scope()
 def prepare_result_attachment(
     attachment,
     *,
