@@ -221,23 +221,31 @@ def default_runtime_route() -> dict[str, object]:
 
     current = global_registry_path(DEFAULT_RUNTIME_ROOT)
     legacy = global_registry_path(LEGACY_RUNTIME_ROOT)
-    current_exists = current.exists() or current.is_symlink()
-    legacy_exists = legacy.exists() or legacy.is_symlink()
-    invalid = any(
-        _is_redirected_path(path) or not path.is_file()
-        for path, present in ((current, current_exists), (legacy, legacy_exists))
-        if present
-    )
     roots = (DEFAULT_RUNTIME_ROOT, LEGACY_RUNTIME_ROOT)
-    invalid = invalid or any(
-        _is_redirected_path(root) or (root.exists() and not root.is_dir()) for root in roots
-    )
-    # Machine configuration and extension activation can predate the first
-    # Goal registry. Preserve any existing state in an owned default root;
+    unreadable: OSError | None = None
+    try:
+        current_exists = current.exists() or current.is_symlink()
+        legacy_exists = legacy.exists() or legacy.is_symlink()
+        invalid = any(
+            _is_redirected_path(path) or not path.is_file()
+            for path, present in ((current, current_exists), (legacy, legacy_exists))
+            if present
+        )
+        invalid = invalid or any(
+            _is_redirected_path(root) or (root.exists() and not root.is_dir()) for root in roots
+        )
+        # Machine configuration and extension activation can predate the first
+        # Goal registry. Preserve any existing state in an owned default root;
 
-    current_state, legacy_state = (
-        _runtime_root_has_machine_state(root) for root in roots
-    ) if not invalid else (False, False)
+        current_state, legacy_state = (
+            _runtime_root_has_machine_state(root) for root in roots
+        ) if not invalid else (False, False)
+    except OSError as error:
+        # A root that can be seen but not searched or listed (for example inside a host
+        # sandbox) cannot be classified; report it instead of failing with a traceback.
+        unreadable = error
+        current_exists = legacy_exists = current_state = legacy_state = False
+        invalid = True
     if invalid:
         status = RuntimeRouteStatus.INVALID
     elif current_state and legacy_state:
@@ -255,6 +263,12 @@ def default_runtime_route() -> dict[str, object]:
             "Use --registry alone with a concrete registry file that declares its runtime "
             "to follow the registered Goal sources. Use --runtime-root for an explicit "
             "single-runtime operation. Inspect both roots before migration."
+        )
+    elif status == "invalid" and unreadable is not None:
+        recommended_action = (
+            f"A default runtime root cannot be inspected ({unreadable.strerror}: "
+            f"{unreadable.filename}). Allow read access to it, or pass --runtime-root "
+            "or --registry explicitly."
         )
     elif status == "invalid":
         recommended_action = (

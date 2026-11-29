@@ -99,6 +99,25 @@ def test_default_route_keeps_one_existing_legacy_registry(monkeypatch: pytest.Mo
         paths.resolve_runtime_root({})
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_default_route_reports_a_runtime_root_it_cannot_list(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    source, target, _ = _fixture(tmp_path, projects=0)
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", source)
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", target)
+    _write_json(target / "extensions/state.json", {"extensions": {}})
+    # 0o111: searchable but not listable, as inside a host sandbox; 0o000: neither.
+    for mode in (0o111, 0o000):
+        target.chmod(mode)
+        try:
+            route = paths.default_runtime_route()
+            with pytest.raises(ValueError, match="cannot be inspected"):
+                paths.select_default_runtime_root()
+        finally:
+            target.chmod(0o700)
+        assert route["status"] == "invalid"
+        assert "--runtime-root" in str(route["recommended_action"])
+
+
 def test_observations_and_consumer_locks_do_not_claim_a_second_runtime(tmp_path, monkeypatch):
     source, target, _ = _fixture(tmp_path, projects=0)
     monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", source)
