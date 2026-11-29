@@ -835,11 +835,12 @@ export class Store {
 
   /** One-time migration: fold legacy non-detached handover chains into the unified forkGroup drawer. */
   private migrateLegacyHandovers(): void {
-    const VERSION = 2;
+    const VERSION = 3;
     const done = this.hubSetting<number | boolean>('migration.legacyHandoversToForkGroup', 0);
     if (typeof done === 'number' && done >= VERSION) return;
-    const allRows = this.db.prepare('SELECT id, forked_from, fork_group, fork_kind, handover FROM threads').all() as Array<{
-      id: string; forked_from: string | null; fork_group: string | null; fork_kind: string | null; handover: string | null;
+    const fromPreviousMigration = done === true || (typeof done === 'number' && done >= 1);
+    const allRows = this.db.prepare('SELECT id, title, forked_from, fork_group, fork_kind, handover FROM threads').all() as Array<{
+      id: string; title: string; forked_from: string | null; fork_group: string | null; fork_kind: string | null; handover: string | null;
     }>;
     const handoverRows = allRows.filter((r) => r.handover !== null);
     if (handoverRows.length) {
@@ -911,15 +912,31 @@ export class Store {
           const nextForkedFrom = row.forked_from ?? link.sourceId;
           // Assistant threads only keep the direct parent pointer for lineage, never a sidebar topic drawer.
           if (assistantIds.has(row.id)) {
-            if (nextForkedFrom !== row.forked_from) {
-              updateThread.run(nextForkedFrom, row.fork_group, row.fork_kind, row.id);
+            if (nextForkedFrom !== row.forked_from || row.fork_group !== null || row.fork_kind !== null) {
+              updateThread.run(nextForkedFrom, null, null, row.id);
               row.forked_from = nextForkedFrom;
+              row.fork_group = null;
+              row.fork_kind = null;
             }
             continue;
           }
-          const resolvedGroup = row.fork_group ?? resolveGroupRoot(row.id, link.sourceId);
-          const nextForkGroup = resolvedGroup === row.id ? null : resolvedGroup;
-          const nextForkKind = row.fork_kind ?? (nextForkGroup ? 'handoff' : null);
+          // On upgrades from v1/v2, keep rows with fork_group = null ungrouped so user promotions are
+          // preserved; only recover rows matching v1's exact title-regex misclassification fingerprint.
+          const isV1AssistantTitleMiss = done === true
+            && row.fork_group === null
+            && row.fork_kind === null
+            && row.forked_from === link.sourceId
+            && /^助手(?:（接手）)*$/.test(row.title);
+          let nextForkGroup: string | null;
+          let nextForkKind: string | null;
+          if (!fromPreviousMigration || isV1AssistantTitleMiss) {
+            const resolvedGroup = row.fork_group ?? resolveGroupRoot(row.id, link.sourceId);
+            nextForkGroup = resolvedGroup === row.id ? null : resolvedGroup;
+            nextForkKind = row.fork_kind ?? (nextForkGroup ? 'handoff' : null);
+          } else {
+            nextForkGroup = row.fork_group === row.id ? null : row.fork_group;
+            nextForkKind = nextForkGroup ? (row.fork_kind ?? 'handoff') : row.fork_kind;
+          }
           if (nextForkedFrom !== row.forked_from || nextForkGroup !== row.fork_group || nextForkKind !== row.fork_kind) {
             updateThread.run(nextForkedFrom, nextForkGroup, nextForkKind, row.id);
             row.forked_from = nextForkedFrom;
@@ -1188,9 +1205,14 @@ export class Store {
     const current = this.getThread(id);
     if (!current) return;
     const next = { ...current, ...patch, updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt };
+    // Promoting a migrated legacy handoff out of its topic drawer durably detaches the legacy link so
+    // future migration versions can never re-nest it, while forked_from preserves ancestor lineage.
+    const nextHandover = 'forkGroup' in patch && patch.forkGroup === null && current.handover && !current.handover.detached
+      ? { ...current.handover, detached: true }
+      : current.handover ?? null;
     this.db
       .prepare(
-        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ? WHERE id = ?',
+        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ?, handover = ? WHERE id = ?',
       )
       .run(
         next.title,
@@ -1213,6 +1235,7 @@ export class Store {
         next.forkGroup ?? null,
         next.forkKind ?? null,
         next.forkTag ?? null,
+        nextHandover ? JSON.stringify(nextHandover) : null,
         id,
       );
   }

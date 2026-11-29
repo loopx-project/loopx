@@ -89,28 +89,37 @@ test('legacy handover chains migrate idempotently using persisted assistant iden
     assert.equal(store.getThread('grouped-handoff-2')?.forkedFrom, 'grouped-handoff');
     assert.equal(store.getThread('grouped-handoff-2')?.forkKind, 'handoff');
 
-    // Reopening is idempotent, and a subsequent user promote (forkGroup=null) is preserved across restarts.
+    // Reopening is idempotent, and a subsequent user promote (forkGroup=null) detaches the legacy link
+    // so even resetting the migration marker cannot re-nest the promoted thread across future upgrades.
     store.updateThread('mid', { forkGroup: null, forkKind: null });
+    assert.equal(store.getThread('mid')?.handover?.detached, true, 'promote durably detaches legacy handover metadata');
     store.close();
+    const dbAfterPromote = new DatabaseSync(join(root, 'hub.db'));
+    dbAfterPromote.prepare("DELETE FROM hub_settings WHERE key = 'migration.legacyHandoversToForkGroup'").run();
+    dbAfterPromote.close();
     store = new Store(root);
-    assert.equal(store.getThread('mid')?.forkGroup, null, 'post-migration promote stays independent across restarts');
+    assert.equal(store.getThread('mid')?.forkGroup, null, 'post-migration promote stays independent across restarts and future migrations');
+    assert.equal(store.getThread('mid')?.forkedFrom, 'root', 'promoted legacy handoff preserves forkedFrom lineage');
     assert.equal(store.getThread('leaf')?.forkGroup, 'root');
     assert.equal(store.getThread('grouped-handoff')?.forkedFrom, 'fork-a');
     assert.equal(store.getThread('proj-assistant-next')?.forkGroup, 'proj-assistant');
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('v2 legacy handover migration recovers databases that already ran v1 boolean marker', () => {
+test('v3 legacy handover migration cleans v1-grouped custom assistants and preserves user promotions across v1/v2 upgrades', () => {
   const root = mkdtempSync(join(tmpdir(), 'loochat-handover-migrate-v1-'));
   let store = new Store(root);
   try {
     const create = (id: string, title: string, extra: { forkedFrom?: string | null; forkGroup?: string | null; forkKind?: 'fork' | 'handoff' | 'ask' | null } = {}) =>
       store.createThread({ id, cwd: '/project', agent: 'test', title, permissionMode: 'auto_edit', model: null, effort: null, ...extra });
 
-    // Simulate state left behind by v1 (migration.legacyHandoversToForkGroup = true):
-    // - ordinary project thread titled "助手（接手）" got forkedFrom only (forkGroup & forkKind left null)
-    // - already-grouped handoff kept forkGroup only (forkedFrom & forkKind left null)
-    // - genuine personalRouter assistant kept forkedFrom only and must stay ungrouped
+    // Simulate real state left behind by v1 (migration.legacyHandoversToForkGroup = true):
+    // 1) ordinary project thread titled "助手（接手）" got forkedFrom only (forkGroup & forkKind left null)
+    // 2) already-grouped handoff kept forkGroup only (forkedFrom & forkKind left null)
+    // 3) genuine personalRouter assistant titled "助手（接手）" kept forkedFrom only and must stay ungrouped
+    // 4) custom-titled personalRouter assistant was MISTAKENLY grouped by v1 (forkGroup & forkKind set) -> must be cleared
+    // 5) normal v1-migrated handoff promoted by user on v1 (forkGroup=null, forkKind=null, forkedFrom=source) -> must stay promoted
+    // 6) already-grouped legacy handoff promoted by user on v1 (forkGroup=null, forkKind=null, forkedFrom=null) -> must stay promoted & backfill forkedFrom
     create('proj-root', '助手');
     create('proj-next', '助手（接手）', { forkedFrom: 'proj-root', forkGroup: null, forkKind: null });
     create('topic-root', '需求梳理');
@@ -118,7 +127,13 @@ test('v2 legacy handover migration recovers databases that already ran v1 boolea
     create('grouped-next', '子方案（接手）', { forkedFrom: null, forkGroup: 'topic-root', forkKind: null });
     create('real-assistant-1', '助手');
     create('real-assistant-2', '助手（接手）', { forkedFrom: 'real-assistant-1', forkGroup: null, forkKind: null });
-    store.saveHubSetting('personalRouter', { threadId: 'real-assistant-2', introduced: true, lastReply: null, lastReplyAt: null });
+    create('custom-assistant-1', '私人管家');
+    create('custom-assistant-2', '私人管家（接手）', { forkedFrom: 'custom-assistant-1', forkGroup: 'custom-assistant-1', forkKind: 'handoff' });
+    store.appendEvent('custom-assistant-1', 't-router', 'turn.started', { text: '早安', personalOrigin: 'person' });
+    create('promoted-root', '老需求');
+    create('promoted-normal', '老需求（接手）', { forkedFrom: 'promoted-root', forkGroup: null, forkKind: null });
+    create('promoted-grouped', '子方案（接手）', { forkedFrom: null, forkGroup: null, forkKind: null });
+    store.saveHubSetting('personalRouter', { threadId: 'real-assistant-2', introduced: true, lastReply: null, lastReplyAt: null, retiring: ['real-assistant-1'] });
     store.close();
 
     const db = new DatabaseSync(join(root, 'hub.db'));
@@ -126,6 +141,9 @@ test('v2 legacy handover migration recovers databases that already ran v1 boolea
     setHandover.run(JSON.stringify({ sourceId: 'proj-root', title: '助手', agent: 'test', mode: 'continue' }), 'proj-next');
     setHandover.run(JSON.stringify({ sourceId: 'fork-child', title: '子方案', agent: 'test', mode: 'continue' }), 'grouped-next');
     setHandover.run(JSON.stringify({ sourceId: 'real-assistant-1', title: '助手', agent: 'test', mode: 'branch' }), 'real-assistant-2');
+    setHandover.run(JSON.stringify({ sourceId: 'custom-assistant-1', title: '私人管家', agent: 'test', mode: 'branch' }), 'custom-assistant-2');
+    setHandover.run(JSON.stringify({ sourceId: 'promoted-root', title: '老需求', agent: 'test', mode: 'continue' }), 'promoted-normal');
+    setHandover.run(JSON.stringify({ sourceId: 'fork-child', title: '子方案', agent: 'test', mode: 'continue' }), 'promoted-grouped');
     db.prepare("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('migration.legacyHandoversToForkGroup', 'true')").run();
     db.close();
 
@@ -141,7 +159,21 @@ test('v2 legacy handover migration recovers databases that already ran v1 boolea
     assert.equal(store.getThread('real-assistant-2')?.forkedFrom, 'real-assistant-1');
     assert.equal(store.getThread('real-assistant-2')?.forkGroup, null);
     assert.equal(store.getThread('real-assistant-2')?.forkKind, null);
-    assert.equal(store.hubSetting('migration.legacyHandoversToForkGroup', 0), 2);
+
+    // Custom-titled personal assistant that v1 mistakenly grouped must have forkGroup & forkKind cleared.
+    assert.equal(store.getThread('custom-assistant-2')?.forkedFrom, 'custom-assistant-1');
+    assert.equal(store.getThread('custom-assistant-2')?.forkGroup, null);
+    assert.equal(store.getThread('custom-assistant-2')?.forkKind, null);
+
+    // Both v1 user-promoted legacy handoffs must remain top-level while retaining direct lineage.
+    assert.equal(store.getThread('promoted-normal')?.forkedFrom, 'promoted-root');
+    assert.equal(store.getThread('promoted-normal')?.forkGroup, null);
+    assert.equal(store.getThread('promoted-normal')?.forkKind, null);
+    assert.equal(store.getThread('promoted-grouped')?.forkedFrom, 'fork-child');
+    assert.equal(store.getThread('promoted-grouped')?.forkGroup, null);
+    assert.equal(store.getThread('promoted-grouped')?.forkKind, null);
+
+    assert.equal(store.hubSetting('migration.legacyHandoversToForkGroup', 0), 3);
 
     // Reopen again: stays identical and does not re-run.
     store.close();
@@ -149,6 +181,26 @@ test('v2 legacy handover migration recovers databases that already ran v1 boolea
     assert.equal(store.getThread('proj-next')?.forkGroup, 'proj-root');
     assert.equal(store.getThread('grouped-next')?.forkedFrom, 'fork-child');
     assert.equal(store.getThread('real-assistant-2')?.forkGroup, null);
+    assert.equal(store.getThread('custom-assistant-2')?.forkGroup, null);
+    assert.equal(store.getThread('custom-assistant-2')?.forkKind, null);
+    assert.equal(store.getThread('promoted-normal')?.forkGroup, null);
+    assert.equal(store.getThread('promoted-grouped')?.forkGroup, null);
+    assert.equal(store.getThread('promoted-grouped')?.forkedFrom, 'fork-child');
+
+    // Also verify v2 -> v3 upgrade path: even a promoted "助手（接手）" thread on v2 (marker=2) is NOT re-nested,
+    // while a v2-preserved bad fork_group on a custom assistant IS cleared.
+    store.close();
+    const dbV2 = new DatabaseSync(join(root, 'hub.db'));
+    dbV2.prepare("UPDATE threads SET fork_group = NULL, fork_kind = NULL WHERE id = 'proj-next'").run();
+    dbV2.prepare("UPDATE threads SET fork_group = 'custom-assistant-1', fork_kind = 'handoff' WHERE id = 'custom-assistant-2'").run();
+    dbV2.prepare("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('migration.legacyHandoversToForkGroup', '2')").run();
+    dbV2.close();
+
+    store = new Store(root);
+    assert.equal(store.getThread('proj-next')?.forkGroup, null, 'v2->v3 preserves promoted project thread even if titled 助手（接手）');
+    assert.equal(store.getThread('custom-assistant-2')?.forkGroup, null, 'v2->v3 clears stale fork_group left on custom assistant');
+    assert.equal(store.getThread('custom-assistant-2')?.forkKind, null);
+    assert.equal(store.hubSetting('migration.legacyHandoversToForkGroup', 0), 3);
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
