@@ -617,6 +617,22 @@ The local Chat HTTP read is `GET /api/chat/delivery-review?goal_id=example-goal`
 Lark continues using its existing Goal Channel projection; this slice adds no
 Lark card or notification and does not qualify cross-channel presentation parity.
 
+### 阅读返回的长答复 / Read a completed long answer
+
+当最后一条消息是已完成的长答复时，重新打开对话会从其送达状态和正文开头显示，避开固定的
+「查找对话」工具栏。向上滚动阅读旧内容后，新消息不会强制把你拉回底部；点击
+**回到最新消息**可恢复跟随。答复末尾的 **单独阅读完整答复** 可打开独立阅读页。
+这些阅读操作不会启动新的 Turn，也不会把“已送达”变成结果已通过验收。
+
+English: When the last message is a completed long return, reopening the
+conversation positions its delivery status and opening paragraph below the fixed Find control. Scroll
+up to read older content without new messages pulling you to the bottom; choose
+**Latest message** to follow again. **Read full answer separately** at the end of
+the answer opens its reader. Reading starts no new Turn, and delivery does not
+mean the result passed acceptance.
+
+<img src="../assets/personal-workspace/returned-answer-reading.png" alt="Synthetic completed answer: delivery status and opening paragraph remain visible below Find on a narrow screen" width="390" />
+
 ### 查找先前的要求和答复 / Find earlier instructions and answers
 
 在管家或 Goal 的**对话**中点击 **查找对话 / Find in conversation**，输入原消息中的
