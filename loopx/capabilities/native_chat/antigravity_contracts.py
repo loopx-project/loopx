@@ -9,6 +9,8 @@ JsonMap: TypeAlias = Mapping[str, object]
 JsonSeq: TypeAlias = Sequence[object]
 IndexedStep: TypeAlias = tuple[int, JsonDict]
 
+INTERRUPTED_PLANNER_STATUSES = ("CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_ERROR")
+
 
 class AntigravityStepMetadataDict(TypedDict, total=False):
     createdAt: str

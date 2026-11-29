@@ -20,6 +20,7 @@ from ...chat import (
 from ...chat_agent import CodexChatAgentError
 from .antigravity_activity import AntigravityActivity, _clean_thinking_summary
 from .antigravity_contracts import (
+    INTERRUPTED_PLANNER_STATUSES,
     AntigravityRpcResponseDict,
     IndexedStep,
     JsonDict,
@@ -379,7 +380,7 @@ def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> di
     for index, step in current_steps:
         if (
             step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-            or step.get("status") == "CORTEX_STEP_STATUS_CANCELED"
+            or step.get("status") in INTERRUPTED_PLANNER_STATUSES
         ):
             continue
         planner = step.get("plannerResponse")
@@ -462,7 +463,9 @@ def _turn_progress_snapshot(
             if step_status == "CORTEX_STEP_STATUS_CANCELED":
                 response_text = None
                 thinking = None
-            if (isinstance(response_text, str) and response_text.strip()) or index in tool_plan_steps:
+            # Keep previously admitted IDs for deduplication without reopening retries on a failed plan.
+            has_tool_plan = step_status not in INTERRUPTED_PLANNER_STATUSES and index in tool_plan_steps
+            if (isinstance(response_text, str) and response_text.strip()) or has_tool_plan:
                 error_fence_active, settled_thinking_only_retries = False, 0
             elif error_fence_active:
                 if settled_thinking_only_retries >= 1:

@@ -4776,6 +4776,80 @@ theorem antigravity_canceled_tool_does_not_override_other_progress
     antigravityPlannedToolProgressTime old now true seen
       (antigravityObserveToolOnPlanner seen step callId hasUsableName true) = now := rfl
 
+/- The per-turn cache retains the first usable declaration of a tool ID.
+   An interrupted snapshot contributes neither new IDs nor retry-fence
+   evidence, even if the step owned an ID before the interruption. -/
+inductive AntigravityToolPlannerStatus where
+  | active | done | canceled | error
+
+def antigravityPlannerToolInterrupted (status : AntigravityToolPlannerStatus) : Bool :=
+  match status with
+  | .canceled | .error => true
+  | .active | .done => false
+
+def antigravityObserveToolOnPlannerStatus (seen : List (Nat × Nat)) (step : Nat)
+    (callId : Option Nat) (hasUsableName : Bool) (status : AntigravityToolPlannerStatus) : List (Nat × Nat) :=
+  antigravityObserveToolOnPlanner seen step callId hasUsableName (antigravityPlannerToolInterrupted status)
+
+def antigravityCurrentToolPlan (seen : List (Nat × Nat)) (step : Nat)
+    (status : AntigravityToolPlannerStatus) : Bool :=
+  !antigravityPlannerToolInterrupted status && antigravityToolStepAdmitsRetry seen step
+
+theorem antigravity_errored_planner_tool_batch_preserves_observations
+    (calls : List (Option Nat × Bool)) (seen : List (Nat × Nat)) (step : Nat) :
+    calls.foldl (fun acc call => antigravityObserveToolOnPlannerStatus acc step call.1 call.2 .error) seen =
+      seen := by
+  induction calls with
+  | nil => rfl
+  | cons call remaining ih =>
+    simpa [List.foldl, antigravityObserveToolOnPlannerStatus, antigravityObserveToolOnPlanner,
+      antigravityPlannerToolInterrupted] using ih
+
+theorem antigravity_errored_planner_new_tool_id_keeps_idle_time (seen : List (Nat × Nat)) (old now step id : Nat) :
+    antigravityPlannedToolProgressTime old now false seen
+      (antigravityObserveToolOnPlannerStatus seen step (some id) true .error) = old := by
+  simp [antigravityPlannedToolProgressTime, antigravityObserveToolOnPlannerStatus, antigravityObserveToolOnPlanner,
+    antigravityPlannerToolInterrupted]
+
+theorem antigravity_current_error_blocks_previously_admitted_tool_plan (seen : List (Nat × Nat)) (step : Nat) :
+    antigravityCurrentToolPlan seen step .error = false := rfl
+
+theorem antigravity_current_cancel_blocks_previously_admitted_tool_plan (seen : List (Nat × Nat)) (step : Nat) :
+    antigravityCurrentToolPlan seen step .canceled = false := rfl
+
+theorem antigravity_errored_tool_plan_cannot_reopen_fenced_retry
+    (seen : List (Nat × Nat)) (step settledRetries : Nat) (alreadySettled : 1 ≤ settledRetries) :
+    antigravityPlannerAllowedByErrorFence true settledRetries false none
+      (antigravityCurrentToolPlan seen step .error) = false := by
+  simp [antigravityPlannerAllowedByErrorFence, antigravityPlannerReopensErrorFence,
+    antigravityPlannerProgressAnswer, antigravity_current_error_blocks_previously_admitted_tool_plan,
+    Nat.not_lt.mpr alreadySettled]
+
+theorem antigravity_tool_id_first_seen_errored_can_enter_on_active_step (seen : List (Nat × Nat))
+    (id failedStep activeStep : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    antigravityObserveToolOnPlannerStatus
+      (antigravityObserveToolOnPlannerStatus seen failedStep (some id) true .error) activeStep (some id) true .active =
+      (id, activeStep) :: seen :=
+  antigravity_new_tool_id_records_first_step seen id activeStep fresh
+
+theorem antigravity_admitted_tool_id_survives_error_and_replay
+    (seen : List (Nat × Nat)) (id first later : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    let admitted := antigravityObserveToolOnPlannerStatus seen first (some id) true .active
+    antigravityObserveToolOnPlannerStatus
+      (antigravityObserveToolOnPlannerStatus admitted first (some id) true .error) later (some id) true .done =
+      admitted :=
+  antigravity_tool_id_replay_cannot_record_a_second_step seen id first later fresh
+
+theorem antigravity_done_planner_first_tool_still_advances_time (seen : List (Nat × Nat))
+    (old now id step : Nat) (fresh : (seen.any fun entry => entry.1 == id) = false) :
+    antigravityPlannedToolProgressTime old now false seen
+      (antigravityObserveToolOnPlannerStatus seen step (some id) true .done) = now :=
+  antigravity_new_tool_id_advances_idle_time seen old now id step fresh
+
+theorem antigravity_error_tool_keeps_independent_status_progress (seen : List (Nat × Nat)) (old now step id : Nat) :
+    antigravityPlannedToolProgressTime old now true seen
+      (antigravityObserveToolOnPlannerStatus seen step (some id) true .error) = now := rfl
+
 /- Canceled planner summaries project as absent. Other progress covers
    independently observed status, tool, and command changes. -/
 def antigravityIdleThinkingText (normalize : String → String) (canceled : Bool)
@@ -6176,5 +6250,15 @@ theorem antigravity_real_status_progress_advances_time_with_final_command
 #print axioms antigravity_cancellation_preserves_final_command_state
 #print axioms antigravity_first_final_exit_extends_idle_time
 #print axioms antigravity_real_status_progress_advances_time_with_final_command
+
+#print axioms antigravity_errored_planner_tool_batch_preserves_observations
+#print axioms antigravity_errored_planner_new_tool_id_keeps_idle_time
+#print axioms antigravity_current_error_blocks_previously_admitted_tool_plan
+#print axioms antigravity_current_cancel_blocks_previously_admitted_tool_plan
+#print axioms antigravity_errored_tool_plan_cannot_reopen_fenced_retry
+#print axioms antigravity_tool_id_first_seen_errored_can_enter_on_active_step
+#print axioms antigravity_admitted_tool_id_survives_error_and_replay
+#print axioms antigravity_done_planner_first_tool_still_advances_time
+#print axioms antigravity_error_tool_keeps_independent_status_progress
 
 end StewardPrSignalPagination

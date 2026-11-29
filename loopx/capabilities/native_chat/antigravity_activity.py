@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from ...presentation.codex_activity import CodexActivitySteps
+from .antigravity_contracts import INTERRUPTED_PLANNER_STATUSES
 
 _BOILERPLATE_THINKING_PREFIXES = (
     "i'm thinking through how to approach this.",
@@ -106,7 +107,7 @@ class AntigravityActivity:
             item_id = f"agy_think_{index}"
             planner = native.get("plannerResponse")
             thinking = planner.get("thinking") if isinstance(planner, dict) else None
-            interrupted = status in {"CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_ERROR"}
+            interrupted = status in INTERRUPTED_PLANNER_STATUSES
             summary = (
                 _clean_thinking_summary(thinking)
                 if not interrupted and item_id not in self.completed
