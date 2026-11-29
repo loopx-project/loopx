@@ -26,10 +26,10 @@
     "ambiguous_score_countable_cell_count": 0,
     "in_flight_run_count": 2,
     "matched_pair_countable_count": 3,
-    "factorial_contrast_count": 1,
-    "factorial_contrast_countable_count": 1,
-    "runtime_observation_count": 6,
-    "runtime_classification_counts": { "running_qualified": 2, "terminal_qualified": 4 }
+    "factorial_contrast_count": 0,
+    "factorial_contrast_countable_count": 0,
+    "runtime_observation_count": 2,
+    "runtime_classification_counts": { "running_qualified": 2 }
   },
   "arms": [
     {
@@ -70,8 +70,8 @@
     },
     {
       "arm_id": "loopx_hint", "arm_role": "treatment", "factor_assignments": { "orchestrator": "loopx", "domain_hint": "swe" },
-      "protocol_counts": { "loopx-hint-v1": 1 }, "runner_revision_counts": { "runner-demo-1": 1 }, "orchestrator_runtime_counts": { "{\"provider_id\": \"loopx\", \"revision\": \"loopx-demo-1\"}": 1 },
-      "intended_case_count": 2, "run_count": 1, "terminal_run_count": 1, "selected_score_countable_case_count": 1, "coverage_rate": 0.5,
+      "protocol_counts": { "loopx-hint-v1": 2 }, "runner_revision_counts": { "runner-demo-1": 2 }, "orchestrator_runtime_counts": { "{\"provider_id\": \"loopx\", \"revision\": \"loopx-demo-1\"}": 2 },
+      "intended_case_count": 2, "run_count": 2, "terminal_run_count": 1, "selected_score_countable_case_count": 1, "coverage_rate": 0.5,
       "metrics": {
         "feature": { "case_denominator": 1, "value_sum": 10, "value_mean": 10, "value_median": 10, "value_min": 10, "value_max": 10, "case_macro_rate": 1, "suite_micro_rate": 1, "suite_micro_numerator": 10, "suite_micro_denominator": 10 },
         "preservation": { "case_denominator": 1, "value_sum": 20, "value_mean": 20, "value_median": 20, "value_min": 20, "value_max": 20, "case_macro_rate": 1, "suite_micro_rate": 1, "suite_micro_numerator": 20, "suite_micro_denominator": 20 },
@@ -152,6 +152,18 @@
       "metrics": { "feature": { "value": 9, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 0, "higher_is_better": true } },
       "countability": { "integrity_qualified": true, "official_result_present": true, "score_countable": true }, "treatment_fidelity": "qualified", "effort": { "duration_ms": 7200000 }, "redacted_insight": null,
       "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T19:00:00+00:00", "source_revision": "demo-source-1" }
+    },
+    {
+      "run_id": "run-loopx-state", "case_id": "case-state-transition", "arm_id": "loopx_plain", "arm_role": "treatment", "status": "running", "protocol_id": "loopx-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T20:00:00+00:00",
+      "metrics": {},
+      "countability": { "integrity_qualified": true, "official_result_present": false, "score_countable": false }, "treatment_fidelity": "qualified", "effort": {}, "redacted_insight": null,
+      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T20:00:00+00:00", "source_revision": "demo-source-1" }
+    },
+    {
+      "run_id": "run-loopx-hint-state", "case_id": "case-state-transition", "arm_id": "loopx_hint", "arm_role": "treatment", "status": "running", "protocol_id": "loopx-hint-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T20:00:00+00:00",
+      "metrics": {},
+      "countability": { "integrity_qualified": true, "official_result_present": false, "score_countable": false }, "treatment_fidelity": "qualified", "effort": {}, "redacted_insight": null,
+      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T20:00:00+00:00", "source_revision": "demo-source-1" }
     }
   ],
   "authority": { "score_source": "benchmark_experiment_board_row_v0", "matched_comparison_source": "benchmark_experiment_board_v0", "factorial_comparison_source": null, "manifest_changes_scores": false, "dashboard_is_execution_authority": false },

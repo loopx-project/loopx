@@ -1203,3 +1203,56 @@ def test_dashboard_projects_runtime_observations_into_the_campaign_block() -> No
         if dashboard["factorial_contrasts"]
         else None
     )
+
+
+def test_shipped_dashboard_example_satisfies_projection_invariants() -> None:
+    """The dashboard's default payload must be something the reducer could emit."""
+
+    from loopx.capabilities.benchmark_toolkit.runtime_observation import (
+        BenchmarkRuntimeClassification,
+    )
+
+    example = json.loads(
+        (
+            REPO_ROOT / "apps/presentation/dashboard/public/benchmark-study.example.json"
+        ).read_text(encoding="utf-8")
+    )
+    campaign = example["campaign"]
+    runs = example["runs"]
+
+    counts = campaign["runtime_classification_counts"]
+    assert set(counts) <= {item.value for item in BenchmarkRuntimeClassification}
+    assert sum(counts.values()) == campaign["runtime_observation_count"]
+
+    contrasts = example["factorial_contrasts"]
+    assert campaign["factorial_contrast_count"] == len(contrasts)
+    assert campaign["factorial_contrast_countable_count"] == sum(
+        bool(item["factorial_contrast_countable"]) for item in contrasts
+    )
+
+    assert campaign["in_flight_run_count"] == sum(
+        run["status"] == "running" for run in runs
+    )
+    cell_count = campaign["intended_case_count"] * campaign["intended_arm_count"]
+    assert campaign["intended_cell_denominator"] == cell_count
+    selected = {
+        (run["case_id"], run["arm_id"])
+        for run in runs
+        if run["countability"]["score_countable"]
+    }
+    assert campaign["selected_score_countable_cell_count"] == len(selected)
+    assert campaign["selected_score_countable_coverage_rate"] == len(selected) / cell_count
+    assert campaign["matched_pair_countable_count"] == sum(
+        bool(comparison["matched_pair_countable"])
+        for case in example["cases"]
+        for comparison in case["eligible_comparisons"]
+    )
+    for arm in example["arms"]:
+        arm_runs = [run for run in runs if run["arm_id"] == arm["arm_id"]]
+        assert arm["run_count"] == len(arm_runs)
+        assert arm["terminal_run_count"] == sum(
+            run["status"] in {"completed", "runner_invalid", "cancelled"}
+            for run in arm_runs
+        )
+        assert sum(arm["protocol_counts"].values()) == len(arm_runs)
+        assert sum(arm["runner_revision_counts"].values()) == len(arm_runs)
