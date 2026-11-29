@@ -424,3 +424,31 @@ def test_adoption_rejects_invalid_or_expired_deadline_before_io(tmp_path, monkey
         adopt_todo_context({}, tmp_path / "absent", "digest", source_todo_id="source",
             todo_id="destination", operation_id="original", expected_revision="revision",
             lease_key="lease", lease_version=1, deadline=deadline)
+
+
+def test_adopt_todo_context_runs_inside_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.hosts import research_checkpoint
+
+    fingerprints: list[str] = []
+    original = effect_runtime._runtime_fingerprint
+
+    def count_fingerprint(*a, **kw):
+        value = original(*a, **kw)
+        fingerprints.append(value)
+        return value
+
+    def scoped_probe(*_args, **_kwargs):
+        first = effect_runtime.effect_runtime_result("runtime.ping", {})
+        second = effect_runtime.effect_runtime_result("runtime.ping", {})
+        return {"first": first["ready"], "second": second["ready"]}
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_fingerprint)
+    monkeypatch.setattr(research_checkpoint, "_adopt_todo_context_scoped", scoped_probe)
+    result = adopt_todo_context(
+        {}, tmp_path / "unit", "digest", source_todo_id="source",
+        todo_id="destination", operation_id="op", expected_revision="rev",
+        lease_key="lease", lease_version=1,
+    )
+    assert result == {"first": True, "second": True}
+    assert len(fingerprints) == 1

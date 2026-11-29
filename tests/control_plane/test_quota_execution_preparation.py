@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,10 +14,16 @@ import sys
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.time import now_utc, utc_isoformat
-from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
+from loopx.control_plane.testing.canary_harness import write_fixture_registry
+from loopx.entrypoint import main as loopx_cli_main
 from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
     apply_selected_todo_execution_preparation,
@@ -27,6 +35,52 @@ from loopx.control_plane.quota.execution_preparation import (
 GOAL = "goal-execution-preparation"
 TODO = "todo_execution_preparation"
 AGENT = "agent-a"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("exec-prep-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def run_json_cli_result(
+    *args: str,
+    registry_path: Path,
+    runtime_root: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[int, dict]:
+    argv = ["--format", "json", "--registry", str(registry_path)]
+    if runtime_root is not None:
+        argv.extend(["--runtime-root", str(runtime_root)])
+    argv.extend(args)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    target_cwd = REPO_ROOT if cwd is None else cwd
+    try:
+        os.chdir(target_cwd)
+        with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = int(loopx_cli_main(argv))
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.chdir(previous_cwd)
+    raw = stdout_buf.getvalue().strip()
+    assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
+    return code, json.loads(raw)
 
 
 def test_default_runner_keeps_a_valid_receipt_when_stderr_is_undecodable(
@@ -131,7 +185,6 @@ def _run(
     write_scopes: list[str] | None = None,
     guard_cwd: Path | None = None,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
     state = tmp_path / "state.md"
@@ -1412,7 +1465,6 @@ def _writeback_guard_fixture(
 ):
     from types import SimpleNamespace
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir(parents=True, exist_ok=True)
     state_path = project / "ACTIVE_GOAL_STATE.md"

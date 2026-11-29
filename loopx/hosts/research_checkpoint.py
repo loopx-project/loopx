@@ -15,7 +15,10 @@ import os
 import time
 from pathlib import Path, PurePosixPath
 
-from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from loopx.control_plane.coordination.canonical_snapshot import read_canonical_snapshot
 
 
@@ -218,6 +221,24 @@ def adopt_todo_context(env: dict[str, str], unit: Path, digest: str, *, source_t
     caller's original deadline when supplied. This IO allowance grants no lease
     extension and does not alter the typed continuation owner.
     """
+    with effect_runtime_request_scope():
+        return _adopt_todo_context_scoped(
+            env,
+            unit,
+            digest,
+            source_todo_id=source_todo_id,
+            todo_id=todo_id,
+            operation_id=operation_id,
+            expected_revision=expected_revision,
+            lease_key=lease_key,
+            lease_version=lease_version,
+            deadline=deadline,
+        )
+
+
+def _adopt_todo_context_scoped(env: dict[str, str], unit: Path, digest: str, *, source_todo_id: str,
+                               todo_id: str, operation_id: str, expected_revision: str,
+                               lease_key: str, lease_version: int, deadline: float | None = None) -> dict:
     from loopx.control_plane.turn_driver.codex_sessions import select_codex_cli_session
     from loopx.control_plane.todos.provider_projection import (
         settle_canonical_todo_projection, projection_delivery_requires_ack,

@@ -13,7 +13,10 @@ import json
 
 from ...agent_registry import require_registered_agent_id
 from ...control_plane.capability_hooks import PostWritebackHookRegistration
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
 )
@@ -222,6 +225,38 @@ def prepare_result_attachment(
     _committed_source_snapshot=...,
 ):
     """Validate before primary commit; this path never appends graph evidence."""
+    with effect_runtime_request_scope():
+        return _prepare_result_attachment_scoped(
+            attachment,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            turn_instance_id=turn_instance_id,
+            _replay_committed_at=_replay_committed_at,
+            _current_events=_current_events,
+            _link_options=_link_options,
+            _prepared_source=_prepared_source,
+            _committed_source_snapshot=_committed_source_snapshot,
+        )
+
+
+def _prepare_result_attachment_scoped(
+    attachment,
+    *,
+    registry_path,
+    runtime_root,
+    goal_id,
+    agent_id,
+    todo_id,
+    turn_instance_id,
+    _replay_committed_at=None,
+    _current_events=None,
+    _link_options=None,
+    _prepared_source=None,
+    _committed_source_snapshot=...,
+):
     result = normalize_result_attachment(attachment)
     if not (agent_id and todo_id and turn_instance_id):
         raise ValueError(
@@ -422,6 +457,20 @@ def _committed_finding_feedback(*, registry_path, runtime_root, goal_id, agent_i
 def record_work_finding(attachment, *, registry_path, runtime_root, goal_id, agent_id,
                         todo_id, turn_instance_id):
     """Record a finding on an open owned Todo without committing a Turn."""
+    with effect_runtime_request_scope():
+        return _record_work_finding_scoped(
+            attachment,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            turn_instance_id=turn_instance_id,
+        )
+
+
+def _record_work_finding_scoped(attachment, *, registry_path, runtime_root, goal_id, agent_id,
+                                todo_id, turn_instance_id):
     if not (agent_id and todo_id and turn_instance_id):
         raise ValueError("A work finding requires --agent-id, --todo-id and --turn-instance-id")
     require_registered_agent_id(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id)
@@ -502,6 +551,28 @@ def deliver_result_attachment(
     turn_instance_id,
 ):
     """Consume only a committed primary record; report partial failure for replay."""
+    with effect_runtime_request_scope():
+        return _deliver_result_attachment_scoped(
+            payload=payload,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            turn_instance_id=turn_instance_id,
+        )
+
+
+def _deliver_result_attachment_scoped(
+    *,
+    payload,
+    registry_path,
+    runtime_root,
+    goal_id,
+    agent_id,
+    todo_id,
+    turn_instance_id,
+):
     attachment = payload.get("explore_result")
     if attachment is None:
         return None

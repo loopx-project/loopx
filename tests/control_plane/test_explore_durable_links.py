@@ -98,3 +98,64 @@ def test_ninth_capture_keeps_history_and_survives_real_cli_replay(tmp_path, prov
     rendered_rows = _result_rows(runtime, GOAL_ID, registry)
     assert len(rendered_rows) == 9
     assert all([t["todo_id"] for t in row["linked_todos"]] == [TODO_ID] for row in rendered_rows)
+
+
+def test_explore_writeback_reuses_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.capabilities.explore.result_writeback import record_work_finding
+    from loopx.control_plane import effect_runtime
+
+    project, runtime, registry = _write_fixture(tmp_path)
+    config = json.loads(registry.read_text())
+    config["goals"][0].update(
+        explore_graph={"enabled": True},
+        spawn_policy={"allowed": False, "explore_harness": {"enabled": True}},
+    )
+    registry.write_text(json.dumps(config))
+    rows = read_fixture_todos(project / config["goals"][0]["state_file"])
+    next(row for row in rows if row["todo_id"] == TODO_ID)["claimed_by"] = AGENT_ID
+    initialize_canonical_authority(
+        runtime, GOAL_ID,
+        build_todo_runtime_shadow_projection(goal_id=GOAL_ID, todos=rows, handoff_mode="hard_lease"),
+        state_path=project / config["goals"][0]["state_file"], provider="file",
+    )
+    acquire_task_lease(
+        registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID,
+        todo_id=TODO_ID, owner=AGENT_ID, idempotency_key="scoped-writeback",
+    )
+    args = dict(
+        registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID,
+        agent_id=AGENT_ID, todo_id=TODO_ID, turn_instance_id=TURN_ID,
+    )
+    fingerprints: list[str] = []
+    original = effect_runtime._runtime_fingerprint
+
+    def count_fingerprint(*a, **kw):
+        value = original(*a, **kw)
+        fingerprints.append(value)
+        return value
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_fingerprint)
+
+    attachment_a = {**ATTACHMENT, "node_id": "question-scope-a", "question": "Scoped prepare?", "status": "confirmed"}
+    fingerprints.clear()
+    prepare_result_attachment(attachment_a, **args)
+    assert len(fingerprints) == 1
+
+    fingerprints.clear()
+    delivered = deliver_result_attachment(
+        payload={
+            "explore_result": attachment_a,
+            "generated_at": "2026-01-01T00:00:00Z",
+            "appended": True,
+            "settlement_identity": {"effect_id": "scope-deliver-a"},
+        },
+        **args,
+    )
+    assert delivered["ok"] is True
+    assert len(fingerprints) == 1
+
+    attachment_b = {**ATTACHMENT, "node_id": "question-scope-b", "question": "Scoped finding?", "status": "confirmed"}
+    fingerprints.clear()
+    recorded = record_work_finding(attachment_b, **args)
+    assert recorded["ok"] is True
+    assert len(fingerprints) == 1
