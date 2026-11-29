@@ -4,6 +4,8 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
+from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+from ..control_plane.quota.error_codes import QuotaIdentityPreconditionError
 from ..doctor import collect_doctor
 from ..quota import build_quota_should_run
 from ..ready_score import (
@@ -55,27 +57,43 @@ def handle_ready_score_command(
         return None
     doctor_payload = collect_doctor()
     limit = max(0, args.limit)
-    status_payload = collect_status(
-        registry_path=registry_path,
-        runtime_root_override=runtime_root_arg,
-        limit=limit,
-        goal_id=args.goal_id,
-    )
-    selected_goal_id = select_ready_score_goal_id(status_payload, args.goal_id)
-    if selected_goal_id and not args.goal_id:
+    # Readiness gaps that `status` and `quota should-run` report as typed failures
+    # are scored here too, instead of aborting the whole report with a traceback.
+    try:
         status_payload = collect_status(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             limit=limit,
-            goal_id=selected_goal_id,
+            goal_id=args.goal_id,
         )
+        selected_goal_id = select_ready_score_goal_id(status_payload, args.goal_id)
+        if selected_goal_id and not args.goal_id:
+            status_payload = collect_status(
+                registry_path=registry_path,
+                runtime_root_override=runtime_root_arg,
+                limit=limit,
+                goal_id=selected_goal_id,
+            )
+    except LocalCoordinationAuthorityUnavailable as exc:
+        status_payload = {"ok": False, "error": str(exc)}
+        selected_goal_id = args.goal_id
     quota_payload = None
-    if selected_goal_id:
-        quota_payload = build_quota_should_run(
-            status_payload,
-            goal_id=selected_goal_id,
-            agent_id=args.agent_id,
-        )
+    if selected_goal_id and status_payload.get("ok") is not False:
+        try:
+            quota_payload = build_quota_should_run(
+                status_payload,
+                goal_id=selected_goal_id,
+                agent_id=args.agent_id,
+            )
+        except QuotaIdentityPreconditionError as exc:
+            quota_payload = {
+                "ok": False,
+                "should_run": False,
+                "decision": "skip",
+                "state": "blocked_health",
+                "reason": str(exc),
+                "recommended_action": exc.recommended_action,
+            }
     payload = build_ready_score_report(
         doctor_payload=doctor_payload,
         status_payload=status_payload,
