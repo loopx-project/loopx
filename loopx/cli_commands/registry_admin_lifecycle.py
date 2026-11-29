@@ -395,6 +395,12 @@ def handle_registry_lifecycle_command(
                     ],
                 }
         except Exception as exc:
+            target_root = args.target_runtime_root or args.runtime_root
+            if target_root is None:
+                try:
+                    target_root = str(select_default_runtime_root())
+                except ValueError:
+                    target_root = None  # The failure may be the default route itself.
             payload = {
                 "ok": False,
                 "schema_version": "loopx_state_migration_v0",
@@ -403,7 +409,7 @@ def handle_registry_lifecycle_command(
                 "legacy_registry": args.legacy_registry,
                 "target_registry": str(registry_path),
                 "legacy_runtime_root": args.legacy_runtime_root,
-                "target_runtime_root": args.target_runtime_root or args.runtime_root or str(select_default_runtime_root()),
+                "target_runtime_root": target_root,
                 "selected_goal_ids": args.goal_id or ([] if not getattr(args, "all_goals", False) else ["<all-goals>"]),
                 "error": str(exc),
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),

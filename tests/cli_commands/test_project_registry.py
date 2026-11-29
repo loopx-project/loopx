@@ -2330,3 +2330,29 @@ def test_sync_global_reports_registry_and_route_failures_without_a_traceback(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False and payload["global_registry"] is None
     assert "Both default LoopX registries exist" in payload["error"]
+
+
+def test_migrate_state_reports_a_route_conflict_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from loopx import paths
+
+    current, legacy = tmp_path / ".loopx", tmp_path / ".codex" / "loopx"
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", current)
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", legacy)
+    for root in (current, legacy):
+        root.mkdir(parents=True)
+        (root / "registry.global.json").write_text('{"goals": []}', encoding="utf-8")
+    registry_path = tmp_path / "project" / ".loopx" / "registry.json"
+    registry_path.parent.mkdir(parents=True)
+    registry_path.write_text('{"goals": []}', encoding="utf-8")
+    # The route diagnosis tells the operator to pass --registry; doing so must not
+    # crash the error payload that re-selects the default route.
+    assert main([
+        "--format", "json", "--registry", str(registry_path), "migrate-state",
+        "--legacy-registry", str(legacy / "registry.global.json"),
+        "--legacy-runtime-root", str(legacy), "--all-goals",
+    ]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False and payload["target_runtime_root"] is None
+    assert "Both default LoopX registries exist" in payload["error"]
