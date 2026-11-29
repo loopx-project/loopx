@@ -95,6 +95,18 @@ REQUIRED_INSTALLED_SKILL_PHRASES = {
 }
 
 
+def _path_exists(path: Path) -> bool:
+    """``Path.exists()`` that reports an unsearchable parent as absent instead of raising.
+
+    Doctor diagnoses broken environments (for example a host sandbox that denies
+    ``~/.codex`` or a project ``.loopx``); one unreadable path must not abort the run.
+    """
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def user_local_bin() -> Path:
     return Path.home() / ".local" / "bin"
 
@@ -563,7 +575,7 @@ def installed_skill_summary(skills_roots: tuple[Path, ...]) -> dict[str, dict[st
         candidates = [
             (root, root / skill_name / "SKILL.md")
             for root in skills_roots
-            if (root / skill_name / "SKILL.md").exists()
+            if _path_exists(root / skill_name / "SKILL.md")
         ]
         selected = candidates[0] if len(candidates) == 1 else None
         selected_root = selected[0] if selected else None
@@ -878,11 +890,11 @@ def collect_doctor(
         from .slash_command_install import inspect_skill_facades
 
         agy_cfg_skills = antigravity_config_home() / "skills"
-        if (agy_cfg_skills / "loopx-project" / "SKILL.md").exists():
+        if _path_exists(agy_cfg_skills / "loopx-project" / "SKILL.md"):
             skill_roots = (agy_cfg_skills,)
             skills = installed_skill_summary(skill_roots)
             project_skill = skills["loopx-project"]
-        elif (agy_cfg_skills / "loopx" / "SKILL.md").exists():
+        elif _path_exists(agy_cfg_skills / "loopx" / "SKILL.md"):
             skill_roots = (agy_cfg_skills,)
             skills = inspect_skill_facades(agy_cfg_skills, host_surface="antigravity-app")
             project_skill = skills["loopx"]
@@ -901,7 +913,7 @@ def collect_doctor(
     globally_visible_project_skills = [
         skill_name
         for skill_name in project_scoped_skill_ids
-        if any((root / skill_name).exists() for root in skill_roots)
+        if any(_path_exists(root / skill_name) for root in skill_roots)
     ]
     default_release = command_root_summary(
         command_path,
@@ -1060,7 +1072,7 @@ def collect_doctor(
             registry_path=diagnostic_registry_path,
             runtime_root=selected_runtime_root,
         )
-        if diagnostic_registry_path.exists()
+        if _path_exists(diagnostic_registry_path)
         and local_state_route["status"] not in {"conflict", "invalid"}
         else {
             "schema_version": "runtime_projection_route_diagnostics_v0",

@@ -567,10 +567,14 @@ def inspect_skill_install_readback(
     else:
         manifest_error = None
 
+    def materialized(skill_id: str) -> bool:
+        try:
+            return (root / skill_id / "SKILL.md").is_file()
+        except OSError:
+            return False
+
     materialized_ids = sorted(
-        skill_id
-        for skill_id in required_ids
-        if (root / skill_id / "SKILL.md").is_file()
+        skill_id for skill_id in required_ids if materialized(skill_id)
     )
     missing_ids = sorted(set(required_ids) - set(materialized_ids))
     manifest_skills = (

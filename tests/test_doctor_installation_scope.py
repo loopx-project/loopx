@@ -633,3 +633,82 @@ def test_read_editable_direct_url_rejects_null_dir_info_and_unreadable_file_on_p
         assert release_manifest._owned_runtime_files(installed) == {}
     finally:
         direct_url.rmdir()
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_doctor_survives_unreadable_skill_roots_and_project_state(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    home, project = tmp_path / "home", tmp_path / "project"
+    skills = home / ".codex" / "skills"
+    (skills / "loopx-project").mkdir(parents=True)
+    (project / ".loopx").mkdir(parents=True)
+    (project / ".loopx" / "registry.json").write_text('{"goals": []}', encoding="utf-8")
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"CODEX_HOME", "AGY_HOME", "ANTIGRAVITY_HOME", "LOOPX_RUNTIME_ROOT", "LOOPX_RELEASE_ROOT"}}
+    # A host sandbox can deny listing these; doctor must report, not abort.
+    unreadable = (skills, project / ".loopx")
+    for path in unreadable:
+        path.chmod(0o000)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.entrypoint", "--format", "json", "doctor"],
+            cwd=project, env={**env, "HOME": str(home), "LOOPX_USAGE_PING": "0"},
+            capture_output=True, text=True, timeout=180,
+        )
+    finally:
+        for path in unreadable:
+            path.chmod(0o700)
+    assert "Traceback" not in result.stderr
+    assert isinstance(json.loads(result.stdout), dict)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_doctor_survives_unreadable_antigravity_skill_root(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    agy_home = tmp_path / "agy-home"
+    skills = agy_home / "skills"
+    skills.mkdir(parents=True)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "AGY_HOME",
+            "ANTIGRAVITY_HOME",
+            "CODEX_HOME",
+            "LOOPX_RUNTIME_ROOT",
+            "LOOPX_RELEASE_ROOT",
+        }
+    }
+    skills.chmod(0o000)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.entrypoint",
+                "--format",
+                "json",
+                "doctor",
+                "--agent-type",
+                "agy",
+            ],
+            cwd=tmp_path,
+            env={
+                **env,
+                "HOME": str(tmp_path / "home"),
+                "AGY_HOME": str(agy_home),
+                "LOOPX_USAGE_PING": "0",
+            },
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    finally:
+        skills.chmod(0o700)
+    assert "Traceback" not in result.stderr
+    assert isinstance(json.loads(result.stdout), dict)
