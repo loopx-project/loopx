@@ -1886,10 +1886,17 @@ def test_signal_monitor_commits_only_under_its_observed_scope(steward, tmp_path,
         ),
         ("runtime_error", "disk I/O error", False),
         ("runtime_error", "the portfolio scope changed after observation", False),
-        (
+        pytest.param(
+            "runtime_unavailable",
+            "The Agent runtime could not be prepared. Check the runtime installation and configuration, then retry.",
+            False,
+            id="runtime-unavailable-after-context",
+        ),
+        pytest.param(
             "runtime_unavailable",
             "The Agent runtime could not be prepared. Check the runtime installation and configuration, then retry.",
             True,
+            id="runtime-unavailable-context-after-terminal-failure",
         ),
         ("lock_acquire_timeout", "file lock acquisition timed out (recorded holder pid 4189)", False),
         ("runtime_error", "file lock acquisition timed out (recorded holder pid 4189)", False),
@@ -1936,13 +1943,18 @@ def test_transient_zero_effect_monitor_failures_recover_once(
     request = StewardTurnHost.monitor_restart_request(store.load_turn(sid, turn_id))
     assert request is not None and request["monitor_restart_recovery"]["original_turn_id"] == turn_id
 
+    before_recovery = local_watch_row(runtime, actor, todo_id)
     runtime._steward_monitor_next_check.clear()
     recovered = pump_steward_monitors(runtime)
+    if fail_before_context:
+        assert recovered == []
+        assert local_watch_row(runtime, actor, todo_id) == before_recovery
+        return
     assert len(recovered) == 1
     assert recovered[0]["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == turn_id
     done = finish(runtime, recovered[0])
     assert done["status"] == "completed", done
-    assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != due
+    assert local_watch_row(runtime, actor, todo_id)["next_due_at"] != before_recovery["next_due_at"]
 
     # Even if a restart carrier itself fails without polling, it must not spawn a second retry.
     store.update_turn(sid, done["turn_id"], status="failed", error_code=error_code, error=error_message)
