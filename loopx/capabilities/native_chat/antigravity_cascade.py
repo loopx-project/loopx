@@ -724,7 +724,7 @@ def _stream_planner_step(
         return False
     delta_chunk = text[len(prev_text) :]
     emitted = False
-    if delta_chunk and event_sink is not None:
+    if delta_chunk:
         if not prev_text:
             combined_marker = answer_stream.filter.marker_pending + delta_chunk.lstrip()
             continues_control_tag = bool(
@@ -753,7 +753,7 @@ def _stream_planner_step(
                     else ""
                 ) + delta_chunk
         visible_delta = answer_stream.filter.feed(delta_chunk)
-        if visible_delta:
+        if visible_delta and event_sink is not None:
             emitted = True
             event_sink("answer.delta", {"text": visible_delta})
     answer_stream.text_by_step[step_idx] = text

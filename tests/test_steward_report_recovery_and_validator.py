@@ -378,8 +378,9 @@ def test_frozen_report_recovers_host_result_contract_failure_without_model_call(
     assert task["status"] == "done"
 
 
+@pytest.mark.parametrize("layout", ["no-new-steps", "inline", "paged"])
 def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_without_codex_spawn(
-    steward, tmp_path, monkeypatch, caplog,
+    steward, tmp_path, monkeypatch, caplog, layout,
 ):
     import contextlib
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -392,6 +393,10 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     from test_native_steward_reports import configured, fake_report_model
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.report_failure_probe import (
+        _probe_antigravity_report_failure,
+        observe_antigravity_report_failure,
+    )
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
     from loopx.chat_agent import CodexChatAgentError
     from loopx.chat_manager import steward_machine_defaults
@@ -452,6 +457,17 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     if sid in runtime.adapters:
         runtime.adapters.pop(sid).close_session()
 
+    user_step = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
+    historical_answer = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+        "plannerResponse": {"response": "Synthetic answer from the previous turn"},
+    }
+    steps = [user_step, historical_answer]
+    if layout != "no-new-steps":
+        steps.extend([user_step, {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"}])
+    anchor = {"thread_id": "ag-cascade-1", "start_step_index": 2, "input_sha256": "a" * 64}
+    step_offsets = []
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -484,17 +500,18 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
                     }
                 }
             elif method == "GetCascadeTrajectory":
+                trajectory = {"cascadeId": body["cascadeId"]}
+                if layout != "paged":
+                    trajectory["steps"] = steps
                 resp = {
-                    "trajectory": {"cascadeId": body["cascadeId"]},
+                    "trajectory": trajectory,
                     "status": "CASCADE_RUN_STATUS_IDLE",
-                    "numTotalSteps": 2,
+                    "numTotalSteps": len(steps),
                 }
             elif method == "GetCascadeTrajectorySteps":
-                assert body["stepOffset"] == 0 and body["endIndex"] == 2
-                resp = {"cascadeId": body["cascadeId"], "steps": [
-                    {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
-                    {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
-                ]}
+                offset = body["stepOffset"]
+                step_offsets.append(offset)
+                resp = {"cascadeId": body["cascadeId"], "steps": steps[offset:body["endIndex"]]}
             else:
                 raise AssertionError(method)
             payload = json.dumps(resp).encode()
@@ -547,6 +564,7 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
                     event_sink("turn.started", {
                         "threadId": "ag-cascade-1",
                         "upstream_turn_id": "agy_turn_timeout_1",
+                        "native_input": anchor,
                     })
                     event_sink("agent.phase", {
                         "method": "native/timeout",
@@ -583,6 +601,17 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
         assert original["response"]["native_loopx"]["result_kind"] == "host_failure"
         assert original["upstream_turn_id"] == "agy_turn_timeout_1"
         assert not reports.health(owner)["publication_verified"]
+
+        observed = observe_antigravity_report_failure(store, original)
+        assert observed is not None and observed["native_timeout"] and observed["quota_available"]
+        assert observed["no_final_response"] is True
+        probed = _probe_antigravity_report_failure(store, original)
+        assert probed is not None
+        threads, proof = probed
+        assert threads == ["ag-cascade-1"]
+        assert proof is not None and proof["no_final_response"] is True
+        assert not proof.get("explicit_contradiction")
+        assert step_offsets == ([2, 2, 2] if layout == "paged" else [])
 
         runtime._steward_monitor_next_check.clear()
         with caplog.at_level(logging.WARNING):

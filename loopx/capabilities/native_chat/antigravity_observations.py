@@ -17,6 +17,7 @@ from .antigravity_cascade import (
     _antigravity_has_final_response,
     _antigravity_has_running_step,
     _idle_total,
+    _index_step_batch,
     _native_completion_facts,
     _observed_turn_steps,
     _open_idle_cascade,
@@ -428,30 +429,58 @@ def _steps_block_report_timeout(steps: Sequence[object]) -> bool:
     return _antigravity_has_running_step(steps) or _antigravity_has_final_response(steps)
 
 
+def _report_input_start(cascade_id: str, input_anchor: JsonMap | None) -> int | None:
+    if input_anchor is None:
+        return 0
+    start = input_anchor.get("start_step_index")
+    if input_anchor.get("thread_id") != cascade_id or not _is_strict_int(start) or start < 0:
+        return None
+    return start
+
+
+def _report_inline_steps(steps: object, start: int, total: int) -> tuple[list[JsonDict], bool]:
+    if not isinstance(steps, list):
+        return [], False
+    try:
+        # GetCascadeTrajectory is unpaged. A short unindexed list cannot prove suffix coverage.
+        base, indexed, covered = _index_step_batch(steps, 0, total)
+    except ValueError:
+        current: list[JsonDict] = []
+        for offset, step in enumerate(steps):
+            if not _is_dict(step):
+                continue
+            metadata = step.get("metadata")
+            source = metadata.get("sourceTrajectoryStepInfo") if _is_dict(metadata) else None
+            index = source.get("stepIndex") if _is_dict(source) else None
+            if (index if _is_strict_int(index) and index >= 0 else offset) >= start:
+                current.append(step)
+        return current, False
+    return [step for index, step in indexed if index >= start], base <= start and covered == total
+
+
 def _read_report_timeout_snapshot(
     cascade_id: str,
     post: Callable[[str, JsonMap, float], AntigravityRpcResponseDict],
     monotonic_fn: Callable[[], float],
+    *,
+    input_anchor: JsonMap | None = None,
 ) -> AntigravityRpcResponseDict | None:
+    start = _report_input_start(cascade_id, input_anchor)
+    if start is None:
+        return None
     try:
         traj = post("GetCascadeTrajectory", {}, 2.5)
     except CodexChatAgentError:
         return None
     if not _trajectory_is_idle_for(traj, cascade_id):
         return None
-    inline_steps = _subdict(traj, "trajectory").get("steps")
-    if isinstance(inline_steps, list) and _steps_block_report_timeout(inline_steps):
-        return None
     total = traj.get("numTotalSteps", 0)
-    if not _is_strict_int(total) or total < 0:
+    if not _is_strict_int(total) or total < start:
         return None
-    inline_covered = 0
-    if total and isinstance(inline_steps, list) and len(inline_steps) == total:
-        try:
-            _, inline_covered = _observed_turn_steps(inline_steps, 0, total)
-        except ValueError:
-            pass
-    if total and inline_covered != total:
+    inline_steps, inline_covered = _report_inline_steps(_subdict(traj, "trajectory").get("steps"), start, total)
+    if _steps_block_report_timeout(inline_steps):
+        return None
+    if total > start and not inline_covered:
         deadline = monotonic_fn() + 5.0
 
         def read(method: str, **payload: object) -> AntigravityRpcResponseDict:
@@ -464,7 +493,7 @@ def _read_report_timeout_snapshot(
             return response
 
         try:
-            loaded = _read_cascade_steps(read, start=0, total=total)
+            loaded = _read_cascade_steps(read, start=start, total=total)
             if loaded is None or loaded[1] != total or _steps_block_report_timeout([step for _, step in loaded[0]]):
                 return None
             after = read("GetCascadeTrajectory")
@@ -473,8 +502,8 @@ def _read_report_timeout_snapshot(
         confirmed_total = after.get("numTotalSteps")
         if not _trajectory_is_idle_for(after, cascade_id) or not _is_strict_int(confirmed_total) or confirmed_total != total:
             return None
-        confirmed_steps = _subdict(after, "trajectory").get("steps")
-        if isinstance(confirmed_steps, list) and _steps_block_report_timeout(confirmed_steps):
+        confirmed_steps, _ = _report_inline_steps(_subdict(after, "trajectory").get("steps"), start, total)
+        if _steps_block_report_timeout(confirmed_steps):
             return None
     return traj
 
@@ -484,6 +513,7 @@ def observe_failed_report(
     cascade_id: str,
     turn_id: str,
     native_timeout: bool,
+    input_anchor: JsonMap | None = None,
     model_id: str | None = None,
     reasoning_effort: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -502,7 +532,7 @@ def observe_failed_report(
     def post(method: str, payload: JsonMap, timeout: float) -> AntigravityRpcResponseDict:
         return rpc_post_fn(url, token, method, {"cascadeId": cascade_id, **payload}, timeout=timeout)
 
-    before = _read_report_timeout_snapshot(cascade_id, post, monotonic_fn)
+    before = _read_report_timeout_snapshot(cascade_id, post, monotonic_fn, input_anchor=input_anchor)
     if before is None:
         return None
     cap_fn = endpoint_capacity_fn or observe_endpoint_model_capacity
@@ -515,7 +545,7 @@ def observe_failed_report(
     quota_available = bool(cap and cap.get("normal_completion") is True)
     quota_observed_at = now_epoch_fn()
     if native_timeout and quota_available:
-        after = _read_report_timeout_snapshot(cascade_id, post, monotonic_fn)
+        after = _read_report_timeout_snapshot(cascade_id, post, monotonic_fn, input_anchor=input_anchor)
         if after is None or before.get("numTotalSteps") != after.get("numTotalSteps"):
             return None
     return {

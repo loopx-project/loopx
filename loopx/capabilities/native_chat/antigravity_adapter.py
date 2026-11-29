@@ -211,12 +211,14 @@ class AntigravityAdapter:
     @staticmethod
     def failed_report_observation(
         *, cascade_id: str, turn_id: str, native_timeout: bool,
+        input_anchor: JsonMap | None = None,
         model_id: str | None = None, reasoning_effort: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> JsonDict | None:
         """Read an idle Antigravity cascade and capacity without starting or mutating work."""
         return _obs.observe_failed_report(
             cascade_id=cascade_id, turn_id=turn_id, native_timeout=native_timeout,
+            input_anchor=input_anchor,
             model_id=model_id, reasoning_effort=reasoning_effort, env=env,
             discover_fn=discover_antigravity_language_server, rpc_post_fn=_rpc_post,
             monotonic_fn=lambda: time.monotonic(), now_epoch_fn=lambda: time.time(),

@@ -27,7 +27,7 @@ from loopx.capabilities.steward_executor import (
     normalize_steward_executor_machine_defaults,
     steward_executor_endpoints,
 )
-from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
+from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX, CHAT_REVIEW_OPEN_TAG
 from loopx.chat_manager import (
     MANAGER_MODEL_SOURCE_MACHINE_CONFIGURATION,
     MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
@@ -2624,6 +2624,8 @@ def test_antigravity_canceled_planner_answers_preserve_idle_deadline(
         ("paused-rewrite", False, True),
         ("append-only", True, False),
         ("append-only", False, False),
+        ("control-prefix", True, True),
+        ("control-prefix", False, True),
         ("status-change", True, False),
         ("paused-then-final", True, False),
         ("paused-retry-fence", True, True),
@@ -2655,6 +2657,8 @@ def test_antigravity_answer_idle_uses_admitted_preview(
             text = f"Synthetic rewrite {index}.\n\n"
         elif mode == "append-only":
             text = initial * (index + 1)
+        elif mode == "control-prefix":
+            text = CHAT_REVIEW_OPEN_TAG[:index + 1]
         elif mode == "status-change" and index >= 2:
             status = "RUNNING"
         first = step(1, "PLANNER_RESPONSE", "DONE" if mode == "paused-retry-fence" else status)
@@ -2696,7 +2700,9 @@ def test_antigravity_answer_idle_uses_admitted_preview(
         assert response["message"] == "Synthetic verified final"
         assert language_server["now"] == final_time
     assert language_server["cancelled"].is_set() == times_out
-    if with_events:
+    if mode == "control-prefix":
+        assert preview_times == []
+    elif with_events:
         assert preview_times[0] == 1.0
         assert any(at > 1.0 for at in preview_times) == (mode == "append-only")
 
@@ -4835,6 +4841,100 @@ def test_antigravity_timeout_recovery_checks_paged_evidence(
     assert sum(method == "GetCascadeTrajectory" for method, _ in calls) == expected_snapshots
     assert sum(method == "GetUserStatus" for method, _ in calls) == accepted
     assert {method for method, _ in calls} <= {"GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus"}
+
+
+@pytest.mark.parametrize(
+    ("case", "pages", "accepted"),
+    [
+        ("no-new-steps", [], True),
+        ("inline", [], True),
+        ("indexed-tail", [], True),
+        ("paged", [2, 3, 2, 3], True),
+        ("history-prefix", [2, 3, 2, 3], True),
+        ("inline-final", [], False),
+        ("paged-final", [2, 3], False),
+        ("paged-running", [2, 3], False),
+        ("partial-indexed-final", [], False),
+        ("final-at-anchor-with-no-new-steps", [], False),
+        ("final-beyond-count", [], False),
+        ("final-on-confirmation", [2, 3], False),
+        ("wrong-thread", [], False),
+        ("negative-start", [], False),
+        ("boolean-start", [], False),
+        ("string-start", [], False),
+        ("missing-total", [], False),
+        ("short-total", [], False),
+    ],
+)
+def test_antigravity_failed_report_observes_only_its_anchored_range(language_server, case, pages, accepted):
+    cascade_id = "synthetic-cascade"
+    anchor = {"thread_id": cascade_id, "start_step_index": 2}
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
+    answer = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+        "plannerResponse": {"response": "Synthetic verified answer", "stopReason": "STOP_REASON_STOP_PATTERN"},
+    }
+    history = [user, answer]
+    error = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"}
+    current_end = {
+        "inline-final": answer,
+        "paged-final": answer,
+        "paged-running": {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_RUNNING"},
+    }.get(case, error)
+    steps = [*history, user, current_end]
+    indexed = [
+        {**step, "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}}}
+        for index, step in enumerate(steps)
+    ]
+    trajectory = {"cascadeId": cascade_id}
+    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": len(steps), "trajectory": trajectory}
+    confirmed = {"trajectory": {"cascadeId": cascade_id, "steps": steps}}
+    if case == "final-on-confirmation":
+        confirmed["trajectory"]["steps"] = [*steps[:-1], answer]
+    if case == "indexed-tail":
+        trajectory["steps"] = indexed[2:]
+    elif case in {"no-new-steps", "history-prefix"}:
+        trajectory["steps"] = history
+        if case == "no-new-steps":
+            snapshot["numTotalSteps"] = 2
+    elif case in {"partial-indexed-final", "final-at-anchor-with-no-new-steps"}:
+        trajectory["steps"] = [{**answer, "metadata": indexed[2]["metadata"]}]
+        if case == "final-at-anchor-with-no-new-steps":
+            snapshot["numTotalSteps"] = 2
+    elif case == "final-beyond-count":
+        trajectory["steps"] = [*history, answer]
+        snapshot["numTotalSteps"] = 2
+    elif case not in {"paged", "paged-final", "paged-running", "final-on-confirmation"}:
+        trajectory["steps"] = steps
+    if case == "wrong-thread":
+        anchor["thread_id"] = "other-cascade"
+    elif case in {"negative-start", "boolean-start", "string-start"}:
+        anchor["start_step_index"] = {"negative-start": -1, "boolean-start": True, "string-start": "2"}[case]
+    if case == "missing-total":
+        del snapshot["numTotalSteps"]
+    elif case == "short-total":
+        snapshot["numTotalSteps"] = 1
+    language_server.update(
+        active=True, frames=[], frame={"steps": indexed}, polled_trajectory_response=snapshot,
+        step_page_fields={2: {}, 3: {}},
+        snapshot_fields_by_read={2: confirmed, 3: {"trajectory": trajectory}, 4: confirmed}
+        if case in {"paged", "history-prefix", "final-on-confirmation"} else {},
+    )
+
+    observed = AntigravityAdapter.failed_report_observation(
+        cascade_id=cascade_id, turn_id="agy_turn_reused", native_timeout=True, input_anchor=anchor,
+    )
+
+    calls = language_server["calls"]
+    assert (observed is not None) == accepted
+    if observed is not None:
+        assert observed["thread_id"] == cascade_id
+        assert observed["turn_id"] == "agy_turn_reused"
+        assert observed["no_final_response"] is True
+        assert observed["native_timeout"] is True
+        assert observed["quota_available"] is True
+    assert [body["stepOffset"] for method, body in calls if method == "GetCascadeTrajectorySteps"] == pages
+    assert sum(method == "GetUserStatus" for method, _ in calls) == accepted
 
 
 @pytest.mark.parametrize("layout", ["inline", "paged"])
