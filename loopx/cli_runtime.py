@@ -410,8 +410,8 @@ def _handle_registry_inspection_command(
 	if args.command == "registry":
 		try:
 			payload = inspect_registry(registry_path)
-		except ValueError as exc:
-			# A registry that exists but cannot be decoded is reported like a missing one.
+		except (OSError, ValueError) as exc:
+			# A registry that exists but cannot be read or decoded is reported like a missing one.
 			payload = {"ok": False, "registry": str(registry_path), "error": str(exc)}
 			print_payload(payload, args.format, render_registry_markdown)
 			return 1
@@ -734,8 +734,8 @@ def _dispatch_common_command(
 			from .cli_commands.agent_capabilities import handle_agent_capabilities as handle
 		try:
 			runtime_root = effective_runtime_root(registry_path, args.runtime_root)
-		except ValueError as exc:
-			# An undecodable registry; report it the way registry resolution does.
+		except (OSError, ValueError) as exc:
+			# An unreadable or undecodable registry; report it the way registry resolution does.
 			raise SystemExit(str(exc)) from exc
 		return handle(args, registry_path, runtime_root, print_payload, output_format)
 	if args.command in PROJECT_LIFECYCLE_COMMANDS:
