@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from test_native_monitor_poll import _canonical
 from test_monitor_followthrough_contract import GOAL_ID, AGENT_ID, _write_fixture
 from loopx.control_plane.coordination.local_authority import (
@@ -22,10 +22,6 @@ from loopx.control_plane.coordination.local_authority import (
 from loopx.control_plane.quota.error_codes import QuotaCommandValidationError
 from loopx.control_plane.quota.monitor_poll_lease_transport import current_monitor_lease_proof
 from loopx.control_plane.scheduler.monitor_poll_writeback import write_monitor_poll_todo_state
-from tests.managed_effect_runtime_fixture import (
-    capture_disposable_effect_runtimes,
-    stop_disposable_effect_runtimes,
-)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -33,15 +29,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture(scope="module", autouse=True)
 def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
     """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
-    runtime_tmp = tmp_path_factory.mktemp("leased-monitor-poll-runtime")
-    mp = pytest.MonkeyPatch()
-    isolate_sqlite_runtime(runtime_tmp, mp)
-    try:
+    with managed_module_sqlite_runtime(tmp_path_factory, "leased-monitor-poll-runtime"):
         yield
-    finally:
-        captured = capture_disposable_effect_runtimes(runtime_tmp)
-        mp.undo()
-        stop_disposable_effect_runtimes(runtime_tmp, captured)
 
 
 def run_json_cli_result(

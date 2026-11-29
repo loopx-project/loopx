@@ -9,7 +9,6 @@ from ...file_lock import exclusive_file_lock
 from ..effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
-    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..runtime.time import now_local_iso
@@ -180,39 +179,38 @@ def commit_quota_slot_void(
         "before": dict(before),
     }
 
-    with effect_runtime_request_scope():
-        if registry_path is None and goal_ref is None:
-            if execute:
-                with exclusive_file_lock(index_path, operation="quota_void_commit"):
-                    params["expected_index_digest"] = (
-                        quota_spend_index_digest(index_path)
-                        if _expected_index_digest is _USE_CURRENT_INDEX_DIGEST
-                        else _expected_index_digest
-                    )
-                    result = _void_result(params, expected_goal_id=safe_goal_id)
-            else:
-                params["expected_index_digest"] = quota_spend_index_digest(index_path)
-                result = _void_result(params, expected_goal_id=safe_goal_id)
-        else:
-            with quota_accounting_admission(
-                runtime_root=runtime_root,
-                registry_path=registry_path,
-                goal_id=safe_goal_id,
-                goal_ref=goal_ref,
-                operation="quota_void_commit",
-                lock_legacy_index=execute,
-            ) as source_admission:
+    if registry_path is None and goal_ref is None:
+        if execute:
+            with exclusive_file_lock(index_path, operation="quota_void_commit"):
                 params["expected_index_digest"] = (
                     quota_spend_index_digest(index_path)
                     if _expected_index_digest is _USE_CURRENT_INDEX_DIGEST
                     else _expected_index_digest
                 )
-                if goal_ref is not None:
-                    params["goal_ref"] = dict(goal_ref)
-                if source_admission is not None:
-                    params["source_admission"] = dict(source_admission)
                 result = _void_result(params, expected_goal_id=safe_goal_id)
-        return _result_payload(result, include_index_digest=not execute)
+        else:
+            params["expected_index_digest"] = quota_spend_index_digest(index_path)
+            result = _void_result(params, expected_goal_id=safe_goal_id)
+    else:
+        with quota_accounting_admission(
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            goal_id=safe_goal_id,
+            goal_ref=goal_ref,
+            operation="quota_void_commit",
+            lock_legacy_index=execute,
+        ) as source_admission:
+            params["expected_index_digest"] = (
+                quota_spend_index_digest(index_path)
+                if _expected_index_digest is _USE_CURRENT_INDEX_DIGEST
+                else _expected_index_digest
+            )
+            if goal_ref is not None:
+                params["goal_ref"] = dict(goal_ref)
+            if source_admission is not None:
+                params["source_admission"] = dict(source_admission)
+            result = _void_result(params, expected_goal_id=safe_goal_id)
+    return _result_payload(result, include_index_digest=not execute)
 
 
 def build_quota_slot_void_preview_for_decision(

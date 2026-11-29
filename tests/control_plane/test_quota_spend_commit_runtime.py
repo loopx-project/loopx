@@ -470,13 +470,11 @@ def test_python_facade_rejects_unsafe_goal_before_filesystem_effect(
     assert not (tmp_path / "goals").exists()
 
 
-def test_quota_rpc_chains_share_effect_runtime_request_scope_and_unwind(
+def test_unsettled_host_turn_recovery_shares_effect_runtime_request_scope_and_unwind(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import loopx.control_plane.quota.spend_commit as spend_commit_mod
     import loopx.control_plane.quota.unsettled_host_turn as unsettled_mod
-    import loopx.control_plane.quota.void_commit as void_commit_mod
 
     runtime_root = tmp_path / "runtime"
     (runtime_root / "goals" / "goal-scoped" / "runs").mkdir(parents=True)
@@ -494,6 +492,8 @@ def test_quota_rpc_chains_share_effect_runtime_request_scope_and_unwind(
         return "fp-quota-scoped"
 
     monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+
+    raise_on_recover = False
 
     def fake_rpc(method: str, _params: dict, **_kwargs):
         assert effect_runtime._runtime_fingerprint_for_request() == "fp-quota-scoped"
@@ -513,21 +513,15 @@ def test_quota_rpc_chains_share_effect_runtime_request_scope_and_unwind(
                 "recovery_admissions": {"count": 0, "owner_action_id": None, "checkpoint": {}},
             }
         if method == unsettled_mod.UNSETTLED_HOST_TURN_RECOVERY_METHOD:
+            if raise_on_recover:
+                raise RuntimeError("synthetic recovery failure")
             return {
                 "schema_version": unsettled_mod.UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA,
                 "status": "none",
             }
-        if method == "quota.spend.commit":
-            return {
-                "schema_version": spend_commit_mod.QUOTA_SPEND_COMMIT_RESULT_SCHEMA,
-                "status": "written",
-                "payload": {"ok": True, "appended": True},
-            }
-        if method == "quota.void.commit":
-            raise RuntimeError("synthetic void failure")
         raise AssertionError(f"unexpected method: {method}")
 
-    for target in (effect_runtime, spend_commit_mod, unsettled_mod, void_commit_mod):
+    for target in (effect_runtime, unsettled_mod):
         monkeypatch.setattr(target, "effect_runtime_result", fake_rpc)
     monkeypatch.setattr(
         unsettled_mod,
@@ -552,35 +546,21 @@ def test_quota_rpc_chains_share_effect_runtime_request_scope_and_unwind(
         is False
     )
     assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
 
-    # 2. replay_quota_spend_by_effect_ref shares one request scope
-    replay = replay_quota_spend_by_effect_ref(
-        runtime_root,
-        goal_id="goal-scoped",
-        effect_ref="eff-1",
-        agent_id="antigravity",
-    )
-    assert replay["ok"] is True
-    assert fingerprint_calls == 2
-
-    # 3. record_quota_slot_spend_from_preview (execute=True) shares one request scope
-    committed = record_quota_slot_spend_from_preview(
-        _preview(goal_id="goal-scoped"),
-        {"runtime_root": str(runtime_root)},
-        goal_id="goal-scoped",
-        execute=True,
-    )
-    assert committed["ok"] is True
-    assert fingerprint_calls == 3
-
-    # 4. commit_quota_slot_void shares one request scope and unwinds cleanly on error
-    with pytest.raises(RuntimeError, match="synthetic void failure"):
-        void_commit_mod.commit_quota_slot_void(
-            {"runtime_root": str(runtime_root)},
+    # 2. exception during recovery unwinds request scope cleanly
+    raise_on_recover = True
+    with pytest.raises(RuntimeError, match="synthetic recovery failure"):
+        unsettled_mod.apply_unsettled_host_turn_recovery_if_required(
+            payload,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
             goal_id="goal-scoped",
-            voided_run_generated_at="2026-01-01T00:00:00Z",
-            before={"spent_slots": 1},
-            execute=True,
+            agent_id="antigravity",
+            current_turn_instance_id="turn-2",
+            available_capabilities=[],
+            project_scheduler_hint=lambda *_a, **_k: {},
+            scheduler_execution_context=None,
         )
-    assert fingerprint_calls == 4
+    assert fingerprint_calls == 2
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

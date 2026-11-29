@@ -17,7 +17,7 @@ from loopx.cli_commands.quota_capture import capture_decision, prepare_decision_
 from loopx.control_plane.quota.error_codes import QuotaCommandValidationError, QuotaDecisionTransportError
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_source_fixture,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
     read_fixture_todos,
 )
 from tests.control_plane.test_quota_settlement_cli import (
@@ -29,10 +29,6 @@ from tests.control_plane.test_quota_settlement_cli import (
     _heartbeat_receipt_count,
     _write_fixture,
 )
-from tests.managed_effect_runtime_fixture import (
-    capture_disposable_effect_runtimes,
-    stop_disposable_effect_runtimes,
-)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -40,15 +36,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture(scope="module", autouse=True)
 def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
     """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
-    runtime_tmp = tmp_path_factory.mktemp("quota-decision-capture-runtime")
-    mp = pytest.MonkeyPatch()
-    isolate_sqlite_runtime(runtime_tmp, mp)
-    try:
+    with managed_module_sqlite_runtime(tmp_path_factory, "quota-decision-capture-runtime"):
         yield
-    finally:
-        captured = capture_disposable_effect_runtimes(runtime_tmp)
-        mp.undo()
-        stop_disposable_effect_runtimes(runtime_tmp, captured)
 
 
 def _run_cli(

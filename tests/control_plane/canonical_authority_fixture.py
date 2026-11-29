@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import json
 import os
 from datetime import datetime
@@ -331,6 +331,26 @@ def isolate_sqlite_runtime(tmp_path, monkeypatch):
     for variable in ("TMPDIR", "TEMP", "TMP"):
         monkeypatch.setenv(variable, str(tmp_path))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
+@contextmanager
+def managed_module_sqlite_runtime(tmp_path_factory, prefix: str):
+    """Share one disposable SQLite/Effect runtime across a test module and tear it down cleanly."""
+    import pytest
+    from tests.managed_effect_runtime_fixture import (
+        capture_disposable_effect_runtimes,
+        stop_disposable_effect_runtimes,
+    )
+
+    runtime_tmp = tmp_path_factory.mktemp(prefix)
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(runtime_tmp, mp)
+    try:
+        yield runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(runtime_tmp, captured)
 
 
 def single_snapshot_page(result: dict, goal_id: str = "goal-a") -> dict:
