@@ -173,37 +173,6 @@ def _run_cli_argv(
     return json.loads(raw_out)
 
 
-def _run_generated_cli_inprocess(
-    command: str | list[str],
-    *,
-    cwd: Path,
-    expected_code: int = 0,
-) -> dict:
-    tokens = shlex.split(command) if isinstance(command, str) else list(command)
-    argv: list[str] | None = None
-    if len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] in {"loopx", "loopx.cli", "loopx.entrypoint"}:
-        argv = tokens[3:]
-    elif tokens and Path(tokens[0]).name == "loopx":
-        argv = tokens[1:]
-    if argv is not None:
-        return _run_cli_argv(
-            argv,
-            cwd=cwd,
-            expected_code=expected_code,
-            env_overrides={"LOOPX_USAGE_PING": "0"},
-        )
-    result = subprocess.run(
-        tokens,
-        cwd=cwd,
-        env={**os.environ, "LOOPX_USAGE_PING": "0"},
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == expected_code, result.stdout + result.stderr
-    return json.loads(result.stdout)
-
-
 def call_progress_cli(fixture: dict, *args: str, expected_code: int = 0) -> dict:
     # These tests inspect the authority decision, independently of machine
     # presentation defaults. Preserve explicit context delivery overrides.
@@ -339,7 +308,9 @@ def test_stateless_progressive_replan_uses_the_saved_decision(tmp_path, monkeypa
     delivery = ("--context-delivery", "on", "--delta-delivery", "off")
 
     def read_stage(command, status=0):
-        return _run_generated_cli_inprocess(command, cwd=fixture["project"], expected_code=status)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        assert result.returncode == status, result.stdout + result.stderr
+        return json.loads(result.stdout)
 
     def read_pages(page, limit=64_000):
         body = bytearray()
@@ -359,62 +330,59 @@ def test_stateless_progressive_replan_uses_the_saved_decision(tmp_path, monkeypa
         assert "/replan_action_packet/planning_guidance" not in fields
         return shlex.split(fields["/replan_action_packet/review"])
 
-    try:
-        initial = call_progress_cli(fixture, "quota", "should-run", *scope, "--todo-id", TODO,
-            "--decision-output-dir", str(capture), "--context-delivery", "off")
-        assert initial["ok"]
-        original = capture / "decision.json"
-        raw = original.read_bytes()
-        source = json.loads(raw)
-        receipt = source["heartbeat_receipt"]
-        authority = _authority(fixture)
+    initial = call_progress_cli(fixture, "quota", "should-run", *scope, "--todo-id", TODO,
+        "--decision-output-dir", str(capture), "--context-delivery", "off")
+    assert initial["ok"]
+    original = capture / "decision.json"
+    raw = original.read_bytes()
+    source = json.loads(raw)
+    receipt = source["heartbeat_receipt"]
+    authority = _authority(fixture)
 
-        recovered_path = original.with_name("recovered.json")
-        original.rename(recovered_path)
-        saved = ("quota", "context-project", *scope, "--capture-file", str(recovered_path), "--initial-read")
-        digest = hashlib.sha256(raw).hexdigest()
-        first = call_progress_cli(fixture, *saved, *delivery, "--capture-sha256", digest,
-            "--max-page-output-bytes", "8192")
-        assert not first["eof"] and list(first).index("content") < list(first).index("navigation")
-        nav = first["navigation"]
-        assert nav["mode"] == "full" and "top-level content" in nav["instruction"]
-        body = read_pages(first, 8192)
-        assert read_pages(read_stage(shlex.split(nav["first_read_command"])), 8192) == body
-        recovered_review = review_for(body)
-        assert recovered_review[recovered_review.index("--decision-file") + 1] == str(recovered_path)
-        assert recovered_review[recovered_review.index("--capture-sha256") + 1] == digest
-        recovered = read_stage(recovered_review)
-        assert recovered["source_hash"] == source["contract_binding"]["content_hash"]
-        assert recovered["planning_guidance"] == source["replan_action_packet"]["planning_guidance"]
-        recovered_writer = shlex.split(recovered["next"]["writeback"])
-        assert recovered_writer[recovered_writer.index("--capture-sha256") + 1] == digest
-        writer = read_stage(recovered_writer)
-        assert writer["writeback"]["settlement_plan"]["identity"] == receipt["settlement_identity"]
-        assert writer["required_outcome"] == source["replan_action_packet"]["required_outcome"]
-        explore_command = recovered_review.copy()
-        explore_command[explore_command.index("--replan-stage") + 1] = "explore"
-        explore = read_stage(explore_command)
-        assert explore["explore_basis"] is None
-        assert explore["source_hash"] == recovered["source_hash"]
-        try:
-            # A different encoding of the same JSON keeps the semantic source hash.
-            recovered_path.write_bytes(raw + b"\n")
-            wrong_bytes = read_stage(recovered_review, status=1)
-            assert wrong_bytes["ok"] is False and "capture digest mismatch" in wrong_bytes["reason"]
-        finally:
-            recovered_path.write_bytes(raw)
-        recovered_review[recovered_review.index("--source-hash") + 1] = "sha256:" + "0" * 64
-        refused = read_stage(recovered_review, status=1)
-        assert refused["ok"] is False and "matching source hash" in refused["reason"]
-        wrong_capture = call_progress_cli(fixture, *saved, *delivery, "--capture-sha256", "0" * 64, expected_code=1)
-        assert not wrong_capture["ok"] and "content" not in wrong_capture
-        disabled = call_progress_cli(fixture, *saved, "--context-delivery", "off", "--delta-delivery", "off",
-            "--capture-sha256", digest, expected_code=1)
-        assert not disabled["ok"] and "content" not in disabled
-        assert recovered_path.read_bytes() == raw
-        assert _authority(fixture) == authority
+    recovered_path = original.with_name("recovered.json")
+    original.rename(recovered_path)
+    saved = ("quota", "context-project", *scope, "--capture-file", str(recovered_path), "--initial-read")
+    digest = hashlib.sha256(raw).hexdigest()
+    first = call_progress_cli(fixture, *saved, *delivery, "--capture-sha256", digest,
+        "--max-page-output-bytes", "8192")
+    assert not first["eof"] and list(first).index("content") < list(first).index("navigation")
+    nav = first["navigation"]
+    assert nav["mode"] == "full" and "top-level content" in nav["instruction"]
+    body = read_pages(first, 8192)
+    assert read_pages(read_stage(shlex.split(nav["first_read_command"])), 8192) == body
+    recovered_review = review_for(body)
+    assert recovered_review[recovered_review.index("--decision-file") + 1] == str(recovered_path)
+    assert recovered_review[recovered_review.index("--capture-sha256") + 1] == digest
+    recovered = read_stage(recovered_review)
+    assert recovered["source_hash"] == source["contract_binding"]["content_hash"]
+    assert recovered["planning_guidance"] == source["replan_action_packet"]["planning_guidance"]
+    recovered_writer = shlex.split(recovered["next"]["writeback"])
+    assert recovered_writer[recovered_writer.index("--capture-sha256") + 1] == digest
+    writer = read_stage(recovered_writer)
+    assert writer["writeback"]["settlement_plan"]["identity"] == receipt["settlement_identity"]
+    assert writer["required_outcome"] == source["replan_action_packet"]["required_outcome"]
+    explore_command = recovered_review.copy()
+    explore_command[explore_command.index("--replan-stage") + 1] = "explore"
+    explore = read_stage(explore_command)
+    assert explore["explore_basis"] is None
+    assert explore["source_hash"] == recovered["source_hash"]
+    try:
+        # A different encoding of the same JSON keeps the semantic source hash.
+        recovered_path.write_bytes(raw + b"\n")
+        wrong_bytes = read_stage(recovered_review, status=1)
+        assert wrong_bytes["ok"] is False and "capture digest mismatch" in wrong_bytes["reason"]
     finally:
-        pass
+        recovered_path.write_bytes(raw)
+    recovered_review[recovered_review.index("--source-hash") + 1] = "sha256:" + "0" * 64
+    refused = read_stage(recovered_review, status=1)
+    assert refused["ok"] is False and "matching source hash" in refused["reason"]
+    wrong_capture = call_progress_cli(fixture, *saved, *delivery, "--capture-sha256", "0" * 64, expected_code=1)
+    assert not wrong_capture["ok"] and "content" not in wrong_capture
+    disabled = call_progress_cli(fixture, *saved, "--context-delivery", "off", "--delta-delivery", "off",
+        "--capture-sha256", digest, expected_code=1)
+    assert not disabled["ok"] and "content" not in disabled
+    assert recovered_path.read_bytes() == raw
+    assert _authority(fixture) == authority
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -426,7 +394,10 @@ def test_progressive_replan_stages_read_private_projection(tmp_path, monkeypatch
     scope = ("quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT)
 
     def read(command, expected=0):
-        return _run_generated_cli_inprocess(command, cwd=fixture["project"], expected_code=expected)
+        result = subprocess.run(shlex.split(command), cwd=fixture["project"], capture_output=True,
+            text=True, timeout=30)
+        assert result.returncode == expected, result.stdout + result.stderr
+        return json.loads(result.stdout)
 
     disabled = call_progress_cli(fixture, *scope, "--context-delivery", "off")
     assert disabled["replan_action_packet"]["planning_guidance"]
