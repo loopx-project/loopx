@@ -835,12 +835,12 @@ export class Store {
 
   /** One-time migration: fold legacy non-detached handover chains into the unified forkGroup drawer. */
   private migrateLegacyHandovers(): void {
-    const VERSION = 3;
+    const VERSION = 4;
     const done = this.hubSetting<number | boolean>('migration.legacyHandoversToForkGroup', 0);
     if (typeof done === 'number' && done >= VERSION) return;
     const fromPreviousMigration = done === true || (typeof done === 'number' && done >= 1);
-    const allRows = this.db.prepare('SELECT id, title, forked_from, fork_group, fork_kind, handover FROM threads').all() as Array<{
-      id: string; title: string; forked_from: string | null; fork_group: string | null; fork_kind: string | null; handover: string | null;
+    const allRows = this.db.prepare('SELECT id, forked_from, fork_group, fork_kind, handover FROM threads').all() as Array<{
+      id: string; forked_from: string | null; fork_group: string | null; fork_kind: string | null; handover: string | null;
     }>;
     const handoverRows = allRows.filter((r) => r.handover !== null);
     if (handoverRows.length) {
@@ -920,22 +920,20 @@ export class Store {
             }
             continue;
           }
-          // On upgrades from v1/v2, keep rows with fork_group = null ungrouped so user promotions are
-          // preserved; only recover rows matching v1's exact title-regex misclassification fingerprint.
-          const isV1AssistantTitleMiss = done === true
-            && row.fork_group === null
-            && row.fork_kind === null
-            && row.forked_from === link.sourceId
-            && /^助手(?:（接手）)*$/.test(row.title);
+          // On a fresh pre-migration DB, fold every non-detached non-assistant handover into its topic
+          // drawer regardless of title. On upgrades from v1/v2/v3, a row with fork_group = null has no
+          // reliable distinction between an earlier skip and a user promotion via PATCH before detached
+          // persistence existed, so conservatively preserve its standalone state while backfilling
+          // rows that remain grouped.
           let nextForkGroup: string | null;
           let nextForkKind: string | null;
-          if (!fromPreviousMigration || isV1AssistantTitleMiss) {
+          if (!fromPreviousMigration) {
             const resolvedGroup = row.fork_group ?? resolveGroupRoot(row.id, link.sourceId);
             nextForkGroup = resolvedGroup === row.id ? null : resolvedGroup;
             nextForkKind = row.fork_kind ?? (nextForkGroup ? 'handoff' : null);
           } else {
             nextForkGroup = row.fork_group === row.id ? null : row.fork_group;
-            nextForkKind = nextForkGroup ? (row.fork_kind ?? 'handoff') : row.fork_kind;
+            nextForkKind = nextForkGroup ? (row.fork_kind ?? 'handoff') : null;
           }
           if (nextForkedFrom !== row.forked_from || nextForkGroup !== row.fork_group || nextForkKind !== row.fork_kind) {
             updateThread.run(nextForkedFrom, nextForkGroup, nextForkKind, row.id);

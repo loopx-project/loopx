@@ -253,7 +253,7 @@ test('handoff works while running and fork is disabled in menu', { timeout: 120_
   }
 });
 
-test('packaged upgrade recovers v1 DBs, clears custom assistant groups, and preserves promoted legacy handoffs across restarts', { timeout: 120_000 }, async () => {
+test('packaged fresh upgrade migrates project handoffs titled 助手 and already-grouped handoffs while keeping persisted assistants ungrouped', { timeout: 120_000 }, async () => {
   const upgradeRoot = mkdtempSync(join(tmpdir(), 'loochat-legacy-upgrade-e2e-'));
   const dataDir = join(upgradeRoot, 'data');
   const workdir = join(upgradeRoot, 'work');
@@ -277,35 +277,31 @@ test('packaged upgrade recovers v1 DBs, clears custom assistant groups, and pres
     const topicRoot = await mk('需求评审与架构梳理主题根');
     const forkChild = await mk('子方案分叉');
     const groupedNext = await mk('子方案分叉（接手）');
-    const promotedV1Normal = await mk('已移出的历史接力');
-    const promotedV1Grouped = await mk('已移出的分叉接力');
     const detached = await mk('显式分离的独立接力');
     const realAssistant1 = await mk('自定义私人管家');
     const realAssistant2 = await mk('自定义私人管家（接手）');
     await seedDaemon.stop();
     seedDaemon = null;
 
-    // Seed a legacy DB that already ran v1 migration (boolean true), reproducing all upgrade paths:
-    // 1) ordinary project thread titled "助手（接手）" had forked_from only (fork_group & fork_kind null)
-    // 2) already-grouped handoff had fork_group=topicRoot only (forked_from & fork_kind null)
-    // 3) real personalRouter assistant with custom title was mistakenly grouped by v1 -> must be ungrouped
-    // 4) legacy handoffs already promoted on v1 (both normal and formerly-grouped) must stay top-level
+    // Seed a pre-migration origin/main DB (no migration marker):
+    // 1) ordinary project thread titled "助手（接手）" must fold into the "助手" topic drawer
+    // 2) already-grouped handoff must preserve topicRoot and backfill forkedFrom & forkKind='handoff'
+    // 3) real personalRouter assistant with custom title must keep lineage only and never fold into a drawer
+    // 4) detached legacy handover stays independent
     const db = new DatabaseSync(join(dataDir, 'hub.db'));
     const setLegacy = db.prepare('UPDATE threads SET forked_from = ?, fork_group = ?, fork_kind = ?, handover = ? WHERE id = ?');
-    setLegacy.run(projAssistant.id, null, null, JSON.stringify({ sourceId: projAssistant.id, title: '助手', agent: 'pi', mode: 'continue' }), projAssistantNext.id);
+    setLegacy.run(null, null, null, JSON.stringify({ sourceId: projAssistant.id, title: '助手', agent: 'pi', mode: 'continue' }), projAssistantNext.id);
     setLegacy.run(topicRoot.id, topicRoot.id, 'fork', null, forkChild.id);
     setLegacy.run(null, topicRoot.id, null, JSON.stringify({ sourceId: forkChild.id, title: '子方案分叉', agent: 'pi', mode: 'continue' }), groupedNext.id);
-    setLegacy.run(topicRoot.id, null, null, JSON.stringify({ sourceId: topicRoot.id, title: topicRoot.title, agent: 'pi', mode: 'continue' }), promotedV1Normal.id);
-    setLegacy.run(null, null, null, JSON.stringify({ sourceId: forkChild.id, title: '子方案分叉', agent: 'pi', mode: 'continue' }), promotedV1Grouped.id);
     setLegacy.run(null, null, null, JSON.stringify({ sourceId: topicRoot.id, title: topicRoot.title, agent: 'pi', mode: 'continue', detached: true }), detached.id);
-    setLegacy.run(realAssistant1.id, realAssistant1.id, 'handoff', JSON.stringify({ sourceId: realAssistant1.id, title: '自定义私人管家', agent: 'pi', mode: 'branch' }), realAssistant2.id);
+    setLegacy.run(null, null, null, JSON.stringify({ sourceId: realAssistant1.id, title: '自定义私人管家', agent: 'pi', mode: 'branch' }), realAssistant2.id);
     db.prepare("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('personalRouter', ?)").run(
       JSON.stringify({ threadId: realAssistant2.id, introduced: true, lastReply: null, lastReplyAt: null, retiring: [realAssistant1.id] }),
     );
-    db.prepare("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('migration.legacyHandoversToForkGroup', 'true')").run();
+    db.prepare("DELETE FROM hub_settings WHERE key = 'migration.legacyHandoversToForkGroup'").run();
     db.close();
 
-    // Boot 1: v3 upgrade recovery runs automatically on startup.
+    // Boot 1: fresh migration runs automatically on startup.
     boot1 = await startUpgradeDaemon();
     const verifyApi = async (hub, { expectGroupedNextPromoted = false } = {}) => {
       const list = await (await api(hub, '/api/threads')).json();
@@ -318,19 +314,10 @@ test('packaged upgrade recovers v1 DBs, clears custom assistant groups, and pres
       assert.equal(byId.get(groupedNext.id)?.forkGroup, expectGroupedNextPromoted ? null : topicRoot.id);
       assert.equal(byId.get(groupedNext.id)?.forkKind, expectGroupedNextPromoted ? null : 'handoff');
 
-      assert.equal(byId.get(promotedV1Normal.id)?.forkedFrom, topicRoot.id);
-      assert.equal(byId.get(promotedV1Normal.id)?.forkGroup, null);
-      assert.equal(byId.get(promotedV1Normal.id)?.forkKind, null);
-
-      assert.equal(byId.get(promotedV1Grouped.id)?.forkedFrom, forkChild.id);
-      assert.equal(byId.get(promotedV1Grouped.id)?.forkGroup, null);
-      assert.equal(byId.get(promotedV1Grouped.id)?.forkKind, null);
-
       assert.equal(byId.get(detached.id)?.forkedFrom, null);
       assert.equal(byId.get(detached.id)?.forkGroup, null);
       assert.equal(byId.get(detached.id)?.forkKind, null);
 
-      // Custom-titled personal assistant that v1 mistakenly grouped is cleaned back to ungrouped lineage.
       assert.equal(byId.get(realAssistant2.id)?.forkedFrom, realAssistant1.id);
       assert.equal(byId.get(realAssistant2.id)?.forkGroup, null);
       assert.equal(byId.get(realAssistant2.id)?.forkKind, null);
@@ -351,7 +338,6 @@ test('packaged upgrade recovers v1 DBs, clears custom assistant groups, and pres
           await openUi(p, boot1);
           if (phone) await p.locator('.menu-btn').click();
           const sidebar = p.locator('.sidebar-inner');
-          // Project thread "助手（接手）" is nested inside the "助手" topic drawer, NOT stranded at top level.
           assert.equal(await sidebar.locator('> .thread-row .thread-title, .project-group > .thread-row .thread-title').filter({ hasText: /^助手（接手）$/ }).count(), 0);
           const assistantGroup = sidebar.locator('.handover-group').filter({ has: p.locator(':scope > .thread-row .thread-title', { hasText: /^助手$/ }) }).first();
           await assistantGroup.locator('.handover-toggle').click();
@@ -359,7 +345,6 @@ test('packaged upgrade recovers v1 DBs, clears custom assistant groups, and pres
           await assistantChild.waitFor({ timeout: 5_000 });
           await assistantChild.locator('.fork-kind-ico[aria-label="接力继续"]').waitFor({ timeout: 5_000 });
 
-          // Already-grouped handoff appears inside the topicRoot drawer with its handoff icon beside the native fork.
           const topicGroup = sidebar.locator('.handover-group').filter({ has: p.locator(':scope > .thread-row .thread-title', { hasText: topicRoot.title }) }).first();
           await topicGroup.locator('.handover-toggle').click();
           const groupedChild = topicGroup.locator('.handover-member', { hasText: '子方案分叉（接手）' });
@@ -367,14 +352,7 @@ test('packaged upgrade recovers v1 DBs, clears custom assistant groups, and pres
           await groupedChild.locator('.fork-kind-ico[aria-label="接力继续"]').waitFor({ timeout: 5_000 });
           await topicGroup.locator('.handover-member').filter({ has: p.locator('.handover-member-name', { hasText: /^子方案分叉$/ }) }).locator('.fork-kind-ico[aria-label="原生分叉"]').waitFor({ timeout: 5_000 });
 
-          // User-promoted legacy handoffs and detached handoffs stay top-level (never re-nested in topicRoot drawer).
-          assert.equal(await topicGroup.locator('.handover-member', { hasText: '已移出的历史接力' }).count(), 0);
-          assert.equal(await topicGroup.locator('.handover-member', { hasText: '已移出的分叉接力' }).count(), 0);
-          await sidebar.locator('.thread-title', { hasText: /^已移出的历史接力$/ }).waitFor({ timeout: 5_000 });
-          await sidebar.locator('.thread-title', { hasText: /^已移出的分叉接力$/ }).waitFor({ timeout: 5_000 });
           await sidebar.locator('.thread-title', { hasText: /^显式分离的独立接力$/ }).waitFor({ timeout: 5_000 });
-
-          // Custom-titled personal assistant does NOT fold into a sidebar topic drawer.
           assert.equal(await sidebar.locator('.handover-group').filter({ has: p.locator(':scope > .thread-row .thread-title', { hasText: /^自定义私人管家$/ }) }).count(), 0);
 
           const overflow = await p.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
@@ -388,7 +366,7 @@ test('packaged upgrade recovers v1 DBs, clears custom assistant groups, and pres
       }
     }
 
-    // Real HTTP promote via PATCH /api/threads/:id { forkGroup: null } stays detached across restarts.
+    // Real HTTP promote via PATCH /api/threads/:id { forkGroup: null } persists detached across restarts.
     const promoteRes = await api(boot1, `/api/threads/${groupedNext.id}`, {
       method: 'PATCH',
       body: JSON.stringify({ forkGroup: null }),
@@ -401,6 +379,106 @@ test('packaged upgrade recovers v1 DBs, clears custom assistant groups, and pres
     boot1 = null;
     boot2 = await startUpgradeDaemon();
     await verifyApi(boot2, { expectGroupedNextPromoted: true });
+    await boot2.stop();
+    boot2 = null;
+  } finally {
+    await seedDaemon?.stop().catch(() => undefined);
+    await boot1?.stop().catch(() => undefined);
+    await boot2?.stop().catch(() => undefined);
+    rmSync(upgradeRoot, { recursive: true, force: true });
+  }
+});
+
+test('packaged v1 upgrade clears v1-grouped custom assistants and preserves promoted same-titled handoffs across restarts', { timeout: 120_000 }, async () => {
+  const upgradeRoot = mkdtempSync(join(tmpdir(), 'loochat-v1-upgrade-e2e-'));
+  const dataDir = join(upgradeRoot, 'data');
+  const workdir = join(upgradeRoot, 'work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workdir, { recursive: true });
+
+  const startUpgradeDaemon = () => startDaemon({ LOOCHAT_DATA_DIR: dataDir, LOOCHAT_WORKDIRS: workdir });
+  let seedDaemon;
+  let boot1;
+  let boot2;
+  try {
+    seedDaemon = await startUpgradeDaemon();
+    const mk = async (title) => (await api(seedDaemon, '/api/threads', {
+      method: 'POST',
+      body: JSON.stringify({ agent: 'pi', cwd: workdir, title }),
+    })).json();
+    const projAssistant = await mk('助手');
+    const v1SkippedSameTitle = await mk('助手（接手）');
+    const topicRoot = await mk('需求评审与架构梳理主题根');
+    const forkChild = await mk('子方案分叉');
+    const groupedNext = await mk('子方案分叉（接手）');
+    const promotedSameTitle = await mk('助手（接手）');
+    const promotedNormal = await mk('已移出的历史接力');
+    const promotedGrouped = await mk('已移出的分叉接力');
+    const realAssistant1 = await mk('自定义私人管家');
+    const realAssistant2 = await mk('自定义私人管家（接手）');
+    await seedDaemon.stop();
+    seedDaemon = null;
+
+    // Seed a real v1 DB (migration.legacyHandoversToForkGroup = true) containing both:
+    // - a v1-skipped "助手（接手）" row, and
+    // - an ordinary v1 handoff renamed to "助手（接手）" and promoted via PATCH { forkGroup: null }.
+    // Plus a custom-titled personal assistant mistakenly grouped by v1 and an already-grouped handoff.
+    const db = new DatabaseSync(join(dataDir, 'hub.db'));
+    const setLegacy = db.prepare('UPDATE threads SET forked_from = ?, fork_group = ?, fork_kind = ?, handover = ? WHERE id = ?');
+    setLegacy.run(projAssistant.id, null, null, JSON.stringify({ sourceId: projAssistant.id, title: '助手', agent: 'pi', mode: 'continue' }), v1SkippedSameTitle.id);
+    setLegacy.run(topicRoot.id, topicRoot.id, 'fork', null, forkChild.id);
+    setLegacy.run(null, topicRoot.id, null, JSON.stringify({ sourceId: forkChild.id, title: '子方案分叉', agent: 'pi', mode: 'continue' }), groupedNext.id);
+    setLegacy.run(topicRoot.id, null, null, JSON.stringify({ sourceId: topicRoot.id, title: topicRoot.title, agent: 'pi', mode: 'continue' }), promotedSameTitle.id);
+    setLegacy.run(topicRoot.id, null, null, JSON.stringify({ sourceId: topicRoot.id, title: topicRoot.title, agent: 'pi', mode: 'continue' }), promotedNormal.id);
+    setLegacy.run(null, null, null, JSON.stringify({ sourceId: forkChild.id, title: '子方案分叉', agent: 'pi', mode: 'continue' }), promotedGrouped.id);
+    setLegacy.run(realAssistant1.id, realAssistant1.id, 'handoff', JSON.stringify({ sourceId: realAssistant1.id, title: '自定义私人管家', agent: 'pi', mode: 'branch' }), realAssistant2.id);
+    db.prepare("UPDATE threads SET title_by = 'user' WHERE id = ?").run(promotedSameTitle.id);
+    db.prepare("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('personalRouter', ?)").run(
+      JSON.stringify({ threadId: realAssistant2.id, introduced: true, lastReply: null, lastReplyAt: null, retiring: [realAssistant1.id] }),
+    );
+    db.prepare("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('migration.legacyHandoversToForkGroup', 'true')").run();
+    db.close();
+
+    const verifyV1Api = async (hub) => {
+      const list = await (await api(hub, '/api/threads')).json();
+      const byId = new Map(list.map((t) => [t.id, t]));
+
+      // Both ambiguous ungrouped rows with editable title "助手（接手）" conservatively stay standalone.
+      assert.equal(byId.get(promotedSameTitle.id)?.forkedFrom, topicRoot.id);
+      assert.equal(byId.get(promotedSameTitle.id)?.forkGroup, null);
+      assert.equal(byId.get(promotedSameTitle.id)?.forkKind, null);
+
+      assert.equal(byId.get(v1SkippedSameTitle.id)?.forkedFrom, projAssistant.id);
+      assert.equal(byId.get(v1SkippedSameTitle.id)?.forkGroup, null);
+      assert.equal(byId.get(v1SkippedSameTitle.id)?.forkKind, null);
+
+      assert.equal(byId.get(promotedNormal.id)?.forkedFrom, topicRoot.id);
+      assert.equal(byId.get(promotedNormal.id)?.forkGroup, null);
+      assert.equal(byId.get(promotedNormal.id)?.forkKind, null);
+
+      assert.equal(byId.get(promotedGrouped.id)?.forkedFrom, forkChild.id);
+      assert.equal(byId.get(promotedGrouped.id)?.forkGroup, null);
+      assert.equal(byId.get(promotedGrouped.id)?.forkKind, null);
+
+      // Still-grouped handoff preserves topicRoot and backfills forkedFrom & forkKind='handoff'.
+      assert.equal(byId.get(groupedNext.id)?.forkGroup, topicRoot.id);
+      assert.equal(byId.get(groupedNext.id)?.forkedFrom, forkChild.id);
+      assert.equal(byId.get(groupedNext.id)?.forkKind, 'handoff');
+
+      // Custom-titled personal assistant mistakenly grouped by v1 is cleared back to ungrouped lineage.
+      assert.equal(byId.get(realAssistant2.id)?.forkedFrom, realAssistant1.id);
+      assert.equal(byId.get(realAssistant2.id)?.forkGroup, null);
+      assert.equal(byId.get(realAssistant2.id)?.forkKind, null);
+    };
+
+    // Boot 1 and Boot 2: identical results across restarts.
+    boot1 = await startUpgradeDaemon();
+    await verifyV1Api(boot1);
+    await boot1.stop();
+    boot1 = null;
+
+    boot2 = await startUpgradeDaemon();
+    await verifyV1Api(boot2);
     await boot2.stop();
     boot2 = null;
   } finally {

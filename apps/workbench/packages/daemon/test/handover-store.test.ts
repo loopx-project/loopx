@@ -106,7 +106,7 @@ test('legacy handover chains migrate idempotently using persisted assistant iden
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('v3 legacy handover migration cleans v1-grouped custom assistants and preserves user promotions across v1/v2 upgrades', () => {
+test('v4 legacy handover migration cleans v1-grouped custom assistants and conservatively preserves ungrouped v1 rows including same-titled promotions', () => {
   const root = mkdtempSync(join(tmpdir(), 'loochat-handover-migrate-v1-'));
   let store = new Store(root);
   try {
@@ -114,12 +114,14 @@ test('v3 legacy handover migration cleans v1-grouped custom assistants and prese
       store.createThread({ id, cwd: '/project', agent: 'test', title, permissionMode: 'auto_edit', model: null, effort: null, ...extra });
 
     // Simulate real state left behind by v1 (migration.legacyHandoversToForkGroup = true):
-    // 1) ordinary project thread titled "助手（接手）" got forkedFrom only (forkGroup & forkKind left null)
-    // 2) already-grouped handoff kept forkGroup only (forkedFrom & forkKind left null)
-    // 3) genuine personalRouter assistant titled "助手（接手）" kept forkedFrom only and must stay ungrouped
-    // 4) custom-titled personalRouter assistant was MISTAKENLY grouped by v1 (forkGroup & forkKind set) -> must be cleared
-    // 5) normal v1-migrated handoff promoted by user on v1 (forkGroup=null, forkKind=null, forkedFrom=source) -> must stay promoted
-    // 6) already-grouped legacy handoff promoted by user on v1 (forkGroup=null, forkKind=null, forkedFrom=null) -> must stay promoted & backfill forkedFrom
+    // 1) v1-skipped project thread titled "助手（接手）" (forkedFrom=source, forkGroup=null, forkKind=null)
+    // 2) v1-migrated project handoff renamed to "助手（接手）" and promoted via PATCH { forkGroup: null }
+    //    (same title/forkedFrom/forkGroup/forkKind/handover shape as (1) -> both must stay standalone!)
+    // 3) already-grouped handoff kept forkGroup only (forkedFrom & forkKind left null -> backfill both)
+    // 4) genuine personalRouter assistant titled "助手（接手）" kept forkedFrom only -> stays ungrouped
+    // 5) custom-titled personalRouter assistant mistakenly grouped by v1 (forkGroup & forkKind set) -> cleared
+    // 6) normal v1-migrated handoff promoted on v1 -> stays standalone
+    // 7) already-grouped legacy handoff promoted on v1 (forkedFrom=null, forkGroup=null) -> stays standalone & backfills forkedFrom
     create('proj-root', '助手');
     create('proj-next', '助手（接手）', { forkedFrom: 'proj-root', forkGroup: null, forkKind: null });
     create('topic-root', '需求梳理');
@@ -132,6 +134,9 @@ test('v3 legacy handover migration cleans v1-grouped custom assistants and prese
     store.appendEvent('custom-assistant-1', 't-router', 'turn.started', { text: '早安', personalOrigin: 'person' });
     create('promoted-root', '老需求');
     create('promoted-normal', '老需求（接手）', { forkedFrom: 'promoted-root', forkGroup: null, forkKind: null });
+    create('promoted-same-title', '助手（接手）', { forkedFrom: 'promoted-root', forkGroup: null, forkKind: null });
+    store.setTitleBy('promoted-same-title', 'user');
+    store.appendEvent('promoted-same-title', null, 'thread.updated', {});
     create('promoted-grouped', '子方案（接手）', { forkedFrom: null, forkGroup: null, forkKind: null });
     store.saveHubSetting('personalRouter', { threadId: 'real-assistant-2', introduced: true, lastReply: null, lastReplyAt: null, retiring: ['real-assistant-1'] });
     store.close();
@@ -143,64 +148,65 @@ test('v3 legacy handover migration cleans v1-grouped custom assistants and prese
     setHandover.run(JSON.stringify({ sourceId: 'real-assistant-1', title: '助手', agent: 'test', mode: 'branch' }), 'real-assistant-2');
     setHandover.run(JSON.stringify({ sourceId: 'custom-assistant-1', title: '私人管家', agent: 'test', mode: 'branch' }), 'custom-assistant-2');
     setHandover.run(JSON.stringify({ sourceId: 'promoted-root', title: '老需求', agent: 'test', mode: 'continue' }), 'promoted-normal');
+    setHandover.run(JSON.stringify({ sourceId: 'promoted-root', title: '老需求', agent: 'test', mode: 'continue' }), 'promoted-same-title');
     setHandover.run(JSON.stringify({ sourceId: 'fork-child', title: '子方案', agent: 'test', mode: 'continue' }), 'promoted-grouped');
     db.prepare("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('migration.legacyHandoversToForkGroup', 'true')").run();
     db.close();
 
+    const assertState = (s: Store) => {
+      // Both the ambiguous v1-skipped "助手（接手）" row and the same-titled v1 PATCH-promoted row
+      // conservatively keep standalone state instead of guessing from editable titles.
+      assert.equal(s.getThread('proj-next')?.forkedFrom, 'proj-root');
+      assert.equal(s.getThread('proj-next')?.forkGroup, null);
+      assert.equal(s.getThread('proj-next')?.forkKind, null);
+
+      assert.equal(s.getThread('promoted-same-title')?.forkedFrom, 'promoted-root');
+      assert.equal(s.getThread('promoted-same-title')?.forkGroup, null);
+      assert.equal(s.getThread('promoted-same-title')?.forkKind, null);
+
+      // Already-grouped handoff preserves forkGroup root while backfilling direct source & handoff kind.
+      assert.equal(s.getThread('grouped-next')?.forkGroup, 'topic-root');
+      assert.equal(s.getThread('grouped-next')?.forkedFrom, 'fork-child');
+      assert.equal(s.getThread('grouped-next')?.forkKind, 'handoff');
+
+      assert.equal(s.getThread('real-assistant-2')?.forkedFrom, 'real-assistant-1');
+      assert.equal(s.getThread('real-assistant-2')?.forkGroup, null);
+      assert.equal(s.getThread('real-assistant-2')?.forkKind, null);
+
+      // Custom-titled personal assistant that v1 mistakenly grouped has forkGroup & forkKind cleared.
+      assert.equal(s.getThread('custom-assistant-2')?.forkedFrom, 'custom-assistant-1');
+      assert.equal(s.getThread('custom-assistant-2')?.forkGroup, null);
+      assert.equal(s.getThread('custom-assistant-2')?.forkKind, null);
+
+      // Other v1 user-promoted legacy handoffs remain top-level while retaining direct lineage.
+      assert.equal(s.getThread('promoted-normal')?.forkedFrom, 'promoted-root');
+      assert.equal(s.getThread('promoted-normal')?.forkGroup, null);
+      assert.equal(s.getThread('promoted-normal')?.forkKind, null);
+      assert.equal(s.getThread('promoted-grouped')?.forkedFrom, 'fork-child');
+      assert.equal(s.getThread('promoted-grouped')?.forkGroup, null);
+      assert.equal(s.getThread('promoted-grouped')?.forkKind, null);
+
+      assert.equal(s.hubSetting('migration.legacyHandoversToForkGroup', 0), 4);
+    };
+
+    // Boot 1: v1 -> v4 upgrade.
     store = new Store(root);
-    assert.equal(store.getThread('proj-next')?.forkedFrom, 'proj-root');
-    assert.equal(store.getThread('proj-next')?.forkGroup, 'proj-root');
-    assert.equal(store.getThread('proj-next')?.forkKind, 'handoff');
+    assertState(store);
 
-    assert.equal(store.getThread('grouped-next')?.forkGroup, 'topic-root');
-    assert.equal(store.getThread('grouped-next')?.forkedFrom, 'fork-child');
-    assert.equal(store.getThread('grouped-next')?.forkKind, 'handoff');
-
-    assert.equal(store.getThread('real-assistant-2')?.forkedFrom, 'real-assistant-1');
-    assert.equal(store.getThread('real-assistant-2')?.forkGroup, null);
-    assert.equal(store.getThread('real-assistant-2')?.forkKind, null);
-
-    // Custom-titled personal assistant that v1 mistakenly grouped must have forkGroup & forkKind cleared.
-    assert.equal(store.getThread('custom-assistant-2')?.forkedFrom, 'custom-assistant-1');
-    assert.equal(store.getThread('custom-assistant-2')?.forkGroup, null);
-    assert.equal(store.getThread('custom-assistant-2')?.forkKind, null);
-
-    // Both v1 user-promoted legacy handoffs must remain top-level while retaining direct lineage.
-    assert.equal(store.getThread('promoted-normal')?.forkedFrom, 'promoted-root');
-    assert.equal(store.getThread('promoted-normal')?.forkGroup, null);
-    assert.equal(store.getThread('promoted-normal')?.forkKind, null);
-    assert.equal(store.getThread('promoted-grouped')?.forkedFrom, 'fork-child');
-    assert.equal(store.getThread('promoted-grouped')?.forkGroup, null);
-    assert.equal(store.getThread('promoted-grouped')?.forkKind, null);
-
-    assert.equal(store.hubSetting('migration.legacyHandoversToForkGroup', 0), 3);
-
-    // Reopen again: stays identical and does not re-run.
+    // Boot 2: second startup is strictly idempotent.
     store.close();
     store = new Store(root);
-    assert.equal(store.getThread('proj-next')?.forkGroup, 'proj-root');
-    assert.equal(store.getThread('grouped-next')?.forkedFrom, 'fork-child');
-    assert.equal(store.getThread('real-assistant-2')?.forkGroup, null);
-    assert.equal(store.getThread('custom-assistant-2')?.forkGroup, null);
-    assert.equal(store.getThread('custom-assistant-2')?.forkKind, null);
-    assert.equal(store.getThread('promoted-normal')?.forkGroup, null);
-    assert.equal(store.getThread('promoted-grouped')?.forkGroup, null);
-    assert.equal(store.getThread('promoted-grouped')?.forkedFrom, 'fork-child');
+    assertState(store);
 
-    // Also verify v2 -> v3 upgrade path: even a promoted "助手（接手）" thread on v2 (marker=2) is NOT re-nested,
-    // while a v2-preserved bad fork_group on a custom assistant IS cleared.
+    // Also verify v2/v3 -> v4 upgrade path clears any stale custom-assistant group without re-nesting promotions.
     store.close();
     const dbV2 = new DatabaseSync(join(root, 'hub.db'));
-    dbV2.prepare("UPDATE threads SET fork_group = NULL, fork_kind = NULL WHERE id = 'proj-next'").run();
     dbV2.prepare("UPDATE threads SET fork_group = 'custom-assistant-1', fork_kind = 'handoff' WHERE id = 'custom-assistant-2'").run();
     dbV2.prepare("INSERT OR REPLACE INTO hub_settings (key, value) VALUES ('migration.legacyHandoversToForkGroup', '2')").run();
     dbV2.close();
 
     store = new Store(root);
-    assert.equal(store.getThread('proj-next')?.forkGroup, null, 'v2->v3 preserves promoted project thread even if titled 助手（接手）');
-    assert.equal(store.getThread('custom-assistant-2')?.forkGroup, null, 'v2->v3 clears stale fork_group left on custom assistant');
-    assert.equal(store.getThread('custom-assistant-2')?.forkKind, null);
-    assert.equal(store.hubSetting('migration.legacyHandoversToForkGroup', 0), 3);
+    assertState(store);
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
