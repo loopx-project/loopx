@@ -510,7 +510,11 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
         'OR {"schema_version":"turn_replan_successor_v0","mode":"settle_no_followup"} paired '
         "with path_delta_mode=material_replan, agent_vision.state=no_followup and "
         "path_delta.outcome=stop only when Goal acceptance requirements are satisfied or "
-        'exhausted; otherwise leave replan_successor_json="".\n'
+        'exhausted; otherwise leave replan_successor_json="". Keep replan_successor_json.text '
+        "concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field "
+        "(vision_summary, role_scope, success_bar, non_goals), include path_delta with "
+        'schema_version="goal_path_delta_v0" and outcome="replan" (or omit agent_vision_json '
+        "and set vision_unchanged_reason when vision is unchanged).\n"
         "For material result kinds (validated_progress, repair_required, and "
         + ("validated_completion, " if allow_completion else "")
         + "replan_required), describe the path outcome. For a material goal-path "

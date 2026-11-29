@@ -6,9 +6,11 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ..authority import validate_public_safe_text
 from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection, local_authority_is_promoted,
 )
+from ..control_plane.effect_runtime import EffectRuntimeRemoteError
 from ..control_plane.goals.acceptance import (
     GoalAcceptanceRejected, inspect_goal_acceptance, public_goal_acceptance, refine_goal_outcome,
 )
@@ -19,6 +21,7 @@ from ..control_plane.work_items.progress_observation import normalize_progress_o
 from ..control_plane.work_items.progress_result import normalize_progress_identifier
 from ..control_plane.work_items.replan_settlement import project_todo_lifecycle_settlement_reentry
 from ..control_plane.work_items.semantic_replan_writeback import ReplanWritebackRejected
+from ..presentation.public_safety import redact_public_text
 
 
 def write_turn_validated_completion(
@@ -59,6 +62,9 @@ def _rejection_payload(exc: Exception, **extra: object) -> dict[str, Any]:
     if isinstance(exc, GoalAcceptanceRejected):
         return {"ok": False, "appended": False,
                 "reason": str(exc.payload.get("error_detail") or exc), "reason_code": exc.code, **extra}
+    if isinstance(exc, EffectRuntimeRemoteError):
+        return {"ok": False, "appended": False,
+                "reason": str(exc), "reason_code": exc.diagnostic_code or "request_error", **extra}
     return {"ok": False, "appended": False, "reason": str(exc), **extra}
 
 
@@ -119,7 +125,16 @@ def refresh_turn_candidate(
         return refresh_state_fn(**kwargs)
     try:
         return refresh_state_fn(**kwargs)
-    except (ReplanWritebackRejected, LocalCoordinationAuthorityRejection) as exc:
+    except (
+        ReplanWritebackRejected,
+        LocalCoordinationAuthorityRejection,
+        GoalAcceptanceRejected,
+        ValueError,
+    ) as exc:
+        return _rejection_payload(exc)
+    except EffectRuntimeRemoteError as exc:
+        if exc.diagnostic_code != "request_error":
+            raise
         return _rejection_payload(exc)
 
 
@@ -228,6 +243,35 @@ def materialize_replan_successor_before_refresh(
         return None
     except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
         return _rejection_payload(exc)
+    except EffectRuntimeRemoteError as exc:
+        if exc.diagnostic_code != "request_error":
+            raise
+        return _rejection_payload(exc)
+
+
+def _safe_validation_summary(prefix: str, detail: object = "") -> str:
+    raw = str(detail or "").strip()
+    candidate = redact_public_text(f"{prefix}: {raw}" if raw else prefix, limit=236)
+    try:
+        validate_public_safe_text("task_validation.summary", candidate)
+        return candidate
+    except ValueError:
+        return prefix
+
+
+def _is_missing_dry_run_successor_rejection(exc: ReplanWritebackRejected) -> bool:
+    delta = exc.semantic_delta or {}
+    if delta.get("reason_code"):
+        return False
+    obligation = exc.obligation or {}
+    required = delta.get("required_any_of")
+    if isinstance(required, list) and "new_runnable_successor" in required:
+        return True
+    satisfying = obligation.get("satisfying_semantic_outcomes")
+    return (
+        obligation.get("resolution_mode") == "todo_lifecycle_settlement"
+        or (isinstance(satisfying, list) and "new_runnable_successor" in satisfying)
+    )
 
 
 def build_replan_task_validator(
@@ -259,6 +303,20 @@ def build_replan_task_validator(
                         match = next((o for o in outcomes if o.get("id") == spec["outcome_id"]), None)
                         if match is None or match.get("owner_agent_id") != settlement_identity.agent_id:
                             raise ValueError(f"replan_successor outcome_id {spec['outcome_id']!r} is unavailable")
+                    try:
+                        preview = refresh_candidate(dict(result), dry_run=True)
+                    except ReplanWritebackRejected as preview_exc:
+                        if not _is_missing_dry_run_successor_rejection(preview_exc):
+                            raise
+                    else:
+                        if preview.get("ok") is not True:
+                            reason = preview.get("reason") or preview.get("error") or "preview failed"
+                            return {
+                                "status": "failed",
+                                "validator_kind": "callback",
+                                "summary": _safe_validation_summary("independent native semantic replan preview rejected", reason),
+                                "recovery_kind": "repair_required",
+                            }
                 elif spec.get("mode") == "settle_no_followup":
                     settled = _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
                                                     runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=True)
@@ -268,16 +326,30 @@ def build_replan_task_validator(
                                 "recovery_kind": "replan_required"}
                 passed, label = True, "independent native semantic replan successor preview passed"
             else:
-                passed = refresh_candidate(dict(result), dry_run=True).get("ok") is True
-                label = "independent native semantic replan preview " + ("passed" if passed else "failed")
+                preview = refresh_candidate(dict(result), dry_run=True)
+                passed = preview.get("ok") is True
+                label = (
+                    "independent native semantic replan preview passed"
+                    if passed
+                    else _safe_validation_summary(
+                        "independent native semantic replan preview failed",
+                        preview.get("reason") or preview.get("error") or "",
+                    )
+                )
+        except EffectRuntimeRemoteError as exc:
+            if exc.diagnostic_code != "request_error":
+                raise
+            return {"status": "failed", "validator_kind": "callback",
+                    "summary": _safe_validation_summary("independent native semantic replan preview rejected", exc),
+                    "recovery_kind": "repair_required"}
         except ReplanWritebackRejected as exc:
-            code = str((exc.semantic_delta or {}).get("reason_code") or "replan_writeback_rejected").strip()
+            code = str((exc.semantic_delta or {}).get("reason_code") or "replan_writeback_rejected").strip() or "replan_writeback_rejected"
             return {"status": "failed", "validator_kind": "callback",
-                    "summary": f"independent native semantic replan preview rejected ({code or 'replan_writeback_rejected'})",
+                    "summary": _safe_validation_summary(f"independent native semantic replan preview rejected ({code})", exc),
                     "recovery_kind": "replan_required"}
-        except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected):
+        except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
             return {"status": "failed", "validator_kind": "callback",
-                    "summary": "independent native semantic replan preview rejected invalid candidate",
+                    "summary": _safe_validation_summary("independent native semantic replan preview rejected", exc),
                     "recovery_kind": "repair_required"}
         return {"status": "passed" if passed else "failed", "validator_kind": "callback", "summary": label,
                 **({"recovery_kind": "repair_required"} if not passed else {}),
