@@ -821,6 +821,7 @@ class AntigravityAdapter:
             command_progress.update(_cascade._observed_command_progress(current_steps, command_progress))
             progress = _turn_progress_snapshot(
                 current_steps,
+                answer_text_by_step=answer_stream.text_by_step,
                 thinking_digests=activity.thinking_digests,
                 tool_plan_steps=set(tool_call_steps.values()),
                 command_progress=command_progress,

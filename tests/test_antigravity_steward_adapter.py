@@ -2615,6 +2615,93 @@ def test_antigravity_canceled_planner_answers_preserve_idle_deadline(
 
 
 @pytest.mark.parametrize(
+    ("mode", "with_events", "times_out"),
+    [
+        ("same-answer", True, True),
+        ("partial-reply", True, True),
+        ("partial-reply", False, True),
+        ("paused-rewrite", True, True),
+        ("paused-rewrite", False, True),
+        ("append-only", True, False),
+        ("append-only", False, False),
+        ("status-change", True, False),
+        ("paused-then-final", True, False),
+        ("paused-retry-fence", True, True),
+    ],
+)
+def test_antigravity_answer_idle_uses_admitted_preview(
+    tmp_path, language_server, monkeypatch, mode, with_events, times_out,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    initial = "Synthetic preview.\n\n"
+    frames = []
+    poll_times = (1.0, 51.0, 101.0, 151.0, 251.0) if mode == "paused-then-final" else (
+        1.0, 101.0, 201.0, 301.0, 302.0)
+    for index, at in enumerate(poll_times):
+        status, text = "GENERATING", initial
+        if mode == "partial-reply" and index % 2:
+            text = ""
+        elif mode in {"paused-rewrite", "paused-then-final", "paused-retry-fence"} and index:
+            text = f"Synthetic rewrite {index}.\n\n"
+        elif mode == "append-only":
+            text = initial * (index + 1)
+        elif mode == "status-change" and index >= 2:
+            status = "RUNNING"
+        first = step(1, "PLANNER_RESPONSE", "DONE" if mode == "paused-retry-fence" else status)
+        if text:
+            first["plannerResponse"] = {"response": text}
+        steps = [user, first]
+        if mode == "paused-retry-fence":
+            steps.extend([
+                step(2, "ERROR_MESSAGE", "DONE"),
+                step(3, "PLANNER_RESPONSE", "DONE", plannerResponse={"thinking": "Synthetic settled retry"}),
+                step(4, "ERROR_MESSAGE", "DONE"),
+                step(5, "PLANNER_RESPONSE", "GENERATING", plannerResponse={
+                    "thinking": f"Synthetic later retry {index}",
+                    "response": "Synthetic unadmitted reply" if index else "",
+                }),
+            ])
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": steps})
+    final_time = poll_times[-1] + 1.0
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic verified final", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": final_time, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    preview_times = []
+
+    def sink(kind, payload):
+        if kind == "answer.delta" and language_server["now"] < final_time:
+            preview_times.append(language_server["now"])
+
+    event_sink = sink if with_events else None
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic preview observation", event_sink=event_sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        response = adapter.start_turn("Synthetic preview observation", event_sink=event_sink)
+        assert response["message"] == "Synthetic verified final"
+        assert language_server["now"] == final_time
+    assert language_server["cancelled"].is_set() == times_out
+    if with_events:
+        assert preview_times[0] == 1.0
+        assert any(at > 1.0 for at in preview_times) == (mode == "append-only")
+
+
+@pytest.mark.parametrize(
     "case", ["canceled-output", "canceled-exit", "active-output", "status-transition", "partial-replay"],
 )
 def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_path, language_server, monkeypatch, case):
@@ -2800,14 +2887,14 @@ def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_aft
     post_think = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
                   "plannerResponse": {"thinking": "resumed thinking"}}
     assert len(_turn_progress_snapshot(
-        list(enumerate([user, err1, retry1_done, err2, sys_msg, post_think])), thinking_digests={},
+        list(enumerate([user, err1, retry1_done, err2, sys_msg, post_think])), answer_text_by_step={}, thinking_digests={},
     )) == 2
     malformed = {**post_think, "plannerResponse": {"toolCalls": [{"id": 3, "name": "synthetic_tool"}]}}
     assert len(_turn_progress_snapshot(
-        list(enumerate([user, err1, retry1_done, err2, sys_msg, malformed])), thinking_digests={},
+        list(enumerate([user, err1, retry1_done, err2, sys_msg, malformed])), answer_text_by_step={}, thinking_digests={},
     )) == 2
     assert len(_turn_progress_snapshot(
-        list(enumerate([user, err1, retry1_done, err2, generic_tool, post_think])), thinking_digests={},
+        list(enumerate([user, err1, retry1_done, err2, generic_tool, post_think])), answer_text_by_step={}, thinking_digests={},
     )) == 4
     tool_planner = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",

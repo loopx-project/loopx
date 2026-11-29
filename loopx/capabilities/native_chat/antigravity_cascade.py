@@ -438,6 +438,7 @@ def _observed_command_progress(
 def _turn_progress_snapshot(
     current_steps: Sequence[tuple[int, JsonMap]],
     *,
+    answer_text_by_step: Mapping[int, str],
     thinking_digests: Mapping[int, str],
     tool_plan_steps: set[int] | None = None,
     command_progress: Mapping[int, _CommandProgress] | None = None,
@@ -455,16 +456,13 @@ def _turn_progress_snapshot(
             if step_status != "CORTEX_STEP_STATUS_CLEARED":
                 error_fence_active = True
             continue
-        planner = step.get("plannerResponse")
-        planner_dict = planner if _is_dict(planner) else {}
-        response_text = planner_dict.get("modifiedResponse") or planner_dict.get("response")
+        response_text = None
         if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            # A canceled answer cannot admit another thinking-only retry.
-            if step_status == "CORTEX_STEP_STATUS_CANCELED":
-                response_text = None
+            if step_status != "CORTEX_STEP_STATUS_CANCELED":
+                response_text = answer_text_by_step.get(index)
             # Keep previously admitted IDs for deduplication without reopening retries on a failed plan.
             has_tool_plan = step_status not in INTERRUPTED_PLANNER_STATUSES and index in tool_plan_steps
-            if (isinstance(response_text, str) and response_text.strip()) or has_tool_plan:
+            if (response_text and response_text.strip()) or has_tool_plan:
                 error_fence_active, settled_thinking_only_retries = False, 0
             elif error_fence_active:
                 if settled_thinking_only_retries >= 1:

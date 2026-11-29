@@ -5592,6 +5592,115 @@ theorem antigravity_native_status_progress_keeps_precedence_over_reasoning
     antigravityObservedReasoningTime old now true prior (antigravityObserveReasoningProgress prior observation) =
       now := rfl
 
+/- The preview stores the admitted text by native step for one turn.
+   The candidate represents text that reached the preview admission rule.
+   Absence covers partial replies and text withheld before admission.
+   The pause is global, and final native verification uses its own text. -/
+structure AntigravityAnswerPreview where
+  paused : Bool
+  textAt : Nat → String
+
+def antigravityObserveAnswerPreview (prior : AntigravityAnswerPreview)
+    (step : Nat) (candidate : Option String) : AntigravityAnswerPreview :=
+  if prior.paused then prior else
+    match candidate with
+    | none => prior
+    | some text =>
+      if (prior.textAt step).isPrefixOf text then
+        ⟨false, fun index => if index == step then text else prior.textAt index⟩
+      else { prior with paused := true }
+
+def antigravityAdmittedAnswerText (state : AntigravityAnswerPreview) (step : Nat) (canceled : Bool) : String :=
+  if canceled then "" else state.textAt step
+
+def antigravityAnswerPreviewTime (old now step : Nat) (otherProgress canceled : Bool)
+    (before after : AntigravityAnswerPreview) : Nat :=
+  if otherProgress ||
+    antigravityAdmittedAnswerText before step canceled != antigravityAdmittedAnswerText after step canceled
+  then now else old
+
+theorem antigravity_absent_preview_keeps_state (prior : AntigravityAnswerPreview) (step : Nat) :
+    antigravityObserveAnswerPreview prior step none = prior := by
+  cases h : prior.paused <;> simp [antigravityObserveAnswerPreview, h]
+
+theorem antigravity_nonappend_answer_pauses_without_overwriting
+    (prior : AntigravityAnswerPreview) (step : Nat) (rewrite : String)
+    (openPreview : prior.paused = false) (nonappend : (prior.textAt step).isPrefixOf rewrite = false) :
+    antigravityObserveAnswerPreview prior step (some rewrite) = { prior with paused := true } := by
+  simp [antigravityObserveAnswerPreview, openPreview, nonappend]
+
+theorem antigravity_paused_preview_preserves_every_step
+    (prior : AntigravityAnswerPreview) (closed : prior.paused = true)
+    (observations : List (Nat × Option String)) :
+    observations.foldl (fun current pair => antigravityObserveAnswerPreview current pair.1 pair.2) prior = prior := by
+  induction observations with
+  | nil => rfl
+  | cons observation rest ih =>
+    simpa [List.foldl, antigravityObserveAnswerPreview, closed] using ih
+
+theorem antigravity_append_answer_updates_only_its_step
+    (prior : AntigravityAnswerPreview) (step other : Nat) (text : String)
+    (openPreview : prior.paused = false) (appendOnly : (prior.textAt step).isPrefixOf text = true)
+    (distinct : other ≠ step) :
+    let result := antigravityObserveAnswerPreview prior step (some text)
+    result.textAt step = text ∧ result.textAt other = prior.textAt other := by
+  simp [antigravityObserveAnswerPreview, openPreview, appendOnly, distinct]
+
+theorem antigravity_same_preview_text_keeps_idle_time
+    (prior : AntigravityAnswerPreview) (old now step : Nat) :
+    antigravityAnswerPreviewTime old now step false false prior
+      (antigravityObserveAnswerPreview prior step (some (prior.textAt step))) = old := by
+  cases closed : prior.paused <;> simp [antigravityAnswerPreviewTime, antigravityAdmittedAnswerText,
+    antigravityObserveAnswerPreview, closed]
+  split <;> simp
+
+theorem antigravity_omitted_then_replayed_answer_keeps_idle_time
+    (prior : AntigravityAnswerPreview) (old now step : Nat) :
+    let afterOmission := antigravityObserveAnswerPreview prior step none
+    antigravityAnswerPreviewTime old now step false false prior afterOmission = old ∧
+      antigravityAnswerPreviewTime old now step false false afterOmission
+        (antigravityObserveAnswerPreview afterOmission step (some (prior.textAt step))) = old := by
+  simp only [antigravity_absent_preview_keeps_state]
+  constructor
+  · simp [antigravityAnswerPreviewTime]
+  · exact antigravity_same_preview_text_keeps_idle_time prior old now step
+
+theorem antigravity_preview_rewrite_keeps_idle_time
+    (prior : AntigravityAnswerPreview) (old now step : Nat) (rewrite : String)
+    (openPreview : prior.paused = false) (nonappend : (prior.textAt step).isPrefixOf rewrite = false) :
+    antigravityAnswerPreviewTime old now step false false prior
+      (antigravityObserveAnswerPreview prior step (some rewrite)) = old := by
+  simp [antigravityAnswerPreviewTime, antigravityAdmittedAnswerText,
+    antigravity_nonappend_answer_pauses_without_overwriting prior step rewrite openPreview nonappend]
+
+theorem antigravity_admitted_append_advances_idle_time
+    (prior : AntigravityAnswerPreview) (old now step : Nat) (text : String)
+    (openPreview : prior.paused = false) (appendOnly : (prior.textAt step).isPrefixOf text = true)
+    (changed : prior.textAt step ≠ text) :
+    antigravityAnswerPreviewTime old now step false false prior
+      (antigravityObserveAnswerPreview prior step (some text)) = now := by
+  simp [antigravityAnswerPreviewTime, antigravityAdmittedAnswerText, antigravityObserveAnswerPreview,
+    openPreview, appendOnly, changed]
+
+theorem antigravity_canceled_planner_cannot_reuse_admitted_answer
+    (prior : AntigravityAnswerPreview) (step : Nat) :
+    antigravityAdmittedAnswerText prior step true = "" := rfl
+
+theorem antigravity_unadmitted_paused_answer_cannot_reopen_retry
+    (prior : AntigravityAnswerPreview) (step : Nat) (text : String)
+    (closed : prior.paused = true) (unseen : prior.textAt step = "") :
+    let observed := antigravityObserveAnswerPreview prior step (some text)
+    antigravityPlannerAllowedByErrorFence true 1 false
+      (if (antigravityAdmittedAnswerText observed step false).isEmpty then none else some .nonblank) false =
+      false := by
+  simp [antigravityObserveAnswerPreview, closed, antigravityAdmittedAnswerText, unseen,
+    antigravityPlannerAllowedByErrorFence, antigravityPlannerReopensErrorFence, antigravityPlannerProgressAnswer]
+
+theorem antigravity_preview_preserves_real_status_progress
+    (prior : AntigravityAnswerPreview) (old now step : Nat) (candidate : Option String) (canceled : Bool) :
+    antigravityAnswerPreviewTime old now step true canceled prior
+      (antigravityObserveAnswerPreview prior step candidate) = now := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -6342,5 +6451,17 @@ theorem antigravity_native_status_progress_keeps_precedence_over_reasoning
 #print axioms antigravity_partial_active_summary_replay_keeps_idle_time
 #print axioms antigravity_new_active_reasoning_digest_advances_idle_time
 #print axioms antigravity_native_status_progress_keeps_precedence_over_reasoning
+
+#print axioms antigravity_absent_preview_keeps_state
+#print axioms antigravity_nonappend_answer_pauses_without_overwriting
+#print axioms antigravity_paused_preview_preserves_every_step
+#print axioms antigravity_append_answer_updates_only_its_step
+#print axioms antigravity_same_preview_text_keeps_idle_time
+#print axioms antigravity_omitted_then_replayed_answer_keeps_idle_time
+#print axioms antigravity_preview_rewrite_keeps_idle_time
+#print axioms antigravity_admitted_append_advances_idle_time
+#print axioms antigravity_canceled_planner_cannot_reuse_admitted_answer
+#print axioms antigravity_unadmitted_paused_answer_cannot_reopen_retry
+#print axioms antigravity_preview_preserves_real_status_progress
 
 end StewardPrSignalPagination
