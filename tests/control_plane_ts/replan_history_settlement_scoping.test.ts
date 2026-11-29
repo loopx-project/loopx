@@ -1,0 +1,255 @@
+/** Window scoping and short-circuit invariants for projectSettledReplanHistory. */
+
+import assert from "node:assert/strict";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { settlementIdentity } from "../../loopx/control_plane/effect_program.ts";
+import { requireJsonObject } from "../../loopx/control_plane/runtime_decode.ts";
+import { projectSettledReplanHistory } from "../../loopx/control_plane/work_items/replan_history_settlement.ts";
+
+const GOAL_ID = "goal-scoping";
+const AGENT_ID = "agent-a";
+const TODO_ID = "todo_scoping";
+
+async function createSettledTurnFixture(
+  turns: readonly string[],
+  { corruptRollout = false, corruptIndex = false } = {},
+): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "replan-history-scoping-"));
+  const goalDir = join(root, "goals", GOAL_ID);
+  const runsDir = join(goalDir, "runs");
+  await mkdir(runsDir, { recursive: true });
+  const rolloutLines: string[] = [];
+  const indexLines: string[] = [];
+  for (const turnId of turns) {
+    const id = settlementIdentity({
+      goal_id: GOAL_ID,
+      agent_id: AGENT_ID,
+      todo_id: TODO_ID,
+      turn_instance_id: turnId,
+    });
+    rolloutLines.push(
+      JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        event_id: `should-run-${turnId}`,
+        event_kind: "quota_should_run",
+        goal_id: GOAL_ID,
+        agent_id: AGENT_ID,
+        run_id: turnId,
+        details: { todo_id: TODO_ID, settlement_effect_id: id.effect_id },
+      }),
+      JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        event_id: `refresh-${turnId}`,
+        event_kind: "refresh_state",
+        goal_id: GOAL_ID,
+        agent_id: AGENT_ID,
+        run_id: turnId,
+        details: { todo_id: TODO_ID, settlement_effect_id: id.effect_id },
+      }),
+      JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        event_id: `spend-${turnId}`,
+        event_kind: "quota_spend",
+        goal_id: GOAL_ID,
+        agent_id: AGENT_ID,
+        run_id: turnId,
+        details: { settlement_effect_id: id.effect_id },
+      }),
+      JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        event_id: `complete-${turnId}`,
+        event_kind: "todo_complete",
+        goal_id: GOAL_ID,
+        agent_id: AGENT_ID,
+        run_id: turnId,
+        details: { settlement_effect_id: id.effect_id, no_followup: false },
+      }),
+    );
+    indexLines.push(
+      JSON.stringify({
+        goal_id: GOAL_ID,
+        agent_id: AGENT_ID,
+        todo_id: TODO_ID,
+        turn_instance_id: turnId,
+        classification: "state_refreshed",
+        delivery_outcome: "outcome_progress",
+        settlement_identity: id,
+      }),
+      JSON.stringify({
+        goal_id: GOAL_ID,
+        agent_id: AGENT_ID,
+        todo_id: TODO_ID,
+        turn_instance_id: turnId,
+        classification: "quota_slot_spent",
+        settlement_identity: id,
+      }),
+    );
+  }
+  if (corruptRollout) {
+    rolloutLines.push("{not-json");
+  }
+  if (corruptIndex) {
+    indexLines.push("{not-json");
+  }
+  await writeFile(
+    join(goalDir, "rollout-event-log.jsonl"),
+    rolloutLines.map((l) => l + "\n").join(""),
+  );
+  await writeFile(
+    join(runsDir, "index.jsonl"),
+    indexLines.map((l) => l + "\n").join(""),
+  );
+  return root;
+}
+
+function makeRunRow(
+  turnId: string,
+  n: number,
+  {
+    ack = false,
+    progress = false,
+    agent = AGENT_ID,
+  }: { ack?: boolean; progress?: boolean; agent?: string } = {},
+) {
+  return {
+    agent_id: agent,
+    public_agent_id: agent,
+    monitor_agent_id: agent,
+    turn_id: turnId,
+    classification: "state_refreshed",
+    generated_at: `2026-11-29T00:00:${String(n).padStart(2, "0")}Z`,
+    observed_at: n,
+    accepted_ack: ack,
+    progress: progress
+      ? {
+          schema_version: "typed_progress_observation_v0",
+          result_class: "unchanged",
+          fingerprint: "same-fingerprint",
+        }
+      : null,
+    monitor: {},
+  };
+}
+
+function makeRequest(
+  root: string,
+  runs: readonly Record<string, unknown>[],
+  {
+    operation = "all",
+    agentId = AGENT_ID,
+    periodicThreshold = 2,
+    tolerate = true,
+  }: {
+    operation?: string;
+    agentId?: string | null;
+    periodicThreshold?: number;
+    tolerate?: boolean;
+  } = {},
+) {
+  return {
+    schema_version: "replan_history_request_v0",
+    operation,
+    agent_id: agentId,
+    monitor_agent_id: AGENT_ID,
+    neutral_classifications: [],
+    stall_threshold: 2,
+    periodic_threshold: periodicThreshold,
+    monitor_threshold: 6,
+    streak_threshold: 5,
+    monitor_schema: "dead_monitor_repeat_v0",
+    todos: { monitors: [], advancements: [], resume: null },
+    settlement_source: {
+      runtime_root: root,
+      goal_id: GOAL_ID,
+      tolerate_malformed_history: tolerate,
+    },
+    runs,
+  };
+}
+
+test("non-periodic and fired progress paths skip rollout/index IO under tolerant mode", async () => {
+  const root = await createSettledTurnFixture(["t-1", "t-2"], {
+    corruptRollout: true,
+    corruptIndex: true,
+  });
+  try {
+    const runs = [
+      makeRunRow("t-2", 2, { progress: true }),
+      makeRunRow("t-1", 1, { progress: true }),
+    ];
+    for (const operation of ["progress", "all"]) {
+      const res = await projectSettledReplanHistory(
+        makeRequest(root, runs, { operation, tolerate: true }),
+      );
+      const trigger = requireJsonObject(res.trigger, "trigger");
+      assert.equal(trigger.kind, "typed_progress_repeat");
+      assert.equal(trigger.run_count, 2);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("post-ACK window scoping prevents reading old pre-ACK turns under tolerant mode", async () => {
+  const root = await createSettledTurnFixture(["t-old-1", "t-old-2", "t-new-1"], {
+    corruptIndex: true,
+  });
+  try {
+    // Only 1 run after ACK while periodic_threshold=2 -> cannot trigger and
+    // skips reading the corrupted runs/index.jsonl in tolerant mode.
+    const runs = [
+      makeRunRow("t-new-1", 4),
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-old-2", 2),
+      makeRunRow("t-old-1", 1),
+    ];
+    const below = await projectSettledReplanHistory(
+      makeRequest(root, runs, { operation: "periodic", periodicThreshold: 2, tolerate: true }),
+    );
+    assert.equal(below.trigger, null);
+
+    // Same post-ACK window still respects strict mode and rejects corrupted index/log.
+    await assert.rejects(
+      projectSettledReplanHistory(
+        makeRequest(root, runs, { operation: "periodic", periodicThreshold: 2, tolerate: false }),
+      ),
+      /settlement readback line .* is malformed/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("strict mode preserves malformed rollout/peer errors and triggers exact periodic_review_due", async () => {
+  const root = await createSettledTurnFixture(["t-1", "t-2"]);
+  try {
+    const runs = [makeRunRow("t-2", 2), makeRunRow("t-1", 1)];
+    const ok = await projectSettledReplanHistory(
+      makeRequest(root, runs, { operation: "periodic", periodicThreshold: 2, tolerate: false }),
+    );
+    const trigger = requireJsonObject(ok.trigger, "trigger");
+    assert.equal(trigger.kind, "periodic_review_due");
+    assert.equal(trigger.run_count, 2);
+
+    // Malformed rollout event must still fail in strict mode even on prePeriodicDone=true.
+    await appendFile(
+      join(root, "goals", GOAL_ID, "rollout-event-log.jsonl"),
+      "{broken-line\n",
+    );
+    await assert.rejects(
+      projectSettledReplanHistory(
+        makeRequest(root, [
+          makeRunRow("t-2", 2, { progress: true }),
+          makeRunRow("t-1", 1, { progress: true }),
+        ], { operation: "progress", tolerate: false }),
+      ),
+      /settlement readback line .* is malformed/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
