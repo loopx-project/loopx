@@ -913,10 +913,27 @@ def test_no_console_creationflags_survives_an_unanswerable_console_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The query must never break a spawn: unknown means the default behavior.
+    # Both platform markers are emulated so the query really reaches its import.
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "name", "nt")
+        patched.setattr(sys, "platform", "win32")
+        patched.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+        patched.setitem(sys.modules, "ctypes", None)
+        assert process_runtime._parent_has_console() is True
+        assert process_runtime.no_console_creationflags() == 0
+
+
+def test_no_console_creationflags_skips_the_console_query_off_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A non-Windows platform never reaches the Win32 query, even if something
+    # else made os.name look like Windows.
     with monkeypatch.context() as patched:
         patched.setattr(os, "name", "nt")
         patched.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
         patched.setitem(sys.modules, "ctypes", None)
+        patched.setattr(process_runtime, "_console_attached", lambda _k: pytest.fail(
+            "the Win32 console query must not run off Windows"))
         assert process_runtime.no_console_creationflags() == 0
 
 

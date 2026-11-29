@@ -31,13 +31,18 @@ def _console_attached(kernel32: Any) -> bool:
 
 def _parent_has_console() -> bool:
     """Report whether this process owns a console; an unanswerable query is yes."""
+    # typeshed declares ctypes.WinDLL only for Windows, and it narrows on
+    # sys.platform, not os.name: the check keeps the type-check honest and the
+    # hosts that never reach this function on their default behavior.
+    if sys.platform != "win32":
+        return True
     try:
         import ctypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetConsoleCP.restype = ctypes.c_uint
         kernel32.GetConsoleWindow.restype = ctypes.c_void_p
-    except (AttributeError, ImportError, OSError):
+    except (ImportError, OSError):
         # The console query only refines the spawn options, so a host that
         # cannot answer it keeps the child's behavior exactly as it was.
         return True
