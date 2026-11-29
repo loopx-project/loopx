@@ -30,6 +30,27 @@ from benchmark.runtime.scheduler import PHASE_WORK_RESERVE_SECONDS as PHASE_WORK
 from benchmark.runtime.scheduler import phase_work_reserve
 
 
+def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> bool:
+    """Return True when a Turn failed pre-dispatch because its work/selection changed."""
+    if result.get("error_code") not in {
+        "current_turn_work_changed",
+        "current_turn_selection_changed",
+        "goal_launch_not_allowed",
+    }:
+        return False
+    effects = result.get("effects")
+    effects_map = effects if isinstance(effects, Mapping) else {}
+    if effects_map.get("host_invoked") is not False:
+        return False
+    if effects_map.get("durable_writeback") or effects_map.get("quota_spent"):
+        return False
+    journal_obs = result.get("journal_observation")
+    recorded = journal_obs.get("recorded_effects") if isinstance(journal_obs, Mapping) else None
+    if isinstance(recorded, Mapping) and any(recorded.values()):
+        return False
+    return True
+
+
 def read_json(text: str) -> dict:
     payload = json.loads(text)
     if not isinstance(payload, dict):
@@ -913,6 +934,9 @@ def run_once(env: dict[str, str]) -> dict:
                     receipt["ok"] = receipt["ok"] and result.get("ok") is True
                     if receipt["ok"]:
                         pending_path.unlink()
+                    elif _is_predispatch_superseded_turn_rejection(result):
+                        pending_path.unlink(missing_ok=True)
+                        receipt["pending_turn_retired_reason"] = str(result["error_code"])
                     elif result.get("resume_turn_key"):
                         # Product recovery owns eligibility and retry limits.
                         # Never disguise a failed transaction as a fresh Turn.

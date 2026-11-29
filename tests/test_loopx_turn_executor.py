@@ -4402,3 +4402,107 @@ def test_real_host_duration_is_observed_but_settlement_replay_is_not(
     time.sleep(0.15)
     assert json.loads(local.read_text()) == before
     assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
+
+
+@pytest.mark.parametrize("code", ["goal_launch_not_allowed", "current_turn_selection_changed"])
+def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
+    tmp_path: Path, code: str,
+) -> None:
+    from loopx.control_plane.turn_driver import inspect_loopx_turn_journal
+
+    plan = _plan()
+    runtime_root = tmp_path / "runtime"
+    calls = {"host": 0, "writeback": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def host_runner(_request: Mapping[str, object]) -> dict[str, object]:
+        calls["host"] += 1
+        if calls["host"] == 1:
+            raise BuiltInHostError("transient capacity", failure_kind="provider_capacity")
+        if calls["host"] == 2:
+            exc = FirstPartyHostRuntimeRejected(code)
+            exc.execution_effects = {"state_written": True}
+            raise exc
+        return _host_result(plan)
+
+    common = dict(
+        host_runner=host_runner,
+        project=tmp_path,
+        runtime_root=runtime_root,
+        goal_id="fixture-goal",
+        timeout_seconds=5,
+        execute=True,
+        task_validator=_passing_validator,
+        writeback=writeback,
+        spend=spend,
+        scheduler=scheduler,
+    )
+    first = run_loopx_turn_once(plan, **common)
+    assert first["status"] == "failed"
+
+    with pytest.raises(FirstPartyHostRuntimeRejected) as exc_info:
+        run_loopx_turn_once(plan, retry_failed=True, **common)
+    assert exc_info.value.code == code
+    assert exc_info.value.execution_effects == {
+        "state_written": True,
+        "host_invoked": False,
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+    journal = _journal(runtime_root)
+    assert journal["status"] == "failed"
+    assert journal["result_kind"] == "host_failure"
+    assert journal["completed_phases"] == []
+    assert journal["receipt"]["failed_phase"] == "host_execute"
+    assert journal["host_failure"]["kind"] == "contract_rejected"
+
+    inspected = inspect_loopx_turn_journal(
+        runtime_root,
+        goal_id="fixture-goal",
+        agent_id="codex-fixture",
+        turn_key=plan["transaction"]["turn_key"],
+        retry_failed=True,
+    )
+    assert inspected["recovery_decision"]["action"] == "continue"
+    assert inspected["recovery_decision"]["reason"] != "host_outcome_unknown"
+    assert inspected["recovery_decision"]["reinvoke_host"] is True
+    assert inspected["recovery_decision"]["resume_from"] == "host_execute"
+
+    recovered = run_loopx_turn_once(plan, retry_failed=True, **common)
+    assert recovered["status"] == "committed", recovered
+    assert calls == {"host": 3, "writeback": 1, "spend": 1, "scheduler": 1}
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["stale_goal_instance", "goal_retirement_in_progress", "stale_goal_authority"],
+)
+def test_post_dispatch_runtime_rejection_leaves_journal_unsettled(
+    tmp_path: Path, code: str,
+) -> None:
+    plan = _plan()
+    runtime_root = tmp_path / "runtime"
+    calls = {"writeback": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def host_runner(_request: Mapping[str, object]) -> dict[str, object]:
+        raise FirstPartyHostRuntimeRejected(code)
+
+    with pytest.raises(FirstPartyHostRuntimeRejected) as exc_info:
+        run_loopx_turn_once(
+            plan,
+            host_runner=host_runner,
+            project=tmp_path,
+            runtime_root=runtime_root,
+            goal_id="fixture-goal",
+            timeout_seconds=5,
+            execute=True,
+            task_validator=_passing_validator,
+            writeback=writeback,
+            spend=spend,
+            scheduler=scheduler,
+        )
+    assert exc_info.value.code == code
+    journal = _journal(runtime_root)
+    assert journal["status"] == "in_progress"
+    assert "host_failure" not in journal

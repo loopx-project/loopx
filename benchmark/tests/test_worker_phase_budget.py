@@ -376,3 +376,95 @@ print(json.dumps({{'type':'turn.completed'}}),flush=True)
     else:
         assert receipt["ok"] and receipt["return_code"] == 0
         assert "host_failure" not in receipt
+
+
+def _run_turn_execute_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_payload: dict[str, object],
+) -> tuple[dict[str, object], Path]:
+    env, project, runtime, *_ = _phase_worker(tmp_path, monkeypatch, work_seconds=300)
+    monkeypatch.setenv("LOOPX_EXECUTION_MODE", "turn")
+    env.pop("LOOPX_PHASE_DEADLINE_EPOCH", None)
+    env.update(
+        LOOPX_EXECUTION_MODE="turn",
+        LOOPX_TASK_STAGE="execute",
+        LOOPX_TASK_ENTRY="loopx-planned",
+        LOOPX_VALIDATION_COMMAND_JSON=json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+    )
+    Path(env["LOOPX_CLI"]).write_text(
+        f"#!{sys.executable}\n"
+        f"import json, sys\n"
+        f"print(json.dumps({cli_payload!r}))\n"
+        f"raise SystemExit(0 if {bool(cli_payload.get('ok'))!r} else 1)\n",
+        encoding="utf-8",
+    )
+    os.chmod(env["LOOPX_CLI"], 0o755)
+    receipt = worker.run_once(env)
+    return receipt, runtime / "benchmark-pending-turn.json"
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    ["goal_launch_not_allowed", "current_turn_selection_changed", "current_turn_work_changed"],
+)
+def test_turn_predispatch_superseded_rejection_retires_pending_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_code: str,
+) -> None:
+    turn_key = "sha256:" + "a" * 64
+    payload = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "mode": "run_once",
+        "error_code": error_code,
+        "error": f"first-party Host runtime rejected: {error_code}",
+        "resume_turn_key": turn_key,
+        "effects": {
+            "host_invoked": False,
+            "state_written": True,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+        "journal_observation": {
+            "scope": "original_turn",
+            "status": "observed",
+            "recorded_effects": {"durable_writeback": False, "quota_spent": False},
+        },
+    }
+    receipt, pending_path = _run_turn_execute_worker(tmp_path, monkeypatch, payload)
+    assert receipt["ok"] is False
+    assert receipt["pending_turn_retired_reason"] == error_code
+    assert not pending_path.exists()
+
+
+@pytest.mark.parametrize("case", ["validation_failed", "host_invoked_true", "durable_writeback_recorded"])
+def test_turn_ordinary_or_postdispatch_failure_retains_pending_resume_turn_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    turn_key = "sha256:" + "b" * 64
+    payload: dict[str, object] = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "mode": "run_once",
+        "status": "failed",
+        "resume_turn_key": turn_key,
+        "effects": {
+            "host_invoked": case == "host_invoked_true",
+            "state_written": False,
+            "quota_spent": False,
+            "scheduler_acknowledged": False,
+        },
+        "journal_observation": {
+            "scope": "original_turn",
+            "status": "observed",
+            "recorded_effects": {
+                "durable_writeback": case == "durable_writeback_recorded",
+                "quota_spent": False,
+            },
+        },
+    }
+    if case != "validation_failed":
+        payload["error_code"] = "goal_launch_not_allowed"
+    receipt, pending_path = _run_turn_execute_worker(tmp_path, monkeypatch, payload)
+    assert receipt["ok"] is False
+    assert "pending_turn_retired_reason" not in receipt
+    assert pending_path.exists()
+    assert json.loads(pending_path.read_text())["resume_turn_key"] == turn_key
