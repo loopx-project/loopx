@@ -247,7 +247,7 @@ def resolve_cli_registry(
 	if (
 		args.command == "resolve-agent-thread"
 		and not registry_was_configured
-		and not registry_path.exists()
+		and not _registry_path_exists(registry_path)
 	):
 		try:
 			runtime_root = (
@@ -278,7 +278,7 @@ def resolve_cli_registry(
 		and not (args.command == "canary" and not getattr(args, "goal_id", None))
 		and not project_register_uses_default_registry
 		and not registry_was_configured
-		and not registry_path.exists()
+		and not _registry_path_exists(registry_path)
 	):
 		try:
 			runtime_root = (
@@ -292,6 +292,23 @@ def resolve_cli_registry(
 		if fallback_registry.exists():
 			registry_path = fallback_registry
 	return registry_path, registry_was_configured
+
+
+def _registry_path_exists(registry_path: Path) -> bool:
+	"""Stop on an unsearchable registry directory instead of falling back to another registry.
+
+	Path.exists() raises for it before Python 3.14 and returns False from 3.14 on, so ask stat().
+	"""
+	try:
+		registry_path.stat()
+	except (FileNotFoundError, NotADirectoryError):
+		return False
+	except OSError as exc:
+		raise SystemExit(
+			f"Cannot inspect registry {registry_path} ({exc.strerror}). "
+			"Allow read access to it, or pass --registry explicitly."
+		) from exc
+	return True
 
 
 def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
