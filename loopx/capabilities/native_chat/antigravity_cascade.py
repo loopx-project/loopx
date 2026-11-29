@@ -8,7 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Callable, Mapping, Protocol, Sequence
+from typing import Callable, Mapping, NamedTuple, Protocol, Sequence
 
 from ...chat import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -398,27 +398,39 @@ def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> di
     return call_steps
 
 
+class _CommandProgress(NamedTuple):
+    output: str | None = None
+    exit_code: int | None = None
+    settled: bool = False
+    output_final: bool = False
+    exit_code_final: bool = False
+
+
 def _observed_command_progress(
     current_steps: Sequence[tuple[int, JsonMap]],
-    previous: Mapping[int, tuple[str | None, int | None]],
-) -> dict[int, tuple[str | None, int | None]]:
-    observations: dict[int, tuple[str | None, int | None]] = {}
+    previous: Mapping[int, _CommandProgress],
+) -> dict[int, _CommandProgress]:
+    observations: dict[int, _CommandProgress] = {}
     for index, step in current_steps:
-        command = step.get("runCommand")
-        if (
-            step.get("type") != "CORTEX_STEP_TYPE_RUN_COMMAND"
-            or step.get("status") == "CORTEX_STEP_STATUS_CANCELED"
-            or not _is_dict(command)
-        ):
+        status = step.get("status")
+        if step.get("type") != "CORTEX_STEP_TYPE_RUN_COMMAND" or status == "CORTEX_STEP_STATUS_CANCELED":
             continue
-        output, exit_code = previous.get(index, (None, None))
-        reported_output, reported_exit_code = command.get("combinedOutput"), command.get("exitCode")
-        if isinstance(reported_output, str) and reported_output:
-            output = reported_output
-        if _is_strict_int(reported_exit_code):
-            exit_code = reported_exit_code
-        if output is not None or exit_code is not None:
-            observations[index] = (output, exit_code)
+        settled = status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
+        prior = previous.get(index, _CommandProgress())
+        if prior.settled and not settled:
+            continue
+        output, exit_code = prior.output, prior.exit_code
+        output_final, exit_code_final = prior.output_final, prior.exit_code_final
+        # An incomplete terminal reply can still supply each field once.
+        command = step.get("runCommand")
+        if _is_dict(command):
+            reported_output, reported_exit_code = command.get("combinedOutput"), command.get("exitCode")
+            if not output_final and isinstance(reported_output, str) and reported_output:
+                output, output_final = reported_output, settled
+            if not exit_code_final and _is_strict_int(reported_exit_code):
+                exit_code, exit_code_final = reported_exit_code, settled
+        if settled or output is not None or exit_code is not None:
+            observations[index] = _CommandProgress(output, exit_code, settled, output_final, exit_code_final)
     return observations
 
 
@@ -426,7 +438,7 @@ def _turn_progress_snapshot(
     current_steps: Sequence[tuple[int, JsonMap]],
     *,
     tool_plan_steps: set[int] | None = None,
-    command_progress: Mapping[int, tuple[str | None, int | None]] | None = None,
+    command_progress: Mapping[int, _CommandProgress] | None = None,
 ) -> list[tuple[object, ...]]:
     """Project turn progress while bounding repeated error -> thinking-only retry loops."""
     if tool_plan_steps is None:
@@ -465,16 +477,14 @@ def _turn_progress_snapshot(
             and step_type != "CORTEX_STEP_TYPE_USER_INPUT"
         ):
             continue
-        output, exit_code = (
-            command_progress.get(index, (None, None)) if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND" else (None, None)
-        )
+        command = command_progress.get(index) if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND" else None
         progress.append((
             index,
             step.get("status"),
             response_text,
             _clean_thinking_summary(thinking),
-            output,
-            exit_code,
+            command.output if command else None,
+            command.exit_code if command else None,
         ))
     return progress
 

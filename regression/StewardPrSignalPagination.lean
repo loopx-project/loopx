@@ -5359,6 +5359,94 @@ theorem antigravity_replayed_command_fields_keep_deadline_after_cancellation
   simp [antigravityCommandCacheProgressTime, antigravityObserveCommandCache,
     antigravityObserveCommandOutput, antigravityObserveExitCode, nonempty]
 
+/- The adapter keeps one cache record per step index. DONE and ERROR share
+   the settled transition. CANCELED admits no fields. Missing or invalid
+   values normalize to absence. Only the field values enter the idle snapshot. -/
+structure AntigravityCommandProgress where
+  output : Option String := none
+  exitCode : Option Int := none
+  settled : Bool := false
+  outputFinal : Bool := false
+  exitCodeFinal : Bool := false
+
+inductive AntigravityCommandStatus where
+  | active | settled | canceled
+
+def antigravityObserveSettledCommand (previous : AntigravityCommandProgress)
+    (status : AntigravityCommandStatus) (output : AntigravityCommandOutput)
+    (exitCode : AntigravityExitCode) : AntigravityCommandProgress :=
+  let accept (settled : Bool) : AntigravityCommandProgress :=
+    { output := if previous.outputFinal then previous.output else antigravityObserveCommandOutput previous.output output
+      exitCode := if previous.exitCodeFinal then previous.exitCode else antigravityObserveExitCode previous.exitCode exitCode
+      settled
+      outputFinal := previous.outputFinal || (settled && (antigravityObserveCommandOutput none output).isSome)
+      exitCodeFinal := previous.exitCodeFinal || (settled && (antigravityObserveExitCode none exitCode).isSome) }
+  match status with
+  | .canceled => previous
+  | .active => if previous.settled then previous else accept false
+  | .settled => accept true
+
+def antigravitySettledCommandFields (observation : AntigravityCommandProgress) : Option String × Option Int :=
+  (observation.output, observation.exitCode)
+
+theorem antigravity_first_final_command_fields_replace_active_values
+    (previousOutput finalOutput : String) (previousCode finalCode : Int)
+    (nonempty : finalOutput.isEmpty = false) :
+    antigravityObserveSettledCommand ⟨some previousOutput, some previousCode, false, false, false⟩
+      .settled (.text finalOutput) (.integer finalCode) = ⟨some finalOutput, some finalCode, true, true, true⟩ := by
+  simp [antigravityObserveSettledCommand, antigravityObserveCommandOutput, antigravityObserveExitCode, nonempty]
+
+theorem antigravity_incomplete_final_command_keeps_active_values
+    (previousOutput : Option String) (previousCode : Option Int) (tag : Nat) :
+    antigravityObserveSettledCommand ⟨previousOutput, previousCode, false, false, false⟩
+      .settled (.text "") (.nonInteger tag) = ⟨previousOutput, previousCode, true, false, false⟩ := rfl
+
+theorem antigravity_final_command_output_survives_late_exit
+    (published : String) (oldCode : Option Int) (later : AntigravityCommandOutput) :
+    antigravityObserveSettledCommand ⟨some published, oldCode, true, true, false⟩
+      .settled later (.integer 0) = ⟨some published, some 0, true, true, true⟩ := rfl
+
+theorem antigravity_final_command_exit_survives_late_output
+    (oldOutput : Option String) (published : Int) (later : AntigravityExitCode)
+    (output : String) (nonempty : output.isEmpty = false) :
+    antigravityObserveSettledCommand ⟨oldOutput, some published, true, false, true⟩
+      .settled (.text output) later = ⟨some output, some published, true, true, true⟩ := by
+  simp [antigravityObserveSettledCommand, antigravityObserveCommandOutput, nonempty]
+
+theorem antigravity_final_command_replay_keeps_idle_time
+    (old now : Nat) (output : String) (code : Int)
+    (laterOutput : AntigravityCommandOutput) (laterCode : AntigravityExitCode) :
+    let previous : AntigravityCommandProgress := ⟨some output, some code, true, true, true⟩
+    antigravityCommandCacheProgressTime old now false (antigravitySettledCommandFields previous)
+      (antigravitySettledCommandFields (antigravityObserveSettledCommand previous .settled laterOutput laterCode)) =
+      old := by
+  simp [antigravityCommandCacheProgressTime, antigravitySettledCommandFields, antigravityObserveSettledCommand]
+
+theorem antigravity_stale_active_command_preserves_settled_observation
+    (previous : AntigravityCommandProgress) (settled : previous.settled = true)
+    (output : AntigravityCommandOutput) (code : AntigravityExitCode) :
+    antigravityObserveSettledCommand previous .active output code = previous := by
+  simp [antigravityObserveSettledCommand, settled]
+
+theorem antigravity_cancellation_preserves_final_command_state
+    (previous : AntigravityCommandProgress) (output : AntigravityCommandOutput) (code : AntigravityExitCode) :
+    antigravityObserveSettledCommand previous .canceled output code = previous := rfl
+
+theorem antigravity_first_final_exit_extends_idle_time
+    (old now : Nat) (output : Option String) :
+    let previous : AntigravityCommandProgress := ⟨output, none, true, false, false⟩
+    antigravityCommandCacheProgressTime old now false (antigravitySettledCommandFields previous)
+      (antigravitySettledCommandFields (antigravityObserveSettledCommand previous .settled .absent (.integer 0))) =
+      now := by
+  simp [antigravityCommandCacheProgressTime, antigravitySettledCommandFields, antigravityObserveSettledCommand,
+    antigravityObserveCommandOutput, antigravityObserveExitCode]
+
+theorem antigravity_real_status_progress_advances_time_with_final_command
+    (old now : Nat) (previous : AntigravityCommandProgress) (output : AntigravityCommandOutput)
+    (code : AntigravityExitCode) :
+    antigravityCommandCacheProgressTime old now true (antigravitySettledCommandFields previous)
+      (antigravitySettledCommandFields (antigravityObserveSettledCommand previous .settled output code)) = now := rfl
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -6078,5 +6166,15 @@ theorem antigravity_replayed_command_fields_keep_deadline_after_cancellation
 #print axioms antigravity_active_command_exit_code_still_extends_time
 #print axioms antigravity_partial_replay_preserves_accepted_command_cache
 #print axioms antigravity_replayed_command_fields_keep_deadline_after_cancellation
+
+#print axioms antigravity_first_final_command_fields_replace_active_values
+#print axioms antigravity_incomplete_final_command_keeps_active_values
+#print axioms antigravity_final_command_output_survives_late_exit
+#print axioms antigravity_final_command_exit_survives_late_output
+#print axioms antigravity_final_command_replay_keeps_idle_time
+#print axioms antigravity_stale_active_command_preserves_settled_observation
+#print axioms antigravity_cancellation_preserves_final_command_state
+#print axioms antigravity_first_final_exit_extends_idle_time
+#print axioms antigravity_real_status_progress_advances_time_with_final_command
 
 end StewardPrSignalPagination

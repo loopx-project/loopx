@@ -618,7 +618,7 @@ class AntigravityAdapter:
         saw_running_or_new_step = False
         observed_native_errors: set[int] = set()
         tool_call_steps: dict[str, int] = {}
-        command_progress: dict[int, tuple[str | None, int | None]] = {}
+        command_progress: dict[int, _cascade._CommandProgress] = {}
         incomplete_running_polls = 0
         observation_limit = 10.0
 

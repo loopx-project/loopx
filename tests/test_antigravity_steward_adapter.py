@@ -2654,6 +2654,88 @@ def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_pat
         assert command_events == ["running","completed"]
 
 
+
+@pytest.mark.parametrize(
+    ("snapshots", "last_poll", "times_out"),
+    [
+        pytest.param([("DONE", {"combinedOutput": str(i)}) for i in range(5)], 302.0, True, id="done-output"),
+        pytest.param([("ERROR", {"exitCode": i}) for i in range(5)], 302.0, True, id="error-exit"),
+        pytest.param([("RUNNING", {"combinedOutput": str(i)}) for i in range(5)], 302.0, False, id="active-output"),
+        pytest.param(
+            [("RUNNING", {"combinedOutput": "unchanged"})] * 2 + [("DONE", {"combinedOutput": "unchanged"})] * 3,
+            302.0, False, id="terminal-status",
+        ),
+        pytest.param(
+            [("RUNNING", {"combinedOutput": "partial"}), ("DONE", None)]
+            + [("DONE", {"combinedOutput": "first final output", "exitCode": True})] * 3,
+            402.0, False, id="first-output-after-partial",
+        ),
+        pytest.param(
+            [("ERROR", {"exitCode": True}), ("ERROR", {"exitCode": "0"})] + [("ERROR", {"exitCode": 0})] * 3,
+            302.0, False, id="first-exit-is-zero",
+        ),
+        pytest.param(
+            [
+                ("DONE", {"combinedOutput": "first final output"}),
+                ("DONE", {"combinedOutput": "replay", "exitCode": 0}),
+                ("DONE", None),
+                ("DONE", {"combinedOutput": "", "exitCode": 4}),
+                ("DONE", {"combinedOutput": "late rewrite", "exitCode": 9}),
+            ],
+            402.0, True, id="fields-settle-independently",
+        ),
+        pytest.param(
+            [
+                ("DONE", {"combinedOutput": "settled", "exitCode": 0}),
+                ("RUNNING", {"combinedOutput": "stale active output", "exitCode": 9}),
+                ("DONE", None),
+                ("DONE", {"combinedOutput": "settled", "exitCode": 0}),
+                ("DONE", None),
+            ],
+            502.0, True, id="stale-running-cannot-replace-settled-fields",
+        ),
+    ],
+)
+def test_settled_command_idle_retains_first_valid_fields(
+    tmp_path, language_server, monkeypatch, snapshots, last_poll, times_out,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    times = (1.0, 101.0, 201.0, last_poll - 1.0, last_poll)
+    frames = []
+    for at, (status, values) in zip(times, snapshots, strict=True):
+        body = {"runCommand": {"commandLine": "synthetic-tool", **values}} if values is not None else {}
+        command = step(1, "RUN_COMMAND", status, **body)
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": [user, command]})
+
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": last_poll + 1.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic settled command observation")
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == last_poll
+    else:
+        answer = adapter.start_turn("Synthetic settled command observation")
+        assert answer["message"] == "Synthetic completed reply"
+        assert language_server["now"] == last_poll + 1.0
+    assert language_server["cancelled"].is_set() == times_out
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:
