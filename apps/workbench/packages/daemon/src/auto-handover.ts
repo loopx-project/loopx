@@ -276,6 +276,9 @@ export class AutoHandover {
       this.block(mapped ? source : { agent: thread.agent }, quota);
       if (attempt.cancelled || !this.view(id).enabled || this.closed) return 'parked';
       const target = (await this.targets(id))[0];
+      // Re-check authorization after the async target probe so a disable/cancel during lookup
+      // never launches a fork or starts a turn on the fallback target.
+      if (attempt.cancelled || !this.view(id).enabled || this.closed || this.manager.threadView(id).waiting || this.manager.getThread(id).archivedAt) return 'parked';
       if (!target) {
         this.notices.set(id, { state: 'stopped', reason: 'exhausted' });
         return 'parked';

@@ -811,6 +811,20 @@ export class ThreadManager {
       }
     }
 
+    const grouped = opts.grouped === true;
+    const rawTag = typeof opts.forkTag === 'string' ? opts.forkTag.trim() : '';
+    if (rawTag.length > 40) throw new HttpError(400, 'forkTag must be at most 40 characters');
+    // Validate and resolve the target model BEFORE creating any git worktree or native agent
+    // session so a rejected model never leaves an unowned worktree/branch behind.
+    let copyModel: string | null;
+    if (opts.model !== undefined) {
+      copyModel = opts.model ? await this.validateModel(targetAgent, opts.model) : null;
+    } else if (across) {
+      copyModel = lightweight ? null : (await this.handoverModel(targetAgent, thread.model)) ?? null;
+    } else {
+      copyModel = thread.model;
+    }
+
     const copyId = randomUUID();
     // Where the copy runs. In place, it shares whatever worktree its source stands in.
     let cwd = thread.cwd;
@@ -845,23 +859,11 @@ export class ThreadManager {
     }
 
     if (!lightweight) this.attachments.copyThread(thread.id, copyId);
-    // Resolve target model/effort/speed/permissions for lightweight cross-agent/cross-model forks.
-    let copyModel: string | null;
-    if (opts.model !== undefined) {
-      copyModel = opts.model ? await this.validateModel(targetAgent, opts.model) : null;
-    } else if (across) {
-      copyModel = lightweight ? null : (await this.handoverModel(targetAgent, thread.model)) ?? null;
-    } else {
-      copyModel = thread.model;
-    }
     const sameModel = !across && copyModel === thread.model;
     const sourceSeq = cut?.upToSeq ?? this.store.history.latest(thread.id);
     const chainLink = !lightweight && thread.handover && !thread.handover.detached
       ? { sourceId: thread.id, title: thread.title, agent: thread.agent, mode: 'branch' as const, method: 'resume' as const, sourceSeq }
       : undefined;
-    const grouped = opts.grouped === true;
-    const rawTag = typeof opts.forkTag === 'string' ? opts.forkTag.trim() : '';
-    if (rawTag.length > 40) throw new HttpError(400, 'forkTag must be at most 40 characters');
     const forkTag = grouped && rawTag ? rawTag : null;
     const forkGroup = grouped ? this.forkGroupRoot(thread) : null;
     const forkKind: ForkKind | null = grouped
@@ -3769,9 +3771,11 @@ export class ThreadManager {
         // where the resume watch belongs (armed here when the global setting is on, by the
         // exhausted turn's card otherwise).
         const failed = this.store.listTurnEvents(thread.id, turnId).find(e => e.type === 'turn.error');
-        if (failed?.data.code === 'plan_exhausted' && settled !== 'moved'
-          && !this.running.has(thread.id) && !this.threadView(thread.id).waiting) this.quotaResume.parked(thread.id);
-        this.startNextQueued(thread.id);
+        if (failed?.data.code === 'plan_exhausted' && settled !== 'moved') {
+          if (!this.running.has(thread.id) && !this.threadView(thread.id).waiting) this.quotaResume.parked(thread.id);
+        } else {
+          this.startNextQueued(thread.id);
+        }
       }
     }
   }

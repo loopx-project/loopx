@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -343,6 +344,71 @@ test('lightweight fork supports cross-agent continuation with 0-token Arm 2 anch
     const promoted = await promoteRes.json();
     assert.equal(promoted.forkGroup, null);
     assert.equal(promoted.forkKind, null);
+  } finally {
+    await h.close();
+  }
+});
+
+test('rejected model or forkTag validation with worktree leaves zero orphan git worktree, branch, or SQLite thread', async () => {
+  const h = await setup();
+  try {
+    const repo = join(h.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    git('config', 'commit.gpgsign', 'false');
+    writeFileSync(join(repo, 'README.md'), 'hello\n');
+    git('add', 'README.md');
+    git('commit', '-qm', 'initial');
+
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: repo, title: 'Worktree 校验主线' });
+    const worktreesBefore = git('worktree', 'list', '--porcelain');
+    const branchesBefore = git('branch', '--list');
+    const threadsBefore = h.manager.listThreads().length;
+
+    // Invalid model with worktree: true must fail with 400 and leave zero orphan git worktree, branch, or thread.
+    const badModel = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      worktree: true,
+      model: 'stale/removed-model',
+    });
+    assert.equal(badModel.status, 400);
+    assert.equal(git('worktree', 'list', '--porcelain'), worktreesBefore);
+    assert.equal(git('branch', '--list'), branchesBefore);
+    assert.equal(h.manager.listThreads().length, threadsBefore);
+
+    // Overlong forkTag with worktree: true must also fail before creating any git worktree or branch.
+    const badTag = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      worktree: true,
+      forkTag: 'x'.repeat(41),
+    });
+    assert.equal(badTag.status, 400);
+    assert.equal(git('worktree', 'list', '--porcelain'), worktreesBefore);
+    assert.equal(git('branch', '--list'), branchesBefore);
+    assert.equal(h.manager.listThreads().length, threadsBefore);
+
+    // A valid request afterwards creates exactly one linked worktree, branch, and SQLite thread.
+    const okRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      worktree: true,
+      model: 'fake/plain',
+    });
+    assert.equal(okRes.status, 201);
+    const created = await okRes.json();
+    assert.equal(created.model, 'fake/plain');
+    assert.ok(created.worktree?.root && existsSync(created.worktree.root));
+    assert.ok(created.worktree?.branch);
+    const worktreeCount = git('worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+    const branchCount = git('branch', '--list').trim().split('\n').filter(Boolean).length;
+    assert.equal(worktreeCount, 2, 'main checkout plus exactly one linked worktree');
+    assert.equal(branchCount, 2, 'main branch plus exactly one linked fork branch');
+    assert.equal(h.manager.listThreads().length, threadsBefore + 1);
   } finally {
     await h.close();
   }

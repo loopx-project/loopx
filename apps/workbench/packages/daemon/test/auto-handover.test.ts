@@ -251,3 +251,50 @@ test('manual POST /takeover still preserves collaboration lead and failed ask fo
     assert.equal(h.team.view(job.to)?.rootId, next.id);
   } finally { await h.close(); }
 });
+
+test('disabling auto-continue while target lookup is in flight parks the source without creating a fork or losing queued work', async () => {
+  const h = await setup();
+  try {
+    h.config([{ agent: 'agy2', model: 'gemini-pro' }]);
+    const origTargets = h.manager.autoHandover.targets.bind(h.manager.autoHandover);
+    let enteredResolve!: () => void;
+    let releaseResolve!: () => void;
+    const entered = new Promise<void>(r => { enteredResolve = r; });
+    const release = new Promise<void>(r => { releaseResolve = r; });
+    h.manager.autoHandover.targets = async (id: string) => {
+      enteredResolve();
+      await release;
+      return origTargets(id);
+    };
+
+    const submit = await h.api(`/api/threads/${h.thread.id}/turns`, 'POST', { text: 'quota-exhausted' });
+    assert.equal(submit.status, 202);
+    const queued = await h.api(`/api/threads/${h.thread.id}/turns`, 'POST', { text: 'queued after disable', queue: true });
+    assert.equal(queued.status, 202);
+
+    // Wait until auto-continue is paused inside async target lookup, then disable this thread's auto-continue.
+    await entered;
+    const disableRes = await h.api(`/api/threads/${h.thread.id}/auto-handover`, 'PATCH', { enabled: false });
+    assert.equal(disableRes.status, 200);
+    assert.equal((await disableRes.json() as { enabled: boolean }).enabled, false);
+    assert.equal((h.store.hubSetting<Record<string, boolean>>('handover.threads', {}))[h.thread.id], false);
+
+    // Release target lookup: no fork or target turn may start, and queued work stays parked on the source.
+    releaseResolve();
+    await h.done();
+
+    assert.equal(h.manager.listThreads().length, 1, 'no fallback fork thread is created after disable');
+    assert.equal(h.store.listEventsOfType(h.thread.id, 'turn.started').length, 1, 'no extra turn started on source');
+    const sourceView = await (await h.api(`/api/threads/${h.thread.id}`)).json() as {
+      status: string;
+      queued: Array<{ text: string }>;
+      autoHandover: { enabled: boolean; source: string; state?: string; forkedThreadId?: string };
+    };
+    assert.equal(sourceView.status, 'error');
+    assert.equal(sourceView.autoHandover.enabled, false);
+    assert.equal(sourceView.autoHandover.source, 'thread');
+    assert.equal(sourceView.autoHandover.state, undefined);
+    assert.equal(sourceView.autoHandover.forkedThreadId, undefined);
+    assert.deepEqual(sourceView.queued.map(q => q.text), ['queued after disable']);
+  } finally { await h.close(); }
+});
