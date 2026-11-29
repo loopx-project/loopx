@@ -408,7 +408,13 @@ def _handle_registry_inspection_command(
 ) -> int:
 	"""Keep one inspection adapter and the full CLI's existing patch points."""
 	if args.command == "registry":
-		payload = inspect_registry(registry_path)
+		try:
+			payload = inspect_registry(registry_path)
+		except ValueError as exc:
+			# A registry that exists but cannot be decoded is reported like a missing one.
+			payload = {"ok": False, "registry": str(registry_path), "error": str(exc)}
+			print_payload(payload, args.format, render_registry_markdown)
+			return 1
 		from .cli_commands.registry_inspection import select_registry_goals
 
 		try:
@@ -726,10 +732,12 @@ def _dispatch_common_command(
 			from .cli_commands.agent_directory import handle_agent_directory as handle
 		else:
 			from .cli_commands.agent_capabilities import handle_agent_capabilities as handle
-		return handle(
-			args, registry_path, effective_runtime_root(registry_path, args.runtime_root),
-			print_payload, output_format,
-		)
+		try:
+			runtime_root = effective_runtime_root(registry_path, args.runtime_root)
+		except ValueError as exc:
+			# An undecodable registry; report it the way registry resolution does.
+			raise SystemExit(str(exc)) from exc
+		return handle(args, registry_path, runtime_root, print_payload, output_format)
 	if args.command in PROJECT_LIFECYCLE_COMMANDS:
 		from .cli_commands.project_lifecycle import handle_project_lifecycle_command
 		from .cli_rollout import append_cli_rollout_event
