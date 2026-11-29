@@ -93,7 +93,7 @@
       "dict_any_count": 0
     },
     "loopx/control_plane/goals/goal_frontier/terminal.py": {
-      "any_count": 15,
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/control_plane/quota/heartbeat_recommendation.py": {
