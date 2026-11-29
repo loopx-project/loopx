@@ -402,7 +402,7 @@ def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> di
 class _CommandProgress(NamedTuple):
     output: str | None = None
     exit_code: int | None = None
-    settled: bool = False
+    terminal_status: str | None = None
     output_final: bool = False
     exit_code_final: bool = False
 
@@ -418,7 +418,7 @@ def _observed_command_progress(
             continue
         settled = status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
         prior = previous.get(index, _CommandProgress())
-        if prior.settled and not settled:
+        if prior.terminal_status is not None and not settled:
             continue
         output, exit_code = prior.output, prior.exit_code
         output_final, exit_code_final = prior.output_final, prior.exit_code_final
@@ -430,8 +430,10 @@ def _observed_command_progress(
                 output, output_final = reported_output, settled
             if not exit_code_final and _is_strict_int(reported_exit_code):
                 exit_code, exit_code_final = reported_exit_code, settled
-        if settled or output is not None or exit_code is not None:
-            observations[index] = _CommandProgress(output, exit_code, settled, output_final, exit_code_final)
+        # Native replays cannot replace the first terminal state.
+        terminal_status = prior.terminal_status or (str(status) if settled else None)
+        if terminal_status is not None or output is not None or exit_code is not None:
+            observations[index] = _CommandProgress(output, exit_code, terminal_status, output_final, exit_code_final)
     return observations
 
 
@@ -478,9 +480,10 @@ def _turn_progress_snapshot(
         ):
             continue
         command = command_progress.get(index) if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND" else None
+        command_status = command.terminal_status if command else None
         progress.append((
             index,
-            step.get("status"),
+            command_status if command_status is not None else step.get("status"),
             response_text,
             thinking_digests.get(index) if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" else None,
             command.output if command else None,

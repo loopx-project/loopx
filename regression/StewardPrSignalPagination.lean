@@ -5435,7 +5435,7 @@ theorem antigravity_replayed_command_fields_keep_deadline_after_cancellation
 
 /- The adapter keeps one cache record per step index. DONE and ERROR share
    the settled transition. CANCELED admits no fields. Missing or invalid
-   values normalize to absence. Only the field values enter the idle snapshot. -/
+   values normalize to absence. Terminal status is modeled separately below. -/
 structure AntigravityCommandProgress where
   output : Option String := none
   exitCode : Option Int := none
@@ -5700,6 +5700,90 @@ theorem antigravity_preview_preserves_real_status_progress
     (prior : AntigravityAnswerPreview) (old now step : Nat) (candidate : Option String) (canceled : Bool) :
     antigravityAnswerPreviewTime old now step true canceled prior
       (antigravityObserveAnswerPreview prior step candidate) = now := rfl
+
+/- The cache remembers the first DONE or ERROR status at a native command
+   index. Active statuses remain observable before that decision. The
+   existing field admission rule can still fill missing terminal evidence. -/
+inductive AntigravityNativeCommandStatus where
+  | generating | running | done | error | canceled | other (tag : Nat)
+  deriving DecidableEq
+
+def antigravityRememberCommandTerminal (confirmed : Option AntigravityNativeCommandStatus)
+    (reported : AntigravityNativeCommandStatus) : Option AntigravityNativeCommandStatus :=
+  confirmed.or (match reported with
+    | .done => some .done
+    | .error => some .error
+    | _ => none)
+
+def antigravityCommandIdleStatus (confirmed : Option AntigravityNativeCommandStatus)
+    (reported : AntigravityNativeCommandStatus) : AntigravityNativeCommandStatus :=
+  (antigravityRememberCommandTerminal confirmed reported).getD reported
+
+def antigravityCommandIdleObservationTime (old now : Nat) (beforeStatus afterStatus : AntigravityNativeCommandStatus)
+    (beforeFields afterFields : AntigravityCommandProgress) : Nat :=
+  antigravityCommandCacheProgressTime old now (decide (beforeStatus ≠ afterStatus))
+    (antigravitySettledCommandFields beforeFields) (antigravitySettledCommandFields afterFields)
+
+theorem antigravity_first_done_command_is_remembered :
+    antigravityRememberCommandTerminal none .done = some .done := rfl
+
+theorem antigravity_first_failed_command_is_remembered :
+    antigravityRememberCommandTerminal none .error = some .error := rfl
+
+theorem antigravity_canceled_command_does_not_claim_terminal_status :
+    antigravityRememberCommandTerminal none .canceled = none := rfl
+
+theorem antigravity_command_terminal_status_survives_arbitrary_replays
+    (confirmed : AntigravityNativeCommandStatus) (reports : List AntigravityNativeCommandStatus) :
+    reports.foldl antigravityRememberCommandTerminal (some confirmed) = some confirmed := by
+  induction reports with
+  | nil => rfl
+  | cons reported rest ih =>
+    simpa [List.foldl, antigravityRememberCommandTerminal] using ih
+
+theorem antigravity_command_idle_uses_confirmed_terminal_status
+    (confirmed reported : AntigravityNativeCommandStatus) :
+    antigravityCommandIdleStatus (some confirmed) reported = confirmed := rfl
+
+theorem antigravity_forward_command_running_status_advances_time (old now : Nat)
+    (fields : AntigravityCommandProgress) :
+    antigravityCommandIdleObservationTime old now
+      (antigravityCommandIdleStatus none .generating) (antigravityCommandIdleStatus none .running)
+      fields fields = now := rfl
+
+theorem antigravity_first_command_terminal_advances_time_without_fields (old now : Nat)
+    (fields : AntigravityCommandProgress) :
+    antigravityCommandIdleObservationTime old now
+      (antigravityCommandIdleStatus none .running) (antigravityCommandIdleStatus none .done)
+      fields fields = now := rfl
+
+theorem antigravity_stale_running_after_terminal_does_not_renew_idle
+    (old now : Nat) (confirmed : AntigravityNativeCommandStatus) (fields : AntigravityCommandProgress)
+    (settled : fields.settled = true) (output : AntigravityCommandOutput) (code : AntigravityExitCode) :
+    antigravityCommandIdleObservationTime old now confirmed
+      (antigravityCommandIdleStatus (some confirmed) .running) fields
+      (antigravityObserveSettledCommand fields .active output code) = old := by
+  simp [antigravityCommandIdleObservationTime, antigravityCommandCacheProgressTime,
+    antigravity_command_idle_uses_confirmed_terminal_status,
+    antigravity_stale_active_command_preserves_settled_observation fields settled output code]
+
+theorem antigravity_conflicting_terminal_status_does_not_renew_idle
+    (old now : Nat) (fields : AntigravityCommandProgress) :
+    antigravityCommandIdleObservationTime old now .error
+      (antigravityCommandIdleStatus (some .error) .done) fields fields = old := by
+  simp [antigravityCommandIdleObservationTime, antigravityCommandCacheProgressTime, antigravityCommandIdleStatus,
+    antigravityRememberCommandTerminal]
+
+theorem antigravity_first_terminal_exit_still_renews_idle_after_active_replay
+    (old now : Nat) (output : Option String) (replay : AntigravityCommandOutput) (code : Int) :
+    let previous : AntigravityCommandProgress := ⟨output, none, true, false, false⟩
+    let replayed := antigravityObserveSettledCommand previous .active replay (.integer code)
+    antigravityCommandIdleObservationTime old now
+      (antigravityCommandIdleStatus (some .done) .running) (antigravityCommandIdleStatus (some .done) .done)
+      replayed (antigravityObserveSettledCommand replayed .settled .absent (.integer 0)) = now := by
+  simpa [antigravityCommandIdleObservationTime, antigravityObserveSettledCommand,
+    antigravityCommandIdleStatus, antigravityRememberCommandTerminal]
+    using antigravity_first_final_exit_extends_idle_time old now output
 
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
@@ -6463,5 +6547,16 @@ theorem antigravity_preview_preserves_real_status_progress
 #print axioms antigravity_canceled_planner_cannot_reuse_admitted_answer
 #print axioms antigravity_unadmitted_paused_answer_cannot_reopen_retry
 #print axioms antigravity_preview_preserves_real_status_progress
+
+#print axioms antigravity_first_done_command_is_remembered
+#print axioms antigravity_first_failed_command_is_remembered
+#print axioms antigravity_canceled_command_does_not_claim_terminal_status
+#print axioms antigravity_command_terminal_status_survives_arbitrary_replays
+#print axioms antigravity_command_idle_uses_confirmed_terminal_status
+#print axioms antigravity_forward_command_running_status_advances_time
+#print axioms antigravity_first_command_terminal_advances_time_without_fields
+#print axioms antigravity_stale_running_after_terminal_does_not_renew_idle
+#print axioms antigravity_conflicting_terminal_status_does_not_renew_idle
+#print axioms antigravity_first_terminal_exit_still_renews_idle_after_active_replay
 
 end StewardPrSignalPagination

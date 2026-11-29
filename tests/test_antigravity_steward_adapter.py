@@ -2808,7 +2808,37 @@ def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_pat
                 ("DONE", {"combinedOutput": "settled", "exitCode": 0}),
                 ("DONE", None),
             ],
-            502.0, True, id="stale-running-cannot-replace-settled-fields",
+            302.0, True, id="stale-running-cannot-replace-settled-fields",
+        ),
+        pytest.param(
+            [(status, {"combinedOutput": "settled"}) for status in ("DONE", "RUNNING", "DONE", "RUNNING", "DONE")],
+            302.0, True, id="done-status-replay",
+        ),
+        pytest.param(
+            [(status, {"exitCode": 1}) for status in ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR")],
+            302.0, True, id="error-status-replay",
+        ),
+        pytest.param(
+            [(status, {"exitCode": 1}) for status in ("ERROR", "DONE", "CANCELED", "ERROR", "DONE")],
+            302.0, True, id="conflicting-terminal-status-replay",
+        ),
+        pytest.param(
+            [("GENERATING", None)] * 2 + [("RUNNING", None)] * 3,
+            302.0, False, id="forward-active-status",
+        ),
+        pytest.param(
+            [("RUNNING", {"exitCode": 1})] * 2 + [("ERROR", {"exitCode": 1})] * 3,
+            302.0, False, id="first-error",
+        ),
+        pytest.param(
+            [
+                ("DONE", None),
+                ("RUNNING", {"combinedOutput": "stale output"}),
+                ("DONE", {"combinedOutput": "first final output", "exitCode": 0}),
+                ("ERROR", None),
+                ("DONE", {"combinedOutput": "first final output", "exitCode": 0}),
+            ],
+            402.0, False, id="first-terminal-fields-after-running-replay",
         ),
     ],
 )
