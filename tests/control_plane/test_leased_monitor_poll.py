@@ -1,9 +1,14 @@
 """Public CLI proof transport and recovery across business/quota authority."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -17,7 +22,82 @@ from loopx.control_plane.coordination.local_authority import (
 from loopx.control_plane.quota.error_codes import QuotaCommandValidationError
 from loopx.control_plane.quota.monitor_poll_lease_transport import current_monitor_lease_proof
 from loopx.control_plane.scheduler.monitor_poll_writeback import write_monitor_poll_todo_state
-from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
+    runtime_tmp = tmp_path_factory.mktemp("leased-monitor-poll-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(runtime_tmp, mp)
+    try:
+        yield
+    finally:
+        captured = capture_disposable_effect_runtimes(runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(runtime_tmp, captured)
+
+
+def run_json_cli_result(
+    *args: str,
+    registry_path: Path,
+    runtime_root: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    from loopx.cli import main as cli_main
+
+    command = [
+        "--registry",
+        str(registry_path),
+        "--format",
+        "json",
+        *args,
+    ]
+    if runtime_root is not None:
+        command[2:2] = ["--runtime-root", str(runtime_root)]
+    buffer = io.StringIO()
+    target_cwd = _REPO_ROOT if cwd is None else cwd
+    previous_cwd = Path.cwd()
+    previous_delivery = os.environ.get("LOOPX_CONTEXT_DELIVERY")
+    os.environ["LOOPX_CONTEXT_DELIVERY"] = "off"
+    os.chdir(target_cwd)
+    try:
+        with redirect_stdout(buffer):
+            rc = cli_main(command)
+    finally:
+        os.chdir(previous_cwd)
+        if previous_delivery is None:
+            os.environ.pop("LOOPX_CONTEXT_DELIVERY", None)
+        else:
+            os.environ["LOOPX_CONTEXT_DELIVERY"] = previous_delivery
+    payload = json.loads(buffer.getvalue())
+    assert isinstance(payload, dict)
+    return rc, payload
+
+
+def run_json_cli(
+    *args: str,
+    registry_path: Path,
+    runtime_root: Path | None = None,
+    cwd: Path | None = None,
+    include_returncode: bool = True,
+) -> dict[str, Any]:
+    rc, payload = run_json_cli_result(
+        *args,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        cwd=cwd,
+    )
+    assert rc == 0, payload
+    if include_returncode:
+        payload["_returncode"] = rc
+    return payload
 
 
 LEASE = {"status": "active", "idempotency_key": "monitor-execution", "version": 3,
@@ -26,8 +106,7 @@ PROOF = {"idempotency_key": "monitor-execution", "expected_version": 3}
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_rejected_missing_proof_can_retry_same_turn_with_valid_lease(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_rejected_missing_proof_can_retry_same_turn_with_valid_lease(tmp_path, provider):
     registry, runtime, _state, monitor = _canonical(tmp_path, provider=provider, lease=LEASE)
     turn = ["--turn-instance-id", "monitor-rejected-proof",
         "--available-capability", "network", "--available-capability", "external_evidence_poll"]
@@ -73,8 +152,7 @@ def automatic_arguments(monitor, *, turn_id="leased-monitor-automatic"):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("native", [False, True])
-def test_leased_monitor_public_cli_settles_once_without_display(tmp_path, monkeypatch, provider, native):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_leased_monitor_public_cli_settles_once_without_display(tmp_path, provider, native):
     registry, runtime, state, monitor = _canonical(tmp_path, provider=provider, native=native, lease=LEASE)
     before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID, include_leases=True)
     state.unlink()
@@ -93,8 +171,7 @@ def test_leased_monitor_public_cli_settles_once_without_display(tmp_path, monkey
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_current_lease_cli_transport_replays_after_release(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_current_lease_cli_transport_replays_after_release(tmp_path, provider):
     registry, runtime, _state, monitor = _canonical(tmp_path, provider=provider, lease=LEASE)
     args = automatic_arguments(monitor)
     guard = run_json_cli("quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
@@ -117,8 +194,7 @@ def test_current_lease_cli_transport_replays_after_release(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_current_lease_cli_transport_rejects_expired_lease_without_pending(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_current_lease_cli_transport_rejects_expired_lease_without_pending(tmp_path, provider):
     registry, runtime, _state, monitor = _canonical(tmp_path, provider=provider,
         lease={**LEASE, "expires_at": "2026-01-01T01:00:00Z"})
     guard = run_json_cli("quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
@@ -137,8 +213,7 @@ def test_current_lease_cli_transport_rejects_expired_lease_without_pending(tmp_p
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_current_lease_cli_transport_rejects_foreign_owner_without_pending(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_current_lease_cli_transport_rejects_foreign_owner_without_pending(tmp_path, provider):
     registry, runtime, _state, monitor = _canonical(
         tmp_path, provider=provider, lease={**LEASE, "owner": "another-agent"},
     )
@@ -154,8 +229,7 @@ def test_current_lease_cli_transport_rejects_foreign_owner_without_pending(tmp_p
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_current_lease_cli_transport_keeps_soft_claim_compatible(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_current_lease_cli_transport_keeps_soft_claim_compatible(tmp_path, provider):
     registry, runtime, _state, monitor = _canonical(tmp_path, provider=provider)
     turn_id = "soft-claim-monitor-automatic"
     guard = run_json_cli("quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
@@ -206,8 +280,7 @@ def test_current_lease_cli_transport_rejects_ambiguous_proof_arguments(tmp_path)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_old_observation_time_cannot_revive_expired_proof(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_old_observation_time_cannot_revive_expired_proof(tmp_path, provider):
     registry, runtime, _state, monitor = _canonical(tmp_path, provider=provider,
         lease={**LEASE, "expires_at": "2026-01-01T01:00:00Z"})
     before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
@@ -240,8 +313,7 @@ def test_explicit_proof_requires_canonical_authority(tmp_path):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("automatic", [False, True])
-def test_process_death_after_business_commit_recovers_after_lease_release(tmp_path, monkeypatch, provider, automatic):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def test_process_death_after_business_commit_recovers_after_lease_release(tmp_path, provider, automatic):
     registry, runtime, _state, monitor = _canonical(tmp_path, provider=provider, lease=LEASE)
     turn_id = "leased-monitor-crash"
     guard = run_json_cli("quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,

@@ -1,10 +1,14 @@
 """Capture is a transport readback, never a second guard or fresh admission."""
 import argparse
+from contextlib import redirect_stdout
 from hashlib import sha256
+import io
 import json
 import os
+from pathlib import Path
 import shlex
 import subprocess
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -12,12 +16,71 @@ import pytest
 from loopx.cli_commands.quota_capture import capture_decision, prepare_decision_capture
 from loopx.control_plane.quota.error_codes import QuotaCommandValidationError, QuotaDecisionTransportError
 from tests.control_plane.canonical_authority_fixture import (
-    initialize_canonical_source_fixture, read_fixture_todos,
+    initialize_canonical_source_fixture,
+    isolate_sqlite_runtime,
+    read_fixture_todos,
 )
 from tests.control_plane.test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _write_fixture,
-    _configure_read_only_todo, _run_cli, _heartbeat_receipt_count,
+    AGENT_ID,
+    GOAL_ID,
+    TODO_ID,
+    TURN_ID,
+    _configure_read_only_todo,
+    _heartbeat_receipt_count,
+    _write_fixture,
 )
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
+    runtime_tmp = tmp_path_factory.mktemp("quota-decision-capture-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(runtime_tmp, mp)
+    try:
+        yield
+    finally:
+        captured = capture_disposable_effect_runtimes(runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(runtime_tmp, captured)
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    from loopx.cli import main as cli_main
+
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    buffer = io.StringIO()
+    target_cwd = _REPO_ROOT if cwd is None else cwd
+    previous_cwd = Path.cwd()
+    os.chdir(target_cwd)
+    try:
+        with redirect_stdout(buffer):
+            rc = cli_main(argv)
+    finally:
+        os.chdir(previous_cwd)
+    return rc, json.loads(buffer.getvalue())
 
 
 def request(path, **overrides):
@@ -46,10 +109,8 @@ def test_prepared_reference_rejects_incompatible_delivery_before_guard(tmp_path,
 def test_prepared_capture_verifies_the_same_complete_turn(
     tmp_path, monkeypatch, provider, context_delivery,
 ):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, registry = _write_fixture(tmp_path, provider=provider)
     capture_dir = tmp_path / "capture"
     context_dir = tmp_path / "context"
@@ -235,15 +296,12 @@ def test_large_refusal_diagnostics_remain_reachable_by_selected_read(tmp_path):
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, monkeypatch, provider):
+def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, provider):
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.quota.turn_envelope import quota_action_signature_document
-    from tests.control_plane.canonical_authority_fixture import (
-        initialize_canonical_authority, isolate_sqlite_runtime,
-    )
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = _configure_read_only_todo(project)
     with state.open('a') as stream:
@@ -283,19 +341,16 @@ def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, mo
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_real_cli_boundary_clauses_reach_shared_host_without_loss(tmp_path, monkeypatch, provider):
+def test_real_cli_boundary_clauses_reach_shared_host_without_loss(tmp_path, provider):
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
     from loopx.control_plane.turn_driver.driver import build_loopx_turn_plan
     from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
     from loopx.control_plane.turn_driver.codex_cli import _prompt
     from tests.control_plane.host_process_fixture import assert_host_task_context
-    from tests.control_plane.canonical_authority_fixture import (
-        initialize_canonical_authority, isolate_sqlite_runtime,
-    )
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = _configure_read_only_todo(project)
     scopes = [f'public/surface/{i}/**' for i in range(19)] + [
@@ -351,12 +406,9 @@ def test_real_cli_boundary_clauses_reach_shared_host_without_loss(tmp_path, monk
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_real_guard_saved_before_envelope_and_read_without_reexecution(tmp_path, monkeypatch, provider):
+def test_real_guard_saved_before_envelope_and_read_without_reexecution(tmp_path, provider):
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-    from tests.control_plane.canonical_authority_fixture import (
-        initialize_canonical_authority, isolate_sqlite_runtime,
-    )
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     # A valid long route exceeds the executable inline argv limit. Its original
     # signed scheduler command must remain resolvable without another guard.
     root = tmp_path.joinpath(*(['long-route-' + 'x' * 170] * 3))
@@ -876,10 +928,8 @@ def test_failed_complete_composition_captures_only_recovery_evidence(
     from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
     from loopx.control_plane.quota import turn_envelope
     from loopx.control_plane.turn_driver import codex_context
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     project = project.resolve()
     monkeypatch.chdir(project)
@@ -959,10 +1009,8 @@ def test_native_recovery_failure_keeps_original_receipt_and_capture(
     from loopx.cli import main
     from loopx.control_plane.quota.error_codes import QuotaDecisionTransportError
     from loopx.control_plane.turn_driver import codex_context
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = _configure_read_only_todo(project)
     initialize_canonical_source_fixture(runtime, GOAL_ID, state_path=state, provider=provider)

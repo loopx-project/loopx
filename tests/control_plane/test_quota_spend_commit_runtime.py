@@ -468,3 +468,119 @@ def test_python_facade_rejects_unsafe_goal_before_filesystem_effect(
             execute=True,
         )
     assert not (tmp_path / "goals").exists()
+
+
+def test_quota_rpc_chains_share_effect_runtime_request_scope_and_unwind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.control_plane.quota.spend_commit as spend_commit_mod
+    import loopx.control_plane.quota.unsettled_host_turn as unsettled_mod
+    import loopx.control_plane.quota.void_commit as void_commit_mod
+
+    runtime_root = tmp_path / "runtime"
+    (runtime_root / "goals" / "goal-scoped" / "runs").mkdir(parents=True)
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": []}),
+        encoding="utf-8",
+    )
+
+    fingerprint_calls = 0
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return "fp-quota-scoped"
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+
+    def fake_rpc(method: str, _params: dict, **_kwargs):
+        assert effect_runtime._runtime_fingerprint_for_request() == "fp-quota-scoped"
+        if method == "quota.prior_host_turn_closeout.preflight":
+            return {
+                "schema_version": "loopx_prior_host_turn_closeout_preflight_result_v0",
+                "status": "candidate",
+                "turns_validated": 1,
+                "candidate": {
+                    "prior_turn_instance_id": "turn-0",
+                    "event_id": "evt-0",
+                    "binding_kind": "todo",
+                    "binding_id": "todo_missing",
+                    "settlement_effect_id": "eff-0",
+                },
+                "missing_receipts": ["durable_writeback_receipt"],
+                "recovery_admissions": {"count": 0, "owner_action_id": None, "checkpoint": {}},
+            }
+        if method == unsettled_mod.UNSETTLED_HOST_TURN_RECOVERY_METHOD:
+            return {
+                "schema_version": unsettled_mod.UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA,
+                "status": "none",
+            }
+        if method == "quota.spend.commit":
+            return {
+                "schema_version": spend_commit_mod.QUOTA_SPEND_COMMIT_RESULT_SCHEMA,
+                "status": "written",
+                "payload": {"ok": True, "appended": True},
+            }
+        if method == "quota.void.commit":
+            raise RuntimeError("synthetic void failure")
+        raise AssertionError(f"unexpected method: {method}")
+
+    for target in (effect_runtime, spend_commit_mod, unsettled_mod, void_commit_mod):
+        monkeypatch.setattr(target, "effect_runtime_result", fake_rpc)
+    monkeypatch.setattr(
+        unsettled_mod,
+        "_bound_todo_item",
+        lambda **_k: {"todo_id": "todo_missing", "status": "open"},
+    )
+
+    # 1. unsettled recovery preflight -> recover chain shares one request scope
+    payload: dict[str, object] = {"should_run": True, "blocked_priority_fallback": False}
+    assert (
+        unsettled_mod.apply_unsettled_host_turn_recovery_if_required(
+            payload,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id="goal-scoped",
+            agent_id="antigravity",
+            current_turn_instance_id="turn-1",
+            available_capabilities=[],
+            project_scheduler_hint=lambda *_a, **_k: {},
+            scheduler_execution_context=None,
+        )
+        is False
+    )
+    assert fingerprint_calls == 1
+
+    # 2. replay_quota_spend_by_effect_ref shares one request scope
+    replay = replay_quota_spend_by_effect_ref(
+        runtime_root,
+        goal_id="goal-scoped",
+        effect_ref="eff-1",
+        agent_id="antigravity",
+    )
+    assert replay["ok"] is True
+    assert fingerprint_calls == 2
+
+    # 3. record_quota_slot_spend_from_preview (execute=True) shares one request scope
+    committed = record_quota_slot_spend_from_preview(
+        _preview(goal_id="goal-scoped"),
+        {"runtime_root": str(runtime_root)},
+        goal_id="goal-scoped",
+        execute=True,
+    )
+    assert committed["ok"] is True
+    assert fingerprint_calls == 3
+
+    # 4. commit_quota_slot_void shares one request scope and unwinds cleanly on error
+    with pytest.raises(RuntimeError, match="synthetic void failure"):
+        void_commit_mod.commit_quota_slot_void(
+            {"runtime_root": str(runtime_root)},
+            goal_id="goal-scoped",
+            voided_run_generated_at="2026-01-01T00:00:00Z",
+            before={"spent_slots": 1},
+            execute=True,
+        )
+    assert fingerprint_calls == 4
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

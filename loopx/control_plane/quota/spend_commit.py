@@ -14,6 +14,7 @@ from ..effect_program import SettlementIdentity
 from ..effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..runtime.time import now_local_iso
@@ -155,31 +156,32 @@ def replay_quota_spend_by_effect_ref(
             "replay_found": False,
             "reason": "effect_ref must be a non-empty string",
         }
-    with quota_accounting_admission(
-        runtime_root=runtime_root,
-        registry_path=registry_path,
-        goal_id=safe_goal_id,
-        goal_ref=goal_ref,
-        operation="quota_spend_replay",
-        lock_legacy_index=False,
-    ) as source_admission:
-        request: dict[str, Any] = {
-            "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
-            "operation": "replay",
-            "runtime_root": str(runtime_root.expanduser()),
-            "goal_id": safe_goal_id,
-            "effect_id": normalized_effect_ref,
-            "resolved_agent_id": normalize_todo_claimed_by(agent_id),
-            "read_only": read_only,
-        }
-        if goal_ref is not None:
-            request["goal_ref"] = dict(goal_ref)
-        if source_admission is not None:
-            request["source_admission"] = dict(source_admission)
-        try:
-            result = effect_runtime_result("quota.spend.commit", request)
-        except (EffectRuntimeConflict, EffectRuntimeRejected) as exc:
-            raise ValueError(str(exc)) from None
+    with effect_runtime_request_scope():
+        with quota_accounting_admission(
+            runtime_root=runtime_root,
+            registry_path=registry_path,
+            goal_id=safe_goal_id,
+            goal_ref=goal_ref,
+            operation="quota_spend_replay",
+            lock_legacy_index=False,
+        ) as source_admission:
+            request: dict[str, Any] = {
+                "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
+                "operation": "replay",
+                "runtime_root": str(runtime_root.expanduser()),
+                "goal_id": safe_goal_id,
+                "effect_id": normalized_effect_ref,
+                "resolved_agent_id": normalize_todo_claimed_by(agent_id),
+                "read_only": read_only,
+            }
+            if goal_ref is not None:
+                request["goal_ref"] = dict(goal_ref)
+            if source_admission is not None:
+                request["source_admission"] = dict(source_admission)
+            try:
+                result = effect_runtime_result("quota.spend.commit", request)
+            except (EffectRuntimeConflict, EffectRuntimeRejected) as exc:
+                raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping) or result.get("schema_version") != QUOTA_SPEND_COMMIT_RESULT_SCHEMA:
         raise RuntimeError("TypeScript quota spend replay result shape mismatch")
     payload = result.get("payload")
@@ -268,38 +270,39 @@ def record_quota_slot_spend_from_preview(
                 source_admission=source_admission,
             )
 
-        with exclusive_cross_runtime_file_lock(
-            artifact_target,
-            operation="quota_spend_runtime_artifact_guard",
-        ):
-            # Legacy commits have no source-lifetime guard, so maintenance must
-            # precede their index lock. Exact commits retain index -> source -> M.
-            if goal_ref is None:
-                with exclusive_cross_runtime_file_lock(
-                    maintenance_target,
-                    operation="quota_spend_runtime_artifact_commit",
-                ):
-                    with quota_accounting_admission(
-                        runtime_root=runtime_root,
-                        registry_path=registry_path,
-                        goal_id=safe_goal_id,
-                        goal_ref=None,
-                        operation="quota_spend_commit",
-                    ) as source_admission:
-                        result = commit(source_admission)
-            else:
-                with quota_accounting_admission(
-                    runtime_root=runtime_root,
-                    registry_path=registry_path,
-                    goal_id=safe_goal_id,
-                    goal_ref=goal_ref,
-                    operation="quota_spend_commit",
-                ) as source_admission:
+        with effect_runtime_request_scope():
+            with exclusive_cross_runtime_file_lock(
+                artifact_target,
+                operation="quota_spend_runtime_artifact_guard",
+            ):
+                # Legacy commits have no source-lifetime guard, so maintenance must
+                # precede their index lock. Exact commits retain index -> source -> M.
+                if goal_ref is None:
                     with exclusive_cross_runtime_file_lock(
                         maintenance_target,
                         operation="quota_spend_runtime_artifact_commit",
                     ):
-                        result = commit(source_admission)
+                        with quota_accounting_admission(
+                            runtime_root=runtime_root,
+                            registry_path=registry_path,
+                            goal_id=safe_goal_id,
+                            goal_ref=None,
+                            operation="quota_spend_commit",
+                        ) as source_admission:
+                            result = commit(source_admission)
+                else:
+                    with quota_accounting_admission(
+                        runtime_root=runtime_root,
+                        registry_path=registry_path,
+                        goal_id=safe_goal_id,
+                        goal_ref=goal_ref,
+                        operation="quota_spend_commit",
+                    ) as source_admission:
+                        with exclusive_cross_runtime_file_lock(
+                            maintenance_target,
+                            operation="quota_spend_runtime_artifact_commit",
+                        ):
+                            result = commit(source_admission)
     else:
         result = _quota_spend_commit_result(
             preview,
