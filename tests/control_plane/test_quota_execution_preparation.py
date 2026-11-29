@@ -69,6 +69,10 @@ def run_json_cli_result(
     stderr_buf = io.StringIO()
     previous_cwd = Path.cwd()
     target_cwd = REPO_ROOT if cwd is None else cwd
+    # Match canary_harness.run_json_cli_result: machine consumers need the raw
+    # projection by default while explicit CLI argv (--context-delivery on) can still opt in.
+    previous_context_delivery = os.environ.get("LOOPX_CONTEXT_DELIVERY")
+    os.environ["LOOPX_CONTEXT_DELIVERY"] = "off"
     try:
         os.chdir(target_cwd)
         with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
@@ -78,9 +82,104 @@ def run_json_cli_result(
                 code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
     finally:
         os.chdir(previous_cwd)
+        if previous_context_delivery is None:
+            os.environ.pop("LOOPX_CONTEXT_DELIVERY", None)
+        else:
+            os.environ["LOOPX_CONTEXT_DELIVERY"] = previous_context_delivery
     raw = stdout_buf.getvalue().strip()
     assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
     return code, json.loads(raw)
+
+
+def test_inprocess_run_json_cli_result_preserves_raw_default_and_explicit_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _make_fixture(root: Path) -> tuple[Path, Path]:
+        root.mkdir(parents=True, exist_ok=True)
+        runtime = root / "runtime"
+        registry = root / "registry.json"
+        state = root / "state.md"
+        state.write_text(
+            "---\nstatus: active\n---\n# Goal\n\n## Objective\n"
+            "Deliver one validated synthetic change.\n\n## Next Action\n"
+            "Run the selected Todo.\n",
+            encoding="utf-8",
+        )
+        write_fixture_registry(
+            project=root,
+            runtime_root=runtime,
+            registry_path=registry,
+            goal_id=GOAL,
+            domain="execution-preparation",
+            adapter_kind="generic_project_goal_v0",
+            state_file=str(state),
+            registered_agents=[AGENT, "agent-b"],
+            quota_allowed_slots=None,
+            extra_goal_fields={
+                "coordination": {
+                    "registered_agents": [AGENT, "agent-b"],
+                    "handoff_mode": "hard_lease",
+                }
+            },
+        )
+        projection = build_todo_runtime_shadow_projection(
+            goal_id=GOAL,
+            todos=[_todo()],
+            leases=[],
+            handoff_mode="hard_lease",
+        )
+        initialize_canonical_authority(
+            runtime, GOAL, projection, state_path=state, provider="file"
+        )
+        return registry, runtime
+
+    raw_registry, raw_runtime = _make_fixture(tmp_path / "raw")
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "on")
+
+    code_raw, raw_packet = run_json_cli_result(
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--runtime-profile",
+        "codex_app_heartbeat",
+        "--todo-id",
+        TODO,
+        "--turn-instance-id",
+        "raw-default-turn",
+        registry_path=raw_registry,
+        runtime_root=raw_runtime,
+    )
+    assert code_raw == 0, raw_packet
+    assert raw_packet.get("schema_version") != "context_capture_navigation_v1"
+    assert raw_packet["execution_preparation"]["state"] == "claim_required"
+    assert os.environ.get("LOOPX_CONTEXT_DELIVERY") == "on"
+
+    nav_registry, nav_runtime = _make_fixture(tmp_path / "nav")
+    code_nav, nav_packet = run_json_cli_result(
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL,
+        "--agent-id",
+        AGENT,
+        "--runtime-profile",
+        "codex_app_heartbeat",
+        "--todo-id",
+        TODO,
+        "--turn-instance-id",
+        "nav-optin-turn",
+        "--context-delivery",
+        "on",
+        registry_path=nav_registry,
+        runtime_root=nav_runtime,
+    )
+    assert code_nav == 0, nav_packet
+    assert nav_packet.get("schema_version") == "context_capture_navigation_v1"
+    assert "first_read_command" in nav_packet
 
 
 def test_default_runner_keeps_a_valid_receipt_when_stderr_is_undecodable(
