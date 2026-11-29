@@ -5785,6 +5785,85 @@ theorem antigravity_first_terminal_exit_still_renews_idle_after_active_replay
     antigravityCommandIdleStatus, antigravityRememberCommandTerminal]
     using antigravity_first_final_exit_extends_idle_time old now output
 
+/- This is the status projection of the per-turn native I/O cache.
+   The native index alone does not identify a tool. Payload admission for
+   commands still follows antigravityObserveSettledCommand above. The
+   status transition takes neither a payload nor a subscriber. -/
+inductive AntigravityNativeIoKind where
+  | command | viewFile | codeAction
+  deriving DecidableEq
+
+abbrev AntigravityNativeIoKey := Nat × AntigravityNativeIoKind
+
+def antigravityRememberNativeIoTerminal
+    (confirmed : AntigravityNativeIoKey → Option AntigravityNativeCommandStatus)
+    (key : AntigravityNativeIoKey) (reported : AntigravityNativeCommandStatus) :
+      AntigravityNativeIoKey → Option AntigravityNativeCommandStatus :=
+  fun other => if other = key then antigravityRememberCommandTerminal (confirmed key) reported else confirmed other
+
+def antigravityNativeIoIdleEvidence
+    (confirmed : AntigravityNativeIoKey → Option AntigravityNativeCommandStatus)
+    (key : AntigravityNativeIoKey) (reported : AntigravityNativeCommandStatus) :
+      AntigravityNativeIoKey × AntigravityNativeCommandStatus :=
+  (key, (confirmed key).getD reported)
+
+def antigravityNativeIoIdleTime (old now : Nat)
+    (previous current : AntigravityNativeIoKey × AntigravityNativeCommandStatus) : Nat :=
+  if previous = current then old else now
+
+theorem antigravity_native_io_remembers_first_error_without_payload (key : AntigravityNativeIoKey) :
+    antigravityRememberNativeIoTerminal (fun _ => none) key .error key = some .error := by
+  simp [antigravityRememberNativeIoTerminal, antigravityRememberCommandTerminal]
+
+theorem antigravity_native_io_retains_first_terminal
+    (confirmed : AntigravityNativeIoKey → Option AntigravityNativeCommandStatus)
+    (key : AntigravityNativeIoKey) (reported terminalState : AntigravityNativeCommandStatus)
+    (seen : confirmed key = some terminalState) :
+    antigravityRememberNativeIoTerminal confirmed key reported key = some terminalState := by
+  simp [antigravityRememberNativeIoTerminal, antigravityRememberCommandTerminal, seen]
+
+theorem antigravity_native_io_updates_only_the_observed_key
+    (confirmed : AntigravityNativeIoKey → Option AntigravityNativeCommandStatus)
+    (key other : AntigravityNativeIoKey) (different : other ≠ key) (reported : AntigravityNativeCommandStatus) :
+    antigravityRememberNativeIoTerminal confirmed key reported other = confirmed other := by
+  simp [antigravityRememberNativeIoTerminal, different]
+
+theorem antigravity_native_io_new_kind_at_same_index_stays_active (index : Nat) :
+    let confirmed := antigravityRememberNativeIoTerminal (fun _ => none) (index, .viewFile) .done
+    antigravityNativeIoIdleEvidence confirmed (index, .codeAction) .running =
+      ((index, .codeAction), .running) := by
+  simp [antigravityNativeIoIdleEvidence, antigravityRememberNativeIoTerminal]
+
+theorem antigravity_native_io_late_running_replay_keeps_idle_time
+    (old now : Nat) (key : AntigravityNativeIoKey) (terminalState : AntigravityNativeCommandStatus)
+    (confirmed : AntigravityNativeIoKey → Option AntigravityNativeCommandStatus)
+    (seen : confirmed key = some terminalState) :
+    antigravityNativeIoIdleTime old now (key, terminalState)
+      (antigravityNativeIoIdleEvidence confirmed key .running) = old := by
+  simp [antigravityNativeIoIdleTime, antigravityNativeIoIdleEvidence, seen]
+
+theorem antigravity_native_io_first_terminal_advances_idle (old now : Nat) (key : AntigravityNativeIoKey) :
+    let confirmed := antigravityRememberNativeIoTerminal (fun _ => none) key .done
+    antigravityNativeIoIdleTime old now
+      (antigravityNativeIoIdleEvidence (fun _ => none) key .running)
+      (antigravityNativeIoIdleEvidence confirmed key .done) = now := by
+  simp [antigravityNativeIoIdleTime, antigravityNativeIoIdleEvidence, antigravityRememberNativeIoTerminal,
+    antigravityRememberCommandTerminal]
+
+theorem antigravity_native_io_kind_change_advances_idle_with_same_status
+    (old now index : Nat) (reported : AntigravityNativeCommandStatus)
+    (first next : AntigravityNativeIoKind) (different : first ≠ next) :
+    antigravityNativeIoIdleTime old now
+      (antigravityNativeIoIdleEvidence (fun _ => none) (index, first) reported)
+      (antigravityNativeIoIdleEvidence (fun _ => none) (index, next) reported) = now := by
+  simp [antigravityNativeIoIdleTime, antigravityNativeIoIdleEvidence, different]
+
+theorem antigravity_native_io_canceled_without_terminal_does_not_claim_status
+    (key : AntigravityNativeIoKey) :
+    let confirmed := antigravityRememberNativeIoTerminal (fun _ => none) key .canceled
+    confirmed key = none ∧ antigravityNativeIoIdleEvidence confirmed key .canceled = (key, .canceled) := by
+  simp [antigravityRememberNativeIoTerminal, antigravityRememberCommandTerminal, antigravityNativeIoIdleEvidence]
+
 #print axioms complete_has_bounded_terminal
 #print axioms incomplete_keeps_previous
 #print axioms repeated_cursor_is_unavailable
@@ -6558,5 +6637,14 @@ theorem antigravity_first_terminal_exit_still_renews_idle_after_active_replay
 #print axioms antigravity_stale_running_after_terminal_does_not_renew_idle
 #print axioms antigravity_conflicting_terminal_status_does_not_renew_idle
 #print axioms antigravity_first_terminal_exit_still_renews_idle_after_active_replay
+
+#print axioms antigravity_native_io_remembers_first_error_without_payload
+#print axioms antigravity_native_io_retains_first_terminal
+#print axioms antigravity_native_io_updates_only_the_observed_key
+#print axioms antigravity_native_io_new_kind_at_same_index_stays_active
+#print axioms antigravity_native_io_late_running_replay_keeps_idle_time
+#print axioms antigravity_native_io_first_terminal_advances_idle
+#print axioms antigravity_native_io_kind_change_advances_idle_with_same_status
+#print axioms antigravity_native_io_canceled_without_terminal_does_not_claim_status
 
 end StewardPrSignalPagination

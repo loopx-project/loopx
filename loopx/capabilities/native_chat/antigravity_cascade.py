@@ -56,6 +56,12 @@ _SETTLED_STEP_STATUSES = {
     "CORTEX_STEP_STATUS_CLEARED",
 }
 
+_NATIVE_IO_STEP_TYPES = {
+    "CORTEX_STEP_TYPE_RUN_COMMAND",
+    "CORTEX_STEP_TYPE_VIEW_FILE",
+    "CORTEX_STEP_TYPE_CODE_ACTION",
+}
+
 _MISSING_STEPS = object()
 
 _RUNNING_STEP_BODIES = {
@@ -399,7 +405,7 @@ def _planned_tool_call_steps(current_steps: Sequence[tuple[int, JsonMap]]) -> di
     return call_steps
 
 
-class _CommandProgress(NamedTuple):
+class _NativeIoProgress(NamedTuple):
     output: str | None = None
     exit_code: int | None = None
     terminal_status: str | None = None
@@ -407,23 +413,25 @@ class _CommandProgress(NamedTuple):
     exit_code_final: bool = False
 
 
-def _observed_command_progress(
+def _observed_native_io_progress(
     current_steps: Sequence[tuple[int, JsonMap]],
-    previous: Mapping[int, _CommandProgress],
-) -> dict[int, _CommandProgress]:
-    observations: dict[int, _CommandProgress] = {}
+    previous: Mapping[tuple[int, str], _NativeIoProgress],
+) -> dict[tuple[int, str], _NativeIoProgress]:
+    observations: dict[tuple[int, str], _NativeIoProgress] = {}
     for index, step in current_steps:
+        step_type = str(step.get("type") or "")
         status = step.get("status")
-        if step.get("type") != "CORTEX_STEP_TYPE_RUN_COMMAND" or status == "CORTEX_STEP_STATUS_CANCELED":
+        if step_type not in _NATIVE_IO_STEP_TYPES or status == "CORTEX_STEP_STATUS_CANCELED":
             continue
         settled = status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
-        prior = previous.get(index, _CommandProgress())
+        key = (index, step_type)
+        prior = previous.get(key, _NativeIoProgress())
         if prior.terminal_status is not None and not settled:
             continue
         output, exit_code = prior.output, prior.exit_code
         output_final, exit_code_final = prior.output_final, prior.exit_code_final
         # An incomplete terminal reply can still supply each field once.
-        command = step.get("runCommand")
+        command = step.get("runCommand") if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND" else None
         if _is_dict(command):
             reported_output, reported_exit_code = command.get("combinedOutput"), command.get("exitCode")
             if not output_final and isinstance(reported_output, str) and reported_output:
@@ -433,7 +441,7 @@ def _observed_command_progress(
         # Native replays cannot replace the first terminal state.
         terminal_status = prior.terminal_status or (str(status) if settled else None)
         if terminal_status is not None or output is not None or exit_code is not None:
-            observations[index] = _CommandProgress(output, exit_code, terminal_status, output_final, exit_code_final)
+            observations[key] = _NativeIoProgress(output, exit_code, terminal_status, output_final, exit_code_final)
     return observations
 
 
@@ -443,13 +451,13 @@ def _turn_progress_snapshot(
     answer_text_by_step: Mapping[int, str],
     thinking_digests: Mapping[int, str],
     tool_plan_steps: set[int] | None = None,
-    command_progress: Mapping[int, _CommandProgress] | None = None,
+    native_io_progress: Mapping[tuple[int, str], _NativeIoProgress] | None = None,
 ) -> list[tuple[object, ...]]:
     """Project turn progress while bounding repeated error -> thinking-only retry loops."""
     if tool_plan_steps is None:
         tool_plan_steps = set(_planned_tool_call_steps(current_steps).values())
-    if command_progress is None:
-        command_progress = _observed_command_progress(current_steps, {})
+    if native_io_progress is None:
+        native_io_progress = _observed_native_io_progress(current_steps, {})
     progress: list[tuple[object, ...]] = []
     error_fence_active, settled_thinking_only_retries = False, 0
     for index, step in current_steps:
@@ -479,15 +487,16 @@ def _turn_progress_snapshot(
             and step_type != "CORTEX_STEP_TYPE_USER_INPUT"
         ):
             continue
-        command = command_progress.get(index) if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND" else None
-        command_status = command.terminal_status if command else None
+        key = (index, step_type)
+        native_io = native_io_progress.get(key)
+        terminal_status = native_io.terminal_status if native_io else None
         progress.append((
-            index,
-            command_status if command_status is not None else step.get("status"),
+            key if step_type in _NATIVE_IO_STEP_TYPES else index,
+            terminal_status if terminal_status is not None else step.get("status"),
             response_text,
             thinking_digests.get(index) if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" else None,
-            command.output if command else None,
-            command.exit_code if command else None,
+            native_io.output if native_io else None,
+            native_io.exit_code if native_io else None,
         ))
     return progress
 

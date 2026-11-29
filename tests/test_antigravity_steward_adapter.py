@@ -2882,6 +2882,85 @@ def test_settled_command_idle_retains_first_valid_fields(
     assert language_server["cancelled"].is_set() == times_out
 
 
+@pytest.mark.parametrize("kind", ["VIEW_FILE", "CODE_ACTION"])
+@pytest.mark.parametrize(
+    ("mode", "statuses", "times_out"),
+    [
+        ("stable-done", ("DONE",) * 5, True),
+        ("done-replay", ("DONE", "RUNNING", "DONE", "RUNNING", "DONE"), True),
+        ("error-replay", ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR"), True),
+        ("first-done", ("RUNNING", "RUNNING", "DONE", "DONE", "DONE"), False),
+        ("first-error", ("RUNNING", "RUNNING", "ERROR", "ERROR", "ERROR"), False),
+        ("bodyless-without-sink", ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR"), True),
+        ("new-kind-running", ("DONE", "DONE", "RUNNING", "RUNNING", "RUNNING"), False),
+        ("new-kind-done", ("DONE",) * 5, False),
+    ],
+)
+def test_native_io_idle_counts_first_terminal_and_new_step_kind(
+    tmp_path, language_server, monkeypatch, kind, mode, statuses, times_out,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, step_kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{step_kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    bodies = {
+        "VIEW_FILE": {"viewFile": {"absolutePathUri": (tmp_path / "synthetic.txt").as_uri()}},
+        "CODE_ACTION": {"codeAction": {}},
+    }
+    frames = []
+    for index, (at, status) in enumerate(zip((1.0, 101.0, 201.0, 301.0, 302.0), statuses, strict=True)):
+        step_kind = kind
+        if mode.startswith("new-kind") and index >= 2:
+            step_kind = "CODE_ACTION" if kind == "VIEW_FILE" else "VIEW_FILE"
+        body = {} if mode == "bodyless-without-sink" else bodies[step_kind]
+        observation = step(1, step_kind, status, **body)
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": [user, observation]})
+
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic verified reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    late_events = []
+
+    def sink(event_kind, payload):
+        activity = payload.get("step", {})
+        if (
+            event_kind == "agent.phase"
+            and activity.get("kind") in {"command", "tool"}
+            and language_server["now"] > 1.0
+        ):
+            late_events.append((language_server["now"], activity["state"]))
+
+    event_sink = None if mode == "bodyless-without-sink" else sink
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic native I/O observation", event_sink=event_sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        answer = adapter.start_turn("Synthetic native I/O observation", event_sink=event_sink)
+        assert answer["message"] == "Synthetic verified reply"
+        assert language_server["now"] == 303.0
+    assert language_server["cancelled"].is_set() == times_out
+    if mode.startswith("new-kind"):
+        assert (201.0, "running") in late_events
+        if mode == "new-kind-done":
+            assert (201.0, "completed") in late_events
+    elif mode in {"first-done", "first-error"}:
+        assert late_events == [(201.0, "completed" if mode == "first-done" else "failed")]
+    else:
+        assert not late_events
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:
