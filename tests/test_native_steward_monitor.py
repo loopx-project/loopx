@@ -1590,6 +1590,114 @@ def test_repository_unavailability_preserves_poll_and_recovery_scope(
     assert spent_slots(monitor, actor) == quota_before
 
 
+@pytest.mark.parametrize("durable_poll", ["absent", "reserved", "indexed"])
+def test_reobserved_inbox_can_refresh_only_an_unreserved_staged_poll(steward, tmp_path, monkeypatch, durable_poll):
+    from test_steward_generic_monitor_todo import _set_signal_source_policy
+    from loopx.capabilities.native_chat.steward_commands import native_command
+    from loopx.capabilities.native_chat.steward_monitor_snapshots import commit_signal_snapshot, fence_observed_signal_scope
+    from loopx.capabilities.native_chat.steward_monitor_turns import steward_monitor_snapshot_path, write_steward_monitor_scope
+    from loopx.capabilities.native_chat.steward_turn_common import _WORKER_EXITED_ERROR
+    from loopx.control_plane.collaboration.inbox import ENTRY_SCHEMA, _hash, _root, _write, plan_request_publication
+    from loopx.control_plane.quota.monitor_poll import (
+        _monitor_poll_receipt_path, find_quota_monitor_poll_turn, monitor_poll_reservation_exists,
+    )
+
+    store, runtime, _, transport, binding, _, _ = steward
+    sid, actor, monitor = prepared(steward, tmp_path, monkeypatch)
+    goal_id, agent_id = actor["goal_id"], actor["agent_id"]
+    root = runtime.coordination_runtime_root
+    _set_signal_source_policy(runtime, store.load_session(sid), binding, goal_id=goal_id, agent_id=agent_id)
+    edit_local_watch(runtime, actor, monitor.current(actor)["todo_id"], "--next-due-at",
+                     (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat())
+    target = "steward-staged-inbox-watch"
+    todo_id = native_command(runtime, [
+        "todo", "add", "--goal-id", goal_id, "--role", "agent", "--claimed-by", agent_id,
+        "--text", "Watch pending requests and repository PRs", "--target-key", target,
+        "--task-class", "continuous_monitor", "--action-kind", "local_runtime_observe",
+        "--continuation-policy", "same_agent_non_delivery", "--required-capability", "filesystem",
+        "--task-repository", "git:github.com/org/repo", "--watch-only", "--cadence", "30m",
+        "--next-due-at", (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(), "--execute",
+    ])["todo_id"]
+    write_steward_monitor_scope(root, goal_id, target, {
+        "schema_version": "steward_signal_monitor_scope_v0", "include_portfolio": False, "include_inbox": True,
+    })
+    transport.reconcile()
+    repository = {"status": "ok", "repository": "org/repo", "items": [{"number": 42}]}
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor._observe_github_repository_prs",
+                        lambda _slug, **_kwargs: repository)
+    latest = steward_monitor_snapshot_path(root, goal_id, todo_id)
+    pending = latest.with_suffix(".pending.json")
+    before = local_watch_row(runtime, actor, todo_id)
+    native_poll = StewardMonitor._native_poll
+
+    def interrupt_after_staging(owner, argv, **kwargs):
+        if durable_poll != "absent":
+            assert native_poll(owner, argv, **kwargs)["ok"] is True
+        raise RuntimeError(_WORKER_EXITED_ERROR)
+
+    def interrupt_after_reservation(*_args, **_kwargs):
+        raise RuntimeError(_WORKER_EXITED_ERROR)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(StewardMonitor, "_native_poll", interrupt_after_staging)
+        if durable_poll == "reserved":
+            interrupted.setattr("loopx.control_plane.quota.monitor_poll._provider_writeback", interrupt_after_reservation)
+        initial, = pump_steward_monitors(runtime)
+        failed = finish(runtime, initial)
+    assert failed["status"] == "failed" and failed["error"] == _WORKER_EXITED_ERROR
+    assert not latest.exists()
+    draft_bytes = pending.read_bytes()
+    draft = json.loads(draft_bytes)
+    turn_instance_id = initial["loopx_request"]["turn_instance_id"]
+    identity = dict(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, turn_instance_id=turn_instance_id,
+                    goal_ref=draft["poll_binding"]["goal_ref"])
+    index_record = find_quota_monitor_poll_turn(root, **identity)
+    if durable_poll == "indexed":
+        assert index_record is not None
+        effect_id = index_record["quota_monitor_poll_commit"]["effect_id"]
+        _monitor_poll_receipt_path(root, goal_id, effect_id).unlink(missing_ok=True)
+    else:
+        assert index_record is None
+        assert local_watch_row(runtime, actor, todo_id).get("result_hash") == before.get("result_hash")
+    assert monitor_poll_reservation_exists(root, **identity) is (durable_poll == "reserved")
+
+    receiver = {"goal_id": goal_id, "agent_id": agent_id}
+    source_id = "synthetic-request-after-interruption"
+    request_id = _hash([source_id, receiver])
+    entry = plan_request_publication({"schema_version": ENTRY_SCHEMA, "request_id": request_id,
+                                       "source_id": source_id, **receiver, "message": "Inspect the new request"},
+                                     entry=None)["entry"]
+    _write(_root(root) / "entries" / _hash(receiver) / f"{request_id}.json", entry)
+    watch = local_watch_row(runtime, actor, todo_id)
+    observation, _, snapshot = monitor._collect_signal_monitor(actor, {}, watch)
+    assert snapshot["task_repository"] == draft["task_repository"]
+    assert observation["result_hash"] != draft["result_hash"]
+
+    if durable_poll != "absent":
+        with fence_observed_signal_scope(root, snapshot), pytest.raises(
+            ValueError, match="^Steward monitor observation changed for a staged poll$",
+        ):
+            commit_signal_snapshot(root, runtime.registry_path, snapshot, agent_id=agent_id,
+                                   turn_instance_id=turn_instance_id,
+                                   poll=lambda: pytest.fail("changed observation reached the native poll"))
+        assert pending.read_bytes() == draft_bytes and not latest.exists()
+        assert local_watch_row(runtime, actor, todo_id) == watch
+        return
+
+    runtime._steward_monitor_next_check.clear()
+    recovery, = pump_steward_monitors(runtime)
+    assert recovery["loopx_request"]["turn_instance_id"] == turn_instance_id
+    completed = finish(runtime, recovery)
+    assert completed["status"] == "completed", completed.get("error")
+    assert not pending.exists()
+    committed = json.loads(latest.read_bytes())
+    assert committed["repository_snapshot"] == draft["repository_snapshot"]
+    assert committed["inbox_items"] == [{"request_id": request_id, "source_id": source_id}]
+    assert committed["result_hash"] == observation["result_hash"]
+    assert local_watch_row(runtime, actor, todo_id)["result_hash"] == committed["result_hash"]
+    assert find_quota_monitor_poll_turn(root, **identity) is not None
+
+
 @pytest.mark.parametrize("revision", [
     "changed-during-read", "equivalent-rewrite", "writer-during-commit",
     "repository-change", "repository-change-lost-reply",

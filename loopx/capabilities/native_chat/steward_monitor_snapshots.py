@@ -172,13 +172,12 @@ def commit_signal_snapshot(
     same_poll = pending.get("poll_binding") == binding
     if same_poll and any(pending.get(key) != candidate.get(key)
                          for key in ("result_hash", "target_key", "task_repository", "signal_scope")):
-        if pending.get("task_repository") == candidate.get("task_repository") or monitor_poll_reservation_exists(
+        if _poll_index_record(runtime_root, pending) is not None or monitor_poll_reservation_exists(
             runtime_root, goal_id=goal_id, agent_id=agent_id, todo_id=str(snapshot["todo_id"]),
             turn_instance_id=turn_instance_id, goal_ref=_coerce_dict(binding["goal_ref"]) or None,
         ):
             raise ValueError("Steward monitor observation changed for a staged poll")
-        # A worker can lose the rejection response after the owner releases its
-        # reservation, leaving a local draft with no durable poll attempt.
+        # A worker can leave a local draft before reserving a poll, or after the owner releases it.
         same_poll = False
     if same_poll:
         candidate = pending

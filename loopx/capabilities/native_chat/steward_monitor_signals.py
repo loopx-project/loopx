@@ -247,22 +247,30 @@ def collect_signal_monitor(
         runtime_root, goal_id=goal_id, agent_id=agent_id, include_inbox=include_inbox
     )
     repo_snapshot = _read_repository_snapshot(todo, signal_scope, observe_github_prs, bindings._core)
-    previous_repository_snapshot = (
-        _previous_repository_snapshot(
-            read_committed_signal_snapshot(runtime_root, controller.registry_path, goal_id, todo, signal_scope)
-        )
+    committed_snapshot = (
+        read_committed_signal_snapshot(runtime_root, controller.registry_path, goal_id, todo, signal_scope)
         if repo_snapshot is not None and (include_portfolio or include_inbox)
         else None
     )
+    previous_repository_snapshot = _previous_repository_snapshot(committed_snapshot)
+    previous_hash = todo.get("result_hash")
     observed_at = now_utc().isoformat()
     signal_request: dict[str, object] = {
         "portfolio_observation": portfolio,
         "inbox_items": inbox_items,
         "repository_snapshot": repo_snapshot,
-        "previous_hash": todo.get("result_hash"),
+        "previous_hash": previous_hash,
     }
     if previous_repository_snapshot is not None:
         signal_request["previous_repository_snapshot"] = previous_repository_snapshot
+    elif (
+        committed_snapshot is not None
+        and "repository_snapshot" in committed_snapshot
+        and committed_snapshot["repository_snapshot"] is None
+        and previous_hash
+        and committed_snapshot.get("result_hash") == previous_hash
+    ):
+        signal_request["previous_repository_baseline_unobserved"] = True
     if signal_scope is not None:
         signal_request["signal_scope"] = signal_scope
         signal_request["observed_at"] = observed_at

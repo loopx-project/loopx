@@ -1388,15 +1388,23 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     : requireJsonObject(params.portfolio_observation, "portfolio observation");
   const inboxItems = Array.isArray(params.inbox_items) ? params.inbox_items : null;
   const repositoryCoverage = repoIncomplete ? {repository_observation_incomplete: true} : {};
+  const inboxUnreadable = includeInbox && (params.inbox_items !== undefined ? inboxItems === null : signalScope !== null);
+  const portfolioUnreadable = includePortfolio && params.portfolio_observation === null;
   const independentSignalsReadable = (!includePortfolio || portfolio !== null) && (!includeInbox || inboxItems !== null);
-  if (repoIncomplete && !independentSignalsReadable) {
+  if (inboxUnreadable || portfolioUnreadable || (repoIncomplete && !independentSignalsReadable)) {
     return {...incompleteObservation, ...repositoryCoverage};
   }
   // Saved items already passed the scope filter at their last verified observation time.
   const previousRepo = jsonObject(params.previous_repository_snapshot);
   const previousItems = previousRepo?.status !== "unavailable" ? previousRepo?.items : null;
+  const hasPreviousRepoBaseline = repoIncomplete && Array.isArray(previousItems) && hasReadableRepositoryItems(previousItems);
+  const previousRepoBaselineUnobserved = params.previous_repository_baseline_unobserved === true
+    && params.previous_repository_snapshot == null;
+  if (repoIncomplete && previousHash !== null && !hasPreviousRepoBaseline && !previousRepoBaselineUnobserved) {
+    return {...incompleteObservation, ...repositoryCoverage};
+  }
   const baseRepoItems = repoIncomplete
-    ? (Array.isArray(previousItems) && hasReadableRepositoryItems(previousItems) ? previousItems : null)
+    ? (hasPreviousRepoBaseline ? previousItems : null)
     : currentRepoItems;
   const hashedRepoItems = baseRepoItems?.map((item) => projectRepositoryItemForMaterialHash(item, usesStalledAgeFilter)) ?? null;
   const facts = signalScope === null

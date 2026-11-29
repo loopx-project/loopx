@@ -1447,10 +1447,59 @@ test("incomplete repository observations keep the last scoped age and admit port
 
   const withoutPriorRepository = observeStewardSignalMonitor({...params, repository_snapshot: null});
   const firstOutage = observeStewardSignalMonitor({...unavailable, previous_repository_snapshot: null,
+    previous_repository_baseline_unobserved: true,
     previous_hash: withoutPriorRepository.result_hash, portfolio_observation});
   assert.equal(firstOutage.result_hash,
     observeStewardSignalMonitor({...params, repository_snapshot: null, portfolio_observation}).result_hash);
   assert.equal(firstOutage.material_change, true);
+});
+
+test("repository outage with an unverified prior baseline preserves the checkpoint", () => {
+  const inputs = {
+    portfolio_observation: {result_hash: "portfolio-before"},
+    inbox_items: [],
+    repository_snapshot: {status: "ok", items: [{number: 42}]},
+  };
+  const baseline = observeStewardSignalMonitor(inputs);
+  const outage = {...inputs, repository_snapshot: {status: "unavailable"}, previous_hash: baseline.result_hash};
+  for (const prior of [
+    {},
+    {previous_repository_snapshot: null},
+    {previous_repository_snapshot: {status: "unavailable", items: []}},
+    {previous_repository_snapshot: {status: "ok", items: {}}},
+    {previous_repository_snapshot: {status: "ok", items: [{number: "42"}]}},
+    {previous_repository_snapshot: {status: "ok", items: null}, previous_repository_baseline_unobserved: true},
+  ]) {
+    for (const independent of [
+      {},
+      {portfolio_observation: {result_hash: "portfolio-after"}},
+      {inbox_items: [{request_id: "new-request"}]},
+    ]) {
+      const result = observeStewardSignalMonitor({...outage, ...prior, ...independent});
+      assert.equal(result.observation_incomplete, true);
+      assert.equal(result.repository_observation_incomplete, true);
+      assert.equal(result.material_change, false);
+      assert.equal(result.result_hash, baseline.result_hash);
+    }
+  }
+});
+
+test("unreadable enabled signals preserve the checkpoint with a readable or absent repository", () => {
+  const scope = {schema_version: "steward_signal_monitor_scope_v0", include_inbox: true, include_portfolio: true};
+  for (const signal_scope of [null, scope]) {
+    for (const repository_snapshot of [null, {status: "ok", items: [{number: 42}]}]) {
+      const inputs = {signal_scope, repository_snapshot, inbox_items: [{request_id: "pending-request"}],
+        portfolio_observation: {result_hash: "portfolio-before"}};
+      const baseline = observeStewardSignalMonitor(inputs);
+      for (const unreadable of [{inbox_items: null}, {portfolio_observation: null},
+        ...(signal_scope === null ? [] : [{inbox_items: undefined}])]) {
+        const result = observeStewardSignalMonitor({...inputs, ...unreadable, previous_hash: baseline.result_hash});
+        assert.equal(result.observation_incomplete, true);
+        assert.equal(result.material_change, false);
+        assert.equal(result.result_hash, baseline.result_hash);
+      }
+    }
+  }
 });
 
 test("repository observations and backfill require distinct readable PR numbers", () => {
