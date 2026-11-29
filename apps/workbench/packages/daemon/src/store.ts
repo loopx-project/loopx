@@ -835,43 +835,101 @@ export class Store {
 
   /** One-time migration: fold legacy non-detached handover chains into the unified forkGroup drawer. */
   private migrateLegacyHandovers(): void {
-    if (this.hubSetting('migration.legacyHandoversToForkGroup', false)) return;
-    const rows = this.db.prepare('SELECT id, title, forked_from, fork_group, handover FROM threads WHERE handover IS NOT NULL').all() as Array<{
-      id: string; title: string; forked_from: string | null; fork_group: string | null; handover: string | null;
+    const VERSION = 2;
+    const done = this.hubSetting<number | boolean>('migration.legacyHandoversToForkGroup', 0);
+    if (typeof done === 'number' && done >= VERSION) return;
+    const allRows = this.db.prepare('SELECT id, forked_from, fork_group, fork_kind, handover FROM threads').all() as Array<{
+      id: string; forked_from: string | null; fork_group: string | null; fork_kind: string | null; handover: string | null;
     }>;
-    if (rows.length) {
-      const existing = new Set((this.db.prepare('SELECT id FROM threads').all() as Array<{ id: string }>).map((r) => r.id));
-      const byId = new Map(rows.map((r) => [r.id, r]));
+    const handoverRows = allRows.filter((r) => r.handover !== null);
+    if (handoverRows.length) {
+      const byId = new Map(allRows.map((r) => [r.id, r]));
       const parsed = new Map<string, { sourceId?: string; detached?: boolean }>();
-      for (const row of rows) {
+      for (const row of handoverRows) {
         try { parsed.set(row.id, JSON.parse(row.handover!) as { sourceId?: string; detached?: boolean }); } catch { /* ignore */ }
       }
-      const updateFork = this.db.prepare('UPDATE threads SET forked_from = ?, fork_group = ?, fork_kind = ? WHERE id = ?');
-      const updateSource = this.db.prepare('UPDATE threads SET forked_from = ? WHERE id = ?');
-      this.transaction(() => {
-        for (const row of rows) {
-          if (row.fork_group || row.forked_from) continue;
+
+      // Identify true personal assistant (Router) threads strictly by persisted identity, never by editable title.
+      const assistantIds = new Set<string>();
+      const router = this.hubSetting<{ threadId?: unknown; retiring?: unknown } | null>('personalRouter', null);
+      if (typeof router?.threadId === 'string' && router.threadId) assistantIds.add(router.threadId);
+      if (Array.isArray(router?.retiring)) {
+        for (const id of router.retiring) if (typeof id === 'string' && id) assistantIds.add(id);
+      }
+      const routerEvents = this.db.prepare(
+        `SELECT DISTINCT thread_id FROM events
+         WHERE type = 'turn.started'
+           AND (json_extract(data, '$.personalOrigin') = 'person'
+                OR json_extract(data, '$.channel.kind') IN ('worker', 'meeting-prep', 'mixed'))`,
+      ).all() as Array<{ thread_id: string }>;
+      for (const r of routerEvents) assistantIds.add(r.thread_id);
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const row of allRows) {
           const link = parsed.get(row.id);
-          if (!link?.sourceId || link.detached || link.sourceId === row.id || !existing.has(link.sourceId)) continue;
-          // Assistant threads only keep the parent pointer for "earlier talk", never a topic drawer.
-          if (/^助手(?:（接手）)*$/.test(row.title)) {
-            updateSource.run(link.sourceId, row.id);
+          const parentId = link && !link.detached && link.sourceId && link.sourceId !== row.id && byId.has(link.sourceId)
+            ? link.sourceId
+            : null;
+          if (parentId) {
+            if (assistantIds.has(row.id) && !assistantIds.has(parentId)) { assistantIds.add(parentId); grew = true; }
+            if (assistantIds.has(parentId) && !assistantIds.has(row.id)) { assistantIds.add(row.id); grew = true; }
+          }
+          if (assistantIds.has(row.id) && row.forked_from && byId.has(row.forked_from) && !assistantIds.has(row.forked_from)) {
+            assistantIds.add(row.forked_from);
+            grew = true;
+          }
+        }
+      }
+
+      const resolveGroupRoot = (selfId: string, startId: string): string => {
+        let cur = startId;
+        const seen = new Set<string>([selfId, cur]);
+        while (byId.has(cur)) {
+          const curRow = byId.get(cur)!;
+          if (curRow.fork_group && curRow.fork_group !== selfId && byId.has(curRow.fork_group) && !seen.has(curRow.fork_group)) {
+            seen.add(curRow.fork_group);
+            cur = curRow.fork_group;
             continue;
           }
-          // Walk up to the chain root, guarding against cycles.
-          let root = link.sourceId;
-          const seen = new Set<string>([row.id, root]);
-          while (byId.has(root)) {
-            const parent = parsed.get(root);
-            if (!parent?.sourceId || parent.detached || seen.has(parent.sourceId) || !existing.has(parent.sourceId)) break;
+          const parent = parsed.get(cur);
+          if (parent?.sourceId && !parent.detached && !seen.has(parent.sourceId) && byId.has(parent.sourceId)) {
             seen.add(parent.sourceId);
-            root = parent.sourceId;
+            cur = parent.sourceId;
+            continue;
           }
-          updateFork.run(link.sourceId, root, 'handoff', row.id);
+          break;
+        }
+        return cur;
+      };
+
+      const updateThread = this.db.prepare('UPDATE threads SET forked_from = ?, fork_group = ?, fork_kind = ? WHERE id = ?');
+      this.transaction(() => {
+        for (const row of handoverRows) {
+          const link = parsed.get(row.id);
+          if (!link?.sourceId || link.detached || link.sourceId === row.id || !byId.has(link.sourceId)) continue;
+          const nextForkedFrom = row.forked_from ?? link.sourceId;
+          // Assistant threads only keep the direct parent pointer for lineage, never a sidebar topic drawer.
+          if (assistantIds.has(row.id)) {
+            if (nextForkedFrom !== row.forked_from) {
+              updateThread.run(nextForkedFrom, row.fork_group, row.fork_kind, row.id);
+              row.forked_from = nextForkedFrom;
+            }
+            continue;
+          }
+          const resolvedGroup = row.fork_group ?? resolveGroupRoot(row.id, link.sourceId);
+          const nextForkGroup = resolvedGroup === row.id ? null : resolvedGroup;
+          const nextForkKind = row.fork_kind ?? (nextForkGroup ? 'handoff' : null);
+          if (nextForkedFrom !== row.forked_from || nextForkGroup !== row.fork_group || nextForkKind !== row.fork_kind) {
+            updateThread.run(nextForkedFrom, nextForkGroup, nextForkKind, row.id);
+            row.forked_from = nextForkedFrom;
+            row.fork_group = nextForkGroup;
+            row.fork_kind = nextForkKind;
+          }
         }
       });
     }
-    this.saveHubSetting('migration.legacyHandoversToForkGroup', true);
+    this.saveHubSetting('migration.legacyHandoversToForkGroup', VERSION);
   }
 
   teamRecords(): Array<{ id: string; data: string }> {
