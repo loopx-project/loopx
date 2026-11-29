@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .replan_successor import is_todoless_autonomous_replan_plan
 from .session_recovery import (
     SessionBindingResolver,
     assess_failed_turn_retry_request,
@@ -64,6 +65,9 @@ def assess_existing_turn_recovery(
                 session_binding_resolver=session_binding_resolver,
             )
         )
+        remediation = host_result_contract_retry_remediation(journal)
+        if remediation:
+            resolved_request["retry_remediation"] = remediation
     inspection = interpret_turn_journal_projection(
         journal,
         goal_id=goal_id,
@@ -101,6 +105,23 @@ def require_turn_recovery_continuation(
             "downstream effects before retrying. Preserve the original Turn journal."
         )
     raise TurnRecoveryBlockedError(assessment.decision, message)
+
+
+def host_result_contract_retry_remediation(
+    journal: Mapping[str, Any],
+) -> str | None:
+    """Return concise retry guidance when host_result_contract failed on replan."""
+    if journal.get("validation_stage") != "host_result_contract":
+        return None
+    plan = journal.get("plan")
+    if not isinstance(plan, Mapping) or not is_todoless_autonomous_replan_plan(plan):
+        return None
+    return (
+        "Prior host_result_contract failed on a Todo-less autonomous_replan Turn. "
+        "Set result_kind='replan_required' and supply a valid replan_successor_json "
+        "(mode='create_successor' or mode='settle_no_followup' with "
+        "agent_vision.state='no_followup' and path_delta.outcome='stop')."
+    )
 
 
 def build_turn_recovery_audit(

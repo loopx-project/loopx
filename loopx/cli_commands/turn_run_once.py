@@ -59,7 +59,12 @@ from .turn_settlement_probes import (
     finish_turn_explore_delivery,
     require_settlement_effect_ref,
 )
-from .turn_todo_writeback import write_turn_validated_completion
+from .turn_todo_writeback import (
+    build_replan_task_validator,
+    materialize_replan_successor_before_refresh,
+    refresh_turn_candidate,
+    write_turn_validated_completion,
+)
 from .project_lifecycle_inputs import split_explore_result_input
 
 if _TYPE_CHECKING:
@@ -292,104 +297,37 @@ def execute_turn_run_once(
             completion_turn_key: str | None = None,
             dry_run: bool = False,
         ) -> dict[str, object]:
-            # The host workspace is execution context, not state authority.
-            state_project = None
-            result_kind = str(result.get("result_kind") or "")
-            if result_kind in {"repair_required", "replan_required"}:
-                todo_id = str(selected_todo.get("todo_id") or "")
-                if not todo_id and not settlement_identity.replan_obligation_id:
-                    raise ValueError(
-                        f"{result_kind} requires one selected todo for typed writeback"
-                    )
-            # Diagnostics already live in the journal's typed host_result.
-            # Do not overwrite task context before refresh can reject a result.
-            progress_observation = result.get("progress_observation")
-            vision, explore_result = split_candidate_vision(result)
-            recovery_turn_instance_id = (
-                settlement_identity.turn_instance_id
-                if (
-                    bool(args.retry_failed_turn)
-                    and not dry_run
-                    and completion_turn_key == settlement_identity.turn_instance_id
-                )
-                else None
-            )
-            refresh_task_lease_proof = (
-                None
-                if completion_todo_id is not None and (recovery_turn_instance_id is None or rebound_lease_active)
-                else task_lease_proof
-            )
-            return refresh_state_run(
+            return refresh_turn_candidate(
+                result,
+                refresh_state_fn=refresh_state_run,
+                split_vision_fn=split_candidate_vision,
                 registry_path=registry_path,
-                runtime_root_override=runtime_root_arg,
+                runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,
-                project=state_project,
-                state_file=None,
-                classification=str(result["classification"]),
-                recommended_action=str(result["recommended_action"]),
-                # A host's next_action is follow-up guidance, not refresh-state's
-                # explicit within-task step edit (which requires a runnable Todo).
-                # Keep both host texts in the durable host_result, including for
-                # completion/repair, without decorating a completed or blocked task.
-                delivery_batch_scale=str(result["delivery_batch_scale"]),
-                delivery_outcome=str(result["delivery_outcome"]),
-                delivery_workspace_path=delivery_workspace_path,
-                todo_id=settlement_identity.todo_id,
-                replan_obligation_id=settlement_identity.replan_obligation_id,
-                turn_instance_id=settlement_identity.turn_instance_id,
                 agent_id=args.agent_id,
-                progress_scope="goal",
-                autonomous_replan_recorded=result_kind == "replan_required",
-                progress_observation=(
-                    dict(progress_observation)
-                    if isinstance(progress_observation, dict) else None
-                ),
-                agent_vision_packet=vision,
-                explore_result=explore_result,
-                vision_unchanged_reason=(
-                    str(result.get("vision_unchanged_reason") or "") or None
-                ),
+                selected_todo=selected_todo,
+                settlement_identity=settlement_identity,
+                delivery_workspace_path=delivery_workspace_path,
+                task_lease_proof=task_lease_proof,
+                rebound_lease_active=rebound_lease_active,
+                retry_failed_turn=bool(args.retry_failed_turn),
+                no_global_sync=bool(args.no_global_sync),
+                goal_ref=goal_ref,
                 completion_todo_id=completion_todo_id,
                 completion_turn_key=completion_turn_key,
                 dry_run=dry_run,
-                sync_global=not bool(args.no_global_sync),
-                goal_ref=goal_ref,
-                task_lease_proof=refresh_task_lease_proof,
-                allow_same_generation_lease_renewal=refresh_task_lease_proof is not None,
-                validation_recovery_turn_instance_id=recovery_turn_instance_id,
             )
-        # A Todo-less native governance Turn has no business artifact/argv.
-        # Its independent validator is the canonical semantic writeback preview,
-        # with the same captured obligation and fresh authority as the commit.
-        # Never treat a model's progress/completion assertion as that validation.
-        if task_validator is None and settlement_identity.replan_obligation_id and not selected_todo:
-            def validate_replan(_plan: Mapping[str, Any], result: Mapping[str, Any]) -> dict[str, Any]:
-                from ..control_plane.work_items.semantic_replan_writeback import ReplanWritebackRejected
-
-                try:
-                    passed = (result.get("result_kind") == "replan_required"
-                        and refresh_candidate(dict(result), dry_run=True).get("ok") is True)
-                except ReplanWritebackRejected as exc:
-                    reason_code = str(
-                        (exc.semantic_delta or {}).get("reason_code") or "replan_writeback_rejected"
-                    ).strip() or "replan_writeback_rejected"
-                    return {
-                        "status": "failed",
-                        "validator_kind": "callback",
-                        "summary": f"independent native semantic replan preview rejected ({reason_code})",
-                        "recovery_kind": "replan_required",
-                    }
-                except ValueError:
-                    return {
-                        "status": "failed",
-                        "validator_kind": "callback",
-                        "summary": "independent native semantic replan preview rejected invalid candidate",
-                        "recovery_kind": "repair_required",
-                    }
-                return {"status": "passed" if passed else "failed", "validator_kind": "callback",
-                    "summary": "independent native semantic replan preview " + ("passed" if passed else "failed"),
-                    **({"recovery_kind": "repair_required"} if not passed else {})}
-            task_validator = validate_replan
+        # Always enforce the Todo-less native governance validator (composing
+        # after any caller-supplied task validator).
+        if settlement_identity.replan_obligation_id and not selected_todo:
+            task_validator = build_replan_task_validator(
+                caller_validator=task_validator,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                runtime_root_arg=runtime_root_arg,
+                settlement_identity=settlement_identity,
+                refresh_candidate=refresh_candidate,
+            )
 
         def writeback(
             result: dict[str, object],
@@ -401,6 +339,21 @@ def execute_turn_run_once(
             require_effect_ref(effect_ref, SettlementStepKind.DURABLE_WRITEBACK)
             if args.execute and completion_todo_id is None:
                 rebind_resumed_settlement_lease()
+            materialization_failure = (
+                materialize_replan_successor_before_refresh(
+                    payload,
+                    result,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    runtime_root_arg=runtime_root_arg,
+                    settlement_identity=settlement_identity,
+                    selected_todo=selected_todo,
+                )
+                if completion_todo_id is None
+                else None
+            )
+            if materialization_failure is not None:
+                return materialization_failure
             refresh = refresh_candidate(result, completion_todo_id=completion_todo_id,
                 completion_turn_key=completion_turn_key)
             if refresh.get("ok") and (
@@ -975,6 +928,14 @@ def execute_turn_run_once(
                 identity=settlement_identity, goal_ref=goal_ref,
                 available_capabilities=args.available_capabilities,
             ))
+        if (
+            result.get("ok") is False
+            and result.get("result_kind") == "writeback_failed"
+            and isinstance(result.get("reason"), str)
+            and result["reason"]
+            and "error" not in result
+        ):
+            result["error"] = result["reason"]
         return result
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
         from ..usage_ping import capture_failure

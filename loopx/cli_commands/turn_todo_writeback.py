@@ -1,64 +1,286 @@
-"""Native Todo completion writeback transport."""
+"""Native Todo completion, replan successor materialization, and safe refresh."""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
-from ..control_plane.todos.mutation_api import complete_goal_todo
 from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityRejection,
+    LocalCoordinationAuthorityRejection, local_authority_is_promoted,
 )
+from ..control_plane.goals.acceptance import (
+    GoalAcceptanceRejected, inspect_goal_acceptance, public_goal_acceptance, refine_goal_outcome,
+)
+from ..control_plane.quota.settlement import SettlementIdentity
+from ..control_plane.todos.mutation_api import add_goal_todo, complete_goal_todo
+from ..control_plane.turn_driver.replan_successor import replan_obligation_trigger_todos
+from ..control_plane.work_items.progress_observation import normalize_progress_observation
+from ..control_plane.work_items.progress_result import normalize_progress_identifier
+from ..control_plane.work_items.replan_settlement import project_todo_lifecycle_settlement_reentry
+from ..control_plane.work_items.semantic_replan_writeback import ReplanWritebackRejected
 
 
 def write_turn_validated_completion(
-    *,
-    registry_path: Path,
-    runtime_root_arg: str | None,
-    goal_id: str,
-    todo_id: str,
-    completion_turn_key: str,
-    evidence: str,
-    note: str,
-    agent_id: str | None,
+    *, registry_path: Path, runtime_root_arg: str | None, goal_id: str, todo_id: str,
+    completion_turn_key: str, evidence: str, note: str, agent_id: str | None,
     expected_todo_text_sha256: str | None = None,
     completion_delivery_workspace: Mapping[str, Any] | None = None,
     completion_validation_workspace_path: Path | None = None,
-    task_lease_idempotency_key: str | None = None,
-    task_lease_expected_version: int | None = None,
+    task_lease_idempotency_key: str | None = None, task_lease_expected_version: int | None = None,
 ) -> dict[str, Any]:
     """Complete one validated Todo under the effective runtime root."""
-
     try:
         return complete_goal_todo(
-            registry_path=registry_path,
-            goal_id=goal_id,
-            todo_id=todo_id,
-            role="agent",
-            completion_turn_key=completion_turn_key,
-            completion_identity_source="turn_settlement",
-            expected_todo_text_sha256=expected_todo_text_sha256,
-            require_captured_todo_text=True,
+            registry_path=registry_path, goal_id=goal_id, todo_id=todo_id, role="agent",
+            completion_turn_key=completion_turn_key, completion_identity_source="turn_settlement",
+            expected_todo_text_sha256=expected_todo_text_sha256, require_captured_todo_text=True,
             completion_delivery_workspace=completion_delivery_workspace,
             completion_validation_workspace_path=completion_validation_workspace_path,
             task_lease_idempotency_key=task_lease_idempotency_key,
             task_lease_expected_version=task_lease_expected_version,
-            evidence=evidence,
-            note=note,
-            agent_id=agent_id,
-            project=None,
-            dry_run=False,
-            runtime_root_arg=runtime_root_arg,
+            evidence=evidence, note=note, agent_id=agent_id,
+            project=None, dry_run=False, runtime_root_arg=runtime_root_arg,
         )
     except LocalCoordinationAuthorityRejection as exc:
-        # A typed owner rejection proves that this attempt did not write. Lost
-        # responses and unavailable authority still raise for receipt recovery.
-        diagnostics = dict(exc.payload)
+        return _rejection_payload(exc, completed=False)
+
+
+def _rejection_payload(exc: Exception, **extra: object) -> dict[str, Any]:
+    if isinstance(exc, LocalCoordinationAuthorityRejection):
+        diagnostics: dict[str, Any] = dict(exc.payload)
         diagnostics.setdefault("reason_code", exc.code)
         diagnostics.setdefault("reason", str(exc))
-        return {
-            **diagnostics,
-            "ok": False,
-            "appended": False,
-            "completed": False,
-        }
+        return {**diagnostics, "ok": False, "appended": False, **extra}
+    if isinstance(exc, ReplanWritebackRejected):
+        code = str((exc.semantic_delta or {}).get("reason_code") or "replan_writeback_rejected").strip()
+        return {"ok": False, "appended": False, "reason": str(exc),
+                "reason_code": code or "replan_writeback_rejected", **extra}
+    if isinstance(exc, GoalAcceptanceRejected):
+        return {"ok": False, "appended": False,
+                "reason": str(exc.payload.get("error_detail") or exc), "reason_code": exc.code, **extra}
+    return {"ok": False, "appended": False, "reason": str(exc), **extra}
+
+
+def _replan_progress_observation(result: Mapping[str, Any], *, obligation_id: str | None) -> dict[str, Any] | None:
+    if isinstance(result.get("progress_observation"), Mapping):
+        return dict(result["progress_observation"])
+    successor = result.get("replan_successor")
+    if not isinstance(successor, Mapping) or successor.get("mode") != "settle_no_followup" or not obligation_id:
+        return None
+    vision = result.get("agent_vision")
+    raw_refs = (vision.get("path_delta", {}).get("evidence_refs")
+                if isinstance(vision, Mapping) and isinstance(vision.get("path_delta"), Mapping) else None)
+    evidence_ids = [
+        ident for item in (raw_refs if isinstance(raw_refs, list) else [])
+        if isinstance(item, str) and (ident := normalize_progress_identifier(item.strip()))
+    ] or [f"replan:{obligation_id}"]
+    return normalize_progress_observation({
+        "schema_version": "typed_progress_observation_v0", "result_class": "no_followup",
+        "coverage_scope_id": f"todo-lifecycle:{obligation_id}", "evidence_ids": evidence_ids,
+    })
+
+
+def refresh_turn_candidate(
+    result: dict[str, object], *, refresh_state_fn: Callable[..., dict[str, object]],
+    split_vision_fn: Callable[[dict[str, object]], tuple[dict[str, object] | None, dict[str, object] | None]],
+    registry_path: Path, runtime_root_arg: str | None, goal_id: str, agent_id: str,
+    selected_todo: Mapping[str, Any], settlement_identity: SettlementIdentity,
+    delivery_workspace_path: Path | None, task_lease_proof: Mapping[str, Any] | None,
+    rebound_lease_active: bool, retry_failed_turn: bool, no_global_sync: bool,
+    goal_ref: Mapping[str, object] | None, completion_todo_id: str | None = None,
+    completion_turn_key: str | None = None, dry_run: bool = False,
+) -> dict[str, object]:
+    """Run refresh_state_run safely for preview or writeback settlement."""
+    result_kind = str(result.get("result_kind") or "")
+    if result_kind in {"repair_required", "replan_required"}:
+        if not str(selected_todo.get("todo_id") or "") and not settlement_identity.replan_obligation_id:
+            raise ValueError(f"{result_kind} requires one selected todo for typed writeback")
+    vision, explore_result = split_vision_fn(result)
+    recovery_turn_id = (settlement_identity.turn_instance_id
+                        if retry_failed_turn and not dry_run and completion_turn_key == settlement_identity.turn_instance_id else None)
+    refresh_lease = None if completion_todo_id is not None and (recovery_turn_id is None or rebound_lease_active) else task_lease_proof
+    kwargs: dict[str, Any] = dict(
+        registry_path=registry_path, runtime_root_override=runtime_root_arg, goal_id=goal_id,
+        project=None, state_file=None, classification=str(result["classification"]),
+        recommended_action=str(result["recommended_action"]),
+        delivery_batch_scale=str(result["delivery_batch_scale"]), delivery_outcome=str(result["delivery_outcome"]),
+        delivery_workspace_path=delivery_workspace_path, todo_id=settlement_identity.todo_id,
+        replan_obligation_id=settlement_identity.replan_obligation_id, turn_instance_id=settlement_identity.turn_instance_id,
+        agent_id=agent_id, progress_scope="goal", autonomous_replan_recorded=result_kind == "replan_required",
+        progress_observation=_replan_progress_observation(result, obligation_id=settlement_identity.replan_obligation_id),
+        agent_vision_packet=vision, explore_result=explore_result,
+        vision_unchanged_reason=str(result.get("vision_unchanged_reason") or "") or None,
+        completion_todo_id=completion_todo_id, completion_turn_key=completion_turn_key,
+        dry_run=dry_run, sync_global=not no_global_sync, goal_ref=goal_ref, task_lease_proof=refresh_lease,
+        allow_same_generation_lease_renewal=refresh_lease is not None, validation_recovery_turn_instance_id=recovery_turn_id,
+    )
+    if dry_run:
+        return refresh_state_fn(**kwargs)
+    try:
+        return refresh_state_fn(**kwargs)
+    except (ReplanWritebackRejected, LocalCoordinationAuthorityRejection) as exc:
+        return _rejection_payload(exc)
+
+
+def _outcome_contract_snapshot(
+    *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    acceptance = public_goal_acceptance(inspect_goal_acceptance(
+        registry_path=registry_path, goal_id=goal_id, runtime_root=str(runtime_root),
+        agent_id=agent_id, include_work_details=False,
+    ))
+    contract = acceptance.get("goal_acceptance_contract")
+    reqs = contract.get("outcome_requirements") if isinstance(contract, Mapping) else {}
+    reqs_map = reqs if isinstance(reqs, Mapping) else {}
+    return (str(acceptance.get("provider_revision") or ""),
+            [dict(o) for o in (reqs_map.get("outcomes") or []) if isinstance(o, Mapping)],
+            [dict(g) for g in (reqs_map.get("acceptance_gaps") or []) if isinstance(g, Mapping)])
+
+
+def _link_successor_to_outcomes(
+    *, registry_path: Path, runtime_root: Path, settlement_identity: SettlementIdentity,
+    todo_id: str, requested_outcome_id: str | None,
+) -> None:
+    if not requested_outcome_id and not local_authority_is_promoted(runtime_root=runtime_root, goal_id=settlement_identity.goal_id):
+        return
+    rev, outcomes, gaps = _outcome_contract_snapshot(
+        registry_path=registry_path, runtime_root=runtime_root,
+        goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
+    )
+    if not outcomes and not requested_outcome_id:
+        return
+    by_id = {str(o["id"]): o for o in outcomes if o.get("id")}
+    target_ids = [requested_outcome_id] if requested_outcome_id else [
+        str(g["outcome_id"]) for g in gaps
+        if g.get("kind") == "goal_outcome_uncovered" and g.get("agent_id") == settlement_identity.agent_id and g.get("outcome_id")
+    ]
+    for oid in dict.fromkeys(target_ids):
+        existing = by_id.get(oid)
+        if existing and todo_id in [str(tid) for tid in (existing.get("todo_ids") or [])]:
+            continue
+        refined = refine_goal_outcome(
+            registry_path=registry_path, goal_id=settlement_identity.goal_id,
+            refinement={"outcome_id": oid, "todo_ids": [todo_id]}, expected_provider_revision=rev,
+            operation_id=f"turn-replan-outcome-bind:{settlement_identity.effect_id}:{oid}",
+            agent_id=settlement_identity.agent_id, runtime_root=str(runtime_root), execute=True,
+        )
+        rev = str(refined.get("provider_revision") or rev)
+
+
+def _run_successor_add(
+    spec: Mapping[str, Any], *, registry_path: Path, runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity, dry_run: bool,
+) -> dict[str, Any]:
+    return add_goal_todo(
+        registry_path=registry_path, runtime_root_arg=runtime_root_arg, goal_id=settlement_identity.goal_id,
+        role="agent", claimed_by=settlement_identity.agent_id, agent_id=settlement_identity.agent_id,
+        task_class="advancement_task", status="open", text=str(spec["text"]),
+        priority=str(spec.get("priority") or "P1"), action_kind=str(spec["action_kind"]),
+        monitor_metadata={"target_key": str(spec["target_key"])}, replan_obligation_id=settlement_identity.replan_obligation_id,
+        project=None, dry_run=dry_run, operation_id=f"turn-replan-successor:{settlement_identity.effect_id}",
+    )
+
+
+def _settle_trigger_todos(
+    plan: Mapping[str, Any], *, registry_path: Path, runtime_root: Path,
+    runtime_root_arg: str | None, settlement_identity: SettlementIdentity, dry_run: bool,
+) -> list[dict[str, Any]]:
+    triggers = replan_obligation_trigger_todos(plan)
+    if not triggers:
+        return []
+    reentry = project_todo_lifecycle_settlement_reentry(
+        goal_id=settlement_identity.goal_id, runtime_root=str(runtime_root),
+        triggers=triggers, lifecycle_actor_args=[], quota_scoped_args=[],
+    )
+    return [complete_goal_todo(
+        registry_path=registry_path, runtime_root_arg=runtime_root_arg, goal_id=settlement_identity.goal_id,
+        todo_id=str(t["todo_id"]), role="agent", agent_id=settlement_identity.agent_id,
+        completion_turn_key=str(t["completion_turn_key"]), completion_identity_source="lifecycle_reentry",
+        no_followup=True, project=None, dry_run=dry_run,
+    ) for t in reentry["triggers"]]
+
+
+def materialize_replan_successor_before_refresh(
+    plan: Mapping[str, Any], result: Mapping[str, Any], *, registry_path: Path,
+    runtime_root: Path, runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity, selected_todo: Mapping[str, Any],
+) -> dict[str, object] | None:
+    """Idempotently materialize replan_successor before refresh_state_run."""
+    spec = result.get("replan_successor")
+    if not settlement_identity.replan_obligation_id or selected_todo or not isinstance(spec, Mapping):
+        return None
+    try:
+        if spec.get("mode") == "create_successor":
+            created = _run_successor_add(spec, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                                       settlement_identity=settlement_identity, dry_run=False)
+            todo_id = str(created.get("todo_id") or "")
+            if not todo_id:
+                return {"ok": False, "appended": False, "reason": "replan successor creation omitted todo_id"}
+            raw_oid = spec.get("outcome_id")
+            _link_successor_to_outcomes(
+                registry_path=registry_path, runtime_root=runtime_root, settlement_identity=settlement_identity,
+                todo_id=todo_id, requested_outcome_id=str(raw_oid) if isinstance(raw_oid, str) and raw_oid else None,
+            )
+        elif spec.get("mode") == "settle_no_followup":
+            _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
+                                  runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=False)
+        return None
+    except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
+        return _rejection_payload(exc)
+
+
+def build_replan_task_validator(
+    *, caller_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None,
+    registry_path: Path, runtime_root: Path, runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity, refresh_candidate: Callable[..., dict[str, object]],
+) -> Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]]:
+    """Compose optional caller validator with native Todo-less replan validation."""
+    def validate_replan(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
+        caller_verdict = caller_validator(plan, result) if caller_validator is not None else None
+        if caller_verdict is not None and caller_verdict.get("status") not in {"passed", "progress"}:
+            return caller_verdict
+        reflection = (dict(caller_verdict["reward_memory_reflection_validation"])
+                      if caller_verdict and isinstance(caller_verdict.get("reward_memory_reflection_validation"), Mapping) else None)
+        if result.get("result_kind") != "replan_required":
+            return {"status": "failed", "validator_kind": "callback",
+                    "summary": "autonomous replan requires result_kind replan_required", "recovery_kind": "replan_required"}
+        spec = result.get("replan_successor")
+        try:
+            if isinstance(spec, Mapping):
+                if spec.get("mode") == "create_successor":
+                    _run_successor_add(spec, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                                       settlement_identity=settlement_identity, dry_run=True)
+                    if isinstance(spec.get("outcome_id"), str) and spec["outcome_id"]:
+                        _, outcomes, _ = _outcome_contract_snapshot(
+                            registry_path=registry_path, runtime_root=runtime_root,
+                            goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
+                        )
+                        match = next((o for o in outcomes if o.get("id") == spec["outcome_id"]), None)
+                        if match is None or match.get("owner_agent_id") != settlement_identity.agent_id:
+                            raise ValueError(f"replan_successor outcome_id {spec['outcome_id']!r} is unavailable")
+                elif spec.get("mode") == "settle_no_followup":
+                    settled = _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
+                                                    runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=True)
+                    if not settled and refresh_candidate(dict(result), dry_run=True).get("ok") is not True:
+                        return {"status": "failed", "validator_kind": "callback",
+                                "summary": "independent native semantic replan no-followup preview failed",
+                                "recovery_kind": "replan_required"}
+                passed, label = True, "independent native semantic replan successor preview passed"
+            else:
+                passed = refresh_candidate(dict(result), dry_run=True).get("ok") is True
+                label = "independent native semantic replan preview " + ("passed" if passed else "failed")
+        except ReplanWritebackRejected as exc:
+            code = str((exc.semantic_delta or {}).get("reason_code") or "replan_writeback_rejected").strip()
+            return {"status": "failed", "validator_kind": "callback",
+                    "summary": f"independent native semantic replan preview rejected ({code or 'replan_writeback_rejected'})",
+                    "recovery_kind": "replan_required"}
+        except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected):
+            return {"status": "failed", "validator_kind": "callback",
+                    "summary": "independent native semantic replan preview rejected invalid candidate",
+                    "recovery_kind": "repair_required"}
+        return {"status": "passed" if passed else "failed", "validator_kind": "callback", "summary": label,
+                **({"recovery_kind": "repair_required"} if not passed else {}),
+                **({"reward_memory_reflection_validation": reflection} if passed and reflection is not None else {})}
+
+    return validate_replan
