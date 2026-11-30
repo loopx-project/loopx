@@ -238,7 +238,11 @@ __all__ = [
 
 
 def project_todo_read(params: dict[str, Any]) -> dict[str, Any]:
-    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ..effect_runtime import (
+        EffectRuntimeRejected,
+        effect_runtime_request_scope,
+        effect_runtime_result,
+    )
 
     import base64
     import hashlib
@@ -260,6 +264,7 @@ def project_todo_read(params: dict[str, Any]) -> dict[str, Any]:
     identity = None
     try:
         with ExitStack() as stack:
+            stack.enter_context(effect_runtime_request_scope())
             if len(encoded) > MAX_LOCAL_SNAPSHOT_BYTES - 4096:
                 directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="loopx-effect-todo-")))
                 protect_private_path(directory, directory=True)

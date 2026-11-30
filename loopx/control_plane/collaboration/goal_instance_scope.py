@@ -8,7 +8,11 @@ from typing import Any
 
 from ...agent_registry import registered_agent_ids_for_goal
 from ...file_lock import exclusive_cross_runtime_file_lock
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..goals.activation import goal_is_stopped
 from ..goals.source_session_registry_state import exact_goal_ref, guard_path
 from ..projects.registry_codec import (
@@ -258,21 +262,22 @@ def inspect_original_request_batch(
         "route_goal_ref": delivery["route"].get("goal_ref"),
         "initial_delivery": delivery,
     } for delivery in deliveries]
-    try:
-        result = effect_runtime_result(
-            "collaboration.goal_instance.inspect_original_requests",
-            {**scope_facts, "items": items},
-        )
-        decisions = result.get("items") if isinstance(result, dict) else None
-    except EffectRuntimeRejected as error:
-        if error.diagnostic_code != "request_too_large":
-            raise
-        # Large historical proofs that fit individually keep the ordinary wire.
-        decisions = [
-            effect_runtime_result("collaboration.goal_instance.decide", {
-                **scope_facts, **item, "operation": "original_request_inspect",
-            }) for item in items
-        ]
+    with effect_runtime_request_scope():
+        try:
+            result = effect_runtime_result(
+                "collaboration.goal_instance.inspect_original_requests",
+                {**scope_facts, "items": items},
+            )
+            decisions = result.get("items") if isinstance(result, dict) else None
+        except EffectRuntimeRejected as error:
+            if error.diagnostic_code != "request_too_large":
+                raise
+            # Large historical proofs that fit individually keep the ordinary wire.
+            decisions = [
+                effect_runtime_result("collaboration.goal_instance.decide", {
+                    **scope_facts, **item, "operation": "original_request_inspect",
+                }) for item in items
+            ]
     if not isinstance(decisions, list) or len(decisions) != len(items) or any(
         not isinstance(decision, dict) or decision.get("kind") not in {"allow", "legacy", "reject"}
         for decision in decisions

@@ -399,6 +399,8 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     @staticmethod
     def _quota_pending_flags(params: Sequence[dict[str, Any]]) -> list[bool]:
+        if not params:
+            return []
         flags: list[bool] = []
         batch: list[dict[str, Any]] = []
         size = 0
@@ -414,23 +416,24 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             flags.extend(values)
             batch.clear()
 
-        for values in params:
-            encoded = len(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            if batch and (len(batch) >= QUOTA_BACKLOG_BATCH_SIZE or size + encoded > _QUOTA_BACKLOG_BATCH_BYTES):
-                flush()
-                size = 0
-            if encoded > _QUOTA_BACKLOG_BATCH_BYTES:
-                # Preserve the original single-request transport and its byte
-                # refusal; batching must not introduce a new content limit.
-                result = effect_runtime.effect_runtime_result("collaboration.conversation.request", values)
-                pending = result.get("pending") if isinstance(result, dict) else None
-                if type(pending) is not bool:
-                    raise ValueError("pending observation result is unavailable")
-                flags.append(pending)
-                continue
-            batch.append(values)
-            size += encoded
-        flush()
+        with effect_runtime.effect_runtime_request_scope():
+            for values in params:
+                encoded = len(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                if batch and (len(batch) >= QUOTA_BACKLOG_BATCH_SIZE or size + encoded > _QUOTA_BACKLOG_BATCH_BYTES):
+                    flush()
+                    size = 0
+                if encoded > _QUOTA_BACKLOG_BATCH_BYTES:
+                    # Preserve the original single-request transport and its byte
+                    # refusal; batching must not introduce a new content limit.
+                    result = effect_runtime.effect_runtime_result("collaboration.conversation.request", values)
+                    pending = result.get("pending") if isinstance(result, dict) else None
+                    if type(pending) is not bool:
+                        raise ValueError("pending observation result is unavailable")
+                    flags.append(pending)
+                    continue
+                batch.append(values)
+                size += encoded
+            flush()
         return flags
 
     def _quota_pending_inputs(self, row: dict[str, Any]) -> dict[str, Any]:
