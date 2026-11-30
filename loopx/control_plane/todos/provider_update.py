@@ -258,6 +258,29 @@ def _raise_public_update_rejection(
         )
 
 
+def _optional_active_goal_request_fields(
+    *, require_active_goal: bool, registry_path: Path, goal_id: str,
+) -> dict[str, str]:
+    if not require_active_goal:
+        return {}
+    route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id)
+    source_registry = Path(str(route["source_registry"])).expanduser().resolve(strict=False)
+    source_doc = load_registry(source_registry)
+    goal, _, _ = resolve_goal_state(
+        registry=source_doc,
+        goal_id=goal_id,
+        project_override=None,
+        state_file_override=None,
+    )
+    if goal is None or goal_is_stopped(goal):
+        raise LocalCoordinationAuthorityRejection(
+            "Goal is stopped; cannot update Todo",
+            code="goal_stopped",
+            payload={"status": "failed", "changed": False, "reason_code": "goal_stopped"},
+        )
+    return {"active_goal_registry_path": str(source_registry)}
+
+
 def update_canonical_todo_if_promoted(
     *, registry_path: Path, runtime_root: Path, goal_id: str, todo_id: str,
     actor_agent_id: str | None, role: str | None, text: str | None,
@@ -277,26 +300,13 @@ def update_canonical_todo_if_promoted(
 ) -> dict[str, Any]:
     # The witness brackets fact projection and is rechecked by the native
     # transaction. Reviewed edits additionally bind the preview's registry hash.
-    active_goal_registry_path: str | None = None
     with authority_registry_source(registry_path, routing_registry_witness=routing_registry_witness) as registry_source:
         registered, grants = todo_lifecycle_facts(registry_path, goal_id)
-        if require_active_goal:
-            route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id)
-            source_registry = Path(str(route["source_registry"])).expanduser().resolve(strict=False)
-            source_doc = load_registry(source_registry)
-            goal, _, _ = resolve_goal_state(
-                registry=source_doc,
-                goal_id=goal_id,
-                project_override=None,
-                state_file_override=None,
-            )
-            if goal is None or goal_is_stopped(goal):
-                raise LocalCoordinationAuthorityRejection(
-                    "Goal is stopped; cannot update Todo",
-                    code="goal_stopped",
-                    payload={"status": "failed", "changed": False, "reason_code": "goal_stopped"},
-                )
-            active_goal_registry_path = str(source_registry)
+        active_goal_fields = _optional_active_goal_request_fields(
+            require_active_goal=require_active_goal,
+            registry_path=registry_path,
+            goal_id=goal_id,
+        )
     patch: dict[str, Any] = {}
     if text is not None:
         patch["text"] = normalize_new_todo(text)
@@ -348,7 +358,7 @@ def update_canonical_todo_if_promoted(
         "registry_source": registry_source,
         "expected_provider_revision": expected_provider_revision,
         "expected_registry_sha256": expected_registry_sha256,
-        **({"active_goal_registry_path": active_goal_registry_path} if active_goal_registry_path is not None else {}),
+        **active_goal_fields,
         "operation_id": (operation_id if operation_id is not None else
                          (monitor_observation.monitor_effect_id if monitor_observation else None)
                          or f"todo-update:{uuid4().hex}"),

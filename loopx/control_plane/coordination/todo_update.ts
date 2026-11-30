@@ -1,5 +1,5 @@
-import {readFile} from "node:fs/promises";
 import {withFileMutationLock} from "../effect_runtime_io.ts";
+import {isRegistryGoalActive} from "../scheduler/heartbeat_commit.ts";
 import {claimExecutionProof, maintainClaimExecution, type ClaimWorkspaceObserver} from "./claim_execution.ts";
 import {claimExecutionRecovery} from "./claim_execution_recovery.ts";
 import {canonicalTaskLease} from "./task_lease_state.ts";
@@ -130,34 +130,6 @@ function updateRequestSha(input: CoordinationTodoUpdateInput): string {
       lease_expected_version: input.lease_expected_version,
     } : {}),
   });
-}
-
-async function isGoalActiveInRegistry(registryPath: string, goalId: string): Promise<boolean> {
-  try {
-    const parsed = JSON.parse(await readFile(registryPath, "utf8")) as unknown;
-    const payload = Array.isArray(parsed) && parsed.length === 2 ? parsed[1] : parsed;
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-    const goals = (payload as JsonObject).goals;
-    if (!Array.isArray(goals)) return false;
-    const goal = goals.find(
-      (entry): entry is JsonObject =>
-        Boolean(entry && typeof entry === "object" && !Array.isArray(entry) && (entry as JsonObject).id === goalId),
-    );
-    if (!goal) return false;
-    if (goal.status === "paused" || goal.status === "stopped") return false;
-    if (goal.activation_state != null && String(goal.activation_state).trim().toLowerCase() !== "active") {
-      return false;
-    }
-    if (goal.activation != null) {
-      if (typeof goal.activation !== "object" || Array.isArray(goal.activation)) return false;
-      const state = String((goal.activation as JsonObject).state ?? "").trim().toLowerCase();
-      if (state !== "active") return false;
-    }
-    return true;
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
-    throw error;
-  }
 }
 
 function loadUpdateTarget(
@@ -380,7 +352,7 @@ export async function executeCoordinationTodoUpdate(
   if (!await authoritySourcesCurrent()) return sourceChanged();
   if (input.dry_run) {
     if (input.active_goal_registry_path !== undefined &&
-        !(await isGoalActiveInRegistry(input.active_goal_registry_path, input.goal_id))) {
+        !(await isRegistryGoalActive(input.active_goal_registry_path, input.goal_id))) {
       return rejection("goal_stopped", "Goal is stopped; cannot mutate Todo");
     }
     return {schema_version: COORDINATION_TODO_UPDATE_RESULT_SCHEMA,
@@ -410,7 +382,7 @@ export async function executeCoordinationTodoUpdate(
   const activeGoalRegistryPath = input.active_goal_registry_path;
   return await withFileMutationLock(activeGoalRegistryPath, async () => {
     if (!await authoritySourcesCurrent()) return sourceChanged();
-    if (!(await isGoalActiveInRegistry(activeGoalRegistryPath, input.goal_id))) {
+    if (!(await isRegistryGoalActive(activeGoalRegistryPath, input.goal_id))) {
       return rejection("goal_stopped", "Goal is stopped; cannot mutate Todo");
     }
     return await receipt.commit(store, commit);
