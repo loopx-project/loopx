@@ -14,6 +14,7 @@ from ..control_plane.goals.first_party_host_admission import (
 from ..control_plane.operator_provider import operator_provider_environ
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.turn_envelope import compose_turn_decision
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.runtime.status_projection_cache import (
     resolve_status_projection_cache_runtime_root,
 )
@@ -119,6 +120,9 @@ def _handle_turn_command_scoped(
             raise ValueError("a native task validator requires its original host connection")
         if native_execution_preparer is not None and native_host_runner is None:
             raise ValueError("native task preparation requires its original host connection")
+        registry_path, runtime_root_arg = resolve_goal_command_source(
+            registry_path, runtime_root_arg, args.goal_id,
+        )
         runtime_root = resolve_status_projection_cache_runtime_root(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,

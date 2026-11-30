@@ -378,23 +378,12 @@ def _record_non_guard_quota_event(
 def _quota_goal_source(
     registry_path: Path, runtime_root_arg: str | None, goal_id: str | None,
 ) -> tuple[Path, str | None]:
-    if not goal_id or runtime_root_arg:
-        return registry_path, runtime_root_arg
-    from ..agent_registry import load_goal_from_registry
-    from ..control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+    from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 
     try:
-        goal = load_goal_from_registry(registry_path, goal_id)
-        if not goal or not goal.get("source_registry"):
-            return registry_path, runtime_root_arg
-        route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise QuotaCommandValidationError(
-            "Goal source_registry is unavailable. Repair the registry route before retrying."
-        ) from exc
-    if route["routed_to_source_registry"]:
-        return Path(str(route["source_registry"])), str(route["source_runtime_root"])
-    return registry_path, runtime_root_arg
+        return resolve_goal_command_source(registry_path, runtime_root_arg, goal_id)
+    except ValueError as exc:
+        raise QuotaCommandValidationError(str(exc)) from exc
 
 
 def handle_quota_command(
