@@ -9,7 +9,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import cast
 
 from ...turn_identity import normalize_turn_instance_id
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..goals.goal_vision_state import normalize_goal_vision_state
 from ..todos.contract import (
     normalize_todo_task_domain,
@@ -304,6 +308,7 @@ def _obligation_baseline_and_window(obligation: PayloadView) -> tuple[PayloadVie
     return baseline, window
 
 
+@effect_runtime_request_scope()
 def semantic_delta_from_writeback(
     *,
     obligation: PayloadView,
