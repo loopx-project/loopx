@@ -26,6 +26,7 @@ from loopx.control_plane.coordination.runtime_shadow import (
 )
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
+from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from loopx.control_plane.turn_driver import (
     LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION,
     LoopXTurnRoute,
@@ -1887,6 +1888,55 @@ def _write_live_fixture(
         provider=provider,
     )
     return project, runtime, registry
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeypatch, provider):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    _, _, source_registry = _write_live_fixture(tmp_path, provider=provider)
+    shared_runtime = tmp_path / "shared"
+    shared_runtime.mkdir()
+    shared_registry = shared_runtime / "registry.global.json"
+    goal_id = "loopx-turn-fixture"
+    source = json.loads(source_registry.read_text())
+    linked = {
+        **source,
+        "registry_role": "global-local",
+        "common_runtime_root": str(shared_runtime),
+        "goals": [{**source["goals"][0], "source_registry": str(source_registry)}],
+    }
+    shared_registry.write_text(json.dumps(linked))
+    binding = ("--goal-id", goal_id, "--agent-id", "codex-fixture",
+               "--turn-instance-id", "linked-source-admission")
+    guard = ("quota", "should-run", *binding, "--codex-app", "--context-delivery", "off")
+
+    code, admitted = run_json_cli_result(*guard, registry_path=shared_registry)
+    assert code == 0 and admitted["should_run"], admitted
+    assert admitted["selected_todo"]["todo_id"] == "todo_fixture0001"
+    assert admitted["heartbeat_receipt"]["status"] == "committed"
+    receipt = ("quota", "receipt", *binding)
+    source_code, original = run_json_cli_result(*receipt, registry_path=source_registry)
+    linked_code, readback = run_json_cli_result(*receipt, registry_path=shared_registry)
+    assert source_code == linked_code == 0
+    assert readback == original and original["heartbeat_receipt"] == admitted["heartbeat_receipt"]
+    replay_code, replay = run_json_cli_result(*guard, registry_path=source_registry)
+    assert replay_code == 0 and replay["heartbeat_receipt"]["status"] == "replayed", replay
+
+    override_code, overridden = run_json_cli_result(
+        *receipt, registry_path=shared_registry, runtime_root=shared_runtime,
+    )
+    assert override_code == 0 and overridden["heartbeat_receipt"] is None
+    assert not (shared_runtime / "goals" / goal_id).exists()
+
+    linked["goals"][0]["source_registry"] = str(tmp_path / "missing-registry.json")
+    shared_registry.write_text(json.dumps(linked))
+    missing_code, missing = run_json_cli_result(*guard, registry_path=shared_registry)
+    assert missing_code == 1 and not missing["should_run"] and "source_registry" in missing["reason"], missing
+    missing_code, missing = run_json_cli_result(*receipt, registry_path=shared_registry)
+    assert missing_code == 1 and missing["schema_version"] == original["schema_version"]
+    assert "source_registry" in missing["error"], missing
+    assert not (shared_runtime / "goals" / goal_id).exists()
 
 
 def test_quota_cli_projects_outer_controller_without_codex_app_action(

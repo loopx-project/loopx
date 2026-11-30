@@ -375,6 +375,28 @@ def _record_non_guard_quota_event(
         )
 
 
+def _quota_goal_source(
+    registry_path: Path, runtime_root_arg: str | None, goal_id: str | None,
+) -> tuple[Path, str | None]:
+    if not goal_id or runtime_root_arg:
+        return registry_path, runtime_root_arg
+    from ..agent_registry import load_goal_from_registry
+    from ..control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+
+    try:
+        goal = load_goal_from_registry(registry_path, goal_id)
+        if not goal or not goal.get("source_registry"):
+            return registry_path, runtime_root_arg
+        route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise QuotaCommandValidationError(
+            "Goal source_registry is unavailable. Repair the registry route before retrying."
+        ) from exc
+    if route["routed_to_source_registry"]:
+        return Path(str(route["source_registry"])), str(route["source_runtime_root"])
+    return registry_path, runtime_root_arg
+
+
 def handle_quota_command(
     args: argparse.Namespace,
     *,
@@ -386,14 +408,21 @@ def handle_quota_command(
     retained_action_selection_todo_id: str | None = None,
 ) -> int:
     if args.quota_command == "receipt":
-        from .quota_receipt import read_quota_receipt, render_quota_receipt
+        from .quota_receipt import QUOTA_RECEIPT_READBACK_SCHEMA, read_quota_receipt, render_quota_receipt
 
-        payload = read_quota_receipt(
-            args,
-            registry_path=registry_path,
-            runtime_root_arg=runtime_root_arg,
-            goal_ref_resolver=lambda: _quota_goal_ref(args, registry_path=registry_path),
-        )
+        try:
+            registry_path, runtime_root_arg = _quota_goal_source(
+                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+            )
+        except QuotaCommandValidationError as exc:
+            payload = {"ok": False, "schema_version": QUOTA_RECEIPT_READBACK_SCHEMA, "error": str(exc)}
+        else:
+            payload = read_quota_receipt(
+                args,
+                registry_path=registry_path,
+                runtime_root_arg=runtime_root_arg,
+                goal_ref_resolver=lambda: _quota_goal_ref(args, registry_path=registry_path),
+            )
         print_payload(payload, args.format, render_quota_receipt)
         return 0 if payload["ok"] else 1
     native_result = handle_native_context_command(
@@ -404,6 +433,16 @@ def handle_quota_command(
     )
     if native_result is not None:
         return native_result
+    try:
+        registry_path, runtime_root_arg = _quota_goal_source(
+            registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+        )
+    except QuotaCommandValidationError as exc:
+        blocked = _export("quota_validation_failure_payload")(
+            args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+        )
+        print_payload(blocked, args.format, _quota_renderer(args, failure=True))
+        return 1
     limit = getattr(args, "max_page_output_bytes", None)
 
     def execute() -> int:
