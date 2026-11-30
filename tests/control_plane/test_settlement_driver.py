@@ -305,3 +305,64 @@ def test_decode_settlement_result_rejects_invalid_union_states(
 ) -> None:
     with pytest.raises(RuntimeError, match=message):
         decode_settlement_result(payload)
+
+
+def test_turn_driver_settlement_shares_one_effect_runtime_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    assert effect_runtime.effect_runtime_result("runtime.ping", {})["ready"] is True
+
+    real_fp = effect_runtime._runtime_fingerprint
+    real_req_fp = effect_runtime._runtime_fingerprint_for_request
+    counts = {"fp": 0, "rpc": 0}
+
+    def spy_fp() -> str:
+        counts["fp"] += 1
+        return real_fp()
+
+    def spy_req_fp() -> str:
+        counts["rpc"] += 1
+        return real_req_fp()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fp)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", spy_req_fp)
+
+    result = execute_turn_driver_settlement(
+        TRANSACTION,
+        transaction_phases=PHASES,
+        completed_phases=PHASES[:3],
+        writeback_payload=None,
+        quota_spend_payload=None,
+        writeback=lambda: {"ok": True, "appended": True},
+        spend=lambda: {"ok": True, "appended": True},
+        checkpoint=lambda _step, _payload, _phases: None,
+        prepare=lambda _step, _effect_ref: None,
+    )
+    assert result.failure is None
+    assert counts["rpc"] >= 5
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    counts["fp"] = 0
+    counts["rpc"] = 0
+
+    def failing_writeback() -> dict[str, object]:
+        raise RuntimeError("injected writeback failure")
+
+    with pytest.raises(RuntimeError, match="injected writeback failure"):
+        execute_turn_driver_settlement(
+            TRANSACTION,
+            transaction_phases=PHASES,
+            completed_phases=PHASES[:3],
+            writeback_payload=None,
+            quota_spend_payload=None,
+            writeback=failing_writeback,
+            spend=lambda: {"ok": True, "appended": True},
+            checkpoint=lambda _step, _payload, _phases: None,
+            prepare=lambda _step, _effect_ref: None,
+        )
+    assert counts["rpc"] >= 1
+    assert counts["fp"] == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
