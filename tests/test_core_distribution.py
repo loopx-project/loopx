@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -298,6 +299,28 @@ def _resume_without_adapter(arguments, turn_key, *, needs_validator):
         argument for index, argument in enumerate(arguments)
         if argument not in omit and (index == 0 or arguments[index - 1] not in omit)
     ] + ["--resume-turn-key", turn_key]
+
+
+def test_installed_core_preserves_published_console_scripts(core_python, tmp_path, without_node):
+    published = tomllib.loads((REPOSITORY / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
+    probe = """import json
+from importlib.metadata import distribution
+print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core").entry_points
+                  if entry.group == "console_scripts"}))
+"""
+    environment = _environment(core_python, without_node)
+    scripts = subprocess.run([core_python, "-I", "-c", probe], cwd=tmp_path, env=environment,
+                             capture_output=True, text=True, check=True, timeout=30)
+    assert json.loads(scripts.stdout) == published
+
+    for command in published:
+        launcher = Path(core_python).with_name(f"{command}.exe" if os.name == "nt" else command)
+        arguments = ["--doctor"] if command == "loopx-lark-provider" else ["--help"]
+        result = subprocess.run([launcher, *arguments], cwd=tmp_path, env=environment,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (command, result.stdout, result.stderr)
+        if arguments == ["--help"]:
+            assert "usage:" in result.stdout.lower(), (command, result.stdout)
 
 
 def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp_path):
