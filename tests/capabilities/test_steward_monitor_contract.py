@@ -380,6 +380,37 @@ def test_steward_retry_cooldowns_use_the_retained_completion_instant(
     assert StewardTurnHost.monitor_restart_request({**monitor, "error_code": "unrelated"}, now=monitor_due) is None
 
 
+def test_steward_retry_requires_complete_effect_evidence_for_a_versioned_turn(tmp_path: Path) -> None:
+    store = ChatSessionStore(tmp_path / "chat")
+    proto_store = cast(StewardSessionStoreProtocol, _CountingTurnLookupStore(store))
+    session = store.create_session(
+        goal_id="loopx-manager", agent_id="steward", adapter_kind="codex", upstream_thread_id="fixture",
+    )
+    sid = str(session["session_id"])
+    actor = {"goal_id": "steward-goal", "agent_id": "steward", "session_id": sid}
+    todo = {"todo_id": "adv-1", "updated_at": "2000-01-01T00:01:00Z"}
+    token = advancement_turn_id(todo)
+    turn, _ = store.create_turn(sid, client_turn_id=native_steward_client_id(actor, token), message="follow up")
+    completed_at = "2000-01-01T00:00:00Z"
+    now = datetime(2000, 1, 1, 0, 2, tzinfo=timezone.utc).timestamp()
+    failure = {
+        "schema_version": "loopx_turn_execution_v0", "ok": False, "status": "failed",
+        "result_kind": "host_failure", "receipt": {"commit_eligibility": {"writeback": False}},
+    }
+    complete = {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}
+
+    def decision(effects: dict[str, object]) -> str | None:
+        store.update_turn(sid, str(turn["turn_id"]), status="completed", completed_at=completed_at,
+                          response={"native_loopx": {**failure, "effects": effects}})
+        return resolve_advancement_turn_id(proto_store, actor, todo, now=now)
+
+    assert decision(complete) == token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    for field in ("state_written", "quota_spent", "scheduler_acknowledged"):
+        assert decision({key: value for key, value in complete.items() if key != field}) is None, field
+        assert decision({**complete, field: None}) is None, field
+        assert decision({**complete, field: True}) is None, field
+
+
 def test_both_retry_cooldowns_preserve_far_future_microseconds(monkeypatch: pytest.MonkeyPatch) -> None:
     from math import inf, nextafter
     import time
