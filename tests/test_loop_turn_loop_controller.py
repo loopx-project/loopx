@@ -1484,3 +1484,43 @@ def test_request_receipt_keeps_its_exact_subject_without_granting_todo_lineage()
         todo_id="todo-existing", turn_instance_id="request-turn")
     with pytest.raises(ValueError, match="original request identity"):
         ValidatedTurnReceipt.from_execution(execution, request_identity=todo_identity)
+
+
+def test_decide_loop_disposition_shares_single_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.turn_driver import loop_controller
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    orig_controller = loop_controller._controller_result
+
+    def spy_controller(operation: str, **facts: object) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_controller(operation, **facts)
+
+    monkeypatch.setattr(loop_controller, "_controller_result", spy_controller)
+
+    budget = BoundedTurnBudget(
+        lineage={"goal_id": "g1", "agent_id": "a1", "todo_id": "t1"},
+        max_turns=3,
+        completed_turns=0,
+    )
+    orig_to_mapping = BoundedTurnBudget.to_mapping
+
+    def spy_budget(self: BoundedTurnBudget) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_to_mapping(self)
+
+    monkeypatch.setattr(BoundedTurnBudget, "to_mapping", spy_budget)
+
+    payload = decide_loop_disposition(
+        turn_receipt=None,
+        quota_decision=_envelope(should_run=True),
+        bounded_turn_budget=budget,
+    )
+    assert payload["disposition"] == "run_now"
+    assert len(revisions) == 2
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

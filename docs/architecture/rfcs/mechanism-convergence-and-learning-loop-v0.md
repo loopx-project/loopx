@@ -241,7 +241,47 @@ App and Lark use the existing Core receipt validator before returning a native r
 
 Qualify implementation through isolated File/SQLite real entrypoints, retaining original required qualification for other affected backends. Product readback covers current basis, prior expectations, negative feedback, next work and unknowns through App/CLI and affected Lark. Semantic tests do not establish benefit.
 
-Effect evaluation reuses the [existing pilot and decision-episode acceptance](long-horizon-harness-benchmark-research-program-v0.md#action-value-episode), freezing task/model, budget/start state, visible information, horizon, arms and analysis. Change execution topology, feedback guidance or learned policy separately, retaining strong continuing controls, failures and complete costs. Distinguish forecast calibration, same-checkpoint continuation contrasts and frozen-policy new-task gains. Single successes, token reduction or receipt growth establish none of these. This RFC runs no such experiments.
+Effect evaluation reuses the [existing pilot and decision-episode acceptance](long-horizon-harness-benchmark-research-program-v0.md#action-value-episode), freezing task/model, budget/start state, visible information, horizon, arms and analysis. Change execution topology, feedback guidance or learned policy separately, retaining strong continuing controls, failures and complete costs. Distinguish forecast calibration, same-checkpoint continuation contrasts and frozen-policy new-task gains. Single successes, token reduction or receipt growth establish none of these. The from-start evidence below covers the selected local engineering tasks.
+
+### Local matched acceptance for engineering workflows
+
+Use the native Codex CLI through the existing LoopX Turn entry point and an
+isolated local backend. Compare the current method policy with the same entry
+point plus budgeted method planning. Both arms start from identical frozen
+inputs. Pin the product and Host revisions, model, reasoning effort, visible
+evidence, tool scope, validator, and full resource ceiling before starting.
+Keep execution topology and memory settings fixed. Use the existing pilot's
+from-start comparison and report it with that scope. A checkpoint comparison
+also needs independent proof that both arms restore the same research state.
+
+Use one paired case to qualify the runner and independent evaluator. Preselect
+two cases each for receipt recovery, bounded readback, and task continuation
+before the outcome comparison. Freeze the permitted Turns and time for every
+pair, including planning and evaluation. Capture the forecast before action
+and record the method actually used, independent outcome, and response to new
+evidence. Include model usage, elapsed time, validation work, and human effort
+in costs. Retain failed and incomplete arms with their observed costs and
+unknown results. Evaluate forecast calibration on prespecified held-out
+episodes and measure transfer separately after freezing the policy.
+
+**Local comparison checkpoint (2026-11-30).** On the source tree subsequently
+merged in [#9631](https://github.com/loopx-project/loopx/pull/9631), six from-start
+pairs used isolated SQLite, the same native Codex CLI profile and one 180-second
+Host Turn per arm. Both methods passed 115/115 independent artifact checks. The
+current-method arm committed five of six Turns. One Host result lacked the
+required `next_action` field. The budgeted-planning arm committed all six. Observed
+execution and validation took about 510 and 651 seconds respectively, with about
+26 seconds of shared setup. Planning also used more uncached input and output
+tokens. Billing and shared human effort remain unmeasured.
+
+With the same frozen policy, the two held-out pairs scored 26/26 and 46/48 in
+both arms. All four Turns committed through their visible task validator. The
+second task failed the separate held-out acceptance in both arms. This readback
+uses the repeat after machine sleep interrupted the first run. Three of its
+four prior forecasts were usable. One forecast gave 90% probability to an
+all-pass result that did not occur. The two completed outcomes with recorded
+duration forecasts took 159–234 seconds less than predicted. These observations
+leave calibration stability, transfer improvement and policy benefit open.
 
 ## 10. Success criteria
 

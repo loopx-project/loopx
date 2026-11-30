@@ -1,9 +1,12 @@
 """End-to-end File + SQLite verification for scoped outcomes & lean settlement plans."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -11,13 +14,60 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority
+from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from loopx.configure_goal import configure_goal
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 from loopx.control_plane.todos.machine_section_projection import render_canonical_todo_sections
 from loopx.control_plane.turn_driver.codex_context import codex_context_hook
 from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite/Effect runtime across this module and tear it down cleanly."""
+    runtime_tmp = tmp_path_factory.mktemp("scoped-turn-envelope-cli-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(runtime_tmp, mp)
+    try:
+        yield
+    finally:
+        captured = capture_disposable_effect_runtimes(runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(runtime_tmp, captured)
+
+
+def _run_cli_inprocess(
+    argv: list[str],
+    *,
+    cwd: Path,
+    check: bool = True,
+) -> tuple[int, dict]:
+    from loopx.cli import main as cli_main
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(cwd)
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            try:
+                rc = cli_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                rc = code if isinstance(code, int) else (0 if code is None else 1)
+    finally:
+        os.chdir(previous_cwd)
+    stdout = out_buf.getvalue()
+    stderr = err_buf.getvalue()
+    data = json.loads(stdout) if stdout.strip() else {"raw": stderr}
+    if check:
+        assert rc == 0, (stdout, stderr)
+    return rc, data
 
 
 def _seed_mature_goal(
@@ -181,16 +231,19 @@ if (res.status !== 'applied') throw new Error(JSON.stringify(res));
     )
 
     def cli(*args: str, check: bool = True) -> tuple[int, dict]:
-        proc = subprocess.run(
-            [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args],
+        return _run_cli_inprocess(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                *args,
+            ],
             cwd=project,
-            capture_output=True,
-            text=True,
+            check=check,
         )
-        data = json.loads(proc.stdout) if proc.stdout.strip() else {"raw": proc.stderr}
-        if check:
-            assert proc.returncode == 0, (proc.stdout, proc.stderr)
-        return proc.returncode, data
 
     return {"project": project, "runtime": runtime, "registry": registry, "goal_id": goal_id, "agent_id": agent_id, "cli": cli}
 

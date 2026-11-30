@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..todos.completion_validation import (
     _resolve_completion_validation_workspace,
     run_declared_completion_validation_effect,
@@ -170,26 +170,27 @@ def run_goal_acceptance_effects(
 ) -> list[Payload]:
     """Execute a finite plan supplied by the typed authority, never by CLI JSON."""
     results: list[Payload] = []
-    for effect in effects:
-        criterion_id = effect.get("criterion_id")
-        if not isinstance(criterion_id, str) or not criterion_id:
-            raise ValueError("Goal acceptance effect requires a criterion identity")
-        receipt = run_goal_acceptance_validation_effect(
-            effect=effect,
-            registry_path=registry_path,
-            goal_id=goal_id,
-            delivery_workspace=delivery_workspace,
-            validation_workspace_path=validation_workspace_path,
-        )
-        exit_code = receipt["exit_code"]
-        row: Payload = {
-            "criterion_id": criterion_id,
-            "passed": receipt["passed"],
-            "exit_code": exit_code if isinstance(exit_code, int) and 0 <= exit_code <= 255 else None,
-        }
-        if "oracle_evidence" in receipt:
-            row["oracle_evidence"] = receipt["oracle_evidence"]
-        results.append(row)
+    with effect_runtime_request_scope():
+        for effect in effects:
+            criterion_id = effect.get("criterion_id")
+            if not isinstance(criterion_id, str) or not criterion_id:
+                raise ValueError("Goal acceptance effect requires a criterion identity")
+            receipt = run_goal_acceptance_validation_effect(
+                effect=effect,
+                registry_path=registry_path,
+                goal_id=goal_id,
+                delivery_workspace=delivery_workspace,
+                validation_workspace_path=validation_workspace_path,
+            )
+            exit_code = receipt["exit_code"]
+            row: Payload = {
+                "criterion_id": criterion_id,
+                "passed": receipt["passed"],
+                "exit_code": exit_code if isinstance(exit_code, int) and 0 <= exit_code <= 255 else None,
+            }
+            if "oracle_evidence" in receipt:
+                row["oracle_evidence"] = receipt["oracle_evidence"]
+            results.append(row)
     return results
 
 

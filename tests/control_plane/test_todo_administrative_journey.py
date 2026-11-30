@@ -1,6 +1,8 @@
 """Ordinary task intent uses the real canonical CLI and Chat action owner."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import subprocess
 import sys
@@ -8,15 +10,18 @@ import sys
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from loopx.cli import main as cli_main
 from loopx.chat_action_store import ChatActionStore
 from loopx.chat_actions import ChatActionService
+from loopx.control_plane import effect_runtime
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos.mutation_api import add_goal_todo
 
 
 @pytest.fixture(params=["file", "sqlite"])
 def journey(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if request.param == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = promoted_create_fixture(
         tmp_path, provider=request.param, handoff_mode="hard_lease", registered_agents=["agent-a", "agent-b"])
     task = add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent",
@@ -25,14 +30,35 @@ def journey(tmp_path, monkeypatch, request):
     todo_id = task["todo_id"]
 
     def cli(*args, ok=True):
-        child = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "--runtime-root", str(runtime), *args,
-            "--goal-id", "goal-a", "--todo-id", todo_id], capture_output=True, text=True, timeout=60)
-        payload = json.loads(child.stdout)
-        assert (child.returncode == 0) is ok, (payload, child.stderr)
+        argv = [
+            "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
+            *(str(arg) for arg in args), "--goal-id", "goal-a", "--todo-id", todo_id,
+        ]
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                code = cli_main(argv)
+            except SystemExit as exc:
+                if exc.code is None:
+                    code = 0
+                elif isinstance(exc.code, int):
+                    code = exc.code
+                else:
+                    stderr_buf.write(str(exc.code))
+                    code = 1
+        payload = json.loads(stdout_buf.getvalue())
+        assert (code == 0) is ok, (payload, stderr_buf.getvalue())
         return payload
 
-    return cli, todo_id, registry, runtime
+    try:
+        yield cli, todo_id, registry, runtime
+    finally:
+        if request.param == "sqlite":
+            scoped_dir = effect_runtime._runtime_dir()
+            if any(scoped_dir.glob("runtime-*.json")):
+                effect_runtime.restart_effect_runtime(wait_for_exit=True)
+            effect_runtime.close_stale_cleanup_sweeps(runtime_dir=scoped_dir)
 
 
 def test_cli_copy_pause_resume_defer_without_lease_bookkeeping(journey):
