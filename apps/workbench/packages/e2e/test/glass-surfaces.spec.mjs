@@ -149,19 +149,18 @@ test('focusing the composer keeps its glass edge, and floating buttons share the
   }
 });
 
-test('the phone edges wash only where text scrolls out, and the read-only handover note is a small glass chip', { timeout: 90000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'loochat-glass-chain-'));
-  const daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: ['first', 'next'].map((id, i) => ({ id, adapter: 'claude', label: `Agent ${i + 1}`, command: ['fake-claude'], env: { CLAUDE_CONFIG_DIR: join(dir, id), FAKE_SESSION_ROOT: join(dir, id) } })) }) });
+test('the phone edges wash only where text scrolls out inside a thread', { timeout: 90000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-glass-thread-'));
+  const daemon = await startDaemon({ LOOCHAT_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'first', adapter: 'claude', label: 'Agent 1', command: ['fake-claude'], env: { CLAUDE_CONFIG_DIR: join(dir, 'first'), FAKE_SESSION_ROOT: join(dir, 'first') } }] }) });
   const browser = await launchBrowser();
   try {
     const post = async (path, body) => { const response = await api(daemon, path, { method: 'POST', body: JSON.stringify(body) }); if (!response.ok) assert.fail(await response.text()); return response.json(); };
-    const source = await post('/api/threads', { agent: 'first', cwd: daemon.workdir, title: '玻璃边缘交接' });
+    const source = await post('/api/threads', { agent: 'first', cwd: daemon.workdir, title: '玻璃边缘会话' });
     await post(`/api/threads/${source.id}/turns`, { text: '先说一句' });
     for (let attempt = 0; ; attempt++) {
       if ((await (await api(daemon, `/api/threads/${source.id}`)).json()).status === 'idle') break;
       assert.ok(attempt < 100, 'the fixture answer finishes'); await new Promise(resolve => setTimeout(resolve, 100));
     }
-    await post(`/api/threads/${source.id}/handover-thread`, { agent: 'next', mode: 'continue' });
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const page = await context.newPage(); page.setDefaultTimeout(10000);
     const cdp = await context.newCDPSession(page);
@@ -169,7 +168,7 @@ test('the phone edges wash only where text scrolls out, and the read-only handov
     await openUi(page, daemon);
     await page.addStyleTag({ content: '*,*::before,*::after{transition:none!important;animation:none!important}' });
     await page.getByRole('button', { name: '打开对话列表', exact: true }).click();
-    await page.locator('.handover-group > .thread-row .thread-item').click();
+    await page.locator('.sidebar .thread-item', { hasText: '玻璃边缘会话' }).click();
     await page.locator('.composer-box').waitFor();
     const edges = () => page.evaluate(() => {
       const px = value => Number.parseFloat(value);
@@ -188,28 +187,6 @@ test('the phone edges wash only where text scrolls out, and the read-only handov
     assert.ok(!/rgba\(0, 0, 0, 0\.\d*[1-9]/.test(plain.washTint), 'the bottom wash is the page colour, not a grey scrim');
     assert.notEqual(plain.blurFilter, 'none', 'the fade above the composer is blurred');
     assert.ok(Math.abs(plain.barWashHeight - (plain.bar + 30)) <= 1, 'the top wash eases out 30px below the bar');
-    // Open the earlier segment: its note joins the slot, but the wash still follows the composer alone.
-    await page.getByLabel('这个对话的更多操作').click();
-    await page.getByRole('menuitem', { name: '分叉与交接' }).click();
-    await page.getByRole('menuitem', { name: '交接记录', exact: true }).click();
-    await page.getByRole('dialog', { name: '交接记录', exact: true }).waitFor();
-    await page.getByRole('menuitem').filter({ hasText: '原始会话' }).click();
-    await page.locator('.handover-readonly').waitFor();
-    const note = await page.locator('.handover-readonly').evaluate(el => {
-      const box = el.getBoundingClientRect(), style = getComputedStyle(el), composer = document.querySelector('.composer-slot > .composer').getBoundingClientRect();
-      return { width: box.width, height: box.height, bottom: box.bottom, gap: composer.top - box.bottom, filter: style.backdropFilter, z: style.zIndex, radius: style.borderTopLeftRadius };
-    });
-    assert.notEqual(note.filter, 'none', 'the note is a glass chip, not bare text over the thread');
-    assert.equal(note.z, '1', 'the chip sits above the wash like the rest of the slot, and the box keeps its menus on top of it');
-    assert.ok(note.height < 90 && note.gap >= 4 && note.gap <= 16, 'a small chip just above the box, not a block');
-    assert.ok(note.width <= 390 - 32, 'the chip stays inside the page margins');
-    const withNote = await edges();
-    assert.ok(withNote.slot > withNote.composer + 60, 'the slot now holds the note as well as the box');
-    assert.ok(Math.abs(withNote.washHeight - (withNote.composer + 40)) <= 1, 'the wash does not grow with the note stacked above the box');
-    mkdirSync('/tmp/loochat-glass-surfaces', { recursive: true });
-    await page.screenshot({ path: '/tmp/loochat-glass-surfaces/handover-phone.png' });
-    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
-    assert.equal(await page.locator('.handover-readonly').evaluate(el => getComputedStyle(el).backdropFilter), 'none', 'reduced transparency draws the chip solid');
     await context.close();
   } finally { await browser.close(); await daemon.stop(); }
 });
