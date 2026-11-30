@@ -3,6 +3,7 @@
 const repository = "https://github.com/loopx-project/loopx";
 const api = "https://api.github.com/repos/loopx-project/loopx/releases";
 const manifestName = "DESKTOP-SHA256SUMS";
+const pageSize = 100;
 type Asset = { name: string; url: string; digest: string };
 type Candidate = { version: string; parts: number[]; assets: Asset[]; manifest: Asset };
 export type DesktopDownload = { version: string; url: string };
@@ -38,13 +39,14 @@ function candidates(releases: unknown): Candidate[] {
       assets.push({ name, url, digest: asset.digest.slice(7) });
     }
     return [{ version, parts, assets: assets.slice(0, -1), manifest: assets.at(-1)! }];
-  }).sort((a, b) => b.parts[0] - a.parts[0] || b.parts[1] - a.parts[1] || b.parts[2] - a.parts[2]);
+  });
 }
 
-export async function resolveDesktopDownload(
-  releases: unknown, readManifest: (url: string) => Promise<string>,
+async function verifyDesktopCandidates(
+  inventory: Candidate[], readManifest: (url: string) => Promise<string>,
 ): Promise<DesktopDownload> {
-  for (const candidate of candidates(releases)) {
+  inventory.sort((a, b) => b.parts[0] - a.parts[0] || b.parts[1] - a.parts[1] || b.parts[2] - a.parts[2]);
+  for (const candidate of inventory) {
     const body = await readManifest(candidate.manifest.url);
     const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body)))]
       .map(byte => byte.toString(16).padStart(2, "0")).join("");
@@ -57,15 +59,26 @@ export async function resolveDesktopDownload(
   throw new Error("No complete stable desktop release is available; preserve the deployed site and retry publication.");
 }
 
+export async function resolveDesktopDownload(
+  releases: unknown, readManifest: (url: string) => Promise<string>,
+): Promise<DesktopDownload> {
+  return verifyDesktopCandidates(candidates(releases), readManifest);
+}
+
 export async function fetchLatestDesktopDownload(
   { token, request = fetch }: { token?: string; request?: typeof fetch } = {},
 ): Promise<DesktopDownload> {
-  const releases: unknown[] = [];
+  const inventory: Candidate[] = [];
   const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
   if (token) headers.Authorization = `Bearer ${token}`;
-  for (let page = 1; page <= 10; page++) {
-    const response = await request(`${api}?per_page=100&page=${page}`,
-      { headers, signal: AbortSignal.timeout(15_000) }).catch(cause => {
+  // Bound inventory time independently of the growing release history.
+  const inventoryDeadline = AbortSignal.timeout(150_000);
+  let needsEmptyPage = false;
+  for (let page = 1; ; page++) {
+    if (inventoryDeadline.aborted) throw new Error("GitHub release inventory timed out; retry the site build.");
+    const signal = AbortSignal.any([inventoryDeadline, AbortSignal.timeout(15_000)]);
+    const response = await request(`${api}?per_page=${pageSize}&page=${page}`,
+      { headers, signal }).catch(cause => {
         throw new Error("GitHub release inventory request failed; retry the site build.", { cause });
       });
     if (!response.ok) throw new Error(`GitHub release inventory failed (HTTP ${response.status}); retry the site build.`);
@@ -73,19 +86,24 @@ export async function fetchLatestDesktopDownload(
       throw new Error("GitHub release inventory could not be read as JSON; retry the site build.", { cause });
     });
     if (!Array.isArray(rows)) throw new Error("GitHub release inventory must be an array.");
-    releases.push(...rows);
-    if (rows.length < 100) {
-      return resolveDesktopDownload(releases, async url => {
-        // Never forward the API token to GitHub asset redirects or visitor browsers.
-        const manifest = await request(url, { signal: AbortSignal.timeout(15_000) }).catch(cause => {
-          throw new Error("Desktop manifest request failed; retry the site build.", { cause });
-        });
-        if (!manifest.ok) throw new Error(`Desktop manifest download failed (HTTP ${manifest.status}); retry the site build.`);
-        return manifest.text().catch(cause => {
-          throw new Error("Desktop manifest body could not be read; retry the site build.", { cause });
-        });
-      });
+    if (needsEmptyPage && rows.length > 0) {
+      throw new Error("GitHub release inventory is incomplete; retry the site build.");
     }
+    inventory.push(...candidates(rows));
+    // Use pagination metadata without forwarding credentials to a Link URL.
+    if (/;\s*rel="next"/i.test(response.headers.get("link") ?? "")) continue;
+    if (rows.length < pageSize) break;
+    // A full page without a next link still needs an empty tail to prove completeness.
+    needsEmptyPage = true;
   }
-  throw new Error("Release inventory exceeds 1,000 entries; increase the reviewed search bound before publishing.");
+  return verifyDesktopCandidates(inventory, async url => {
+    // Never forward the API token to GitHub asset redirects or visitor browsers.
+    const manifest = await request(url, { signal: AbortSignal.timeout(15_000) }).catch(cause => {
+      throw new Error("Desktop manifest request failed; retry the site build.", { cause });
+    });
+    if (!manifest.ok) throw new Error(`Desktop manifest download failed (HTTP ${manifest.status}); retry the site build.`);
+    return manifest.text().catch(cause => {
+      throw new Error("Desktop manifest body could not be read; retry the site build.", { cause });
+    });
+  });
 }

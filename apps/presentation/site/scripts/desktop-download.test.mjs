@@ -58,20 +58,40 @@ test("foreign URL, absent digest, duplicate asset and checksum mismatch are unav
   }
 });
 
-test("inventory is paginated; API credentials never reach manifest redirects", async () => {
+test("inventory selects across more than 1,000 entries without forwarding API credentials to the manifest", async () => {
   const requests = [];
   const request = async (url, options) => {
     requests.push({ url, options });
     if (url.includes("api.github.com")) {
       assert.equal(options.headers.Authorization, "Bearer synthetic-token");
-      return Response.json(url.endsWith("page=1")
-        ? Array.from({ length: 100 }, () => ({ tag_name: "plugin-v100.0.0" })) : [newest.release]);
+      const page = Number(new URL(url).searchParams.get("page"));
+      if (page === 11) return Response.json([newest.release]);
+      assert.ok(page >= 1 && page <= 10);
+      const rows = Array.from({ length: 100 }, (_, index) => ({ tag_name: `plugin-v100.${page}.${index}` }));
+      if (page === 1) rows[0] = older.release;
+      return Response.json(rows, {
+        headers: { Link: `<https://api.github.com/repositories/1/releases?per_page=100&page=${page + 1}>; rel="next"` },
+      });
     }
+    assert.equal(url, `${origin}/v1.4.0/DESKTOP-SHA256SUMS`);
     assert.equal(options.headers, undefined);
     return new Response(newest.body);
   };
   assert.equal((await fetchLatestDesktopDownload({ token: "synthetic-token", request })).version, "1.4.0");
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 12);
+});
+
+test("a full final page is confirmed by an empty page", async () => {
+  let pages = 0;
+  const request = async url => {
+    if (!url.includes("api.github.com")) return new Response(newest.body);
+    pages += 1;
+    return Response.json(pages === 1 ? [
+      newest.release, ...Array.from({ length: 99 }, (_, index) => ({ tag_name: `plugin-v100.0.${index}` })),
+    ] : []);
+  };
+  assert.equal((await fetchLatestDesktopDownload({ request })).version, "1.4.0");
+  assert.equal(pages, 2);
 });
 
 test("API failure, missing complete release and inaccessible manifest fail publication", async () => {
@@ -88,7 +108,7 @@ test("API failure, missing complete release and inaccessible manifest fail publi
 
 test("truncated inventory cannot claim latest release", async () => {
   await assert.rejects(fetchLatestDesktopDownload({ request: async () => Response.json(
-    Array.from({ length: 100 }, () => newest.release)) }), /exceeds 1,000/);
+    Array.from({ length: 100 }, () => newest.release)) }), /inventory is incomplete/);
 });
 
 test("only successful trusted public desktop publication triggers the release refresh", () => {
