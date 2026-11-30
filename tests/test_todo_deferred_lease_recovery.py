@@ -1,6 +1,8 @@
 """Public CLI: resume a wait before acquiring execution, without rewriting history."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import subprocess
 import sys
@@ -12,6 +14,26 @@ from control_plane.canonical_authority_fixture import initialize_canonical_autho
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.markdown import render_todo_markdown
+
+
+def _invoke_loopx_entrypoint(argv: list[str]) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+        try:
+            raw_code: object = entrypoint_main(argv)
+        except SystemExit as exc:
+            raw_code = exc.code
+    if raw_code is None:
+        returncode = 0
+    elif isinstance(raw_code, int):
+        returncode = raw_code
+    else:
+        if raw_code:
+            stderr_buffer.write(f"{raw_code}\n")
+        returncode = 1
+    return returncode, stdout_buffer.getvalue(), stderr_buffer.getvalue()
 
 
 def fixture(tmp_path: Path, monkeypatch, provider: str, lease_state: str | None, *, mode="hard_lease", **fields):
@@ -41,13 +63,17 @@ def fixture(tmp_path: Path, monkeypatch, provider: str, lease_state: str | None,
     initialize_canonical_authority(runtime, "goal-recovery", projection, state_path=state, provider=provider)
     state.unlink()
 
-    def cli(*args: str, ok: bool = True):
-        completed = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-            "--registry", str(registry), "--runtime-root", str(runtime), *args,
-            "--goal-id", "goal-recovery", "--todo-id", "todo_recovery"],
-            capture_output=True, text=True, timeout=45)
-        result = json.loads(completed.stdout)
-        assert (completed.returncode == 0) is ok, (result, completed.stderr)
+    def cli(*args: str, ok: bool = True, via_subprocess: bool = False):
+        argv = ["--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
+                *args, "--goal-id", "goal-recovery", "--todo-id", "todo_recovery"]
+        if via_subprocess:
+            completed = subprocess.run([sys.executable, "-m", "loopx.cli", *argv],
+                capture_output=True, text=True, timeout=45)
+            returncode, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+        else:
+            returncode, stdout, stderr = _invoke_loopx_entrypoint(argv)
+        result = json.loads(stdout)
+        assert (returncode == 0) is ok, (result, stderr)
         return result
 
     def snapshot():
@@ -111,9 +137,10 @@ def test_deferred_owner_resume_commits_context_without_execution_grant(tmp_path,
             assert "retry" not in recovery and "acquire" not in recovery
             assert snapshot() == before
         return
+    representative_subprocess = mode == "hard_lease" and lease_state == "released"
     assert cli(*reopen, "--dry-run")["status"] == "planned"
     assert snapshot() == before
-    result = cli(*reopen)
+    result = cli(*reopen, via_subprocess=representative_subprocess)
     assert result["deferred_resume_transition"]["execution_authority_granted"] is False
     opened = snapshot()
     task = opened["todos"][0]
@@ -153,14 +180,15 @@ def test_deferred_owner_resume_commits_context_without_execution_grant(tmp_path,
     assert cli("task-lease", "inspect")["active"] is False
     # Actual execution still obtains a new generation through its own owner.
     lease = cli("task-lease", "acquire", "--owner", "agent-a", "--idempotency-key", "fresh-execution",
-        "--expected-version", "0" if lease_state is None else "5")["lease"]
+        "--expected-version", "0" if lease_state is None else "5",
+        via_subprocess=representative_subprocess)["lease"]
     assert lease["lease_epoch"] == (1 if lease_state is None else 4)
     proof = ("--task-lease-idempotency-key", "fresh-execution", "--task-lease-expected-version", str(lease["version"]))
     assert cli("todo", "update", "--agent-id", "agent-a", "--note", "Reviewed note",
-        "--evidence", "artifact:reviewed", *proof)["ok"]
+        "--evidence", "artifact:reviewed", *proof, via_subprocess=representative_subprocess)["ok"]
     assert snapshot()["todos"][0]["note"] == "Reviewed note"
     cli("task-lease", "release", "--owner", "agent-a", "--idempotency-key", "fresh-execution",
-        "--expected-version", str(lease["version"]))
+        "--expected-version", str(lease["version"]), via_subprocess=representative_subprocess)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

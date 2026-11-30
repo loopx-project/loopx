@@ -1,8 +1,10 @@
-"""Receiver recovery through real CLI processes and identity-bound MCP stdio."""
+"""Receiver recovery through CLI entrypoints, representative subprocesses and identity-bound MCP stdio."""
 
 import asyncio
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -46,14 +48,38 @@ def inbox(tmp_path):
     return tmp_path, registry, seed, brief
 
 
-def cli(root, registry, action="read", *args, agent="receiver", goal="delivery", ok=True):
-    result = subprocess.run([
-        sys.executable, "-m", "loopx.cli",
+def _invoke_loopx_entrypoint(argv):
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+        try:
+            raw_code = entrypoint_main(argv)
+        except SystemExit as exc:
+            raw_code = exc.code
+    if raw_code is None:
+        returncode = 0
+    elif isinstance(raw_code, int):
+        returncode = raw_code
+    else:
+        if raw_code:
+            stderr_buffer.write(f"{raw_code}\n")
+        returncode = 1
+    return returncode, stdout_buffer.getvalue(), stderr_buffer.getvalue()
+
+
+def cli(root, registry, action="read", *args, agent="receiver", goal="delivery", ok=True, via_subprocess=False):
+    argv = [
         "--runtime-root", str(root), "--registry", str(registry),
         "manager-inbox", action, "--goal-id", goal, "--agent-id", agent, *args,
-    ], capture_output=True, text=True, timeout=30)
-    assert result.returncode == (0 if ok else 1), (result.stdout, result.stderr)
-    return json.loads(result.stdout)
+    ]
+    if via_subprocess:
+        result = subprocess.run([sys.executable, "-m", "loopx.cli", *argv], capture_output=True, text=True, timeout=30)
+        returncode, stdout, stderr = result.returncode, result.stdout, result.stderr
+    else:
+        returncode, stdout, stderr = _invoke_loopx_entrypoint(argv)
+    assert returncode == (0 if ok else 1), (stdout, stderr)
+    return json.loads(stdout)
 
 
 def read_ids(root):
@@ -73,7 +99,7 @@ def test_cli_recovers_later_context_without_concluding_deferred_requests(inbox):
     expected = seed(45)
     for request_id in expected[:20]:
         acknowledge(root, "delivery", "receiver", request_id, "defer", "Await input.")
-    first = cli(root, registry)
+    first = cli(root, registry, via_subprocess=True)
     assert ids(first) == expected[:20] and first["has_more"]
     assert all(row["receiver_decision_recorded"] for row in first["items"])
     assert read_ids(root) == set(expected[:20])
@@ -85,9 +111,9 @@ def test_cli_recovers_later_context_without_concluding_deferred_requests(inbox):
     assert ids(second) == expected[20:40] and second["has_more"]
     assert second["items"][0]["brief"] == brief
     assert read_ids(root) == set(expected[:40])
-    # Every CLI invocation starts a fresh process; replay never consumes a page.
+    # Replaying via a fresh subprocess never consumes a page.
     replay_started = datetime.now(timezone.utc)
-    replay = cli(root, registry, "read", "--cursor", first["next_cursor"])
+    replay = cli(root, registry, "read", "--cursor", first["next_cursor"], via_subprocess=True)
     replay_finished = datetime.now(timezone.utc)
     stable_pages = []
     for page, started, finished in (
