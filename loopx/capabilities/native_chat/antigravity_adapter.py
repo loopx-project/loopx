@@ -846,6 +846,7 @@ class AntigravityAdapter:
                 and status == "CASCADE_RUN_STATUS_IDLE"
                 and observed_total == total_steps
             ):
+                current_steps = _cascade._discard_canceled_command_replays(current_steps, native_step_progress)
                 final_response_text = _cascade._verify_idle_terminal(
                     current_steps,
                     full_prompt=full_prompt,

@@ -2399,7 +2399,7 @@ def test_antigravity_interrupted_planner_tools_respect_first_admission(
 @pytest.mark.parametrize(
     "case",
     ["metadata-before-declaration", "metadata-with-declaration", "no-id", "first-id", "conflicting-id",
-     "competing-actions"],
+     "competing-actions", "older-published-late-id", "older-published-different-id"],
 )
 def test_late_action_id_reuses_the_published_tool_row(tmp_path, language_server, monkeypatch, case):
     def step(index, kind, status, **body):
@@ -2422,10 +2422,14 @@ def test_late_action_id_reuses_the_published_tool_row(tmp_path, language_server,
             observed["metadata"]["toolCall"] = {"id": call["id"]}
         return observed
 
-    first = [user, planner(False), action("RUNNING", case in {"first-id", "conflicting-id"})]
-    intermediate = [user, planner(False), action("RUNNING", case in {"first-id", "metadata-before-declaration", "conflicting-id"})]
-    settled = [user, planner(True), action("DONE", case != "no-id")]
-    if case == "conflicting-id":
+    older_row_published = case in {"older-published-late-id", "older-published-different-id"}
+    first = [user, planner(older_row_published), action("RUNNING", case in {"first-id", "conflicting-id"})]
+    intermediate = [
+        user, planner(older_row_published),
+        action("RUNNING", case in {"first-id", "metadata-before-declaration", "conflicting-id"}),
+    ]
+    settled = [user, planner(not older_row_published), action("DONE", case != "no-id")]
+    if case in {"conflicting-id", "older-published-different-id"}:
         settled[-1]["metadata"]["toolCall"]["id"] = "conflicting-synthetic-id"
     if case == "competing-actions":
         competing = step(3, "CODE_ACTION", "DONE", codeAction={})
@@ -2456,12 +2460,15 @@ def test_late_action_id_reuses_the_published_tool_row(tmp_path, language_server,
 
     expected = {"agy_edit_2": "completed"}
     independent = case in {"no-id", "conflicting-id", "competing-actions"}
-    if independent:
+    if independent or case == "older-published-different-id":
         expected["agy_call_1_0"] = "running"
+    if case == "older-published-late-id":
+        expected["agy_call_1_0"] = "completed"
+        assert latest.index(("agy_call_1_0", "completed")) < latest.index(("agy_edit_2", "completed"))
     if case == "competing-actions":
         expected["agy_edit_3"] = "completed"
     assert dict(latest) == expected
-    assert declaration_starts == ([101.0] if independent else [])
+    assert declaration_starts == ([1.0] if older_row_published else [101.0] if independent else [])
     assert latest.count(("agy_edit_2", "completed")) == 1
 
 
@@ -2708,7 +2715,7 @@ def test_antigravity_answer_idle_uses_admitted_preview(
 
 
 @pytest.mark.parametrize(
-    "case", ["canceled-output", "canceled-exit", "active-output", "status-transition", "partial-replay"],
+    "case", ["canceled-output", "canceled-exit", "active-output", "status-transition", "partial-replay", "final-after-replay"],
 )
 def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_path, language_server, monkeypatch, case):
     from loopx.chat_agent import CodexChatAgentError
@@ -2723,8 +2730,12 @@ def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_pat
 
     user = step(0, "USER_INPUT", "DONE")
     frames = []
-    times = (1.0, 101.0, 201.0, 301.0, 501.0, 502.0) if case == "partial-replay" else (
-        1.0, 101.0, 201.0, 301.0, 302.0)
+    if case == "partial-replay":
+        times = (1.0, 101.0, 201.0, 301.0, 401.0, 402.0)
+    elif case == "final-after-replay":
+        times = (1.0, 101.0, 201.0)
+    else:
+        times = (1.0, 101.0, 201.0, 301.0, 302.0)
     prior = {"combinedOutput": "Synthetic pre-cancel output.", "exitCode": 0}
     late = {"combinedOutput": "Synthetic canceled update.", "exitCode": 4}
     for index, at in enumerate(times):
@@ -2742,15 +2753,24 @@ def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_pat
             values = prior if index < 2 else late
         else:
             status = "CANCELED" if at == 101.0 else "RUNNING"
-            values = late if at == 101.0 else {} if at == 201.0 else prior
+            values = late if at == 101.0 else {
+                "combinedOutput": f"Synthetic replay {index}.", "exitCode": index,
+            }
         command = step(1, "RUN_COMMAND", status,
                        runCommand={"commandLine": "synthetic-tool", **values})
         frames.append({"at":at, "status":"CASCADE_RUN_STATUS_RUNNING", "steps":[user,command]})
 
-    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+    final_index = 2 if case == "final-after-replay" else 1
+    final = step(final_index, "PLANNER_RESPONSE", "DONE", plannerResponse={
         "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
     })
-    frames.append({"at":times[-1]+1, "status":"CASCADE_RUN_STATUS_IDLE", "steps":[user,final]})
+    final_steps = [user, command, final] if case == "final-after-replay" else [user, final]
+    frames.append({"at": times[-1]+1, "status": "CASCADE_RUN_STATUS_IDLE", "steps": final_steps})
+    if case == "final-after-replay":
+        frames.extend(
+            {"at": at, "status": "CASCADE_RUN_STATUS_IDLE", "steps": final_steps}
+            for at in (502.0, 503.0)
+        )
     _native_clock(monkeypatch, language_server, frames)
     adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
     canceled_update = case in {"canceled-output","canceled-exit"}
@@ -2772,8 +2792,9 @@ def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_pat
         assert language_server["now"] == times[-1] + 1
     if canceled_update:
         assert not command_events
-    if case == "status-transition":
-        assert command_events == ["running","completed"]
+    if case in {"status-transition", "partial-replay", "final-after-replay"}:
+        assert command_events.count("completed") == 1
+        assert command_events[-1] == "completed"
 
 
 
@@ -3061,7 +3082,7 @@ def test_planner_idle_retains_terminal_status_and_substantive_progress(
         )
 
 
-@pytest.mark.parametrize("interruption", ["ERROR", "CANCELED"])
+@pytest.mark.parametrize("interruption", ["ERROR", "CANCELED", "CLEARED"])
 @pytest.mark.parametrize(
     ("mode", "times_out", "starts", "completions"),
     [
@@ -3071,6 +3092,7 @@ def test_planner_idle_retains_terminal_status_and_substantive_progress(
         ("new-step", False, ("agy_call_2_0",), ()),
         ("new-owner-after-stale-id", False, ("agy_call_2_0",), ("agy_call_2_0",)),
         ("preserve-existing-owner", False, ("agy_call_1_0",), ("agy_call_1_0",)),
+        ("stale-declaration-before-result", False, ("agy_call_1_0",), ("agy_call_1_0",)),
     ],
 )
 def test_interrupted_planner_replays_cannot_publish_or_claim_tool_activity(
@@ -3095,8 +3117,12 @@ def test_interrupted_planner_replays_cannot_publish_or_claim_tool_activity(
         if mode == "late-done":
             status = "DONE"
             calls = [shared_call] if index >= 2 else []
+        elif mode == "stale-declaration-before-result":
+            status = "DONE"
+            calls = [shared_call]
         elif mode == "preserve-existing-owner":
-            status = ("GENERATING", interruption, "RUNNING", "RUNNING", "RUNNING")[index]
+            initial_status = "DONE" if interruption == "CLEARED" else "GENERATING"
+            status = (initial_status, interruption, "RUNNING", "RUNNING", "RUNNING")[index]
             if index == 0:
                 calls = [shared_call]
             elif index >= 2:
@@ -3112,7 +3138,9 @@ def test_interrupted_planner_replays_cannot_publish_or_claim_tool_activity(
         steps = [user, first]
         if mode in {"new-step", "new-owner-after-stale-id"} and index >= 2:
             steps.append(step(2, "PLANNER_RESPONSE", "RUNNING", plannerResponse={"toolCalls": [shared_call]}))
-        if mode in {"new-owner-after-stale-id", "preserve-existing-owner"} and index >= 3:
+        if mode == "stale-declaration-before-result" and index >= 1:
+            steps.append(step(2, "PLANNER_RESPONSE", interruption, plannerResponse={"toolCalls": [shared_call]}))
+        if mode in {"new-owner-after-stale-id", "preserve-existing-owner", "stale-declaration-before-result"} and index >= 3:
             action = step(len(steps), "CODE_ACTION", "DONE", codeAction={})
             action["metadata"]["toolCall"] = {"id": shared_call["id"]}
             steps.append(action)

@@ -428,9 +428,14 @@ def _observed_native_step_progress(
         step_type = str(step.get("type") or "")
         status = step.get("status")
         canceled = status == "CORTEX_STEP_STATUS_CANCELED"
-        if step_type not in _NATIVE_PROGRESS_STEP_TYPES or (canceled and step_type != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"):
+        if step_type not in _NATIVE_PROGRESS_STEP_TYPES or (
+            canceled and step_type not in {"CORTEX_STEP_TYPE_RUN_COMMAND", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"}
+        ):
             continue
-        settled = canceled or status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
+        settled = (
+            canceled or status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
+            or (step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and status == "CORTEX_STEP_STATUS_CLEARED")
+        )
         key = (index, step_type)
         prior = previous.get(key, _NativeStepProgress())
         if prior.terminal_status is not None and not settled:
@@ -438,15 +443,24 @@ def _observed_native_step_progress(
         output, exit_code = prior.output, prior.exit_code
         output_final, exit_code_final = prior.output_final, prior.exit_code_final
         # An incomplete terminal reply can still supply each field once.
-        command = step.get("runCommand") if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND" else None
+        command = (
+            step.get("runCommand")
+            if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND"
+            and "CORTEX_STEP_STATUS_CANCELED" not in (status, prior.terminal_status)
+            else None
+        )
         if _is_dict(command):
             reported_output, reported_exit_code = command.get("combinedOutput"), command.get("exitCode")
             if not output_final and isinstance(reported_output, str) and reported_output:
                 output, output_final = reported_output, settled
             if not exit_code_final and _is_strict_int(reported_exit_code):
                 exit_code, exit_code_final = reported_exit_code, settled
-        # Native replays cannot replace the first terminal state.
         terminal_status = prior.terminal_status or (str(status) if settled else None)
+        if (step_type, status, prior.terminal_status) == (
+            "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "CORTEX_STEP_STATUS_CLEARED", "CORTEX_STEP_STATUS_DONE",
+        ):
+            # Clearing a completed plan retires its tool declarations across later replays.
+            terminal_status = "CORTEX_STEP_STATUS_CLEARED"
         if terminal_status is not None or output is not None or exit_code is not None:
             observations[key] = _NativeStepProgress(output, exit_code, terminal_status, output_final, exit_code_final)
     return observations
@@ -508,6 +522,24 @@ def _turn_progress_snapshot(
             observed.exit_code if observed else None,
         ))
     return progress
+
+
+def _discard_canceled_command_replays(
+    current_steps: list[IndexedStep],
+    native_step_progress: Mapping[tuple[int, str], _NativeStepProgress],
+) -> list[IndexedStep]:
+    verified_steps: list[IndexedStep] = []
+    for index, step in current_steps:
+        if step.get("type") == "CORTEX_STEP_TYPE_RUN_COMMAND" and step.get("status") == "CORTEX_STEP_STATUS_RUNNING":
+            observed = native_step_progress.get((index, "CORTEX_STEP_TYPE_RUN_COMMAND"))
+            if observed is not None and observed.terminal_status == "CORTEX_STEP_STATUS_CANCELED":
+                step = {
+                    "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                    "status": observed.terminal_status,
+                    "metadata": step.get("metadata"),
+                }
+        verified_steps.append((index, step))
+    return verified_steps
 
 
 def _native_completion_facts(cascade_id: str, current: Sequence[IndexedStep]) -> JsonDict:

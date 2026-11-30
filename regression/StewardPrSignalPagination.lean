@@ -5701,11 +5701,11 @@ theorem antigravity_preview_preserves_real_status_progress
     antigravityAnswerPreviewTime old now step true canceled prior
       (antigravityObserveAnswerPreview prior step candidate) = now := rfl
 
-/- The cache remembers the first DONE or ERROR status at a native command
+/- The cache remembers the first DONE, ERROR, or CANCELED status at a native command
    index. Active statuses remain observable before that decision. The
    existing field admission rule can still fill missing terminal evidence. -/
 inductive AntigravityNativeCommandStatus where
-  | generating | running | done | error | canceled | other (tag : Nat)
+  | generating | running | done | error | canceled | cleared | other (tag : Nat)
   deriving DecidableEq
 
 def antigravityRememberCommandTerminal (confirmed : Option AntigravityNativeCommandStatus)
@@ -5713,6 +5713,7 @@ def antigravityRememberCommandTerminal (confirmed : Option AntigravityNativeComm
   confirmed.or (match reported with
     | .done => some .done
     | .error => some .error
+    | .canceled => some .canceled
     | _ => none)
 
 def antigravityCommandIdleStatus (confirmed : Option AntigravityNativeCommandStatus)
@@ -5730,8 +5731,8 @@ theorem antigravity_first_done_command_is_remembered :
 theorem antigravity_first_failed_command_is_remembered :
     antigravityRememberCommandTerminal none .error = some .error := rfl
 
-theorem antigravity_canceled_command_does_not_claim_terminal_status :
-    antigravityRememberCommandTerminal none .canceled = none := rfl
+theorem antigravity_canceled_command_keeps_terminal_status_on_running_replay :
+    antigravityCommandIdleStatus (antigravityRememberCommandTerminal none .canceled) .running = .canceled := rfl
 
 theorem antigravity_command_terminal_status_survives_arbitrary_replays
     (confirmed : AntigravityNativeCommandStatus) (reports : List AntigravityNativeCommandStatus) :
@@ -5799,7 +5800,10 @@ def antigravityRememberNativeIoTerminal
     (confirmed : AntigravityNativeIoKey → Option AntigravityNativeCommandStatus)
     (key : AntigravityNativeIoKey) (reported : AntigravityNativeCommandStatus) :
       AntigravityNativeIoKey → Option AntigravityNativeCommandStatus :=
-  fun other => if other = key then antigravityRememberCommandTerminal (confirmed key) reported else confirmed other
+  fun other =>
+    if other = key ∧ (reported ≠ .canceled ∨ key.2 = .command) then
+      antigravityRememberCommandTerminal (confirmed key) reported
+    else confirmed other
 
 def antigravityNativeIoIdleEvidence
     (confirmed : AntigravityNativeIoKey → Option AntigravityNativeCommandStatus)
@@ -5858,19 +5862,20 @@ theorem antigravity_native_io_kind_change_advances_idle_with_same_status
       (antigravityNativeIoIdleEvidence (fun _ => none) (index, next) reported) = now := by
   simp [antigravityNativeIoIdleTime, antigravityNativeIoIdleEvidence, different]
 
-theorem antigravity_native_io_canceled_without_terminal_does_not_claim_status
-    (key : AntigravityNativeIoKey) :
+theorem antigravity_non_command_io_cancel_does_not_claim_status
+    (key : AntigravityNativeIoKey) (nonCommand : key.2 ≠ .command) :
     let confirmed := antigravityRememberNativeIoTerminal (fun _ => none) key .canceled
     confirmed key = none ∧ antigravityNativeIoIdleEvidence confirmed key .canceled = (key, .canceled) := by
-  simp [antigravityRememberNativeIoTerminal, antigravityRememberCommandTerminal, antigravityNativeIoIdleEvidence]
+  simp [antigravityRememberNativeIoTerminal, antigravityNativeIoIdleEvidence, nonCommand]
 
-/- The native step cache keeps the first DONE, ERROR, or CANCELED for a planner.
+/- The native step cache also recognizes CLEARED as a planner terminal status.
    The projected state governs idle and the retry fence. Tool declarations
    additionally require an eligible reported state, so a stale running
    reply cannot admit tools after an observed error. -/
 def antigravityRememberPlannerTerminal (confirmed : Option AntigravityNativeCommandStatus)
     (reported : AntigravityNativeCommandStatus) : Option AntigravityNativeCommandStatus :=
-  if reported = .canceled then confirmed.or (some .canceled)
+  if reported = .cleared then
+    if confirmed = some .done then some .cleared else confirmed.or (some .cleared)
   else antigravityRememberCommandTerminal confirmed reported
 
 def antigravityPlannerIdleStatus (confirmed : Option AntigravityNativeCommandStatus)
@@ -5878,7 +5883,7 @@ def antigravityPlannerIdleStatus (confirmed : Option AntigravityNativeCommandSta
   (antigravityRememberPlannerTerminal confirmed reported).getD reported
 
 def antigravityInterruptedPlannerStatus : AntigravityNativeCommandStatus → Bool
-  | .canceled | .error => true
+  | .canceled | .error | .cleared => true
   | _ => false
 
 def antigravityPlannerAdmitsNewTool (confirmed : Option AntigravityNativeCommandStatus)
@@ -5955,6 +5960,13 @@ theorem antigravity_reported_planner_cancel_cannot_publish_tool_after_done
 
 theorem antigravity_late_done_planner_can_register_tool_activity (row : Nat) :
     antigravityObserveAdmittedPlannerTool .unknown row (some .done) .done = (.attached row, true) := rfl
+
+theorem antigravity_cleared_planner_cannot_replace_observed_tool_owner
+    (owner : AntigravityToolActivityOwner) (row : Nat) :
+    antigravityObserveAdmittedPlannerTool owner row (some .done) .cleared = (owner, false) ∧
+    antigravityObserveAdmittedPlannerTool owner row
+      (antigravityRememberPlannerTerminal (some .done) .cleared) .running = (owner, false) := by
+  constructor <;> rfl
 
 theorem antigravity_stale_planner_tool_does_not_claim_id_before_new_planner (stale fresh : Nat) :
     let prior := antigravityObserveAdmittedPlannerTool .unknown stale (some .error) .running
@@ -6794,7 +6806,7 @@ theorem antigravity_blocked_preview_cannot_supply_unverified_result (text : Stri
 
 #print axioms antigravity_first_done_command_is_remembered
 #print axioms antigravity_first_failed_command_is_remembered
-#print axioms antigravity_canceled_command_does_not_claim_terminal_status
+#print axioms antigravity_canceled_command_keeps_terminal_status_on_running_replay
 #print axioms antigravity_command_terminal_status_survives_arbitrary_replays
 #print axioms antigravity_command_idle_uses_confirmed_terminal_status
 #print axioms antigravity_forward_command_running_status_advances_time
@@ -6810,7 +6822,7 @@ theorem antigravity_blocked_preview_cannot_supply_unverified_result (text : Stri
 #print axioms antigravity_native_io_late_running_replay_keeps_idle_time
 #print axioms antigravity_native_io_first_terminal_advances_idle
 #print axioms antigravity_native_io_kind_change_advances_idle_with_same_status
-#print axioms antigravity_native_io_canceled_without_terminal_does_not_claim_status
+#print axioms antigravity_non_command_io_cancel_does_not_claim_status
 
 #print axioms antigravity_planner_replayed_running_keeps_done_idle_time
 #print axioms antigravity_planner_replayed_running_keeps_error_idle_time
@@ -6827,6 +6839,7 @@ theorem antigravity_blocked_preview_cannot_supply_unverified_result (text : Stri
 #print axioms antigravity_reported_planner_error_cannot_publish_tool_after_done
 #print axioms antigravity_reported_planner_cancel_cannot_publish_tool_after_done
 #print axioms antigravity_late_done_planner_can_register_tool_activity
+#print axioms antigravity_cleared_planner_cannot_replace_observed_tool_owner
 #print axioms antigravity_stale_planner_tool_does_not_claim_id_before_new_planner
 #print axioms antigravity_stale_planner_rewrite_preserves_code_action_target
 #print axioms antigravity_two_eligible_planners_still_leave_conflicting_id_unresolved

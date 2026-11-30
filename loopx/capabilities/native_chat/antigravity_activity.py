@@ -182,7 +182,6 @@ class AntigravityActivity:
                             continue
                 start(item)
             # A finished planner has only requested the tool.
-            #  never fabricate that transition.
         elif kind == "CORTEX_STEP_TYPE_CODE_ACTION":
             if index in self.canceled_code_actions:
                 return events
@@ -202,12 +201,13 @@ class AntigravityActivity:
                 return events
             self._record_code_action_id(index, call_id)
             observed = self.code_actions.get(index)
+            action_call_id = observed[0] if observed is not None else call_id
+            requested = (
+                self.tool_calls.get(action_call_id)
+                if action_call_id is not None and self.code_action_indices.get(action_call_id) == index
+                else None
+            )
             if observed is None:
-                requested = (
-                    self.tool_calls.get(call_id)
-                    if call_id is not None and self.code_action_indices.get(call_id) == index
-                    else None
-                )
                 item = dict(requested) if requested else {
                     "id": f"agy_edit_{index}", "type": "dynamicToolCall", "tool": "native.codeAction"}
                 self.code_actions[index] = (call_id, item)
@@ -216,6 +216,9 @@ class AntigravityActivity:
             start(item)
             if status in {"CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR"}:
                 final_status = "failed" if status == "CORTEX_STEP_STATUS_ERROR" else "completed"
+                if requested is not None and requested["id"] != item["id"] and requested["id"] in self.started:
+                    # A late exact ID can settle a declaration while keeping the execution row stable.
+                    finish({**requested, "status": final_status})
                 finish({**item, "status": final_status})
         elif kind in {"CORTEX_STEP_TYPE_VIEW_FILE", "CORTEX_STEP_TYPE_RUN_COMMAND"}:
             is_view = kind == "CORTEX_STEP_TYPE_VIEW_FILE"
