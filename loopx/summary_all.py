@@ -4,7 +4,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .control_plane.effect_runtime import effect_runtime_result
+from .control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .control_plane.projection_envelope_facts import (
     render_projection_envelope_markdown,
 )
@@ -510,6 +513,19 @@ def _read_samples(status: dict[str, Any], *, agent_id: str | None,
 
 def build_summary_all(*, registry_path: Path, runtime_root_override: str | None,
                       agent_id: str | None, time_range: str, limit: int) -> dict[str, Any]:
+    """Collect and project global summary within a single request scope."""
+    with effect_runtime_request_scope():
+        return _build_summary_all_scoped(
+            registry_path=registry_path,
+            runtime_root_override=runtime_root_override,
+            agent_id=agent_id,
+            time_range=time_range,
+            limit=limit,
+        )
+
+
+def _build_summary_all_scoped(*, registry_path: Path, runtime_root_override: str | None,
+                              agent_id: str | None, time_range: str, limit: int) -> dict[str, Any]:
     normalized_range, since = _parse_time_range(time_range)
     status = collect_status(registry_path=registry_path,
                             runtime_root_override=runtime_root_override,
@@ -529,6 +545,18 @@ def build_summary_all(*, registry_path: Path, runtime_root_override: str | None,
 
 def build_global_gates(*, registry_path: Path, runtime_root_override: str | None,
                        agent_id: str | None, limit: int) -> dict[str, Any]:
+    """Collect and project global gates within a single request scope."""
+    with effect_runtime_request_scope():
+        return _build_global_gates_scoped(
+            registry_path=registry_path,
+            runtime_root_override=runtime_root_override,
+            agent_id=agent_id,
+            limit=limit,
+        )
+
+
+def _build_global_gates_scoped(*, registry_path: Path, runtime_root_override: str | None,
+                               agent_id: str | None, limit: int) -> dict[str, Any]:
     normalized_limit = max(1, limit)
     status = collect_status(registry_path=registry_path,
                             runtime_root_override=runtime_root_override, limit=normalized_limit)
