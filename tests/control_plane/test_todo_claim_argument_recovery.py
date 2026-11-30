@@ -1,6 +1,8 @@
 """Execute rejected claim repairs without weakening the real authority owner."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 import shlex
@@ -8,25 +10,59 @@ import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from loopx.cli import main as loopx_cli_main
 from loopx.cli_commands import todo as todo_command
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     LocalCoordinationAuthorityUnavailable,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import close_stale_cleanup_sweeps, restart_effect_runtime
 
 REPO = Path(__file__).resolve().parents[2]
 GOAL, TODO = "claim-arguments", "todo_claim_arguments"
 
 
+def _invoke_loopx_cli_raw(arguments: list[str], *, expected_exit: int = 0) -> str:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(REPO)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                exit_code = int(loopx_cli_main(arguments))
+            except SystemExit as exc:
+                exit_code = (
+                    exc.code
+                    if isinstance(exc.code, int)
+                    else (0 if exc.code is None else 1)
+                )
+    finally:
+        os.chdir(previous_cwd)
+    out, err = stdout.getvalue(), stderr.getvalue()
+    assert exit_code == expected_exit, out + err
+    return out
+
+
+def _invoke_loopx_cli(arguments: list[str], *, expected_exit: int = 0) -> dict[str, Any]:
+    return json.loads(_invoke_loopx_cli_raw(arguments, expected_exit=expected_exit))
+
+
+def _teardown_sqlite_runtime() -> None:
+    restart_effect_runtime(wait_for_exit=True)
+    close_stale_cleanup_sweeps()
+
+
 @pytest.fixture(params=["file", "sqlite"])
 def claim_cli(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     provider = request.param
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project with spaces"
     project.mkdir()
     state, runtime, registry = project / "state.md", tmp_path / "runtime", tmp_path / "registry.json"
@@ -59,12 +95,7 @@ def claim_cli(tmp_path, monkeypatch, request):
     ]
 
     def run(arguments, expected_exit=0):
-        result = subprocess.run(
-            [sys.executable, "-m", "loopx.cli", *arguments], cwd=REPO,
-            capture_output=True, text=True, timeout=90, check=False,
-        )
-        assert result.returncode == expected_exit, result.stdout + result.stderr
-        return json.loads(result.stdout)
+        return _invoke_loopx_cli(list(arguments), expected_exit=expected_exit)
 
     def snapshot():
         readback = run([*prefix, "todo", "list", "--goal-id", GOAL])
@@ -74,12 +105,11 @@ def claim_cli(tmp_path, monkeypatch, request):
             state.read_bytes() if state.exists() else None,
         )
 
-    yield provider, run, snapshot, prefix, claim, lease, project, state
-    subprocess.run(
-        [sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; "
-         "effect_runtime_result('runtime.shutdown', {}, retry_safe=False)"],
-        cwd=REPO, capture_output=True, text=True, timeout=30, check=True,
-    )
+    try:
+        yield provider, run, snapshot, prefix, claim, lease, project, state
+    finally:
+        if provider == "sqlite":
+            _teardown_sqlite_runtime()
 
 
 @pytest.mark.parametrize("thin", [False, True])
@@ -387,11 +417,9 @@ def test_native_refusal_preserves_runtime_and_original_operation(claim_cli, sele
     from loopx.control_plane.todos.markdown import render_todo_markdown
     markdown_args = list(original)
     markdown_args[markdown_args.index("--format") + 1] = "markdown"
-    markdown = subprocess.run([sys.executable, "-m", "loopx.cli", *markdown_args],
-        cwd=REPO, capture_output=True, text=True, timeout=90)
-    assert markdown.returncode == 1, markdown.stdout + markdown.stderr
+    markdown_stdout = _invoke_loopx_cli_raw(markdown_args, expected_exit=1)
     assert snapshot() == before
-    rendered = markdown.stdout.rstrip("\n")
+    rendered = markdown_stdout.rstrip("\n")
     assert rendered == render_todo_markdown(rejected)
 
     def emitted(step):
@@ -572,24 +600,29 @@ def test_one_command_completion_replays_the_original_admitted_turn(tmp_path, mon
     )
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_fixture(tmp_path, claimed=False)
-    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
-    turn = "turn-original-recovered-completion"
-    code, guard = _run_cli(registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID,
-        "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
-        "--turn-instance-id", turn, "--runtime-profile", "generic_cli")
-    assert code == 0 and guard["should_run"], guard.get("state")
-    command = ("todo", "complete", "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
-        "--agent-id", AGENT_ID, "--turn-instance-id", turn,
-        "--recover-execution", "--evidence", "evidence:original-completion")
-    code, first = _run_cli(registry, runtime, *command)
-    assert code == 0, json.dumps(first)
-    after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
-    code, second = _run_cli(registry, runtime, *command)
-    assert code == 0 and second["ok"] and second["changed"] is False, json.dumps(second)
-    assert second["execution_recovery"]["claim_operation_id"] == first["execution_recovery"]["claim_operation_id"]
-    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID) == after
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    try:
+        project, runtime, registry = _write_fixture(tmp_path, claimed=False)
+        _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+        turn = "turn-original-recovered-completion"
+        code, guard = _run_cli(registry, runtime, "quota", "should-run", "--goal-id", GOAL_ID,
+            "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
+            "--turn-instance-id", turn, "--runtime-profile", "generic_cli")
+        assert code == 0 and guard["should_run"], guard.get("state")
+        command = ("todo", "complete", "--goal-id", GOAL_ID, "--todo-id", TODO_ID,
+            "--agent-id", AGENT_ID, "--turn-instance-id", turn,
+            "--recover-execution", "--evidence", "evidence:original-completion")
+        code, first = _run_cli(registry, runtime, *command)
+        assert code == 0, json.dumps(first)
+        after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
+        code, second = _run_cli(registry, runtime, *command)
+        assert code == 0 and second["ok"] and second["changed"] is False, json.dumps(second)
+        assert second["execution_recovery"]["claim_operation_id"] == first["execution_recovery"]["claim_operation_id"]
+        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID) == after
+    finally:
+        if provider == "sqlite":
+            _teardown_sqlite_runtime()
 
 
 def test_one_command_recovery_does_not_take_foreign_owner(claim_cli):
@@ -612,72 +645,71 @@ def test_one_command_recovery_does_not_take_foreign_owner(claim_cli):
 def test_one_command_recovery_preserves_missing_dependency(
     tmp_path, monkeypatch, provider,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project = tmp_path / "dependency-project"
-    project.mkdir()
-    runtime, state = tmp_path / "runtime", project / "state.md"
-    registry = tmp_path / "registry.json"
-    state.write_text("# Synthetic dependency\n", encoding="utf-8")
-    registry.write_text(json.dumps({
-        "common_runtime_root": str(runtime),
-        "goals": [{
-            "id": "dependency-goal",
-            "repo": str(project),
-            "state_file": state.name,
-            "coordination": {"registered_agents": ["peer-a"]},
-        }],
-    }), encoding="utf-8")
-    projection = build_todo_runtime_shadow_projection(
-        goal_id="dependency-goal",
-        handoff_mode="hard_lease",
-        leases=[],
-        todos=[{
-            "schema_version": "todo_item_v0",
-            "todo_id": "todo_dependency_wait",
-            "role": "agent",
-            "status": "open",
-            "done": False,
-            "text": "Wait for a missing prerequisite.",
-            "archive_state": "active",
-            "source_section": "Agent Todo",
-            "index": 1,
-            "task_class": "advancement_task",
-            "claimed_by": "peer-a",
-            "resume_when": "todo_done:todo_missing_dependency",
-        }],
-    )
-    initialize_canonical_authority(
-        runtime,
-        "dependency-goal",
-        projection,
-        state_path=state,
-        provider=provider,
-    )
-    state.unlink()
-    before = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-        "--runtime-root", str(runtime), "--format", "json", "todo", "list",
-        "--goal-id", "dependency-goal", "--todo-id", "todo_dependency_wait",
-    ], cwd=REPO, capture_output=True, text=True, timeout=90, check=True).stdout
-    completed = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-        "--runtime-root", str(runtime), "--format", "json", "todo", "complete",
-        "--goal-id", "dependency-goal", "--todo-id", "todo_dependency_wait",
-        "--agent-id", "peer-a", "--evidence", "evidence:must-not-commit",
-        "--recover-execution",
-    ], cwd=REPO, capture_output=True, text=True, timeout=90)
-    assert completed.returncode == 1, completed.stdout + completed.stderr
-    rejected = json.loads(completed.stdout)
-    assert rejected["error_code"] == "handoff_mode_requires_lease"
-    assert rejected["recovery"]["action"] == "resolve_acquire_rejection"
-    assert rejected["recovery"]["reason_code"] == "todo_dependency_pending"
-    assert "execution_recovery" not in rejected
-    after = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-        "--runtime-root", str(runtime), "--format", "json", "todo", "list",
-        "--goal-id", "dependency-goal", "--todo-id", "todo_dependency_wait",
-    ], cwd=REPO, capture_output=True, text=True, timeout=90, check=True).stdout
-    assert json.loads(after)["todo"] == json.loads(before)["todo"]
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    try:
+        project = tmp_path / "dependency-project"
+        project.mkdir()
+        runtime, state = tmp_path / "runtime", project / "state.md"
+        registry = tmp_path / "registry.json"
+        state.write_text("# Synthetic dependency\n", encoding="utf-8")
+        registry.write_text(json.dumps({
+            "common_runtime_root": str(runtime),
+            "goals": [{
+                "id": "dependency-goal",
+                "repo": str(project),
+                "state_file": state.name,
+                "coordination": {"registered_agents": ["peer-a"]},
+            }],
+        }), encoding="utf-8")
+        projection = build_todo_runtime_shadow_projection(
+            goal_id="dependency-goal",
+            handoff_mode="hard_lease",
+            leases=[],
+            todos=[{
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_dependency_wait",
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Wait for a missing prerequisite.",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+                "index": 1,
+                "task_class": "advancement_task",
+                "claimed_by": "peer-a",
+                "resume_when": "todo_done:todo_missing_dependency",
+            }],
+        )
+        initialize_canonical_authority(
+            runtime,
+            "dependency-goal",
+            projection,
+            state_path=state,
+            provider=provider,
+        )
+        state.unlink()
+        before_payload = _invoke_loopx_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "todo", "list", "--goal-id", "dependency-goal", "--todo-id", "todo_dependency_wait",
+        ])
+        rejected = _invoke_loopx_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "todo", "complete", "--goal-id", "dependency-goal", "--todo-id", "todo_dependency_wait",
+            "--agent-id", "peer-a", "--evidence", "evidence:must-not-commit", "--recover-execution",
+        ], expected_exit=1)
+        assert rejected["error_code"] == "handoff_mode_requires_lease"
+        assert rejected["recovery"]["action"] == "resolve_acquire_rejection"
+        assert rejected["recovery"]["reason_code"] == "todo_dependency_pending"
+        assert "execution_recovery" not in rejected
+        after_payload = _invoke_loopx_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "todo", "list", "--goal-id", "dependency-goal", "--todo-id", "todo_dependency_wait",
+        ])
+        assert after_payload["todo"] == before_payload["todo"]
+    finally:
+        if provider == "sqlite":
+            _teardown_sqlite_runtime()
 
 
 def test_one_command_recovery_reports_committed_claim_when_retry_fails(monkeypatch):
@@ -860,18 +892,14 @@ def test_claim_ttl_seconds_bounds_visibility_and_replay_parity(claim_cli, thin):
     assert mismatched["ok"] is False
     assert mismatched["error_code"] == "coordination_operation_identity_mismatch"
 
-    md = subprocess.run(
-        [
-            sys.executable, "-m", "loopx.cli",
-            *prefix[:-2], "--format", "markdown",
-            *claim, "--claimed-by", "peer-a",
-            "--claim-operation-id", f"claim-long-{thin}",
-            "--ttl-seconds", "7200",
-        ],
-        cwd=REPO, capture_output=True, text=True, timeout=90, check=True,
-    )
-    assert f"lease_expires_at: `{accepted['lease_expires_at']}`" in md.stdout
-    assert "lease_ttl_seconds: `7200`" in md.stdout
+    md_out = _invoke_loopx_cli_raw([
+        *prefix[:-2], "--format", "markdown",
+        *claim, "--claimed-by", "peer-a",
+        "--claim-operation-id", f"claim-long-{thin}",
+        "--ttl-seconds", "7200",
+    ])
+    assert f"lease_expires_at: `{accepted['lease_expires_at']}`" in md_out
+    assert "lease_ttl_seconds: `7200`" in md_out
 
 
 def test_claim_omitted_ttl_uses_three_hours_and_preserves_explicit_lease_ttl(claim_cli):
