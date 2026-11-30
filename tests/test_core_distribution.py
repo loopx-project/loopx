@@ -81,6 +81,9 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
     assert not (staged / ".loopx").exists()
     assert not (staged / "tests").exists()
+    skill = Path("skills/loopx-project/SKILL.md")
+    assert (staged / skill).read_bytes() == (REPOSITORY / skill).read_bytes()
+    assert not (staged / "skills/loopx-pr-merge").exists()
     recall = staged / "loopx/capabilities/agent_turn_recall"
     for name in ("core.py", "cli.py"):
         assert not (recall / name).exists()
@@ -534,6 +537,46 @@ def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp
                         break
                     prefix.append(token)
                 _run(core_python, [*prefix, "--help"], tmp_path)
+
+
+def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):
+    from loopx.skill_install_readback import (
+        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        PACKAGED_HOST_SKILL_IDS,
+        SKILL_INSTALL_READBACK_FILENAME,
+    )
+
+    skills = tmp_path / "host skills"
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    arguments = [
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "workflow-skills", "--skills-dir", str(skills), "--format", "json",
+    ]
+
+    def workflow(*options):
+        result = _run(core_python, [*arguments, *options], tmp_path, environment=without_node)
+        return json.loads(result.stdout)
+
+    preview = workflow("--install", "--dry-run")
+    assert preview["source"]["kind"] == "python_distribution"
+    assert preview["operation"] == "inspect"
+    assert not skills.exists()
+
+    installed = workflow("--install")
+    assert installed["after"]["ready"]
+    assert set(installed["installed"]) == set(PACKAGED_HOST_SKILL_IDS)
+    assert (skills / "loopx-self-repair/scripts/lexical_retrieval.py").is_file()
+    manifest = json.loads((skills / SKILL_INSTALL_READBACK_FILENAME).read_text(encoding="utf-8"))
+    assert manifest["loopx_version"] == installed["source"]["distribution_version"]
+    repeated = workflow("--install")
+    assert set(repeated["installed"].values()) == {"unchanged"}
+    assert repeated["entry"]["status"] == "unchanged"
+
+    removed = workflow("--uninstall")
+    assert set(removed["result"]["removed"]) == set(ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS)
+    assert not (skills / SKILL_INSTALL_READBACK_FILENAME).exists()
+    assert not registry.exists() and not runtime.exists()
 
 
 def test_installed_core_reports_optional_turn_recall(core_python, tmp_path):

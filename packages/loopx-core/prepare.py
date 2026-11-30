@@ -10,6 +10,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from runpy import run_path
 
@@ -180,7 +181,19 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
                and not path.as_posix().startswith(EXCLUDED_TREES)]
     if not sources or not (repository / "loopx/entrypoint.py").is_file():
         raise ValueError("a complete LoopX source checkout is required")
-    output = _stage_source(output, repository, "loopx-core", sources)
+    with (repository / "pyproject.toml").open("rb") as project:
+        release_data_files = tomllib.load(project)["tool"]["setuptools"]["data-files"]
+    skill_data_files = {
+        target: files for target, files in release_data_files.items()
+        if target.startswith("share/loopx/skills/")
+    }
+    skill_sources = {Path(filename) for files in skill_data_files.values() for filename in files}
+    output = _stage_source(output, repository, "loopx-core", sorted(set(sources) | skill_sources))
+    # The normal release and Core deliver the same declared host skill data.
+    with (output / "pyproject.toml").open("a", encoding="utf-8") as project:
+        project.write("\n[tool.setuptools.data-files]\n")
+        for target, files in skill_data_files.items():
+            project.write(f"{json.dumps(target, ensure_ascii=False)} = {json.dumps(files, ensure_ascii=False)}\n")
     version = run_path(str(repository / "loopx/__init__.py"))["__version__"]
     (output / "requires-standard.txt").write_text(
         "".join(f"{distribution}=={version}\n" for distribution in STANDARD_CAPABILITY_DISTRIBUTIONS),

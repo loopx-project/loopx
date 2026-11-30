@@ -64,7 +64,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 	"todo", "quota", "task-lease", "change-window", "delegation", "turn", "doctor", "commands", "version",
 	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack",
 	"register-agent", "bind-agent-thread",
-	"authority-archive", "coordination-shadow", "extension", "slash-commands",
+	"authority-archive", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
 	"manager-inbox",
 	"agent-context", "agent-directory", "agent-capabilities",
 	"handoff", "handoff-mode",
@@ -539,6 +539,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.slash_commands import register_slash_commands_command
 
 		register_slash_commands_command(subparsers, add_subcommand_format)
+	elif command == "workflow-skills":
+		from .cli_commands.workflow_skills import register_workflow_skills_command
+
+		register_workflow_skills_command(subparsers, add_subcommand_format)
 	elif command == "doctor":
 		from .cli_commands.doctor import register_doctor_command
 
@@ -968,6 +972,10 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 		from .cli_commands.workbench import handle_workbench_command
 
 		result = handle_workbench_command(args, print_payload=print_payload, output_format=output_format)
+	elif args.command == "workflow-skills":
+		from .cli_commands.workflow_skills import handle_workflow_skills_command
+
+		result = handle_workflow_skills_command(args, print_payload=print_payload, output_format=output_format)
 	elif args.command in _REGISTRY_INSPECTION_COMMANDS:
 		from .registry import (
 			inspect_registry, inspect_registry_boundary,
