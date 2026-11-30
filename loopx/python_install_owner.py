@@ -274,6 +274,13 @@ class PythonInstallOwner:
     environment: str | None = None
 
 
+SPLIT_UPDATE_GUIDANCE = (
+    "Install the intended split release in a separate environment and run "
+    "`loopx doctor --installation-only --deep` there. Reconcile outstanding work "
+    "before switching to that environment's executable."
+)
+
+
 def _powershell_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
@@ -333,6 +340,10 @@ def python_distribution_upgrade_command(
     doctor_command: str,
     distribution_name: str = "loopx",
 ) -> str | None:
+    if distribution_name == "loopx-core":
+        # Core may share its version with installed peers that pin it exactly.
+        # An unqualified package upgrade can break that composition.
+        return None
     if owner.manager == "pipx":
         package_command = f"pipx upgrade {shlex.quote(owner.environment or distribution_name)}"
     elif owner.manager == "pip":

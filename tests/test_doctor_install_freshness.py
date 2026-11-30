@@ -392,6 +392,29 @@ def test_pipx_distribution_preserves_the_pipx_owner(tmp_path: Path) -> None:
     assert "python -m pip" not in freshness["upgrade_command"]
 
 
+@pytest.mark.parametrize("installer", ["pip", "pipx"])
+def test_core_owned_distribution_guides_a_separate_upgrade(tmp_path: Path, installer: str) -> None:
+    freshness = build_install_freshness(
+        command_path=tmp_path / "loopx",
+        release_root=None,
+        repo_root=tmp_path,
+        skills={},
+        python_distribution={
+            "available": True,
+            "kind": "python_distribution",
+            "version": "2.4.1",
+            "installer": installer,
+            "distribution_name": "loopx-core",
+        },
+    )
+
+    assert freshness["python_distribution_installer"] == installer
+    assert freshness["upgrade_command"] is None
+    assert "separate environment" in freshness["upgrade_guidance"]
+    assert "doctor --installation-only --deep" in freshness["upgrade_guidance"]
+    assert "Keep the current environment for rollback." in freshness["upgrade_guidance"]
+
+
 def test_unknown_distribution_installer_has_no_guessed_upgrade_command(tmp_path: Path) -> None:
     freshness = build_install_freshness(
         command_path=tmp_path / "loopx",
