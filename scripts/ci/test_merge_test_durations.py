@@ -77,26 +77,40 @@ class MergeDurationsTests(unittest.TestCase):
     def test_main_merges_subsets_and_fails_when_nothing_was_collected(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            _write(root / "python-durations-1" / ".test_durations", {"a.py::t": 2.0})
-            _write(root / "python-durations-2" / ".test_durations", {"b.py::t": 4.0})
+            _write(root / "python-durations-shard-1" / ".test_durations", {"a.py::t": 2.0})
+            _write(root / "python-durations-shard-2" / ".test_durations", {"b.py::t": 4.0})
             out = root / "merged"
             self.assertEqual(
                 main(["--inputs-dir", str(root), "--output", str(out)]), 0
             )
             self.assertEqual(load_durations(out), {"a.py::t": 2.0, "b.py::t": 4.0})
-        with tempfile.TemporaryDirectory() as raw:
-            empty = Path(raw)
-            self.assertEqual(
-                main(["--inputs-dir", str(empty), "--output", str(empty / "merged")]), 1
-            )
 
-    def test_main_rejects_inputs_that_are_all_empty(self):
+    def test_no_collected_shards_is_a_skip_not_a_failure(self):
+        # A run without Python shards publishes nothing. Optional collection
+        # must stay green, and must not leave an empty baseline behind.
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            _write(root / "python-durations-1" / ".test_durations", {})
-            self.assertEqual(
-                main(["--inputs-dir", str(root), "--output", str(root / "merged")]), 1
-            )
+            out = root / "merged"
+            self.assertEqual(main(["--inputs-dir", str(root), "--output", str(out)]), 0)
+            self.assertFalse(out.exists())
+
+    def test_all_empty_subsets_are_a_skip_and_write_nothing(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            _write(root / "python-durations-shard-1" / ".test_durations", {})
+            out = root / "merged"
+            self.assertEqual(main(["--inputs-dir", str(root), "--output", str(out)]), 0)
+            self.assertFalse(out.exists())
+
+    def test_malformed_subset_still_fails_the_merge(self):
+        # Skipping is for absence only; a corrupt shard artifact is an error.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            broken = root / "python-durations-shard-1" / ".test_durations"
+            broken.parent.mkdir(parents=True)
+            broken.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                main(["--inputs-dir", str(root), "--output", str(root / "merged")])
 
     def _tmp(self, payload: object) -> Path:
         handle = tempfile.TemporaryDirectory()
