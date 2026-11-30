@@ -422,7 +422,7 @@ def test_real_cli_host_rendezvous_sends_delta_and_keeps_same_capture_full(tmp_pa
     scope = dict(goal_id=GOAL_ID, agent_id=AGENT_ID, session_id="host-session", context_epoch="epoch-1")
     saved = []
 
-    def invoke(host_request, *, opt_in=True, native_context=False, setting="on"):
+    def invoke(host_request, *, opt_in=True, native_context=False, setting="on", via_subprocess=False):
         with tempfile.TemporaryDirectory(prefix="context-host-", dir="/tmp") as short:
             endpoint = Path(short).resolve() / "host.sock"
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
@@ -455,19 +455,19 @@ def test_real_cli_host_rendezvous_sends_delta_and_keeps_same_capture_full(tmp_pa
                         "--context-delivery", setting,
                         "--decision-output-root", str(root), "--decision-handoff-socket", str(endpoint),
                         *(["--codex-context-dir", str(native_directory)] if native_context else []),
-                        cwd=project, via_subprocess=(host_request == {"scope": scope}))
+                        cwd=project, via_subprocess=via_subprocess)
                     path, raw = future.result(timeout=30)
         assert code == 0, wire
         assert path.read_bytes() == raw
         saved.append((path, raw))
         return wire, path.parent
 
-    cold, first = invoke({"scope": scope})
+    cold, first = invoke({"scope": scope}, via_subprocess=True)
     assert cold["mode"] == "full"
     assert source_ref in json.dumps(cold["context"])
     assert json.loads((first / "projection.json").read_bytes()) == cold["context"]
     warm, second = invoke({"scope": scope, "baseline": cold,
-        "retained": {"complete": True, "target": cold["target"]}})
+        "retained": {"complete": True, "target": cold["target"]}}, via_subprocess=True)
     assert warm["mode"] == "delta"
     assert source_ref not in json.dumps(warm["changes"])
     projection = json.loads((second / "projection.json").read_bytes())
