@@ -1,6 +1,8 @@
 """Queue overviews retain source truth without becoming execution admission."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 import subprocess
@@ -17,6 +19,31 @@ from loopx.control_plane.testing.cli_output_budget import (
 
 REPO = Path(__file__).resolve().parents[2]
 GOAL = "queue-overview"
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(cwd)
+    try:
+        with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+            try:
+                raw_code: object = entrypoint_main(argv)
+            except SystemExit as exc:
+                raw_code = exc.code
+    finally:
+        os.chdir(previous_cwd)
+    if raw_code is None:
+        returncode = 0
+    elif isinstance(raw_code, int):
+        returncode = raw_code
+    else:
+        if raw_code:
+            stderr_buffer.write(f"{raw_code}\n")
+        returncode = 1
+    return returncode, stdout_buffer.getvalue(), stderr_buffer.getvalue()
 
 
 @pytest.fixture(params=["file", "sqlite"])
@@ -57,15 +84,19 @@ def queue_cli(tmp_path, monkeypatch, request):
             rows.append(row)
     projection = build_todo_runtime_shadow_projection(goal_id=GOAL, todos=rows, handoff_mode="soft_claim")
     initialize_canonical_authority(runtime, GOAL, projection, state_path=state, provider=request.param)
-    prefix = [sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-              "--runtime-root", str(runtime), "--format"]
+    cli_prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format"]
 
-    def run(*options, output_format="json", expected_exit=0, todo_command="list"):
-        result = subprocess.run([*prefix, output_format, "todo", todo_command, "--goal-id", GOAL, *options],
-                                cwd=REPO, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
-                                env={**os.environ, "PYTHONPATH": str(REPO)})
-        assert result.returncode == expected_exit, result.stdout + result.stderr
-        return json.loads(result.stdout) if output_format == "json" else result.stdout
+    def run(*options, output_format="json", expected_exit=0, todo_command="list", via_subprocess: bool = False):
+        argv = [*cli_prefix, output_format, "todo", todo_command, "--goal-id", GOAL, *options]
+        if via_subprocess:
+            result = subprocess.run([sys.executable, "-m", "loopx.cli", *argv],
+                                    cwd=REPO, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
+                                    env={**os.environ, "PYTHONPATH": str(REPO)})
+            returncode, stdout, stderr = result.returncode, result.stdout, result.stderr
+        else:
+            returncode, stdout, stderr = _invoke_loopx_entrypoint(argv, cwd=REPO)
+        assert returncode == expected_exit, stdout + stderr
+        return json.loads(stdout) if output_format == "json" else stdout
 
     yield request.param, run, state, rows
     subprocess.run([sys.executable, "-c", (
@@ -78,7 +109,7 @@ def test_queue_summary_is_opt_in_bounded_and_recovers_exact_requirements(queue_c
     provider, run, state, rows = queue_cli
     original_display = state.read_bytes()
     full, thin = run(), run("--thin")
-    summary = run("--summary")
+    summary = run("--summary", via_subprocess=True)
     assert summary["summary"] and summary["read_only"]
     assert summary["todo_list_summary_projection"]["schema_version"] == "todo_list_summary_v0"
     assert (summary["matched_todo_count"], summary["returned_todo_count"], summary["omitted_todo_count"]) == (18, 16, 2)
@@ -133,7 +164,7 @@ def test_queue_summary_limit_preserves_title_truncation_and_exact_readback(queue
     _, run, state, rows = queue_cli
     display = state.read_bytes()
     full, thin = run(), run("--thin")
-    summary = run("--summary")
+    summary = run("--summary", via_subprocess=True)
     limited = run("--summary", "--limit", "1")
     original_by_id = {row["todo_id"]: row for row in summary["todos"]}
     for row in limited["todos"]:
@@ -156,7 +187,7 @@ def test_queue_summary_markdown_and_invalid_mode_combinations(queue_cli):
     _, run, state, _ = queue_cli
     display = state.read_bytes()
     revision = run()["authority_read"]["provider_revision"]
-    markdown = run("--summary", output_format="markdown")
+    markdown = run("--summary", output_format="markdown", via_subprocess=True)
     assert "# LoopX Todo List Summary" in markdown
     assert "| Role | Priority | Status | Claimed by | Todo | ID |" in markdown
     assert "Inspect this \\| complete requirement" in markdown

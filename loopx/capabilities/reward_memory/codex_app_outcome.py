@@ -12,7 +12,7 @@ from ...file_lock import exclusive_cross_runtime_file_lock
 from ...history import load_registry
 from ...materials import find_registry_goal, goal_state_path
 from ...paths import resolve_runtime_root
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ...control_plane.reward_memory import reward_memory_goal_policy
 
 from ...control_plane.coordination.local_authority import (
@@ -306,6 +306,7 @@ def _run_reflection_validator(
     }
 
 
+@effect_runtime_request_scope()
 def stage_codex_app_turn_outcome_candidate(
     *,
     registry_path: Path,
@@ -426,6 +427,7 @@ def stage_codex_app_turn_outcome_candidate(
         }
 
 
+@effect_runtime_request_scope()
 def run_staged_codex_app_turn_outcome_ingest(
     *,
     registry_path: Path,
