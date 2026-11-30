@@ -240,6 +240,27 @@ Qualify implementation through isolated File/SQLite real entrypoints, retaining 
 
 Effect evaluation reuses the [existing pilot and decision-episode acceptance](long-horizon-harness-benchmark-research-program-v0.md#action-value-episode), freezing task/model, budget/start state, visible information, horizon, arms and analysis. Change execution topology, feedback guidance or learned policy separately, retaining strong continuing controls, failures and complete costs. Distinguish forecast calibration, same-checkpoint continuation contrasts and frozen-policy new-task gains. Single successes, token reduction or receipt growth establish none of these. This RFC runs no such experiments.
 
+### Local matched acceptance for engineering workflows
+
+Use the native Codex CLI through the existing LoopX Turn entry point and an
+isolated local backend. Compare the current method policy with the same entry
+point plus budgeted method planning. Both arms start from identical frozen
+inputs. Pin the product and Host revisions, model, reasoning effort, visible
+evidence, tool scope, validator, and full resource ceiling before starting.
+Keep execution topology and memory settings fixed. Use the existing pilot's
+from-start comparison and report it with that scope. A checkpoint comparison
+also needs independent proof that both arms restore the same research state.
+
+Use one paired case to qualify the runner and independent evaluator. Preselect
+two cases each for receipt recovery, bounded readback, and task continuation
+before the outcome comparison. Freeze the permitted Turns and time for every
+pair, including planning and evaluation. Capture the forecast before action
+and record the method actually used, independent outcome, and response to new
+evidence. Include model usage, elapsed time, validation work, and human effort
+in costs. Retain failed and incomplete arms with their observed costs and
+unknown results. Evaluate forecast calibration on prespecified held-out
+episodes and measure transfer separately after freezing the policy.
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
