@@ -490,7 +490,9 @@ rerun admission to recover a presentation failure.
 
 For an Antigravity App Goal, generate the ordinary thin heartbeat with
 `--antigravity_app --turn-instance-id <TURN_ID> --context-delivery on` and run its
-`quota should-run` command. Use the same private capture root across Turns.
+`quota should-run` command. An explicitly selected nested project with its own
+`.loopx/registry.json` uses that project's route, even inside another Git checkout.
+Use the same private capture root across Turns.
 LoopX defaults to the runtime's `context-delivery` directory. Use the returned
 `quota context-read` commands for the current capture and any exact baseline.
 A different or missing `ANTIGRAVITY_CONVERSATION_ID` or an unavailable baseline

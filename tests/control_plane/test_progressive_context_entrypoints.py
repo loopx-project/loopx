@@ -68,11 +68,13 @@ def test_antigravity_explicit_context_delivery_uses_a_file_session():
 def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_goal, monkeypatch, record_property):
     import fcntl
 
+    from loopx import paths
     from loopx.control_plane.quota.turn_envelope import restore_context_delivery
     from tests.source_cli import run_source_cli
 
     project, document, cli, _ = acceptance_goal
-    registry, runtime = project.parent / "registry.json", project.parent / "runtime"
+    source_registry = project.parent / "registry.json"
+    runtime = project.parent / "runtime"
     capture_root = project.parent / "captures"
     capture_root.mkdir(mode=0o700)
     requirement = ("Keep the existing export authorization and the original validation plan. " * 12).strip()
@@ -86,6 +88,15 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
         "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
         "--operation-id", "antigravity-continuation-fixture", "--execute")
     assert code == 0, result
+    subprocess.run(["git", "init", "--quiet", str(project.parent)], check=True, capture_output=True)
+    registry = project / ".loopx" / "registry.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_bytes(source_registry.read_bytes())
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    monkeypatch.delenv("LOOPX_RUNTIME_ROOT", raising=False)
+    for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+        root.mkdir(parents=True, exist_ok=True)
+        paths.global_registry_path(root).write_text('{"goals": []}', encoding="utf-8")
     monkeypatch.setenv("LOOPX_PYTHON", sys.executable)
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conversation-one")
@@ -94,8 +105,8 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     route = ["--goal-id", "goal-acceptance", "--agent-id", "agent-a", "--antigravity_app"]
     transport = ["--context-delivery", "on", "--decision-output-root", str(capture_root)]
 
-    def invoke(*arguments):
-        response = run_source_cli([*prefix, *arguments], cwd=project, check=False, timeout=45)
+    def invoke(*arguments, global_args=prefix):
+        response = run_source_cli([*global_args, *arguments], cwd=project, check=False, timeout=45)
         result = json.loads(response.stdout)
         assert response.returncode == 0 and result["ok"] is True, result
         return result
@@ -117,18 +128,25 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
                 return json.loads(content)
             offset, command = page["next_offset"], page["next_command"]
 
-    prompt = invoke("heartbeat-prompt", "--thin", *route, *transport,
-        "--turn-instance-id", "capture-first")
+    bootstrap = invoke("bootstrap-command-pack", "--project", str(project),
+        "--host-surface", "antigravity-app", "--goal-id", "goal-acceptance",
+        "--agent-id", "agent-a", global_args=["--format", "json"])
+    activation = shlex.split(bootstrap["host_loop_activation"]["activation_input_command"])[1:]
+    assert registry == Path(bootstrap["project_connection"]["registry"])
+    command_index = activation.index("heartbeat-prompt")
+    prompt = invoke(*activation[command_index:], *transport, "--turn-instance-id", "capture-first",
+        global_args=activation[:command_index])
     assert "--context-delivery on" in prompt["task_body"]
     assert "--decision-output-root" in prompt["task_body"]
     assert "--codex-context-" not in prompt["task_body"]
     emitted_guard = shlex.split(next(line for line in prompt["task_body"].splitlines()
         if " quota should-run " in line and "--context-delivery on" in line))
-    assert str(registry) in emitted_guard and str(runtime) in emitted_guard
+    assert str(registry) in emitted_guard
     turn_arg = emitted_guard.index("--turn-instance-id") + 1
     assert emitted_guard[turn_arg] == "${LOOPX_TURN:?}"
     emitted_guard[turn_arg] = "capture-first"
-    first = invoke(*emitted_guard[emitted_guard.index("quota"):])
+    quota_index = emitted_guard.index("quota")
+    first = invoke(*emitted_guard[quota_index:], global_args=emitted_guard[1:quota_index])
     assert first["mode"] == "full"
     second = guard("capture-next")
     assert second["mode"] == "delta" and second["continuity_basis"] == "captured_file", second

@@ -687,11 +687,15 @@ def _inspect_bootstrap_connection(
 ) -> _BootstrapConnectionSnapshot:
     """Capture the connection and the registry used to build it together."""
     input_project = _resolve_project(project)
+    input_registry = input_project / ".loopx" / "registry.json"
     alias = (
         resolve_canonical_project_alias(
             input_project,
             goal_id=goal_id,
             global_registry=global_registry_path(Path(runtime_root)) if runtime_root else None,
+            # A nested project with its own registry keeps its route. A
+            # directory without one can still discover its enclosing checkout.
+            require_worktree_root=input_registry.is_file(),
         )
         if resolve_linked_worktree_alias
         else {
