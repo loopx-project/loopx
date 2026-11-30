@@ -20,11 +20,13 @@ import time
 from typing import Any, cast
 
 from ...file_lock import exclusive_file_lock
+from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.turn_envelope import (
     evaluate_epoch_prefetch_prompt_gate,
     evaluate_epoch_prefetch_swap,
     plan_stage_then_swap_prefetch,
 )
+from .decision_capture import open_regular_capture
 from .quiet_turn_store import (
     QUIET_TURN_SKIP_SCHEMA_VERSION as QUIET_TURN_SKIP_SCHEMA_VERSION,
     QUIET_TURN_STATE_SCHEMA_VERSION as QUIET_TURN_STATE_SCHEMA_VERSION,
@@ -79,13 +81,8 @@ def count_verifiable_tokens(
         return None
 
 
-def _measure_verified_source_ref_tokens(
-    source_ref: Mapping[str, Any] | None,
-    *,
-    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
-    token_counter: Callable[[str], int] | None = None,
-) -> tuple[int, int, dict[str, Any]] | None:
-    """Verify `source_ref` on disk by sha256 and count UTF-8 baseline tokens."""
+def read_verified_prefetch_source(source_ref: object) -> bytes | None:
+    """Read the bounded original bytes behind a prefetch receipt."""
     if not isinstance(source_ref, Mapping):
         return None
     raw_path = source_ref.get("path")
@@ -94,19 +91,31 @@ def _measure_verified_source_ref_tokens(
         not isinstance(raw_path, str)
         or not raw_path
         or not isinstance(expected_sha, str)
-        or len(expected_sha) != 64
+        or BARE_SHA256_PATTERN.fullmatch(expected_sha) is None
     ):
         return None
-    path = Path(raw_path)
     try:
-        if not path.is_file():
-            return None
-        if path.stat().st_size > _MAX_VERIFIED_SOURCE_BYTES:
-            return None
-        raw_bytes = path.read_bytes()
-    except OSError:
+        with os.fdopen(open_regular_capture(Path(raw_path)), "rb") as handle:
+            if os.fstat(handle.fileno()).st_size > _MAX_VERIFIED_SOURCE_BYTES:
+                return None
+            raw_bytes = handle.read(_MAX_VERIFIED_SOURCE_BYTES + 1)
+    except (OSError, ValueError):
         return None
-    if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+    if (
+        len(raw_bytes) > _MAX_VERIFIED_SOURCE_BYTES
+        or hashlib.sha256(raw_bytes).hexdigest() != expected_sha
+    ):
+        return None
+    return raw_bytes
+
+
+def _measure_source_tokens(
+    raw_bytes: bytes | None,
+    *,
+    encoding_name: str,
+    token_counter: Callable[[str], int] | None,
+) -> tuple[int, int, dict[str, Any]] | None:
+    if raw_bytes is None:
         return None
     try:
         text = raw_bytes.decode("utf-8")
@@ -503,8 +512,8 @@ def _evaluate_swap_with_token_gate(
     if evaluated.get("operator") != "EpochReset" or (source_ref is None and not require_token_gate):
         return evaluated
     encoding_name = str(epoch_prefetch.get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
-    measured_source = _measure_verified_source_ref_tokens(
-        source_ref, encoding_name=encoding_name, token_counter=token_counter,
+    measured_source = _measure_source_tokens(
+        read_verified_prefetch_source(source_ref), encoding_name=encoding_name, token_counter=token_counter,
     )
     measured_hydrated = count_verifiable_tokens(
         str(evaluated.get("hydrated_text") or ""),
@@ -1060,6 +1069,7 @@ def _measure_and_finalize_keep_raw_payload(
 def _external_verified_baseline(
     receipt: Mapping[str, Any],
     *,
+    verified_source: bytes | None,
     encoding_name: str,
     token_counter: Callable[[str], int] | None,
 ) -> tuple[int | None, int | None]:
@@ -1067,8 +1077,8 @@ def _external_verified_baseline(
     fallback_bytes = (
         int(raw_bytes) if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) else None
     )
-    measured = _measure_verified_source_ref_tokens(
-        receipt.get("source_ref") if isinstance(receipt.get("source_ref"), Mapping) else None,
+    measured = _measure_source_tokens(
+        verified_source,
         encoding_name=encoding_name,
         token_counter=token_counter,
     )
@@ -1193,6 +1203,20 @@ def apply_turn_epoch_prefetch_to_request(
             token_counter=token_counter,
         )
 
+    source_ref = receipt.get("source_ref")
+    verified_source = read_verified_prefetch_source(source_ref)
+    if source_ref is not None and verified_source is None:
+        return _measure_and_finalize_keep_raw_payload(
+            request,
+            receipt,
+            fallback_reason="source_digest_mismatch",
+            net_savings_bytes=0,
+            error_observation="EpochReset source is unavailable or no longer matches the verified digest.",
+            active_renderer=active_renderer,
+            encoding_name=encoding_name,
+            token_counter=token_counter,
+        )
+
     potential_saved = int(receipt.get("bytes_saved") or 0)
     epoch_payload: dict[str, Any] = {
         "schema_version": receipt["schema_version"],
@@ -1222,7 +1246,9 @@ def apply_turn_epoch_prefetch_to_request(
     ext_bytes, ext_tokens = (
         (None, None)
         if has_inline_exploratory
-        else _external_verified_baseline(receipt, encoding_name=encoding_name, token_counter=token_counter)
+        else _external_verified_baseline(
+            receipt, verified_source=verified_source, encoding_name=encoding_name, token_counter=token_counter,
+        )
     )
     host_input_measurable = (
         active_renderer is not None

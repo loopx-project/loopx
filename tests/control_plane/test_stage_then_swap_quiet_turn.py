@@ -171,8 +171,9 @@ def test_default_off_turn_and_hook_have_zero_behavior_drift(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("source_change", [None, "removed", "changed"])
 def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, source_change: str | None,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -219,7 +220,19 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         call_counter["count"] += 1
         return real_subproc(*args, **kwargs)
 
+    def apply_after_source_change(request, receipt, **kwargs):
+        # The real reader and staging gate have already verified the source.
+        assert receipt["operator"] == "EpochReset"
+        if source_change == "removed":
+            capture_file.unlink()
+        else:
+            capture_file.write_text('{"summary":"a different capture"}', encoding="utf-8")
+        return real_apply(request, receipt, **kwargs)
+
     monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", counting_subproc)
+    if source_change is not None:
+        real_apply = ep_mod.apply_turn_epoch_prefetch_to_request
+        monkeypatch.setattr(ep_mod, "apply_turn_epoch_prefetch_to_request", apply_after_source_change)
 
     epoch_cfg = {
         "enabled": True,
@@ -267,6 +280,17 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert call_counter["count"] == 1
 
     ep = first["epoch_prefetch"]
+    if source_change is not None:
+        assert ep["operator"] == "KeepRaw"
+        assert ep["fallback_reason"] == "source_digest_mismatch"
+        assert ep["round_trips_saved"] == 0
+        seen = json.loads(seen_log.read_text(encoding="utf-8"))[0]["epoch_prefetch"]
+        assert seen["operator"] == "KeepRaw"
+        assert "hydrated_text" not in seen
+        assert seen["preserved_failure_facts"] == epoch_cfg["failure_facts"]
+        assert "preserve regression test coverage" in seen["preserved_open_obligations"]
+        return
+
     assert ep["operator"] == "EpochReset"
     assert ep["trust_level"] == "tool"
     assert ep["exit_code"] == 0
