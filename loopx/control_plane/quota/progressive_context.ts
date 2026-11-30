@@ -4,6 +4,7 @@ import {AgentScopeFrontierAction} from "../agents/agent_scope_frontier.generated
  * addressed in the immutable source. This plan changes no canonical state. */
 import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
+import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
@@ -318,6 +319,44 @@ function observedTextAppend(value: unknown, proof: unknown, identity: ReturnType
   return {prefixBytes, suffix: bytes.subarray(prefixBytes).toString("utf8")};
 }
 
+function deferReadySettlementAuthoring(payload: JsonObject, deferred: JsonObject[],
+    instructions: JsonObject[], deferExplore: boolean): void {
+  const interaction = jsonObject(payload.interaction_contract);
+  if (!interaction || !readySettlementIdentity(payload, interaction, jsonObject(at(payload, SETTLEMENT_PLAN_PATH)))
+      || payload.autonomous_replan_obligation != null || payload.replan_action_packet != null) return;
+  const vision = reusableVisionAuthoring(payload);
+  if (!vision) return;
+  // Keep the decision rules and executable templates in the ready view.
+  // The full authoring contract remains in the pinned source for this Turn.
+  const value = jsonObject(at(payload, vision.path))!;
+  deferred.push({path: vision.path, read_instruction:
+    "Before composing a Vision, select its supporting_material_pointer from this capture through context_details. "});
+  instructions.push({path: vision.path, value: {
+    schema_version: value.schema_version,
+    rule: value.rule,
+    continuation_review: value.continuation_review,
+    supporting_material_pointer: pointer(vision.path),
+  }});
+
+  if (!deferExplore) return;
+  const path = [...vision.path.slice(0, -1), "optional_attachments"];
+  const attachments = at(payload, path);
+  const explore = exploreResultWritebackAffordance();
+  if (!isDeepStrictEqual(attachments, [explore])) return;
+  deferred.push({path, read_instruction:
+    "Before using the optional Explore attachment, select its supporting_material_pointer through context_details. "});
+  instructions.push({path, value: [{
+    capability_id: explore.capability_id,
+    option: explore.option,
+    inline_option: explore.inline_option,
+    inline_field: explore.inline_field,
+    attachment_schema: explore.attachment_schema,
+    required: explore.required,
+    path_delta_attachment_schema: explore.path_delta_attachment_schema,
+    supporting_material_pointer: pointer(path),
+  }]});
+}
+
 /** Digests stay in the private observed-read journal, never repeated to the model.
  * The existing exact-source identity preserves non-JS numeric spellings. */
 export function contextReadSectionDigests(request: JsonObject, paths: Path[], exactBody?: ReusableExactBody): JsonObject {
@@ -584,6 +623,7 @@ export function progressiveContextPlan(request: JsonObject,
     && !requiredCapabilities.has("explore")
     && payload.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
     && payload.replan_action_packet == null;
+  deferReadySettlementAuthoring(payload, deferred, instructions, allowExploreGraphDeferral);
   const sources = at(payload, sourcePath);
   if (Array.isArray(sources)) sources.forEach((value, i) => {
     const source = jsonObject(value), content = jsonObject(source?.content);
