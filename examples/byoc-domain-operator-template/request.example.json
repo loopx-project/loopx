@@ -1,0 +1,9 @@
+{
+  "schema_version": "byoc_domain_operator_example_v0",
+  "domain_state": {
+    "order": "synthetic-order",
+    "requested": 3,
+    "reserved": 5,
+    "store_identity": "postgresql:0123456789abcdef0123456789abcdef"
+  }
+}
