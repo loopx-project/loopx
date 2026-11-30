@@ -1023,6 +1023,11 @@ export function PersonalWorkspacePage({
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const channelScrollRef = useRef<HTMLDivElement>(null);
   const followConversationRef = useRef(true);
+  const [followingConversation, setFollowingConversation] = useState(true);
+  const setConversationFollowing = useCallback((following: boolean) => {
+    followConversationRef.current = following;
+    setFollowingConversation(following);
+  }, []);
   const readReturnRef = useRef<string | undefined>(undefined);
   const conversationScrollTopRef = useRef(0);
   const [showLatestMessage, setShowLatestMessage] = useState(false);
@@ -1470,7 +1475,7 @@ export function PersonalWorkspacePage({
   }, [timelineKey, goalDraftTargetChanged]);
   const conversationOpen = (!agentWorkActive || managedWorkActive) && (selectedGoal ? selectedGoalTab === "chat" : managerChatOpen);
   const boundHistory = Boolean(originalConversation);
-  const onReadTimelineMessage = useCallback(() => { followConversationRef.current = false; }, []);
+  const onReadTimelineMessage = useCallback(() => { setConversationFollowing(false); }, [setConversationFollowing]);
   const historyPositionScope = JSON.stringify([selectionScope, conversationKey, selectedAgentId,
     conversationMessageFocus?.sessionId, conversationMessageFocus?.messageId]);
   const [positionedHistoryScope, setPositionedHistoryScope] = useState<string | null>(null);
@@ -1485,7 +1490,7 @@ export function PersonalWorkspacePage({
   const latestMessage = managerMessages.at(-1);
   const latestMessageTextLength = latestMessage?.text.length ?? 0;
   function scrollToLatestMessage() {
-    followConversationRef.current = true;
+    setConversationFollowing(true);
     setShowLatestMessage(false);
     const scroller = channelScrollRef.current;
     if (scroller) {
@@ -1499,7 +1504,7 @@ export function PersonalWorkspacePage({
     const start = scroller ? returnedAnswerStart(scroller) : null;
     if (!scroller || !start || start.key === readReturnRef.current) return false;
     readReturnRef.current = start.key;
-    followConversationRef.current = false;
+    setConversationFollowing(false);
     scroller.scrollTop = start.top;
     conversationScrollTopRef.current = scroller.scrollTop;
     setShowLatestMessage(false);
@@ -1507,7 +1512,7 @@ export function PersonalWorkspacePage({
   }
   useLayoutEffect(() => {
     readReturnRef.current = undefined;
-    followConversationRef.current = !conversationMessageFocus;
+    setConversationFollowing(!conversationMessageFocus);
     conversationScrollTopRef.current = channelScrollRef.current?.scrollTop ?? 0;
     setPositionedHistoryScope(null);
     setShowLatestMessage(false);
@@ -1540,7 +1545,7 @@ export function PersonalWorkspacePage({
     const readQuote = (event: Event) => {
       const details = event.target;
       if (!(details instanceof HTMLDetailsElement) || !details.open || !details.classList.contains("conversation-reply-context")) return;
-      followConversationRef.current = false;
+      setConversationFollowing(false);
       window.cancelAnimationFrame(frame);
       frame = window.requestAnimationFrame(() => details.querySelector("summary")?.scrollIntoView({block: "nearest"}));
     };
@@ -2615,7 +2620,7 @@ export function PersonalWorkspacePage({
       return;
     }
     if (sending) return;
-    followConversationRef.current = true;
+    setConversationFollowing(true);
     setShowLatestMessage(false);
     if (loopxMode?.session_id === conversationSessionId && loopxMode?.enabled && loopxMode.active_turn_id && conversationSessionId) {
       if (pendingImages.length) {
@@ -3068,13 +3073,17 @@ export function PersonalWorkspacePage({
               onExecute={(operation, settings) => callbacks.onStartLoopX?.(operation, selectedAgentId, selectedGoalId, settings)}
             /> : null}
           <div className="personal-channel-scroll" data-agent-work={agentWorkActive && !managedWorkActive || undefined} data-active-goal-view={selectedGoal ? selectedGoalTab : undefined} ref={channelScrollRef}
+            // The app owns return/latest anchoring while following. Browser
+            // anchoring can otherwise look like an upward reader scroll when
+            // native history grows. Restore native anchoring while reading.
+            style={conversationOpen && followingConversation ? {overflowAnchor: "none"} : undefined}
             onScroll={(event) => {
               if (!conversationOpen) return;
               const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
               const nearBottom = scrollHeight - scrollTop - clientHeight < 64;
               // Growing content or a shorter viewport is not a reader moving up.
-              if (nearBottom) followConversationRef.current = true;
-              else if (scrollTop < conversationScrollTopRef.current) followConversationRef.current = false;
+              if (nearBottom) setConversationFollowing(true);
+              else if (scrollTop < conversationScrollTopRef.current) setConversationFollowing(false);
               conversationScrollTopRef.current = scrollTop;
               setShowLatestMessage(!nearBottom);
             }}>
