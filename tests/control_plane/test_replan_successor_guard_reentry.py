@@ -1,13 +1,16 @@
 """A canonical successor changes the frontier, never the original Turn binding."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timedelta
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -20,12 +23,46 @@ from test_replan_successor_durable_ack import AGENT, GOAL, history
 from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.goals.goal_vision import compact_goal_vision_packet, normalize_goal_vision_packet
 from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
 
 
 TURN = "turn-periodic-successor-review"
 ROOT = Path(loopx.__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_cli(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.cli import main as cli_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = cli_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, later_vision: bool = False, future_monitor: bool = True, initial_todos: list[dict] | None = None, handoff_mode: str = "soft_claim"):
@@ -74,18 +111,22 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, 
         goal_id=GOAL, todos=initial_todos or [], handoff_mode=handoff_mode, leases=[],
     ), state_path=state, provider=provider)
 
-    def call(*args: str, expected_code: int = 0) -> dict:
+    def call(*args: str, expected_code: int = 0, via_subprocess: bool = False) -> dict:
         # This fixture inspects the authority decision; checkpoint tests cover
         # presentation and follow its captured reader to the delivered policy.
         if args[:2] == ("quota", "should-run") and not any(
             arg == "--context-delivery" or arg.startswith("--context-delivery=") for arg in args
         ):
             args = (*args, "--context-delivery", "off")
-        result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-            "--runtime-root", str(runtime), "--format", "json", *args], cwd=ROOT,
-            capture_output=True, text=True, timeout=60)
-        payload = json.loads(result.stdout)
-        assert result.returncode == expected_code, {k: payload.get(k) for k in ["error", "reason", "autonomous_replan_obligation", "heartbeat_receipt", "goal_frontier_projection"]}
+        argv = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args]
+        if via_subprocess:
+            result = subprocess.run([sys.executable, "-m", "loopx.cli", *argv], cwd=ROOT,
+                capture_output=True, text=True, timeout=60)
+            returncode, stdout = result.returncode, result.stdout
+        else:
+            returncode, stdout, _ = _invoke_loopx_cli(argv, cwd=ROOT)
+        payload = json.loads(stdout)
+        assert returncode == expected_code, {k: payload.get(k) for k in ["error", "reason", "autonomous_replan_obligation", "heartbeat_receipt", "goal_frontier_projection"]}
         return payload
 
     if later_vision and future_monitor:
@@ -249,6 +290,7 @@ def test_successor_cli_reads_policy_with_context_delivery(
             "--codex-app-current-rrule", "FREQ=MINUTELY;INTERVAL=3",
             "--context-delivery", context_delivery,
             "--codex-context-dir", str(native), "--decision-output-root", str(captures),
+            via_subprocess=(provider == "sqlite" and context_delivery == "off"),
         )
         if context_delivery == "on":
             assert presented["schema_version"] == "context_capture_navigation_v1"
@@ -472,6 +514,11 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
 
     # Execute the returned commands unchanged; no invented progress fields,
     # successor completion or unverified spend admission are supplied by us.
+    if interleaved_ack == "precise":
+        # now_utc_iso() truncates to whole seconds; advance past admitted+1us so refreshed sorts strictly newer.
+        cutoff = admitted + timedelta(microseconds=1)
+        while datetime.now(timezone.utc).replace(microsecond=0) <= cutoff:
+            time.sleep(0.02)
     refreshed = call(*shlex.split(actions[0])[1:], "--no-global-sync", "--suppress-external-sinks")
     assert refreshed["settlement_progress"]["state"] == "spend_required"
     persisted = json.loads(Path(refreshed["json_path"]).read_text())

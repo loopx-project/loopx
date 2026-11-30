@@ -1,5 +1,7 @@
 """Real CLI consumers with SQLite authority and no Markdown source."""
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -10,14 +12,46 @@ from pathlib import Path
 
 import pytest
 
-from loopx.control_plane.effect_runtime import effect_runtime_result
-
+from loopx.control_plane.effect_runtime import effect_runtime_result, restart_effect_runtime
 from tests.control_plane.canonical_authority_fixture import (
     assert_todo_read_unchanged, initialize_canonical_authority, isolate_sqlite_runtime,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.coordination.coordination_state_contract import TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION, TODO_DOMAIN_RECORD_FIELDS
 from loopx.control_plane.coordination.local_authority_shadow_projection import canonical_bytes
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_cli(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.cli import main as cli_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = cli_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
 def test_sqlite_cli_reopens_updates_and_recovers_missing_markdown(tmp_path, monkeypatch):
@@ -46,17 +80,21 @@ def test_sqlite_cli_reopens_updates_and_recovers_missing_markdown(tmp_path, monk
     initialize_canonical_authority(runtime, "sqlite-goal", projection, state_path=state, provider="sqlite")
     state.unlink()
 
-    def cli(*args, expected_code=0):
-        process = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-            "--format", "json", "todo", *args, "--goal-id", "sqlite-goal"],
-            capture_output=True, text=True, encoding="utf-8", timeout=60)
-        assert process.returncode == expected_code, process.stdout + process.stderr
-        return json.loads(process.stdout)
+    def cli(*args, expected_code=0, via_subprocess: bool = False):
+        argv = ["--registry", str(registry), "--format", "json", "todo", *args, "--goal-id", "sqlite-goal"]
+        if via_subprocess:
+            process = subprocess.run([sys.executable, "-m", "loopx.cli", *argv],
+                capture_output=True, text=True, encoding="utf-8", timeout=60)
+            returncode, stdout, stderr = process.returncode, process.stdout, process.stderr
+        else:
+            returncode, stdout, stderr = _invoke_loopx_cli(argv)
+        assert returncode == expected_code, stdout + stderr
+        return json.loads(stdout)
 
     assert "Original task" in json.dumps(cli("list"))
     assert not state.exists()
     updated = cli("update", "--role", "agent", "--todo-id", "todo_sqlite", "--agent-id", "agent-a",
-        "--text", "Updated through SQLite")
+        "--text", "Updated through SQLite", via_subprocess=True)
     assert updated["source_authority"] == "sqlite_v0"
     assert updated["projection_delivery"] == "delivered", json.dumps(updated, indent=2)
     assert "Updated through SQLite" in state.read_text()
@@ -427,3 +465,90 @@ def test_installed_ordinary_lifecycle_keeps_archived_work_and_receipts_on_exit(
     runs = [json.loads(line) for line in (runtime / "goals" / goal / "runs/index.jsonl").read_text().splitlines()]
     assert sum(row.get("classification") == "quota_slot_spent" for row in runs) == 1
     assert sum(row.get("classification") == "validated_progress" for row in runs) == 1
+
+
+def test_delegation_accepted_result_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import delegation_results
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    target = tmp_path / "out.txt"
+    target.write_text("ok", encoding="utf-8")
+
+    class _FakeService:
+        def _validate(self, binding):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"plan": {"ok": True}}
+
+    monkeypatch.setattr(
+        delegation_results,
+        "effect_runtime_result",
+        lambda method, payload, **kw: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"status": "ok"}),
+    )
+    out = delegation_results.accepted_result(
+        _FakeService(),
+        {"workspace": str(tmp_path), "output_refs": ["out.txt"]},
+    )
+    assert out["validation"]["status"] == "ok"
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_build_global_risks_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx import global_risks
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(
+        global_risks,
+        "collect_status",
+        lambda **kwargs: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"ok": True}),
+    )
+
+    def _stop_risks(method, payload, **kw):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        raise RuntimeError("spy-stop")
+
+    monkeypatch.setattr(global_risks, "effect_runtime_result", _stop_risks)
+    monkeypatch.setattr(global_risks, "_read_host_poll_sources", lambda rp, limit: {})
+    with pytest.raises(RuntimeError, match="spy-stop"):
+        global_risks.build_global_risks(
+            registry_path=tmp_path / "registry.json",
+            runtime_root_override=None,
+            agent_id="antigravity",
+            time_range="24h",
+            limit=10,
+        )
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_reward_memory_configuration_summary_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.capabilities.reward_memory import configuration
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(
+        configuration,
+        "operator_inbox_binding",
+        lambda **kwargs: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"status": "ok"}),
+    )
+    monkeypatch.setattr(
+        configuration,
+        "effect_runtime_result",
+        lambda method, payload, **kw: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"agent_bindings": []}),
+    )
+    summary = configuration.reward_memory_goal_configuration_summary({
+        "id": "g1",
+        "coordination": {"registered_agents": []},
+        "control_plane": {"reward_memory": {"agent_bindings": {}}},
+    })
+    assert summary["agent_bindings"] == []
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

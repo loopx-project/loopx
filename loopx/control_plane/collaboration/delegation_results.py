@@ -16,7 +16,11 @@ from collections import deque
 
 from .inbox import _entry, _read, _write
 from .peers import input_readiness, require_operation_id
-from ..effect_runtime import effect_runtime_result, EffectRuntimeRemoteError
+from ..effect_runtime import (
+    EffectRuntimeRemoteError,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...file_lock import exclusive_file_lock
 
 
@@ -45,6 +49,12 @@ def _artifacts(binding):
 
 
 def accepted_result(service, binding):
+    """Collect and validate bounded delegation artifacts inside one request scope."""
+    with effect_runtime_request_scope():
+        return _accepted_result_scoped(service, binding)
+
+
+def _accepted_result_scoped(service, binding):
     before = _artifacts(binding)
     validation = service._validate(binding)  # Executes the current canonical rules.
     after = _artifacts(binding)
@@ -155,6 +165,12 @@ def require_dependencies(service, binding, brief):
 
 
 def adoption_evidence(service, operation_id, consumer_operation_id):
+    """Build adoption evidence inside a single effect-runtime request scope."""
+    with effect_runtime_request_scope():
+        return _adoption_evidence_scoped(service, operation_id, consumer_operation_id)
+
+
+def _adoption_evidence_scoped(service, operation_id, consumer_operation_id):
     require_operation_id(operation_id)
     require_operation_id(consumer_operation_id)
     source = service._read_current(operation_id)
@@ -170,6 +186,12 @@ def adoption_evidence(service, operation_id, consumer_operation_id):
 
 
 def adopt_result(service, operation_id, consumer_operation_id):
+    """Adopt an accepted delegation result inside a single request scope."""
+    with effect_runtime_request_scope():
+        return _adopt_result_scoped(service, operation_id, consumer_operation_id)
+
+
+def _adopt_result_scoped(service, operation_id, consumer_operation_id):
     path = service.path(require_operation_id(operation_id))
     # Accepted rows are terminal; serialize with the original worker and other decisions.
     with exclusive_file_lock(path):
@@ -189,6 +211,12 @@ def adopt_result(service, operation_id, consumer_operation_id):
 
 
 def result_relationships(service, operation_id):
+    """Evaluate result dependencies and adoptions inside one request scope."""
+    with effect_runtime_request_scope():
+        return _result_relationships_scoped(service, operation_id)
+
+
+def _result_relationships_scoped(service, operation_id):
     row = _read(service.path(operation_id))
     binding = service._bound(row)
     links, current_use = _dependency_observation(service, binding, operation_brief(service, row))
