@@ -1120,34 +1120,38 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
   return {cue, fields, path: [...REPLAN_CONTEXT_PATH, "explore_basis", "work_yardsticks", index]};
 }
 
-function requiredManagerAgenda(value: unknown, requiredReads: unknown[]): JsonObject | undefined {
+function requiredManagerAgenda(value: unknown, requiredReads: unknown[], projectedPath?: Path): JsonObject | undefined {
   const {content, ...read} = jsonObject(value) ?? {};
   const source = jsonObject(content), agenda = jsonObject(source?.unfinished_delegations);
+  const projected = projectedPath !== undefined && agenda?.items === undefined
+    && agenda?.supporting_material_pointer === pointer(projectedPath);
   if (read.source !== "turn_start_capability_hook" || read.kind !== "operator_inbox"
       || read.capability_id !== "manager-context" || read.hook_id !== "manager.context_inbox"
       || read.ordering !== "before_work" || typeof read.command !== "string" || !read.command
       || source?.ok !== true || source.read_complete !== false
       || !agenda || agenda.read_command !== read.command || agenda.count_unit !== "request"
       || agenda.scan_complete !== true || agenda.unavailable_count !== 0
-      || !Array.isArray(agenda.items)
+      || (!Array.isArray(agenda.items) && !projected)
       || !known(agenda, ["count_unit", "items", "incoming_count", "outgoing_count", "omitted_count",
-        "return_attention", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction"])
+        "return_attention", "scan_complete", "unavailable_count", "observed_at", "read_command", "instruction",
+        ...(projected ? ["supporting_material_pointer"] : [])])
       || !requiredReads.some(required => isDeepStrictEqual(required, read))) return undefined;
   return agenda;
 }
 
 /** A pending Manager Inbox read already delivers these scoped request rows. */
-function managerAgendaOpeningFields(value: unknown, requiredReads: unknown[]): string[] | undefined {
-  const agenda = requiredManagerAgenda(value, requiredReads);
+function managerAgendaOpeningFields(value: unknown, requiredReads: unknown[], agendaPath: Path): string[] | undefined {
+  const agenda = requiredManagerAgenda(value, requiredReads, agendaPath);
   if (!agenda) return undefined;
   const {incoming_count: incoming, outgoing_count: outgoing, omitted_count: omitted, items} = agenda;
   if (typeof incoming !== "number" || !Number.isSafeInteger(incoming) || incoming < 0
       || typeof outgoing !== "number" || !Number.isSafeInteger(outgoing) || outgoing < 0
       || typeof omitted !== "number" || !Number.isSafeInteger(omitted) || omitted < 0
-      || !Array.isArray(items)
-      || !Number.isSafeInteger(incoming + outgoing) || incoming + outgoing !== items.length + omitted
-      || Buffer.byteLength(JSON.stringify(items), "utf8") < 2048) return undefined;
+      || !Number.isSafeInteger(incoming + outgoing) || omitted > incoming + outgoing) return undefined;
+  if (Array.isArray(items) && (incoming + outgoing !== items.length + omitted
+      || Buffer.byteLength(JSON.stringify(items), "utf8") < 2048)) return undefined;
   const fields = ["incoming_count", "outgoing_count", "scan_complete"];
+  if (items === undefined) fields.push("supporting_material_pointer");
   if (omitted === 0) return fields;
   // A complete scan can have a bounded display. Preserve the omission count
   // and reconciliation guidance while leaving the rows to the required read.
@@ -1158,8 +1162,8 @@ function managerAgendaOpeningFields(value: unknown, requiredReads: unknown[]): s
 }
 
 /** Keep only returned-result identities in the first page; full Inbox text stays on its owner read. */
-function managerReturnAttention(value: unknown, requiredReads: unknown[]): JsonObject | undefined {
-  const agenda = requiredManagerAgenda(value, requiredReads);
+function managerReturnAttention(value: unknown, requiredReads: unknown[], agendaPath: Path): JsonObject | undefined {
+  const agenda = requiredManagerAgenda(value, requiredReads, agendaPath);
   const attention = jsonObject(agenda?.return_attention);
   if (!attention || !known(attention, ["count", "items", "omitted_count"])
       || typeof attention.count !== "number" || !Number.isSafeInteger(attention.count) || attention.count <= 0
@@ -1280,10 +1284,11 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     ? channel.required_reads : [];
   const sources = object(channel?.work_context)?.sources;
   const sourceRows = Array.isArray(sources) ? sources.map((source, index) => ({source, index})) : [];
-  const attentionSources = sourceRows.filter(({source}) => managerReturnAttention(source, requiredInboxReads));
+  const work = ["interaction_contract", "agent_channel", "work_context"];
+  const attentionSources = sourceRows.filter(({source, index}) => managerReturnAttention(source, requiredInboxReads,
+    [...work, "sources", index, "content", "unfinished_delegations"]));
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);
-  const work = ["interaction_contract", "agent_channel", "work_context"];
   include(...work, "instruction");
   if (deferredReentry) {
     // Surface the owner's reopen and same-Turn guard before the long read.
@@ -1363,7 +1368,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include(...source, "content", field);
     include(...source, "content", "read_complete");
     const agendaPath = [...source, "content", "unfinished_delegations"];
-    const agendaFields = managerAgendaOpeningFields(_source, requiredInboxReads);
+    const agendaFields = managerAgendaOpeningFields(_source, requiredInboxReads, agendaPath);
     if (agendaFields) {
       for (const field of agendaFields) include(...agendaPath, field);
     } else include(...agendaPath);
