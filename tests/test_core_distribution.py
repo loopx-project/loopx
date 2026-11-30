@@ -1173,6 +1173,16 @@ def test_installed_core_starts_one_checked_task_from_goal_text(core_python, tmp_
     assert spends.read_text().count("quota_slot_spent") == 1
 
 
+def _warm_effect_runtime_without_caller_node(core_python, cwd, path):
+    command = [core_python, "-I", "-c",
+        "from loopx.control_plane.effect_runtime import effect_runtime_result; "
+        "assert effect_runtime_result('runtime.ping', {})['ready'] is True"]
+    for overrides in (None, {"PATH": path}):
+        ping = subprocess.run(command, cwd=cwd, env=_environment(core_python, overrides),
+            capture_output=True, text=True, timeout=60)
+        assert ping.returncode == 0, (ping.stdout, ping.stderr)
+
+
 @pytest.mark.parametrize("host", ["generic-cli", "codex-cli"])
 @pytest.mark.parametrize("warm", [False, True], ids=["cold-runtime", "warm-runtime"])
 def test_installed_core_first_task_preflights_caller_node(core_python, tmp_path, monkeypatch, host, warm):
@@ -1212,13 +1222,7 @@ def test_installed_core_first_task_preflights_caller_node(core_python, tmp_path,
     arguments += ["--validation-command-json", json.dumps([core_python, "-I", "-c", check])]
 
     if warm:
-        ping_command = [core_python, "-I", "-c",
-            "from loopx.control_plane.effect_runtime import effect_runtime_result; "
-            "assert effect_runtime_result('runtime.ping', {})['ready'] is True"]
-        for overrides in (None, {"PATH": fixture_path}):
-            ping = subprocess.run(ping_command, cwd=tmp_path, env=_environment(core_python, overrides),
-                capture_output=True, text=True, timeout=60)
-            assert ping.returncode == 0, (ping.stdout, ping.stderr)
+        _warm_effect_runtime_without_caller_node(core_python, tmp_path, fixture_path)
 
     for path in (fixture_path, os.pathsep.join([str(outdated), fixture_path])):
         refused = json.loads(_run(core_python, arguments, tmp_path,
@@ -1554,6 +1558,7 @@ def test_installed_core_recovers_first_goal_publication(core_python, tmp_path, m
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
     project = tmp_path / "first-work"
     project.mkdir()
     runtime = project / ".loopx/runtime"
@@ -1591,6 +1596,21 @@ bootstrap.atomic_write_state_text=kill_after(bootstrap.atomic_write_state_text)
     assert state.exists() == (phase == "initial-source")
     assert not (project / "host-invocations").exists()
 
+    no_node = str(Path(core_python).parent)
+    assert shutil.which("node", path=no_node) is None
+    _warm_effect_runtime_without_caller_node(core_python, tmp_path, no_node)
+    before_state = state.read_bytes() if state.is_file() else None
+    refused = json.loads(_run(core_python, arguments, project,
+        environment={"PATH": no_node}, expected=1).stdout)
+    assert refused.get("diagnostic_code") == "node_unavailable", (
+        refused.get("status"), refused.get("error_code"), refused.get("validation_stage")
+    )
+    assert "repeat the original command" in refused["recommended_action"]
+    assert registry.read_bytes() == before
+    assert (state.read_bytes() if state.is_file() else None) == before_state
+    assert not list((runtime / "goals/first-work-goal/turns").glob("*.json"))
+    assert not (project / "host-invocations").exists()
+
     _configure_first_goal_storage(core_python, project, runtime, "file" if provider == "sqlite" else "sqlite")
     changed = list(arguments)
     changed[changed.index("--goal-text") + 1] = "Start an unrelated task."
@@ -1601,6 +1621,7 @@ bootstrap.atomic_write_state_text=kill_after(bootstrap.atomic_write_state_text)
 
     recovered = json.loads(_run(core_python, arguments, project).stdout)
     assert recovered["status"] == "committed" and recovered["validation"]["status"] == "passed"
+    assert recovered["effects"]["host_invoked"] and recovered["effects"]["quota_spent"]
     assert recovered["turn_instance_id"] == goal["creation_operation_id"]
     assert state.is_file() and registry.read_bytes() == before
     readback = json.loads(_run(core_python, ["--registry", str(registry), "--format", "json",
@@ -1608,7 +1629,7 @@ bootstrap.atomic_write_state_text=kill_after(bootstrap.atomic_write_state_text)
     assert readback["todo"]["status"] == "done"
     assert readback["authority_read"]["source_authority"] == f"{provider}_v0"
     assert json.loads((project / "squares.json").read_text()) == [0, 1, 4, 9, 16, 25, 36, 49]
-    replay = json.loads(_run(core_python, arguments, project).stdout)
+    replay = json.loads(_run(core_python, arguments, project, environment={"PATH": no_node}).stdout)
     assert replay["todo_id"] == recovered["todo_id"] and replay["resume_turn_key"] == recovered["resume_turn_key"]
     assert replay["replayed"] and not any(replay["effects"].values())
     assert (project / "host-invocations").read_text().splitlines() == ["called"]

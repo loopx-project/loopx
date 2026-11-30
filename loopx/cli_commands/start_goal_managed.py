@@ -90,7 +90,7 @@ def _register_first_goal(
     display_name: str | None,
     operation_id: str,
     write_scope: list[str],
-) -> None:
+) -> str | None:
     if not registry_path.exists():
         # The worker bridge needs local Node even when the Effect daemon is already running.
         _node_executable()
@@ -106,7 +106,7 @@ def _register_first_goal(
             )
             if not receipt.get("ok"):
                 raise RuntimeError(str(receipt.get("error") or "The Goal could not be registered"))
-            return
+            return None
         except GoalCreationConflictError:
             # A concurrent publication may have completed the same operation.
             pass
@@ -114,7 +114,21 @@ def _register_first_goal(
     goal = find_registry_goal(registry, goal_id)
     if goal is None or goal.get("creation_operation_id") != operation_id or goal.get("repo") != str(project):
         raise ValueError("This project is already connected. Use its original start request or inspect the existing goal.")
+    resume = find_loopx_turn_key_by_instance(
+        runtime_root, goal_id=goal_id, agent_id=agent_id, turn_instance_id=operation_id,
+    )
+    if resume is None:
+        _node_executable()
+    else:
+        # A warm runtime can replay a saved result with no caller-side Node.
+        recovery = inspect_loopx_turn_journal(
+            runtime_root, goal_id=goal_id, agent_id=agent_id, turn_key=resume,
+        )["recovery_decision"]
+        if (isinstance(recovery, dict) and recovery.get("action") == "continue"
+                and recovery.get("reinvoke_host") is True):
+            _node_executable()
     initialize_first_goal_storage(runtime_root, goal, registry_path=registry_path, objective=objective)
+    return resume
 
 
 def execute_managed_start(
@@ -205,7 +219,7 @@ def execute_managed_start(
         turn_args.resume_turn_key = resume
         turn_args.retry_failed_turn = True
     else:
-        _register_first_goal(
+        resume = _register_first_goal(
             registry_path=registry_path, runtime_root=runtime_root, project=project,
             goal_id=goal_id, agent_id=agent_id, objective=objective,
             display_name=display_name, operation_id=operation_id, write_scope=write_scope,
@@ -219,10 +233,11 @@ def execute_managed_start(
         if not todo.get("ok") or not todo.get("todo_id"):
             raise RuntimeError("The goal was registered. Retry the same start request to recover its first task.")
         todo_id = str(todo["todo_id"])
-        resume = find_loopx_turn_key_by_instance(
-            runtime_root, goal_id=goal_id, agent_id=agent_id, turn_instance_id=operation_id,
-        )
-        if resume:
+        if resume is None:
+            resume = find_loopx_turn_key_by_instance(
+                runtime_root, goal_id=goal_id, agent_id=agent_id, turn_instance_id=operation_id,
+            )
+        if resume is not None:
             turn_args.resume_turn_key = resume
         else:
             claimed = update_goal_todo(
