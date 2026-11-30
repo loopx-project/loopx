@@ -19,12 +19,15 @@ heartbeat workers enable this adapter; plain/native-Goal and governed Turn
 workers retain their existing routes. This changes failed heartbeat dispatch,
 not task scoring, submission allowances, model selection or account selection.
 
-The cooperating Host returns `ok`, an agent-scoped `session.session_id`, and on
-failure the existing `loopx_turn_host_failure_v0` record in `host_failure`.
-One returned process observation has attempt 1; the supervisor owns the durable
-attempt count for its configuration. No provider prose, tool output or credential
-belongs in that record. Invalid/truncated output, process timeout, a changed
-session or an unrecognized failure stays unknown.
+The cooperating Host echoes `LOOPX_HOST_ATTEMPT_ID` in `host_attempt_id` and
+returns `ok` and an agent-scoped `session.session_id`. On failure it supplies
+the existing `loopx_turn_host_failure_v0` record in `host_failure`. One returned
+process observation has attempt 1. The supervisor owns the durable attempt count
+for its configuration. Keep provider prose, tool output and credentials out of
+the failure record. A matching attempt ID is required to adopt a session or
+qualify a retry. An absent or mismatched ID leaves the original attempt pending.
+Invalid or truncated output, process timeout, a changed session and unrecognized
+failures also remain unknown.
 
 Before invoking the Host, the worker atomically persists a started attempt and
 holds a nonblocking single-consumer lock for the configured state path. An

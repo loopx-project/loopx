@@ -405,6 +405,9 @@ their existing adapters. An observed Host success is transport confirmation,
 not Turn completion, an ACK or permission to spend. Automatic eligibility stays
 narrower than explicit repaired retry; the invocation-only query marker adds no
 setting or activation, and omission/false retains the existing explicit query.
+The guarded wake validates the existing Host attempt echo through the same typed
+owner. Session adoption and retry eligibility require the matching attempt ID.
+A receipt with an absent or mismatched ID leaves the original attempt pending.
 The [original worker](../../../tests/test_external_scheduler_worker.py),
 [boundary checks](../../../tests/control_plane/test_host_failure_policy_transport.py)
 and [File/SQLite managed CLI](../../../tests/test_loopx_turn_managed_step.py)
