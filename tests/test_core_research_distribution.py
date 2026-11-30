@@ -153,8 +153,10 @@ def test_installed_research_inventory_and_help_are_passive(core_python, tmp_path
     )
     script = '''
 import json, sys
+from contextlib import redirect_stdout
 from importlib.metadata import distribution
 from importlib.util import find_spec
+from io import StringIO
 from loopx.capabilities.deep_research.catalog_entry import RESEARCH_MODULES
 from loopx.entrypoint import main
 from loopx.release_manifest import _distribution_runtime_fingerprint
@@ -176,6 +178,11 @@ if installed:
 assert _distribution_runtime_fingerprint() is not None
 assert main(["capability", "list", "--format", "json"]) == 0
 assert main(["commands", "--format", "json"]) == 0
+with redirect_stdout(StringIO()):
+    try:
+        assert main(["explore", "turn-context", "--help"]) == 0
+    except SystemExit as exc:
+        assert exc.code == 0
 assert all(module not in sys.modules for module in RESEARCH_MODULES)
 '''
     probe = subprocess.run(

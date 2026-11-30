@@ -1249,18 +1249,18 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 		register(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command in {"explore", "deepresearch", "external-evidence"} and _standalone_core():
+		parser, subparsers = build_cli_parser()
+		if _command_argv(raw_argv)[:2] == ["explore", "turn-context"]:
+			from .cli_commands.explore_turn_context import register_explore_turn_context
+
+			explore = subparsers.add_parser("explore")
+			register_explore_turn_context(
+				explore.add_subparsers(dest="explore_command", required=True), add_subcommand_format
+			)
+			return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 		from .capabilities.deep_research.catalog_entry import RESEARCH_INSTALL_HINT, research_workflows_installed
 
-		parser, subparsers = build_cli_parser()
 		if not research_workflows_installed(builtin_cli_present=False):
-			if command == "explore" and _command_argv(raw_argv)[1:2] == ["turn-context"]:
-				from .cli_commands.explore_turn_context import register_explore_turn_context
-
-				explore = subparsers.add_parser("explore")
-				register_explore_turn_context(
-					explore.add_subparsers(dest="explore_command", required=True), add_subcommand_format
-				)
-				return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 			parser.error(f"{command} is unavailable in the standalone core. {RESEARCH_INSTALL_HINT}")
 		if command == "explore":
 			from .cli_commands.explore import register_explore_commands

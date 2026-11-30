@@ -11,7 +11,7 @@ OutputFormat = Callable[[argparse.Namespace], str]
 
 
 def register_explore_turn_context(
-    subcommands: argparse._SubParsersAction,
+    subcommands: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     context = subcommands.add_parser(
