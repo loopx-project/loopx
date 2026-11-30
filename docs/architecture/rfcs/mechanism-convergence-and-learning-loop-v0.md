@@ -455,7 +455,8 @@ independent method/outcome benefit remain open.
 [Steward retry reader](../../../loopx/capabilities/native_chat/steward_monitor_turns.py)
 requires a saved execution result in the current format to record no state
 write, quota debit or scheduler acknowledgement before starting a bounded retry.
-Unversioned Chat results retain their historical interpretation. The
+Unversioned Chat results retain their historical interpretation. Unknown versions
+require verification before retry. The
 [store-backed check](../../../tests/capabilities/test_steward_monitor_contract.py)
 covers retry with complete zero-write evidence and refusal when an effect is
 missing, unknown or already recorded. The managed-mode module uses one import
