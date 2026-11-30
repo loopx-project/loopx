@@ -653,7 +653,7 @@ def test_a_delivered_prompt_survives_a_long_turn_ahead_of_it(tmp_path: Path) -> 
     _home, diagnosis = _proof(
         tmp_path,
         [_event(_ts(old), "task_complete"), *noisy],
-        now=recent + timedelta(minutes=1),
+        now=recent + timedelta(seconds=400),
     )
 
     assert diagnosis["status"] == "fresh"
