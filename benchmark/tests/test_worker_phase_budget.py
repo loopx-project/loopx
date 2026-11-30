@@ -684,3 +684,123 @@ raise SystemExit(main())
     }
     assert receipt_zero.get("pending_turn_retired_reason") == "goal_launch_not_allowed"
     assert not (runtime_zero / "benchmark-pending-turn.json").exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_turn_real_cli_predispatch_work_changed_retires_pending_unless_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    import runpy
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+        read_fixture_todos,
+    )
+
+    src = Path(__file__).resolve().parents[2]
+    fixture_mod = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    goal, agent = fixture_mod["GOAL_ID"], fixture_mod["AGENT_ID"]
+
+    def setup_work_changed_case(case_dir: Path, *, inject_unavailable: bool) -> tuple[dict[str, str], Path]:
+        project, runtime, _, registry = fixture_mod["_write_fixture"](case_dir, turn_count=2)
+        state_path = project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md"
+        initialize_canonical_source_fixture(runtime, goal, state_path=state_path, provider=provider)
+        todo_id = read_fixture_todos(state_path)[0]["todo_id"]
+        codex_log = case_dir / "codex-invocations.log"
+        codex = write_python_host_fixture(
+            case_dir / "fake-codex",
+            f"#!{sys.executable}\nfrom pathlib import Path\n"
+            f"Path({str(codex_log)!r}).write_text('invoked')\n"
+            "raise SystemExit(1)\n",
+        )
+        cli = write_python_host_fixture(
+            case_dir / "loopx",
+            f"""#!{sys.executable}
+from contextlib import redirect_stdout
+import io
+from loopx.cli import main
+from loopx.cli_commands import turn_run_once
+from loopx.control_plane.turn_driver import codex_cli
+
+orig_prepare = codex_cli.prepare_codex_cli_input
+edited = False
+
+def _mutate_todo_before_launch(request):
+    global edited
+    if not edited:
+        edited = True
+        with redirect_stdout(io.StringIO()):
+            rc = main([
+                "--registry", {str(registry)!r},
+                "--runtime-root", {str(runtime)!r},
+                "--format", "json",
+                "todo", "update",
+                "--goal-id", {goal!r},
+                "--agent-id", {agent!r},
+                "--todo-id", {todo_id!r},
+                "--text", "[P0] Verify replacement work after planning.",
+            ])
+        assert rc == 0
+    return orig_prepare(request)
+
+codex_cli.prepare_codex_cli_input = _mutate_todo_before_launch
+if {inject_unavailable!r}:
+    def _unavailable_journal_readback(*args, **kwargs):
+        raise OSError("injected journal readback unavailable")
+    turn_run_once.inspect_loopx_turn_journal = _unavailable_journal_readback
+raise SystemExit(main())
+""",
+        )
+        skills = case_dir / "skills"
+        skills.mkdir()
+        env = worker_env(project) | {
+            "HOME": str(case_dir / "isolated-home"),
+            "PYTHONPATH": str(src),
+            "LOOPX_CLI": str(cli),
+            "LOOPX_GOAL_ID": goal,
+            "LOOPX_AGENT_ID": agent,
+            "LOOPX_REGISTRY": str(registry),
+            "LOOPX_RUNTIME_ROOT": str(runtime),
+            "LOOPX_EXECUTION_MODE": "turn",
+            "LOOPX_TASK_ENTRY": "loopx-planned",
+            "LOOPX_ITERATION_CONTEXT": "resume",
+            "LOOPX_TASK_STAGE": "execute",
+            "LOOPX_VALIDATION_COMMAND_JSON": json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+            "LOOPX_CODEX_HOME": str(case_dir / "codex-home"),
+            "LOOPX_SHARED_SKILLS": str(skills),
+            "LOOPX_WAKE_LOG_DIR": str(case_dir / "logs" / "wakes"),
+            "LOOPX_CODEX_SANDBOX": "workspace-write",
+            "CODEX_BIN": str(codex),
+            "LOOPX_USAGE_PING": "0",
+        }
+        monkeypatch.setenv("HOME", env["HOME"])
+        return env, runtime
+
+    # 1. Real CLI observed current_turn_work_changed retires pending cleanly.
+    env_obs, runtime_obs = setup_work_changed_case(tmp_path / f"{provider}-work-changed-observed", inject_unavailable=False)
+    receipt_obs = worker.run_once(env_obs)
+    assert receipt_obs["ok"] is False
+    turn_obs = receipt_obs["turn_execution"]
+    assert turn_obs["error_code"] == "current_turn_work_changed"
+    assert turn_obs["journal_observation"]["status"] == "observed"
+    assert turn_obs["journal_observation"]["completed_phases"] == []
+    assert turn_obs["journal_observation"]["recorded_effects"]["state_written"] is False
+    assert turn_obs["journal_observation"]["recorded_effects"]["quota_spent"] is False
+    assert turn_obs["effects"]["host_invoked"] is False
+    assert turn_obs["host_failure"]["kind"] == "contract_rejected"
+    assert turn_obs["host_failure"]["attempt"] == 1
+    assert receipt_obs.get("pending_turn_retired_reason") == "current_turn_work_changed"
+    assert not (runtime_obs / "benchmark-pending-turn.json").exists()
+    assert not (tmp_path / f"{provider}-work-changed-observed" / "codex-invocations.log").exists()
+
+    # 2. Unavailable journal readback counterfactual preserves pending with resume_turn_key.
+    env_unavail, runtime_unavail = setup_work_changed_case(tmp_path / f"{provider}-work-changed-unavailable", inject_unavailable=True)
+    receipt_unavail = worker.run_once(env_unavail)
+    assert receipt_unavail["ok"] is False
+    turn_unavail = receipt_unavail["turn_execution"]
+    assert turn_unavail["error_code"] == "current_turn_work_changed"
+    assert turn_unavail["journal_observation"] == {"scope": "original_turn", "status": "unavailable"}
+    assert "pending_turn_retired_reason" not in receipt_unavail
+    pending_unavail = runtime_unavail / "benchmark-pending-turn.json"
+    assert pending_unavail.exists()
+    assert json.loads(pending_unavail.read_text())["resume_turn_key"] == turn_unavail["resume_turn_key"]
+    assert not (tmp_path / f"{provider}-work-changed-unavailable" / "codex-invocations.log").exists()

@@ -67,13 +67,25 @@ def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> b
         if "state_written" in recorded
         else recorded.get("durable_writeback")
     )
-    if (
-        recorded.get("host_invoked") is not False
-        or state_written is not False
-        or recorded.get("quota_spent") is not False
-    ):
+    if state_written is not False or recorded.get("quota_spent") is not False:
         return False
-    return True
+    host_recorded = recorded.get("host_invoked")
+    if host_recorded is False:
+        return True
+    # When Core increments `host_attempt_count` to 1 immediately before running
+    # a pre-dispatch guard (`current_turn_work_changed`), `recorded_effects["host_invoked"]`
+    # conservatively reports `None`; only accept that on a first attempt where
+    # `effects["host_invoked"]` is explicitly `False`, `completed_phases` is `[]`,
+    # and `host_failure` confirms `contract_rejected` on `attempt == 1`.
+    host_failure = result.get("host_failure")
+    return (
+        host_recorded is None
+        and effects.get("host_invoked") is False
+        and journal_obs.get("completed_phases") == []
+        and isinstance(host_failure, Mapping)
+        and host_failure.get("kind") == "contract_rejected"
+        and host_failure.get("attempt") == 1
+    )
 
 
 def read_json(text: str) -> dict:

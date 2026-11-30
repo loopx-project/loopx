@@ -50,7 +50,11 @@ from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from .turn_cadence import managed_cadence_start, uses_effect_bound_start_identity
 from .turn_host_request import build_codex_cli_host_runner, prepare_turn_host_request
 from .turn_decision import collect_turn_status_payload, current_turn_host_launch_decision
-from .turn_rendering import build_turn_error_payload
+from .turn_rendering import (
+    attach_failed_turn_journal_observation,
+    build_turn_error_payload as build_turn_error_payload,
+    render_turn_run_once_error,
+)
 from .turn_post_writeback import drain_committed_turn_post_writeback_hooks
 from .turn_settlement_probes import (
     EXACT_SETTLEMENT_READBACK_NOT_FOUND as EXACT_SETTLEMENT_READBACK_NOT_FOUND,
@@ -965,6 +969,10 @@ def execute_turn_run_once(
             **({"host_input_renderer": None} if unmeasurable_operation_host else {}),
         )
         if args.execute:
+            attach_failed_turn_journal_observation(
+                result, payload=payload, runtime_root=runtime_root, goal_id=args.goal_id,
+                agent_id=args.agent_id, inspect_journal=inspect_loopx_turn_journal,
+            )
             result.update(drain_committed_turn_post_writeback_hooks(
                 registry_path=registry_path, runtime_root=runtime_root,
                 identity=settlement_identity, goal_ref=goal_ref,
@@ -975,24 +983,10 @@ def execute_turn_run_once(
         from ..usage_ping import capture_failure
 
         capture_failure(exc)
-        journal_readback = None
-        if execution_started:
-            transaction = payload.get("transaction") or {}
-            try:
-                journal_readback = inspect_loopx_turn_journal(
-                    runtime_root,
-                    goal_id=args.goal_id,
-                    agent_id=args.agent_id,
-                    turn_key=str(transaction.get("turn_key") or ""),
-                )
-            except Exception:  # noqa: BLE001 - retain original error and unknown effects
-                pass
-        return build_turn_error_payload(
-            payload,
-            exc,
-            turn_command="run-once",
-            execution_started=execution_started,
-            journal_readback=journal_readback,
+        return render_turn_run_once_error(
+            payload, exc, runtime_root=runtime_root, goal_id=args.goal_id,
+            agent_id=args.agent_id, execution_started=execution_started,
+            inspect_journal=inspect_loopx_turn_journal,
         )
 
 
