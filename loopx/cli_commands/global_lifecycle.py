@@ -13,6 +13,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..control_plane.presentation.global_manager_contract import (
+    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
+)
 from ..control_plane.goals.lifecycle_board import (
     GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION,
     GAP_PROJECTION_NOT_DERIVED,
@@ -28,10 +31,10 @@ from ..control_plane.runtime.time import now_utc_iso
 from ..presentation.markdown import as_dict, as_list
 from ..presentation.public_safety import public_safe_boundary, redact_public_text
 from ..status import collect_status
+from .summary_all_registration import GLOBAL_LIFECYCLE_SUBCOMMAND
 
 
-COMMAND = "/loopx-global-lifecycle"
-SCHEMA_VERSION = "global_manager_command_response_v0"
+COMMAND = f"/loopx-{GLOBAL_LIFECYCLE_SUBCOMMAND}"
 GAP_LIMIT = 8
 
 
