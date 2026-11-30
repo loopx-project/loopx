@@ -318,6 +318,26 @@ input tokens, 14,720 more cached input tokens, and 378 more output tokens.
 This fixed-order pair documents local feasibility. Complete cost and cross-task
 benefit remain open.
 
+**Selective planning on new tasks (2026-11-30).** The same selective
+instruction was frozen before four new paired tasks. Two tasks had a valid
+starter. The other two exposed a pagination defect and a missing confirmation
+reserve. Both arms used isolated SQLite, Codex CLI 0.172.0, GPT-5.6-Sol at
+medium effort and one Host Turn per task with a 180-second limit. Arm order was balanced
+within each task type. Both arms passed all 134 independent checks, settled all
+four original Turns, kept both validated starters and repaired both defects.
+[LoopX source revision](https://github.com/loopx-project/loopx/tree/f2bd35df8ec4cd09119260bb8849db3d4c685f48)
+
+Preparation, execution and independent validation took 281.981 seconds for the
+current method and 313.480 seconds for selective planning. Selective planning
+ran six explicit visible checks versus nine and used 27,056 more uncached
+input tokens, 87,168 more cached input tokens and 1,852 more output tokens.
+All eight forecasts preceded the first visible check. Mean absolute duration
+error was 97.9 and 68.6 seconds, respectively. Each arm had four accepted
+outcomes, so the sample gives no calibration evidence for failures.
+Both arms ran without external human intervention. Account billing and
+experiment design effort remain unmeasured. These tasks provide no evidence
+of an outcome or measured cost advantage from selective planning.
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
