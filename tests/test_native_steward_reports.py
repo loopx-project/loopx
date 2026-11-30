@@ -2558,6 +2558,7 @@ def test_original_report_resumes_remaining_native_spend_after_generation_done_wi
     todo = next(row for row in StewardMonitor(runtime).todos(actor)
         if row["todo_id"] == original["loopx_request"]["todo_id"])
     assert todo["status"] == "done" and todo["completion_turn_key"] == original["loopx_request"]["turn_instance_id"]
+    from loopx.control_plane.turn_driver import journal_store
     from loopx.control_plane.turn_driver.journal_store import find_loopx_turn_key_by_settlement_identity
     original_key = find_loopx_turn_key_by_settlement_identity(reports.root, goal_id=actor["goal_id"],
         agent_id=actor["agent_id"], todo_id=todo["todo_id"], turn_instance_id=original["loopx_request"]["turn_instance_id"])
@@ -2572,6 +2573,14 @@ def test_original_report_resumes_remaining_native_spend_after_generation_done_wi
     runtime._steward_monitor_next_check.clear()
     assert not pump_steward_monitors(runtime)  # Resume native effects, never a new Chat/model Turn.
     assert capture.read_bytes() == calls and bot.writes == writes
+    if fault in {"spend_rejected", "spend_response_lost"}:
+        path = journal_store.turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=original_key)
+        read_journal = journal_store.load_turn_journal
+        with monkeypatch.context() as unreadable:
+            unreadable.setattr(journal_store, "load_turn_journal",
+                lambda source: None if source == path else read_journal(source))
+            assert transport.steward_reports.reconcile() == 0
+        assert bot.writes == writes and capture.read_bytes() == calls
     assert transport.steward_reports.reconcile() == 1, json.dumps([{k: v for k, v in row["payload"].items()
         if k in {"status", "reason", "error", "error_code", "recovery", "receipt", "result_kind", "completed_phases"}}
         for row in store.events_after(sid, original["turn_id"], None) if row["kind"] == "native_loopx.result"])
