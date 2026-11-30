@@ -1671,12 +1671,10 @@ def _build_active_quota_payload(
         payload,
         replay_phase=prepared.receipt_bound_replay_phase,
     )
-    obligation = payload.get("autonomous_replan_obligation")
-    if isinstance(obligation, dict) and not unadmitted_action_selection(payload):
-        if prepared.prioritize_initial_replan_todo:
-            selected_todo = payload.get("selected_todo") or {}
-            obligation = prepared.prioritize_initial_replan_todo(obligation, selected_todo.get("todo_id"))
-            payload["autonomous_replan_obligation"] = obligation
+    obligation = _dict_field(payload, "autonomous_replan_obligation")
+    if obligation is not None and not unadmitted_action_selection(payload):
+        obligation = prepared.prioritize_initial_replan_todo(obligation, _dict_field(payload, "selected_todo"))
+        payload["autonomous_replan_obligation"] = obligation
         payload["replan_action_packet"] = build_replan_action_packet(
             obligation,
             goal_id=prepared.safe_goal_id,

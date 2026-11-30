@@ -186,7 +186,7 @@ class _QuotaDecisionPreparation:
     resolved_scheduler_context: SchedulerExecutionContextResolution
     delivery_continuity_anchor: dict[str, Any] | None
     delivery_continuity_todo: dict[str, Any] | None
-    prioritize_initial_replan_todo: Callable[[dict[str, Any], str | None], dict[str, Any]] | None = None
+    prioritize_initial_replan_todo: Callable[[dict[str, Any], Mapping[str, object] | None], dict[str, Any]]
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
 
@@ -1074,9 +1074,14 @@ def _prepare_quota_should_run_item(
         if not (receipt_bound_todo_id or receipt_bound_replan_obligation_id) else None
     )
 
-    def prioritize_initial_replan_todo(obligation: dict[str, Any], selected_todo_id: str | None) -> dict[str, Any]:
+    def prioritize_initial_replan_todo(
+        obligation: dict[str, Any], selected_todo: Mapping[str, object] | None,
+    ) -> dict[str, Any]:
         # A retained choice can be deferred by an independent replan. Only the
         # projected selection survives that reentry as the Turn's Todo.
+        if initial_choice is None or selected_todo is None:
+            return obligation
+        selected_todo_id = normalize_todo_id(selected_todo.get("todo_id"))
         if selected_todo_id != initial_choice:
             return obligation
         entries = (obligation.get("replan_context") or {}).get("todo_meta_goals")
@@ -1177,5 +1182,5 @@ def _prepare_quota_should_run_item(
         resolved_scheduler_context=resolved_scheduler_context,
         delivery_continuity_anchor=delivery_continuity_anchor,
         delivery_continuity_todo=delivery_continuity_todo,
-        prioritize_initial_replan_todo=prioritize_initial_replan_todo if initial_choice else None,
+        prioritize_initial_replan_todo=prioritize_initial_replan_todo,
     )
