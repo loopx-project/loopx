@@ -479,7 +479,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
     def update_session(self, session_id: str, *, expected_statuses: set[str] | None = None,
                        expected_upstream_thread_id: str | None = None, metadata_review: bool = False,
-                       quota_recovery: bool = False,
+                       quota_recovery: bool = False, preparation_recovery_attempt: int | None = None,
                        answer_review_admission: bool = False,
                        **changes: Any) -> dict[str, Any]:
         with self._locked_session_path(session_id, "update_chat_session") as path:
@@ -523,16 +523,21 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 active = self.load_turn(session_id, payload["active_turn_id"]) if payload.get("active_turn_id") else None
                 endpoint = changes.get("agent_id")
                 history = changes.get("upstream_context_history") or []
+                preparation_route = (
+                    type(preparation_recovery_attempt) is int and 1 <= preparation_recovery_attempt <= 3
+                    and payload.get("steward_context") is not None and active is not None
+                    and str(active.get("client_turn_id")).endswith(f"-preparation-{preparation_recovery_attempt}")
+                )
                 if (expected_upstream_thread_id is None or not _session_channel(payload).startswith("manager")
                         or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED or payload.get("managed_agent_id")
                         or payload.get("upstream_mode") not in {"default", "chat"}
                         or not active or active.get("status") != "queued" or active.get("upstream_turn_id")
                         or active.get("origin") == "native_loopx"
                         or answer_review_admission and changes.get("answer_review") is not True
-                        or ("-recovery-" in str(active.get("client_turn_id")) and not ((metadata_review or quota_recovery or answer_review_admission)
+                        or ("-recovery-" in str(active.get("client_turn_id")) and not preparation_route and not ((metadata_review or quota_recovery or answer_review_admission)
                             and payload.get("steward_context") is not None and endpoint == "codex"
                             and str(active.get("client_turn_id")).endswith(
-                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else "-quota-1")))
+                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else ("-quota-1", "-quota-2"))))
                         or allocation["selection_policy"] != "flexible"
                         or allocation["configured_endpoint"] not in {"antigravity", "codex"}
                         or set(allocation["eligible_endpoints"]) != {"antigravity", "codex"}

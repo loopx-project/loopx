@@ -207,6 +207,27 @@ def observe_interrupted_answer(
         return None
 
 
+def _account_credit_failure(error: JsonMap) -> bool:
+    """The native account-level 429 carries no model id or service domain."""
+    if error.get("errorCode") != 429:
+        return False
+    details = error.get("rpcErrorDetails")
+    if not isinstance(details, list):
+        return False
+    for raw in details:
+        if not isinstance(raw, str):
+            continue
+        try:
+            detail = json.loads(raw)
+        except ValueError:
+            continue
+        if (_is_dict(detail) and detail.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"
+                and detail.get("reason") == "INSUFFICIENT_G1_CREDITS_BALANCE"
+                and detail.get("domain") in (None, "cloudcode-pa.googleapis.com")):
+            return True
+    return False
+
+
 def observe_quota_failure(
     *,
     cascade_id: str,
@@ -283,7 +304,8 @@ def observe_quota_failure(
             and v.get("reason") == "QUOTA_EXHAUSTED"
         ]
         quota_model = _subdict(quota[0], "metadata").get("model") if len(quota) == 1 else None
-        if error.get("errorCode") != 429 or not isinstance(quota_model, str) or not quota_model:
+        account_credit = _account_credit_failure(error)
+        if not account_credit and (error.get("errorCode") != 429 or not isinstance(quota_model, str) or not quota_model):
             return None
         return {
             "thread_id": cascade_id,
@@ -293,7 +315,7 @@ def observe_quota_failure(
             "start_step_index": start,
             "total_steps": total,
             "input_sha256": digest,
-            "model_id": quota_model,
+            **({"quota_scope": "account_credits"} if account_credit else {"model_id": quota_model}),
             "pre_execution_quota_failure": True,
             "only_original_user_item": True,
             "latest_input_verified": True,
@@ -340,12 +362,11 @@ def observe_metadata_review_capacity(
             return None
         latest_indexed = [(i, step) for i, step in steps if i >= inputs[-1]]
         latest = [step for _, step in latest_indexed]
-        exhausted = any(
-            str(
-                _subdict(_subdict(step, "errorMessage"), "error").get("userErrorMessage") or ""
-            ).startswith("Individual quota reached.")
-            for step in latest
-        )
+        errors = [_subdict(_subdict(step, "errorMessage"), "error") for step in latest
+                  if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"]
+        exhausted = any(_account_credit_failure(error)
+                        or str(error.get("userErrorMessage") or "").startswith("Individual quota reached.")
+                        for error in errors)
         planner = _subdict(latest[-1], "plannerResponse")
         execution = _subdict(latest[0], "metadata").get("executionId") if latest else None
         normal = (

@@ -43,6 +43,7 @@ from ..capabilities.native_chat.model_settings import (
     normalize_agent_reasoning_effort,
     session_model_settings_pending,
 )
+from ..capabilities.native_chat.rollover_history import rollover_history
 from ..capabilities.native_chat.steward_managed_mode import (
     prepare_managed_session_route,
     require_managed_agent_session,
@@ -728,11 +729,12 @@ class ChatSessionLifecycleMixin:
                 self.store, persisted, runtime_root=self.coordination_runtime_root,
             )
             if manager_runtime is not None:
+                manager_fields: dict[str, Any] = dict(alloc.manager_executor_session_fields(manager_executor_allocation))
+                manager_fields.update(manager_runtime_session_fields(manager_runtime))
                 persisted = self.store.update_session(
                     persisted["session_id"],
                     manager_context_version=MANAGER_CONTEXT_VERSION,
-                    **alloc.manager_executor_session_fields(manager_executor_allocation),
-                    **manager_runtime_session_fields(manager_runtime),
+                    **manager_fields,
                 )
             elif conversation_scope(persisted)["kind"] == "owner_goal":
                 persisted = self.store.update_session(
@@ -822,6 +824,15 @@ class ChatSessionLifecycleMixin:
         metadata_fallback = recovery.get("metadata_review") is True and recovery.get("metadata_executor") == "codex"
         quota_fallback = bool(recovery.get("quota_attempt") and recovery.get("quota_executor") == "codex")
         answer_fallback = recovery.get("answer_review") is True and recovery.get("answer_executor") == "codex"
+        # The external owner has already verified that this exact input never
+        # reached the provider. Do not pin its bounded retry to the failed host.
+        preparation_attempt = recovery.get("preparation_attempt")
+        preparation_retry = (
+            type(preparation_attempt) is int and 1 <= preparation_attempt <= 3
+            and (recovery.get("preparation_observation") or {}).get("kind") == "core_runtime_preparation_failure"
+            and session.get("steward_context") is not None
+        )
+        route_recovery = metadata_fallback or quota_fallback or answer_fallback or preparation_retry
         if (
             manager_runtime is not None
             and active
@@ -829,8 +840,8 @@ class ChatSessionLifecycleMixin:
             and active.get("status") == "queued"
             and not active.get("upstream_turn_id")
             and active.get("origin") != "native_loopx"
-            and (not recovery or metadata_fallback or quota_fallback or answer_fallback)
-            and ("-recovery-" not in str(active.get("client_turn_id")) or metadata_fallback or quota_fallback or answer_fallback)
+            and (not recovery or route_recovery)
+            and ("-recovery-" not in str(active.get("client_turn_id")) or route_recovery)
             and session.get("upstream_mode") in {"default", "chat"}
         ):
             quota_route = _runtime.manager_session_quota_route(self, session)
@@ -866,7 +877,7 @@ class ChatSessionLifecycleMixin:
 
         if active and active.get("status") == "queued" and active_id == accepted_turn_id:
             check_route_configuration()
-        selected_agent = model_allocation["executor_endpoint"] if quota_route else session["agent_id"]
+        selected_agent = quota_route["allocation"]["executor_endpoint"] if quota_route else session["agent_id"]
         executor_model = (
             alloc.manager_executor_model(model_allocation)
             if model_allocation is not None
@@ -1023,6 +1034,18 @@ class ChatSessionLifecycleMixin:
                 if legacy_provider_context or legacy_manager_context or legacy_project_context
                 or selected_agent == "antigravity"
                 or session.get("agent_id") in {"anthropic-api", "openai-api", MANAGED_TURN_HOST} else None)
+            if quota_route and native_history:
+                recent = rollover_history(native_history)
+                if recent != native_history:
+                    background = {row["turn_id"] for row in stored_messages
+                                  if row.get("turn_id") and row.get("origin") == "native_loopx" and row.get("role") == "user"}
+                    if background:
+                        recent = rollover_history(history_restore.messages(
+                            [row for row in stored_messages if row.get("turn_id") not in background]))
+                    objective += ("\nThe executor changed. Recent visible messages may be abbreviated. "
+                                  "Consult the original conversation for missing constraints or choices "
+                                  "before acting on an ambiguous reference.")
+                native_history = recent
             if (selected_agent == "codex" and accepted_turn_id is not None
                     and not (self.store.load_turn(session_id, accepted_turn_id) or {}).get("native_context_preparation")):
                 # Save the actual routing inputs before native IO. This is an
@@ -1143,6 +1166,7 @@ class ChatSessionLifecycleMixin:
                             agent_model_id=adapter.current_model_id, **observed_settings,
                             manager_quota_block=quota_route["blocked_primary"], metadata_review=metadata_fallback,
                             answer_review_admission=answer_fallback, quota_recovery=quota_fallback,
+                            preparation_recovery_attempt=preparation_attempt if preparation_retry else None,
                             expected_upstream_thread_id=session["upstream_thread_id"])
                         if selected_agent == "codex":
                             changes["codex_home"] = str(selected_codex_home)

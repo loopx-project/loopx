@@ -731,7 +731,16 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             if runtime_preparation:
                 # Preparation never starts a model request. Check the same
                 # optional transport owner before reserving a bounded retry.
-                if session.get("agent_id") == "antigravity":
+                endpoint = session.get("agent_id")
+                model = session.get("requested_agent_model_id") or session.get("agent_model_id")
+                route = None
+                if session.get("steward_context") is not None:
+                    from ...chat_manager import manager_session_quota_route
+                    route = manager_session_quota_route(self.controller, session)
+                    if route:
+                        endpoint = route["allocation"]["executor_endpoint"]
+                        model = route["allocation"]["model"]
+                if endpoint == "antigravity":
                     from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
                     from ..steward_executor import allocation as alloc
                     from .antigravity_adapter import (
@@ -749,7 +758,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     if discovered is None:
                         return False
                     allocation = (
-                        manager_session_model_allocation(self.controller, session)
+                        route["allocation"] if route else manager_session_model_allocation(self.controller, session)
                         if session.get("steward_context") is not None
                         else None
                     )
@@ -758,7 +767,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         if allocation is not None and allocation.get("executor_endpoint") == "antigravity"
                         else alloc.restored_executor_model(session)
                     )
-                    last_model = session.get("agent_model_id")
+                    last_model = model if route else session.get("agent_model_id")
                     agent_config = {
                         **(session.get("codex_chat_configuration") or {}),
                         **({"model": last_model} if last_model else {}),
@@ -782,7 +791,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         dynamic_configs=_discovered_model_configs(discovered),
                     )
                     cascade_id = str(session.get("upstream_thread_id") or "").strip()
-                    if cascade_id and not probe_cascade_idle(
+                    if session.get("agent_id") == "antigravity" and cascade_id and not probe_cascade_idle(
                         str(discovered["url"]), str(discovered["csrf_token"]), cascade_id, timeout=2.5,
                     ):
                         return False
@@ -791,7 +800,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     native_api_transport(self.controller.coordination_runtime_root,
                         checked_session_home(self.controller.codex_home, session),
                         consumer="worker" if session.get("project_context") is not None else "steward",
-                        model=session.get("requested_agent_model_id") or session.get("agent_model_id"))
+                        model=model)
             if session.get("project_context") is not None:
                 # Resolve the existing project grant again; a project assistant
                 # has no manager portfolio scope to borrow.
@@ -1032,6 +1041,8 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         preparation = match[2] is not None and match[2].startswith("preparation-")
         if (row.get("session_id") == session["session_id"] and recovery
                 and recovery["client_turn_id"] == turn["client_turn_id"]):
+            if match[2] and match[2].startswith("quota-") and recovery.get("quota_attempt") != int(match[2][-1]):
+                raise ValueError("reserved quota attempt changed")
             review_preparation = (match[2] == "preparation-1" and recovery.get("legacy_result_review") is True
                 and recovery.get("read_only_review") is True and recovery.get("review_preparation_attempt") == 1)
             if (match[2] == "review-1" or review_preparation) != (recovery.get("read_only_review") is True):
