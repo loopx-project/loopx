@@ -93,7 +93,9 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
   const route = requireStringArray(params.route, "route");
   const gate = requireJsonObject(params.harness_gate, "harness_gate");
   const graph = params.graph_enabled === true;
-  const harness = gate.enabled === true;
+  const harnessConfigured = gate.enabled === true;
+  const researchReady = params.research_workflows_ready !== false;
+  const harness = harnessConfigured && researchReady;
   const yardstickEnabled = graph && params.yardstick_enabled === true;
   const evaluation = yardstickEnabled ? yardstick : undefined;
   if (yardstickEnabled && !evaluation) {
@@ -101,7 +103,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
   }
   let todoId: string | null = null;
   let focusedRefs = new Set<string>();
-  if ((graph || harness) && params.todo_id != null) {
+  if ((graph || harnessConfigured) && params.todo_id != null) {
     todoId = requireNonEmptyString(params.todo_id, "Explore task scope");
     const todo = requireJsonObject(params.focus_todo, "Explore task scope requires a current canonical Todo");
     if (!PLANNING_TODO_ID.test(todoId) || todo.todo_id !== todoId || todo.role !== "agent"
@@ -345,7 +347,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
         node_command_template: resultRead("--result-node", "<node-id>", "--result-limit", "10"),
       },
       omitted_nodes: Math.max(0, nodes.length - 3),
-      summary_command: command("summary"),
+      ...(researchReady ? {summary_command: command("summary")} : {}),
       ...resultWritebackFields(writeback),
       ...(measurementFeedback.length ? {
         measurement_feedback: visibleMeasurements,
@@ -358,10 +360,15 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
         },
         measurement_guidance: "Compare only matching metric, unit, direction, comparison_scope, input_revision and evaluation_ref. Positive improvement means the latest recorded result beat its prior best; negative means a regression. A singleton group's null improvement is not zero gain: check whether candidate revisions or individual receipts were put in input_revision/evaluation_ref instead of candidate_ref/evidence_ref. Correct a recorded finding only with verified provenance; never merge unknown or changed conditions. Use the candidate/evidence references to investigate or return to a better candidate before repeating work. Latest recorded is not current or retained; best is not acceptance, a causal effect or authorization. Unknown values are not zero. Follow measurement_feedback_page.next_command for omitted groups, or filter by node; existing result limit/offset/revision options apply and changed evidence requires restarting the read.",
       } : {}),
-      record_node_template: command("node", "--title", "<hypothesis or experiment>", "--status", "exploring"),
-      record_finding_template: command("finding", "--node", "<node-id>", "--title", "<evidence-backed result>", "--status", "<tentative|confirmed|refuted>"),
+      ...(researchReady ? {
+        record_node_template: command("node", "--title", "<hypothesis or experiment>", "--status", "exploring"),
+        record_finding_template: command("finding", "--node", "<node-id>", "--title", "<evidence-backed result>", "--status", "<tentative|confirmed|refuted>"),
+      } : {}),
       guidance: (todoId === null ? "" : "To cite this task-scoped page, retain todo_id with revision/offset/limit in explore_review.result_pages; keep the original Explore basis revision. Other tasks' evidence remains available. ") +
-        "Use result_page.next_command for omitted results or node_command_template for a question; --result-limit can expand each page up to 20. Use existing evidence before repeating a route. Record meaningful hypotheses and supported or refuted results with stable node ids. Fill templates from actual evidence; do not create ceremonial nodes or infer findings from a score alone.",
+        "Use result_page.next_command for omitted results or node_command_template for a question; --result-limit can expand each page up to 20. Use existing evidence before repeating a route." +
+        (researchReady
+          ? " Record meaningful hypotheses and supported or refuted results with stable node ids. Fill templates from actual evidence; do not create ceremonial nodes or infer findings from a score alone."
+          : " Install the matching loopx-capability-research wheel for Explore planning, full summaries, and direct recording."),
     } : null,
     harness: harness ? {
       orchestration_gate: gate,

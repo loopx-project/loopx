@@ -7,12 +7,21 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
 import pytest
 
-from tests.test_core_distribution import _environment, _run, core_python as core_python
+from tests.test_core_distribution import (
+    AGENT,
+    GOAL,
+    _environment,
+    _prepare_task,
+    _run,
+    _spends,
+    core_python as core_python,
+)
 
 
 DISTRIBUTION = "loopx-capability-research"
@@ -69,6 +78,7 @@ def test_core_and_research_bidirectional_staging_ownership(tmp_path):
     assert res_files == research_sources
     assert res_files.isdisjoint(core_files)
     for retained in (
+        "loopx/cli_commands/explore_turn_context.py",
         "loopx/capabilities/explore/result_log.py",
         "loopx/capabilities/explore/turn_context.py",
         "loopx/capabilities/explore/result_writeback.py",
@@ -605,6 +615,102 @@ def _run_explore_and_bridge_journey(python_bin: str, tmp_path: Path, *, check_mo
     assert dr_replay["ok"] is True and dr_replay["written"] is False and dr_replay["replayed"] is True and dr_replay["appended_count"] == 0
     assert log_file.read_bytes() == after_dr_bytes
     assert ledger_path.read_bytes() == ledger_before
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_installed_c1_explore_readback_across_research_reinstall(tmp_path, monkeypatch, provider):
+    core_wheel = os.environ.get("LOOPX_CORE_TEST_WHEEL")
+    research_wheel = os.environ.get("LOOPX_RESEARCH_TEST_WHEEL")
+    if not core_wheel or not research_wheel:
+        pytest.skip("set LOOPX_CORE_TEST_WHEEL and LOOPX_RESEARCH_TEST_WHEEL to the matching wheels")
+
+    environment = tmp_path / "environment"
+    subprocess.run(["uv", "venv", "--python", sys.executable, str(environment)], check=True, timeout=45)
+    python = str(environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+
+    def pip(*arguments):
+        subprocess.run(["uv", "pip", *arguments, "--python", python], check=True, timeout=45)
+
+    pip("install", "--offline", core_wheel, research_wheel)
+    workspace, runtime, registry, _ = _prepare_task(
+        tmp_path, monkeypatch, python, provider=provider, claim=True,
+    )
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    binding = ("--goal-id", GOAL, "--agent-id", AGENT)
+
+    def cli(*arguments, expected=0):
+        return _run(python, [*route, *arguments], workspace, expected=expected)
+
+    def read(command):
+        result = subprocess.run(command, cwd=workspace, env=_environment(python),
+                                capture_output=True, text=True, timeout=45)
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        assert (payload["goal_id"], payload["agent_id"]) == (GOAL, AGENT)
+        return payload["graph"]
+
+    def capture(turn):
+        directory = tmp_path / turn
+        shown = json.loads(cli("quota", "should-run", *binding, "--turn-instance-id", turn,
+                               "--context-delivery", "off", "--decision-output-dir", str(directory)).stdout)
+        assert shown["schema_version"] == "loopx_turn_envelope_v1" and shown["should_run"]
+        decision = directory / "decision.json"
+        channel = json.loads(decision.read_bytes())["interaction_contract"]["agent_channel"]
+        [source] = [row for row in channel["work_context"]["sources"]
+                    if row.get("hook_id") == "explore.turn_context"]
+        return decision, shlex.split(source["command"])
+
+    cli("configure-goal", "--goal-id", GOAL, "--explore-mode", "planning", "--execute")
+    cli("explore", "node", *binding, "--node-id", "fixture-question", "--kind", "question",
+        "--status", "exploring", "--title", "Check the existing projection")
+    findings = {
+        "fixture-confirmed": ("confirmed", 2),
+        "fixture-refuted": ("refuted", 1),
+        "fixture-confirmed-repeat": ("confirmed", 3),
+        "fixture-refuted-repeat": ("refuted", 0),
+    }
+    for finding_id, (status, score) in findings.items():
+        measurements = tmp_path / f"{finding_id}.json"
+        measurements.write_text(json.dumps([{
+            "metric": "quality", "value": score, "unit": "points", "higher_is_better": True,
+            "comparison_scope": "fixture-scope", "input_revision": "input-v1",
+            "evaluation_ref": "evaluator:fixture", "candidate_ref": f"candidate:{finding_id}",
+            "evidence_ref": f"evidence:{finding_id}",
+        }]))
+        cli("explore", "finding", *binding, "--finding-id", finding_id,
+            "--node", "fixture-question", "--title", f"Observed {status} evidence",
+            "--status", status, "--evidence-ref", f"evidence:{finding_id}", "--measurements-json", str(measurements))
+
+    original, original_read = capture("before-research-removal")
+    installed = read(original_read)
+    assert installed["result_page"]["total"] == len(findings) and installed["record_finding_template"]
+    original_bytes = original.read_bytes()
+    log = runtime / "goals" / GOAL / "explore-result-log.jsonl"
+    goal_bytes, log_bytes = registry.read_bytes(), log.read_bytes()
+
+    pip("uninstall", DISTRIBUTION)
+    _, new_read = capture("after-research-removal")
+    for command in (original_read, new_read):
+        first = read(command)
+        assert first["result_page"]["revision"] == installed["result_page"]["revision"]
+        second = read(first["result_page"]["next_command"])
+        assert second["result_page"]["offset"] == 3
+        observed = {row["finding_id"]: row["status"] for page in (first, second) for row in page["writeback_results"]}
+        assert observed == {finding_id: status for finding_id, (status, _) in findings.items()}
+        assert all(key not in first for key in ("summary_command", "record_node_template", "record_finding_template"))
+    refused = cli("explore", "node", *binding, "--title", "Requires the companion", expected=2)
+    assert DISTRIBUTION in refused.stderr
+    denied = cli("explore", "turn-context", "--goal-id", GOAL, "--agent-id", "unregistered-reader", expected=1)
+    assert json.loads(denied.stdout)["schema_version"] == "loopx_explore_error_v0"
+
+    pip("install", "--offline", research_wheel)
+    restored = read(original_read)
+    assert restored["result_page"]["revision"] == installed["result_page"]["revision"]
+    assert restored["record_finding_template"] == installed["record_finding_template"]
+    summary = json.loads(cli("explore", "summary", "--goal-id", GOAL).stdout)
+    assert summary["counts"]["finding_count"] == len(findings)
+    assert (original.read_bytes(), registry.read_bytes(), log.read_bytes()) == (original_bytes, goal_bytes, log_bytes)
+    assert _spends(runtime) == 0
 
 
 @pytest.mark.skipif(not RESEARCH_ENABLED, reason="requires the matching Research wheel")
