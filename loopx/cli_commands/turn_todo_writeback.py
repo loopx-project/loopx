@@ -104,7 +104,8 @@ def refresh_turn_candidate(
     delivery_workspace_path: Path | None, task_lease_proof: Mapping[str, Any] | None,
     rebound_lease_active: bool, retry_failed_turn: bool, no_global_sync: bool,
     goal_ref: Mapping[str, object] | None, completion_todo_id: str | None = None,
-    completion_turn_key: str | None = None, dry_run: bool = False,
+    completion_turn_key: str | None = None, staged_replan_successor_todo_id: str | None = None,
+    dry_run: bool = False,
 ) -> dict[str, object]:
     """Run refresh_state_run safely for preview or writeback settlement."""
     result_kind = str(result.get("result_kind") or "")
@@ -129,6 +130,8 @@ def refresh_turn_candidate(
         completion_todo_id=completion_todo_id, completion_turn_key=completion_turn_key,
         dry_run=dry_run, sync_global=not no_global_sync, goal_ref=goal_ref, task_lease_proof=refresh_lease,
         allow_same_generation_lease_renewal=refresh_lease is not None, validation_recovery_turn_instance_id=recovery_turn_id,
+        **({"staged_replan_successor_todo_id": staged_replan_successor_todo_id}
+           if staged_replan_successor_todo_id is not None else {}),
     )
     if dry_run:
         return refresh_state_fn(**kwargs)
@@ -196,14 +199,17 @@ def _link_successor_to_outcomes(
 
 def _run_successor_add(
     spec: Mapping[str, Any], *, registry_path: Path, runtime_root_arg: str | None,
-    settlement_identity: SettlementIdentity, dry_run: bool,
+    settlement_identity: SettlementIdentity, dry_run: bool, staged_deferred: bool = False,
 ) -> dict[str, Any]:
+    stage = not dry_run and staged_deferred
     return add_goal_todo(
         registry_path=registry_path, runtime_root_arg=runtime_root_arg, goal_id=settlement_identity.goal_id,
         role="agent", claimed_by=settlement_identity.agent_id, agent_id=settlement_identity.agent_id,
-        task_class="advancement_task", status="open", text=str(spec["text"]),
-        priority=str(spec.get("priority") or "P1"), action_kind=str(spec["action_kind"]),
-        monitor_metadata={"target_key": str(spec["target_key"])}, replan_obligation_id=settlement_identity.replan_obligation_id,
+        task_class="advancement_task", status="deferred" if stage else "open",
+        resume_when="resume_at:9999-12-31T23:59:59Z" if stage else None,
+        text=str(spec["text"]), priority=str(spec.get("priority") or "P1"),
+        action_kind=str(spec["action_kind"]), monitor_metadata={"target_key": str(spec["target_key"])},
+        replan_obligation_id=settlement_identity.replan_obligation_id,
         project=None, dry_run=dry_run, operation_id=f"turn-replan-successor:{settlement_identity.effect_id}",
     )
 
@@ -262,12 +268,37 @@ def defer_staged_replan_successor(
     )
 
 
+def publish_staged_replan_successor(
+    *, registry_path: Path, runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity, todo_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Promote a staged deferred successor to runnable open once writeback commits."""
+    target_id = todo_id or _staged_successor_todo_id(settlement_identity)
+    if _lookup_todo_status(
+        registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+        goal_id=settlement_identity.goal_id, todo_id=target_id,
+    ) != "deferred":
+        return None
+    return update_goal_todo(
+        registry_path=registry_path,
+        runtime_root_arg=runtime_root_arg,
+        goal_id=settlement_identity.goal_id,
+        todo_id=target_id,
+        role="agent",
+        agent_id=settlement_identity.agent_id,
+        status="open",
+        clear_resume_when=True,
+        reason="Publishing settled replan successor.",
+        update_operation_id=f"turn-replan-successor-publish:{settlement_identity.effect_id}",
+    )
+
+
 def materialize_replan_successor_before_refresh(
     plan: Mapping[str, Any], result: Mapping[str, Any], *, registry_path: Path,
     runtime_root: Path, runtime_root_arg: str | None,
     settlement_identity: SettlementIdentity, selected_todo: Mapping[str, Any],
 ) -> tuple[dict[str, str] | None, dict[str, object] | None]:
-    """Idempotently stage replan_successor before refresh_state_run."""
+    """Idempotently stage replan_successor non-runnable before refresh_state_run."""
     spec = result.get("replan_successor")
     if not settlement_identity.replan_obligation_id or selected_todo or not isinstance(spec, Mapping):
         return None, None
@@ -275,7 +306,7 @@ def materialize_replan_successor_before_refresh(
     try:
         if spec.get("mode") == "create_successor":
             created = _run_successor_add(spec, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-                                       settlement_identity=settlement_identity, dry_run=False)
+                                       settlement_identity=settlement_identity, dry_run=False, staged_deferred=True)
             todo_id = str(created.get("todo_id") or "")
             if not todo_id:
                 return None, {"ok": False, "appended": False, "reason": "replan successor creation omitted todo_id"}
@@ -285,13 +316,10 @@ def materialize_replan_successor_before_refresh(
                 if _lookup_todo_status(
                     registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                     goal_id=settlement_identity.goal_id, todo_id=todo_id,
-                ) == "deferred":
-                    update_goal_todo(
+                ) == "open":
+                    defer_staged_replan_successor(
                         registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-                        goal_id=settlement_identity.goal_id, todo_id=todo_id, role="agent",
-                        agent_id=settlement_identity.agent_id, status="open", clear_resume_when=True,
-                        reason="Re-opening staged replan successor for writeback settlement.",
-                        update_operation_id=f"turn-replan-reopen:{settlement_identity.effect_id}:{uuid4().hex[:12]}",
+                        settlement_identity=settlement_identity, todo_id=todo_id,
                     )
             staged_successor = {"todo_id": todo_id, **({"outcome_id": outcome_id} if outcome_id else {})}
             _link_successor_to_outcomes(

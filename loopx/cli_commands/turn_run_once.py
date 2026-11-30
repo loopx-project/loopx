@@ -63,6 +63,7 @@ from .turn_todo_writeback import (
     build_replan_task_validator,
     defer_staged_replan_successor,
     materialize_replan_successor_before_refresh,
+    publish_staged_replan_successor,
     refresh_turn_candidate,
     write_turn_validated_completion,
 )
@@ -296,6 +297,7 @@ def execute_turn_run_once(
             *,
             completion_todo_id: str | None = None,
             completion_turn_key: str | None = None,
+            staged_replan_successor_todo_id: str | None = None,
             dry_run: bool = False,
         ) -> dict[str, object]:
             return refresh_turn_candidate(
@@ -316,6 +318,7 @@ def execute_turn_run_once(
                 goal_ref=goal_ref,
                 completion_todo_id=completion_todo_id,
                 completion_turn_key=completion_turn_key,
+                staged_replan_successor_todo_id=staged_replan_successor_todo_id,
                 dry_run=dry_run,
             )
         # Always enforce the Todo-less native governance validator (composing
@@ -358,8 +361,14 @@ def execute_turn_run_once(
                 return materialization_failure
             committed = False
             try:
-                refresh = refresh_candidate(result, completion_todo_id=completion_todo_id,
-                    completion_turn_key=completion_turn_key)
+                refresh = refresh_candidate(
+                    result,
+                    completion_todo_id=completion_todo_id,
+                    completion_turn_key=completion_turn_key,
+                    staged_replan_successor_todo_id=(
+                        staged_successor["todo_id"] if staged_successor is not None else None
+                    ),
+                )
                 if refresh.get("ok") and (
                     refresh.get("appended")
                     or refresh.get("idempotent_replay")
@@ -375,6 +384,11 @@ def execute_turn_run_once(
                         ),
                     })
                     if refresh.get("ok") is True:
+                        if staged_successor is not None:
+                            publish_staged_replan_successor(
+                                registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                                settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
+                            )
                         committed = True
                         # The shared quota owner treats this receipt as proof of
                         # completed writeback. Keep it absent while a requested

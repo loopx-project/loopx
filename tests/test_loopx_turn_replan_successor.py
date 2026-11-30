@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -1323,3 +1325,268 @@ def test_refresh_turn_candidate_reraises_refresh_task_lease_unavailable(tmp_path
             no_global_sync=True,
             goal_ref=None,
         )
+
+
+def _probe_cli_subprocess(registry: Path, runtime: Path, *args: str) -> dict[str, Any]:
+    repo_root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(repo_root)}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "--format",
+            "json",
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+def _find_turn_journal_by_instance(runtime: Path, turn_instance_id: str) -> dict[str, Any]:
+    for path in runtime.rglob("*.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("plan"), dict) or "turn_key" not in payload:
+            continue
+        plan = payload["plan"]
+        sp_id = plan.get("transaction", {}).get("settlement_plan", {}).get("identity", {})
+        if (
+            payload.get("turn_instance_id") == turn_instance_id
+            or plan.get("turn_instance_id") == turn_instance_id
+            or sp_id.get("turn_instance_id") == turn_instance_id
+        ):
+            return payload
+    raise AssertionError(f"missing turn journal for turn_instance_id={turn_instance_id}")
+
+
+def _staged_successor_responder(req: Mapping[str, Any], _p: str, _s: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": "loopx_turn_result_v0",
+        "turn_key": req["turn_key"],
+        "result_kind": "replan_required",
+        "completed_phases": ["host_execute", "typed_result"],
+        "classification": "replan_successor",
+        "recommended_action": "Next.",
+        "next_action": "Next.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Same path.",
+        "agent_vision_json": "",
+        "progress_observation_json": "",
+        "replan_successor_json": json.dumps({
+            "schema_version": "turn_replan_successor_v0",
+            "mode": "create_successor",
+            "text": "Follow-up step",
+            "priority": "P1",
+            "action_kind": "implement",
+            "target_key": "followup-step",
+        }),
+        "summary": "Stage successor.",
+        "work_evidence": ["artifact:plan"],
+        "validation_evidence": ["check:plan"],
+    }
+
+
+def _assert_successor_hidden_concurrent(
+    registry: Path, runtime: Path, *, expected_effective_action: str = "autonomous_replan_required",
+) -> str:
+    listed = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    assert [t for t in listed["todos"] if t.get("status") == "open"] == [], listed
+    deferred = [
+        t for t in listed["todos"]
+        if t.get("status") == "deferred" and t.get("title") == "Follow-up step"
+    ]
+    assert len(deferred) == 1, listed
+    assert deferred[0].get("resume_when") == "resume_at:9999-12-31T23:59:59Z"
+
+    plan = _probe_cli_subprocess(
+        registry,
+        runtime,
+        "turn",
+        "plan",
+        "--goal-id",
+        "loopx-turn-fixture",
+        "--agent-id",
+        "codex-fixture",
+        "--include-transaction-detail",
+    )
+    assert not plan["route"].get("selected_todo"), plan
+    assert plan["route"].get("effective_action") == expected_effective_action, plan
+    assert not plan["work_contract"].get("selected_todo"), plan
+    return str(deferred[0]["todo_id"])
+
+
+def _assert_successor_published(registry: Path, runtime: Path, staged_id: str) -> None:
+    listed = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    successors = [t for t in listed["todos"] if t.get("title") == "Follow-up step"]
+    assert len(successors) == 1, listed
+    assert successors[0]["todo_id"] == staged_id
+    assert successors[0]["status"] == "open"
+    assert not successors[0].get("resume_when")
+
+    plan = _probe_cli_subprocess(
+        registry,
+        runtime,
+        "turn",
+        "plan",
+        "--goal-id",
+        "loopx-turn-fixture",
+        "--agent-id",
+        "codex-fixture",
+        "--include-transaction-detail",
+    )
+    assert (plan["route"].get("selected_todo") or {}).get("todo_id") == staged_id, plan
+    assert plan["work_contract"]["selected_todo"]["todo_id"] == staged_id, plan
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("fail_first", [True, False])
+def test_staged_successor_hidden_from_concurrent_cli_during_refresh_and_published_only_after_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, fail_first: bool,
+) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    real_refresh = turn_run_once_command.refresh_state_run
+    mid_probes: list[str] = []
+    calls = {"host": 0, "commit_refresh": 0}
+
+    def responder(req: Mapping[str, Any], p: str, s: dict[str, Any]) -> dict[str, Any]:
+        calls["host"] += 1
+        return _staged_successor_responder(req, p, s)
+
+    def probing_refresh(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            calls["commit_refresh"] += 1
+            staged_id = _assert_successor_hidden_concurrent(registry, runtime)
+            mid_probes.append(staged_id)
+            if fail_first and calls["commit_refresh"] == 1:
+                raise ReplanWritebackRejected(
+                    "concurrent obligation rejection",
+                    obligation={"obligation_id": "replan-abcdef0123456789"},
+                    semantic_delta={"reason_code": "concurrent_replan_rejected"},
+                )
+            res = real_refresh(**kwargs)
+            assert (
+                _assert_successor_hidden_concurrent(
+                    registry, runtime, expected_effective_action="agent_scope_wait",
+                )
+                == staged_id
+            )
+            return res
+        return real_refresh(**kwargs)
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", probing_refresh)
+    _patch_codex_cli_host(monkeypatch, responder)
+    rc1, out1 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"replan-concurrent-{provider}-{int(fail_first)}",
+        "--no-global-sync", "--execute",
+    ])
+    assert len(mid_probes) == 1
+    staged_id = mid_probes[0]
+
+    if fail_first:
+        assert rc1 == 1 and out1["status"] == "failed", out1
+        assert _assert_successor_hidden_concurrent(registry, runtime) == staged_id
+        monkeypatch.setattr(turn_run_once_command, "refresh_state_run", real_refresh)
+        rc2, out2 = _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+            "--agent-id", "codex-fixture", "--project", str(host_project),
+            "--resume-turn-key", out1["resume_turn_key"], "--retry-failed-turn",
+            "--no-global-sync", "--execute",
+        ])
+        assert rc2 == 0 and out2["status"] == "committed", out2
+    else:
+        assert rc1 == 0 and out1["status"] == "committed", out1
+
+    assert calls["host"] == 1
+    _assert_successor_published(registry, runtime, staged_id)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("crash_point", ["before_refresh", "before_publish"])
+def test_staged_successor_crash_recovery_before_refresh_and_before_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, crash_point: str,
+) -> None:
+    class _SimulatedCrash(BaseException):
+        pass
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    real_refresh = turn_run_once_command.refresh_state_run
+    real_publish = turn_run_once_command.publish_staged_replan_successor
+    calls = {"host": 0}
+
+    def responder(req: Mapping[str, Any], p: str, s: dict[str, Any]) -> dict[str, Any]:
+        calls["host"] += 1
+        return _staged_successor_responder(req, p, s)
+
+    if crash_point == "before_refresh":
+        def crash_before_refresh(**kwargs: Any) -> dict[str, Any]:
+            if not kwargs.get("dry_run"):
+                raise _SimulatedCrash("simulated crash before refresh_state commit")
+            return real_refresh(**kwargs)
+
+        monkeypatch.setattr(turn_run_once_command, "refresh_state_run", crash_before_refresh)
+    else:
+        def crash_before_publish(**_kwargs: Any) -> dict[str, Any] | None:
+            raise _SimulatedCrash("simulated crash before publishing staged successor")
+
+        monkeypatch.setattr(turn_run_once_command, "publish_staged_replan_successor", crash_before_publish)
+
+    _patch_codex_cli_host(monkeypatch, responder)
+    turn_instance_id = f"replan-crash-{crash_point}-{provider}"
+    with pytest.raises(_SimulatedCrash):
+        _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+            "--agent-id", "codex-fixture", "--project", str(host_project),
+            "--turn-instance-id", turn_instance_id,
+            "--no-global-sync", "--execute",
+        ])
+
+    staged_id = _assert_successor_hidden_concurrent(
+        registry,
+        runtime,
+        expected_effective_action=(
+            "autonomous_replan_required" if crash_point == "before_refresh" else "agent_scope_wait"
+        ),
+    )
+    crashed_journal = _find_turn_journal_by_instance(runtime, turn_instance_id)
+    assert crashed_journal["status"] == "in_progress", crashed_journal
+    assert crashed_journal["effect_attempts"]["durable_writeback"]["status"] == "prepared", crashed_journal
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", real_refresh)
+    monkeypatch.setattr(turn_run_once_command, "publish_staged_replan_successor", real_publish)
+    rc_resume, out_resume = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-key", crashed_journal["turn_key"],
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_resume == 0 and out_resume["status"] == "committed", out_resume
+    assert calls["host"] == 1
+    _assert_successor_published(registry, runtime, staged_id)
