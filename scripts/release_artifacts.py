@@ -295,8 +295,33 @@ def verify_publication_run(repo: str, run_id: str, tag: str, commit: str) -> Non
     print(f"verified successful build {run_id} for {tag}@{commit}")
 
 
+def require_stable_python_update_entrypoint(
+    packages: tuple[Path, ...], identity: ReleaseIdentity,
+) -> None:
+    # Released Python updaters invoke this module from the updated environment.
+    entrypoint = "loopx/cli.py"
+    source_entrypoint = f"{identity.distribution_prefix}-{identity.version}/{entrypoint}"
+    for package in packages:
+        try:
+            if package.suffix == ".whl":
+                with ZipFile(package) as archive:
+                    present = entrypoint in archive.namelist()
+            else:
+                with tarfile.open(package, "r:gz") as archive:
+                    present = any(
+                        member.name == source_entrypoint and member.isfile() for member in archive
+                    )
+        except (BadZipFile, OSError, EOFError, tarfile.TarError) as exc:
+            raise ReleaseArtifactError(f"cannot read stable Python artifact {package.name}: {exc}") from exc
+        if not present:
+            raise ReleaseArtifactError(
+                f"stable Python updates require {entrypoint} in {package.name}"
+            )
+
+
 def publication_files(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path, ...]:
-    files = (*distribution_files(dist_dir / "packages", identity),
+    packages = distribution_files(dist_dir / "packages", identity)
+    files = (*packages,
              dist_dir / "SHA256SUMS", dist_dir / "RELEASE-SOURCES.json",
              *sorted((dist_dir / "runtime").iterdir()))
     if any(path.is_symlink() or not path.is_file() for path in files):
@@ -304,6 +329,8 @@ def publication_files(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path, 
     if len({path.name.casefold() for path in files}) != len(files):
         raise ReleaseArtifactError("publication names collide ignoring case")
     verify_manifest(dist_dir / "packages", dist_dir / "SHA256SUMS", identity)
+    if identity.name == "loopx":
+        require_stable_python_update_entrypoint(packages, identity)
     return tuple(files)
 
 

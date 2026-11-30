@@ -73,8 +73,8 @@ SPLIT_PACKAGES = (
 SPLIT_PINS = tuple(f"{name}=={SPLIT_VERSION}" for name in SPLIT_PACKAGES[1:])
 
 
-def _write_split_artifact(path, name, *, pins=(), version=SPLIT_VERSION, dynamic=()):
-    prefix = f"{name.replace('-', '_')}-{SPLIT_VERSION}"
+def _write_split_artifact(path, name, *, pins=(), version=SPLIT_VERSION, archive_version=SPLIT_VERSION, dynamic=()):
+    prefix = f"{name.replace('-', '_')}-{archive_version}"
     headers = [
         "Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}",
         *(f"Requires-Dist: {pin}" for pin in pins), *(f"Dynamic: {field}" for field in dynamic),
@@ -274,10 +274,13 @@ def stable_runtime(root, identity, *, current):
 @pytest.fixture
 def bundle(tmp_path):
     identity = owner.ReleaseIdentity("loopx", "1.2.3")
-    (tmp_path / "packages").mkdir()
+    packages = tmp_path / "packages"
+    packages.mkdir()
     (tmp_path / "runtime").mkdir()
-    for name in ["loopx-1.2.3-py3-none-any.whl", "loopx-1.2.3.tar.gz"]:
-        (tmp_path / "packages" / name).write_bytes(name.encode())
+    with ZipFile(packages / "loopx-1.2.3-py3-none-any.whl", "w") as archive:
+        archive.writestr("loopx/cli.py", "pass\n")
+    with tarfile.open(packages / "loopx-1.2.3.tar.gz", "w:gz") as archive:
+        archive.addfile(tarfile.TarInfo("loopx-1.2.3/loopx/cli.py"))
     stable_runtime(tmp_path, identity, current=True)
     (tmp_path / "RELEASE-SOURCES.json").write_text(json.dumps({
         "product_tag": identity.tag, "product_commit": "a" * 40,
@@ -330,6 +333,22 @@ def test_qualified_complete_turn_can_publish_stable_runtime(bundle):
     uploads = [call for call in calls if call[:2] == ("release", "upload")]
     assert len(uploads) == 1 and uploads[0][2] == identity.tag
     assert str(root / "runtime/loopx-runtime.json") in uploads[0]
+
+
+@pytest.mark.parametrize("filename", ["loopx-1.2.3-py3-none-any.whl", "loopx-1.2.3.tar.gz"])
+def test_stable_publication_requires_legacy_update_module_in_both_distributions(bundle, filename):
+    root, identity = bundle
+    packages = root / "packages"
+    _write_split_artifact(
+        packages / filename, "loopx", version=identity.version, archive_version=identity.version,
+        pins=("loopx-core==1.2.3", "loopx-workspace==1.2.3"),
+    )
+    owner.write_manifest(packages, root / "SHA256SUMS", identity)
+
+    with patch.object(owner, "gh") as github:
+        with pytest.raises(owner.ReleaseArtifactError, match=r"stable Python updates require loopx/cli\.py"):
+            owner.upload_immutable(root, identity, "owner/repo")
+        github.assert_not_called()
 
 
 def test_stable_runtime_refuses_changed_bytes_before_github(bundle):
