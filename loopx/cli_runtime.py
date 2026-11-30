@@ -293,22 +293,27 @@ def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
 	return 2
 
 
-def _top_level_command(argv: list[str]) -> str | None:
+def _command_argv(argv: list[str]) -> list[str]:
 	index = 0
 	while index < len(argv):
 		value = argv[index]
 		if value in GLOBAL_OPTIONS_WITH_VALUE:
 			if index + 1 >= len(argv):
-				return None
+				return []
 			index += 2
 			continue
 		if value.startswith(GLOBAL_OPTIONS_WITH_EQUALS):
 			index += 1
 			continue
 		if value.startswith("-"):
-			return None
-		return value
-	return None
+			return []
+		return argv[index:]
+	return []
+
+
+def _top_level_command(argv: list[str]) -> str | None:
+	command_argv = _command_argv(argv)
+	return command_argv[0] if command_argv else None
 
 
 def parse_cli_args(parser: LoopXArgumentParser, argv: list[str]) -> argparse.Namespace:
@@ -910,9 +915,17 @@ def _dispatch_common_command(
 			append_cli_rollout_event=append_cli_rollout_event,
 		)
 	if args.command == "explore":
-		from .cli_commands.explore import handle_explore_command
+		explore_handler: Callable[..., int | None]
+		if args.explore_command == "turn-context":
+			from .cli_commands.explore_turn_context import handle_explore_turn_context
 
-		return handle_explore_command(
+			explore_handler = handle_explore_turn_context
+		else:
+			from .cli_commands.explore import handle_explore_command
+
+			explore_handler = handle_explore_command
+
+		return explore_handler(
 			args,
 			registry_path=registry_path,
 			runtime_root_arg=args.runtime_root,
@@ -1236,9 +1249,17 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 		register(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command in {"explore", "deepresearch", "external-evidence"} and _standalone_core():
+		parser, subparsers = build_cli_parser()
+		if _command_argv(raw_argv)[:2] == ["explore", "turn-context"]:
+			from .cli_commands.explore_turn_context import register_explore_turn_context
+
+			explore = subparsers.add_parser("explore")
+			register_explore_turn_context(
+				explore.add_subparsers(dest="explore_command", required=True), add_subcommand_format
+			)
+			return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 		from .capabilities.deep_research.catalog_entry import RESEARCH_INSTALL_HINT, research_workflows_installed
 
-		parser, subparsers = build_cli_parser()
 		if not research_workflows_installed(builtin_cli_present=False):
 			parser.error(f"{command} is unavailable in the standalone core. {RESEARCH_INSTALL_HINT}")
 		if command == "explore":
