@@ -158,7 +158,7 @@ class StewardMonitor:
             rows,
             key=lambda row: (
                 prio.get(str(row.get("priority") or "P1"), 9),
-                str(row.get("created_at") or ""),
+                chronology_key(row.get("created_at")),
                 str(row["todo_id"]),
             ),
         )
