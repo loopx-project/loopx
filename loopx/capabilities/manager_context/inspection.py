@@ -12,7 +12,7 @@ from typing import Any
 
 from ...chat.manager_details import read_manager_goal_details
 from ...chat.manager_history import delivery_history_window, read_manager_delivery_history
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 
 TOOL_NAME = "loopx_manager_read"
@@ -639,6 +639,7 @@ class ManagerInspection:
                 "initial_snapshot_id": self.context.get("snapshot_id"),
                 "source_id": "local", "source_host": "local"}
 
+    @effect_runtime_request_scope()
     def read(self, tool: str, arguments: Any) -> dict[str, Any]:
         if tool not in {TOOL_NAME, CONTEXT_TOOL_NAME} or not isinstance(arguments, dict):
             return {"ok": False, "error": "unsupported_read_tool"}

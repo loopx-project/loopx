@@ -920,3 +920,40 @@ def test_sender_bound_default_delivers_across_goals_and_new_registration(fixture
     assert other not in authority(root, registry, session, turn)["targets"]
     configure_delivery_target(root, registry, channel=channel, **other, grant=True, execute=True)
     assert deliver(root, registry, session=session, turn=turn, request=other)["request_id"] == receipt["request_id"]
+
+
+def test_manager_context_deliver_reuses_effect_runtime_request_scope(fixture, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    root, registry, session, turn, request = fixture
+
+    fingerprint_calls = 0
+    rpc_calls: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_rpc = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint():
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_rpc(method, params=None, *args, **kwargs):
+        rpc_calls.append(method)
+        return real_rpc(method, params, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_rpc)
+
+    for idx in (1, 2):
+        fingerprint_calls = 0
+        rpc_calls.clear()
+        receipt = deliver(
+            root,
+            registry,
+            session=session,
+            turn={**turn, "client_turn_id": f"request-spy-{idx}"},
+            request=request,
+        )
+        assert receipt["status"] == "delivered"
+        assert len(rpc_calls) >= 4
+        assert fingerprint_calls == 1
