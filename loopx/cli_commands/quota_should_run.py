@@ -530,7 +530,21 @@ def execute_quota_should_run(
         decision_kwargs["reuse_fresh_canonical_snapshot"] = True
     try:
         payload = decision_builder(status_payload, **decision_kwargs)
-    except StaleCanonicalQuotaSourceError:
+    except (ValueError, EffectRuntimeRejected) as exc:
+        if not isinstance(exc, StaleCanonicalQuotaSourceError) and not (
+            mutable_should_run
+            and is_malformed_settlement_state_error(exc)
+            and repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
+                runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                goal_ref=goal_ref,
+            )
+            > 0
+        ):
+            raise
+        # A receipt repair updates the rollout log. Its previous canonical
+        # witness cannot authorize the retry any more than a stale read can.
         status_payload = export("collect_status")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
@@ -543,21 +557,6 @@ def execute_quota_should_run(
         execution.status_payload = status_payload
         decision_kwargs.pop("reuse_fresh_canonical_snapshot", None)
         payload = decision_builder(status_payload, **decision_kwargs)
-    except (ValueError, EffectRuntimeRejected) as exc:
-        if (
-            mutable_should_run
-            and is_malformed_settlement_state_error(exc)
-            and repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
-                runtime_root,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                goal_ref=goal_ref,
-            )
-            > 0
-        ):
-            payload = decision_builder(status_payload, **decision_kwargs)
-        else:
-            raise
     execution.payload = payload
     action_selection_preflight = export("reconcile_requested_quota_action_selection")(
         payload,

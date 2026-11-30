@@ -1159,8 +1159,9 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     )
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_health(
-    tmp_path: Path,
+    tmp_path: Path, provider: str,
 ) -> None:
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor,
@@ -1172,7 +1173,7 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
     )
 
     project, runtime, registry = _write_fixture(tmp_path)
-    _initialize_fixture_authority(project, runtime, provider="file")
+    _initialize_fixture_authority(project, runtime, provider=provider)
     prior_turn = "prior-turn-main-identity-upgrade"
     _, _, expected_effect_id = _append_legacy_main_orphaned_identity_upgrade_receipt(
         runtime,
@@ -1650,8 +1651,9 @@ def test_upgrade_api_recovers_rotated_identity_upgrade_idempotently(
     assert expected_source_key in readback.semantic_replan_guard
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_recovers_prior_turn_rotated_digest_to_inline_without_blocked_health(
-    tmp_path: Path,
+    tmp_path: Path, provider: str,
 ) -> None:
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor,
@@ -1663,7 +1665,7 @@ def test_cli_recovers_prior_turn_rotated_digest_to_inline_without_blocked_health
     )
 
     project, runtime, registry = _write_fixture(tmp_path)
-    _initialize_fixture_authority(project, runtime, provider="file")
+    _initialize_fixture_authority(project, runtime, provider=provider)
     prior_turn = "prior-turn-rotated-digest-inline"
     rotated_obligation = "replan-2222222222222222"
     rotated_stop = "Stop after validating rotated prior Turn."
