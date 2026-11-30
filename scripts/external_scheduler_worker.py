@@ -1267,6 +1267,18 @@ def _run_worker_locked(
                         _save_state(state_path, state)
                         if attempt["status"] == "unknown":
                             _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")
+                        if (turn_retry_replan is not None and attempt["status"] == "unknown"
+                                and not expected_stop):
+                            _log("status=replan_outcome_unknown next=use_original_host_recovery "
+                                 "goal_complete=false new_wake=false")
+                            save({
+                                "reset_token": decision.reset_token,
+                                "unchanged_count": unchanged_count,
+                                "last_wake_rc": wake_rc,
+                                "last_wake_status": "wake_failed",
+                                "last_wake_failure_kind": "turn_replan_uncommitted",
+                            })
+                            return 2
                     if (stop_code is not None and wake_failure_kind is None
                             and wake_rc == stop_code):
                         _log(f"status=wake_requested_stop wake_rc={wake_rc}")

@@ -598,7 +598,8 @@ raise SystemExit(0)
         assert worker.run_worker(args) == 0
         assert "status=replan_paused" in capsys.readouterr().out
     else:
-        assert rc2 == 0, out2
+        assert rc2 == 2, out2
+        assert "status=replan_outcome_unknown" in out2
         assert state_after2["replan_attempts"][0]["status"] == "unknown"
         assert load_turn_journal(journal_path)["status"] == "failed"
         assert worker.run_worker(args) == 2
