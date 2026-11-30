@@ -22,6 +22,7 @@ from loopx.capabilities.native_chat import (
     steward_monitor_pump,
     steward_monitor_signals,
     steward_monitor_turns,
+    steward_turn,
 )
 from loopx.capabilities.native_chat.steward_monitor import (
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
@@ -65,6 +66,13 @@ from loopx.capabilities.native_chat.steward_monitor_turns import (
 from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
 from loopx.chat_store import ChatSessionStore
 from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
+from loopx.control_plane.todos import provider_create
+from loopx.control_plane.todos.list_readback import list_goal_todos
+from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
+from tests.control_plane.canonical_authority_fixture import (
+    isolate_sqlite_runtime,
+    promoted_create_fixture,
+)
 
 
 class _ClosedFlag:
@@ -317,6 +325,95 @@ def test_background_session_and_immutable_scope_parity(tmp_path: Path) -> None:
     assert _github_repo_slug("https://github.com/owner/repo") is None
 
 
+@pytest.mark.parametrize(("completed_at", "valid"), [
+    ("2000-01-01T00:00:00.250000Z", True),
+    ("2000-01-01T00:00:00.250000z", True),
+    ("2000-01-01T08:00:00.250000+08:00", True),
+    ("2000-01-01T00:00:00.250000", True),
+    ("invalid", False),
+])
+def test_steward_retry_cooldowns_use_the_retained_completion_instant(
+    tmp_path: Path, completed_at: str, valid: bool,
+) -> None:
+    from loopx.capabilities.native_chat.steward_turn import MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, StewardTurnHost
+
+    completed = datetime(2000, 1, 1, microsecond=250000, tzinfo=timezone.utc).timestamp()
+    store = ChatSessionStore(tmp_path / "chat")
+    proto_store = cast(StewardSessionStoreProtocol, _CountingTurnLookupStore(store))
+    session = store.create_session(
+        goal_id="loopx-manager", agent_id="steward", adapter_kind="codex", upstream_thread_id="fixture",
+    )
+    sid = str(session["session_id"])
+    actor = {"goal_id": "steward-goal", "agent_id": "steward", "session_id": sid}
+    todo = {"todo_id": "adv-1", "updated_at": "2000-01-01T00:01:00Z"}
+    token = advancement_turn_id(todo)
+    turn, _ = store.create_turn(sid, client_turn_id=native_steward_client_id(actor, token), message="follow up")
+    native_failure = {
+        "ok": False, "status": "failed", "result_kind": "host_failure",
+        "effects": {"state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+    }
+    store.update_turn(sid, str(turn["turn_id"]), status="completed", completed_at=completed_at,
+                      response={"native_loopx": native_failure})
+    monitor = {
+        "status": "failed", "error_code": "runtime_unavailable", "completed_at": completed_at,
+        "turn_id": "retained-monitor", "loopx_request": {
+            "work_kind": "monitor", "monitor_restart_recovery": {"original_turn_id": "prior-monitor"},
+        },
+    }
+    advancement_due = completed + ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+    monitor_due = completed + MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS
+    retry = token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    recovery = {**monitor["loopx_request"], "monitor_restart_recovery": {"original_turn_id": "retained-monitor"}}
+
+    for offset in (-0.000001, 0.0, 0.000001):
+        elapsed = valid and offset >= 0
+        assert (
+            resolve_advancement_turn_id(proto_store, actor, todo, now=advancement_due + offset),
+            StewardTurnHost.monitor_restart_request(monitor, now=monitor_due + offset),
+        ) == (
+            (retry, recovery) if elapsed else (None, None)
+        )
+
+    native_failure["effects"]["state_written"] = True
+    store.update_turn(sid, str(turn["turn_id"]), response={"native_loopx": native_failure})
+    assert resolve_advancement_turn_id(proto_store, actor, todo, now=advancement_due) is None
+    assert StewardTurnHost.monitor_restart_request({**monitor, "error_code": "unrelated"}, now=monitor_due) is None
+
+
+def test_both_retry_cooldowns_preserve_far_future_microseconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from math import inf, nextafter
+    import time
+
+    from loopx.capabilities.native_chat import steward_turn
+
+    completed_second = int(datetime(9999, 12, 31, 23, 50, tzinfo=timezone.utc).timestamp())
+    completed = {"completed_at": "9999-12-31T23:50:00.000001Z"}
+    original = {
+        **completed, "status": "failed", "error_code": "runtime_unavailable", "turn_id": "retained-monitor",
+        "loopx_request": {"work_kind": "monitor", "monitor_restart_recovery": {"original_turn_id": "prior"}},
+    }
+    advancement_second = completed_second + ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+    monitor_second = completed_second + steward_turn.MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS
+    clock_ns = 0
+    monkeypatch.setattr(time, "time_ns", lambda: clock_ns)
+    monkeypatch.setattr(time, "time", lambda: clock_ns / 1_000_000_000)
+
+    for offset in (-1_000, -1, 0, 1_000):
+        clock_ns = advancement_second * 1_000_000_000 + 1_000 + offset
+        followup_due = steward_monitor_turns._past_precommit_cooldown(completed, None)
+        clock_ns = monitor_second * 1_000_000_000 + 1_000 + offset
+        recovery_due = steward_turn.StewardTurnHost.monitor_restart_request(original) is not None
+        assert (followup_due, recovery_due) == (offset >= 0, offset >= 0)
+
+    assert not steward_monitor_turns._past_precommit_cooldown(completed, float(advancement_second))
+    assert steward_turn.StewardTurnHost.monitor_restart_request(original, now=float(monitor_second)) is None
+    assert steward_monitor_turns._past_precommit_cooldown(completed, nextafter(advancement_second, inf))
+    assert steward_turn.StewardTurnHost.monitor_restart_request(original, now=nextafter(monitor_second, inf)) is not None
+    for invalid_now in (inf, -inf, float("nan")):
+        assert not steward_monitor_turns._past_precommit_cooldown(completed, invalid_now)
+        assert steward_turn.StewardTurnHost.monitor_restart_request(original, now=invalid_now) is None
+
+
 def test_advancement_retry_exhaustion_and_lookup_cache_efficiency(tmp_path: Path) -> None:
     store = ChatSessionStore(tmp_path / "chat")
     counting_store = _CountingTurnLookupStore(store)
@@ -383,6 +480,58 @@ def test_advancement_retry_exhaustion_and_lookup_cache_efficiency(tmp_path: Path
     assert loaded is not None and loaded["turn_id"] == found["turn_id"]
 
 
+def test_due_monitor_pump_tries_earliest_utc_deadline_and_preserves_original_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+
+    controller = _StubController(tmp_path)
+    ctrl_proto = _as_controller(controller)
+    session = controller.store.create_session(
+        goal_id="loopx-manager", agent_id="steward",
+        adapter_kind="codex", upstream_thread_id="fixture-thread",
+    )
+    actor = {"goal_id": "steward-agent-b-order", "agent_id": "steward", "session_id": session["session_id"]}
+    controller.project_contexts.conversation_bindings.bindings_rows = [{
+        "binding_id": "b-order", "enabled": True, "managed_actor": actor,
+    }]
+    earliest = "2000-02-03T10:00:00Z"
+    todos: list[StewardTodoRecord] = [
+        {"todo_id": name, "task_class": "continuous_monitor", "status": "open",
+         "claimed_by": "steward", "target_key": "watch-" + name, "next_due_at": stamp}
+        for name, stamp in [
+            ("earlier-z", earliest),
+            ("later", "2000-02-03T10:00:00.000001Z"),
+            ("equal-offset", "2000-02-03T18:00:00+08:00"),
+            ("earlier-a", earliest),
+            ("future", "2999-01-01T00:00:00Z"),
+        ]
+    ]
+    first_due = todos[3]
+    todos.extend([
+        {**first_due, "todo_id": "expired", "target_key": "watch-expired", "expires_at": "2000-02-04T00:00:00Z"},
+        {**first_due, "todo_id": "foreign", "target_key": "watch-foreign", "claimed_by": "peer"},
+        {**first_due, "todo_id": "managed", "target_key": "managed-session-watch.fixture"},
+        {**first_due, "todo_id": "followup", "target_key": FOLLOWUP_TARGET_PREFIX + "fixture"},
+    ])
+    attempts: list[tuple[str, str, str, str, str]] = []
+
+    def capture_submit(_host, binding_id, *, turn_instance_id, todo_id, work_kind, monitor_deadline):
+        attempts.append((binding_id, turn_instance_id, todo_id, work_kind, monitor_deadline))
+        return {"todo_id": todo_id, "status": "queued"}, True
+
+    monkeypatch.setattr(steward_monitor, "list_goal_todos", lambda **_: {"todos": todos})
+    monkeypatch.setattr(StewardTurnHost, "submit", capture_submit)
+    ordered = StewardMonitor(ctrl_proto).due_monitors(actor, todos=todos)
+    queued = pump_steward_monitors(ctrl_proto)
+
+    assert ([row["todo_id"] for row in ordered], attempts) == (
+        ["earlier-a", "earlier-z", "equal-offset", "later"],
+        [("b-order", monitor_turn_id(first_due), "earlier-a", "monitor", earliest)],
+    )
+    assert queued == [{"todo_id": "earlier-a", "status": "queued"}]
+
+
 def test_due_monitors_and_pump_single_todo_read_efficiency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -427,6 +576,117 @@ def test_due_monitors_and_pump_single_todo_read_efficiency(
         row["next_due_at"] = future_due
     pump_steward_monitors(ctrl_proto)
     assert read_calls == 1
+
+
+def test_followups_keep_priority_and_order_equal_priority_by_utc(tmp_path: Path) -> None:
+    monitor = StewardMonitor(_as_controller(_StubController(tmp_path)))
+    todos: list[StewardTodoRecord] = [
+        {
+            "todo_id": todo_id,
+            "status": "open",
+            "task_class": "advancement_task",
+            "claimed_by": "steward",
+            "target_key": FOLLOWUP_TARGET_PREFIX + todo_id,
+            "priority": priority,
+            "created_at": timestamp,
+            "resume_ready": resume_ready,
+        }
+        for todo_id, priority, timestamp, resume_ready in [
+            ("earlier-z", "P1", "2026-02-03T10:00:00Z", True),
+            ("later", "P1", "2026-02-03T10:00:00.000001Z", True),
+            ("urgent", "P0", "2026-02-03T10:00:01Z", True),
+            ("equal-offset", "P1", "2026-02-03T18:00:00+08:00", True),
+            ("earlier-a", "P1", "2026-02-03T10:00:00Z", True),
+            ("waiting", "P0", "2026-02-03T09:00:00Z", False),
+        ]
+    ]
+
+    selected = monitor.runnable_advancement_todos({"agent_id": "steward"}, todos=todos)
+
+    assert [row["todo_id"] for row in selected] == [
+        "urgent", "earlier-a", "earlier-z", "equal-offset", "later",
+    ]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_pump_orders_followups_from_canonical_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    goal_id, agent_id = "steward-agent-b-order", "steward"
+    registry, runtime, _ = promoted_create_fixture(
+        tmp_path, provider=provider, goal_id=goal_id, registered_agents=[agent_id],
+    )
+    controller = _StubController(tmp_path)
+    session = controller.store.create_session(
+        session_id="sess-order", goal_id=goal_id, agent_id=agent_id,
+        adapter_kind="codex", upstream_thread_id="thread-order",
+    )
+    bindings = controller.project_contexts.conversation_bindings
+    bindings.bindings_rows = [{
+        "binding_id": "b-order", "enabled": True,
+        "managed_actor": {"goal_id": goal_id, "agent_id": agent_id, "session_id": session["session_id"]},
+    }]
+    timestamps = {
+        "early": "2026-02-03T18:00:00.000001+08:00",
+        "late": "2026-02-03T10:00:00.000002Z",
+        "urgent": "2026-02-03T10:00:00.000003Z",
+    }
+    observed_times = iter(timestamps.values())
+    monkeypatch.setattr(provider_create, "now_local", lambda: next(observed_times))
+    todo_ids = {
+        name: add_goal_todo(
+            registry_path=registry, runtime_root_arg=str(runtime), goal_id=goal_id,
+            role="agent", agent_id=agent_id, claimed_by=agent_id, task_class="advancement_task",
+            text=f"Advance {name} follow-up", priority=priority,
+            monitor_metadata={"target_key": FOLLOWUP_TARGET_PREFIX + name},
+            operation_id=f"followup-{name}",
+        )["todo_id"]
+        for name, priority in (("early", "P1"), ("late", "P1"), ("urgent", "P0"))
+    }
+    assert todo_ids["late"] < todo_ids["early"]
+
+    def read_todos() -> dict:
+        return list_goal_todos(
+            registry_path=registry, runtime_root_arg=str(runtime),
+            goal_id=goal_id, agent_id=agent_id, role="agent",
+        )
+
+    listed = read_todos()
+    assert listed["authority_read"]["source_authority"] == f"{provider}_v0"
+    assert {row["todo_id"]: row.get("created_at") for row in listed["todos"]} == {
+        todo_ids[name]: timestamp for name, timestamp in timestamps.items()
+    }
+    assert {row["updated_at"] for row in listed["todos"]} == {"2026-02-03T10:00:00Z"}
+
+    submitted: list[str] = []
+
+    def submit(
+        _host: object, _binding_id: str, *, todo_id: str, **_kwargs: object
+    ) -> tuple[dict[str, object], bool]:
+        submitted.append(todo_id)
+        return {"todo_id": todo_id, "status": "queued"}, True
+
+    # Record the pump's dispatch without launching a Steward Turn.
+    monkeypatch.setattr(steward_turn.StewardTurnHost, "submit", submit)
+    controller_protocol = _as_controller(controller)
+    assert pump_steward_monitors(controller_protocol) == [
+        {"todo_id": todo_ids["urgent"], "status": "queued"},
+    ]
+    assert submitted == [todo_ids["urgent"]]
+
+    update_goal_todo(
+        registry_path=registry, runtime_root_arg=str(runtime), goal_id=goal_id,
+        todo_id=todo_ids["urgent"], agent_id=agent_id, status="blocked",
+    )
+    urgent, = (row for row in read_todos()["todos"] if row["todo_id"] == todo_ids["urgent"])
+    assert urgent["created_at"] == timestamps["urgent"]
+    steward_monitor_pump.clear_steward_monitor_check_hints(controller_protocol, "b-order")
+    assert pump_steward_monitors(controller_protocol) == [
+        {"todo_id": todo_ids["early"], "status": "queued"},
+    ]
+    assert submitted == [todo_ids["urgent"], todo_ids["early"]]
 
 
 def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
@@ -681,6 +941,72 @@ def test_configure_steward_monitor_rejects_non_mapping_plan_todo(
     none_pause = run_cfg("pause", None)
     assert none_pause == {"ok": True, "applied": True, "plan": {"plan_id": "plan-1", "todo": None}}
     assert writes == []
+
+
+@pytest.mark.parametrize(("seconds_until_due", "expected_wait"), [(0.25, 0.25), (60, 60), (90, 60)])
+def test_idle_pumps_use_scheduler_deadlines_without_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds_until_due: float, expected_wait: float,
+) -> None:
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+    from loopx.control_plane.scheduler import monitor_todo
+
+    wall_clock = datetime(2030, 1, 1, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wall_clock.astimezone(tz) if tz is not None else wall_clock.replace(tzinfo=None)
+
+    monkeypatch.setattr(steward_monitor_pump, "datetime", FixedDateTime)
+    monkeypatch.setattr(steward_monitor_pump.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(monitor_todo, "now_utc", lambda: wall_clock)
+
+    controller = _StubController(tmp_path)
+    session = controller.store.create_session(
+        goal_id="loopx-manager", agent_id="steward", adapter_kind="codex", upstream_thread_id="fixture",
+    )
+    managed = controller.store.create_session(
+        goal_id="g-managed", agent_id="codex", adapter_kind="codex", upstream_thread_id="fixture-managed",
+        managed_agent_id="managed", managed_workspace_path=str(tmp_path), channel_id="agent.managed",
+    )
+    controller.registry_path.write_text(
+        json.dumps({"goals": [{"id": "g-managed", "repo": str(tmp_path)}]}), encoding="utf-8",
+    )
+    controller.project_contexts.conversation_bindings.bindings_rows = [{
+        "binding_id": "fixture", "enabled": True,
+        "managed_actor": {"goal_id": "g-steward", "agent_id": "steward", "session_id": session["session_id"]},
+    }]
+    soon = wall_clock + timedelta(seconds=seconds_until_due)
+    no_offset = soon.replace(tzinfo=None).isoformat()
+    later_with_offset = (soon + timedelta(seconds=10)).astimezone(timezone(timedelta(hours=-5))).isoformat()
+    common = {"status": "open", "task_class": "continuous_monitor"}
+    portfolio_todos = [
+        {**common, "todo_id": "later", "target_key": "watch-later", "claimed_by": "steward", "next_due_at": later_with_offset},
+        {**common, "todo_id": "soon", "target_key": "watch-soon", "claimed_by": "steward", "next_due_at": no_offset},
+        {**common, "todo_id": "other-lane", "target_key": "managed-session-watch.other",
+         "claimed_by": "steward", "next_due_at": (wall_clock + timedelta(microseconds=1)).isoformat()},
+    ]
+    managed_todos = [
+        {**common, "todo_id": "managed-watch", "target_key": f"managed-session-watch.{managed['session_id']}",
+         "claimed_by": "managed", "next_due_at": no_offset},
+    ]
+    monkeypatch.setattr(steward_monitor, "list_goal_todos",
+                        lambda *, goal_id, **_: {"todos": managed_todos if goal_id == "g-managed" else portfolio_todos})
+    monkeypatch.setattr(ManagedSessionTurn, "admit", lambda *_: {})
+
+    def unexpected_submit(*_args, **_kwargs):
+        pytest.fail("a future deadline must not dispatch")
+
+    monkeypatch.setattr(StewardTurnHost, "submit", unexpected_submit)
+    monkeypatch.setattr(ManagedSessionTurn, "submit", unexpected_submit)
+
+    assert pump_steward_monitors(_as_controller(controller)) == []
+    assert getattr(controller, "_steward_monitor_failure_state") == {}
+    assert getattr(controller, "_steward_monitor_next_check") == {
+        "fixture": 1000.0 + expected_wait,
+        f"session.{managed['session_id']}": 1000.0 + expected_wait,
+    }
 
 
 def test_steward_pump_failure_backoff_dedup_and_clear(

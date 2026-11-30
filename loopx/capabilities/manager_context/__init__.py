@@ -19,7 +19,11 @@ from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
 )
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...control_plane.projects.registry_codec import load_project_registry
 
 # Retained imports are the shipped manager-context API; the shared owner is neutral.
@@ -112,6 +116,7 @@ def target_authority(
     return {**grant, "instruction": INSTRUCTION} if grant["mode"] == "context_only" else grant
 
 
+@effect_runtime_request_scope()
 def deliver(
     runtime_root: Path, registry_path: Path, *, session: dict, turn: dict, request: dict,
     source_store=None,
@@ -292,6 +297,7 @@ def revoke_conversation_sources(runtime_root: Path, binding_id: str) -> None:
                 raise OSError("conversation source revocation did not verify")
 
 
+@effect_runtime_request_scope()
 def configure_evidence_scope(runtime_root: Path, registry_path: Path, *, channel: str,
                              goal_ids: list[str], goal_scope: str = "selected", execute: bool = False) -> dict:
     """Configure read-only evidence through the existing audience policy owner."""
@@ -330,6 +336,7 @@ def configure_evidence_scope(runtime_root: Path, registry_path: Path, *, channel
             "delegation_authority_changed": False}
 
 
+@effect_runtime_request_scope()
 def configure_delivery_target(
     runtime_root: Path,
     registry_path: Path,
@@ -384,6 +391,7 @@ def configure_delivery_target(
     return {**result, "readback_verified": True}
 
 
+@effect_runtime_request_scope()
 def configure_delivery_scope(runtime_root: Path, *, channel: str,
                              local_delivery_scope: str, sender_id: str | None = None,
                              execute: bool = False, if_absent: bool = False) -> dict:

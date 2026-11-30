@@ -284,9 +284,11 @@ print(json.dumps({'package':str(Path(loopx.__file__).resolve())}))
     _run(core_python, ["--format", "json", "--version"], tmp_path)
     invalid = _run(core_python, ["--format", "invalid", "--version"], tmp_path, expected=2)
     assert "invalid choice" in invalid.stderr
-    for blocked in (["dashboard"], ["explore", "--help"], ["explore", "turn-context", "--goal-id", GOAL, "--agent-id", AGENT]):
+    for blocked in (["dashboard"], ["explore", "--help"], ["explore", "worker-branch-plan", "--help"]):
         refusal = _run(core_python, blocked, tmp_path, expected=2)
         assert "unavailable in the standalone core" in refusal.stderr
+    reader_help = _run(core_python, ["explore", "turn-context", "--help"], tmp_path)
+    assert "--result-revision" in reader_help.stdout
     assert not list(tmp_path.iterdir())
 
 

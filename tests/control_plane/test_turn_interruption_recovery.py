@@ -264,6 +264,25 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             "--execute",
         ]
         clean_env = {k: v for k, v in environment.items() if k != "FAULT_BOUNDARY"}
+        if boundary == "writeback":
+            # A different Host cannot take over the original Turn, even after
+            # the writeback provider has committed and its checkpoint was lost.
+            other_host = list(resume)
+            other_host[other_host.index("--host") + 1] = "generic-cli"
+            journal_bytes = journals[0].read_bytes()
+            refused = subprocess.run(
+                [sys.executable, str(driver), *other_host],
+                cwd=ROOT,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            refusal = json.loads(refused.stdout)
+            assert refused.returncode == 1, refusal
+            assert "--host must match the journaled LoopX Turn plan" in refusal["error"]
+            assert journals[0].read_bytes() == journal_bytes
+            assert not spend_records(runtime, f.GOAL_ID)
         restarted = subprocess.run(
             [sys.executable, str(driver), *resume],
             cwd=ROOT,
@@ -298,6 +317,11 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             )
             rows = spend_records(runtime, f.GOAL_ID)
             assert len(rows) == 1, rows
+            if boundary == "writeback":
+                assert payload["effects"]["host_invoked"] is False
+                assert payload["receipt"]["turn_key"] == before["turn_key"]
+                effect_id = plan["transaction"]["settlement_plan"]["identity"]["effect_id"]
+                assert rows[0]["effect_ref"] == f"{effect_id}#quota_spend"
             repeated = subprocess.run(
                 [sys.executable, str(driver), *resume],
                 cwd=ROOT,
