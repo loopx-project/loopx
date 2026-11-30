@@ -1872,3 +1872,44 @@ def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
         "LoopX attention capture requires one human principal"
     )
     assert len(list(sources.glob("loopx-human-attention-*.json*"))) == 2
+
+
+def test_trajectory_assessment_store_reuses_effect_runtime_request_scope(pack, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    scope, _, first, input_path, sources, _ = pack
+    second_data = json.loads(input_path.read_text(encoding="utf-8"))
+    second_data["scope"] = {**second_data["scope"], "revision": "fixed-2"}
+    second_input = input_path.parent / "input-2.json"
+    second_input.write_text(json.dumps(second_data, ensure_ascii=False), encoding="utf-8")
+
+    fingerprints: list[str] = []
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fp(*args, **kwargs):
+        value = original_fp(*args, **kwargs)
+        fingerprints.append(value)
+        return value
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fp)
+
+    second = register_pack(
+        **scope,
+        input_path=second_input,
+        source_root=sources,
+        title="Case 2 · 续作",
+        base_pack_id=first["pack_id"],
+    )
+    assert second["ok"] is True
+    assert len(fingerprints) == 1
+
+    fingerprints.clear()
+    catalog = discover(**scope, output_language="zh")
+    assert len(catalog["packs"]) == 2
+    assert len(fingerprints) == 1
+
+    fingerprints.clear()
+    detail = inspect_pack(**scope, pack_id=second["pack_id"], output_language="zh")
+    assert detail["ok"] is True
+    assert "continuation" in detail
+    assert len(fingerprints) == 1
