@@ -389,7 +389,8 @@ def test_turn_retires_frozen_task_postcondition_failed_pending_turn(tmp_path, mo
     project, runtime, _, registry = fixture_mod["_write_fixture"](tmp_path, turn_count=2)
     goal, agent = fixture_mod["GOAL_ID"], fixture_mod["AGENT_ID"]
     initialize_canonical_source_fixture(
-        runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md", provider="sqlite",
+        runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md",
+        provider="sqlite", handoff_mode="hard_lease",
     )
     codex = fixture_mod["_write_fake_codex"](tmp_path)
     skills = tmp_path / "skills"
@@ -453,4 +454,205 @@ def test_turn_retires_frozen_task_postcondition_failed_pending_turn(tmp_path, mo
     assert third["turn_execution"]["effects"]["host_invoked"] is True
     assert third["turn_id"] != first["turn_id"]
     assert workspace_marker.read_text() == fixture_mod["_marker_value"](2)
+    assert not pending.exists()
+
+
+def _write_lease_releasing_codex(root: Path, *, marker_name: str, marker_prefix: str, registry: Path, runtime: Path, goal: str, todo_id: str, agent: str) -> Path:
+    return write_python_host_fixture(
+        root / "release-codex",
+        f"""#!{sys.executable}
+import json, pathlib, re, sys
+from loopx.control_plane.work_items.task_lease import acquire_task_lease, release_task_lease
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
+marker = pathlib.Path({marker_name!r})
+turn_number = 1
+if marker.is_file():
+    match = re.fullmatch(re.escape({marker_prefix!r}) + r"([1-9][0-9]*)", marker.read_text(encoding="utf-8").strip())
+    if match is None:
+        raise SystemExit("unexpected marker value")
+    turn_number = int(match.group(1)) + 1
+marker.write_text({marker_prefix!r} + str(turn_number), encoding="utf-8")
+if turn_number == 1:
+    release_task_lease(
+        registry_path=pathlib.Path({str(registry)!r}),
+        runtime_root=pathlib.Path({str(runtime)!r}),
+        goal_id={goal!r}, todo_id={todo_id!r}, owner={agent!r}, idempotency_key="lease-frozen-wb",
+        expected_version=1,
+    )
+    acquire_task_lease(
+        registry_path=pathlib.Path({str(registry)!r}),
+        runtime_root=pathlib.Path({str(runtime)!r}),
+        goal_id={goal!r}, todo_id={todo_id!r}, owner={agent!r},
+        idempotency_key="lease-frozen-wb-epoch2", write_scopes=["docs/**"], ttl_seconds=120,
+    )
+print(json.dumps({{"type": "thread.started", "thread_id": "session-fixture-0001"}}), flush=True)
+output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
+output_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0", "turn_key": turn_key,
+    "result_kind": "validated_progress", "completed_phases": ["host_execute", "typed_result"],
+    "classification": f"real_cli_e2e_step_{{turn_number}}_progress",
+    "recommended_action": f"Advance the marker to step {{turn_number + 1}}.",
+    "next_action": f"Run the independently validated step {{turn_number + 1}} Turn.",
+    "delivery_batch_scale": "single_surface", "delivery_outcome": "outcome_progress",
+    "vision_unchanged_reason": "The fixture objective remains unchanged.",
+    "summary": f"The isolated public marker reached step {{turn_number}}.",
+    "work_evidence": ["artifact:turn-e2e-marker"], "validation_evidence": ["check:marker-file-readback"],
+}}), encoding="utf-8")
+""",
+    )
+
+
+def test_turn_retires_frozen_writeback_failed_pending_turn(tmp_path, monkeypatch):
+    import runpy
+    import subprocess
+    from benchmark.runtime.scheduler import worker_command
+    from loopx.control_plane.work_items.task_lease import acquire_task_lease
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    src = Path(__file__).resolve().parents[2]
+    fixture_mod = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    project, runtime, _, registry = fixture_mod["_write_fixture"](tmp_path, turn_count=2)
+    reg_payload = json.loads(registry.read_text(encoding="utf-8"))
+    reg_payload["goals"][0]["coordination"]["handoff_mode"] = "hard_lease"
+    registry.write_text(json.dumps(reg_payload, indent=2, sort_keys=True), encoding="utf-8")
+    goal, agent, todo_id = fixture_mod["GOAL_ID"], fixture_mod["AGENT_ID"], fixture_mod["TODO_ID"]
+    initialize_canonical_source_fixture(
+        runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md",
+        provider="sqlite", handoff_mode="hard_lease",
+    )
+    acquired = acquire_task_lease(
+        registry_path=registry, runtime_root=runtime, goal_id=goal, todo_id=todo_id,
+        owner=agent, idempotency_key="lease-frozen-wb", write_scopes=["docs/**"], ttl_seconds=120,
+    )
+    assert acquired["ok"] is True
+    codex = _write_lease_releasing_codex(
+        tmp_path, marker_name=fixture_mod["MARKER_NAME"], marker_prefix=fixture_mod["MARKER_PREFIX"],
+        registry=registry, runtime=runtime, goal=goal, todo_id=todo_id, agent=agent,
+    )
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    workspace_marker = project / fixture_mod["MARKER_NAME"]
+    cli = write_python_host_fixture(
+        tmp_path / "loopx",
+        f"#!{sys.executable}\nfrom loopx.cli import main\nraise SystemExit(main())\n",
+    )
+    validator = [
+        sys.executable, "-c",
+        (
+            "import json,pathlib,sys; json.load(sys.stdin); "
+            f"p=pathlib.Path({fixture_mod['MARKER_NAME']!r}); "
+            f"raise SystemExit(0 if p.is_file() and p.read_text(encoding='utf-8').startswith({fixture_mod['MARKER_PREFIX']!r}) else 9)"
+        ),
+    ]
+    wake_logs = tmp_path / "logs" / "wakes"
+    env = worker_env(project) | {
+        "HOME": str(tmp_path / "isolated-home"), "PYTHONPATH": str(src),
+        "LOOPX_CLI": str(cli), "LOOPX_GOAL_ID": goal, "LOOPX_AGENT_ID": agent,
+        "LOOPX_REGISTRY": str(registry), "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_EXECUTION_MODE": "turn", "LOOPX_TASK_ENTRY": "loopx-planned",
+        "LOOPX_ITERATION_CONTEXT": "resume", "LOOPX_TASK_STAGE": "execute",
+        "LOOPX_VALIDATION_COMMAND_JSON": json.dumps(validator),
+        "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"), "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs), "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "CODEX_BIN": str(codex), "LOOPX_USAGE_PING": "0",
+    }
+    monkeypatch.setenv("HOME", env["HOME"])
+    command = worker_command(
+        env, python=sys.executable, source=str(src), state_file=str(tmp_path / "scheduler.json"), host_timeout=90,
+    ) + ["--once"]
+
+    def tick():
+        subprocess.run(command, cwd=project, env=env, capture_output=True, timeout=120)
+        return json.loads(sorted(wake_logs.glob("*/receipt.json"))[-1].read_text())
+
+    pending = runtime / "benchmark-pending-turn.json"
+    first = tick()
+    assert first["ok"] is False, first
+    assert first["turn_execution"]["error_code"] == "refresh_task_lease_unavailable"
+    assert first["turn_execution"]["journal_observation"]["recorded_effects"]["host_invoked"] is True
+    assert workspace_marker.read_text() == fixture_mod["_marker_value"](1)
+    assert json.loads(pending.read_text())["resume_turn_key"] == first["turn_execution"]["resume_turn_key"]
+
+    second = tick()
+    assert second["ok"] is False, second
+    assert second["turn_execution"]["error_code"] == "refresh_task_lease_unavailable"
+    assert second["turn_execution"]["journal_observation"]["recovery_decision"]["resume_from"] == "durable_writeback"
+    assert second["turn_execution"]["journal_observation"]["recovery_decision"]["reinvoke_host"] is False
+    assert second.get("pending_turn_retired_reason") == "frozen_writeback_failed"
+    assert not pending.exists()
+
+    third = tick()
+    assert third["ok"] is True, third
+    assert third["turn_execution"]["status"] == "committed"
+    assert third["turn_execution"]["effects"]["host_invoked"] is True
+    assert third["turn_id"] != first["turn_id"]
+    assert workspace_marker.read_text() == fixture_mod["_marker_value"](2)
+    assert not pending.exists()
+
+
+def test_turn_retires_settled_frozen_writeback_failed_pending_turn(tmp_path, monkeypatch):
+    from benchmark.runtime.codex import Execution
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    registry = tmp_path / "registry.json"
+    project.mkdir()
+    runtime.mkdir()
+    registry.write_text("{}", encoding="utf-8")
+    validator = [sys.executable, "-c", "raise SystemExit(0)"]
+    pending = runtime / "benchmark-pending-turn.json"
+    pending.write_text(
+        json.dumps({
+            "resume_turn_key": "sha256:frozen-wb",
+            "turn_instance_id": "turn-wb",
+            "validation_argv_sha256": Execution(
+                mode="turn", context="resume", validation_command=validator, task_entry="loopx-planned",
+            ).validation_receipt()["validation_argv_sha256"],
+        }),
+        encoding="utf-8",
+    )
+    cli = write_python_host_fixture(
+        tmp_path / "loopx-wb",
+        f"""#!{sys.executable}
+import json, sys
+if "turn" in sys.argv and "run-once" in sys.argv:
+    print(json.dumps({{
+        "ok": False,
+        "status": "failed",
+        "result_kind": "writeback_failed",
+        "resume_turn_key": "sha256:frozen-wb",
+        "effects": {{"host_invoked": False, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}},
+    }}))
+    raise SystemExit(1)
+print(json.dumps({{"ok": True, "turn_instance_id": "turn-wb"}}))
+""",
+    )
+    wake_logs = tmp_path / "logs" / "wakes"
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    env = worker_env(project) | {
+        "HOME": str(tmp_path / "isolated-home"),
+        "LOOPX_CLI": str(cli),
+        "LOOPX_GOAL_ID": "goal-wb",
+        "LOOPX_AGENT_ID": "agent-wb",
+        "LOOPX_REGISTRY": str(registry),
+        "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_EXECUTION_MODE": "turn",
+        "LOOPX_TASK_ENTRY": "loopx-planned",
+        "LOOPX_ITERATION_CONTEXT": "resume",
+        "LOOPX_TASK_STAGE": "execute",
+        "LOOPX_VALIDATION_COMMAND_JSON": json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+        "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"),
+        "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs),
+        "LOOPX_USAGE_PING": "0",
+    }
+    monkeypatch.setenv("HOME", env["HOME"])
+    receipt = worker.run_once(env)
+    assert receipt["ok"] is False, receipt
+    assert receipt.get("pending_turn_retired_reason") == "frozen_writeback_failed"
     assert not pending.exists()

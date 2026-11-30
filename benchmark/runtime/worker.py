@@ -921,11 +921,36 @@ def run_once(env: dict[str, str]) -> dict:
                         and effects.get("host_invoked") is False
                         and validation.get("status") == "failed"
                     )
+                    journal_obs = (
+                        result.get("journal_observation")
+                        if isinstance(result.get("journal_observation"), Mapping)
+                        else {}
+                    )
+                    recovery_decision = (
+                        journal_obs.get("recovery_decision")
+                        if isinstance(journal_obs.get("recovery_decision"), Mapping)
+                        else {}
+                    )
+                    frozen_writeback_failed = had_resume_key and (
+                        (
+                            effects.get("host_invoked") is False
+                            and result.get("result_kind") == "writeback_failed"
+                        )
+                        or (
+                            effects.get("host_invoked") in (False, None)
+                            and result.get("error_code") == "refresh_task_lease_unavailable"
+                            and recovery_decision.get("resume_from") == "durable_writeback"
+                            and recovery_decision.get("reinvoke_host") is False
+                        )
+                    )
                     if receipt["ok"]:
                         pending_path.unlink()
                     elif frozen_postcondition_failed:
                         pending_path.unlink(missing_ok=True)
                         receipt["pending_turn_retired_reason"] = "frozen_task_postcondition_failed"
+                    elif frozen_writeback_failed:
+                        pending_path.unlink(missing_ok=True)
+                        receipt["pending_turn_retired_reason"] = "frozen_writeback_failed"
                     elif result.get("resume_turn_key"):
                         # Product recovery owns eligibility and retry limits.
                         # Never disguise a failed transaction as a fresh Turn.

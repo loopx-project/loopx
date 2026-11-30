@@ -138,7 +138,8 @@ def test_turn_arm_retires_frozen_task_postcondition_failed_pending_turn(tmp_path
     project, runtime, _, registry = fixture["_write_fixture"](tmp_path, turn_count=2)
     goal, agent = fixture["GOAL_ID"], fixture["AGENT_ID"]
     initialize_canonical_source_fixture(
-        runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md", provider="sqlite",
+        runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md",
+        provider="sqlite", handoff_mode="hard_lease",
     )
     codex = fixture["_write_fake_codex"](tmp_path)
     skills = tmp_path / "skills"
@@ -194,6 +195,105 @@ def test_turn_arm_retires_frozen_task_postcondition_failed_pending_turn(tmp_path
     assert second["turn_execution"]["validation_stage"] == "task_postcondition"
     assert second["turn_execution"]["validation"]["status"] == "failed"
     assert second.get("pending_turn_retired_reason") == "frozen_task_postcondition_failed"
+    assert not pending.exists()
+
+    third = tick()
+    assert third["ok"] is True, third
+    assert third["turn_execution"]["status"] == "committed"
+    assert third["turn_execution"]["effects"]["host_invoked"] is True
+    assert third["turn_id"] != first["turn_id"]
+    assert workspace_marker.read_text() == fixture["_marker_value"](2)
+    assert not pending.exists()
+
+
+def test_turn_arm_retires_frozen_writeback_failed_pending_turn(tmp_path, monkeypatch):
+    pytest.importorskip("sforge")
+    pytest.importorskip("harbor")
+    from sforge.harness.config import SForgeConfig
+    from benchmark.runtime.sforge import BenchmarkCodex, SForgeWorker
+    from benchmark.tests.test_worker_phase_budget import _write_lease_releasing_codex
+    from loopx.control_plane.work_items.task_lease import acquire_task_lease
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    src = Path(__file__).resolve().parents[2]
+    fixture = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    project, runtime, _, registry = fixture["_write_fixture"](tmp_path, turn_count=2)
+    reg_payload = json.loads(registry.read_text(encoding="utf-8"))
+    reg_payload["goals"][0]["coordination"]["handoff_mode"] = "hard_lease"
+    registry.write_text(json.dumps(reg_payload, indent=2, sort_keys=True), encoding="utf-8")
+    goal, agent, todo_id = fixture["GOAL_ID"], fixture["AGENT_ID"], fixture["TODO_ID"]
+    initialize_canonical_source_fixture(
+        runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md",
+        provider="sqlite", handoff_mode="hard_lease",
+    )
+    acquired = acquire_task_lease(
+        registry_path=registry, runtime_root=runtime, goal_id=goal, todo_id=todo_id,
+        owner=agent, idempotency_key="lease-frozen-wb", write_scopes=["docs/**"], ttl_seconds=120,
+    )
+    assert acquired["ok"] is True
+    codex = _write_lease_releasing_codex(
+        tmp_path, marker_name=fixture["MARKER_NAME"], marker_prefix=fixture["MARKER_PREFIX"],
+        registry=registry, runtime=runtime, goal=goal, todo_id=todo_id, agent=agent,
+    )
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    workspace_marker = project / fixture["MARKER_NAME"]
+    cli = tmp_path / "loopx"
+    cli.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m loopx.cli \"$@\"\n")
+    cli.chmod(0o755)
+    validator = [
+        sys.executable, "-c",
+        (
+            "import json,pathlib,sys; json.load(sys.stdin); "
+            f"p=pathlib.Path({fixture['MARKER_NAME']!r}); "
+            f"raise SystemExit(0 if p.is_file() and p.read_text(encoding='utf-8').startswith({fixture['MARKER_PREFIX']!r}) else 9)"
+        ),
+    ]
+    monkeypatch.setenv("CODEX_AUTH_JSON_PATH", str(tmp_path / "unused"))
+
+    async def installed(self, environment):
+        pass
+
+    monkeypatch.setattr(BenchmarkCodex, "install", installed)
+    worker = SForgeWorker(
+        SForgeConfig(agent_model="fixture", agent_effort="high"),
+        profile="turn-resume", cwd=str(project), validation_command=validator,
+    )
+    worker.install_stop_hook(None, None, tmp_path, None)
+    settings = worker.runtime._worker_env(cwd=str(project))
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
+    wake_logs = tmp_path / "logs" / "wakes"
+    env = dict(os.environ) | settings | {
+        "HOME": str(tmp_path / "isolated-home"), "PATH": os.environ["PATH"], "PYTHONPATH": str(src),
+        "LOOPX_CLI": str(cli), "LOOPX_GOAL_ID": goal, "LOOPX_AGENT_ID": agent,
+        "LOOPX_REGISTRY": str(registry), "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"), "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs), "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "OPENAI_BASE_URL": "http://127.0.0.1:1/v1", "OPENAI_API_KEY": "fixture",
+        "CODEX_BIN": str(codex), "LOOPX_USAGE_PING": "0",
+    }
+    command = worker_command(
+        env, python=sys.executable, source=str(src), state_file=str(tmp_path / "scheduler.json"), host_timeout=90,
+    ) + ["--once"]
+
+    def tick():
+        subprocess.run(command, cwd=project, env=env, capture_output=True, timeout=120)
+        return json.loads(sorted(wake_logs.glob("*/receipt.json"))[-1].read_text())
+
+    pending = runtime / "benchmark-pending-turn.json"
+    first = tick()
+    assert first["ok"] is False
+    assert first["turn_execution"]["error_code"] == "refresh_task_lease_unavailable"
+    assert first["turn_execution"]["journal_observation"]["recorded_effects"]["host_invoked"] is True
+    assert workspace_marker.read_text() == fixture["_marker_value"](1)
+    assert json.loads(pending.read_text())["resume_turn_key"] == first["turn_execution"]["resume_turn_key"]
+
+    second = tick()
+    assert second["ok"] is False
+    assert second["turn_execution"]["error_code"] == "refresh_task_lease_unavailable"
+    assert second["turn_execution"]["journal_observation"]["recovery_decision"]["resume_from"] == "durable_writeback"
+    assert second["turn_execution"]["journal_observation"]["recovery_decision"]["reinvoke_host"] is False
+    assert second.get("pending_turn_retired_reason") == "frozen_writeback_failed"
     assert not pending.exists()
 
     third = tick()
