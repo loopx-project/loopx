@@ -322,6 +322,7 @@ def execute_turn_run_once(
         if settlement_identity.replan_obligation_id and not selected_todo:
             task_validator = build_replan_task_validator(
                 caller_validator=task_validator,
+                validation_command_scope=getattr(args, "validation_command_scope", "all"),
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 runtime_root_arg=runtime_root_arg,

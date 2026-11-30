@@ -529,10 +529,11 @@ def test_e2e_turn_run_once_create_successor_links_outcome_and_replays(
     assert rc_rep == 0 and rep["replayed"] is True
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_e2e_turn_run_once_settle_no_followup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     host_project = project / "isolated-host-workspace"
     host_project.mkdir()
     _complete_initial_todo(monkeypatch, runtime, registry, host_project)
@@ -576,14 +577,15 @@ def test_e2e_turn_run_once_settle_no_followup(
         },
     )
     ok_val = "import json, sys; json.load(sys.stdin); raise SystemExit(0)"
-    rc, out = _cli_json([
+    argv = [
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--project", str(host_project),
         "--turn-instance-id", "replan-turn-settle-1",
         "--validation-command-json", json.dumps([sys.executable, "-c", ok_val]),
         "--no-global-sync", "--execute",
-    ])
+    ]
+    rc, out = _cli_json(argv)
     assert rc == 0, out
     assert out["status"] == "committed"
     _, listed = _cli_json([
@@ -593,6 +595,112 @@ def test_e2e_turn_run_once_settle_no_followup(
     done_todo = next(t for t in listed["todos"] if t["todo_id"] == "todo_fixture0001")
     assert done_todo["no_followup"] is True
     assert done_todo["completion_continuation"] == "no_followup"
+
+    # Idempotent replay on same turn_key preserves committed status and state.
+    rc_replay, replay_out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-key", out["resume_turn_key"], "--no-global-sync", "--execute",
+    ])
+    assert rc_replay == 0, replay_out
+    assert replay_out["status"] == "committed"
+    assert replay_out["replayed"] is True
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_settle_no_followup_invalid_explore_rejects_before_todo_mutation_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    bad_vision = {
+        "schema_version": "goal_vision_replan_contract_v0",
+        "state": "no_followup",
+        "vision_patch": {"acceptance_summary": "All work complete; no follow-up needed."},
+        "path_delta": {
+            "schema_version": "goal_path_delta_v0",
+            "outcome": "stop",
+            "prior_assumption": "More steps might be needed.",
+            "observed_reality": "All checks satisfied.",
+            "stopped": ["Closeout complete."],
+            "evidence_refs": ["fixture:done-1"],
+        },
+        "explore_result": {
+            "schema_version": "explore_result_attachment_v0",
+            "input_revision": "",
+            "summary": "Missing input revision should reject before settling trigger todo.",
+        },
+    }
+    good_vision = {k: v for k, v in bad_vision.items() if k != "explore_result"}
+    calls = {"host": 0}
+
+    def responder(req: Mapping[str, Any], _p: str, _s: dict[str, Any]) -> dict[str, Any]:
+        calls["host"] += 1
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_no_followup",
+            "recommended_action": "Stop cleanly.",
+            "next_action": "Stop cleanly.",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "primary_goal_outcome",
+            "path_delta_mode": "material_replan",
+            "vision_unchanged_reason": "",
+            "agent_vision_json": json.dumps(bad_vision if calls["host"] == 1 else good_vision),
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "settle_no_followup",
+            }),
+            "summary": "Settled no_followup.",
+            "work_evidence": ["artifact:closeout"],
+            "validation_evidence": ["check:closeout"],
+        }
+
+    _patch_codex_cli_host(monkeypatch, responder)
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", "replan-turn-bad-explore-1",
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_fail == 1
+    assert out_fail["status"] == "failed", out_fail
+    assert out_fail["validation_stage"] == "task_postcondition", out_fail
+    assert out_fail["receipt"]["failed_phase"] == "validation", out_fail
+
+    _, listed = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    trigger_todo = next(t for t in listed["todos"] if t["todo_id"] == "todo_fixture0001")
+    assert trigger_todo["completion_continuation"] == "active_goal"
+    assert not trigger_todo.get("no_followup")
+
+    rc_ok, out_ok = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-key", out_fail["resume_turn_key"], "--retry-failed-turn",
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_ok == 0, out_ok
+    assert out_ok["status"] == "committed"
+    assert calls["host"] == 2
+    _, listed_after = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    settled_todo = next(t for t in listed_after["todos"] if t["todo_id"] == "todo_fixture0001")
+    assert settled_todo["completion_continuation"] == "no_followup"
+    assert settled_todo["no_followup"] is True
 
 
 def test_writeback_aborts_prepared_cleanly_on_replan_writeback_rejected(
@@ -938,13 +1046,32 @@ def test_todoless_autonomous_replan_skips_workspace_validator_unless_reflection_
             "validation_evidence": ["check:successor-plan"],
         },
     )
-    failing_workspace_validator = "raise SystemExit(1)"
+    failing_workspace_validator = "raise SystemExit(9)"
+    # Default --validation-command-scope all must run explicit validator and reject with zero created Todos.
+    rc_default, out_default = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", "replan-turn-scope-all-1",
+        "--validation-command-json", json.dumps([sys.executable, "-c", failing_workspace_validator]),
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_default == 1, out_default
+    assert out_default["validation_stage"] == "task_postcondition", out_default
+    _, listed_before = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    assert [t for t in listed_before["todos"] if t["status"] == "open"] == []
+
+    # Opting into --validation-command-scope selected_todo skips workspace validator on Todo-less governance replan.
     rc, out = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--project", str(host_project),
         "--turn-instance-id", "replan-turn-skip-workspace-val-1",
         "--validation-command-json", json.dumps([sys.executable, "-c", failing_workspace_validator]),
+        "--validation-command-scope", "selected_todo",
         "--no-global-sync", "--execute",
     ])
     assert rc == 0, out

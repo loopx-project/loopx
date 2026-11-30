@@ -284,16 +284,21 @@ def _is_missing_dry_run_successor_rejection(exc: ReplanWritebackRejected) -> boo
 
 def build_replan_task_validator(
     *, caller_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None,
+    validation_command_scope: str = "all",
     registry_path: Path, runtime_root: Path, runtime_root_arg: str | None,
     settlement_identity: SettlementIdentity, refresh_candidate: Callable[..., dict[str, object]],
 ) -> Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]]:
     """Compose optional caller validator with native Todo-less replan validation."""
     def validate_replan(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
         has_reflection = bool(str(result.get("reward_memory_reflection_json") or "").strip())
+        skip_caller = (
+            validation_command_scope == "selected_todo"
+            and is_todoless_autonomous_replan_plan(plan)
+            and not has_reflection
+        )
         caller_verdict = (
             caller_validator(plan, result)
-            if caller_validator is not None
-            and (not is_todoless_autonomous_replan_plan(plan) or has_reflection)
+            if caller_validator is not None and not skip_caller
             else None
         )
         if caller_verdict is not None and caller_verdict.get("status") not in {"passed", "progress"}:
@@ -334,10 +339,17 @@ def build_replan_task_validator(
                 elif spec.get("mode") == "settle_no_followup":
                     settled = _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
                                                     runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=True)
-                    if not settled and refresh_candidate(dict(result), dry_run=True).get("ok") is not True:
-                        return {"status": "failed", "validator_kind": "callback",
-                                "summary": "independent native semantic replan no-followup preview failed",
-                                "recovery_kind": "replan_required"}
+                    try:
+                        preview = refresh_candidate(dict(result), dry_run=True)
+                    except ReplanWritebackRejected as preview_exc:
+                        if not settled or (preview_exc.semantic_delta or {}).get("reason_code") != "todo_no_followup_settlement_required":
+                            raise
+                    else:
+                        if preview.get("ok") is not True:
+                            reason = preview.get("reason") or preview.get("error") or "preview failed"
+                            return {"status": "failed", "validator_kind": "callback",
+                                    "summary": _safe_validation_summary("independent native semantic replan no-followup preview failed", reason),
+                                    "recovery_kind": "replan_required" if not settled else "repair_required"}
                 passed, label = True, "independent native semantic replan successor preview passed"
             else:
                 preview = refresh_candidate(dict(result), dry_run=True)
