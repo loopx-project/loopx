@@ -9935,3 +9935,49 @@ def test_private_owner_login_unavailable_fails_closed_for_non_owner_app_drift_an
         assert len(provider.writes) == writes_before_second_outage + 1
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("auto_topic_lane", [False, True])
+def test_private_progress_edit_and_close_preserve_auto_topic_lane_placement(ordinary, auto_topic_lane):  # noqa: F811
+    store, runtime, provider, transport = connect(ordinary)
+    try:
+        ev = provider.event("notes-app", f"progress-lane-{int(auto_topic_lane)}", "Explain progress editing")
+        assert transport.admit("notes-app", ev)["status"] == "durably_accepted"
+        req_ref = identity_ref(identity_ref("cli_notes_app"), ev["message_id"])
+        req_path = transport.root / f"{req_ref}.json"
+        record = json.loads(req_path.read_text())
+        if auto_topic_lane:
+            record["auto_topic_lane"] = True
+        else:
+            record.pop("auto_topic_lane", None)
+        req_path.write_text(json.dumps(record))
+
+        def inbox():
+            return transport._inbox(record)
+        assert transport._deliver(req_path, record, "progress", "⏳ **正在读取当前工作状态**", inbox=inbox) is True
+        progress = record["deliveries"]["progress"]
+        record["stream"] = {
+            "confirmed_text": progress["text"],
+            "confirmed_attempt": progress["attempt"],
+        }
+        req_path.write_text(json.dumps(record))
+        if auto_topic_lane:
+            assert provider.topic_writes and provider.topic_writes[-1][1] == ev["message_id"]
+        else:
+            assert provider.topic_writes == []
+
+        updated = "⏳ **正在思考**\n\n**思考摘要**\n• **Inspecting live progress**"
+        assert transport._edit_progress(req_path, record, updated, inbox=inbox) is True
+        saved = json.loads(req_path.read_text())
+        assert saved["stream"]["blocker"] is None
+        assert saved["stream"]["edit_attempts"] == 1
+        assert "Inspecting live progress" in saved["stream"]["confirmed_text"]
+
+        assert transport._close_progress(req_path, saved, inbox=inbox) is True
+        closed = json.loads(req_path.read_text())
+        assert closed["stream"]["blocker"] is None
+        assert closed["stream"]["closed"] is True
+        assert closed["stream"]["edit_attempts"] == 2
+        assert closed["stream"]["confirmed_text"] == "回答已生成，完整结果将单独发送。"
+    finally:
+        runtime.close()
