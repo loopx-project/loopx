@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -15,6 +17,7 @@ import pytest
 
 from loopx import paths
 from loopx.cli_runtime import resolve_cli_registry
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.projects.registry_codec import (
     ProjectRegistryProtocolError,
     load_project_registry,
@@ -26,6 +29,60 @@ from loopx.control_plane.runtime.local_state_migration import (
 )
 from loopx.project_prompt import build_new_project_prompt
 from loopx.control_plane.runtime.file_paths import windows_extended_path
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_cli(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    use_entrypoint: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if use_entrypoint:
+        from loopx.entrypoint import main as cli_main
+    else:
+        from loopx.cli import main as cli_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    previous_env = os.environ.copy() if env is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        if env is not None:
+            os.environ.clear()
+            os.environ.update(env)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = cli_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_env is not None:
+            os.environ.clear()
+            os.environ.update(previous_env)
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return subprocess.CompletedProcess(
+        args=list(argv),
+        returncode=(int(exit_code) if isinstance(exit_code, int) else 0),
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
+    )
 
 
 def _runtime_root_argument(command: str) -> str:
@@ -425,13 +482,10 @@ def test_real_migration_entrypoint_is_quiescent_with_usage_enabled(
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env.pop(key, None)
     env["NO_PROXY"] = "127.0.0.1,localhost"
-    command = [sys.executable, "-c",
-               "from loopx.entrypoint import main; raise SystemExit(main())",
-               "--format", "json", "migrate-local-state"]
+    command = ["--format", "json", "migrate-local-state"]
 
     def cli(*args: str) -> dict:
-        result = subprocess.run([*command, *args], cwd=tmp_path, env=env,
-                                capture_output=True, text=True, encoding="utf-8", timeout=30)
+        result = _invoke_loopx_cli([*command, *args], cwd=tmp_path, env=env, use_entrypoint=True)
         assert result.returncode == 0, result.stdout + result.stderr
         return json.loads(result.stdout)
 
@@ -507,17 +561,11 @@ def test_new_default_route_rejects_orphaned_legacy_state(tmp_path: Path) -> None
         paths.require_single_goal_state_route(
             project, "goal-one", paths.default_goal_state_file(project, "goal-one")
         )
-    result = subprocess.run(
-        [
-            sys.executable, "-m", "loopx.cli",
-            "--runtime-root", str(tmp_path / "runtime"), "--format", "json",
-            "bootstrap", "--project", str(project), "--goal-id", "goal-one",
-            "--objective", "Continue the old Goal", "--dry-run",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    result = _invoke_loopx_cli([
+        "--runtime-root", str(tmp_path / "runtime"), "--format", "json",
+        "bootstrap", "--project", str(project), "--goal-id", "goal-one",
+        "--objective", "Continue the old Goal", "--dry-run",
+    ])
     assert result.returncode != 0
     assert "legacy Goal state exists" in result.stdout
     assert not paths.default_goal_state_file(project, "goal-one").exists()
@@ -1028,11 +1076,10 @@ raise SystemExit(main())
     assert result.returncode == 137, result.stdout + result.stderr
     assert receipt_path.is_file()
     for execute, expected_status in [(False, "rollback_ready"), (True, "rolled_back"), (True, "rolled_back")]:
-        recovered = subprocess.run([
-            sys.executable, "-c", "from loopx.entrypoint import main; raise SystemExit(main())",
+        recovered = _invoke_loopx_cli([
             "--format", "json", "migrate-local-state", "--rollback-receipt", str(receipt_path),
             *(["--execute"] if execute else []),
-        ], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=45)
+        ], cwd=tmp_path, env=env, use_entrypoint=True)
         assert recovered.returncode == 0, recovered.stdout + recovered.stderr
         assert json.loads(recovered.stdout)["status"] == expected_status
     for route, digest in before.items():
@@ -1723,12 +1770,7 @@ def test_cli_preview_execute_and_rollback_readback(tmp_path: Path) -> None:
     source, target, projects = _fixture(tmp_path, projects=1)
 
     def invoke(*args: str) -> dict[str, object]:
-        result = subprocess.run(
-            [sys.executable, "-m", "loopx.cli", "--format", "json", "migrate-local-state", *args],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        result = _invoke_loopx_cli(["--format", "json", "migrate-local-state", *args])
         assert result.returncode == 0, result.stderr or result.stdout
         return json.loads(result.stdout)
 
