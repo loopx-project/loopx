@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -1205,54 +1206,346 @@ def test_dashboard_projects_runtime_observations_into_the_campaign_block() -> No
     )
 
 
-def test_shipped_dashboard_example_satisfies_projection_invariants() -> None:
-    """The dashboard's default payload must be something the reducer could emit."""
+EXAMPLE_PATH = (
+    REPO_ROOT / "apps/presentation/dashboard/public/benchmark-study.example.json"
+)
+_EXAMPLE_BENCHMARK_ID = "example-swe@1"
+_EXAMPLE_STUDY_ID = "four-arm-demo-v1"
+_EXAMPLE_ARMS = (
+    # arm_id, arm_role, orchestrator, domain_hint, protocol_id
+    ("goal_plain", "baseline", "goal", "none", "goal-v1"),
+    ("loopx_plain", "treatment", "loopx", "none", "loopx-v1"),
+    ("goal_hint", "control", "goal", "swe", "goal-hint-v1"),
+    ("loopx_hint", "treatment", "loopx", "swe", "loopx-hint-v1"),
+)
+_EXAMPLE_RUNS = (
+    # run_id, case_id, arm_id, feature, reward, effort, hour, anchor_run_id
+    ("run-goal-api", "api", "goal_plain", 10, 1, (3600000, 42, 120000), 12, None),
+    ("run-loopx-api", "api", "loopx_plain", 10, 1, (7200000,), 14, "run-goal-api"),
+    ("run-goal-state", "state", "goal_plain", 7, 0, (7200000,), 16, None),
+    ("run-goal-hint-api", "api", "goal_hint", 10, 1, (4800000,), 17, "run-goal-api"),
+    (
+        "run-loopx-hint-api",
+        "api",
+        "loopx_hint",
+        10,
+        1,
+        (7800000,),
+        18,
+        "run-goal-hint-api",
+    ),
+    (
+        "run-goal-hint-state",
+        "state",
+        "goal_hint",
+        9,
+        0,
+        (7200000,),
+        19,
+        "run-goal-state",
+    ),
+    ("run-loopx-state", "state", "loopx_plain", None, None, (), 20, "run-goal-state"),
+    (
+        "run-loopx-hint-state",
+        "state",
+        "loopx_hint",
+        None,
+        None,
+        (),
+        20,
+        "run-goal-hint-state",
+    ),
+)
+_EXAMPLE_CASES = {"api": "case-api-contract", "state": "case-state-transition"}
+_EXAMPLE_INSIGHTS = {
+    # run_id: (failure_class, summary, expectedness, implication, next_probe, evidence)
+    "run-goal-api": (
+        "none",
+        "The implementation matched the declared public API from an external caller.",
+        "expected",
+        "Keep the external contract check.",
+        "Repeat on the state-transition case.",
+        "public-receipt:demo123",
+    ),
+    "run-goal-state": (
+        "contract_miss",
+        "The state transition missed part of the declared public contract.",
+        "unexpected",
+        "Check state transitions against the declared contract.",
+        "Rerun with the hint arm on the same case.",
+        "public-receipt:demo456",
+    ),
+    "run-goal-hint-state": (
+        "edge_case_miss",
+        "The hinted run passed most checks but missed one public edge case.",
+        "mixed",
+        "Add an edge-case probe to the hint.",
+        "Repeat once the in-flight arms finish.",
+        "public-receipt:demo789",
+    ),
+}
+
+
+def _example_dashboard() -> dict[str, object]:
+    """Project the shipped example from fixed, public, synthetic inputs."""
+
+    def envelope(payload: dict[str, object], kind: str, key: str, observed_at: str):
+        return build_benchmark_upload_envelope(
+            payload,
+            record_kind=kind,
+            producer_id="example-adapter",
+            producer_version="1.0.0",
+            benchmark_id=_EXAMPLE_BENCHMARK_ID,
+            study_id=_EXAMPLE_STUDY_ID,
+            idempotency_key=key,
+            observed_at=observed_at,
+            source_revision="demo-source-1",
+        )
+
+    arm_by_id = {arm[0]: arm for arm in _EXAMPLE_ARMS}
+    manifest = {
+        "schema_version": BENCHMARK_STUDY_MANIFEST_SCHEMA_VERSION,
+        "benchmark_id": _EXAMPLE_BENCHMARK_ID,
+        "study_id": _EXAMPLE_STUDY_ID,
+        "protocol_id": "solver-v1",
+        "comparison_protocol_id": "paired-v1",
+        "case_set": {
+            "case_set_id": "public-demo-cases",
+            "case_ids": list(_EXAMPLE_CASES.values()),
+        },
+        "factors": [
+            {"factor_id": "orchestrator", "levels": ["goal", "loopx"]},
+            {"factor_id": "domain_hint", "levels": ["none", "swe"]},
+        ],
+        "arms": [
+            {
+                "arm_id": arm_id,
+                "arm_role": role,
+                "factor_assignments": {"orchestrator": orch, "domain_hint": hint},
+            }
+            for arm_id, role, orch, hint, _protocol in _EXAMPLE_ARMS
+        ],
+        "baseline_arm_id": "goal_plain",
+        "metrics": [
+            {
+                "metric_name": "feature",
+                "role": "primary",
+                "unit": "tests",
+                "higher_is_better": True,
+                "binary": False,
+            },
+            {
+                "metric_name": "preservation",
+                "role": "guardrail",
+                "unit": "tests",
+                "higher_is_better": True,
+                "binary": False,
+            },
+            {
+                "metric_name": "reward",
+                "role": "guardrail",
+                "higher_is_better": True,
+                "binary": True,
+            },
+        ],
+        "source_revisions": [{"component": "runner", "revision": "runner-demo-1"}],
+        "labels": {"title": "Four-arm software-engineering study"},
+        "extension_metadata": {},
+        "privacy_classification": "public_safe",
+    }
+    records = []
+    for run_id, case, arm_id, feature, reward, effort, hour, anchor in _EXAMPLE_RUNS:
+        arm_id, role, _orch, _hint, protocol = arm_by_id[arm_id]
+        observed_at = f"2026-09-02T{hour:02d}:00:00+00:00"
+        running = feature is None
+        insight = _EXAMPLE_INSIGHTS.get(run_id)
+        row = {
+            "schema_version": BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION,
+            "benchmark_id": _EXAMPLE_BENCHMARK_ID,
+            "study_id": _EXAMPLE_STUDY_ID,
+            "case_id": _EXAMPLE_CASES[case],
+            "run_id": run_id,
+            "arm_id": arm_id,
+            "arm_role": role,
+            "attempt": 1,
+            "status": "running" if running else "completed",
+            "observed_at": observed_at,
+            "model_id": "demo-model-v1",
+            "protocol_id": protocol,
+            "comparison_protocol_id": "paired-v1",
+            "runner_revision": "runner-demo-1",
+            "claim_scope": "matched_study",
+            "primary_metric": "feature",
+            "guardrail_metrics": ["preservation", "reward"],
+            "metrics": {}
+            if running
+            else {
+                "feature": {
+                    "value": feature,
+                    "total": 10,
+                    "unit": "tests",
+                    "higher_is_better": True,
+                },
+                "preservation": {
+                    "value": 20,
+                    "total": 20,
+                    "unit": "tests",
+                    "higher_is_better": True,
+                },
+                "reward": {"value": reward, "higher_is_better": True},
+            },
+            "countability": {
+                "integrity_qualified": True,
+                "official_result_present": not running,
+                "score_countable": not running,
+            },
+            "treatment_fidelity": "not_applicable"
+            if role == "baseline"
+            else "qualified",
+            "effort": dict(
+                zip(("duration_ms", "agent_steps", "token_count"), effort, strict=False)
+            ),
+        }
+        if not running:
+            row["insight"] = (
+                {"status": "complete", "classification": insight[0]}
+                if insight
+                else {"status": "not_required"}
+            )
+        if anchor:
+            row["comparison_anchor_run_id"] = anchor
+        if arm_id.startswith("loopx"):
+            row["orchestrator_runtime"] = {
+                "provider_id": "loopx",
+                "revision": "loopx-demo-1",
+            }
+        records.append(envelope(row, "experiment_board_row", run_id, observed_at))
+        if insight:
+            failure_class, summary, expectedness, implication, next_probe, evidence = (
+                insight
+            )
+            records.append(
+                envelope(
+                    {
+                        "schema_version": BENCHMARK_CASE_INSIGHT_PROJECTION_SCHEMA_VERSION,
+                        "benchmark_id": _EXAMPLE_BENCHMARK_ID,
+                        "study_id": _EXAMPLE_STUDY_ID,
+                        "case_id": _EXAMPLE_CASES[case],
+                        "run_id": run_id,
+                        "outcome_status": "completed",
+                        "failure_class": failure_class,
+                        "causal_summary": summary,
+                        "expectedness": expectedness,
+                        "implication": implication,
+                        "next_probe": next_probe,
+                        "confidence": "high",
+                        "evidence_refs": [evidence],
+                        "privacy_classification": "public_safe",
+                        "producer_redaction_attested": True,
+                    },
+                    "case_insight_projection",
+                    f"insight-{run_id}",
+                    observed_at,
+                )
+            )
+    for index in range(2):
+        records.append(
+            envelope(
+                build_benchmark_runtime_observation(
+                    admission_active=True,
+                    job_receipt_state="resolved",
+                    runner_owner_state="alive",
+                ),
+                "runtime_observation",
+                f"observation-{index}",
+                "2026-09-02T20:05:00+00:00",
+            )
+        )
+    return build_benchmark_study_dashboard(manifest, records)
+
+
+def test_shipped_dashboard_example_is_the_projection_of_its_fixed_inputs() -> None:
+    """The default dashboard payload is what the reducer emits, not hand-edited.
+
+    Regenerate with ``LOOPX_REGENERATE_BENCHMARK_EXAMPLE=1`` after changing the
+    fixed inputs above or the projection, then review the diff.
+    """
+
+    expected = _example_dashboard()
+    if os.environ.get("LOOPX_REGENERATE_BENCHMARK_EXAMPLE") == "1":
+        EXAMPLE_PATH.write_text(
+            json.dumps(expected, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    assert json.loads(EXAMPLE_PATH.read_text(encoding="utf-8")) == expected
+
+
+def test_shipped_dashboard_example_agrees_across_views() -> None:
+    """Campaign, arm, case and run views of the shipped payload must not diverge."""
 
     from loopx.capabilities.benchmark_toolkit.runtime_observation import (
         BenchmarkRuntimeClassification,
     )
 
-    example = json.loads(
-        (
-            REPO_ROOT / "apps/presentation/dashboard/public/benchmark-study.example.json"
-        ).read_text(encoding="utf-8")
-    )
+    example = json.loads(EXAMPLE_PATH.read_text(encoding="utf-8"))
     campaign = example["campaign"]
-    runs = example["runs"]
+    runs = {run["run_id"]: run for run in example["runs"]}
+    assert len(runs) == len(example["runs"])
 
     counts = campaign["runtime_classification_counts"]
     assert set(counts) <= {item.value for item in BenchmarkRuntimeClassification}
     assert sum(counts.values()) == campaign["runtime_observation_count"]
-
     contrasts = example["factorial_contrasts"]
     assert campaign["factorial_contrast_count"] == len(contrasts)
     assert campaign["factorial_contrast_countable_count"] == sum(
         bool(item["factorial_contrast_countable"]) for item in contrasts
     )
-
     assert campaign["in_flight_run_count"] == sum(
-        run["status"] == "running" for run in runs
+        run["status"] == "running" for run in runs.values()
     )
-    cell_count = campaign["intended_case_count"] * campaign["intended_arm_count"]
-    assert campaign["intended_cell_denominator"] == cell_count
-    selected = {
-        (run["case_id"], run["arm_id"])
-        for run in runs
-        if run["countability"]["score_countable"]
-    }
-    assert campaign["selected_score_countable_cell_count"] == len(selected)
-    assert campaign["selected_score_countable_coverage_rate"] == len(selected) / cell_count
-    assert campaign["matched_pair_countable_count"] == sum(
-        bool(comparison["matched_pair_countable"])
-        for case in example["cases"]
-        for comparison in case["eligible_comparisons"]
+
+    selected_cells = 0
+    for case in example["cases"]:
+        for cell in case["arms"]:
+            if cell["selected_run_id"] is None:
+                assert not cell["score_countable"]
+                assert cell["metrics"] == {} and cell["effort"] == {}
+                assert cell["insight"] is None
+                continue
+            run = runs[cell["selected_run_id"]]
+            selected_cells += 1
+            assert (run["case_id"], run["arm_id"]) == (case["case_id"], cell["arm_id"])
+            assert cell["score_countable"] is run["countability"]["score_countable"]
+            assert cell["metrics"] == run["metrics"]
+            assert cell["effort"] == run["effort"]
+            assert cell["insight"] == run["redacted_insight"]
+    assert campaign["selected_score_countable_cell_count"] == selected_cells
+    assert campaign["intended_cell_denominator"] == len(example["cases"]) * len(
+        example["arms"]
     )
+
     for arm in example["arms"]:
-        arm_runs = [run for run in runs if run["arm_id"] == arm["arm_id"]]
+        arm_runs = [run for run in runs.values() if run["arm_id"] == arm["arm_id"]]
         assert arm["run_count"] == len(arm_runs)
         assert arm["terminal_run_count"] == sum(
-            run["status"] in {"completed", "runner_invalid", "cancelled"}
-            for run in arm_runs
+            run["status"] == "completed" for run in arm_runs
         )
-        assert sum(arm["protocol_counts"].values()) == len(arm_runs)
-        assert sum(arm["runner_revision_counts"].values()) == len(arm_runs)
+        selected = [
+            runs[cell["selected_run_id"]]
+            for case in example["cases"]
+            for cell in case["arms"]
+            if cell["arm_id"] == arm["arm_id"] and cell["selected_run_id"]
+        ]
+        assert arm["selected_score_countable_case_count"] == len(selected)
+        for field, summary in arm["effort"].items():
+            values = [
+                run["effort"][field] for run in selected if field in run["effort"]
+            ]
+            assert summary["denominator"] == len(values)
+            assert summary["mean"] == (sum(values) / len(values) if values else None)
+        failure_classes: dict[str, int] = {}
+        for run in selected:
+            if run["redacted_insight"]:
+                name = run["redacted_insight"]["failure_class"]
+                failure_classes[name] = failure_classes.get(name, 0) + 1
+        assert arm["failure_class_counts"] == failure_classes

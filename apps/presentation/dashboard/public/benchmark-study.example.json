@@ -3,19 +3,67 @@
   "schema_version": "benchmark_study_dashboard_v0",
   "benchmark_id": "example-swe@1",
   "study_id": "four-arm-demo-v1",
-  "status": "provisional",
   "design": {
     "protocol_id": "solver-v1",
     "comparison_protocol_id": "paired-v1",
-    "baseline_arm_id": "goal_plain",
-    "case_set": { "case_set_id": "public-demo-cases", "case_ids": ["case-api-contract", "case-state-transition"] },
-    "metric_catalog": [
-      { "metric_name": "feature", "role": "primary", "unit": "tests", "higher_is_better": true, "binary": false },
-      { "metric_name": "preservation", "role": "guardrail", "unit": "tests", "higher_is_better": true, "binary": false },
-      { "metric_name": "reward", "role": "guardrail", "higher_is_better": true, "binary": true }
+    "case_set": {
+      "case_set_id": "public-demo-cases",
+      "case_ids": [
+        "case-api-contract",
+        "case-state-transition"
+      ]
+    },
+    "factors": [
+      {
+        "factor_id": "orchestrator",
+        "levels": [
+          "goal",
+          "loopx"
+        ]
+      },
+      {
+        "factor_id": "domain_hint",
+        "levels": [
+          "none",
+          "swe"
+        ]
+      }
     ],
-    "labels": { "title": "Four-arm software-engineering study" }
+    "baseline_arm_id": "goal_plain",
+    "metric_catalog": [
+      {
+        "metric_name": "feature",
+        "role": "primary",
+        "higher_is_better": true,
+        "binary": false,
+        "unit": "tests"
+      },
+      {
+        "metric_name": "preservation",
+        "role": "guardrail",
+        "higher_is_better": true,
+        "binary": false,
+        "unit": "tests"
+      },
+      {
+        "metric_name": "reward",
+        "role": "guardrail",
+        "higher_is_better": true,
+        "binary": true
+      }
+    ],
+    "source_revisions": [
+      {
+        "component": "runner",
+        "revision": "runner-demo-1"
+      }
+    ],
+    "labels": {
+      "title": "Four-arm software-engineering study"
+    },
+    "extension_metadata": {}
   },
+  "status": "provisional",
   "campaign": {
     "intended_case_count": 2,
     "intended_arm_count": 4,
@@ -29,145 +77,1450 @@
     "factorial_contrast_count": 0,
     "factorial_contrast_countable_count": 0,
     "runtime_observation_count": 2,
-    "runtime_classification_counts": { "running_qualified": 2 }
+    "runtime_classification_counts": {
+      "running_qualified": 2
+    }
   },
   "arms": [
     {
-      "arm_id": "goal_plain", "arm_role": "baseline", "factor_assignments": { "orchestrator": "goal", "domain_hint": "none" },
-      "protocol_counts": { "goal-v1": 2 }, "runner_revision_counts": { "runner-demo-1": 2 }, "orchestrator_runtime_counts": {},
-      "intended_case_count": 2, "run_count": 2, "terminal_run_count": 2, "selected_score_countable_case_count": 2, "coverage_rate": 1,
-      "metrics": {
-        "feature": { "case_denominator": 2, "value_sum": 17, "value_mean": 8.5, "value_median": 8.5, "value_min": 7, "value_max": 10, "case_macro_rate": 0.85, "suite_micro_rate": 0.85, "suite_micro_numerator": 17, "suite_micro_denominator": 20 },
-        "preservation": { "case_denominator": 2, "value_sum": 40, "value_mean": 20, "value_median": 20, "value_min": 20, "value_max": 20, "case_macro_rate": 1, "suite_micro_rate": 1, "suite_micro_numerator": 40, "suite_micro_denominator": 40 },
-        "reward": { "case_denominator": 2, "value_sum": 1, "value_mean": 0.5, "value_median": 0.5, "value_min": 0, "value_max": 1 }
+      "arm_id": "goal_plain",
+      "arm_role": "baseline",
+      "factor_assignments": {
+        "domain_hint": "none",
+        "orchestrator": "goal"
       },
-      "binary_outcomes": { "reward": { "success_count": 1, "case_denominator": 2, "success_rate": 0.5 } },
-      "effort": { "duration_ms": { "denominator": 2, "mean": 5400000, "median": 5400000 } }, "failure_class_counts": { "contract_miss": 1 }
+      "protocol_counts": {
+        "goal-v1": 2
+      },
+      "runner_revision_counts": {
+        "runner-demo-1": 2
+      },
+      "orchestrator_runtime_counts": {},
+      "intended_case_count": 2,
+      "run_count": 2,
+      "terminal_run_count": 2,
+      "selected_score_countable_case_count": 2,
+      "coverage_rate": 1.0,
+      "metrics": {
+        "feature": {
+          "case_denominator": 2,
+          "value_sum": 17.0,
+          "value_mean": 8.5,
+          "value_median": 8.5,
+          "value_min": 7.0,
+          "value_max": 10.0,
+          "case_macro_rate": 0.85,
+          "suite_micro_rate": 0.85,
+          "suite_micro_numerator": 17.0,
+          "suite_micro_denominator": 20.0
+        },
+        "preservation": {
+          "case_denominator": 2,
+          "value_sum": 40.0,
+          "value_mean": 20.0,
+          "value_median": 20.0,
+          "value_min": 20.0,
+          "value_max": 20.0,
+          "case_macro_rate": 1.0,
+          "suite_micro_rate": 1.0,
+          "suite_micro_numerator": 40.0,
+          "suite_micro_denominator": 40.0
+        },
+        "reward": {
+          "case_denominator": 2,
+          "value_sum": 1.0,
+          "value_mean": 0.5,
+          "value_median": 0.5,
+          "value_min": 0.0,
+          "value_max": 1.0
+        }
+      },
+      "binary_outcomes": {
+        "reward": {
+          "success_count": 1,
+          "case_denominator": 2,
+          "success_rate": 0.5
+        }
+      },
+      "effort": {
+        "duration_ms": {
+          "denominator": 2,
+          "mean": 5400000.0,
+          "median": 5400000.0
+        },
+        "agent_steps": {
+          "denominator": 1,
+          "mean": 42.0,
+          "median": 42.0
+        },
+        "goal_turns": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "token_count": {
+          "denominator": 1,
+          "mean": 120000.0,
+          "median": 120000.0
+        },
+        "estimated_cost_usd": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        }
+      },
+      "failure_class_counts": {
+        "contract_miss": 1,
+        "none": 1
+      }
     },
     {
-      "arm_id": "loopx_plain", "arm_role": "treatment", "factor_assignments": { "orchestrator": "loopx", "domain_hint": "none" },
-      "protocol_counts": { "loopx-v1": 2 }, "runner_revision_counts": { "runner-demo-1": 2 }, "orchestrator_runtime_counts": { "{\"provider_id\": \"loopx\", \"revision\": \"loopx-demo-1\"}": 2 },
-      "intended_case_count": 2, "run_count": 2, "terminal_run_count": 1, "selected_score_countable_case_count": 1, "coverage_rate": 0.5,
-      "metrics": {
-        "feature": { "case_denominator": 1, "value_sum": 10, "value_mean": 10, "value_median": 10, "value_min": 10, "value_max": 10, "case_macro_rate": 1, "suite_micro_rate": 1, "suite_micro_numerator": 10, "suite_micro_denominator": 10 },
-        "preservation": { "case_denominator": 1, "value_sum": 20, "value_mean": 20, "value_median": 20, "value_min": 20, "value_max": 20, "case_macro_rate": 1, "suite_micro_rate": 1, "suite_micro_numerator": 20, "suite_micro_denominator": 20 },
-        "reward": { "case_denominator": 1, "value_sum": 1, "value_mean": 1, "value_median": 1, "value_min": 1, "value_max": 1 }
+      "arm_id": "loopx_plain",
+      "arm_role": "treatment",
+      "factor_assignments": {
+        "domain_hint": "none",
+        "orchestrator": "loopx"
       },
-      "binary_outcomes": { "reward": { "success_count": 1, "case_denominator": 1, "success_rate": 1 } },
-      "effort": { "duration_ms": { "denominator": 1, "mean": 7200000, "median": 7200000 } }, "failure_class_counts": {}
+      "protocol_counts": {
+        "loopx-v1": 2
+      },
+      "runner_revision_counts": {
+        "runner-demo-1": 2
+      },
+      "orchestrator_runtime_counts": {
+        "{\"provider_id\": \"loopx\", \"revision\": \"loopx-demo-1\"}": 2
+      },
+      "intended_case_count": 2,
+      "run_count": 2,
+      "terminal_run_count": 1,
+      "selected_score_countable_case_count": 1,
+      "coverage_rate": 0.5,
+      "metrics": {
+        "feature": {
+          "case_denominator": 1,
+          "value_sum": 10.0,
+          "value_mean": 10.0,
+          "value_median": 10.0,
+          "value_min": 10.0,
+          "value_max": 10.0,
+          "case_macro_rate": 1.0,
+          "suite_micro_rate": 1.0,
+          "suite_micro_numerator": 10.0,
+          "suite_micro_denominator": 10.0
+        },
+        "preservation": {
+          "case_denominator": 1,
+          "value_sum": 20.0,
+          "value_mean": 20.0,
+          "value_median": 20.0,
+          "value_min": 20.0,
+          "value_max": 20.0,
+          "case_macro_rate": 1.0,
+          "suite_micro_rate": 1.0,
+          "suite_micro_numerator": 20.0,
+          "suite_micro_denominator": 20.0
+        },
+        "reward": {
+          "case_denominator": 1,
+          "value_sum": 1.0,
+          "value_mean": 1.0,
+          "value_median": 1.0,
+          "value_min": 1.0,
+          "value_max": 1.0
+        }
+      },
+      "binary_outcomes": {
+        "reward": {
+          "success_count": 1,
+          "case_denominator": 1,
+          "success_rate": 1.0
+        }
+      },
+      "effort": {
+        "duration_ms": {
+          "denominator": 1,
+          "mean": 7200000.0,
+          "median": 7200000.0
+        },
+        "agent_steps": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "goal_turns": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "token_count": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "estimated_cost_usd": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        }
+      },
+      "failure_class_counts": {}
     },
     {
-      "arm_id": "goal_hint", "arm_role": "control", "factor_assignments": { "orchestrator": "goal", "domain_hint": "swe" },
-      "protocol_counts": { "goal-hint-v1": 2 }, "runner_revision_counts": { "runner-demo-1": 2 }, "orchestrator_runtime_counts": {},
-      "intended_case_count": 2, "run_count": 2, "terminal_run_count": 2, "selected_score_countable_case_count": 2, "coverage_rate": 1,
-      "metrics": {
-        "feature": { "case_denominator": 2, "value_sum": 19, "value_mean": 9.5, "value_median": 9.5, "value_min": 9, "value_max": 10, "case_macro_rate": 0.95, "suite_micro_rate": 0.95, "suite_micro_numerator": 19, "suite_micro_denominator": 20 },
-        "preservation": { "case_denominator": 2, "value_sum": 40, "value_mean": 20, "value_median": 20, "value_min": 20, "value_max": 20, "case_macro_rate": 1, "suite_micro_rate": 1, "suite_micro_numerator": 40, "suite_micro_denominator": 40 },
-        "reward": { "case_denominator": 2, "value_sum": 1, "value_mean": 0.5, "value_median": 0.5, "value_min": 0, "value_max": 1 }
+      "arm_id": "goal_hint",
+      "arm_role": "control",
+      "factor_assignments": {
+        "domain_hint": "swe",
+        "orchestrator": "goal"
       },
-      "binary_outcomes": { "reward": { "success_count": 1, "case_denominator": 2, "success_rate": 0.5 } },
-      "effort": { "duration_ms": { "denominator": 2, "mean": 6000000, "median": 6000000 } }, "failure_class_counts": { "edge_case_miss": 1 }
+      "protocol_counts": {
+        "goal-hint-v1": 2
+      },
+      "runner_revision_counts": {
+        "runner-demo-1": 2
+      },
+      "orchestrator_runtime_counts": {},
+      "intended_case_count": 2,
+      "run_count": 2,
+      "terminal_run_count": 2,
+      "selected_score_countable_case_count": 2,
+      "coverage_rate": 1.0,
+      "metrics": {
+        "feature": {
+          "case_denominator": 2,
+          "value_sum": 19.0,
+          "value_mean": 9.5,
+          "value_median": 9.5,
+          "value_min": 9.0,
+          "value_max": 10.0,
+          "case_macro_rate": 0.95,
+          "suite_micro_rate": 0.95,
+          "suite_micro_numerator": 19.0,
+          "suite_micro_denominator": 20.0
+        },
+        "preservation": {
+          "case_denominator": 2,
+          "value_sum": 40.0,
+          "value_mean": 20.0,
+          "value_median": 20.0,
+          "value_min": 20.0,
+          "value_max": 20.0,
+          "case_macro_rate": 1.0,
+          "suite_micro_rate": 1.0,
+          "suite_micro_numerator": 40.0,
+          "suite_micro_denominator": 40.0
+        },
+        "reward": {
+          "case_denominator": 2,
+          "value_sum": 1.0,
+          "value_mean": 0.5,
+          "value_median": 0.5,
+          "value_min": 0.0,
+          "value_max": 1.0
+        }
+      },
+      "binary_outcomes": {
+        "reward": {
+          "success_count": 1,
+          "case_denominator": 2,
+          "success_rate": 0.5
+        }
+      },
+      "effort": {
+        "duration_ms": {
+          "denominator": 2,
+          "mean": 6000000.0,
+          "median": 6000000.0
+        },
+        "agent_steps": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "goal_turns": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "token_count": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "estimated_cost_usd": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        }
+      },
+      "failure_class_counts": {
+        "edge_case_miss": 1
+      }
     },
     {
-      "arm_id": "loopx_hint", "arm_role": "treatment", "factor_assignments": { "orchestrator": "loopx", "domain_hint": "swe" },
-      "protocol_counts": { "loopx-hint-v1": 2 }, "runner_revision_counts": { "runner-demo-1": 2 }, "orchestrator_runtime_counts": { "{\"provider_id\": \"loopx\", \"revision\": \"loopx-demo-1\"}": 2 },
-      "intended_case_count": 2, "run_count": 2, "terminal_run_count": 1, "selected_score_countable_case_count": 1, "coverage_rate": 0.5,
-      "metrics": {
-        "feature": { "case_denominator": 1, "value_sum": 10, "value_mean": 10, "value_median": 10, "value_min": 10, "value_max": 10, "case_macro_rate": 1, "suite_micro_rate": 1, "suite_micro_numerator": 10, "suite_micro_denominator": 10 },
-        "preservation": { "case_denominator": 1, "value_sum": 20, "value_mean": 20, "value_median": 20, "value_min": 20, "value_max": 20, "case_macro_rate": 1, "suite_micro_rate": 1, "suite_micro_numerator": 20, "suite_micro_denominator": 20 },
-        "reward": { "case_denominator": 1, "value_sum": 1, "value_mean": 1, "value_median": 1, "value_min": 1, "value_max": 1 }
+      "arm_id": "loopx_hint",
+      "arm_role": "treatment",
+      "factor_assignments": {
+        "domain_hint": "swe",
+        "orchestrator": "loopx"
       },
-      "binary_outcomes": { "reward": { "success_count": 1, "case_denominator": 1, "success_rate": 1 } },
-      "effort": { "duration_ms": { "denominator": 1, "mean": 7800000, "median": 7800000 } }, "failure_class_counts": {}
+      "protocol_counts": {
+        "loopx-hint-v1": 2
+      },
+      "runner_revision_counts": {
+        "runner-demo-1": 2
+      },
+      "orchestrator_runtime_counts": {
+        "{\"provider_id\": \"loopx\", \"revision\": \"loopx-demo-1\"}": 2
+      },
+      "intended_case_count": 2,
+      "run_count": 2,
+      "terminal_run_count": 1,
+      "selected_score_countable_case_count": 1,
+      "coverage_rate": 0.5,
+      "metrics": {
+        "feature": {
+          "case_denominator": 1,
+          "value_sum": 10.0,
+          "value_mean": 10.0,
+          "value_median": 10.0,
+          "value_min": 10.0,
+          "value_max": 10.0,
+          "case_macro_rate": 1.0,
+          "suite_micro_rate": 1.0,
+          "suite_micro_numerator": 10.0,
+          "suite_micro_denominator": 10.0
+        },
+        "preservation": {
+          "case_denominator": 1,
+          "value_sum": 20.0,
+          "value_mean": 20.0,
+          "value_median": 20.0,
+          "value_min": 20.0,
+          "value_max": 20.0,
+          "case_macro_rate": 1.0,
+          "suite_micro_rate": 1.0,
+          "suite_micro_numerator": 20.0,
+          "suite_micro_denominator": 20.0
+        },
+        "reward": {
+          "case_denominator": 1,
+          "value_sum": 1.0,
+          "value_mean": 1.0,
+          "value_median": 1.0,
+          "value_min": 1.0,
+          "value_max": 1.0
+        }
+      },
+      "binary_outcomes": {
+        "reward": {
+          "success_count": 1,
+          "case_denominator": 1,
+          "success_rate": 1.0
+        }
+      },
+      "effort": {
+        "duration_ms": {
+          "denominator": 1,
+          "mean": 7800000.0,
+          "median": 7800000.0
+        },
+        "agent_steps": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "goal_turns": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "token_count": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        },
+        "estimated_cost_usd": {
+          "denominator": 0,
+          "mean": null,
+          "median": null
+        }
+      },
+      "failure_class_counts": {}
     }
   ],
   "contrasts": {
-    "loopx_plain": { "matched_pair_denominator": 1, "primary_metric_directions": { "improved": 0, "flat": 1, "regressed": 0 }, "binary_metric_transitions": { "reward": { "0_to_1": 0, "1_to_0": 0, "same": 1 } } },
-    "goal_hint": { "matched_pair_denominator": 2, "primary_metric_directions": { "improved": 1, "flat": 1, "regressed": 0 }, "binary_metric_transitions": { "reward": { "0_to_1": 0, "1_to_0": 0, "same": 2 } } }
+    "loopx_plain": {
+      "matched_pair_denominator": 1,
+      "primary_metric_directions": {
+        "improved": 0,
+        "flat": 1,
+        "regressed": 0
+      },
+      "binary_metric_transitions": {
+        "reward": {
+          "0_to_1": 0,
+          "1_to_0": 0,
+          "same": 1
+        }
+      }
+    },
+    "goal_hint": {
+      "matched_pair_denominator": 2,
+      "primary_metric_directions": {
+        "improved": 1,
+        "flat": 1,
+        "regressed": 0
+      },
+      "binary_metric_transitions": {
+        "reward": {
+          "0_to_1": 0,
+          "1_to_0": 0,
+          "same": 2
+        }
+      }
+    }
   },
   "factorial_contrasts": [],
   "cases": [
     {
-      "case_id": "case-api-contract", "complete_declared_design": true,
-      "eligible_comparisons": [
-        { "comparison_id": "run-goal-api->run-loopx-api", "comparison_anchor_run_id": "run-goal-api", "candidate_run_id": "run-loopx-api", "candidate_arm_id": "loopx_plain", "primary_metric": "feature", "matched_pair_countable": true, "metric_deltas": { "feature": { "baseline_value": 10, "candidate_value": 10, "delta": 0, "direction": "flat" }, "preservation": { "baseline_value": 20, "candidate_value": 20, "delta": 0, "direction": "flat" }, "reward": { "baseline_value": 1, "candidate_value": 1, "delta": 0, "direction": "flat" } } },
-        { "comparison_id": "run-goal-api->run-goal-hint-api", "comparison_anchor_run_id": "run-goal-api", "candidate_run_id": "run-goal-hint-api", "candidate_arm_id": "goal_hint", "primary_metric": "feature", "matched_pair_countable": true, "metric_deltas": { "feature": { "baseline_value": 10, "candidate_value": 10, "delta": 0, "direction": "flat" }, "preservation": { "baseline_value": 20, "candidate_value": 20, "delta": 0, "direction": "flat" }, "reward": { "baseline_value": 1, "candidate_value": 1, "delta": 0, "direction": "flat" } } }
-      ],
-      "largest_eligible_primary_contrast": { "comparison_id": "run-goal-api->run-loopx-api", "comparison_anchor_run_id": "run-goal-api", "candidate_run_id": "run-loopx-api", "candidate_arm_id": "loopx_plain", "primary_metric": "feature", "matched_pair_countable": true, "metric_deltas": { "feature": { "baseline_value": 10, "candidate_value": 10, "delta": 0, "direction": "flat" }, "preservation": { "baseline_value": 20, "candidate_value": 20, "delta": 0, "direction": "flat" }, "reward": { "baseline_value": 1, "candidate_value": 1, "delta": 0, "direction": "flat" } } },
+      "case_id": "case-api-contract",
+      "complete_declared_design": true,
       "arms": [
-        { "arm_id": "goal_plain", "selected_run_id": "run-goal-api", "score_countable": true, "metrics": { "feature": { "value": 10, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 1, "higher_is_better": true } }, "effort": { "duration_ms": 3600000 }, "insight": null },
-        { "arm_id": "loopx_plain", "selected_run_id": "run-loopx-api", "score_countable": true, "metrics": { "feature": { "value": 10, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 1, "higher_is_better": true } }, "effort": { "duration_ms": 7200000 }, "insight": null },
-        { "arm_id": "goal_hint", "selected_run_id": "run-goal-hint-api", "score_countable": true, "metrics": { "feature": { "value": 10, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 1, "higher_is_better": true } }, "effort": { "duration_ms": 4800000 }, "insight": null },
-        { "arm_id": "loopx_hint", "selected_run_id": "run-loopx-hint-api", "score_countable": true, "metrics": { "feature": { "value": 10, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 1, "higher_is_better": true } }, "effort": { "duration_ms": 7800000 }, "insight": null }
-      ]
+        {
+          "arm_id": "goal_plain",
+          "selected_run_id": "run-goal-api",
+          "score_countable": true,
+          "metrics": {
+            "feature": {
+              "value": 10,
+              "total": 10,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "preservation": {
+              "value": 20,
+              "total": 20,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "reward": {
+              "value": 1,
+              "higher_is_better": true
+            }
+          },
+          "effort": {
+            "duration_ms": 3600000,
+            "agent_steps": 42,
+            "token_count": 120000
+          },
+          "insight": {
+            "schema_version": "benchmark_case_insight_projection_v0",
+            "benchmark_id": "example-swe@1",
+            "study_id": "four-arm-demo-v1",
+            "case_id": "case-api-contract",
+            "run_id": "run-goal-api",
+            "outcome_status": "completed",
+            "failure_class": "none",
+            "causal_summary": "The implementation matched the declared public API from an external caller.",
+            "expectedness": "expected",
+            "implication": "Keep the external contract check.",
+            "next_probe": "Repeat on the state-transition case.",
+            "confidence": "high",
+            "evidence_refs": [
+              "public-receipt:demo123"
+            ],
+            "privacy_classification": "public_safe",
+            "producer_redaction_attested": true
+          }
+        },
+        {
+          "arm_id": "loopx_plain",
+          "selected_run_id": "run-loopx-api",
+          "score_countable": true,
+          "metrics": {
+            "feature": {
+              "value": 10,
+              "total": 10,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "preservation": {
+              "value": 20,
+              "total": 20,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "reward": {
+              "value": 1,
+              "higher_is_better": true
+            }
+          },
+          "effort": {
+            "duration_ms": 7200000
+          },
+          "insight": null
+        },
+        {
+          "arm_id": "goal_hint",
+          "selected_run_id": "run-goal-hint-api",
+          "score_countable": true,
+          "metrics": {
+            "feature": {
+              "value": 10,
+              "total": 10,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "preservation": {
+              "value": 20,
+              "total": 20,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "reward": {
+              "value": 1,
+              "higher_is_better": true
+            }
+          },
+          "effort": {
+            "duration_ms": 4800000
+          },
+          "insight": null
+        },
+        {
+          "arm_id": "loopx_hint",
+          "selected_run_id": "run-loopx-hint-api",
+          "score_countable": true,
+          "metrics": {
+            "feature": {
+              "value": 10,
+              "total": 10,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "preservation": {
+              "value": 20,
+              "total": 20,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "reward": {
+              "value": 1,
+              "higher_is_better": true
+            }
+          },
+          "effort": {
+            "duration_ms": 7800000
+          },
+          "insight": null
+        }
+      ],
+      "eligible_comparisons": [
+        {
+          "comparison_id": "run-goal-api->run-loopx-api",
+          "benchmark_id": "example-swe@1",
+          "study_id": "four-arm-demo-v1",
+          "case_id": "case-api-contract",
+          "comparison_anchor_run_id": "run-goal-api",
+          "comparison_anchor_arm_role": "baseline",
+          "candidate_run_id": "run-loopx-api",
+          "candidate_arm_id": "loopx_plain",
+          "candidate_arm_role": "treatment",
+          "claim_scope": "matched_study",
+          "matched_pair_countable": true,
+          "reason_codes": [],
+          "warning_codes": [
+            "exact_protocol_revision_differs"
+          ],
+          "primary_metric": "feature",
+          "metric_deltas": {
+            "feature": {
+              "baseline_value": 10,
+              "candidate_value": 10,
+              "delta": 0.0,
+              "baseline_total": 10,
+              "candidate_total": 10,
+              "baseline_rate": 1.0,
+              "candidate_rate": 1.0,
+              "delta_rate": 0.0,
+              "direction": "flat"
+            },
+            "preservation": {
+              "baseline_value": 20,
+              "candidate_value": 20,
+              "delta": 0.0,
+              "baseline_total": 20,
+              "candidate_total": 20,
+              "baseline_rate": 1.0,
+              "candidate_rate": 1.0,
+              "delta_rate": 0.0,
+              "direction": "flat"
+            },
+            "reward": {
+              "baseline_value": 1,
+              "candidate_value": 1,
+              "delta": 0.0,
+              "direction": "flat"
+            }
+          }
+        },
+        {
+          "comparison_id": "run-goal-api->run-goal-hint-api",
+          "benchmark_id": "example-swe@1",
+          "study_id": "four-arm-demo-v1",
+          "case_id": "case-api-contract",
+          "comparison_anchor_run_id": "run-goal-api",
+          "comparison_anchor_arm_role": "baseline",
+          "candidate_run_id": "run-goal-hint-api",
+          "candidate_arm_id": "goal_hint",
+          "candidate_arm_role": "control",
+          "claim_scope": "matched_study",
+          "matched_pair_countable": true,
+          "reason_codes": [],
+          "warning_codes": [
+            "exact_protocol_revision_differs"
+          ],
+          "primary_metric": "feature",
+          "metric_deltas": {
+            "feature": {
+              "baseline_value": 10,
+              "candidate_value": 10,
+              "delta": 0.0,
+              "baseline_total": 10,
+              "candidate_total": 10,
+              "baseline_rate": 1.0,
+              "candidate_rate": 1.0,
+              "delta_rate": 0.0,
+              "direction": "flat"
+            },
+            "preservation": {
+              "baseline_value": 20,
+              "candidate_value": 20,
+              "delta": 0.0,
+              "baseline_total": 20,
+              "candidate_total": 20,
+              "baseline_rate": 1.0,
+              "candidate_rate": 1.0,
+              "delta_rate": 0.0,
+              "direction": "flat"
+            },
+            "reward": {
+              "baseline_value": 1,
+              "candidate_value": 1,
+              "delta": 0.0,
+              "direction": "flat"
+            }
+          }
+        }
+      ],
+      "largest_eligible_primary_contrast": {
+        "comparison_id": "run-goal-api->run-loopx-api",
+        "benchmark_id": "example-swe@1",
+        "study_id": "four-arm-demo-v1",
+        "case_id": "case-api-contract",
+        "comparison_anchor_run_id": "run-goal-api",
+        "comparison_anchor_arm_role": "baseline",
+        "candidate_run_id": "run-loopx-api",
+        "candidate_arm_id": "loopx_plain",
+        "candidate_arm_role": "treatment",
+        "claim_scope": "matched_study",
+        "matched_pair_countable": true,
+        "reason_codes": [],
+        "warning_codes": [
+          "exact_protocol_revision_differs"
+        ],
+        "primary_metric": "feature",
+        "metric_deltas": {
+          "feature": {
+            "baseline_value": 10,
+            "candidate_value": 10,
+            "delta": 0.0,
+            "baseline_total": 10,
+            "candidate_total": 10,
+            "baseline_rate": 1.0,
+            "candidate_rate": 1.0,
+            "delta_rate": 0.0,
+            "direction": "flat"
+          },
+          "preservation": {
+            "baseline_value": 20,
+            "candidate_value": 20,
+            "delta": 0.0,
+            "baseline_total": 20,
+            "candidate_total": 20,
+            "baseline_rate": 1.0,
+            "candidate_rate": 1.0,
+            "delta_rate": 0.0,
+            "direction": "flat"
+          },
+          "reward": {
+            "baseline_value": 1,
+            "candidate_value": 1,
+            "delta": 0.0,
+            "direction": "flat"
+          }
+        }
+      }
     },
     {
-      "case_id": "case-state-transition", "complete_declared_design": false,
-      "eligible_comparisons": [
-        { "comparison_id": "run-goal-state->run-goal-hint-state", "comparison_anchor_run_id": "run-goal-state", "candidate_run_id": "run-goal-hint-state", "candidate_arm_id": "goal_hint", "primary_metric": "feature", "matched_pair_countable": true, "metric_deltas": { "feature": { "baseline_value": 7, "candidate_value": 9, "delta": 2, "direction": "improved" }, "preservation": { "baseline_value": 20, "candidate_value": 20, "delta": 0, "direction": "flat" }, "reward": { "baseline_value": 0, "candidate_value": 0, "delta": 0, "direction": "flat" } } }
-      ],
-      "largest_eligible_primary_contrast": { "comparison_id": "run-goal-state->run-goal-hint-state", "comparison_anchor_run_id": "run-goal-state", "candidate_run_id": "run-goal-hint-state", "candidate_arm_id": "goal_hint", "primary_metric": "feature", "matched_pair_countable": true, "metric_deltas": { "feature": { "baseline_value": 7, "candidate_value": 9, "delta": 2, "direction": "improved" }, "preservation": { "baseline_value": 20, "candidate_value": 20, "delta": 0, "direction": "flat" }, "reward": { "baseline_value": 0, "candidate_value": 0, "delta": 0, "direction": "flat" } } },
+      "case_id": "case-state-transition",
+      "complete_declared_design": false,
       "arms": [
-        { "arm_id": "goal_plain", "selected_run_id": "run-goal-state", "score_countable": true, "metrics": { "feature": { "value": 7, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 0, "higher_is_better": true } }, "effort": { "duration_ms": 7200000 }, "insight": null },
-        { "arm_id": "loopx_plain", "selected_run_id": null, "score_countable": false, "metrics": {}, "effort": {}, "insight": null },
-        { "arm_id": "goal_hint", "selected_run_id": "run-goal-hint-state", "score_countable": true, "metrics": { "feature": { "value": 9, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 0, "higher_is_better": true } }, "effort": { "duration_ms": 7200000 }, "insight": null },
-        { "arm_id": "loopx_hint", "selected_run_id": null, "score_countable": false, "metrics": {}, "effort": {}, "insight": null }
-      ]
+        {
+          "arm_id": "goal_plain",
+          "selected_run_id": "run-goal-state",
+          "score_countable": true,
+          "metrics": {
+            "feature": {
+              "value": 7,
+              "total": 10,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "preservation": {
+              "value": 20,
+              "total": 20,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "reward": {
+              "value": 0,
+              "higher_is_better": true
+            }
+          },
+          "effort": {
+            "duration_ms": 7200000
+          },
+          "insight": {
+            "schema_version": "benchmark_case_insight_projection_v0",
+            "benchmark_id": "example-swe@1",
+            "study_id": "four-arm-demo-v1",
+            "case_id": "case-state-transition",
+            "run_id": "run-goal-state",
+            "outcome_status": "completed",
+            "failure_class": "contract_miss",
+            "causal_summary": "The state transition missed part of the declared public contract.",
+            "expectedness": "unexpected",
+            "implication": "Check state transitions against the declared contract.",
+            "next_probe": "Rerun with the hint arm on the same case.",
+            "confidence": "high",
+            "evidence_refs": [
+              "public-receipt:demo456"
+            ],
+            "privacy_classification": "public_safe",
+            "producer_redaction_attested": true
+          }
+        },
+        {
+          "arm_id": "loopx_plain",
+          "selected_run_id": null,
+          "score_countable": false,
+          "metrics": {},
+          "effort": {},
+          "insight": null
+        },
+        {
+          "arm_id": "goal_hint",
+          "selected_run_id": "run-goal-hint-state",
+          "score_countable": true,
+          "metrics": {
+            "feature": {
+              "value": 9,
+              "total": 10,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "preservation": {
+              "value": 20,
+              "total": 20,
+              "unit": "tests",
+              "higher_is_better": true
+            },
+            "reward": {
+              "value": 0,
+              "higher_is_better": true
+            }
+          },
+          "effort": {
+            "duration_ms": 7200000
+          },
+          "insight": {
+            "schema_version": "benchmark_case_insight_projection_v0",
+            "benchmark_id": "example-swe@1",
+            "study_id": "four-arm-demo-v1",
+            "case_id": "case-state-transition",
+            "run_id": "run-goal-hint-state",
+            "outcome_status": "completed",
+            "failure_class": "edge_case_miss",
+            "causal_summary": "The hinted run passed most checks but missed one public edge case.",
+            "expectedness": "mixed",
+            "implication": "Add an edge-case probe to the hint.",
+            "next_probe": "Repeat once the in-flight arms finish.",
+            "confidence": "high",
+            "evidence_refs": [
+              "public-receipt:demo789"
+            ],
+            "privacy_classification": "public_safe",
+            "producer_redaction_attested": true
+          }
+        },
+        {
+          "arm_id": "loopx_hint",
+          "selected_run_id": null,
+          "score_countable": false,
+          "metrics": {},
+          "effort": {},
+          "insight": null
+        }
+      ],
+      "eligible_comparisons": [
+        {
+          "comparison_id": "run-goal-state->run-goal-hint-state",
+          "benchmark_id": "example-swe@1",
+          "study_id": "four-arm-demo-v1",
+          "case_id": "case-state-transition",
+          "comparison_anchor_run_id": "run-goal-state",
+          "comparison_anchor_arm_role": "baseline",
+          "candidate_run_id": "run-goal-hint-state",
+          "candidate_arm_id": "goal_hint",
+          "candidate_arm_role": "control",
+          "claim_scope": "matched_study",
+          "matched_pair_countable": true,
+          "reason_codes": [],
+          "warning_codes": [
+            "exact_protocol_revision_differs"
+          ],
+          "primary_metric": "feature",
+          "metric_deltas": {
+            "feature": {
+              "baseline_value": 7,
+              "candidate_value": 9,
+              "delta": 2.0,
+              "baseline_total": 10,
+              "candidate_total": 10,
+              "baseline_rate": 0.7,
+              "candidate_rate": 0.9,
+              "delta_rate": 0.20000000000000007,
+              "direction": "improved"
+            },
+            "preservation": {
+              "baseline_value": 20,
+              "candidate_value": 20,
+              "delta": 0.0,
+              "baseline_total": 20,
+              "candidate_total": 20,
+              "baseline_rate": 1.0,
+              "candidate_rate": 1.0,
+              "delta_rate": 0.0,
+              "direction": "flat"
+            },
+            "reward": {
+              "baseline_value": 0,
+              "candidate_value": 0,
+              "delta": 0.0,
+              "direction": "flat"
+            }
+          }
+        }
+      ],
+      "largest_eligible_primary_contrast": {
+        "comparison_id": "run-goal-state->run-goal-hint-state",
+        "benchmark_id": "example-swe@1",
+        "study_id": "four-arm-demo-v1",
+        "case_id": "case-state-transition",
+        "comparison_anchor_run_id": "run-goal-state",
+        "comparison_anchor_arm_role": "baseline",
+        "candidate_run_id": "run-goal-hint-state",
+        "candidate_arm_id": "goal_hint",
+        "candidate_arm_role": "control",
+        "claim_scope": "matched_study",
+        "matched_pair_countable": true,
+        "reason_codes": [],
+        "warning_codes": [
+          "exact_protocol_revision_differs"
+        ],
+        "primary_metric": "feature",
+        "metric_deltas": {
+          "feature": {
+            "baseline_value": 7,
+            "candidate_value": 9,
+            "delta": 2.0,
+            "baseline_total": 10,
+            "candidate_total": 10,
+            "baseline_rate": 0.7,
+            "candidate_rate": 0.9,
+            "delta_rate": 0.20000000000000007,
+            "direction": "improved"
+          },
+          "preservation": {
+            "baseline_value": 20,
+            "candidate_value": 20,
+            "delta": 0.0,
+            "baseline_total": 20,
+            "candidate_total": 20,
+            "baseline_rate": 1.0,
+            "candidate_rate": 1.0,
+            "delta_rate": 0.0,
+            "direction": "flat"
+          },
+          "reward": {
+            "baseline_value": 0,
+            "candidate_value": 0,
+            "delta": 0.0,
+            "direction": "flat"
+          }
+        }
+      }
     }
   ],
   "runs": [
     {
-      "run_id": "run-goal-api", "case_id": "case-api-contract", "arm_id": "goal_plain", "arm_role": "baseline", "status": "completed", "protocol_id": "goal-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T12:00:00+00:00",
-      "metrics": { "feature": { "value": 10, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 1, "higher_is_better": true } },
-      "countability": { "integrity_qualified": true, "official_result_present": true, "score_countable": true }, "treatment_fidelity": "not_applicable", "effort": { "duration_ms": 3600000, "agent_steps": 42, "token_count": 120000 },
-      "redacted_insight": { "failure_class": "none", "causal_summary": "The implementation matched the declared public API from an external caller.", "expectedness": "expected", "implication": "Keep the external contract check.", "next_probe": "Repeat on the state-transition case.", "confidence": "high", "evidence_refs": ["public-receipt:demo123"] },
-      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T12:00:00+00:00", "source_revision": "demo-source-1" }
+      "schema_version": "benchmark_experiment_board_row_v0",
+      "benchmark_id": "example-swe@1",
+      "study_id": "four-arm-demo-v1",
+      "case_id": "case-api-contract",
+      "run_id": "run-goal-api",
+      "arm_id": "goal_plain",
+      "arm_role": "baseline",
+      "attempt": 1,
+      "status": "completed",
+      "observed_at": "2026-09-02T12:00:00+00:00",
+      "model_id": "demo-model-v1",
+      "protocol_id": "goal-v1",
+      "comparison_protocol_id": "paired-v1",
+      "claim_scope": "matched_study",
+      "primary_metric": "feature",
+      "guardrail_metrics": [
+        "preservation",
+        "reward"
+      ],
+      "metrics": {
+        "feature": {
+          "value": 10,
+          "total": 10,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "preservation": {
+          "value": 20,
+          "total": 20,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "reward": {
+          "value": 1,
+          "higher_is_better": true
+        }
+      },
+      "countability": {
+        "integrity_qualified": true,
+        "official_result_present": true,
+        "score_countable": true
+      },
+      "treatment_fidelity": "not_applicable",
+      "effort": {
+        "duration_ms": 3600000,
+        "agent_steps": 42,
+        "token_count": 120000
+      },
+      "insight": {
+        "status": "complete",
+        "classification": "none"
+      },
+      "runner_revision": "runner-demo-1",
+      "redacted_insight": {
+        "schema_version": "benchmark_case_insight_projection_v0",
+        "benchmark_id": "example-swe@1",
+        "study_id": "four-arm-demo-v1",
+        "case_id": "case-api-contract",
+        "run_id": "run-goal-api",
+        "outcome_status": "completed",
+        "failure_class": "none",
+        "causal_summary": "The implementation matched the declared public API from an external caller.",
+        "expectedness": "expected",
+        "implication": "Keep the external contract check.",
+        "next_probe": "Repeat on the state-transition case.",
+        "confidence": "high",
+        "evidence_refs": [
+          "public-receipt:demo123"
+        ],
+        "privacy_classification": "public_safe",
+        "producer_redaction_attested": true
+      },
+      "upload_provenance": {
+        "record_id": "069b4ed46d4278f766bf2da8",
+        "producer_id": "example-adapter",
+        "producer_version": "1.0.0",
+        "observed_at": "2026-09-02T12:00:00+00:00",
+        "source_revision": "demo-source-1",
+        "payload_digest": "42bcf95525ae5faa814cb03467abc0e79fc166239e219c5152e09cbdd2b0fe5e"
+      }
     },
     {
-      "run_id": "run-loopx-api", "case_id": "case-api-contract", "arm_id": "loopx_plain", "arm_role": "treatment", "status": "completed", "protocol_id": "loopx-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T14:00:00+00:00",
-      "metrics": { "feature": { "value": 10, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 1, "higher_is_better": true } },
-      "countability": { "integrity_qualified": true, "official_result_present": true, "score_countable": true }, "treatment_fidelity": "qualified", "effort": { "duration_ms": 7200000 }, "redacted_insight": null,
-      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T14:00:00+00:00", "source_revision": "demo-source-1" }
+      "schema_version": "benchmark_experiment_board_row_v0",
+      "benchmark_id": "example-swe@1",
+      "study_id": "four-arm-demo-v1",
+      "case_id": "case-api-contract",
+      "run_id": "run-loopx-api",
+      "arm_id": "loopx_plain",
+      "arm_role": "treatment",
+      "attempt": 1,
+      "status": "completed",
+      "observed_at": "2026-09-02T14:00:00+00:00",
+      "model_id": "demo-model-v1",
+      "protocol_id": "loopx-v1",
+      "comparison_protocol_id": "paired-v1",
+      "claim_scope": "matched_study",
+      "primary_metric": "feature",
+      "guardrail_metrics": [
+        "preservation",
+        "reward"
+      ],
+      "metrics": {
+        "feature": {
+          "value": 10,
+          "total": 10,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "preservation": {
+          "value": 20,
+          "total": 20,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "reward": {
+          "value": 1,
+          "higher_is_better": true
+        }
+      },
+      "countability": {
+        "integrity_qualified": true,
+        "official_result_present": true,
+        "score_countable": true
+      },
+      "treatment_fidelity": "qualified",
+      "effort": {
+        "duration_ms": 7200000
+      },
+      "insight": {
+        "status": "not_required"
+      },
+      "runner_revision": "runner-demo-1",
+      "orchestrator_runtime": {
+        "provider_id": "loopx",
+        "revision": "loopx-demo-1"
+      },
+      "comparison_anchor_run_id": "run-goal-api",
+      "redacted_insight": null,
+      "upload_provenance": {
+        "record_id": "694b331dc0303005289ffd0f",
+        "producer_id": "example-adapter",
+        "producer_version": "1.0.0",
+        "observed_at": "2026-09-02T14:00:00+00:00",
+        "source_revision": "demo-source-1",
+        "payload_digest": "f3e9f1a05abf1f1112919bb09526ea481ce6647ecd1c5c80a3fe9dc1960c5fb6"
+      }
     },
     {
-      "run_id": "run-goal-state", "case_id": "case-state-transition", "arm_id": "goal_plain", "arm_role": "baseline", "status": "completed", "protocol_id": "goal-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T16:00:00+00:00",
-      "metrics": { "feature": { "value": 7, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 0, "higher_is_better": true } },
-      "countability": { "integrity_qualified": true, "official_result_present": true, "score_countable": true }, "treatment_fidelity": "not_applicable", "effort": { "duration_ms": 7200000 }, "redacted_insight": null,
-      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T16:00:00+00:00", "source_revision": "demo-source-1" }
+      "schema_version": "benchmark_experiment_board_row_v0",
+      "benchmark_id": "example-swe@1",
+      "study_id": "four-arm-demo-v1",
+      "case_id": "case-api-contract",
+      "run_id": "run-goal-hint-api",
+      "arm_id": "goal_hint",
+      "arm_role": "control",
+      "attempt": 1,
+      "status": "completed",
+      "observed_at": "2026-09-02T17:00:00+00:00",
+      "model_id": "demo-model-v1",
+      "protocol_id": "goal-hint-v1",
+      "comparison_protocol_id": "paired-v1",
+      "claim_scope": "matched_study",
+      "primary_metric": "feature",
+      "guardrail_metrics": [
+        "preservation",
+        "reward"
+      ],
+      "metrics": {
+        "feature": {
+          "value": 10,
+          "total": 10,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "preservation": {
+          "value": 20,
+          "total": 20,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "reward": {
+          "value": 1,
+          "higher_is_better": true
+        }
+      },
+      "countability": {
+        "integrity_qualified": true,
+        "official_result_present": true,
+        "score_countable": true
+      },
+      "treatment_fidelity": "qualified",
+      "effort": {
+        "duration_ms": 4800000
+      },
+      "insight": {
+        "status": "not_required"
+      },
+      "runner_revision": "runner-demo-1",
+      "comparison_anchor_run_id": "run-goal-api",
+      "redacted_insight": null,
+      "upload_provenance": {
+        "record_id": "9220a1a28c5d2107b9593776",
+        "producer_id": "example-adapter",
+        "producer_version": "1.0.0",
+        "observed_at": "2026-09-02T17:00:00+00:00",
+        "source_revision": "demo-source-1",
+        "payload_digest": "10de92086264f31ee2687b502dd859e1142e356e1a708b855bdecafbc374aa33"
+      }
     },
     {
-      "run_id": "run-goal-hint-api", "case_id": "case-api-contract", "arm_id": "goal_hint", "arm_role": "control", "status": "completed", "protocol_id": "goal-hint-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T17:00:00+00:00",
-      "metrics": { "feature": { "value": 10, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 1, "higher_is_better": true } },
-      "countability": { "integrity_qualified": true, "official_result_present": true, "score_countable": true }, "treatment_fidelity": "qualified", "effort": { "duration_ms": 4800000 }, "redacted_insight": null,
-      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T17:00:00+00:00", "source_revision": "demo-source-1" }
+      "schema_version": "benchmark_experiment_board_row_v0",
+      "benchmark_id": "example-swe@1",
+      "study_id": "four-arm-demo-v1",
+      "case_id": "case-api-contract",
+      "run_id": "run-loopx-hint-api",
+      "arm_id": "loopx_hint",
+      "arm_role": "treatment",
+      "attempt": 1,
+      "status": "completed",
+      "observed_at": "2026-09-02T18:00:00+00:00",
+      "model_id": "demo-model-v1",
+      "protocol_id": "loopx-hint-v1",
+      "comparison_protocol_id": "paired-v1",
+      "claim_scope": "matched_study",
+      "primary_metric": "feature",
+      "guardrail_metrics": [
+        "preservation",
+        "reward"
+      ],
+      "metrics": {
+        "feature": {
+          "value": 10,
+          "total": 10,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "preservation": {
+          "value": 20,
+          "total": 20,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "reward": {
+          "value": 1,
+          "higher_is_better": true
+        }
+      },
+      "countability": {
+        "integrity_qualified": true,
+        "official_result_present": true,
+        "score_countable": true
+      },
+      "treatment_fidelity": "qualified",
+      "effort": {
+        "duration_ms": 7800000
+      },
+      "insight": {
+        "status": "not_required"
+      },
+      "runner_revision": "runner-demo-1",
+      "orchestrator_runtime": {
+        "provider_id": "loopx",
+        "revision": "loopx-demo-1"
+      },
+      "comparison_anchor_run_id": "run-goal-hint-api",
+      "redacted_insight": null,
+      "upload_provenance": {
+        "record_id": "1553fbe6165c7e61d913fd81",
+        "producer_id": "example-adapter",
+        "producer_version": "1.0.0",
+        "observed_at": "2026-09-02T18:00:00+00:00",
+        "source_revision": "demo-source-1",
+        "payload_digest": "9294b53529c55991a6a1915677b52dc393a687afc4a16b10fd5417a24cc84002"
+      }
     },
     {
-      "run_id": "run-loopx-hint-api", "case_id": "case-api-contract", "arm_id": "loopx_hint", "arm_role": "treatment", "status": "completed", "protocol_id": "loopx-hint-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T18:00:00+00:00",
-      "metrics": { "feature": { "value": 10, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 1, "higher_is_better": true } },
-      "countability": { "integrity_qualified": true, "official_result_present": true, "score_countable": true }, "treatment_fidelity": "qualified", "effort": { "duration_ms": 7800000 }, "redacted_insight": null,
-      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T18:00:00+00:00", "source_revision": "demo-source-1" }
+      "schema_version": "benchmark_experiment_board_row_v0",
+      "benchmark_id": "example-swe@1",
+      "study_id": "four-arm-demo-v1",
+      "case_id": "case-state-transition",
+      "run_id": "run-goal-state",
+      "arm_id": "goal_plain",
+      "arm_role": "baseline",
+      "attempt": 1,
+      "status": "completed",
+      "observed_at": "2026-09-02T16:00:00+00:00",
+      "model_id": "demo-model-v1",
+      "protocol_id": "goal-v1",
+      "comparison_protocol_id": "paired-v1",
+      "claim_scope": "matched_study",
+      "primary_metric": "feature",
+      "guardrail_metrics": [
+        "preservation",
+        "reward"
+      ],
+      "metrics": {
+        "feature": {
+          "value": 7,
+          "total": 10,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "preservation": {
+          "value": 20,
+          "total": 20,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "reward": {
+          "value": 0,
+          "higher_is_better": true
+        }
+      },
+      "countability": {
+        "integrity_qualified": true,
+        "official_result_present": true,
+        "score_countable": true
+      },
+      "treatment_fidelity": "not_applicable",
+      "effort": {
+        "duration_ms": 7200000
+      },
+      "insight": {
+        "status": "complete",
+        "classification": "contract_miss"
+      },
+      "runner_revision": "runner-demo-1",
+      "redacted_insight": {
+        "schema_version": "benchmark_case_insight_projection_v0",
+        "benchmark_id": "example-swe@1",
+        "study_id": "four-arm-demo-v1",
+        "case_id": "case-state-transition",
+        "run_id": "run-goal-state",
+        "outcome_status": "completed",
+        "failure_class": "contract_miss",
+        "causal_summary": "The state transition missed part of the declared public contract.",
+        "expectedness": "unexpected",
+        "implication": "Check state transitions against the declared contract.",
+        "next_probe": "Rerun with the hint arm on the same case.",
+        "confidence": "high",
+        "evidence_refs": [
+          "public-receipt:demo456"
+        ],
+        "privacy_classification": "public_safe",
+        "producer_redaction_attested": true
+      },
+      "upload_provenance": {
+        "record_id": "4d93c62150df307eb3d6b7db",
+        "producer_id": "example-adapter",
+        "producer_version": "1.0.0",
+        "observed_at": "2026-09-02T16:00:00+00:00",
+        "source_revision": "demo-source-1",
+        "payload_digest": "fb0e33af3dc8c1f3c2c755381895d73166217113fcb7e01d2770d9541404bed2"
+      }
     },
     {
-      "run_id": "run-goal-hint-state", "case_id": "case-state-transition", "arm_id": "goal_hint", "arm_role": "control", "status": "completed", "protocol_id": "goal-hint-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T19:00:00+00:00",
-      "metrics": { "feature": { "value": 9, "total": 10, "unit": "tests", "higher_is_better": true }, "preservation": { "value": 20, "total": 20, "unit": "tests", "higher_is_better": true }, "reward": { "value": 0, "higher_is_better": true } },
-      "countability": { "integrity_qualified": true, "official_result_present": true, "score_countable": true }, "treatment_fidelity": "qualified", "effort": { "duration_ms": 7200000 }, "redacted_insight": null,
-      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T19:00:00+00:00", "source_revision": "demo-source-1" }
+      "schema_version": "benchmark_experiment_board_row_v0",
+      "benchmark_id": "example-swe@1",
+      "study_id": "four-arm-demo-v1",
+      "case_id": "case-state-transition",
+      "run_id": "run-goal-hint-state",
+      "arm_id": "goal_hint",
+      "arm_role": "control",
+      "attempt": 1,
+      "status": "completed",
+      "observed_at": "2026-09-02T19:00:00+00:00",
+      "model_id": "demo-model-v1",
+      "protocol_id": "goal-hint-v1",
+      "comparison_protocol_id": "paired-v1",
+      "claim_scope": "matched_study",
+      "primary_metric": "feature",
+      "guardrail_metrics": [
+        "preservation",
+        "reward"
+      ],
+      "metrics": {
+        "feature": {
+          "value": 9,
+          "total": 10,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "preservation": {
+          "value": 20,
+          "total": 20,
+          "unit": "tests",
+          "higher_is_better": true
+        },
+        "reward": {
+          "value": 0,
+          "higher_is_better": true
+        }
+      },
+      "countability": {
+        "integrity_qualified": true,
+        "official_result_present": true,
+        "score_countable": true
+      },
+      "treatment_fidelity": "qualified",
+      "effort": {
+        "duration_ms": 7200000
+      },
+      "insight": {
+        "status": "complete",
+        "classification": "edge_case_miss"
+      },
+      "runner_revision": "runner-demo-1",
+      "comparison_anchor_run_id": "run-goal-state",
+      "redacted_insight": {
+        "schema_version": "benchmark_case_insight_projection_v0",
+        "benchmark_id": "example-swe@1",
+        "study_id": "four-arm-demo-v1",
+        "case_id": "case-state-transition",
+        "run_id": "run-goal-hint-state",
+        "outcome_status": "completed",
+        "failure_class": "edge_case_miss",
+        "causal_summary": "The hinted run passed most checks but missed one public edge case.",
+        "expectedness": "mixed",
+        "implication": "Add an edge-case probe to the hint.",
+        "next_probe": "Repeat once the in-flight arms finish.",
+        "confidence": "high",
+        "evidence_refs": [
+          "public-receipt:demo789"
+        ],
+        "privacy_classification": "public_safe",
+        "producer_redaction_attested": true
+      },
+      "upload_provenance": {
+        "record_id": "984da526720694c2e4b5a867",
+        "producer_id": "example-adapter",
+        "producer_version": "1.0.0",
+        "observed_at": "2026-09-02T19:00:00+00:00",
+        "source_revision": "demo-source-1",
+        "payload_digest": "2135903203fc8e5959b364b7edbb633c3c890c4fc319e1bb667890a5246b44db"
+      }
     },
     {
-      "run_id": "run-loopx-state", "case_id": "case-state-transition", "arm_id": "loopx_plain", "arm_role": "treatment", "status": "running", "protocol_id": "loopx-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T20:00:00+00:00",
+      "schema_version": "benchmark_experiment_board_row_v0",
+      "benchmark_id": "example-swe@1",
+      "study_id": "four-arm-demo-v1",
+      "case_id": "case-state-transition",
+      "run_id": "run-loopx-hint-state",
+      "arm_id": "loopx_hint",
+      "arm_role": "treatment",
+      "attempt": 1,
+      "status": "running",
+      "observed_at": "2026-09-02T20:00:00+00:00",
+      "model_id": "demo-model-v1",
+      "protocol_id": "loopx-hint-v1",
+      "comparison_protocol_id": "paired-v1",
+      "claim_scope": "matched_study",
+      "primary_metric": "feature",
+      "guardrail_metrics": [
+        "preservation",
+        "reward"
+      ],
       "metrics": {},
-      "countability": { "integrity_qualified": true, "official_result_present": false, "score_countable": false }, "treatment_fidelity": "qualified", "effort": {}, "redacted_insight": null,
-      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T20:00:00+00:00", "source_revision": "demo-source-1" }
+      "countability": {
+        "integrity_qualified": true,
+        "official_result_present": false,
+        "score_countable": false
+      },
+      "treatment_fidelity": "qualified",
+      "effort": {},
+      "insight": {
+        "status": "pending"
+      },
+      "runner_revision": "runner-demo-1",
+      "orchestrator_runtime": {
+        "provider_id": "loopx",
+        "revision": "loopx-demo-1"
+      },
+      "comparison_anchor_run_id": "run-goal-hint-state",
+      "redacted_insight": null,
+      "upload_provenance": {
+        "record_id": "cc991f9a16572af7f5b4e49a",
+        "producer_id": "example-adapter",
+        "producer_version": "1.0.0",
+        "observed_at": "2026-09-02T20:00:00+00:00",
+        "source_revision": "demo-source-1",
+        "payload_digest": "2460fd1f59512bdfedafb96644ea85f131b893e2749861f4aabedf3bfa1f07b3"
+      }
     },
     {
-      "run_id": "run-loopx-hint-state", "case_id": "case-state-transition", "arm_id": "loopx_hint", "arm_role": "treatment", "status": "running", "protocol_id": "loopx-hint-v1", "runner_revision": "runner-demo-1", "observed_at": "2026-09-02T20:00:00+00:00",
+      "schema_version": "benchmark_experiment_board_row_v0",
+      "benchmark_id": "example-swe@1",
+      "study_id": "four-arm-demo-v1",
+      "case_id": "case-state-transition",
+      "run_id": "run-loopx-state",
+      "arm_id": "loopx_plain",
+      "arm_role": "treatment",
+      "attempt": 1,
+      "status": "running",
+      "observed_at": "2026-09-02T20:00:00+00:00",
+      "model_id": "demo-model-v1",
+      "protocol_id": "loopx-v1",
+      "comparison_protocol_id": "paired-v1",
+      "claim_scope": "matched_study",
+      "primary_metric": "feature",
+      "guardrail_metrics": [
+        "preservation",
+        "reward"
+      ],
       "metrics": {},
-      "countability": { "integrity_qualified": true, "official_result_present": false, "score_countable": false }, "treatment_fidelity": "qualified", "effort": {}, "redacted_insight": null,
-      "upload_provenance": { "producer_id": "example-adapter", "producer_version": "1.0.0", "observed_at": "2026-09-02T20:00:00+00:00", "source_revision": "demo-source-1" }
+      "countability": {
+        "integrity_qualified": true,
+        "official_result_present": false,
+        "score_countable": false
+      },
+      "treatment_fidelity": "qualified",
+      "effort": {},
+      "insight": {
+        "status": "pending"
+      },
+      "runner_revision": "runner-demo-1",
+      "orchestrator_runtime": {
+        "provider_id": "loopx",
+        "revision": "loopx-demo-1"
+      },
+      "comparison_anchor_run_id": "run-goal-state",
+      "redacted_insight": null,
+      "upload_provenance": {
+        "record_id": "9a2da70311dcfe6bb65b6656",
+        "producer_id": "example-adapter",
+        "producer_version": "1.0.0",
+        "observed_at": "2026-09-02T20:00:00+00:00",
+        "source_revision": "demo-source-1",
+        "payload_digest": "bc44e5d0ed0c6666c25cf4452efb00d8cee316d7eb8b552813e12cb440729a56"
+      }
     }
   ],
-  "authority": { "score_source": "benchmark_experiment_board_row_v0", "matched_comparison_source": "benchmark_experiment_board_v0", "factorial_comparison_source": null, "manifest_changes_scores": false, "dashboard_is_execution_authority": false },
-  "public_boundary": { "raw_task_recorded": false, "raw_trajectory_recorded": false, "hidden_evaluation_recorded": false, "raw_verifier_output_recorded": false, "credentials_recorded": false, "local_paths_recorded": false },
+  "authority": {
+    "score_source": "benchmark_experiment_board_row_v0",
+    "matched_comparison_source": "benchmark_experiment_board_v0",
+    "factorial_comparison_source": null,
+    "manifest_changes_scores": false,
+    "dashboard_is_execution_authority": false
+  },
+  "public_boundary": {
+    "raw_task_recorded": false,
+    "raw_trajectory_recorded": false,
+    "hidden_evaluation_recorded": false,
+    "raw_verifier_output_recorded": false,
+    "credentials_recorded": false,
+    "local_paths_recorded": false
+  },
   "write_performed": false,
   "network_access_performed": false
 }
