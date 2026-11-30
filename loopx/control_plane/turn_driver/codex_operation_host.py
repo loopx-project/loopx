@@ -12,7 +12,7 @@ import json
 import os
 import shutil
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +61,7 @@ def run_codex_operation_host(
     confirmed_operation_id: str | None = None,
     operation_request_file: Path | None = None,
     operation_request_sha256: str | None = None,
+    on_heartbeat: Callable[[], object] | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in {"read-only", "workspace-write"}:
@@ -243,10 +244,11 @@ def run_codex_operation_host(
         def check_running(*, final: bool = False) -> None:
             nonlocal next_goal_check
             now = time.monotonic()
-            if not final and now < next_goal_check:
-                return
-            admission.require_running(operation="codex_operation_turn_continue")
-            next_goal_check = time.monotonic() + _RUNNING_GOAL_CHECK_SECONDS
+            if final or now >= next_goal_check:
+                admission.require_running(operation="codex_operation_turn_continue")
+                next_goal_check = time.monotonic() + _RUNNING_GOAL_CHECK_SECONDS
+            if on_heartbeat is not None:
+                on_heartbeat()
 
         input_text, result_schema = prepare_codex_cli_input(request)
         result = session.send(

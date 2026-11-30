@@ -266,6 +266,11 @@ def build_codex_cli_host_runner(
         ).with_launch_decision(current_launch_decision)
         if lease_maintainer is not None:
             lease_maintainer.maintain(force=True)
+        host_options = (
+            {**options, "on_heartbeat": lease_maintainer.maintain}
+            if lease_maintainer is not None
+            else options
+        )
         try:
             if operation_tools:
                 from ..control_plane.turn_driver.codex_operation_host import (
@@ -284,7 +289,7 @@ def build_codex_cli_host_runner(
                     operation_request_file=(Path(args.operation_request_file)
                         if getattr(args, "operation_request_file", None) else None),
                     operation_request_sha256=getattr(args, "operation_request_sha256", None),
-                    **options,
+                    **host_options,
                 )
             if (directory := getattr(args, "codex_write_dir", None)) is not None:
                 options["write_directory"] = directory

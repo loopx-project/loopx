@@ -26,11 +26,13 @@ def _setup_leased_fixture(
     monkeypatch,
     *,
     result_kind: str,
+    provider: str = "sqlite",
+    operation_tools: bool = False,
     ttl_seconds: int = 6,
     sleep_seconds: float = 4.8,
 ) -> tuple[Path, Path, Path, str, Path, list[str]]:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite", handoff_mode="hard_lease")
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, handoff_mode="hard_lease")
     added = add_goal_todo(
         registry_path=registry,
         goal_id="loopx-turn-fixture",
@@ -62,9 +64,48 @@ def _setup_leased_fixture(
         str(ttl_seconds),
     )
     assert code == 0, claim
-    binary = write_python_host_fixture(
-        tmp_path / "slow-fake-codex",
-        f"""#!/usr/bin/env python3
+    answer_fields = {
+        "schema_version": "loopx_turn_result_v0",
+        "result_kind": result_kind,
+        "completed_phases": ["host_execute", "typed_result"],
+        "classification": "short_ttl_renewal_fixture",
+        "recommended_action": "Continue or finish fixture work.",
+        "next_action": "Stop after verified fixture settlement." if result_kind == "validated_completion" else "Continue.",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "vision_unchanged_reason": "Fixture vision unchanged.",
+        "summary": "Completed host work across the initial lease threshold.",
+        "work_evidence": ["artifact:slow-fixture"],
+        "validation_evidence": ["check:slow-fixture"],
+    }
+    if operation_tools:
+        script = f"""#!/usr/bin/env python3
+import json, re, sys, time
+thread = "owned-app-server-thread"
+turn = "native-app-server-turn"
+def emit(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    row = json.loads(line)
+    method = row.get("method")
+    if method in {{"initialize", "thread/name/set"}}:
+        emit({{"id": row["id"], "result": {{}}}})
+    elif method in {{"thread/start", "thread/resume"}}:
+        emit({{"id": row["id"], "result": {{"thread": {{"id": thread}}, "model": "gpt-5.4", "reasoningEffort": "high"}}}})
+    elif method == "turn/start":
+        properties = row["params"]["outputSchema"]["properties"]
+        text = row["params"]["input"][0]["text"]
+        turn_key = re.search(r'"turn_key":"([^"]+)"', text).group(1)
+        emit({{"id": row["id"], "result": {{"turn": {{"id": turn}}}}}})
+        time.sleep({sleep_seconds!r})
+        answer = {{name: "" for name, schema in properties.items() if schema.get("type") == "string"}}
+        answer.update({answer_fields!r})
+        answer["turn_key"] = turn_key
+        emit({{"method": "item/agentMessage/delta", "params": {{"threadId": thread, "turnId": turn, "delta": json.dumps(answer)}}}})
+        emit({{"method": "turn/completed", "params": {{"threadId": thread, "turn": {{"id": turn, "status": "completed"}}}}}})
+"""
+    else:
+        script = f"""#!/usr/bin/env python3
 import json, pathlib, re, sys, time
 args = sys.argv[1:]
 prompt = sys.stdin.read()
@@ -72,23 +113,11 @@ turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
 time.sleep({sleep_seconds!r})
 print(json.dumps({{"type": "thread.started", "thread_id": "session-fixture-renew"}}), flush=True)
 output_path = pathlib.Path(args[args.index("--output-last-message") + 1])
-output_path.write_text(json.dumps({{
-    "schema_version": "loopx_turn_result_v0",
-    "turn_key": turn_key,
-    "result_kind": {result_kind!r},
-    "completed_phases": ["host_execute", "typed_result"],
-    "classification": "short_ttl_renewal_fixture",
-    "recommended_action": "Continue or finish fixture work.",
-    "next_action": "Stop after verified fixture settlement." if {result_kind!r} == "validated_completion" else "Continue.",
-    "delivery_batch_scale": "single_surface",
-    "delivery_outcome": "outcome_progress",
-    "vision_unchanged_reason": "Fixture vision unchanged.",
-    "summary": "Completed host work across the initial lease threshold.",
-    "work_evidence": ["artifact:slow-fixture"],
-    "validation_evidence": ["check:slow-fixture"],
-}}), encoding="utf-8")
-""",
-    )
+answer = {answer_fields!r}
+answer["turn_key"] = turn_key
+output_path.write_text(json.dumps(answer), encoding="utf-8")
+"""
+    binary = write_python_host_fixture(tmp_path / "slow-fake-codex", script)
     codex_home = tmp_path / "codex-home"
     codex_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
@@ -110,11 +139,12 @@ output_path.write_text(json.dumps({{
         "--codex-bin",
         str(binary),
         "--codex-model",
-        "fixture-model",
+        "gpt-5.4" if operation_tools else "fixture-model",
         "--codex-reasoning-effort",
         "high",
         "--codex-sandbox",
         "read-only",
+        *(["--codex-operation-tools"] if operation_tools else []),
         "--validation-command-json",
         json.dumps(validator),
         "--execute",
@@ -308,11 +338,21 @@ def test_codex_cli_turn_automatically_renews_short_ttl_hard_lease(tmp_path, monk
         assert inspected["lease"]["lease_epoch"] == 1, inspected
 
 
-def test_codex_cli_turn_renews_short_12s_lease_with_default_check_interval(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("operation_tools", [False, True], ids=["codex-cli", "operation-tools"])
+def test_codex_cli_turn_renews_short_12s_lease_with_default_check_interval(
+    tmp_path, monkeypatch, capsys, provider, operation_tools,
+):
     # Real default DEFAULT_LEASE_CHECK_INTERVAL_SECONDS (30.0s) without override:
     # 12s TTL lease + 14s host process must renew at <= 4s remaining and commit cleanly.
     _, runtime, registry, todo_id, _, argv = _setup_leased_fixture(
-        tmp_path, monkeypatch, result_kind="validated_progress", ttl_seconds=12, sleep_seconds=14.0,
+        tmp_path,
+        monkeypatch,
+        result_kind="validated_progress",
+        provider=provider,
+        operation_tools=operation_tools,
+        ttl_seconds=12,
+        sleep_seconds=14.0,
     )
     exit_code = cli_main(["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *argv])
     payload = json.loads(capsys.readouterr().out)
@@ -321,14 +361,22 @@ def test_codex_cli_turn_renews_short_12s_lease_with_default_check_interval(tmp_p
     assert payload["status"] == "committed", payload
     code, inspected = _cli(registry, runtime, "task-lease", "inspect", "--goal-id", "loopx-turn-fixture", "--todo-id", todo_id)
     assert code == 0 and inspected["active"] is True, inspected
-    assert inspected["lease"]["version"] == 2, inspected
+    assert inspected["lease"]["version"] >= 2, inspected
     assert inspected["lease"]["lease_epoch"] == 1, inspected
 
 
-def test_codex_cli_turn_rejects_expired_lease_when_maintainer_disabled(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("operation_tools", [False, True], ids=["codex-cli", "operation-tools"])
+def test_codex_cli_turn_rejects_expired_lease_when_maintainer_disabled(
+    tmp_path, monkeypatch, capsys, operation_tools,
+):
     monkeypatch.setattr(turn_lease_renewal.TurnTaskLeaseMaintainer, "maintain", lambda self, *, force=False: False)
     _, runtime, registry, todo_id, _, argv = _setup_leased_fixture(
-        tmp_path, monkeypatch, result_kind="validated_progress", ttl_seconds=2, sleep_seconds=2.5,
+        tmp_path,
+        monkeypatch,
+        result_kind="validated_progress",
+        operation_tools=operation_tools,
+        ttl_seconds=2,
+        sleep_seconds=2.5,
     )
     exit_code = cli_main(["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *argv])
     payload = json.loads(capsys.readouterr().out)
