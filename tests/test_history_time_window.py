@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -10,6 +12,15 @@ import subprocess
 import sys
 
 import pytest
+
+from loopx.cli import main as cli_main
+from loopx.control_plane.effect_runtime import restart_effect_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
 
 
 @pytest.fixture
@@ -57,26 +68,54 @@ def history_source(tmp_path: Path):
     return registry, index
 
 
-def run_history(source, *args, markdown=False):
+def run_history(source, *args, markdown=False, via_subprocess: bool = False):
     registry, index = source
     original = index.read_bytes()
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--registry",
-            str(registry),
-            "--format",
-            "markdown" if markdown else "json",
-            "history",
-            *args,
-        ],
-        text=True,
-        capture_output=True,
-        timeout=60,
-        env={**os.environ, "LOOPX_USAGE_PING": "0"},
-    )
+    cli_args = [
+        "--registry",
+        str(registry),
+        "--format",
+        "markdown" if markdown else "json",
+        "history",
+        *args,
+    ]
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *cli_args],
+            text=True,
+            capture_output=True,
+            timeout=60,
+            env={**os.environ, "LOOPX_USAGE_PING": "0"},
+        )
+    else:
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        old_ping = os.environ.get("LOOPX_USAGE_PING")
+        try:
+            os.environ["LOOPX_USAGE_PING"] = "0"
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                try:
+                    code = cli_main(cli_args)
+                    returncode = 0 if code is None else int(code)
+                except SystemExit as exc:
+                    if exc.code is None:
+                        returncode = 0
+                    elif isinstance(exc.code, int):
+                        returncode = exc.code
+                    else:
+                        stderr_buf.write(str(exc.code) + "\n")
+                        returncode = 1
+        finally:
+            if old_ping is None:
+                os.environ.pop("LOOPX_USAGE_PING", None)
+            else:
+                os.environ["LOOPX_USAGE_PING"] = old_ping
+        result = subprocess.CompletedProcess(
+            args=["loopx", *cli_args],
+            returncode=returncode,
+            stdout=stdout_buf.getvalue(),
+            stderr=stderr_buf.getvalue(),
+        )
     assert index.read_bytes() == original
     return result, result.stdout if markdown else json.loads(result.stdout)
 
@@ -94,6 +133,7 @@ def test_cli_window_precedes_limit_and_combines_with_agent(history_source):
         "2026-06-02",
         "--limit",
         "1",
+        via_subprocess=True,
     )
     assert result.returncode == 0, result.stderr
     assert [run["classification"] for run in payload["runs"]] == ["inside"]

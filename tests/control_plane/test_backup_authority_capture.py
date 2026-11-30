@@ -90,3 +90,55 @@ def test_missing_canonical_owner_is_not_replaced_by_the_earlier_raw_copy(tmp_pat
     [authority] = [row for row in audit["components"] if row["owner_kind"] == "coordination_authority"]
     assert authority["state"] == "unknown" and authority["reason_code"] == "authority_capture_unavailable"
     assert audit["status"] == "held" and audit["execution_authority_granted"] is False
+
+
+def test_execute_state_backup_plan_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.capabilities.configuration_backup as configuration_backup
+    import loopx.control_plane.effect_runtime as effect_runtime
+    import loopx.state_backup as state_backup
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("ok", encoding="utf-8")
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    reg_file = tmp_path / "registry.json"
+    reg_file.write_text(json.dumps({"goals": []}), encoding="utf-8")
+
+    scopes: list[object] = []
+
+    def fake_capture(**kwargs: object) -> dict[str, object]:
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "sha256": "a" * 64,
+            "data": {"goals": [{"goal_id": "g1"}, {"goal_id": "g2"}]},
+        }
+
+    def fake_verify(cfg: object) -> dict[str, object]:
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"ok": True, "sha256": "a" * 64}
+
+    def fake_rpc(method: str, params: object, **kwargs: object) -> dict[str, object]:
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"state": "absent"}
+
+    monkeypatch.setattr(configuration_backup, "capture_configuration_backup", fake_capture)
+    monkeypatch.setattr(configuration_backup, "verify_configuration_backup", fake_verify)
+    monkeypatch.setattr(state_backup, "effect_runtime_result", fake_rpc)
+
+    out_dir = tmp_path / "backups"
+    plan = {
+        "archive_path": str(out_dir / "archive.tar.gz"),
+        "manifest_path": str(out_dir / "manifest.json"),
+        "output_dir": str(out_dir),
+        "configuration_source_registry": str(reg_file),
+        "runtime_root": str(runtime_dir),
+        "included": [{"source_path": str(sample), "archive_path": "sample.txt"}],
+        "registry_discovery": {"goal_runtime_roots": {"g1": "rt", "g2": "rt"}},
+    }
+    execute_state_backup_plan(plan)
+    assert len(scopes) == 4
+    assert all(scope is not None for scope in scopes)
+    assert len({id(scope) for scope in scopes}) == 1

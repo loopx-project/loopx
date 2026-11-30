@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from loopx.cli import main as cli_main
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.canary_harness import import_fixture_authority
 from loopx.todos import list_goal_todos
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
 
 GOAL_ID = "todo-list-explicit-limit-goal"
 AGENT_ID = "codex-explicit-limit"
@@ -269,32 +281,66 @@ def test_explicit_limit_rejects_non_positive_values(tmp_path: Path) -> None:
             raise AssertionError(f"limit={rejected} was not rejected")
 
 
-def _run_cli(registry_path: Path, *extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--format",
-            "json",
-            "todo",
-            "list",
-            "--goal-id",
-            GOAL_ID,
-            *extra,
-        ],
-        cwd=REPO_ROOT,
-        env={**os.environ, "LOOPX_REGISTRY": str(registry_path)},
-        check=False,
-        capture_output=True,
-        text=True,
+def _run_cli(
+    registry_path: Path,
+    *extra: str,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    cli_args = [
+        "--format",
+        "json",
+        "todo",
+        "list",
+        "--goal-id",
+        GOAL_ID,
+        *extra,
+    ]
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *cli_args],
+            cwd=REPO_ROOT,
+            env={**os.environ, "LOOPX_REGISTRY": str(registry_path)},
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    old_cwd = os.getcwd()
+    old_reg = os.environ.get("LOOPX_REGISTRY")
+    try:
+        os.chdir(REPO_ROOT)
+        os.environ["LOOPX_REGISTRY"] = str(registry_path)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                code = cli_main(cli_args)
+                returncode = 0 if code is None else int(code)
+            except SystemExit as exc:
+                if exc.code is None:
+                    returncode = 0
+                elif isinstance(exc.code, int):
+                    returncode = exc.code
+                else:
+                    stderr_buf.write(str(exc.code) + "\n")
+                    returncode = 1
+    finally:
+        os.chdir(old_cwd)
+        if old_reg is None:
+            os.environ.pop("LOOPX_REGISTRY", None)
+        else:
+            os.environ["LOOPX_REGISTRY"] = old_reg
+    return subprocess.CompletedProcess(
+        args=["loopx", *cli_args],
+        returncode=returncode,
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
     )
 
 
 def test_cli_limit_path_and_typed_rejections(tmp_path: Path) -> None:
     registry_path = _write_fixture(tmp_path)
 
-    limited = _run_cli(registry_path, "--limit", "3")
+    limited = _run_cli(registry_path, "--limit", "3", via_subprocess=True)
     assert limited.returncode == 0, limited.stderr
     payload = json.loads(limited.stdout)
     assert payload["explicit_limit"] == 3

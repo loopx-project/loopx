@@ -748,3 +748,53 @@ def test_zero_flag_discover_and_plan_auto_detect_local_evidence_capabilities(
         assert planned["selected_provider"]["provider_id"] == "method:public-github"
     finally:
         restart_effect_runtime()
+
+
+def test_external_evidence_execute_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.control_plane.effect_runtime as effect_runtime
+
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_external_evidence_plan_v0",
+                "plan_id": "plan-1",
+                "request": {"request_id": "req-1"},
+                "selected_provider": {
+                    "provider_id": "method:public-github",
+                    "provider_kind": "method",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    scopes: list[object] = []
+
+    def fake_validate(plan: object, receipt: object) -> dict[str, object]:
+        scopes.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"ok": True}
+
+    monkeypatch.setattr(cli, "validate_receipt", fake_validate)
+    monkeypatch.setattr(
+        cli,
+        "execute_public_github",
+        lambda _plan: {"ok": True, "receipt": {"status": "ok"}},
+    )
+    args = argparse.Namespace(
+        command="external-evidence",
+        external_evidence_action="execute",
+        execute=True,
+        plan_json=str(plan_path),
+    )
+    rc = cli.handle_external_evidence_command(
+        args,
+        output_format=lambda _a: "json",
+        print_payload=_print_payload,
+    )
+    assert rc == 0
+    assert len(scopes) == 2
+    assert all(scope is not None for scope in scopes)
+    assert scopes[0] is scopes[1]

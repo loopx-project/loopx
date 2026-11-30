@@ -24,7 +24,7 @@ from .control_plane.goals.source_session_registry_state import (
     registration_journal_directory,
     turn_settlement_directory,
 )
-from .control_plane.effect_runtime import effect_runtime_result
+from .control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from .control_plane.projects.registry_codec import load_registry
 from .control_plane.runtime.document_io import fsync_state_directory
 from .control_plane.runtime.runtime_projection_route import (
@@ -842,60 +842,61 @@ def execute_state_backup_plan(payload: dict[str, Any]) -> dict[str, Any]:
                 source = Path(str(item.get("source_path") or "")).expanduser()
                 archive_name = str(item.get("archive_path") or source.name)
                 _add_path_to_tar(tar, source, archive_name, exclude_roots, staging, snapshots)
-            from .capabilities.configuration_backup import (
-                capture_configuration_backup,
-                verify_configuration_backup,
-            )
-            source_snapshots: dict[Path, bytes | None] = {}
-            configuration_started_at = datetime.now(timezone.utc).isoformat()
-            configuration = capture_configuration_backup(
-                registry_path=Path(payload["configuration_source_registry"]),
-                runtime_root=Path(payload["runtime_root"]),
-                goal_ids=payload.get("configuration_goal_ids"),
-                source_snapshots=source_snapshots if tar.record_file_members else None,
-            )
-            if tar.record_file_members:
-                updated["execution"]["configuration_capture"] = {
-                    "started_at": configuration_started_at,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                    "source_revisions": _copied_source_witnesses(
-                        _source_revisions(source_snapshots, included), tar.file_members,
-                        tar.getmembers(), source_kind="configuration"),
-                }
-                # New ordinary plans bind the registry reads that selected
-                # documents, runtimes and journals. A later matching config
-                # capture cannot certify a stale discovery plan. Historical
-                # plans and explicit migration backups remain best-effort.
-                discovery_capture = payload.get("registry_discovery", {}).get("source_capture")
-                if discovery_capture is not None:
-                    updated["execution"]["discovery_source_revisions"] = _copied_source_witnesses(
-                        discovery_capture["source_revisions"], tar.file_members,
-                        tar.getmembers(), source_kind="discovery")
-            configuration_bytes = json.dumps(configuration, ensure_ascii=False, indent=2).encode("utf-8")
-            info = tarfile.TarInfo("configuration-backup.json")
-            info.size, info.mode = len(configuration_bytes), 0o600
-            tar.addfile(info, io.BytesIO(configuration_bytes))
-            updated["execution"]["configuration_backup"] = verify_configuration_backup(configuration)
-            if tar.record_file_members and "goal_runtime_roots" in payload.get("registry_discovery", {}):
-                # Capture through the authority owner, not by decoding a store
-                # here. Raw roots remain a separate historical safety copy.
-                targets = {item["archive_path"]: item["source_path"] for item in included}
-                roots = payload["registry_discovery"]["goal_runtime_roots"]
-                captures = []
-                for goal in configuration["data"]["goals"]:
-                    goal_id = goal["goal_id"]
-                    root = roots.get(goal_id)
-                    capture = effect_runtime_result("coordination.authority_backup.capture", {
-                        "goal_id": goal_id, "runtime_root": str(_resolved(Path(targets[root]))) if root in targets else None,
-                        "destination": str(staging),
-                    }, timeout=300.0, retry_safe=False)
-                    capture["runtime_archive_path"] = root
-                    capture["configuration_sha256"] = configuration["sha256"]
-                    captures.append(capture)
-                    if capture["state"] == "readable":
-                        directory = str(PurePosixPath(capture["archive_path"]).parent)
-                        tar.add(staging / directory, arcname=directory)
-                updated["execution"]["authority_captures"] = captures
+            with effect_runtime_request_scope():
+                from .capabilities.configuration_backup import (
+                    capture_configuration_backup,
+                    verify_configuration_backup,
+                )
+                source_snapshots: dict[Path, bytes | None] = {}
+                configuration_started_at = datetime.now(timezone.utc).isoformat()
+                configuration = capture_configuration_backup(
+                    registry_path=Path(payload["configuration_source_registry"]),
+                    runtime_root=Path(payload["runtime_root"]),
+                    goal_ids=payload.get("configuration_goal_ids"),
+                    source_snapshots=source_snapshots if tar.record_file_members else None,
+                )
+                if tar.record_file_members:
+                    updated["execution"]["configuration_capture"] = {
+                        "started_at": configuration_started_at,
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                        "source_revisions": _copied_source_witnesses(
+                            _source_revisions(source_snapshots, included), tar.file_members,
+                            tar.getmembers(), source_kind="configuration"),
+                    }
+                    # New ordinary plans bind the registry reads that selected
+                    # documents, runtimes and journals. A later matching config
+                    # capture cannot certify a stale discovery plan. Historical
+                    # plans and explicit migration backups remain best-effort.
+                    discovery_capture = payload.get("registry_discovery", {}).get("source_capture")
+                    if discovery_capture is not None:
+                        updated["execution"]["discovery_source_revisions"] = _copied_source_witnesses(
+                            discovery_capture["source_revisions"], tar.file_members,
+                            tar.getmembers(), source_kind="discovery")
+                configuration_bytes = json.dumps(configuration, ensure_ascii=False, indent=2).encode("utf-8")
+                info = tarfile.TarInfo("configuration-backup.json")
+                info.size, info.mode = len(configuration_bytes), 0o600
+                tar.addfile(info, io.BytesIO(configuration_bytes))
+                updated["execution"]["configuration_backup"] = verify_configuration_backup(configuration)
+                if tar.record_file_members and "goal_runtime_roots" in payload.get("registry_discovery", {}):
+                    # Capture through the authority owner, not by decoding a store
+                    # here. Raw roots remain a separate historical safety copy.
+                    targets = {item["archive_path"]: item["source_path"] for item in included}
+                    roots = payload["registry_discovery"]["goal_runtime_roots"]
+                    captures = []
+                    for goal in configuration["data"]["goals"]:
+                        goal_id = goal["goal_id"]
+                        root = roots.get(goal_id)
+                        capture = effect_runtime_result("coordination.authority_backup.capture", {
+                            "goal_id": goal_id, "runtime_root": str(_resolved(Path(targets[root]))) if root in targets else None,
+                            "destination": str(staging),
+                        }, timeout=300.0, retry_safe=False)
+                        capture["runtime_archive_path"] = root
+                        capture["configuration_sha256"] = configuration["sha256"]
+                        captures.append(capture)
+                        if capture["state"] == "readable":
+                            directory = str(PurePosixPath(capture["archive_path"]).parent)
+                            tar.add(staging / directory, arcname=directory)
+                    updated["execution"]["authority_captures"] = captures
             updated["execution"]["sqlite_snapshots"] = [entry[1] for entry in snapshots.values()]
             # manifest.json is deliberately excluded: it contains this list.
             # The existing external archive checksum witnesses the whole tar.
