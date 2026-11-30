@@ -413,10 +413,56 @@ def _parse_turn_execution_resume_key(wake_result: CappedProcessResult) -> str | 
     )
     if exec_payload.get("schema_version") != "loopx_turn_execution_v0":
         return None
-    turn_key = exec_payload.get("resume_turn_key")
-    if isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key):
-        return turn_key
-    return None
+    resume_key = exec_payload.get("resume_turn_key")
+    receipt_key = _mapping(exec_payload.get("receipt")).get("turn_key")
+    valid_resume = resume_key if isinstance(resume_key, str) and TURN_KEY_RE.fullmatch(resume_key) else None
+    valid_receipt = receipt_key if isinstance(receipt_key, str) and TURN_KEY_RE.fullmatch(receipt_key) else None
+    if valid_resume and valid_receipt and valid_resume != valid_receipt:
+        return None
+    return valid_resume or valid_receipt
+
+
+_TURN_CONFLICTING_FLAGS = frozenset({
+    "--resume-turn-key",
+    "--resume-turn-instance-id",
+    "--todo-id",
+    "--turn-instance-id",
+    "--resume-goal-id",
+    "--resume-agent-id",
+    "--resume-todo-id",
+})
+
+
+def _controlled_turn_recovery_command(wake_cmd: str, *, resume_turn_key: str) -> str | None:
+    """Inject --resume-turn-key --retry-failed-turn only into simple turn run-once commands."""
+    if not isinstance(wake_cmd, str) or not wake_cmd.strip() or not TURN_KEY_RE.fullmatch(resume_turn_key):
+        return None
+    if any(marker in wake_cmd for marker in ("\n", "\r", "`", "$(")):
+        return None
+    try:
+        tokens = shlex.split(wake_cmd, posix=True)
+        lexer = shlex.shlex(wake_cmd, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        punct_tokens = list(lexer)
+    except ValueError:
+        return None
+    if not tokens or punct_tokens != tokens:
+        return None
+    run_once_index = next(
+        (idx for idx in range(len(tokens) - 1) if tokens[idx] == "turn" and tokens[idx + 1] == "run-once"),
+        None,
+    )
+    if run_once_index is None:
+        return None
+    for token in tokens[run_once_index + 2 :]:
+        flag = token.split("=", 1)[0]
+        if flag in _TURN_CONFLICTING_FLAGS:
+            return None
+    recovery = list(tokens)
+    recovery.extend(["--resume-turn-key", resume_turn_key])
+    if "--retry-failed-turn" not in tokens:
+        recovery.append("--retry-failed-turn")
+    return shlex.join(recovery)
 
 
 def _inspect_turn_replan_journal(
@@ -492,7 +538,7 @@ def _turn_retry_replan(
     ):
         return None
     turn_key = pending[0].get("resume_turn_key")
-    if not isinstance(turn_key, str):
+    if not isinstance(turn_key, str) or _controlled_turn_recovery_command(args.wake_cmd, resume_turn_key=turn_key) is None:
         return None
     outcome = _inspect_turn_replan_journal(
         runtime_root=pending[0]["runtime_root"],
@@ -510,9 +556,43 @@ def _classify_wake_replan_attempt(
     *,
     expected_stop: bool,
     host_guard: bool,
+    wake_cmd: str = "",
 ) -> dict[str, Any]:
     wake_rc = wake_result.returncode
     wake_failure_kind = wake_result.failure_kind
+    expected_turn_key = attempt.get("resume_turn_key")
+    if isinstance(expected_turn_key, str) and expected_turn_key:
+        if wake_failure_kind is None:
+            observed_key = _parse_turn_execution_resume_key(wake_result)
+            if observed_key == expected_turn_key:
+                outcome = _inspect_turn_replan_journal(
+                    runtime_root=attempt["runtime_root"],
+                    goal_id=attempt["goal_id"],
+                    agent_id=attempt["agent_id"],
+                    obligation_id=attempt["obligation_id"],
+                    turn_key=expected_turn_key,
+                )
+                if wake_rc == 0 and outcome == "committed":
+                    return {
+                        "status": "returned",
+                        "recovery": "turn_journal_committed",
+                        "resume_turn_key": expected_turn_key,
+                        "wake_rc": wake_rc,
+                        "failure_kind": None,
+                    }
+                if (
+                    wake_rc != 0
+                    and not host_guard
+                    and outcome == "retryable"
+                    and _controlled_turn_recovery_command(wake_cmd, resume_turn_key=expected_turn_key) is not None
+                ):
+                    return {
+                        "status": "turn_retryable",
+                        "resume_turn_key": expected_turn_key,
+                        "wake_rc": wake_rc,
+                        "failure_kind": None,
+                    }
+        return {"status": "unknown", "resume_turn_key": expected_turn_key, "wake_rc": wake_rc, "failure_kind": wake_failure_kind}
     if wake_failure_kind is None and (wake_rc == 0 or expected_stop):
         return {"status": "returned", "wake_rc": wake_rc, "failure_kind": wake_failure_kind}
     if not host_guard and wake_failure_kind is None and wake_rc != 0:
@@ -528,17 +608,19 @@ def _classify_wake_replan_attempt(
             if outcome == "committed":
                 return {
                     "status": "returned",
+                    "recovery": "turn_journal_committed",
                     "resume_turn_key": turn_key,
                     "wake_rc": wake_rc,
                     "failure_kind": None,
                 }
-            if outcome == "retryable":
+            if outcome == "retryable" and _controlled_turn_recovery_command(wake_cmd, resume_turn_key=turn_key) is not None:
                 return {
                     "status": "turn_retryable",
                     "resume_turn_key": turn_key,
                     "wake_rc": wake_rc,
                     "failure_kind": None,
                 }
+            return {"status": "unknown", "resume_turn_key": turn_key, "wake_rc": wake_rc, "failure_kind": None}
     return {"status": "unknown", "wake_rc": wake_rc, "failure_kind": wake_failure_kind}
 
 
@@ -1151,8 +1233,17 @@ def _run_worker_locked(
                         if handoff is not None and not state.get("recovery_handoff_delivered"):
                             environment.update(LOOPX_RECOVERY_HANDOFF=handoff["path"],
                                                LOOPX_RECOVERY_HANDOFF_SHA256=handoff["sha256"])
+                    wake_cmd = args.wake_cmd
+                    if retry_replan is not None:
+                        controlled = _controlled_turn_recovery_command(
+                            args.wake_cmd,
+                            resume_turn_key=str(retry_replan["resume_turn_key"]),
+                        )
+                        if controlled is None:
+                            raise ValueError("controlled Turn recovery command unavailable")
+                        wake_cmd = controlled
                     wake_result = _run_wake(
-                        args.wake_cmd,
+                        wake_cmd,
                         timeout_seconds=getattr(args, "wake_timeout_seconds", None),
                         **({"environment": environment} if host_guard else {}),
                     )
@@ -1170,6 +1261,7 @@ def _run_worker_locked(
                                 wake_result,
                                 expected_stop=expected_stop,
                                 host_guard=host_guard,
+                                wake_cmd=args.wake_cmd,
                             )
                         )
                         _save_state(state_path, state)

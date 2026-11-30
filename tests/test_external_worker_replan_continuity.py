@@ -401,7 +401,12 @@ def _create_real_failed_replan_turn(tmp_path: Path, *, obligation_id: str = OBLI
 def test_turn_validation_failure_retries_cleanly_via_canonical_journal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wrapped: bool,
 ) -> None:
-    _plan, failed = _create_real_failed_replan_turn(tmp_path)
+    import shlex
+    import sys
+    from loopx.control_plane.turn_driver import LOOPX_TURN_RESULT_SCHEMA_VERSION, run_loopx_turn_once
+    from loopx.control_plane.turn_driver.transaction import TRANSACTION_PHASES
+
+    plan, failed = _create_real_failed_replan_turn(tmp_path)
     packet = replan_packet()
     packet.pop("goal_ref")
     stdout_payload = {"turn_execution": failed} if wrapped else failed
@@ -409,6 +414,12 @@ def test_turn_validation_failure_retries_cleanly_via_canonical_journal(
         returncode=1, stdout=json.dumps(stdout_payload).encode("utf-8"), failure_kind=None,
     )
     args, calls = setup_worker(tmp_path, monkeypatch, packet, wake1)
+    args.wake_cmd = shlex.join([
+        sys.executable, "-m", "loopx.cli", "--registry", str(tmp_path / "registry.json"),
+        "--runtime-root", str(tmp_path / "runtime"), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "goal",
+        "--agent-id", "agent", "--project", str(tmp_path), "--execute",
+    ])
     assert worker.run_worker(args) == 1
     out1 = capsys.readouterr().out
     assert "replan_outcome_unknown" not in out1
@@ -416,11 +427,200 @@ def test_turn_validation_failure_retries_cleanly_via_canonical_journal(
     assert state["replan_attempts"][0]["status"] == "turn_retryable"
     assert state["replan_attempts"][0]["resume_turn_key"] == failed["resume_turn_key"]
 
-    monkeypatch.setattr(worker, "_run_wake", lambda *a, **kw: calls.append(1) or result(0))
+    seen_cmds: list[str] = []
+
+    def committed_wake(cmd: str, **_kwargs):
+        calls.append(1)
+        seen_cmds.append(cmd)
+        committed = run_loopx_turn_once(
+            plan,
+            retry_failed=True,
+            host_runner=lambda _r: {
+                "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+                "turn_key": plan["transaction"]["turn_key"],
+                "result_kind": "replan_required",
+                "completed_phases": list(TRANSACTION_PHASES[:2]),
+                "classification": "replan_ok",
+                "recommended_action": "Next",
+                "next_action": "Next",
+                "delivery_batch_scale": "single_surface",
+                "delivery_outcome": "outcome_progress",
+                "path_delta_mode": "unchanged",
+                "vision_unchanged_reason": "Valid.",
+                "summary": "Committed.",
+            },
+            project=tmp_path,
+            runtime_root=tmp_path / "runtime",
+            goal_id="goal",
+            timeout_seconds=5,
+            execute=True,
+            task_validator=lambda _p, _r: {"status": "passed", "validator_kind": "callback", "summary": "ok"},
+            writeback=lambda _r, *, effect_ref: {"ok": True, "appended": True, "effect_ref": effect_ref, "classification": "ok"},
+            spend=lambda *, effect_ref: {"ok": True, "appended": True, "effect_ref": effect_ref},
+            scheduler=lambda _p: {"disposition": "ok", "completed": True, "acknowledged": True},
+        )
+        assert committed["status"] == "committed"
+        body = {"turn_execution": committed} if wrapped else committed
+        return CappedProcessResult(returncode=0, stdout=json.dumps(body).encode("utf-8"), failure_kind=None)
+
+    monkeypatch.setattr(worker, "_run_wake", committed_wake)
     assert worker.run_worker(args) == 0
     assert calls == [1, 1]
+    assert f"--resume-turn-key {failed['resume_turn_key']}" in seen_cmds[0]
+    assert "--retry-failed-turn" in seen_cmds[0]
     after = json.loads(Path(args.state_file).read_text())
     assert after["replan_attempts"][0]["status"] == "returned"
+    assert after["replan_attempts"][0]["recovery"] == "turn_journal_committed"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("retry_mode", ["commit_original", "plain_exit0_no_commit", "missing_receipt", "mismatched_key"])
+def test_real_worker_child_process_turn_retry_and_readback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    provider: str, retry_mode: str,
+) -> None:
+    import shlex
+    import sys
+    from loopx.control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    runtime.mkdir()
+    state_md = project / ".codex" / "goals" / "goal" / "ACTIVE_GOAL_STATE.md"
+    state_md.parent.mkdir(parents=True)
+    state_md.write_text("---\nstatus: active\nupdated_at: 2026-01-01T00:00:00+00:00\n---\n\n# Goal\n\n## Agent Todo\n", encoding="utf-8")
+    registry = project / "registry.json"
+    registry.write_text("{}", encoding="utf-8")
+    initialize_canonical_source_fixture(
+        runtime, "goal", state_path=state_md, provider=provider,
+    )
+    plan, failed = _create_real_failed_replan_turn(tmp_path)
+    turn_key = str(failed["resume_turn_key"])
+    seen_args = tmp_path / "seen-args.jsonl"
+    runner = write_python_host_fixture(
+        tmp_path / "fake-cli",
+        f"""#!{sys.executable}
+import json, pathlib, sys
+from loopx.control_plane.turn_driver import LOOPX_TURN_RESULT_SCHEMA_VERSION, run_loopx_turn_once
+from loopx.control_plane.turn_driver.transaction import TRANSACTION_PHASES
+
+argv = sys.argv[1:]
+with pathlib.Path({str(seen_args)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv) + "\\n")
+
+if "--resume-turn-key" not in argv:
+    print(json.dumps({failed!r}))
+    raise SystemExit(1)
+
+mode = {retry_mode!r}
+if mode == "plain_exit0_no_commit":
+    print(json.dumps({{"ok": True, "schema_version": "loopx_turn_execution_v0", "resume_turn_key": {turn_key!r}, "status": "committed"}}))
+    raise SystemExit(0)
+if mode == "missing_receipt":
+    print("opaque exit 0 without json receipt")
+    raise SystemExit(0)
+if mode == "mismatched_key":
+    other_key = "sha256:" + "9" * 64
+    print(json.dumps({{"ok": True, "schema_version": "loopx_turn_execution_v0", "resume_turn_key": other_key, "status": "committed"}}))
+    raise SystemExit(0)
+
+plan = json.loads({json.dumps(plan)!r})
+committed = run_loopx_turn_once(
+    plan,
+    retry_failed=True,
+    host_runner=lambda _r: {{
+        "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+        "turn_key": plan["transaction"]["turn_key"],
+        "result_kind": "replan_required",
+        "completed_phases": list(TRANSACTION_PHASES[:2]),
+        "classification": "replan_ok",
+        "recommended_action": "Next",
+        "next_action": "Next",
+        "delivery_batch_scale": "single_surface",
+        "delivery_outcome": "outcome_progress",
+        "path_delta_mode": "unchanged",
+        "vision_unchanged_reason": "Valid.",
+        "summary": "Committed.",
+    }},
+    project=pathlib.Path({str(tmp_path)!r}),
+    runtime_root=pathlib.Path({str(runtime)!r}),
+    goal_id="goal",
+    timeout_seconds=5,
+    execute=True,
+    task_validator=lambda _p, _r: {{"status": "passed", "validator_kind": "callback", "summary": "ok"}},
+    writeback=lambda _r, *, effect_ref: {{"ok": True, "appended": True, "effect_ref": effect_ref, "classification": "ok"}},
+    spend=lambda *, effect_ref: {{"ok": True, "appended": True, "effect_ref": effect_ref}},
+    scheduler=lambda _p: {{"disposition": "ok", "completed": True, "acknowledged": True}},
+)
+assert committed["status"] == "committed"
+print(json.dumps(committed))
+raise SystemExit(0)
+""",
+    )
+    packet = replan_packet()
+    packet.pop("goal_ref")
+    packet["runtime_root"] = str(runtime)
+    monkeypatch.setattr(worker, "run_quota_should_run", lambda *a, **kw: deepcopy(packet))
+    args = _args(
+        fake_cli=tmp_path / "unused",
+        state_file=tmp_path / "state.json",
+        wake_cmd=shlex.join([
+            str(runner), "--registry", str(registry), "--runtime-root", str(runtime),
+            "--format", "json", "turn", "run-once", "--host", "codex-cli",
+            "--goal-id", "goal", "--agent-id", "agent", "--project", str(project), "--execute",
+        ]),
+    )
+    args.registry = str(registry)
+    args.runtime_root = str(runtime)
+    args.wake_timeout_seconds = 15.0
+
+    assert worker.run_worker(args) == 1
+    capsys.readouterr()
+    assert json.loads(Path(args.state_file).read_text())["replan_attempts"][0]["status"] == "turn_retryable"
+
+    rc2 = worker.run_worker(args)
+    out2 = capsys.readouterr().out
+    invocations = [json.loads(line) for line in seen_args.read_text(encoding="utf-8").splitlines()]
+    assert len(invocations) == 2
+    assert "--resume-turn-key" in invocations[1] and turn_key in invocations[1]
+    assert "--retry-failed-turn" in invocations[1]
+
+    state_after2 = json.loads(Path(args.state_file).read_text())
+    journal_path = turn_journal_path(runtime, goal_id="goal", turn_key=turn_key)
+    if retry_mode == "commit_original":
+        assert rc2 == 0, out2
+        assert state_after2["replan_attempts"][0]["status"] == "returned"
+        assert state_after2["replan_attempts"][0]["recovery"] == "turn_journal_committed"
+        assert load_turn_journal(journal_path)["status"] == "committed"
+        assert worker.run_worker(args) == 0
+        assert "status=replan_paused" in capsys.readouterr().out
+    else:
+        assert rc2 == 0, out2
+        assert state_after2["replan_attempts"][0]["status"] == "unknown"
+        assert load_turn_journal(journal_path)["status"] == "failed"
+        assert worker.run_worker(args) == 2
+        assert "status=replan_outcome_unknown" in capsys.readouterr().out
+    assert len(seen_args.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_unbound_shell_wake_cmd_never_marks_turn_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _plan, failed = _create_real_failed_replan_turn(tmp_path)
+    packet = replan_packet()
+    packet.pop("goal_ref")
+    wake1 = CappedProcessResult(returncode=1, stdout=json.dumps(failed).encode("utf-8"), failure_kind=None)
+    args, calls = setup_worker(tmp_path, monkeypatch, packet, wake1)
+    args.wake_cmd = "echo ordinary-shell"
+    assert worker.run_worker(args) == 1
+    capsys.readouterr()
+    assert json.loads(Path(args.state_file).read_text())["replan_attempts"][0]["status"] == "unknown"
+    assert worker.run_worker(args) == 2
+    assert "status=replan_outcome_unknown" in capsys.readouterr().out
+    assert calls == [1]
 
 
 @pytest.mark.parametrize("case", ["missing_journal", "other_obligation", "not_validation_phase", "committed_externally"])
