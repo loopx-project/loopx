@@ -2915,3 +2915,43 @@ def test_antigravity_start_rolls_over_via_summary_when_trajectory_read_times_out
             history=[{"role": "user", "content": "prior req"}],
         )
     assert small_err.value.error_code == "resume_failed"
+
+
+def test_consume_creation_request_shares_single_effect_runtime_request_scope(tmp_path) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    class _StubTurn(ManagedSessionTurn):
+        def __init__(self) -> None:
+            self.controller = SimpleNamespace(
+                _session_adapter_lock=lambda _sid: contextmanager(lambda: (yield))()
+            )
+            self.store = SimpleNamespace(turn_for_client=lambda _sid, _cid: None)
+
+        def _request(self, _sid, _aid, _oid, _tid):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"actor": {"workspace_path": str(tmp_path), "goal_id": "g1", "agent_id": "a1"}}
+
+        def admit(self, _request, **_kwargs):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"admitted": True}
+
+        def _validation_source(self, _request, _todo_id):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {}
+
+        def _creation_allowance(self, _request):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return False
+
+    creation = {"session_id": "s1", "agent_id": "a1", "operation_id": "op1", "todo_id": "t1"}
+    assert _StubTurn().consume_creation_request(creation) is True
+    assert len(revisions) == 4
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
