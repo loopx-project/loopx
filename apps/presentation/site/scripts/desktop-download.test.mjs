@@ -112,8 +112,34 @@ test("a full final page is confirmed by an empty page", async () => {
   assert.equal(pages, 2);
 });
 
+test("an anonymous release inventory limit fails closed with an authenticated build command", async () => {
+  const pages = [];
+  const request = async (location, options) => {
+    const url = new URL(location);
+    assert.equal(url.hostname, "api.github.com", "do not use manifests from a partial inventory");
+    assert.equal(options.headers.Authorization, undefined);
+    const page = Number(url.searchParams.get("page"));
+    pages.push(page);
+    if (page === 11) {
+      return Response.json({ message: "Only the first 1000 results are available." }, { status: 422 });
+    }
+    assert.ok(page >= 1 && page <= 10);
+    const rows = Array.from({ length: 100 }, (_, index) => ({ id: (page - 1) * 100 + index + 1 }));
+    if (page === 1) rows[0] = { ...older.release, id: 1 };
+    return Response.json(rows, {
+      headers: { Link: `<https://api.github.com/repositories/1/releases?per_page=100&page=${page + 1}>; rel="next"` },
+    });
+  };
+  await assert.rejects(fetchLatestDesktopDownload({ request }), error => {
+    assert.match(error.message, /Anonymous GitHub release inventory is capped at 1,000 results/);
+    assert.ok(error.message.includes('GH_TOKEN="$(gh auth token)" LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1 npm run build'));
+    return true;
+  });
+  assert.deepEqual(pages, Array.from({ length: 11 }, (_, index) => index + 1));
+});
+
 test("API failure, missing complete release and inaccessible manifest fail publication", async () => {
-  for (const status of [403, 429, 500]) {
+  for (const status of [403, 422, 429, 500]) {
     await assert.rejects(fetchLatestDesktopDownload({ request: async () => new Response("", { status }) }), /inventory failed/);
   }
   await assert.rejects(fetchLatestDesktopDownload({ request: async () => { throw Error("network unavailable"); } }), /inventory request failed/);

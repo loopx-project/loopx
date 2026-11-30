@@ -98,12 +98,15 @@ eligible release fails the build and preserves the existing deployment.
 The homepage shows the selected version, states the Python 3.11+ prerequisite
 and links to the first-launch guide. A successful public desktop-artifact
 publication triggers Pages to rebuild trusted current `main`; the existing
-six-hour schedule also refreshes inventory. `GH_TOKEN` optionally authenticates
-only build-time GitHub API requests and is never sent to asset redirects or
-included in the browser bundle. No visitor API calls are needed. Ordinary local
+six-hour schedule also refreshes inventory. `GH_TOKEN` authenticates build-time
+GitHub API requests and is omitted from asset requests and the browser bundle.
+No visitor API calls are needed. Ordinary local
 builds and Vite dev use the known v1.4.0 preview without network access. Use
 `LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1 npm run build` to validate live selection
-locally; removing this build-time flag restores the offline preview.
+locally. When the release inventory exceeds GitHub's anonymous limit of 1,000
+results, run `GH_TOKEN="$(gh auth token)" LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1 npm run build`
+from this directory with an authenticated GitHub CLI session. Remove the
+build-time flag to use the offline preview.
 This selection does not change the App's signed update channel or its runtime.
 The adjacent first-run CTA opens one setup dialog with an Agent path and a
 manual Shell path. The Agent option copies the localized, public-safe setup

@@ -82,7 +82,18 @@ export async function fetchLatestDesktopDownload(
       { headers, signal }).catch(cause => {
         throw new Error("GitHub release inventory request failed; retry the site build.", { cause });
       });
-    if (!response.ok) throw new Error(`GitHub release inventory failed (HTTP ${response.status}); retry the site build.`);
+    if (!response.ok) {
+      if (!token && response.status === 422) {
+        const error = record(await response.json().catch(() => null));
+        if (error.message === "Only the first 1000 results are available.") {
+          throw new Error(
+            "Anonymous GitHub release inventory is capped at 1,000 results. From the site directory, run " +
+            'GH_TOKEN="$(gh auth token)" LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1 npm run build',
+          );
+        }
+      }
+      throw new Error(`GitHub release inventory failed (HTTP ${response.status}); retry the site build.`);
+    }
     const rows: unknown = await response.json().catch(cause => {
       throw new Error("GitHub release inventory could not be read as JSON; retry the site build.", { cause });
     });
