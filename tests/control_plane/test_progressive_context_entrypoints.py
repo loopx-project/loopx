@@ -2,7 +2,11 @@
 from argparse import Namespace
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
+import sys
 
 import pytest
 
@@ -46,6 +50,151 @@ def test_progressive_activation_does_not_require_native_continuity(profile):
     else:
         assert native.context_delivery_activation("auto", runtime_profile=profile)["enabled"] is True
     assert native.context_delivery_activation("off", runtime_profile=profile)["progressive_enabled"] is False
+
+
+def test_antigravity_explicit_context_delivery_uses_a_file_session():
+    result = native.context_delivery_activation("on", runtime_profile="antigravity_app")
+    assert result["enabled"] is True
+    assert result["captured_file_host"] == "antigravity-app"
+    assert native.context_delivery_activation(
+        "on", runtime_profile="antigravity_app", delta_delivery="off",
+    )["enabled"] is False
+    assert native.context_delivery_activation(
+        "auto", runtime_profile="antigravity_app", codex_machine_preference=True,
+    )["enabled"] is False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="private context capture requires POSIX file ownership")
+def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_goal, monkeypatch, record_property):
+    import fcntl
+
+    from loopx import paths
+    from loopx.control_plane.quota.turn_envelope import restore_context_delivery
+    from tests.source_cli import run_source_cli
+
+    project, document, cli, _ = acceptance_goal
+    source_registry = project.parent / "registry.json"
+    runtime = project.parent / "runtime"
+    capture_root = project.parent / "captures"
+    capture_root.mkdir(mode=0o700)
+    requirement = ("Keep the existing export authorization and the original validation plan. " * 12).strip()
+    document.write_text(json.dumps({
+        "outcome_id": "antigravity-continuation", "objective": "Continue the export.",
+        "owner_agent_id": "agent-a", "todo_ids": ["todo_export"],
+        "source": {"ref": "fixture:goal-continuation", "summary": "Exercise unchanged requirements across Turns."},
+        "requirements": [{"id": f"checkpoint-{i}", "description": f"{i}. {requirement}"} for i in range(32)],
+    }))
+    code, result = cli("refine", "--agent-id", "agent-a", "--document", str(document),
+        "--expected-provider-revision", cli("inspect")[1]["provider_revision"],
+        "--operation-id", "antigravity-continuation-fixture", "--execute")
+    assert code == 0, result
+    subprocess.run(["git", "init", "--quiet", str(project.parent)], check=True, capture_output=True)
+    registry = project / ".loopx" / "registry.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_bytes(source_registry.read_bytes())
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    monkeypatch.delenv("LOOPX_RUNTIME_ROOT", raising=False)
+    for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+        root.mkdir(parents=True, exist_ok=True)
+        paths.global_registry_path(root).write_text('{"goals": []}', encoding="utf-8")
+    monkeypatch.setenv("LOOPX_PYTHON", sys.executable)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conversation-one")
+    monkeypatch.setenv("CODEX_THREAD_ID", "unrelated-codex-conversation")
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    route = ["--goal-id", "goal-acceptance", "--agent-id", "agent-a", "--antigravity_app"]
+    transport = ["--context-delivery", "on", "--decision-output-root", str(capture_root)]
+
+    def invoke(*arguments, global_args=prefix):
+        response = run_source_cli([*global_args, *arguments], cwd=project, check=False, timeout=45)
+        result = json.loads(response.stdout)
+        assert response.returncode == 0 and result["ok"] is True, result
+        return result
+
+    def guard(turn):
+        return invoke("quota", "should-run", *route, *transport, "--turn-instance-id", turn)
+
+    def read(command):
+        parts, offset = [], 0
+        while True:
+            response = subprocess.run(shlex.split(command), cwd=project, check=True,
+                capture_output=True, encoding="utf-8", timeout=12)
+            page = json.loads(response.stdout)
+            assert page["ok"] and page["offset"] == offset
+            parts.append(page["content"])
+            if page["eof"]:
+                content = "".join(parts)
+                assert len(content.encode()) == page["total_bytes"]
+                return json.loads(content)
+            offset, command = page["next_offset"], page["next_command"]
+
+    bootstrap = invoke("bootstrap-command-pack", "--project", str(project),
+        "--host-surface", "antigravity-app", "--goal-id", "goal-acceptance",
+        "--agent-id", "agent-a", global_args=["--format", "json"])
+    activation = shlex.split(bootstrap["host_loop_activation"]["activation_input_command"])[1:]
+    assert registry == Path(bootstrap["project_connection"]["registry"])
+    command_index = activation.index("heartbeat-prompt")
+    prompt = invoke(*activation[command_index:], *transport, "--turn-instance-id", "capture-first",
+        global_args=activation[:command_index])
+    assert "--context-delivery on" in prompt["task_body"]
+    assert "--decision-output-root" in prompt["task_body"]
+    assert "--codex-context-" not in prompt["task_body"]
+    emitted_guard = shlex.split(next(line for line in prompt["task_body"].splitlines()
+        if " quota should-run " in line and "--context-delivery on" in line))
+    assert str(registry) in emitted_guard
+    turn_arg = emitted_guard.index("--turn-instance-id") + 1
+    assert emitted_guard[turn_arg] == "${LOOPX_TURN:?}"
+    emitted_guard[turn_arg] = "capture-first"
+    quota_index = emitted_guard.index("quota")
+    first = invoke(*emitted_guard[quota_index:], global_args=emitted_guard[1:quota_index])
+    assert first["mode"] == "full"
+    second = guard("capture-next")
+    assert second["mode"] == "delta" and second["continuity_basis"] == "captured_file", second
+    assert second["baseline_reference"]["reference_file"] == first["recovery"]["reference_file"]
+
+    # An active writer lock cannot interfere with reading either immutable file.
+    (lock_file,) = capture_root.glob("*/lock")
+    cursor = json.loads((lock_file.parent / "session.json").read_text())
+    assert "execution_preparation" not in cursor["recovery"]
+    assert "candidate" not in cursor
+    with lock_file.open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous = read(second["baseline_reference"]["command"])
+        delivery = read(second["command"])
+        current = read(second["recovery"]["command"])
+    assert "capture-first" == previous["heartbeat_receipt"]["turn_instance_id"]
+    assert "capture-next" == current["heartbeat_receipt"]["turn_instance_id"]
+    assert delivery["target"]["session_id"] == "conversation-one"
+    assert requirement in json.dumps(current)
+
+    def full(target, source):
+        return {"schema_version": "context_delivery_v1", "mode": "full",
+            "target": target, "context": source, "ancestry": 0}
+
+    restored = restore_context_delivery(delivery, baseline=full(delivery["base"], previous),
+        current=full(delivery["target"], current))
+    assert restored["mode"] == "delta" and restored["context"] == current
+
+    _, reference = read_context_read_reference(second["recovery"]["reference_file"])
+    baseline_path = Path(reference["path"])
+    full_bytes = baseline_path.stat().st_size
+    delta_bytes = second["total_bytes"]
+    record_property("warm_full_bytes", full_bytes)
+    record_property("warm_delta_bytes", delta_bytes)
+    assert delta_bytes * 10 <= full_bytes * 3, (delta_bytes, full_bytes)
+    baseline_path.unlink()  # The prior capture has aged out of the cursor.
+    expired = guard("capture-expired")
+    assert expired["mode"] == "full" and "baseline_reference" not in expired
+    assert read(expired["command"])["heartbeat_receipt"]["turn_instance_id"] == "capture-expired"
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conversation-two")
+    switched = guard("capture-switch")
+    assert switched["mode"] == "full" and "baseline_reference" not in switched
+    assert read(switched["command"])["heartbeat_receipt"]["turn_instance_id"] == "capture-switch"
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    missing = guard("capture-missing")
+    assert missing["mode"] == "full" and "baseline_reference" not in missing
+    assert read(missing["command"])["heartbeat_receipt"]["turn_instance_id"] == "capture-missing"
 
 
 @pytest.mark.parametrize("host", [(), ("--runtime-profile", "generic_cli"), ("--trae_app",), ("--antigravity_app",)])
