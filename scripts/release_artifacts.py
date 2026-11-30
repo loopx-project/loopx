@@ -69,6 +69,9 @@ def _canonical_distribution_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+_DISTRIBUTION_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+
+
 def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
     if artifact.is_symlink() or not artifact.is_file():
         raise ReleaseArtifactError(f"split artifact must be a regular file: {artifact.name}")
@@ -119,7 +122,7 @@ def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[st
     ):
         raise ReleaseArtifactError(f"split metapackage sdist must declare static dependencies: {artifact.name}")
     # The split preparer emits unconditional, exact pins for packages on this release train.
-    pin = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*==\s*" + re.escape(identity.version))
+    pin = re.compile(rf"({_DISTRIBUTION_NAME})\s*==\s*{re.escape(identity.version)}")
     names: set[str] = set()
     for requirement in metadata.get_all("Requires-Dist", []):
         match = pin.fullmatch(requirement.strip())
@@ -137,6 +140,27 @@ def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[st
     return names
 
 
+def _check_split_artifact_dependencies(
+    artifact: Path, identity: ReleaseIdentity, release_names: set[str],
+) -> None:
+    metadata = _read_split_metadata(artifact, identity)
+    version = re.escape(identity.version)
+    exact_version = re.compile(
+        rf"(?:\[\s*{_DISTRIBUTION_NAME}(?:\s*,\s*{_DISTRIBUTION_NAME})*\s*\]\s*)?"
+        rf"(?:==\s*{version}|\(\s*==\s*{version}\s*\))"
+    )
+    for requirement in metadata.get_all("Requires-Dist", []):
+        specifier = requirement.partition(";")[0].strip()
+        match = re.match(_DISTRIBUTION_NAME, specifier)
+        if match is None:
+            continue
+        name = _canonical_distribution_name(match[0])
+        if name in release_names and exact_version.fullmatch(specifier[match.end():].strip()) is None:
+            raise ReleaseArtifactError(
+                f"split dependency must pin {name}=={identity.version} in {artifact.name}: {requirement}"
+            )
+
+
 def distribution_files(
     dist_dir: Path, identity: ReleaseIdentity, *, split: bool = False,
 ) -> tuple[Path, ...]:
@@ -151,10 +175,11 @@ def distribution_files(
         names = _split_dependency_names(wheel, identity)
         if names != _split_dependency_names(sdist, identity):
             raise ReleaseArtifactError("split metapackage wheel and sdist declare different dependencies")
+        release_names = names | {identity.name}
         for name in sorted(names):
             dependency = ReleaseIdentity(name, identity.version)
             for artifact in _distribution_pair(dist_dir, dependency):
-                _read_split_metadata(artifact, dependency)
+                _check_split_artifact_dependencies(artifact, dependency, release_names)
                 expected.append(artifact)
     unexpected = sorted(
         path.name

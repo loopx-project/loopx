@@ -154,6 +154,34 @@ def test_split_artifacts_normalize_and_verify_the_declared_inventory(split_artif
     assert changed.returncode == 2 and "does not match release distributions" in changed.stderr
 
 
+@pytest.mark.parametrize("extension", ["*.whl", "*.tar.gz"])
+@pytest.mark.parametrize("requirement", ["loopx-core==1.2.2", 'loopx_core==1.2.2; extra == "standard"'])
+def test_split_artifacts_refuse_conflicting_companion_pins(split_artifacts, extension, requirement):
+    packages, checksums, command = split_artifacts
+    artifact, = packages.glob(f"loopx_workspace-{extension}")
+    _write_split_artifact(artifact, "loopx-workspace", pins=(requirement,))
+
+    result = command("write-checksums", "--output", checksums)
+
+    assert result.returncode == 2, result.stderr
+    assert f"split dependency must pin loopx-core=={SPLIT_VERSION} in {artifact.name}" in result.stderr
+    assert not checksums.exists()
+
+
+def test_split_artifacts_allow_same_release_pins_with_extras_and_markers(split_artifacts):
+    packages, checksums, command = split_artifacts
+    pins = (
+        f'loopx_core[standard] (== {SPLIT_VERSION}); python_version >= "3.11"',
+        'tzdata; sys_platform == "win32"',
+    )
+    for artifact in packages.glob("loopx_workspace-*"):
+        _write_split_artifact(artifact, "loopx-workspace", pins=pins)
+
+    result = command("write-checksums", "--output", checksums)
+
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("case", "diagnostic"),
     [
