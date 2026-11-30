@@ -1634,7 +1634,7 @@ export const ja: Messages = {
   'todos.summarizing': 'まとめています…',
   'todos.summaryRange': (days: number) => (days === 1 ? '今日' : `直近 ${days} 日`),
   'todos.summaryRangeLabel': 'まとめる範囲',
-  'todos.summaryHeading': (month: number, day: number) => `今日の TODO ${month}/${day}`,
+  'todos.summaryHeading': (month: number, day: number) => `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')} 今日の TODO`,
   'todos.summaryTitle': (days: number) => (days === 1 ? '今日のまとめ' : `直近 ${days} 日のまとめ`),
   'todos.summaryHint': 'プライベート agent が最近のスレッドをいくつかの項目にまとめ、スレッドを紐づけて計画に書きます',
   'todos.done': (n: number) => `完了 ${n}`,

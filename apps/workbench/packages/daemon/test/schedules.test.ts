@@ -209,7 +209,7 @@ test('schedules: a tick fires, the run lands in a fresh thread, and ends done', 
   // The thread says what started it, and the turn's text has the date filled in.
   const thread = (await (await api(`/api/threads/${run.threadId}`)).json()) as { schedule: { id: string; name: string } | null; title: string };
   assert.deepEqual(thread.schedule, { id: s.id, name: '巡检' });
-  assert.match(thread.title, /^巡检 · \d{4}-\d{2}-\d{2}$/);
+  assert.match(thread.title, /^\d{2}-\d{2} 巡检$/);
   const events = (await (await api(`/api/threads/${run.threadId}/events?tail=5`)).json()) as Array<{ type: string; data: Record<string, unknown> }>;
   const started = events.find((e) => e.type === 'turn.started');
   assert.equal(started?.data.scheduled, true);

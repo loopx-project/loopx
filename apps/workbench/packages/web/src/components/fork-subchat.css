@@ -196,16 +196,126 @@
   align-items: center;
 }
 
-.handover-member .fork-kind-ico {
+/* Compact tri-badge avatar for topic drawer branches: agent mark on a soft tile,
+   active status dot (or done check) at top-right, and branch kind glyph at bottom-right. */
+.handover-member:has(.handover-member-badge) {
+  padding-left: 8px;
+}
+
+.handover-member-badge {
+  --badge-kind-cut: 6.8px;
+  --badge-status-cut: 5px;
+  position: relative;
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  width: 22px;
+  height: 22px;
+}
+
+.handover-member-tile {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--text) 5.5%, transparent);
+  display: grid;
+  place-items: center;
   color: var(--muted);
+  -webkit-mask-image: radial-gradient(circle var(--badge-kind-cut) at calc(100% - 1.5px) calc(100% - 1.5px), transparent 92%, #000 100%);
+  mask-image: radial-gradient(circle var(--badge-kind-cut) at calc(100% - 1.5px) calc(100% - 1.5px), transparent 92%, #000 100%);
+}
+
+.handover-member-badge.has-status .handover-member-tile {
+  -webkit-mask-image:
+    radial-gradient(circle var(--badge-kind-cut) at calc(100% - 1.5px) calc(100% - 1.5px), transparent 92%, #000 100%),
+    radial-gradient(circle var(--badge-status-cut) at calc(100% - 1.5px) 1.5px, transparent 90%, #000 100%);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    radial-gradient(circle var(--badge-kind-cut) at calc(100% - 1.5px) calc(100% - 1.5px), transparent 92%, #000 100%),
+    radial-gradient(circle var(--badge-status-cut) at calc(100% - 1.5px) 1.5px, transparent 90%, #000 100%);
+  mask-composite: intersect;
+}
+
+.handover-member-tile :is(.agent-mark, .agent-tag) {
+  color: inherit;
+  transform: translateX(-1px);
+}
+
+.handover-member-tile .agent-tag {
+  font-size: 9.5px;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.handover-member.active .handover-member-tile {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+
+.handover-member .fork-kind-ico {
+  position: absolute;
+  right: -3.5px;
+  bottom: -3.5px;
+  width: 11px;
+  height: 11px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.handover-member .fork-kind-ico svg {
+  stroke-width: 2.35;
 }
 
 .handover-member.active .fork-kind-ico {
   color: var(--text);
+}
+
+.handover-member-badge > .dot {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 6px;
+  height: 6px;
+}
+
+.handover-member-badge > .dot.running {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--positive) 22%, transparent);
+}
+
+.handover-member-badge > .dot.waiting {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 24%, transparent);
+}
+
+.handover-member-badge > .dot.draft {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--muted) 22%, transparent);
+}
+
+.handover-member .fork-done-mark {
+  position: absolute;
+  top: -1.5px;
+  right: -1.5px;
+  width: 9.5px;
+  height: 9.5px;
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--positive);
+  display: grid;
+  place-items: center;
+}
+
+.handover-member .fork-done-mark svg {
+  stroke-width: 2.8;
+}
+
+.compact .handover-member-badge {
+  --badge-kind-cut: 7.4px;
+  --badge-status-cut: 5.4px;
+  width: 24px;
+  height: 24px;
+}
+
+.compact .handover-member .fork-kind-ico {
+  width: 12px;
+  height: 12px;
 }
 
 .handover-members .fork-add-row {
@@ -231,14 +341,5 @@
 }
 
 .handover-member.is-done .handover-member-name {
-  color: var(--muted);
-}
-
-.handover-member .fork-done-mark {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 12px;
   color: var(--muted);
 }

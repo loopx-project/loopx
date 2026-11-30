@@ -461,11 +461,40 @@ export function Sidebar({
     const sortedForks = [...forkItems].sort((a, b) => Number(Boolean(a.thread.doneAt)) - Number(Boolean(b.thread.doneAt)));
     const sortedTeam = [...team].sort(teamOrder);
     const askPrefix = t('sideChat.threadTitle', '');
+    const memberBadge = (
+      thread: Thread,
+      kindIcon: React.ReactNode,
+      kindLabel: string,
+      mark: ThreadMark | null,
+      done = false,
+    ) => {
+      const agent = agentById.get(thread.agent);
+      const hasStatus = done || Boolean(mark);
+      const statusLabel = mark === 'waiting' ? waitingLabel(thread) : mark ? MARK_LABELS[mark] : t('status.idle');
+      return (
+        <span className={`handover-member-badge${hasStatus ? ' has-status' : ''}`}>
+          <span className="handover-member-tile">
+            {agent?.icon
+              ? <span className="agent-mark" role="img" aria-label={agent.label} title={agent.label}><AgentMark path={agent.icon} size={compact ? 14.5 : 13.5} /></span>
+              : agents !== null ? <span className="agent-tag" title={thread.agent}>{thread.agent.slice(0, 2)}</span> : null}
+          </span>
+          {done
+            ? <span className="fork-done-mark" role="img" aria-label={t('sidebar.done')} title={t('sidebar.done')}><IconCheck size={8} /></span>
+            : mark
+              ? <span className={`dot ${mark}`} role="img" aria-label={statusLabel} title={statusLabel} />
+              : null}
+          <span className="fork-kind-ico" role="img" aria-label={kindLabel} title={kindLabel}>{kindIcon}</span>
+        </span>
+      );
+    };
+    const kindSize = compact ? 10.5 : 9.5;
     return <div className="handover-members">
       {sortedForks.map(({ thread: f }) => {
+        const agent = agentById.get(f.agent);
         const mark = threadMark(f, f.id === selectedId, hasDraft(f.id));
         const kind = f.forkKind ?? (f.agentSessionId && f.forkedFrom ? 'fork' : 'handoff');
         const kindLabel = kind === 'handoff' ? t('sidebar.kind.handoff') : kind === 'ask' ? t('sidebar.kind.ask') : t('sidebar.kind.fork');
+        const kindIcon = kind === 'handoff' ? <IconHandover size={kindSize} /> : kind === 'ask' ? <IconSideChat size={kindSize} /> : <IconFork size={kindSize} />;
         const displayTitle = kind === 'ask' && askPrefix && f.title.startsWith(askPrefix)
           ? f.title.slice(askPrefix.length) || f.title
           : f.title;
@@ -473,24 +502,18 @@ export function Sidebar({
           key={f.id}
           className={`handover-member${f.id === selectedId ? ' active' : ''}${f.doneAt ? ' is-done' : ''}`}
           aria-current={f.id === selectedId ? 'true' : undefined}
-          title={f.forkTag ? `${kindLabel} · ${f.forkTag} · ${f.title}` : `${kindLabel} · ${f.title}`}
+          title={[kindLabel, agent?.label ?? f.agent, f.forkTag, f.title].filter(Boolean).join(' · ')}
           onClick={() => onSelect(f.id)}
           onContextMenu={(e) => { e.preventDefault(); onThreadMenu(f, e.clientX, e.clientY); }}
           {...longPress(f)}
         >
-          {f.doneAt
-            ? <span className="fork-done-mark" role="img" aria-label={t('sidebar.done')} title={t('sidebar.done')}><IconCheck size={12} /></span>
-            : <span className={`dot ${mark ?? 'idle'}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(f) : mark ? MARK_LABELS[mark] : t('status.idle')} />}
-          <span className="fork-kind-ico" role="img" aria-label={kindLabel} title={kindLabel}>
-            {kind === 'handoff' ? <IconHandover size={12} /> : kind === 'ask' ? <IconSideChat size={12} /> : <IconFork size={12} />}
-          </span>
+          {memberBadge(f, kindIcon, kindLabel, mark, Boolean(f.doneAt))}
           {f.forkTag ? <span className="fork-tag-pill">{f.forkTag}</span> : null}
           {(!f.forkTag || displayTitle !== f.forkTag) ? <span className="handover-member-name">{displayTitle}</span> : <span className="handover-member-name" />}
           <time className="handover-member-time" dateTime={f.updatedAt}>{timeAgo(f.updatedAt, now)}</time>
         </button>;
       })}
       {sortedTeam.map((m) => {
-        const agent = agentById.get(m.agent);
         const mark = threadMark(m, m.id === selectedId, hasDraft(m.id));
         return <button
           key={m.id}
@@ -501,9 +524,7 @@ export function Sidebar({
           onContextMenu={(e) => { e.preventDefault(); onThreadMenu(m, e.clientX, e.clientY); }}
           {...longPress(m)}
         >
-          <span className={`dot ${mark ?? 'idle'}`} role="img" aria-label={mark === 'waiting' ? waitingLabel(m) : mark ? MARK_LABELS[mark] : t('status.idle')} />
-          <span className="fork-kind-ico" role="img" aria-label={t('sidebar.kind.team')} title={t('sidebar.kind.team')}><IconAgents size={12} /></span>
-          {agent?.icon ? <span className="agent-mark" role="img" aria-label={agent.label}><AgentMark path={agent.icon} size={compact ? 14 : 13} /></span> : null}
+          {memberBadge(m, <IconAgents size={kindSize} />, t('sidebar.kind.team'), mark)}
           <span className="handover-member-name team-member-text">{deliveredPreview(m.coordination?.doing ?? '') || m.title}</span>
           <time className="handover-member-time" dateTime={m.updatedAt}>{timeAgo(m.updatedAt, now)}</time>
         </button>;

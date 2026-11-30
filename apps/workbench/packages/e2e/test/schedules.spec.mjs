@@ -56,7 +56,7 @@ test('schedules: the page creates a task, runs it now, and the run shows up as a
   await page.getByRole('menuitem', { name: '立即运行' }).click();
 
   // The run lands as a thread, named for the task and its day, marked as started by a schedule.
-  const row = page.locator('.thread-row', { hasText: /构建巡检 · \d{4}-\d{2}-\d{2}/ });
+  const row = page.locator('.thread-row', { hasText: /\d{2}-\d{2} 构建巡检/ });
   await row.waitFor({ timeout: 15_000 });
   await row.click();
   await page.locator('.term-chip', { hasText: '定时' }).waitFor();

@@ -86,7 +86,8 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
   await page.locator('.markdown').filter({ hasText: '子话题讨论' }).last().waitFor({ timeout: 10_000 });
   assert.equal(await page.locator('.row.user').count(), 1, 'no root turns replayed');
   assert.equal(await page.locator('.row.user').filter({ hasText: '<loochat-fork-anchor>' }).count(), 0);
-  await page.locator('.sidebar-inner .handover-member .fork-kind-ico[aria-label="接力继续"]').first().waitFor({ timeout: 10_000 });
+  await page.locator('.sidebar-inner .handover-member .handover-member-badge .fork-kind-ico[aria-label="接力继续"]').first().waitFor({ timeout: 10_000 });
+  await page.locator('.sidebar-inner .handover-member', { hasText: '子话题讨论' }).locator('.handover-member-badge .agent-mark').first().waitFor({ timeout: 5_000 });
 
   // Reopen from root via topbar ... -> 接力继续, switch Agent to agy, and click "接力继续".
   await page.locator('.sidebar-inner').getByText('主线重构').first().click();
@@ -100,6 +101,7 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
 
   // Continues immediately on the switched agent (agy) with 0-token anchor + paired loochat history.
   await page.locator('.topbar-title', { hasText: '主线重构（继续）' }).waitFor({ timeout: 10_000 });
+  await page.locator('.sidebar-inner .handover-member', { hasText: '主线重构（继续）' }).locator('.handover-member-badge .agent-mark[aria-label*="Antigravity"]').first().waitFor({ timeout: 5_000 });
   await page.locator('.markdown').filter({ hasText: 'echo:接着上面的事情继续做' }).last().waitFor({ timeout: 10_000 });
   assert.equal(await page.locator('.row.user').filter({ hasText: '<loochat-fork-anchor>' }).count(), 0);
 
@@ -171,7 +173,8 @@ test('reply-footer fork icon does Codex 1-click native fork and nests under pare
   const topicToggle = page.locator('.sidebar-inner .handover-group', { hasText: '两轮对话' }).locator('.handover-toggle').first();
   await topicToggle.locator('.stack-line .stack-chip').first().waitFor({ timeout: 5_000 });
   assert.equal(await topicToggle.getByText(/并行/).count(), 0, 'drawer toggle uses Coding Agent icon stack instead of text label');
-  await page.locator('.sidebar-inner .handover-member .fork-kind-ico[aria-label="原生分叉"]').first().waitFor({ timeout: 5_000 });
+  await page.locator('.sidebar-inner .handover-member .handover-member-badge .fork-kind-ico[aria-label="原生分叉"]').first().waitFor({ timeout: 5_000 });
+  await page.locator('.sidebar-inner .handover-member', { hasText: '两轮对话（分叉）' }).locator('.handover-member-badge .agent-mark').first().waitFor({ timeout: 5_000 });
 
   const shotDir = process.env.LOOCHAT_FORK_SHOTS;
   if (shotDir) {

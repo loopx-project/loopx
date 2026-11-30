@@ -1636,7 +1636,7 @@ export const en: Messages = {
   'todos.summarizing': 'Summarizing…',
   'todos.summaryRange': (days: number) => (days === 1 ? 'Today' : `Last ${days} days`),
   'todos.summaryRangeLabel': 'Summary range',
-  'todos.summaryHeading': (month: number, day: number) => `Today's TODO ${month}/${day}`,
+  'todos.summaryHeading': (month: number, day: number) => `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')} Today's TODO`,
   'todos.summaryTitle': (days: number) => (days === 1 ? 'Summary of today' : `Summary of the last ${days} days`),
   'todos.summaryHint': 'Your personal agent groups recent threads into a few items in the plan, each linked to its threads',
   'todos.done': (n: number) => `Done ${n}`,

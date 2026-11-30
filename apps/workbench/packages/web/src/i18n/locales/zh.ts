@@ -1636,7 +1636,7 @@ export const zh = {
   'todos.summarizing': '正在总结…',
   'todos.summaryRange': (days: number) => (days === 1 ? '今天' : `近 ${days} 天`),
   'todos.summaryRangeLabel': '总结范围',
-  'todos.summaryHeading': (month: number, day: number) => `今日 TODO ${month}-${day}`,
+  'todos.summaryHeading': (month: number, day: number) => `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')} 今日 TODO`,
   'todos.summaryTitle': (days: number) => (days === 1 ? '总结今天' : `总结近 ${days} 天`),
   'todos.summaryHint': '私人 agent 把这段时间的会话归成几件事，写进计划并关联会话',
   'todos.done': (n: number) => `已完成 ${n}`,

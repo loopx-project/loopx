@@ -93,8 +93,9 @@ export class SummaryService {
     const current = this.status();
     if (current.running && current.threadId) return this.manager.threadView(current.threadId);
     const text = (value: unknown, fallback: string) => typeof value === 'string' && value.trim() && [...value].length <= 100 ? value.trim() : fallback;
-    const now = new Date(), date = `${now.getMonth() + 1}-${now.getDate()}`;
-    const heading = text(input.heading, `今日 TODO ${date}`), title = text(input.title, heading);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const now = new Date(), date = `${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const heading = text(input.heading, `${date} 今日 TODO`), title = text(input.title, heading);
     const settings = await this.personal.resolvedSettings(), adapter = settings.agent ? this.adapters.get(settings.agent) : undefined;
     if (!settings.directory || !adapter) throw new HttpError(409, 'personal agent is not configured');
     const thread = await this.manager.createThread({ agent: settings.agent!, cwd: settings.directory, title,
