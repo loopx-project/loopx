@@ -1227,11 +1227,16 @@ repairs remain fail-closed and are not hidden by this wait path.
 
 An ordinary blocked advancement Todo without a qualified resume condition
 holds its own execution. It does not satisfy an ongoing Vision's acceptance
-gap when the recorded policy is `repeat_until_closed` or unspecified. With no
-selectable work and no covering exact wait or declared blocker, the existing
-scoped Vision-gap replan lets the Agent review the actual blocker and find
-independent work. An explicit `as_needed` Vision can still wait on its blocked
-frontier. Background monitors keep their clocks and no-spend policy.
+gap when the recorded policy is `repeat_until_closed` or unspecified. Likewise,
+`pr_merged` conditions and `todo_done` successors pointing at an unclaimed or
+same-agent `blocked` advancement Todo hold only those specific items rather
+than entering `blocked_successor_items` or covering `vision_acceptance_gap`,
+preventing an active Goal lane from spinning idly on open PRs or self-owned
+blocked prerequisites. With no selectable work and no covering exact wait or
+declared blocker, the existing scoped Vision-gap replan lets the Agent review
+the actual blocker and find independent work. An explicit `as_needed` Vision
+can still wait on its blocked frontier. Background monitors keep their clocks
+and no-spend policy.
 
 For a single exact scheduled successor, the interaction contract allows a
 quiet no-op while the canonical `resume_at` condition has positive runtime-clock

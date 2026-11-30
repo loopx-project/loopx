@@ -30,7 +30,7 @@ export function pendingAutomaticResumeCondition(todo: JsonObject, agentId: strin
       !(todo.claimed_by == null || todo.claimed_by === "" || todo.claimed_by === agentId) ||
       !condition || !["resume_at", "todo_done", "monitor_changed"].includes(String(condition.kind))) return null;
   try {
-    return resumeConditionHasKnownPendingTarget(condition, todo) &&
+    return resumeConditionHasKnownPendingTarget(condition, todo, agentId) &&
       (condition.kind !== "monitor_changed" || hasScheduledMonitorSource(condition)) ? condition : null;
   } catch {
     return null;
