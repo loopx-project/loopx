@@ -194,7 +194,8 @@ def test_turn_arm_pauses_and_resumes_frozen_task_postcondition_failed_pending_tu
     rc_2, second = tick()
     assert rc_2 == 0
     assert second["ok"] is False
-    assert second["budget_exhausted"] is True
+    assert not second.get("budget_exhausted")
+    assert not second.get("timed_out")
     assert second["frozen_postcondition_paused"] is True
     assert second["turn_execution"]["effects"]["host_invoked"] is False
     assert second["turn_execution"]["validation_stage"] == "task_postcondition"

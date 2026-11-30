@@ -977,7 +977,6 @@ def run_once(env: dict[str, str]) -> dict:
                             )
                             atomic_write_private_json(pending_path, pending)
                             receipt["frozen_postcondition_paused"] = True
-                            receipt["budget_exhausted"] = True
                     elif frozen_writeback_failed:
                         pending_path.unlink(missing_ok=True)
                         receipt["pending_turn_retired_reason"] = "frozen_writeback_failed"
@@ -1052,7 +1051,8 @@ def main() -> int:
     print(json.dumps(receipt))
     if receipt.get("native_goal_outcome") == "cancelled":
         return 130
-    if receipt.get("budget_exhausted") and receipt["mode"] in {"heartbeat", "turn"}:
+    if ((receipt.get("budget_exhausted") or receipt.get("frozen_postcondition_paused"))
+            and receipt["mode"] in {"heartbeat", "turn"}):
         from benchmark.runtime.scheduler import BUDGET_EXHAUSTED_EXIT_CODE
 
         return BUDGET_EXHAUSTED_EXIT_CODE

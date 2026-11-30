@@ -439,12 +439,20 @@ def _frozen_postcondition_harness(
     return fixture_mod, runtime, workspace_marker, tick
 
 
+@pytest.mark.parametrize("with_phase_deadline", [False, True], ids=["no_deadline", "with_600s_deadline"])
 def test_turn_frozen_task_postcondition_pauses_without_spin_and_commits_on_repair(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_phase_deadline: bool,
 ):
     # (a) & (c): unchanged bad artifact pauses cleanly on 2nd failure (exit 75 -> scheduler 0)
-    # while preserving pending resume_turn_key; repairing after 2nd failure commits the original
+    # while preserving pending resume_turn_key and WITHOUT setting budget_exhausted even when
+    # >500s remain in LOOPX_PHASE_DEADLINE_EPOCH; repairing after 2nd failure commits the original
     # Turn on 3rd wake with host_invoked=False.
+    import time as _time
+
+    if with_phase_deadline:
+        monkeypatch.setenv("LOOPX_PHASE_DEADLINE_EPOCH", str(_time.time() + 600.0))
+    else:
+        monkeypatch.delenv("LOOPX_PHASE_DEADLINE_EPOCH", raising=False)
     fixture_mod, runtime, workspace_marker, tick = _frozen_postcondition_harness(
         tmp_path / "pause-then-repair", monkeypatch,
     )
@@ -464,8 +472,9 @@ def test_turn_frozen_task_postcondition_pauses_without_spin_and_commits_on_repai
     assert "status=wake_requested_stop wake_rc=75" in out_2
     assert second["ok"] is False, second
     assert second["return_code"] == 1
-    assert second["budget_exhausted"] is True
     assert second["frozen_postcondition_paused"] is True
+    assert not second.get("budget_exhausted")
+    assert not second.get("timed_out")
     assert second["turn_execution"]["effects"]["host_invoked"] is False
     assert second["turn_execution"]["validation_stage"] == "task_postcondition"
     assert second["turn_execution"]["validation"]["status"] == "failed"
