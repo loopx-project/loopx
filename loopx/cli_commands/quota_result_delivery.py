@@ -399,6 +399,7 @@ def _publish_quota_result(
         getattr(args, "codex_context_dir", None)
         or getattr(args, "codex_context_root", None)
     )
+    captured_file_host = activation.get("captured_file_host")
     scheduler_context = context.scheduler_context if context is not None else None
     if (capture_directory is not None and args.quota_command == "should-run"
             and isinstance(payload.get("interaction_contract"), Mapping)):
@@ -511,6 +512,7 @@ def _publish_quota_result(
     decision_identity = ("", "")
     if (
         delivery_request is not None
+        or captured_file_host is not None
         or getattr(args, "codex_context_dir", None)
         or getattr(args, "codex_context_root", None)
     ):
@@ -563,6 +565,7 @@ def _publish_quota_result(
         and args.quota_command == "should-run"
         and activation["progressive_enabled"]
         and not native_context
+        and captured_file_host is None
         and delivery_request is None
     ):
         payload = progressive_context_or_current(
@@ -579,7 +582,7 @@ def _publish_quota_result(
         and args.format == "json"
         and succeeded
         and capture_directory
-        and native_context
+        and (native_context or captured_file_host is not None)
     ):
         assert captured_digest is not None  # Native publication requires the captured original.
         try:
@@ -591,6 +594,7 @@ def _publish_quota_result(
                 decision_identity=decision_identity,
                 progressive_enabled=activation["progressive_enabled"],
                 reader_argv=reader_argv,
+                captured_file_host=captured_file_host,
             )
         except (OSError, ValueError) as exc:
             raise QuotaDecisionTransportError(
