@@ -36,13 +36,10 @@ from .spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
 HEARTBEAT_RECEIPT_SCHEMA_VERSION = "heartbeat_quota_receipt_v0"
 
 
-def _agent_heartbeat_receipt_events(
-    events: list[dict[str, object]],
-    *,
+def _expected_goal_ref(
     goal_id: str,
-    agent_id: str,
     goal_ref: Mapping[str, object] | None,
-) -> list[dict[str, object]]:
+) -> dict[str, str] | None:
     from ..goals.source_session_registry_state import exact_goal_ref
 
     expected_goal_ref = (
@@ -55,17 +52,35 @@ def _agent_heartbeat_receipt_events(
     )
     if expected_goal_ref is not None and expected_goal_ref["goal_id"] != goal_id:
         raise ValueError("heartbeat receipt GoalRef does not match goal_id")
+    return expected_goal_ref
+
+
+def _event_matches_goal_ref(
+    event: Mapping[str, object],
+    expected_goal_ref: Mapping[str, str] | None,
+) -> bool:
+    return (
+        event.get("goal_ref") == expected_goal_ref
+        if expected_goal_ref is not None
+        else "goal_ref" not in event
+    )
+
+
+def _agent_heartbeat_receipt_events(
+    events: list[dict[str, object]],
+    *,
+    goal_id: str,
+    agent_id: str,
+    goal_ref: Mapping[str, object] | None,
+) -> list[dict[str, object]]:
+    expected_goal_ref = _expected_goal_ref(goal_id, goal_ref)
     return [
         event
         for event in events
         if event.get("event_kind") == "quota_should_run"
         and str(event.get("goal_id") or "") == goal_id
         and str(event.get("agent_id") or "") == agent_id
-        and (
-            event.get("goal_ref") == expected_goal_ref
-            if expected_goal_ref is not None
-            else "goal_ref" not in event
-        )
+        and _event_matches_goal_ref(event, expected_goal_ref)
     ]
 
 
@@ -771,7 +786,7 @@ def requalify_bound_heartbeat_receipt(
     with ExitStack() as locks:
         locks.enter_context(exclusive_cross_runtime_file_lock(log_path, operation="requalify_heartbeat_work"))
         events = load_rollout_events(log_path)
-        original, _ = _effective_heartbeat_receipt(_heartbeat_receipt_events(
+        original, observed_binding = _effective_heartbeat_receipt(_heartbeat_receipt_events(
             events, goal_id=goal_id, agent_id=agent_id,
             turn_instance_id=turn_instance_id, goal_ref=goal_ref,
         ))
@@ -793,25 +808,23 @@ def requalify_bound_heartbeat_receipt(
         if (
             not changed_open_generation
             and todo_id
+            and observed_binding is not None
             and original_details.get("prepared_lease_key_sha256")
             and not details.get("prepared_lease_key_sha256")
         ):
-            turn_events = [
-                event for event in events
+            expected_ref = _expected_goal_ref(goal_id, goal_ref)
+            expected_effect_id = observed_binding[2]
+            turn_kinds = {
+                event.get("event_kind")
+                for event in events
                 if str(event.get("goal_id") or "") == goal_id
                 and str(event.get("agent_id") or "") == agent_id
                 and str(event.get("run_id") or "") == turn_instance_id
-            ]
-            has_completion = any(
-                event.get("event_kind") == "todo_complete"
-                and str(event.get("todo_id") or "") == todo_id
-                for event in turn_events
-            )
-            has_accounting = any(
-                event.get("event_kind") in {"refresh_state", "quota_spend", "todo_supersede"}
-                for event in turn_events
-            )
-            if has_completion and not has_accounting:
+                and _event_matches_goal_ref(event, expected_ref)
+                and isinstance(event.get("details"), Mapping)
+                and str(event["details"].get("settlement_effect_id") or "").strip() == expected_effect_id
+            }
+            if "todo_complete" in turn_kinds and not (turn_kinds & {"refresh_state", "quota_spend", "todo_supersede"}):
                 from ..coordination.local_authority import local_authority_is_promoted
 
                 completed_takeover_candidate = local_authority_is_promoted(

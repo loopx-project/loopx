@@ -307,6 +307,85 @@ export function isHeartbeatLeaseReadiness(event: JsonObject): boolean {
   return heartbeatReceiptDetails(event).settlement_receipt_revision === "lease_readiness";
 }
 
+const takeoverClock = (value: unknown): bigint | null =>
+  typeof value === "string" ? parseTodoTimestampMicros(value, true) : null;
+
+interface VerifiedTakeover {
+  readonly old: JsonObject;
+  readonly previous: HeartbeatPreparedLease;
+  readonly source: JsonObject;
+  readonly basis: JsonObject;
+  readonly todo: JsonObject;
+  readonly lease: JsonObject;
+  readonly prepared: HeartbeatPreparedLease;
+  readonly at: bigint;
+  readonly updated: bigint;
+  readonly expires: bigint;
+}
+
+function verifyTakeoverCommon(
+  original: JsonObject,
+  current: JsonObject,
+  identity: SettlementIdentity,
+  previous: HeartbeatPreparedLease | null,
+  reject: () => never,
+): VerifiedTakeover {
+  const source = jsonObject(current.lease_takeover_source);
+  const basis = jsonObject(source?.takeover_basis), todo = jsonObject(basis?.todo);
+  const leases = source?.leases;
+  const lease = Array.isArray(leases) && leases.length === 1 ? jsonObject(leases[0]) : null;
+  const old = heartbeatReceiptDetails(original);
+  if (!source || !basis || !todo || !lease || previous === null || previous.prepared_lease_epoch === undefined ||
+      typeof original.event_id !== "string" || !original.event_id ||
+      source.goal_id !== identity.goal_id || source.todo_id !== identity.todo_id ||
+      source.handoff_mode !== "hard_lease" || !["file_v0", "sqlite_v0"].includes(String(source.source_authority)) ||
+      source.decision_read_from_provider !== true || source.legacy_fallback_used !== false ||
+      typeof source.provider_revision !== "string" || !source.provider_revision ||
+      typeof basis.acceptance_sha256 !== "string" || !BARE_SHA256_PATTERN.test(basis.acceptance_sha256) ||
+      todo.todo_id !== identity.todo_id || todo.role !== "agent" || todo.task_class !== "advancement_task" ||
+      (Array.isArray(todo.excluded_agents) && todo.excluded_agents.includes(identity.agent_id)) ||
+      lease.todo_id !== identity.todo_id || lease.owner !== identity.agent_id ||
+      leaseRepositoryRejection(todo, lease) !== null ||
+      typeof lease.idempotency_key !== "string" || !lease.idempotency_key ||
+      typeof lease.version !== "number" || !Number.isSafeInteger(lease.version) ||
+      lease.version <= previous.prepared_lease_version ||
+      typeof lease.lease_epoch !== "number" || !Number.isSafeInteger(lease.lease_epoch) ||
+      lease.lease_epoch <= previous.prepared_lease_epoch ||
+      heartbeatPreparedWorkAdmission(original, identity) === null ||
+      normalizeHeartbeatReplanObligationId(old.semantic_replan_obligation_id) !== null ||
+      normalizeHeartbeatReplanObligationId(current.semantic_replan_obligation_id) !== null) return reject();
+  const keySha = createHash("sha256").update(lease.idempotency_key).digest("hex");
+  const at = takeoverClock(source.observed_at), admitted = takeoverClock(original.recorded_at),
+    acquired = takeoverClock(lease.acquired_at), updated = takeoverClock(lease.updated_at),
+    expires = takeoverClock(lease.expires_at);
+  if (keySha === previous.prepared_lease_key_sha256 ||
+      at === null || admitted === null || acquired === null || updated === null || expires === null ||
+      admitted > acquired || acquired > updated || updated > at) return reject();
+  return {
+    old, previous, source, basis, todo, lease, at, updated, expires,
+    prepared: {prepared_lease_key_sha256: keySha, prepared_lease_version: lease.version, prepared_lease_epoch: lease.lease_epoch},
+  };
+}
+
+function takeoverReceipt(
+  verified: VerifiedTakeover,
+  original: JsonObject,
+  identity: SettlementIdentity,
+  revision: "lease_takeover" | "completed_lease_takeover",
+  extra: JsonObject = {},
+): JsonObject {
+  return {append: true, details: {...verified.old, ...verified.prepared, settlement_receipt_revision: revision,
+    takeover_original_event_id: original.event_id,
+    takeover_original_key_sha256: verified.previous.prepared_lease_key_sha256,
+    takeover_original_version: verified.previous.prepared_lease_version,
+    takeover_original_epoch: verified.previous.prepared_lease_epoch,
+    takeover_owner: identity.agent_id, takeover_observed_at: verified.source.observed_at,
+    ...extra,
+    takeover_expires_at: verified.lease.expires_at, takeover_provider_revision: verified.source.provider_revision,
+    takeover_todo_sha256: canonicalAuthoritySha256(verified.todo),
+    takeover_acceptance_sha256: verified.basis.acceptance_sha256}};
+}
+
 /** A fresh guard and fenced canonical snapshot qualify a new writer, not old
  * test results. The original admission stays reachable through receipt lineage. */
 function heartbeatLeaseTakeover(original: JsonObject, current: JsonObject,
@@ -314,47 +393,13 @@ function heartbeatLeaseTakeover(original: JsonObject, current: JsonObject,
   prepared: HeartbeatPreparedLease | null): JsonObject {
   const reject = (): never => {throw receiptIdentityConflict(
     "work requalification must preserve this Turn's original task lease generation unless a fenced current holder qualifies takeover");};
-  const source = jsonObject(current.lease_takeover_source);
-  const basis = jsonObject(source?.takeover_basis), todo = jsonObject(basis?.todo);
-  const leases = source?.leases;
-  const lease = Array.isArray(leases) && leases.length === 1 ? jsonObject(leases[0]) : null;
-  const old = heartbeatReceiptDetails(original);
-  if (!source || !basis || !todo || !lease || !prepared ||
-      typeof original.event_id !== "string" || !original.event_id ||
-      previous.prepared_lease_epoch === undefined || prepared.prepared_lease_epoch === undefined ||
-      source.goal_id !== identity.goal_id || source.todo_id !== identity.todo_id ||
-      source.handoff_mode !== "hard_lease" || !["file_v0", "sqlite_v0"].includes(String(source.source_authority)) ||
-      source.decision_read_from_provider !== true || source.legacy_fallback_used !== false ||
-      typeof source.provider_revision !== "string" || !source.provider_revision ||
-      typeof basis.acceptance_sha256 !== "string" || !BARE_SHA256_PATTERN.test(basis.acceptance_sha256) ||
-      todo.todo_id !== identity.todo_id || todo.role !== "agent" || todo.task_class !== "advancement_task" ||
+  const verified = verifyTakeoverCommon(original, current, identity, previous, reject);
+  const {todo, lease, at, expires} = verified;
+  if (!prepared || prepared.prepared_lease_epoch === undefined ||
       todo.status !== "open" || todo.done === true || todo.archive_state !== "active" ||
-      todo.claimed_by !== identity.agent_id ||
-      (Array.isArray(todo.excluded_agents) && todo.excluded_agents.includes(identity.agent_id)) ||
-      lease.todo_id !== identity.todo_id || lease.owner !== identity.agent_id || lease.status !== "active" ||
-      leaseRepositoryRejection(todo, lease) !== null ||
-      typeof lease.idempotency_key !== "string" || !lease.idempotency_key ||
-      lease.version !== prepared.prepared_lease_version || lease.lease_epoch !== prepared.prepared_lease_epoch ||
-      prepared.prepared_lease_version <= previous.prepared_lease_version ||
-      prepared.prepared_lease_epoch <= previous.prepared_lease_epoch ||
-      prepared.prepared_lease_key_sha256 === previous.prepared_lease_key_sha256 ||
-      createHash("sha256").update(lease.idempotency_key).digest("hex") !== prepared.prepared_lease_key_sha256 ||
-      heartbeatPreparedWorkAdmission(original, identity) === null ||
-      normalizeHeartbeatReplanObligationId(old.semantic_replan_obligation_id) !== null ||
-      normalizeHeartbeatReplanObligationId(current.semantic_replan_obligation_id) !== null) return reject();
-  const clock = (value: unknown): bigint | null => typeof value === "string" ? parseTodoTimestampMicros(value, true) : null;
-  const at = clock(source.observed_at), admitted = clock(original.recorded_at),
-    acquired = clock(lease.acquired_at), updated = clock(lease.updated_at), expires = clock(lease.expires_at);
-  if (at === null || admitted === null || acquired === null || updated === null || expires === null ||
-      admitted > acquired || acquired > updated || updated > at || expires <= at) return reject();
-  return {append: true, details: {...old, ...prepared, settlement_receipt_revision: "lease_takeover",
-    takeover_original_event_id: original.event_id,
-    takeover_original_key_sha256: previous.prepared_lease_key_sha256,
-    takeover_original_version: previous.prepared_lease_version,
-    takeover_original_epoch: previous.prepared_lease_epoch,
-    takeover_owner: identity.agent_id, takeover_observed_at: source.observed_at,
-    takeover_expires_at: lease.expires_at, takeover_provider_revision: source.provider_revision,
-    takeover_todo_sha256: canonicalAuthoritySha256(todo), takeover_acceptance_sha256: basis.acceptance_sha256}};
+      todo.claimed_by !== identity.agent_id || lease.status !== "active" ||
+      !isDeepStrictEqual(verified.prepared, prepared) || expires <= at) return reject();
+  return takeoverReceipt(verified, original, identity, "lease_takeover");
 }
 
 /** Bind a completed Todo's retired completing generation under the maintenance fence
@@ -367,8 +412,6 @@ function heartbeatCompletedLeaseTakeover(original: JsonObject, current: JsonObje
   const source = jsonObject(current.lease_takeover_source);
   if (!source || source.handoff_mode === "soft_claim") return replay;
   const previous = heartbeatPreparedWorkAdmission(original, identity);
-  const old = heartbeatReceiptDetails(original);
-  const basis = jsonObject(source.takeover_basis), todo = jsonObject(basis?.todo);
   const leases = source.leases;
   const lease = Array.isArray(leases) && leases.length === 1 ? jsonObject(leases[0]) : null;
   if (previous !== null && previous.prepared_lease_epoch !== undefined && lease !== null &&
@@ -380,62 +423,22 @@ function heartbeatCompletedLeaseTakeover(original: JsonObject, current: JsonObje
       createHash("sha256").update(lease.idempotency_key).digest("hex") === previous.prepared_lease_key_sha256) {
     return replay;
   }
-  if (!basis || !todo || !lease || previous === null || previous.prepared_lease_epoch === undefined ||
-      typeof original.event_id !== "string" || !original.event_id ||
-      typeof completionEvent.event_id !== "string" || !completionEvent.event_id ||
+  const verified = verifyTakeoverCommon(original, current, identity, previous, reject);
+  const {todo, updated, expires} = verified;
+  if (typeof completionEvent.event_id !== "string" || !completionEvent.event_id ||
       completionEvent.event_kind !== "todo_complete" ||
       completionEvent.goal_id !== identity.goal_id || completionEvent.agent_id !== identity.agent_id ||
       completionEvent.todo_id !== identity.todo_id || completionEvent.run_id !== identity.turn_instance_id ||
       !effectIdsMatch(optionalHeartbeatString(heartbeatReceiptDetails(completionEvent).settlement_effect_id), identity.effect_id) ||
-      source.goal_id !== identity.goal_id || source.todo_id !== identity.todo_id ||
-      source.handoff_mode !== "hard_lease" || !["file_v0", "sqlite_v0"].includes(String(source.source_authority)) ||
-      source.decision_read_from_provider !== true || source.legacy_fallback_used !== false ||
-      typeof source.provider_revision !== "string" || !source.provider_revision ||
-      typeof basis.acceptance_sha256 !== "string" || !BARE_SHA256_PATTERN.test(basis.acceptance_sha256) ||
-      todo.todo_id !== identity.todo_id || todo.role !== "agent" || todo.task_class !== "advancement_task" ||
       todo.status !== "done" || todo.done !== true ||
       (todo.archive_state !== "active" && todo.archive_state !== "archive") ||
       (todo.claimed_by != null && todo.claimed_by !== identity.agent_id) ||
-      (Array.isArray(todo.excluded_agents) && todo.excluded_agents.includes(identity.agent_id)) ||
       todo.completion_turn_key !== identity.effect_id ||
-      lease.todo_id !== identity.todo_id || lease.owner !== identity.agent_id || lease.status !== "released" ||
-      leaseRepositoryRejection(todo, lease) !== null ||
-      typeof lease.idempotency_key !== "string" || !lease.idempotency_key ||
-      typeof lease.version !== "number" || !Number.isSafeInteger(lease.version) ||
-      lease.version <= previous.prepared_lease_version ||
-      typeof lease.lease_epoch !== "number" || !Number.isSafeInteger(lease.lease_epoch) ||
-      lease.lease_epoch <= previous.prepared_lease_epoch ||
-      normalizeHeartbeatReplanObligationId(old.semantic_replan_obligation_id) !== null ||
-      normalizeHeartbeatReplanObligationId(current.semantic_replan_obligation_id) !== null) return reject();
-  const keySha = createHash("sha256").update(lease.idempotency_key).digest("hex");
-  if (keySha === previous.prepared_lease_key_sha256) return reject();
-  // Terminal completion releases the lease by updating `updated_at` without
-  // writing a separate `released_at` field; explicit lease releases write both.
-  const retiredAtRaw = lease.released_at === undefined ? lease.updated_at : lease.released_at;
-  const clock = (value: unknown): bigint | null => typeof value === "string" ? parseTodoTimestampMicros(value, true) : null;
-  const at = clock(source.observed_at), admitted = clock(original.recorded_at),
-    acquired = clock(lease.acquired_at), updated = clock(lease.updated_at),
-    released = clock(retiredAtRaw), expires = clock(lease.expires_at);
-  if (at === null || admitted === null || acquired === null || updated === null ||
-      released === null || expires === null ||
-      admitted > acquired || acquired > updated || released > updated || updated > at || released > expires) {
-    return reject();
-  }
-  const prepared: HeartbeatPreparedLease = {
-    prepared_lease_key_sha256: keySha,
-    prepared_lease_version: lease.version,
-    prepared_lease_epoch: lease.lease_epoch,
-  };
-  return {append: true, details: {...old, ...prepared, settlement_receipt_revision: "completed_lease_takeover",
-    takeover_original_event_id: original.event_id,
-    takeover_original_key_sha256: previous.prepared_lease_key_sha256,
-    takeover_original_version: previous.prepared_lease_version,
-    takeover_original_epoch: previous.prepared_lease_epoch,
-    takeover_owner: identity.agent_id, takeover_observed_at: source.observed_at,
-    takeover_released_at: retiredAtRaw as string, takeover_expires_at: lease.expires_at,
-    takeover_provider_revision: source.provider_revision,
-    takeover_todo_sha256: canonicalAuthoritySha256(todo), takeover_acceptance_sha256: basis.acceptance_sha256,
-    takeover_completion_event_id: completionEvent.event_id}};
+      verified.lease.status !== "released" || updated > expires) return reject();
+  return takeoverReceipt(verified, original, identity, "completed_lease_takeover", {
+    takeover_released_at: verified.lease.updated_at,
+    takeover_completion_event_id: completionEvent.event_id,
+  });
 }
 
 /** Reject broken or rewritten takeover lineage during cold settlement reads. */
@@ -454,9 +457,8 @@ export function validateHeartbeatTakeoverParent(event: JsonObject, parent: JsonO
     takeover_expires_at: details.takeover_expires_at, takeover_provider_revision: details.takeover_provider_revision,
     takeover_todo_sha256: details.takeover_todo_sha256, takeover_acceptance_sha256: details.takeover_acceptance_sha256,
     ...(completed ? {takeover_completion_event_id: details.takeover_completion_event_id} : {})};
-  const time = (value: unknown): bigint | null => typeof value === "string" ? parseTodoTimestampMicros(value, true) : null;
-  const at = time(details.takeover_observed_at), expires = time(details.takeover_expires_at),
-    released = completed ? time(details.takeover_released_at) : null, recorded = time(event.recorded_at);
+  const at = takeoverClock(details.takeover_observed_at), expires = takeoverClock(details.takeover_expires_at),
+    released = completed ? takeoverClock(details.takeover_released_at) : null, recorded = takeoverClock(event.recorded_at);
   const validClock = completed
     ? at !== null && released !== null && expires !== null && recorded !== null &&
       released <= expires && released <= at && recorded >= at

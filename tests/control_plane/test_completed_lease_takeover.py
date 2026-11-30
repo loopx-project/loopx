@@ -10,9 +10,46 @@ from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
     guard_first_writeback_execution,
 )
+from loopx.rollout_event_log import (
+    append_rollout_event,
+    build_rollout_event,
+    rollout_event_log_path,
+)
 from tests.control_plane.test_execution_loss_closeout_cli import (
     OWNER, TURN, _fixture, _guard_args, _readback, _receipt_lines, _spend_run_count,
 )
+
+
+def _write_vision_patch(tmp_path, name: str, *, summary: str, reality: str, evidence: str):
+    vision = tmp_path / name
+    vision.write_text(json.dumps({
+        "schema_version": "goal_vision_replan_contract_v0",
+        "state": "vision_patch_proposed",
+        "vision_patch": {"acceptance_summary": summary},
+        "path_delta": {
+            "outcome": "continue",
+            "prior_assumption": "Original lease expired mid-Turn.",
+            "observed_reality": reality,
+            "retained": ["Original task"],
+            "evidence_refs": [evidence],
+        },
+    }))
+    return vision
+
+
+def _writeback_args_from_plan(decision: dict[str, object], vision_path) -> tuple[dict[str, object], list[str]]:
+    plan = decision["interaction_contract"]["cli_channel"]["settlement_plan"]
+    writeback = next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
+    tokens = shlex.split(writeback["semantic_closeout_command_template"])
+    replacements = {
+        "<validated_progress>": "revalidated_result",
+        "<scale>": "implementation",
+        "<outcome>": "outcome_progress",
+        "<file>": str(vision_path),
+    }
+    args = [replacements.get(token, token) for token in tokens[tokens.index("refresh-state"):]]
+    args += ["--no-global-sync", "--suppress-external-sinks"]
+    return plan, args
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -33,14 +70,13 @@ def test_completed_todo_under_reclaimed_lease_requires_guard_takeover_then_settl
     assert code == 0 and completed["ok"], completed
     assert (context["project"] / "completion-validator-ran").read_text() == "ran"
 
-    vision = tmp_path / "vision.json"
-    vision.write_text(json.dumps({
-        "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
-        "vision_patch": {"acceptance_summary": "Settle completed work after fenced retired-lease takeover."},
-        "path_delta": {"outcome": "continue", "prior_assumption": "Original lease expired mid-Turn.",
-                       "observed_reality": "Completion committed under the owner's reclaimed lease.",
-                       "retained": ["Original task"], "evidence_refs": ["evidence:completed-before-takeover"]},
-    }))
+    vision = _write_vision_patch(
+        tmp_path,
+        "vision.json",
+        summary="Settle completed work after fenced retired-lease takeover.",
+        reality="Completion committed under the owner's reclaimed lease.",
+        evidence="evidence:completed-before-takeover",
+    )
     direct_refresh = [
         "refresh-state", "--goal-id", context["goal_id"], "--agent-id", OWNER,
         "--todo-id", context["todo"], "--turn-instance-id", TURN,
@@ -101,19 +137,127 @@ def test_completed_todo_under_reclaimed_lease_requires_guard_takeover_then_settl
         ):
             pass
 
-    plan = decision["interaction_contract"]["cli_channel"]["settlement_plan"]
-    writeback = next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
-    tokens = shlex.split(writeback["semantic_closeout_command_template"])
-    replacements = {"<validated_progress>": "revalidated_result", "<scale>": "implementation",
-                    "<outcome>": "outcome_progress", "<file>": str(vision)}
-    args = [replacements.get(token, token) for token in tokens[tokens.index("refresh-state"):]]
-    args += ["--no-global-sync", "--suppress-external-sinks"]
-
+    plan, args = _writeback_args_from_plan(decision, vision)
     # The guard-returned writeback command settles the original Turn once.
     code, result = cli(*args)
     assert code == 0 and result["settlement_progress"]["state"] == "settled", result
     assert result["settlement_identity"] == plan["identity"]
     assert result["settlement_identity"]["turn_instance_id"] == TURN
+    assert _spend_run_count(context["runtime"]) == 1
+
+    code, replay = cli(*args)
+    assert code == 0 and replay["idempotent_replay"], replay
+    assert _spend_run_count(context["runtime"]) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_completed_lease_takeover_ignores_foreign_goal_instance_accounting(
+    tmp_path, monkeypatch, capsys, provider,
+):
+    """Historical accounting events from another Goal instance or another
+    settlement identity must not suppress completed_lease_takeover for the
+    current Turn."""
+    context = _fixture(tmp_path, monkeypatch, capsys, provider, source_profile=False)
+    cli = context["cli"]
+    code, completed = cli(
+        "todo", "complete", "--goal-id", context["goal_id"],
+        "--agent-id", OWNER, "--todo-id", context["todo"], "--turn-instance-id", TURN,
+        "--claim-operation-id", context["current_claim"]["claim_operation_id"],
+        "--evidence", "evidence:completed-cross-instance-check",
+    )
+    assert code == 0 and completed["ok"], completed
+
+    before_readback = _readback(context)
+    assert before_readback is not None and before_readback.identity.value is not None
+    effect_id = before_readback.identity.value.effect_id
+    log_path = rollout_event_log_path(context["runtime"], context["goal_id"])
+    foreign_goal_ref = {
+        "goal_id": context["goal_id"],
+        "goal_instance_id": "ginst_11111111111111111111111111111111",
+    }
+
+    # Record historical accounting events from another Goal instance (same
+    # textual goal_id, agent_id, and turn_instance_id, including an exact-match
+    # settlement_effect_id) plus a same-instance event for another Todo/effect.
+    append_rollout_event(
+        log_path,
+        build_rollout_event(
+            goal_id=context["goal_id"],
+            goal_ref=foreign_goal_ref,
+            event_kind="refresh_state",
+            agent_id=OWNER,
+            todo_id="todo_foreign_instance_work",
+            run_id=TURN,
+            status="applied",
+            summary="historical writeback from another Goal instance",
+            details={"settlement_effect_id": effect_id},
+        ),
+    )
+    append_rollout_event(
+        log_path,
+        build_rollout_event(
+            goal_id=context["goal_id"],
+            goal_ref=foreign_goal_ref,
+            event_kind="todo_supersede",
+            agent_id=OWNER,
+            todo_id=context["todo"],
+            run_id=TURN,
+            status="done",
+            summary="historical supersede from another Goal instance",
+            details={"settlement_effect_id": effect_id},
+        ),
+    )
+    append_rollout_event(
+        log_path,
+        build_rollout_event(
+            goal_id=context["goal_id"],
+            event_kind="refresh_state",
+            agent_id=OWNER,
+            todo_id="todo_other_same_instance",
+            run_id=TURN,
+            status="applied",
+            summary="unrelated settlement effect in the same turn log",
+            details={"settlement_effect_id": f"{context['goal_id']}:{OWNER}:todo_other_same_instance:{TURN}"},
+        ),
+    )
+
+    cold_before_guard = _readback(context)
+    assert cold_before_guard is not None
+    assert cold_before_guard.replay_phase == "settlement_pending"
+    assert cold_before_guard.writeback_event is None
+
+    before_takeover_lines = _receipt_lines(context)
+    code, decision = cli(*_guard_args(context))
+    assert code == 0 and decision["ok"] is True, decision
+    assert decision["heartbeat_receipt"]["status"] == "upgraded", decision["heartbeat_receipt"]
+    assert decision["heartbeat_receipt"]["lease_takeover"]["current_lease_epoch"] == (
+        context["current_lease"]["lease_epoch"]
+    )
+    after_takeover_lines = _receipt_lines(context)
+    assert len(after_takeover_lines) == len(before_takeover_lines) + 1
+
+    readback = _readback(context)
+    assert readback is not None
+    assert readback.heartbeat_receipt["details"]["settlement_receipt_revision"] == "completed_lease_takeover"
+    assert readback.prepared_lease["prepared_lease_epoch"] == context["current_lease"]["lease_epoch"]
+
+    # Replaying the guard stays idempotent.
+    code, replayed_guard = cli(*_guard_args(context))
+    assert code == 0 and replayed_guard["ok"] is True, replayed_guard
+    assert replayed_guard["heartbeat_receipt"]["status"] == "replayed", replayed_guard["heartbeat_receipt"]
+    assert _receipt_lines(context) == after_takeover_lines
+
+    vision = _write_vision_patch(
+        tmp_path,
+        "vision-cross-instance.json",
+        summary="Settle original Turn despite foreign Goal instance history.",
+        reality="Foreign Goal instance history was ignored during takeover.",
+        evidence="evidence:completed-cross-instance-check",
+    )
+    plan, args = _writeback_args_from_plan(decision, vision)
+    code, settled = cli(*args)
+    assert code == 0 and settled["settlement_progress"]["state"] == "settled", settled
+    assert settled["settlement_identity"] == plan["identity"]
     assert _spend_run_count(context["runtime"]) == 1
 
     code, replay = cli(*args)

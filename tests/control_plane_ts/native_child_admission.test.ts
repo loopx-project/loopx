@@ -392,7 +392,6 @@ test("completed lease takeover binds verified retired generation and rejects tam
       lease_takeover_source: source};
 
     // Cold readback through settlement_readback passes completionEvent only while accounting has not started.
-    // Terminal completion retires the lease via updated_at without a separate released_at field.
     await writeFile(log, [original, completionEvent].map(row => JSON.stringify(row)).join("\n") + "\n");
     const readback = await readQuotaSettlement({...request, heartbeat_reentry_guard: guardDetails});
     assert.equal(readback.replay_phase, "settlement_pending");
@@ -451,8 +450,6 @@ test("completed lease takeover binds verified retired generation and rejects tam
     for (const mutate of [
       (s: typeof source) => {s.leases[0]!.owner = "competing-holder";},
       (s: typeof source) => {s.leases[0]!.status = "active";},
-      (s: typeof source) => {s.leases[0]!.released_at = "2026-01-01T04:00:01Z";},
-      (s: typeof source) => {s.leases[0]!.released_at = null;},
       (s: typeof source) => {s.leases[0]!.updated_at = "2026-01-01T04:00:01Z";},
       (s: typeof source) => {s.leases[0]!.acquired_at = "2025-12-31T23:59:59Z";},
       (s: typeof source) => {s.takeover_basis.todo.status = "open"; s.takeover_basis.todo.done = false;},
