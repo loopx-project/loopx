@@ -905,3 +905,179 @@ def test_turn_reduced_post_pending_budget_rebuilds_timeout_and_preserves_stop_un
     assert timeout_arg == pytest.approx(1.25, abs=0.05)
     pending_path = Path(env["LOOPX_RUNTIME_ROOT"]) / "benchmark-pending-turn.json"
     assert json.loads(pending_path.read_text(encoding="utf-8"))["resume_turn_key"] == turn_key
+
+
+def test_turn_positive_shrink_reclamps_real_cli_timeout_before_popen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    import runpy
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    src = Path(__file__).resolve().parents[2]
+    fixture_mod = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    project, runtime, _, registry = fixture_mod["_write_fixture"](tmp_path, turn_count=2)
+    goal, agent = fixture_mod["GOAL_ID"], fixture_mod["AGENT_ID"]
+    state_path = project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md"
+    initialize_canonical_source_fixture(runtime, goal, state_path=state_path, provider="sqlite")
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    done_marker = tmp_path / "codex-finished"
+    codex = write_python_host_fixture(
+        tmp_path / "slow-codex",
+        f"""#!{sys.executable}
+import json, pathlib, re, sys, time
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
+print(json.dumps({{"type": "thread.started", "thread_id": "thr-shrink"}}), flush=True)
+time.sleep(5.5)
+pathlib.Path({str(done_marker)!r}).write_text("completed")
+out_path = pathlib.Path(args[args.index("--output-last-message") + 1])
+out_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": "validated_progress",
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": "shrink_reclamp_fixture",
+    "recommended_action": "Continue.",
+    "next_action": "Continue.",
+    "delivery_batch_scale": "single_surface",
+    "delivery_outcome": "outcome_progress",
+    "vision_unchanged_reason": "Unchanged.",
+    "summary": "Should not run past 1s reclamped timeout.",
+    "work_evidence": ["artifact:shrink"],
+    "validation_evidence": ["check:shrink"],
+}}), encoding="utf-8")
+""",
+    )
+    cli = write_python_host_fixture(
+        tmp_path / "loopx",
+        f"#!{sys.executable}\nfrom loopx.cli import main\nraise SystemExit(main())\n",
+    )
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    wake_logs = tmp_path / "logs" / "wakes"
+    clock = [1000.0]
+    monotonic_clock = [500.0]
+    monkeypatch.setattr(
+        worker,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock[0],
+            time_ns=time.time_ns,
+            monotonic=lambda: monotonic_clock[0],
+        ),
+    )
+    popen_commands: list[list[str]] = []
+    orig_popen = worker.subprocess.Popen
+
+    def spy_popen(cmd, *args, **kwargs):
+        popen_commands.append(list(cmd))
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
+    orig_child = worker.child_process
+
+    @contextmanager
+    def shrink_before_popen(*args, **kwargs):
+        clock[0] += 20.0
+        monotonic_clock[0] += 20.0
+        with orig_child(*args, **kwargs) as proc:
+            yield proc
+
+    monkeypatch.setattr(worker, "child_process", shrink_before_popen)
+    env = worker_env(project) | {
+        "HOME": str(tmp_path / "isolated-home"),
+        "PYTHONPATH": str(src),
+        "LOOPX_CLI": str(cli),
+        "LOOPX_GOAL_ID": goal,
+        "LOOPX_AGENT_ID": agent,
+        "LOOPX_REGISTRY": str(registry),
+        "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_EXECUTION_MODE": "turn",
+        "LOOPX_TASK_ENTRY": "loopx-planned",
+        "LOOPX_ITERATION_CONTEXT": "resume",
+        "LOOPX_TASK_STAGE": "execute",
+        "LOOPX_CONTEXT_DELIVERY": "off",
+        "LOOPX_VALIDATION_COMMAND_JSON": json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+        "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"),
+        "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs),
+        "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "CODEX_BIN": str(codex),
+        "LOOPX_USAGE_PING": "0",
+        "LOOPX_PHASE_DEADLINE_EPOCH": str(1000.0 + 160.0 + 24.0),
+    }
+    monkeypatch.setenv("HOME", env["HOME"])
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    rc = worker.main()
+    assert rc == 1
+    assert len(popen_commands) == 1
+    recorded_argv = popen_commands[0]
+    timeout_arg = float(recorded_argv[recorded_argv.index("--timeout-seconds") + 1])
+    assert timeout_arg == pytest.approx(4.0, abs=0.05)
+    assert not done_marker.exists()
+    receipt = _receipt(env)
+    assert receipt["ok"] is False
+    assert not receipt.get("budget_exhausted")
+    assert receipt["turn_execution"]["result_kind"] == "host_failure"
+    assert receipt["turn_execution"]["reason"] in {"codex_cli_timeout", "codex_cli_stop_unconfirmed"}
+    pending_path = runtime / "benchmark-pending-turn.json"
+    assert pending_path.exists()
+    assert json.loads(pending_path.read_text(encoding="utf-8")).get("resume_turn_key") == (
+        receipt["turn_execution"]["resume_turn_key"]
+    )
+
+
+def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    payload = {
+        "ok": False,
+        "result_kind": "host_failure",
+        "reason": "codex_cli_timeout",
+        "host_failure": _timeout_host_failure(),
+        "quota_slot_spend_count": 0,
+    }
+    env, clock = _turn_phase_env(
+        tmp_path,
+        monkeypatch,
+        work_seconds=24.0,
+        independent=15.0,
+        cli_payload=payload,
+    )
+    popen_commands: list[list[str]] = []
+    orig_popen = worker.subprocess.Popen
+
+    def spy_popen(cmd, *args, **kwargs):
+        popen_commands.append(list(cmd))
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
+    orig_child = worker.child_process
+
+    @contextmanager
+    def shrink_before_popen(*args, **kwargs):
+        clock[0] += 20.0
+        with orig_child(*args, **kwargs) as proc:
+            yield proc
+
+    orig_native = worker.native_child_process
+
+    @contextmanager
+    def run_to_deadline(*args, **kwargs):
+        with orig_native(*args, **kwargs) as proc:
+            clock[0] += 4.0
+            yield proc
+
+    monkeypatch.setattr(worker, "child_process", shrink_before_popen)
+    monkeypatch.setattr(worker, "native_child_process", run_to_deadline)
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    assert worker.main() == 75
+    assert len(popen_commands) == 1
+    recorded_argv = popen_commands[0]
+    timeout_arg = float(recorded_argv[recorded_argv.index("--timeout-seconds") + 1])
+    assert timeout_arg == pytest.approx(4.0, abs=0.05)
+    receipt = _receipt(env)
+    assert receipt["ok"] is False
+    assert receipt["budget_exhausted"] is True

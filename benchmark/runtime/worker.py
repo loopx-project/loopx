@@ -182,7 +182,9 @@ def child_process(command: list[str], *, env: dict[str, str], stdout, stderr,
         with (goal_admission.launch_lifetime(operation="codex_agent_host_launch")
               if goal_admission is not None else nullcontext()):
             if before_popen_guard is not None:
-                before_popen_guard()
+                updated_command = before_popen_guard()
+                if updated_command is not None:
+                    command = updated_command
             # The child can write a native event before Popen returns.
             launch_started_at_unix = time.time()
             process = subprocess.Popen(
@@ -881,43 +883,55 @@ def run_once(env: dict[str, str]) -> dict:
                     receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
                     return receipt
 
+                def _apply_turn_phase_budget(remaining_budget: float) -> list[str]:
+                    nonlocal execution, turn_work_budget, turn_work_deadline
+                    nonlocal phase_selected_turn_timeout, turn_timeout_budget
+                    turn_work_budget = remaining_budget - turn_phase_reserve
+                    turn_work_deadline = turn_phase_deadline - turn_phase_reserve
+                    phase_selected_turn_timeout = (
+                        initial_turn_timeout is None
+                        or turn_work_budget <= initial_turn_timeout
+                    )
+                    turn_timeout_budget = (
+                        turn_work_budget if phase_selected_turn_timeout else None
+                    )
+                    execution = replace(
+                        execution,
+                        timeout_seconds=(
+                            turn_work_budget
+                            if initial_turn_timeout is None
+                            else min(initial_turn_timeout, turn_work_budget)
+                        ),
+                    )
+                    return turn_command(
+                        env,
+                        execution,
+                        pending["turn_instance_id"],
+                        pending.get("resume_turn_key"),
+                        recover_instance=pending["turn_instance_id"] != turn_id,
+                    )
+
                 with stdout_path.open("w") as stdout:
+                    command = None
                     if execution.mode == "turn" and stage == "execute":
                         if turn_phase_deadline is not None:
                             remaining_at_dispatch = turn_phase_deadline - time.time()
                             if remaining_at_dispatch <= turn_phase_reserve:
                                 return _abort_turn_launch_on_budget()
-                            turn_work_budget = remaining_at_dispatch - turn_phase_reserve
-                            turn_work_deadline = turn_phase_deadline - turn_phase_reserve
-                            phase_selected_turn_timeout = (
-                                initial_turn_timeout is None
-                                or turn_work_budget <= initial_turn_timeout
-                            )
-                            turn_timeout_budget = (
-                                turn_work_budget if phase_selected_turn_timeout else None
-                            )
-                            execution = replace(
+                            command = _apply_turn_phase_budget(remaining_at_dispatch)
+                        else:
+                            command = turn_command(
+                                env,
                                 execution,
-                                timeout_seconds=(
-                                    turn_work_budget
-                                    if initial_turn_timeout is None
-                                    else min(initial_turn_timeout, turn_work_budget)
-                                ),
+                                pending["turn_instance_id"],
+                                pending.get("resume_turn_key"),
+                                recover_instance=pending["turn_instance_id"] != turn_id,
                             )
                         receipt["turn_instance_id"] = pending["turn_instance_id"]
-                    command = (
-                        turn_command(
-                            env,
-                            execution,
-                            pending["turn_instance_id"],
-                            pending.get("resume_turn_key"),
-                            recover_instance=pending["turn_instance_id"] != turn_id,
-                        )
-                        if execution.mode == "turn" and stage == "execute"
-                        else native_command(
+                    else:
+                        command = native_command(
                             env, execution, stage, wake, session_wake, native_hook_args=native_hook_args
                         )
-                    )
                     allowance = 150 if execution.mode == "turn" and stage == "execute" else 0
                     if stage == "plan":
                         # Planning and execution consume the same phase budget.
@@ -942,9 +956,14 @@ def run_once(env: dict[str, str]) -> dict:
                             work_wall_seconds += max(0.0, time.monotonic() - work_started)
                         receipt["ok"] = receipt["return_code"] == 0
                     else:
-                        def _turn_before_popen_guard() -> None:
-                            if turn_phase_deadline is not None and turn_phase_deadline - time.time() <= turn_phase_reserve:
+                        def _turn_before_popen_guard() -> list[str]:
+                            nonlocal timeout
+                            remaining_at_popen = turn_phase_deadline - time.time()
+                            if remaining_at_popen <= turn_phase_reserve:
                                 raise _TurnLaunchBudgetExhausted()
+                            rebuilt_command = _apply_turn_phase_budget(remaining_at_popen)
+                            timeout = execution.timeout_seconds + allowance
+                            return rebuilt_command
 
                         work_started = time.monotonic()
                         try:
