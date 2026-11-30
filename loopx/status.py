@@ -817,10 +817,8 @@ def collect_global_registry_health(
     )
 
     return _collect_global_registry_health(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        current_registry=current_registry,
-        include_member_ids=include_member_ids,
+        registry_path=registry_path, runtime_root=runtime_root,
+        current_registry=current_registry, include_member_ids=include_member_ids,
     )
 
 
@@ -1336,8 +1334,6 @@ def collect_status(
             include_presentation_projections=include_presentation_projections,
             include_global_member_ids=include_global_member_ids,
             context=build_status_collection_context(
-                tolerate_malformed_settlement_history=(
-                    tolerate_malformed_settlement_history
-                ),
+                tolerate_malformed_settlement_history=tolerate_malformed_settlement_history,
             ),
         )
