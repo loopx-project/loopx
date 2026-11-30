@@ -1,6 +1,8 @@
 """Real CLI admission with dependency links and independent Git checkouts."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -11,8 +13,41 @@ import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.entrypoint import main
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_cli(
+    args: list[str],
+    *,
+    check: bool = False,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 60,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=check,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    returncode = 0
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            returncode = int(main(list(args)))
+    except SystemExit as exc:
+        returncode = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, args, output=stdout.getvalue(), stderr=stderr.getvalue())
+    return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout.getvalue(), stderr=stderr.getvalue())
 
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="worktree lease fixture requires symlinks; Windows needs Developer Mode")
@@ -57,24 +92,25 @@ def test_dependency_links_replay_and_recovery_preserve_real_lease_authority(tmp_
     ]])
     initialize_canonical_authority(runtime, goal, projection, state_path=state, provider=provider)
 
-    def cli(action, task, *flags, exit_code=0):
-        result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-            "--runtime-root", str(runtime), "--format", "json", "task-lease", action,
-            "--goal-id", goal, "--todo-id", task, *flags], cwd=ROOT,
-            capture_output=True, text=True, timeout=60)
+    def cli(action, task, *flags, exit_code=0, via_subprocess=False):
+        result = _run_cli(
+            ["--registry", str(registry), "--runtime-root", str(runtime),
+             "--format", "json", "task-lease", action, "--goal-id", goal, "--todo-id", task, *flags],
+            cwd=ROOT, timeout=60, via_subprocess=via_subprocess,
+        )
         assert result.returncode == exit_code, result.stdout + result.stderr
         return json.loads(result.stdout)
 
-    def acquire(task, owner, key, version, workspace, exit_code=0):
+    def acquire(task, owner, key, version, workspace, exit_code=0, via_subprocess=False):
         return cli("acquire", task, "--owner", owner, "--idempotency-key", key,
             "--expected-version", str(version), "--write-scope", "src/**",
-            "--write-worktree", str(workspace), exit_code=exit_code)
+            "--write-worktree", str(workspace), exit_code=exit_code, via_subprocess=via_subprocess)
 
     def release(task, owner, key, version):
         return cli("release", task, "--owner", owner, "--idempotency-key", key, "--expected-version", str(version))
 
     try:
-        clean = acquire(task_a, "agent-a", "clean", 0, first)
+        clean = acquire(task_a, "agent-a", "clean", 0, first, via_subprocess=True)
         released = release(task_a, "agent-a", "clean", clean["lease"]["version"])
         for workspace in (first, second):
             (workspace / "src/node_modules/.bin/tool").symlink_to("../tool/bin.mjs")
@@ -140,9 +176,10 @@ def test_dependency_links_replay_and_recovery_preserve_real_lease_authority(tmp_
         initialize_canonical_authority(decoy_runtime, goal, projection, state_path=decoy_state, provider=provider)
         decoy_prefix = ["--registry", str(decoy_registry), "--runtime-root", str(decoy_runtime), "--format", "json"]
         def decoy(action, *flags):
-            result = subprocess.run([sys.executable, "-m", "loopx.cli", *decoy_prefix, "task-lease", action,
-                "--goal-id", goal, "--todo-id", task_a, *flags], cwd=ROOT,
-                capture_output=True, text=True, timeout=60, check=True)
+            result = _run_cli(
+                [*decoy_prefix, "task-lease", action, "--goal-id", goal, "--todo-id", task_a, *flags],
+                cwd=ROOT, timeout=60, check=True,
+            )
             return json.loads(result.stdout)
 
         decoy_first = decoy("acquire", "--owner", "agent-a", "--idempotency-key", "clean",
@@ -158,9 +195,13 @@ def test_dependency_links_replay_and_recovery_preserve_real_lease_authority(tmp_
         ambient = {**os.environ, "LOOPX_REGISTRY": str(decoy_registry), "LOOPX_RUNTIME_ROOT": str(decoy_runtime)}
 
         def emitted(step):
-            result = subprocess.run([sys.executable, "-m", "loopx.cli", *recovery[step]["cli_args"]],
-                cwd=decoy_project, env={**ambient, "PYTHONPATH": str(ROOT)},
-                capture_output=True, text=True, timeout=60)
+            result = _run_cli(
+                list(recovery[step]["cli_args"]),
+                cwd=decoy_project,
+                env={**ambient, "PYTHONPATH": str(ROOT)},
+                timeout=60,
+                via_subprocess=True,
+            )
             assert result.returncode == 0, result.stdout + result.stderr
             return json.loads(result.stdout)
 
@@ -169,11 +210,13 @@ def test_dependency_links_replay_and_recovery_preserve_real_lease_authority(tmp_
         rendered = render_task_lease_markdown(own_denied)
         assert "inspect_own_conflicting_lease" in rendered
         assert task_a in rendered and "workspace_lease_conflict" in rendered
-        markdown = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-            "--runtime-root", str(runtime), "task-lease", "acquire", "--goal-id", goal, "--todo-id", task_c,
-            "--owner", "agent-a", "--idempotency-key", "own-same-checkout", "--expected-version", "0",
-            "--write-scope", "src/**", "--write-worktree", str(first)], cwd=ROOT,
-            capture_output=True, text=True, timeout=60)
+        markdown = _run_cli(
+            ["--registry", str(registry), "--runtime-root", str(runtime), "task-lease", "acquire",
+             "--goal-id", goal, "--todo-id", task_c, "--owner", "agent-a",
+             "--idempotency-key", "own-same-checkout", "--expected-version", "0",
+             "--write-scope", "src/**", "--write-worktree", str(first)],
+            cwd=ROOT, timeout=60,
+        )
         assert markdown.returncode == 1 and "inspect_own_conflicting_lease" in markdown.stdout
         assert "Traceback" not in markdown.stderr
         assert cli("inspect", task_a)["lease"] == current
@@ -195,6 +238,4 @@ def test_dependency_links_replay_and_recovery_preserve_real_lease_authority(tmp_
         assert release(task_b, "agent-b", "separate-checkout", independent["lease"]["version"])["released"]
         assert not cli("inspect", task_a)["active"] and not cli("inspect", task_b)["active"]
     finally:
-        subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; "
-            "effect_runtime_result('runtime.shutdown', {}, retry_safe=False)"],
-            cwd=ROOT, capture_output=True, timeout=30, check=True)
+        restart_effect_runtime(wait_for_exit=True)
