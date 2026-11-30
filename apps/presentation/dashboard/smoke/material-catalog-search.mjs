@@ -39,6 +39,19 @@ try {
   const errors=[], posts=[];
   page.on("request", request=>{if(request.method()==="POST") posts.push({path:new URL(request.url()).pathname,body:request.postDataJSON()});});
   page.on("pageerror",error=>errors.push(error.message));
+  await fixture("hold-first");
+  await page.goto(`${ready.origin}/chat/`);
+  await page.getByTestId("personal-brief-reviews").locator("button[data-attention-id]").first().click();
+  await next("first-held");
+  const initialPanel=page.getByRole("region",{name:"Review materials"});
+  await initialPanel.getByRole("button",{name:/Back to|Return to/}).click();
+  const firstResponse=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/chat/report-reviews");
+  await fixture("release"); await firstResponse;
+  await initialPanel.locator(".result-catalog-row").nth(39).waitFor({timeout:5000});
+  assert.equal(await initialPanel.getAttribute("aria-busy"),"false");
+  assert.equal(await initialPanel.getByRole("alert").count(),0);
+  const restored=await fixture("inspect");
+  assert.equal(restored.catalog_reads,2,"Unloaded catalog is fetched again after leaving the reader");
   await page.goto(`${ready.origin}/chat/?goalId=research&view=files`);
   const panel=page.getByRole("region",{name:"Review materials"});
   const rows=panel.locator(".result-catalog-row");
@@ -61,11 +74,13 @@ try {
   await rows.nth(79).waitFor();
   await panel.getByRole("button", {name:"More materials",exact:true}).click();
   await rows.nth(84).waitFor();
+  const loadedCatalog=await fixture("inspect");
   await rows.filter({hasText:"retained edition"}).click();
   await panel.getByRole("heading",{name:"预算 Café [v2].* — retained edition",exact:true}).waitFor();
   await panel.getByRole("button",{name:/Back to|Return to/}).click();
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   assert.equal(await rows.count(),85,"Returning preserves all already loaded catalog pages");
+  assert.equal((await fixture("inspect")).catalog_reads,loadedCatalog.catalog_reads,"Loaded catalog is not fetched again");
   assert.equal(await rows.last().evaluate(node=>node===document.activeElement),true);
   await panel.getByRole("searchbox").fill("🧪".repeat(201));
   assert.equal(await panel.getByRole("button",{name:"Search",exact:true}).isDisabled(),true);
@@ -123,7 +138,7 @@ try {
     assert.deepEqual(request.body,{goal_id:"research",action:"list"});
   }
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({ok:true,canonicalRows:85,fullInventorySearch:true,literalUnicode:true,
+  console.log(JSON.stringify({ok:true,firstPageReturnRecovery:true,loadedCatalogNotReloaded:true,canonicalRows:85,fullInventorySearch:true,literalUnicode:true,
     exactEdition:true,emptyRecovery:true,lateQueryIgnored:true,goalSwitch:true,sourceRecovery:true,canonicalStateUnchanged:true}));
   }
 } catch(error) {

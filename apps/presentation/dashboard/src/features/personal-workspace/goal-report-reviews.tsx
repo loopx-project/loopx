@@ -177,6 +177,9 @@ export function GoalReportReviews({goalId, sourceId, zh, focusTodoId, refreshKey
     generation.current++; setReading(null); setSelected(null); setBusy(false); setError("");
     completedRead.current = generation.current;
     rememberSelection();
+    // Leaving a deep-linked reader invalidates its in-flight first page too.
+    // Keep an existing catalog, but replace a page that has not arrived yet.
+    if (!loaded) void load();
   }
   const attention: WorkspaceAttention | null = selected ? {goalId, sourceId, todoId: selected.review.todo_id,
     text: selected.review.title, blocking: false, decisionSource: "todo", details: {...attentionDetails(selected.todo),

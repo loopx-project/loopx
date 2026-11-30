@@ -45,6 +45,11 @@ def main():
                 parsed = urlparse(self.path)
                 if parsed.path == "/api/chat/report-reviews":
                     query = parse_qs(parsed.query).get("query", [""])[0]
+                    self.server.catalog_reads += 1
+                    if self.server.hold_first:
+                        self.server.hold_first = False
+                        print(json.dumps({"event": "first-held"}), flush=True)
+                        released.wait(30)
                     if self.server.migration_required:
                         self._send_json({"ok": True, "available": False, "reason_code": "canonical_authority_required", "items": [], "total": 0, "next_cursor": None})
                         return
@@ -70,6 +75,7 @@ def main():
         server.runtime_root_override = str(runtime)
         server.selected_goal_id, server.scan_roots, server.limit, server.verbose = None, [], 10, False
         server.fail_reads, server.posts, server.migration_required = False, [], False
+        server.hold_first, server.catalog_reads = False, 0
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         print(json.dumps({"event": "ready", "origin": f"http://127.0.0.1:{server.server_port}",
@@ -79,7 +85,10 @@ def main():
                 command = line.strip()
                 if command == "stop":
                     break
-                if command == "hold":
+                if command == "hold-first":
+                    server.hold_first = True
+                    released.clear()
+                elif command == "hold":
                     released.clear()
                 elif command == "release":
                     released.set()
@@ -91,7 +100,7 @@ def main():
                 elif command != "inspect":
                     raise ValueError("Unknown fixture command")
                 print(json.dumps({"event": command, "posts": server.posts,
-                    "unchanged": report_review_inventory(**scope) == before}), flush=True)
+                    "catalog_reads": server.catalog_reads, "unchanged": report_review_inventory(**scope) == before}), flush=True)
         finally:
             released.set()
             server.shutdown(); server.server_close(); thread.join(timeout=5)
