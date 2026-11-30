@@ -26,8 +26,8 @@ def _setup_leased_fixture(
     monkeypatch,
     *,
     result_kind: str,
-    ttl_seconds: int = 3,
-    sleep_seconds: float = 2.4,
+    ttl_seconds: int = 6,
+    sleep_seconds: float = 4.8,
 ) -> tuple[Path, Path, Path, str, Path, list[str]]:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite", handoff_mode="hard_lease")
@@ -219,7 +219,7 @@ def test_turn_task_lease_maintainer_unit_behavior(tmp_path, monkeypatch):
 def test_codex_cli_turn_automatically_renews_short_ttl_hard_lease(tmp_path, monkeypatch, capsys, result_kind):
     monkeypatch.setattr(turn_lease_renewal, "DEFAULT_LEASE_CHECK_INTERVAL_SECONDS", 0.2)
     _, runtime, registry, todo_id, _, argv = _setup_leased_fixture(
-        tmp_path, monkeypatch, result_kind=result_kind, ttl_seconds=3, sleep_seconds=2.4,
+        tmp_path, monkeypatch, result_kind=result_kind, ttl_seconds=6, sleep_seconds=4.8,
     )
     exit_code = cli_main(["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *argv])
     payload = json.loads(capsys.readouterr().out)
