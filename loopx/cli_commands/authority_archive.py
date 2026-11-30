@@ -6,7 +6,9 @@ import shlex
 from collections.abc import Callable
 from pathlib import Path
 
-from ..control_plane.effect_runtime import EffectRuntimeResponseAmbiguous, effect_runtime_result
+from ..control_plane.effect_runtime import (
+    EffectRuntimeResponseAmbiguous, effect_runtime_request_scope, effect_runtime_result,
+)
 from ..paths import resolve_runtime_root
 from ..control_plane.projects.registry_codec import load_registry
 from ..control_plane.goals.activation_service import (
@@ -72,6 +74,21 @@ def handle_authority_archive_command(
 ) -> int | None:
     if args.command != "authority-archive":
         return None
+    with effect_runtime_request_scope():
+        return _handle_authority_archive_command_scoped(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            print_payload=print_payload,
+            output_format=output_format,
+        )
+
+
+def _handle_authority_archive_command_scoped(
+    args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None,
+    print_payload: Callable[[dict[str, object], str, Callable[[dict[str, object]], str]], None],
+    output_format: Callable[..., str],
+) -> int | None:
     try:
         request: dict[str, object] = {
             "schema_version": "loopx_authority_archive_admin_request_v0",

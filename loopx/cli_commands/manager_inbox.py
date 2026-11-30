@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from ..agent_registry import registered_agent_ids_for_goal
 from ..control_plane.collaboration.inbox import acknowledge
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.projects.registry_codec import load_project_registry
 from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
 from ..presentation.answer_instruction import collaboration_answer_instruction
@@ -268,6 +269,11 @@ def register_manager_inbox(subparsers, add_format):
 
 
 def handle_manager_inbox(args, registry_path, runtime_root):
+    with effect_runtime_request_scope():
+        return _handle_manager_inbox_scoped(args, registry_path, runtime_root)
+
+
+def _handle_manager_inbox_scoped(args, registry_path, runtime_root):
     try:
         remainder = getattr(args, "remaining_work", None)
         resume = getattr(args, "resume_when", None)
