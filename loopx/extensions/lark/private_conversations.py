@@ -27,7 +27,7 @@ from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
 from . import private_mention_topics, private_steward_triage as triage
 from .cli_transport import CommandRunner
-from .conversation_identity import identity_ref, lark_private_source
+from .conversation_identity import LarkOwnerIdentityUnavailable, identity_ref, lark_private_source
 from .event_inbox import acknowledge_lark_event_inbox, ingest_lark_event_inbox
 from .goal_channel_transport import record_event_timing
 from .identity_shapes import LARK_APP_ID_PATTERN
@@ -80,6 +80,8 @@ if TYPE_CHECKING:
 
 _UNSET = object()
 APP_ID_PATTERN = LARK_APP_ID_PATTERN
+OWNER_LOGIN_NOTICE_CLAIM_SECONDS = 60
+OWNER_LOGIN_NOTICE_COOLDOWN_SECONDS = 1800
 _STEWARD_PREFIX_COMMANDS = (
     ("/delegate", "commission"), ("/委托", "commission"), ("/confirm", "confirm_commission"),
     ("/cancel", "cancel_commission"), ("/stop-commission", "stop_commission"),
@@ -265,7 +267,7 @@ class LarkPrivateConversations(
         if not isinstance(raw_private, bool):
             raise ValueError("source private_human_message must be a bool")
         group_ref, topic_ref, origin = source.get("group_ref"), source.get("topic_ref"), source.get("origin")
-        return self.bindings.resolve(
+        selected = self.bindings.resolve(
             binding_id=binding_id, source_ref=_str_field(source, "source_ref"),
             sender_ref=_str_field(source, "sender_ref"), private_human_message=raw_private,
             group_ref=group_ref if isinstance(group_ref, str) else None,
@@ -276,6 +278,111 @@ class LarkPrivateConversations(
             session_context=dict(session_context) if session_context is not None else None,
             include_observation=include_observation,
         )
+        self._clear_owner_login_notice_gate(binding_id)
+        return selected
+
+    def _owner_login_notice_gate_path(self, binding_id: str) -> Path:
+        return self.root / "owner-login-notices" / f"{identity_ref(binding_id)}.json"
+
+    @staticmethod
+    def _read_owner_login_notice_gate(gate_path: Path) -> Payload:
+        if not gate_path.is_file():
+            return {}
+        try:
+            raw = _read_json(gate_path)
+        except (OSError, ValueError, TypeError):
+            return {}
+        return dict(raw) if isinstance(raw, Mapping) else {}
+
+    def _clear_owner_login_notice_gate(self, binding_id: str) -> None:
+        if not binding_id:
+            return
+        gate_path = self._owner_login_notice_gate_path(binding_id)
+        if not gate_path.exists():
+            return
+        with exclusive_file_lock(gate_path, operation="owner_login_notice_gate"):
+            gate_path.unlink(missing_ok=True)
+
+    def _notify_owner_login_unavailable(
+        self, path: Path, record: Payload, binding: PayloadView, exc: LarkOwnerIdentityUnavailable,
+    ) -> bool:
+        """Inform the verified owner via bot reply when user OAuth is missing; keep record captured."""
+        binding_id = str(binding.get("binding_id") or "")
+        request_ref = str(record.get("request_ref") or "")
+        source, event = _mapping(record.get("source")), _mapping(record.get("event"))
+        if (not binding_id or not request_ref
+                or binding.get("enabled") is not True or binding.get("audience", "owner") != "owner"
+                or record.get("status") != "captured" or record.get("capture_origin") == "provider_history"
+                or source.get("private_human_message") is not True
+                or source.get("sender_ref") != binding.get("operator_ref")
+                or not exc.provider_ref or exc.provider_ref != binding.get("provider_ref")):
+            return False
+        if _mapping(_mapping(record.get("deliveries")).get("owner_login_unavailable")).get("verified"):
+            return False
+        profile, bot_name = _str_field(record, "profile"), exc.bot_display_name or _str_field(record, "profile")
+        chat_id, message_id = _str_field(event, "chat_id"), _str_field(event, "message_id")
+        sender_id = _str_field(event, "sender_id")
+
+        def gate_ts(state: PayloadView, key: str) -> float:
+            raw = state.get(key)
+            return float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0.0
+
+        gate_path = self._owner_login_notice_gate_path(binding_id)
+        with exclusive_file_lock(gate_path, operation="owner_login_notice_gate"):
+            now = time.time()
+            state = self._read_owner_login_notice_gate(gate_path)
+            if now < gate_ts(state, "cooldown_until") or now < gate_ts(state, "claim_until"):
+                return False
+            gate_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(gate_path, {
+                "schema_version": "lark_owner_login_notice_gate_v0",
+                "request_ref": request_ref,
+                "claim_until": now + OWNER_LOGIN_NOTICE_CLAIM_SECONDS,
+                "cooldown_until": 0.0,
+            })
+
+        def verify_bot_source(req_profile: str, req_chat: str, req_message: str) -> tuple[str | None, bool]:
+            if req_profile != profile or req_chat != chat_id or req_message != message_id:
+                return None, False
+            current = self._binding_row(binding_id)
+            if (current is None or current.get("enabled") is not True or current.get("audience", "owner") != "owner"
+                    or current.get("provider_ref") != exc.provider_ref or current.get("operator_ref") != source.get("sender_ref")):
+                return None, False
+            raw = self._group_source_message(req_profile, req_message)
+            if not _valid_user_sender(raw, req_chat, sender_id, not_deleted=True, message_id=req_message):
+                return None, False
+            return bot_name, True
+
+        notice = (
+            f"⚠️ 当前飞书用户登录态（`{profile}`）已失效，暂时无法校验主人身份并执行新消息。"
+            f"这条消息已安全暂存；请在本机重新登录飞书用户授权（`lark-cli --profile {profile} auth login --domain all`）"
+            "或在 LoopX App 设置中重新连接，登录恢复后将自动接续处理。"
+        )
+        delivered = False
+        try:
+            # Caller holds exclusive_file_lock(path).
+            latest = _read_json(path)
+            if latest.get("status") != "captured":
+                return False
+            delivered = self._deliver(
+                path, latest, "owner_login_unavailable", notice,
+                inbox=lambda: self._inbox(latest, observation={"bot_display_name": bot_name}),
+                source_authority_verifier=verify_bot_source, finalize_source=False,
+            )
+            return delivered
+        finally:
+            with exclusive_file_lock(gate_path, operation="owner_login_notice_gate"):
+                current_gate = self._read_owner_login_notice_gate(gate_path)
+                if current_gate.get("request_ref") == request_ref:
+                    if delivered:
+                        _atomic_write_json(gate_path, {
+                            "schema_version": "lark_owner_login_notice_gate_v0",
+                            "request_ref": request_ref,
+                            "claim_until": 0.0,
+                            "cooldown_until": time.time() + OWNER_LOGIN_NOTICE_COOLDOWN_SECONDS,
+                        })
+                    else:
+                        gate_path.unlink(missing_ok=True)
 
     def _admit_group_control(
         self, path: Path, record: Payload, binding: PayloadView, root: str, *, defer_background_stop: bool,
@@ -551,6 +658,17 @@ class LarkPrivateConversations(
                 _atomic_write_json(path, captured_row)
             try:
                 selected = None if control_root else self._resolve_binding(binding_id, source, include_observation=True)
+            except LarkOwnerIdentityUnavailable as exc:
+                if (not history_review and binding.get("enabled") is True and binding.get("audience", "owner") == "owner"
+                        and source.get("private_human_message") is True
+                        and source.get("sender_ref") == binding.get("operator_ref")
+                        and exc.provider_ref == binding.get("provider_ref")):
+                    if path.exists():
+                        record = _read_json(path)
+                        if record.get("status") == "captured":
+                            self._notify_owner_login_unavailable(path, record, binding, exc)
+                    return {"status": "owner_login_unavailable"}
+                return {"status": "audience_rejected"}
             except (KeyError, StopIteration, ValueError):
                 return {"status": "audience_rejected"}
             if path.exists():
