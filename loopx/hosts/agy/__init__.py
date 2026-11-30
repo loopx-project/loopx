@@ -582,6 +582,8 @@ def _python_supports_isolated_module(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
