@@ -187,6 +187,37 @@ def test_original_session_discovers_repeatable_tasks_without_enrolling_or_replay
         assert status == 200, archived
         assert archived["calendar_task_sources"]["sources"] == [{**chosen, "archived": True}]
         assert archived["scheduled_task"]["completion_verified"] and capture.read_bytes() == calls
+        from loopx.control_plane.runtime.effect_client_errors import (
+            EffectRuntimeResponseAmbiguous,
+            EffectRuntimeTransientIOError,
+        )
+        from loopx.control_plane.turn_driver import loop_controller
+
+        project_receipt = loop_controller.effect_runtime_projection_result
+        original_schedule = archived["scheduled_task"]
+        history, writes = store.messages(sid), list(bot.writes)
+        for error in (
+            EffectRuntimeResponseAmbiguous("turn.controller", timeout=0.1),
+            EffectRuntimeTransientIOError("receipt reader temporarily unavailable", diagnostic_code="EAGAIN"),
+        ):
+            def temporarily_unavailable(method, params, failure=error):
+                if method == "turn.controller" and params.get("operation") == "receipt":
+                    raise failure
+                return project_receipt(method, params)
+
+            with monkeypatch.context() as unavailable:
+                unavailable.setattr(loop_controller, "effect_runtime_projection_result", temporarily_unavailable)
+                status, pending = request(url + "?calendar_task_sources=true", None, method="GET")
+                assert status == 200, pending
+                assert pending["calendar_task_sources"] == archived["calendar_task_sources"]
+                schedule = pending["scheduled_task"]
+                assert schedule["configured"]
+                assert schedule["schedule"] == original_schedule["schedule"] and schedule["task"] == original_schedule["task"]
+                assert schedule["turn_id"] == original_schedule["turn_id"]
+                assert schedule["completion_verified"] is False and schedule["completion"] is None
+        status, restored = request(url, None, method="GET")
+        assert status == 200 and restored["scheduled_task"]["completion"] == original_schedule["completion"]
+        assert capture.read_bytes() == calls and store.messages(sid) == history and bot.writes == writes
         assert next(row for row in StewardMonitor(runtime).todos(actor) if row["todo_id"] == unrelated)["status"] == "open"
 
 

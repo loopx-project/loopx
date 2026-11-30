@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import replace
 import hashlib
 import json
@@ -11,6 +11,10 @@ import re
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from ...control_plane.effect_program import SettlementIdentity
+from ...control_plane.runtime.effect_client_errors import (
+    EffectRuntimeResponseAmbiguous,
+    EffectRuntimeTransientIOError,
+)
 from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
@@ -537,24 +541,27 @@ def committed_steward_result_matches_request(
 
     from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
 
-    try:
-        identity = SettlementIdentity(goal_id, agent_id, todo_id, turn_instance_id)
-        effect_id = receipt.get("settlement_effect_id")
-        if identity.effect_id != effect_id and request.get("work_kind") == "report":
-            # Stopped reports may settle a saved editorial candidate for this same window.
-            identity = replace(identity, turn_instance_id=turn_instance_id + SAVED_REPORT_CANDIDATE_SUFFIX)
-        if identity.effect_id != effect_id:
+    # The runtime may temporarily withhold the proof while the saved Turn stays readable.
+    with suppress(EffectRuntimeResponseAmbiguous, EffectRuntimeTransientIOError):
+        try:
+            identity = SettlementIdentity(goal_id, agent_id, todo_id, turn_instance_id)
+            effect_id = receipt.get("settlement_effect_id")
+            if identity.effect_id != effect_id and request.get("work_kind") == "report":
+                # Stopped reports may settle a saved editorial candidate for this same window.
+                identity = replace(identity, turn_instance_id=turn_instance_id + SAVED_REPORT_CANDIDATE_SUFFIX)
+            if identity.effect_id != effect_id:
+                return False
+        except ValueError:
             return False
-    except ValueError:
-        return False
-    try:
-        ValidatedTurnReceipt.from_execution(execution)
-    except (TypeError, ValueError):
-        # An effect completed in a prior attempt may be absent from this invocation's flags.
-        return _recovered_steward_result_matches_journal(
-            execution, runtime_root=runtime_root, identity=identity, turn_key=turn_key,
-        )
-    return True
+        try:
+            ValidatedTurnReceipt.from_execution(execution)
+        except (TypeError, ValueError):
+            # An effect completed in a prior attempt may be absent from this invocation's flags.
+            return _recovered_steward_result_matches_journal(
+                execution, runtime_root=runtime_root, identity=identity, turn_key=turn_key,
+            )
+        return True
+    return False
 
 
 def has_committed_steward_result(

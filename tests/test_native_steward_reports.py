@@ -2580,6 +2580,19 @@ def test_original_report_resumes_remaining_native_spend_after_generation_done_wi
             unreadable.setattr(journal_store, "load_turn_journal",
                 lambda source: None if source == path else read_journal(source))
             assert transport.steward_reports.reconcile() == 0
+        from loopx.capabilities.native_chat.steward_turn_common import has_committed_steward_result
+        from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+        from loopx.control_plane.turn_driver import turn_journal_runtime
+
+        def journal_read_timed_out(*_args, **_kwargs):
+            raise EffectRuntimeResponseAmbiguous("turn_journal.inspect", timeout=0.1)
+
+        saved = store.load_turn(sid, original["turn_id"])
+        assert has_committed_steward_result(store, saved, runtime_root=reports.root, include_response=True)
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(turn_journal_runtime, "interpret_turn_journal_projection", journal_read_timed_out)
+            assert not has_committed_steward_result(store, saved, runtime_root=reports.root, include_response=True)
+            assert transport.steward_reports.reconcile() == 0
         assert bot.writes == writes and capture.read_bytes() == calls
     assert transport.steward_reports.reconcile() == 1, json.dumps([{k: v for k, v in row["payload"].items()
         if k in {"status", "reason", "error", "error_code", "recovery", "receipt", "result_kind", "completed_phases"}}
