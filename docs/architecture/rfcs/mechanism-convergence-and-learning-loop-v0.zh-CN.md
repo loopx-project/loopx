@@ -252,7 +252,7 @@ flowchart TD
 | 首个真实方法反馈闭环 | Target/Stride/Explore owner 在具名任务中贯通状态、预期、首段执行、结果与下一判断。 | 用既有模型/记录读回实际采用，包含反证或有据继续；一次补齐实际缺失的 producer/consumer，不以新模型、回执或框架为前置。 |
 | 匹配成果与预测校准 | 原研究实验 owner 先按既有 pilot 比较完整预算成果；有合格事前预测时分别检验耗时/结果等子预测。 | 冻结条件、缺失处理与留出边界；没有收益证据时改进方案，不把更准的预测称作更好的分配。 |
 | 有证据支持的跨任务改进 | Reward Memory 传递条件性经验，原策略 owner 决定是否采用校准/学习值；Skill 另行资格化。 | 新任务中的真实选择、执行与结果，包含失配/反例/撤销及完整成本；application 扩展仅为缺失关联的 caller 实施。 |
-| 执行融合 | C1/C4/C9、#8266/#8484 迁移入口、结果及恢复。 | 对照原单会话的语义、成果/成本和恢复；删除重复正常路径，双角色独立验收。 |
+| 执行融合 | 从已交付的 [C1 工作契约](https://github.com/loopx-project/loopx/pull/8956)、[Complete Turn 默认路径](https://github.com/loopx-project/loopx/pull/9176)及[原 Turn 执行丢失收口](https://github.com/loopx-project/loopx/pull/9246)继续迁移 C1/C4/C9 调用方。 | 对照原单会话的语义、成果、成本和恢复。退役重复正常路径，双角色独立验收。 |
 
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
@@ -401,6 +401,12 @@ preparation，仅在已验证的结算 effect 中读取恢复租约。这移除�
 的重放。`main@3d15059fef14` 的换代反例会重跑 Host 并结算；候选拒绝该路径，
 同时保留其余对照。完整执行切换、已安装采用、其他后端资格及独立方法／成果收益
 仍开放。
+
+**管家后续工作重试 checkpoint（2026-11-30）。** 现有[管家重试读者](../../../loopx/capabilities/native_chat/steward_monitor_turns.py)
+在发起有界重试前，要求已保存的当前格式执行结果明确记录未写入状态、未扣额、未确认调度。
+不带版本的 Chat 结果沿用历史解释。[持久化记录对照](../../../tests/capabilities/test_steward_monitor_contract.py)
+覆盖完整未写入证据下的重试，以及执行影响缺失、未知或已发生时的拒绝。受管模式模块
+复用一处既有时间戳解析器导入，监控和会话入口均可加载原有 typed owner。
 
 首个任务须确有反馈或方法选择需求。已有链完整时直接复用；有缺口时由真实消费者证明并修复，不为配合示例制造失败。运行实验、训练模型和发布过程各沿原权限，本文不占用其他 lane 配额或预设 PR 数。
 
