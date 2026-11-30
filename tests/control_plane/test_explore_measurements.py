@@ -1,12 +1,18 @@
 """Real Explore capture, strict read, CLI and next-turn score feedback."""
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import io
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
 from tests.control_plane.test_explore_result_writeback import fixture, payload
+from loopx.cli import main as loopx_cli_main
 from loopx.capabilities.explore.result_log import (
     build_explore_finding_event,
     build_explore_result_projection,
@@ -16,7 +22,73 @@ from loopx.capabilities.explore.result_log import (
 )
 from loopx.capabilities.explore.result_writeback import deliver_result_attachment, prepare_result_attachment
 from loopx.capabilities.explore.turn_context import explore_turn_context
-from loopx.control_plane.effect_runtime import EffectRuntimeRejected
+from loopx.control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    close_stale_cleanup_sweeps,
+    restart_effect_runtime,
+)
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _invoke_loopx_argv(arguments: list[str]) -> tuple[int, str, str]:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(REPO)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                exit_code = int(loopx_cli_main(arguments))
+            except SystemExit as exc:
+                exit_code = (
+                    exc.code
+                    if isinstance(exc.code, int)
+                    else (0 if exc.code is None else 1)
+                )
+    finally:
+        os.chdir(previous_cwd)
+    return exit_code, stdout.getvalue(), stderr.getvalue()
+
+
+def _invoke_loopx_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = REPO,
+    raw_guard: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    arguments = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(cwd)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                exit_code = int(loopx_cli_main(arguments))
+            except SystemExit as exc:
+                exit_code = (
+                    exc.code
+                    if isinstance(exc.code, int)
+                    else (0 if exc.code is None else 1)
+                )
+    finally:
+        os.chdir(previous_cwd)
+    return exit_code, json.loads(stdout.getvalue())
+
+
+def _teardown_sqlite_runtime() -> None:
+    restart_effect_runtime(wait_for_exit=True)
+    close_stale_cleanup_sweeps()
 
 
 def measurement(candidate, value, **changes):
@@ -32,16 +104,21 @@ def context(args):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_paired_cli_refresh_rejects_duplicates_then_replays_and_reads_both_candidates(tmp_path, monkeypatch, provider):
+def test_paired_cli_refresh_rejects_duplicates_then_replays_and_reads_both_candidates(
+    tmp_path, monkeypatch, request, provider,
+):
     from canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_quota_settlement_cli import (
-        _write_fixture, _run_cli, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
+        _write_fixture, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
     )
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     import threading
     from urllib.request import urlopen
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _run_cli = _invoke_loopx_cli
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+        request.addfinalizer(_teardown_sqlite_runtime)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}
@@ -144,16 +221,18 @@ def test_tied_finding_times_bound_latest_appends_and_corrections(measured):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_cli_reuses_explicit_context_and_preserves_normalized_history(tmp_path, monkeypatch, provider):
+def test_cli_reuses_explicit_context_and_preserves_normalized_history(tmp_path, monkeypatch, request, provider):
     from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+        request.addfinalizer(_teardown_sqlite_runtime)
     source, runtime, _state = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(source.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}
     source.write_text(json.dumps(config))
     args = dict(registry_path=source, runtime_root=runtime, goal_id="goal-a", agent_id="agent-a")
-    command = [sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(source),
+    command = ["--format", "json", "--registry", str(source),
                "--runtime-root", str(runtime), "explore", "finding", "--goal-id", "goal-a",
                "--agent-id", "agent-a", "--node", "comparison", "--status", "tentative"]
     shared = {key: measurement("first", 8)[key]
@@ -165,11 +244,10 @@ def test_cli_reuses_explicit_context_and_preserves_normalized_history(tmp_path, 
     for index, score in enumerate([8, 9, 6, None]):
         row = {key: value for key, value in measurement(str(index), score).items() if key not in shared}
         observations.write_text(json.dumps([row]))
-        captured = subprocess.run(command + ["--title", f"Measured candidate {index}",
+        rc, out, err = _invoke_loopx_argv(command + ["--title", f"Measured candidate {index}",
             "--finding-id", f"candidate-{index}", "--evidence-ref", row["evidence_ref"],
-            "--measurements-json", str(observations), "--measurement-context-json", str(conditions)],
-            capture_output=True, text=True)
-        assert captured.returncode == 0, captured.stdout + captured.stderr
+            "--measurements-json", str(observations), "--measurement-context-json", str(conditions)])
+        assert rc == 0, out + err
         events = load_explore_result_events_strict(log, goal_id="goal-a")
         assert events[-1]["measurements"] == [measurement(str(index), score)]
         assert "measurement_context" not in events[-1]
@@ -190,23 +268,21 @@ def test_cli_reuses_explicit_context_and_preserves_normalized_history(tmp_path, 
     healthy = log.read_bytes()
     # Even an equal duplicate field must not silently override the shared source.
     observations.write_text(json.dumps([{**row, "evaluation_ref": shared["evaluation_ref"]}]))
-    rejected = subprocess.run(command + ["--title", "Conflicting candidate", "--evidence-ref", row["evidence_ref"],
-        "--measurements-json", str(observations), "--measurement-context-json", str(conditions)],
-        capture_output=True, text=True)
-    assert rejected.returncode != 0
+    rc_dup, _, _ = _invoke_loopx_argv(command + ["--title", "Conflicting candidate", "--evidence-ref", row["evidence_ref"],
+        "--measurements-json", str(observations), "--measurement-context-json", str(conditions)])
+    assert rc_dup != 0
     assert log.read_bytes() == healthy
-    rejected = subprocess.run(command + ["--title", "Missing observations",
-        "--measurement-context-json", str(conditions)], capture_output=True, text=True)
-    assert rejected.returncode != 0
+    rc_missing, _, _ = _invoke_loopx_argv(command + ["--title", "Missing observations",
+        "--measurement-context-json", str(conditions)])
+    assert rc_missing != 0
     assert log.read_bytes() == healthy
     conditions.write_text(json.dumps({**shared, "evaluation_ref": "evaluator:changed"}))
     observations.write_text(json.dumps([{**row, "value": 99,
         "candidate_ref": "candidate:changed", "evidence_ref": "result:changed"}]))
-    changed = subprocess.run(command + ["--title", "Changed evaluation conditions",
+    rc_changed, out_c, err_c = _invoke_loopx_argv(command + ["--title", "Changed evaluation conditions",
         "--finding-id", "changed-condition", "--evidence-ref", "result:changed",
-        "--measurements-json", str(observations), "--measurement-context-json", str(conditions)],
-        capture_output=True, text=True)
-    assert changed.returncode == 0, changed.stdout + changed.stderr
+        "--measurements-json", str(observations), "--measurement-context-json", str(conditions)])
+    assert rc_changed == 0, out_c + err_c
     groups = context(args)["graph"]["measurement_feedback"]
     assert len(groups) == 2
     assert next(group for group in groups if group["evaluation_ref"] == "evaluator:v1")["best"]["value"] == 9
@@ -236,11 +312,15 @@ def test_context_attachment_replays_as_the_equivalent_complete_measurement(tmp_p
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_published_example_compares_candidates_but_isolates_changed_conditions(tmp_path, monkeypatch, provider):
+def test_published_example_compares_candidates_but_isolates_changed_conditions(
+    tmp_path, monkeypatch, request, provider,
+):
     from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
     from loopx.todos import add_goal_todo
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+        request.addfinalizer(_teardown_sqlite_runtime)
     source, runtime, _state = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(source.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}
@@ -349,13 +429,13 @@ def test_cli_capture_readback_and_malformed_history_recovery(tmp_path):
     args = fixture(tmp_path)
     document = tmp_path / "measurement.json"
     document.write_text(json.dumps([measurement("cli", 0)]))
-    command = [sys.executable, "-m", "loopx.cli", "--format", "json", "--registry",
+    command = ["--format", "json", "--registry",
         str(args["registry_path"]), "--runtime-root", str(args["runtime_root"]), "explore", "finding",
         "--goal-id", "research", "--agent-id", "worker", "--node", "prefix-bound",
         "--title", "Measured candidate", "--finding-id", "cli-score", "--status", "tentative",
         "--evidence-ref", "validation:counterexample-1", "--measurements-json", str(document)]
-    captured = subprocess.run(command, capture_output=True, text=True)
-    assert captured.returncode == 0, captured.stdout + captured.stderr
+    rc, out, err = _invoke_loopx_argv(command)
+    assert rc == 0, out + err
     assert context(args)["graph"]["measurement_feedback"][0]["best"]["value"] == 0
     log = explore_result_log_path(args["runtime_root"], "research")
     healthy = log.read_bytes()
@@ -367,8 +447,8 @@ def test_cli_capture_readback_and_malformed_history_recovery(tmp_path):
     log.write_bytes(healthy)
     assert context(args)["graph"]["measurement_feedback"][0]["best"]["value"] == 0
     document.write_text(json.dumps([{**measurement("invalid", 9), "evidence_ref": "validation:unrelated"}]))
-    rejected = subprocess.run(command, capture_output=True, text=True)
-    assert rejected.returncode != 0
+    rc_bad, _, _ = _invoke_loopx_argv(command)
+    assert rc_bad != 0
     assert log.read_bytes() == healthy
 
 

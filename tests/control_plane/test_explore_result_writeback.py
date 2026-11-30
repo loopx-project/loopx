@@ -1,11 +1,23 @@
 from canonical_authority_fixture import assert_todo_read_unchanged, read_fixture_todos
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import io
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
 
 import pytest
 
 from tests.capabilities.test_explore_turn_context import registry
-from loopx.control_plane.effect_runtime import EffectRuntimeRejected
+from loopx.cli import main as loopx_cli_main
+from loopx.control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    close_stale_cleanup_sweeps,
+    restart_effect_runtime,
+)
 from loopx.todos import add_goal_todo, update_goal_todo, list_goal_todos
 from loopx.capabilities.explore.result_writeback import (
     prepare_result_attachment,
@@ -16,6 +28,61 @@ from loopx.capabilities.explore.result_log import (
     explore_result_log_path,
     load_explore_result_events,
 )
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _invoke_loopx_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = REPO,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    arguments = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *arguments],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.returncode, json.loads(result.stdout)
+
+    stdout, stderr = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(cwd)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                exit_code = int(loopx_cli_main(arguments))
+            except SystemExit as exc:
+                exit_code = (
+                    exc.code
+                    if isinstance(exc.code, int)
+                    else (0 if exc.code is None else 1)
+                )
+    finally:
+        os.chdir(previous_cwd)
+    out = stdout.getvalue()
+    return exit_code, json.loads(out)
+
+
+def _teardown_sqlite_runtime() -> None:
+    restart_effect_runtime(wait_for_exit=True)
+    close_stale_cleanup_sweeps()
 
 ATTACHMENT = dict(
     schema_version="explore_result_attachment_v0",
@@ -193,8 +260,9 @@ def test_real_cli_inline_validation_precedes_primary_commit(tmp_path, case):
         build_todo_runtime_shadow_projection,
     )
     from tests.control_plane.test_quota_settlement_cli import (
-        _write_fixture, _run_cli, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
+        _write_fixture, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
     )
+    _run_cli = _invoke_loopx_cli
 
     project, runtime, path = _write_fixture(tmp_path)
     config = json.loads(path.read_text())
@@ -296,7 +364,7 @@ def test_real_cli_inline_validation_precedes_primary_commit(tmp_path, case):
 @pytest.mark.parametrize("source_mode", ["file", "vision", "both", "path_delta", "wide_path_delta", "linked_path_delta"])
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_real_cli_normal_writeback_persists_attachment_and_rejects_conflicting_retry(
-    tmp_path, terminal, interrupted, source_mode, provider, monkeypatch, capsys,
+    tmp_path, terminal, interrupted, source_mode, provider, monkeypatch, capsys, request,
 ):
     from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import (
@@ -306,14 +374,16 @@ def test_real_cli_normal_writeback_persists_attachment_and_rejects_conflicting_r
     from loopx.rollout_event_log import rollout_event_log_path
     from tests.control_plane.test_quota_settlement_cli import (
         _write_fixture,
-        _run_cli,
         GOAL_ID,
         AGENT_ID,
         TODO_ID,
         TURN_ID,
     )
+    _run_cli = _invoke_loopx_cli
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+        request.addfinalizer(_teardown_sqlite_runtime)
     project, runtime, path = _write_fixture(tmp_path)
     config = json.loads(path.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}
@@ -509,7 +579,7 @@ def test_real_cli_normal_writeback_persists_attachment_and_rejects_conflicting_r
         assert first["explore_result_delivery"]["ok"] and first["appended"], first
     index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
     before = index.read_bytes()
-    rc, replay = _run_cli(path, runtime, *args, cwd=project)
+    rc, replay = _run_cli(path, runtime, *args, cwd=project, via_subprocess=interrupted)
     assert rc == 0 and replay["receipt_repaired" if interrupted else "idempotent_replay"], replay
     assert replay["explore_result_delivery"]["ok"], replay
     assert index.read_bytes() == before
@@ -837,14 +907,20 @@ def test_hard_lease_is_required_for_new_delivery_but_not_successful_readback(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_cli_open_capture_release_order_and_readback_replay(tmp_path, provider):
-    from canonical_authority_fixture import initialize_canonical_authority
+def test_real_cli_open_capture_release_order_and_readback_replay(
+    tmp_path, monkeypatch, request, provider,
+):
+    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.control_plane.work_items.task_lease import acquire_task_lease
     from tests.control_plane.test_quota_settlement_cli import (
-        _write_fixture, _run_cli, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
+        _write_fixture, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
     )
+    _run_cli = _invoke_loopx_cli
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+        request.addfinalizer(_teardown_sqlite_runtime)
 
     project, runtime, path = _write_fixture(tmp_path)
     config = json.loads(path.read_text())
