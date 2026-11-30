@@ -1,4 +1,4 @@
-"""configure-goal --registered-agent never clears a roster from values that parse to no id."""
+"""configure-goal never clears a list setting from values that parse to nothing."""
 from __future__ import annotations
 
 import json
@@ -42,3 +42,19 @@ def test_valid_ids_and_explicit_clear_keep_working(tmp_path: Path) -> None:
     assert _roster(registry) == ["agent-a", "agent-c"]
     configure_goal(registry_path=registry, goal_id="selected", clear_registered_agents=True, execute=True)
     assert _roster(registry) == []
+
+
+def _domains(registry: Path) -> list[str]:
+    return json.loads(registry.read_text())["goals"][0].get("spawn_policy", {}).get("allowed_domains", [])
+
+
+@pytest.mark.parametrize("values", [[""], [","], [" , "]])
+def test_empty_or_delimiter_only_allowed_domains_are_rejected(tmp_path: Path, values: list[str]) -> None:
+    registry = _registry(tmp_path)
+    configure_goal(registry_path=registry, goal_id="selected", allowed_domains=["docs"], execute=True)
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="--allowed-domain contained only empty"):
+        configure_goal(registry_path=registry, goal_id="selected", allowed_domains=values, execute=True)
+    assert registry.read_bytes() == before and _domains(registry) == ["docs"]
+    configure_goal(registry_path=registry, goal_id="selected", clear_allowed_domains=True, execute=True)
+    assert _domains(registry) == []

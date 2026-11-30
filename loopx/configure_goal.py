@@ -671,7 +671,13 @@ def configure_goal(
         quota_window_hours, field="quota_window_hours"
     )
     max_children = _non_negative_int(max_children, field="max_children")
+    requested_domain_values = allowed_domains
     allowed_domains = _clean_domains(allowed_domains)
+    if requested_domain_values and not allowed_domains:
+        raise ValueError(
+            "--allowed-domain contained only empty or delimiter-only values; pass at "
+            "least one domain, or use --clear-allowed-domains to clear them"
+        )
     if multi_subagent_feature == "off":
         if max_children not in (None, 0):
             raise ValueError(
