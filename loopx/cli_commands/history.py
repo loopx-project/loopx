@@ -30,20 +30,6 @@ PrintPayload = Callable[
 ]
 
 
-def _error_payload_runtime_root(registry_path: Path, runtime_root_arg: str | None) -> str | None:
-    """Best-effort runtime root for an error payload.
-
-    The failure being reported may be the registry or the default route itself
-    (malformed registry, both default roots holding state); resolving it again
-    must not replace that report with a second traceback.
-    """
-    try:
-        return str(resolve_runtime_root(load_registry(registry_path), runtime_root_arg,
-                                        registry_path=registry_path))
-    except (OSError, ValueError):
-        return None
-
-
 def register_history_command(subparsers: argparse._SubParsersAction) -> None:
     history_parser = subparsers.add_parser(
         "history",
@@ -168,7 +154,7 @@ def handle_history_command(
             payload = {
                 "ok": False,
                 "registry": str(registry_path),
-                "runtime_root": _error_payload_runtime_root(registry_path, runtime_root_arg),
+                "runtime_root": runtime_root_arg,
                 "goal_filter": args.goal_id,
                 "error": str(exc),
             }
@@ -189,7 +175,7 @@ def handle_history_command(
                 "ok": False,
                 "dry_run": not bool(args.execute),
                 "registry": str(registry_path),
-                "runtime_root": _error_payload_runtime_root(registry_path, runtime_root_arg),
+                "runtime_root": runtime_root_arg,
                 "goal_filter": args.goal_id,
                 "error": str(exc),
             }
@@ -227,7 +213,7 @@ def handle_history_command(
                 "ok": False,
                 "dry_run": not bool(args.execute),
                 "registry": str(registry_path),
-                "runtime_root": _error_payload_runtime_root(registry_path, runtime_root_arg),
+                "runtime_root": runtime_root_arg,
                 "goal_filter": args.goal_id,
                 "error": str(exc),
             }
