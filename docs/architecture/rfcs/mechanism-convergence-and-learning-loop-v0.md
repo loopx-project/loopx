@@ -273,7 +273,7 @@ episodes and measure transfer separately after freezing the policy.
 | First real method-feedback loop | Target/Stride/Explore owners connect state, expectations, first-slice execution, results and next judgment on a named task. | Existing-model/record readback of actual adoption, including counterevidence or justified continuation. Repair real missing producers/consumers together without requiring a new model, receipt or framework. |
 | Matched outcomes and forecast calibration | Original research experiments first compare complete-budget outcomes under the existing pilot; qualifying prior forecasts separately test duration/results and other subpredictions. | Frozen conditions, missingness handling and holdout boundaries. Without benefit evidence, improve the design rather than labeling more accurate forecasts better allocation. |
 | Evidence-supported cross-task improvement | Reward Memory carries conditional experience; the original policy owner decides whether to use calibrated/learned values; Skills qualify separately. | Real choices, execution and outcomes in new tasks, including mismatch/counterexamples/revocation and complete cost. Extend application only for callers missing the needed relation. |
-| Execution convergence | C1/C4/C9 and #8266/#8484 migrate entries, results and recovery. | Original single-session semantic/outcome/cost/recovery controls; remove duplicate normal paths and qualify dual roles separately. |
+| Execution convergence | Continue C1/C4/C9 caller migration from the shipped [C1 work contract](https://github.com/loopx-project/loopx/pull/8956), [Complete Turn default](https://github.com/loopx-project/loopx/pull/9176) and [original-Turn execution-loss closeout](https://github.com/loopx-project/loopx/pull/9246). | Preserve single-session semantics, outcomes, costs and recovery. Retire duplicate normal paths and qualify dual roles separately. |
 
 **Source checkpoint: ordinary execution linkage (2026-11-15).** The existing
 [`work Yardstick reader`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
@@ -471,6 +471,18 @@ replay. On `main@3d15059fef14`, the replaced-generation counterexample reruns th
 Host and settles; the candidate refuses it while retaining the other controls.
 Full execution cutover, installed adoption, other-backend qualification and
 independent method/outcome benefit remain open.
+
+**Steward follow-up retry checkpoint (2026-11-30).** The existing
+[Steward retry reader](../../../loopx/capabilities/native_chat/steward_monitor_turns.py)
+requires a saved execution result in the current format to record no state
+write, quota debit or scheduler acknowledgement before starting a bounded retry.
+Unversioned Chat results retain their historical interpretation. Unknown versions
+require verification before retry. The
+[store-backed check](../../../tests/capabilities/test_steward_monitor_contract.py)
+covers retry with complete zero-write evidence and refusal when an effect is
+missing, unknown or already recorded. The managed-mode module uses one import
+of the existing timestamp parser, so both monitor and conversation entrypoints
+can load the typed owner.
 
 The first task needs an actual feedback or method-choice requirement. Reuse complete existing paths; real consumers must demonstrate gaps before repairing them rather than manufacturing a failure for the example. Experiments, training and procedural publication retain original authority. This document allocates neither another lane's quota nor a prescribed PR count.
 
