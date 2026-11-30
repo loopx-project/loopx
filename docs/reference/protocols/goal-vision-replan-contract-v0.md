@@ -793,6 +793,10 @@ An open meta-goal follows the Todo across ordinary Turns in
 recovers the recorded objective and criterion. A continuation with the original
 text remains readable and writable.
 
+The review shows at most six saved questions. If the bound Todo has an open
+question, the review includes its exact previous decision reference even when
+newer questions fill the other slots.
+
 When the continuation omits `evidence_refs`, it reuses up to three distinct
 citations from the same writeback's `path_delta` and `previous_review`, in that
 order. Each must resolve to subsequent settled work on the same Todo and Agent
@@ -834,6 +838,9 @@ Execution, Goal acceptance and gain follow their existing evidence contracts.
 普通工作 Turn 通过 `work_context.stride_meta_goal` 接续未决目标。后续复盘提交
 `todo_id` 和从 `todo_meta_goals` 取得的精确 `previous_decision_ref`。读取时沿用
 已记录的目标和判据。仍可读写带原文的续写。
+
+复盘最多展示六个已记录的问题。当前绑定的 Todo 若有未决问题，即使其余展示位已被更新的
+问题占用，复盘仍会提供该 Todo 的原决策精确引用。
 
 续写省略 `evidence_refs` 时，按顺序从本次写回的 `path_delta` 和 `previous_review`
 复用至多三条不同引用。证据须来自当前 Goal 生命周期内同一 Agent、同一 Todo 的

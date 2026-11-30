@@ -228,6 +228,7 @@ def _build_writeback_projection_context(
     registry_goal: dict[str, Any] | None,
     replan_source_route: Mapping[str, Any] | None,
     guard_scoped: bool,
+    settlement_todo_id: str | None,
     guard_semantic_replan_obligation_id: str | None,
     receipt_bound_guard_recorded_at: str | None,
     receipt_bound_guard_turn_instance_id: str | None,
@@ -298,6 +299,7 @@ def _build_writeback_projection_context(
         goal_status=str((registry_goal or {}).get("status") or "active"),
         receipt_bound_replan_obligation_id=(guard_semantic_replan_obligation_id if guard_scoped else None),
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
+        preferred_todo_id=settlement_todo_id,
         agent_profile=(
             cast(dict[str, Any], cast(dict[str, Any], agent_identity).get("agent_profile"))
             if isinstance(cast(dict[str, Any], agent_identity).get("agent_profile"), dict)
@@ -394,6 +396,7 @@ def qualify_replan_writeback(
         registry_goal=registry_goal,
         replan_source_route=replan_source_route,
         guard_scoped=guard_scoped,
+        settlement_todo_id=settlement_todo_id,
         guard_semantic_replan_obligation_id=guard_semantic_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
@@ -466,6 +469,7 @@ def qualify_replan_writeback(
                     contract if isinstance(contract := (agent_todos or {}).get("goal_acceptance_contract"), Mapping) else None
                 ),
                 todo_items=agent_todo_source_items,
+                preferred_todo_id=settlement_todo_id,
             )
     if not obligation:
         # A validated Todo transition can discharge the read-model obligation

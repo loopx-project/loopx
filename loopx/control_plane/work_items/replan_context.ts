@@ -469,12 +469,18 @@ function projectTodoMetaGoals(
   if (!rows.some(row => metaGoalTodoId(row) !== undefined)) return [];
   const scoped = orderedDecisionRows(rows, request.goal_facts, true);
   const eligible = objects(request.todo_items, "Todo source").filter(todo => eligibleMetaGoalTodo(todo, goal, agent));
-  return [...metaGoalDecisions(scoped, new Set(eligible.map(todo => todo.todo_id)), settled).values()]
-    .slice(0, 6).map(recorded => ({
-      ...metaGoalView(recorded),
-      evidence: metaGoalEvidencePreview(recorded, scoped, settled),
-      ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {}),
-    }));
+  const decisions = metaGoalDecisions(scoped, new Set(eligible.map(todo => todo.todo_id)), settled);
+  const displayed = [...decisions.values()].slice(0, 6);
+  const preferred = decisions.get(request.preferred_todo_id);
+  // Keep existing ordering and context identity when the open question already fits.
+  if (preferred && !preferred.goal.resolution && !displayed.includes(preferred)) {
+    displayed[displayed.length - 1] = preferred;
+  }
+  return displayed.map(recorded => ({
+    ...metaGoalView(recorded),
+    evidence: metaGoalEvidencePreview(recorded, scoped, settled),
+    ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {}),
+  }));
 }
 
 /** Reserve one source-ordered observation per displayed planned Todo before

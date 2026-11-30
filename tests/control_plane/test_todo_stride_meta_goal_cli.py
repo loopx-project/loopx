@@ -280,3 +280,96 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     assert task_record() == {"unavailable": True}
     journal.write_bytes(journal_contents)
     assert task_record() == current
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("count", [6, 7])
+def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, monkeypatch, provider, count):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    project, runtime, registry = fixture._write_fixture(tmp_path)
+    config = json.loads(registry.read_text())
+    config["goals"][0]["quota"]["allowed_slots"] = 20
+    registry.write_text(json.dumps(config))
+    fixture._initialize_fixture_authority(project, runtime, provider=provider)
+    goal, agent = fixture.GOAL_ID, fixture.AGENT_ID
+    identity = ("--goal-id", goal, "--agent-id", agent)
+
+    def cli(*args):
+        code, packet = fixture._run_cli(registry, runtime, *args, cwd=project)
+        assert code == 0, packet.get("error") or packet.get("reason") or packet
+        return packet
+
+    def guard(turn, todo=None):
+        return cli("quota", "should-run", *identity, "--codex-app", "--turn-instance-id", turn,
+            *(("--todo-id", todo) if todo else ()))
+
+    def settle(turn, todo):
+        cli("quota", "spend-slot", *identity, "--todo-id", todo, "--turn-instance-id", turn,
+            "--slots", "1", "--source", "heartbeat", "--execute")
+
+    def record(turn, todo, *args):
+        return cli("refresh-state", *identity, "--todo-id", todo, "--turn-instance-id", turn,
+            "--classification", "measured_work", "--delivery-batch-scale", "implementation",
+            "--delivery-outcome", "outcome_progress", "--no-global-sync", "--suppress-external-sinks", *args)
+
+    def measure(turn, todo, seconds):
+        admission = guard(turn, todo)
+        assert admission["should_run"] and admission["selected_todo"]["todo_id"] == todo
+        record(turn, todo, "--delivery-boundary", "in_flight_continuation", "--progress-result-class", "advanced",
+            "--progress-surface-id", turn, "--progress-probe-kind", "peak-measurement",
+            "--progress-evidence-id", f"measurement:{turn}", "--recommended-action", f"Peak sample was {seconds} seconds.")
+        settle(turn, todo)
+        return admission
+
+    def write_decision(turn, todo, review, meta, *, close=False):
+        context = review["autonomous_replan_obligation"]["replan_context"]
+        stride = deepcopy(review["replan_action_packet"]["stride_control"]["minimal_example"])
+        stride["meta_goal"] = meta
+        if close:
+            stride["action"] = "switch"
+        payload = {**vision({"objective": "Compare peak time to the original limit."},
+            context["evidence"][0]["evidence_ref"]), "stride_decision": stride, "todo_delta": [f"retain:{todo}"]}
+        path = project / "stride-cap-review.json"
+        path.write_text(json.dumps(payload))
+        result = record(turn, todo, "--agent-vision-json", str(path))
+        assert result["autonomous_replan_ack"]["semantic_delta"]["accepted"]
+        code, settled = fixture._run_generated_cli(result["settlement_owed"]["command"],
+            registry_path=registry, cwd=project)
+        assert code == 0, settled
+        return result
+
+    cli("configure-goal", "--goal-id", goal, "--execution-replan-after-turns", "1", "--execute")
+    todos = [fixture.TODO_ID]
+    for index in range(1, count):
+        todos.append(cli("todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", agent,
+            "--text", f"Check the peak behavior of route {index}.", "--task-class", "advancement_task",
+            "--action-kind", "validate", "--target-key", f"peak-route-{index}")["todo_id"])
+    for index, todo in enumerate(todos):
+        measure(f"route-{index}-baseline", todo, 18 + index)
+        turn = f"route-{index}-review"
+        guard(turn)
+        write_decision(turn, todo, guard(turn, todo), {"todo_id": todo,
+            "objective": f"Will route {index} meet the peak time limit?",
+            "resolution_criterion": "Compare the peak sample with the 30 second limit.", "evidence_refs": []})
+
+    oldest = todos[0]
+    ordinary = measure("oldest-route-peak", oldest, 32)
+    original = ordinary["interaction_contract"]["agent_channel"]["work_context"]["stride_meta_goal"]
+    turn = "oldest-route-review"
+    review = fixture._bind_selected_replan_guard(registry, runtime, project, turn, todo_id=oldest)
+    context = review["autonomous_replan_obligation"]["replan_context"]
+    entries = context["todo_meta_goals"]
+    assert [row["meta_goal"]["todo_id"] for row in entries] == [*reversed(todos[-5:]), oldest]
+    bound = entries[-1]
+    assert bound["decision_ref"] == original["decision_ref"]
+    assert bound["meta_goal"] == original["meta_goal"]
+    [evidence] = bound["evidence"]
+    replay = guard(turn)
+    assert replay["autonomous_replan_obligation"]["replan_context"]["context_id"] == context["context_id"]
+    resolved = write_decision(turn, oldest, review, {"todo_id": oldest,
+        "previous_decision_ref": bound["decision_ref"], "evidence_refs": [evidence["evidence_ref"]],
+        "resolution": "The oldest route exceeded the limit at 32 seconds."}, close=True)
+    assert resolved["autonomous_replan_ack"]["semantic_delta"]["meta_goal_evidence_refs"] == [evidence["evidence_ref"]]
+    history = cli("history", *identity, "--evidence-ref", evidence["evidence_ref"])["evidence"]
+    assert history["progress_observation"]["evidence_ids"] == ["measurement:oldest-route-peak"]
