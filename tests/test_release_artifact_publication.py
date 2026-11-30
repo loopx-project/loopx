@@ -1,10 +1,13 @@
 """Publication may resume, but must never replace already published bytes."""
 
+import hashlib
 import importlib.util
+import io
 import json
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -57,6 +60,96 @@ def test_colocated_artifact_cli_never_initializes_the_candidate(tmp_path, isolat
         assert result.stderr and "Traceback" not in result.stderr
         if metadata == "mismatch":
             assert "version mismatch" in result.stderr
+
+
+@pytest.fixture
+def split_artifacts(tmp_path):
+    project = tmp_path / "project"
+    (project / "loopx").mkdir(parents=True)
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "loopx"\nversion = "1.2.3rc1"\n', encoding="utf-8",
+    )
+    (project / "loopx/__init__.py").write_text('__version__ = "1.2.3rc1"\n', encoding="utf-8")
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    for name in ("loopx", "loopx_core", "loopx_workspace"):
+        prefix = f"{name}-1.2.3rc1"
+        (packages / f"{prefix}-py3-none-any.whl").write_bytes(prefix.encode())
+        with tarfile.open(packages / f"{prefix}.tar.gz", "w:gz") as archive:
+            payload = prefix.encode()
+            member = tarfile.TarInfo(f"{prefix}/PKG-INFO")
+            member.size = len(payload)
+            member.mtime = 1_700_000_090
+            archive.addfile(member, io.BytesIO(payload))
+
+    def command(operation, *args, split=True):
+        return subprocess.run(
+            [sys.executable, str(SPEC.origin), "--project-root", str(project), operation,
+             *(["--split"] if split else []), "--dist-dir", str(packages), *map(str, args)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+
+    return packages, tmp_path / "SHA256SUMS", command
+
+
+def test_split_artifacts_normalize_and_verify_all_six_files(split_artifacts):
+    packages, checksums, command = split_artifacts
+    default = command("write-checksums", "--output", checksums, split=False)
+    assert default.returncode == 2 and "unexpected files" in default.stderr
+    normalize = command("normalize-sdist", "--source-date-epoch", 1_700_000_000)
+    assert normalize.returncode == 0, normalize.stderr
+    for sdist in packages.glob("*.tar.gz"):
+        with tarfile.open(sdist, "r:gz") as archive:
+            (member,) = archive.getmembers()
+            assert member.mtime == 1_700_000_000
+            assert archive.extractfile(member).read() == sdist.name.removesuffix(".tar.gz").encode()
+
+    written = command("write-checksums", "--output", checksums)
+    assert written.returncode == 0, written.stderr
+    paths = sorted(packages.iterdir())
+    assert len(paths) == 6
+    assert checksums.read_text(encoding="ascii").splitlines() == [
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" for path in paths
+    ]
+    verify = command("verify-checksums", "--checksum-file", checksums)
+    assert verify.returncode == 0, verify.stderr
+
+    (packages / "loopx_workspace-1.2.3rc1-py3-none-any.whl").write_bytes(b"changed")
+    changed = command("verify-checksums", "--checksum-file", checksums)
+    assert changed.returncode == 2 and "does not match release distributions" in changed.stderr
+
+
+@pytest.mark.parametrize(
+    ("case", "diagnostic"),
+    [
+        ("missing", "expected exactly one wheel and one sdist for loopx-workspace"),
+        ("mixed", "expected exactly one wheel and one sdist for loopx-core"),
+        ("extra", "unexpected files"),
+        ("duplicate", "expected exactly one wheel and one sdist for loopx-core"),
+    ],
+)
+def test_split_artifacts_require_the_exact_inventory(split_artifacts, case, diagnostic):
+    packages, checksums, command = split_artifacts
+    if case == "missing":
+        (packages / "loopx_workspace-1.2.3rc1.tar.gz").unlink()
+    elif case == "mixed":
+        (packages / "loopx_core-1.2.3rc1.tar.gz").rename(packages / "loopx_core-1.2.2.tar.gz")
+    elif case == "extra":
+        (packages / "unlisted-1.2.3rc1.tar.gz").write_bytes(b"unexpected")
+    else:
+        (packages / "loopx_core-1.2.3rc1-1-py3-none-any.whl").write_bytes(b"duplicate")
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2 and diagnostic in result.stderr
+    assert not checksums.exists()
+
+
+def test_split_normalization_preserves_inputs_when_one_sdist_is_malformed(split_artifacts):
+    packages, _, command = split_artifacts
+    (packages / "loopx_workspace-1.2.3rc1.tar.gz").write_bytes(b"unreadable archive")
+    before = {path.name: path.read_bytes() for path in packages.iterdir()}
+    result = command("normalize-sdist", "--source-date-epoch", 1_700_000_000)
+    assert result.returncode == 2 and "cannot normalize sdist" in result.stderr
+    assert {path.name: path.read_bytes() for path in packages.iterdir()} == before
 
 
 def stable_runtime(root, identity, *, current):
