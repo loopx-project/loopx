@@ -91,22 +91,28 @@ function optionalInt(value: unknown, label: string, min: number, max: number): n
   return value;
 }
 
-function cleanTextList(value: unknown, limit = 32): string[] {
-  if (!Array.isArray(value)) return [];
+function boundedReceiptTextList(value: unknown, limit: number): {items: string[]; complete: boolean} {
+  if (!Array.isArray(value)) return {items: [], complete: value === undefined || value === null};
   const seen = new Set<string>();
   const items: string[] = [];
+  let complete = true;
   for (const raw of value) {
     let text = "";
     if (typeof raw === "string") text = raw.trim();
     else if (raw && typeof raw === "object") text = JSON.stringify(raw);
+    else complete = false;
     if (!text) continue;
     const bounded = text.length > 512 ? `${text.slice(0, 509)}...` : text;
+    if (bounded !== text) complete = false;
     if (seen.has(bounded)) continue;
+    if (items.length >= limit) {
+      complete = false;
+      break;
+    }
     seen.add(bounded);
     items.push(bounded);
-    if (items.length >= limit) break;
   }
-  return items;
+  return {items, complete};
 }
 
 export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThenSwapPolicy {
@@ -727,11 +733,11 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
   const context_epoch = requireNonEmptyString(rawRequest.context_epoch, "context_epoch");
   const reclaimed_turns =
     optionalInt(rawRequest.reclaimed_turns, "reclaimed_turns", 0, 1_000_000) ?? 0;
-  const failure_facts = cleanTextList(rawRequest.failure_facts, 32);
+  const {items: failure_facts, complete: failureFactsComplete} = boundedReceiptTextList(rawRequest.failure_facts, 32);
   const raw_dropped_failures =
     optionalInt(rawRequest.dropped_failures, "dropped_failures", 0, 1_000_000) ?? 0;
   const dropped_failures = Math.max(raw_dropped_failures, failure_facts.length);
-  const open_obligations = cleanTextList(rawRequest.open_obligations, 64);
+  const {items: open_obligations, complete: obligationsComplete} = boundedReceiptTextList(rawRequest.open_obligations, 64);
   const source_ref = normalizeSourceRef(rawRequest.source_ref);
   const baseline_bytes = optionalInt(rawRequest.baseline_bytes, "baseline_bytes", 0, 100_000_000);
   const baseline_tokens = optionalInt(rawRequest.baseline_tokens, "baseline_tokens", 0, 100_000_000);
@@ -812,6 +818,8 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
     fallback_reason = "output_truncated";
   } else if (retained_bytes > config.max_output_bytes) {
     fallback_reason = "output_overflow";
+  } else if (!failureFactsComplete || !obligationsComplete) {
+    fallback_reason = "incomplete_receipt_facts";
   } else if (baseline_bytes !== null && (net_savings_bytes ?? -1) < minNetSavings) {
     fallback_reason = "negative_net_savings";
   } else if (tokenGate.evaluated && !tokenGate.passed) {
@@ -1397,8 +1405,10 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   const turn_instance_id = requireNonEmptyString(rawRequest.turn_instance_id, "turn_instance_id");
   const context_epoch = requireNonEmptyString(rawRequest.context_epoch, "context_epoch");
   const rawReceipt = jsonObject(rawRequest.completion_receipt);
-  const receiptFailureFacts = cleanTextList(rawReceipt?.failure_facts ?? rawRequest.failure_facts, 32);
-  const receiptOpenObligations = cleanTextList(rawReceipt?.open_obligations ?? rawRequest.open_obligations, 64);
+  const {items: receiptFailureFacts, complete: failureFactsComplete} =
+    boundedReceiptTextList(rawReceipt?.failure_facts ?? rawRequest.failure_facts, 32);
+  const {items: receiptOpenObligations, complete: obligationsComplete} =
+    boundedReceiptTextList(rawReceipt?.open_obligations ?? rawRequest.open_obligations, 64);
 
   const minSavingsTokens =
     optionalInt(rawRequest.min_net_savings_tokens, "min_net_savings_tokens", 1, 1_000_000)
@@ -1554,6 +1564,7 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   else if (sourceRefInvalid || sourceRef === null) fallbackReason = "missing_source_ref";
   else if (receiptExitCode === null || receiptExitCode !== 0) fallbackReason = "command_error";
   else if (obsCheck !== null && !obsCheck.ok) fallbackReason = obsCheck.reason;
+  else if (!failureFactsComplete || !obligationsComplete) fallbackReason = "incomplete_receipt_facts";
 
   const anchorStep = anchor ? (anchor.anchor_step_index as number) : 0;
   const anchorSurfaceSeq = anchor ? ((anchor.anchor_surface_seq as number | null) ?? null) : null;
