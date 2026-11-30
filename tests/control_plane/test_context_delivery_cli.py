@@ -4,8 +4,10 @@ These tests qualify the CLI and RPC, not native Host retention observation.
 """
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -22,9 +24,39 @@ from loopx.control_plane.quota.turn_envelope import (
     build_turn_envelope, prepare_context_delivery, restore_context_delivery,
 )
 from test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, TODO_ID,
-    _heartbeat_receipt_count, _run_cli, _spend_run_count, _write_fixture,
+    AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID,
+    _heartbeat_receipt_count, _run_cli as _run_cli_subprocess, _spend_run_count, _write_fixture,
 )
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = REPO_ROOT,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        return _run_cli_subprocess(registry_path, runtime, *args, cwd=cwd, raw_guard=raw_guard)
+    from loopx.entrypoint import main as loopx_entrypoint_main
+
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    argv = ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args]
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    previous = Path.cwd()
+    os.chdir(cwd)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                rc = loopx_entrypoint_main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        os.chdir(previous)
+    return rc, json.loads(stdout.getvalue())
 
 
 def _native_reader_args(command):
@@ -422,7 +454,8 @@ def test_real_cli_host_rendezvous_sends_delta_and_keeps_same_capture_full(tmp_pa
                         "--turn-instance-id", "host-context-delivery",
                         "--context-delivery", setting,
                         "--decision-output-root", str(root), "--decision-handoff-socket", str(endpoint),
-                        *(["--codex-context-dir", str(native_directory)] if native_context else []), cwd=project)
+                        *(["--codex-context-dir", str(native_directory)] if native_context else []),
+                        cwd=project, via_subprocess=(host_request == {"scope": scope}))
                     path, raw = future.result(timeout=30)
         assert code == 0, wire
         assert path.read_bytes() == raw
