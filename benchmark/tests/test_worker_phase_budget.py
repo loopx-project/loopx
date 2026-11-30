@@ -378,7 +378,9 @@ print(json.dumps({{'type':'turn.completed'}}),flush=True)
         assert "host_failure" not in receipt
 
 
-def test_turn_retires_frozen_task_postcondition_failed_pending_turn(tmp_path, monkeypatch):
+def _frozen_postcondition_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     import runpy
     import subprocess
     from benchmark.runtime.scheduler import worker_command
@@ -427,33 +429,152 @@ def test_turn_retires_frozen_task_postcondition_failed_pending_turn(tmp_path, mo
         env, python=sys.executable, source=str(src), state_file=str(tmp_path / "scheduler.json"), host_timeout=90,
     ) + ["--once"]
 
-    def tick():
-        subprocess.run(command, cwd=project, env=env, capture_output=True, timeout=120)
-        return json.loads(sorted(wake_logs.glob("*/receipt.json"))[-1].read_text())
+    def tick() -> tuple[int, dict[str, object], str]:
+        proc = subprocess.run(
+            command, cwd=project, env=env, capture_output=True, text=True, timeout=120,
+        )
+        receipt = json.loads(sorted(wake_logs.glob("*/receipt.json"))[-1].read_text())
+        return proc.returncode, receipt, proc.stdout
 
+    return fixture_mod, runtime, workspace_marker, tick
+
+
+def test_turn_frozen_task_postcondition_pauses_without_spin_and_commits_on_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    # (a) & (c): unchanged bad artifact pauses cleanly on 2nd failure (exit 75 -> scheduler 0)
+    # while preserving pending resume_turn_key; repairing after 2nd failure commits the original
+    # Turn on 3rd wake with host_invoked=False.
+    fixture_mod, runtime, workspace_marker, tick = _frozen_postcondition_harness(
+        tmp_path / "pause-then-repair", monkeypatch,
+    )
     pending = runtime / "benchmark-pending-turn.json"
-    first = tick()
+    sched_rc_1, first, _ = tick()
+    assert sched_rc_1 == 1
     assert first["ok"] is False, first
     assert first["turn_execution"]["effects"]["host_invoked"] is True
     assert first["turn_execution"]["validation_stage"] == "task_postcondition"
     assert first["turn_execution"]["validation"]["status"] == "failed"
     assert workspace_marker.read_text() == fixture_mod["_marker_value"](1)
-    assert json.loads(pending.read_text())["resume_turn_key"] == first["turn_execution"]["resume_turn_key"]
+    original_turn_key = first["turn_execution"]["resume_turn_key"]
+    assert json.loads(pending.read_text())["resume_turn_key"] == original_turn_key
 
-    second = tick()
+    sched_rc_2, second, out_2 = tick()
+    assert sched_rc_2 == 0
+    assert "status=wake_requested_stop wake_rc=75" in out_2
     assert second["ok"] is False, second
+    assert second["return_code"] == 1
+    assert second["budget_exhausted"] is True
+    assert second["frozen_postcondition_paused"] is True
     assert second["turn_execution"]["effects"]["host_invoked"] is False
     assert second["turn_execution"]["validation_stage"] == "task_postcondition"
     assert second["turn_execution"]["validation"]["status"] == "failed"
-    assert second.get("pending_turn_retired_reason") == "frozen_task_postcondition_failed"
-    assert not pending.exists()
+    assert "pending_turn_retired_reason" not in second
+    pending_payload = json.loads(pending.read_text())
+    assert pending_payload["resume_turn_key"] == original_turn_key
+    assert pending_payload["frozen_postcondition_failures"] == 1
 
-    third = tick()
+    # Repair the workspace artifact after the pause and resume on wake #3.
+    workspace_marker.write_text(fixture_mod["_marker_value"](2), encoding="utf-8")
+    sched_rc_3, third, _ = tick()
+    assert sched_rc_3 == 0
     assert third["ok"] is True, third
     assert third["turn_execution"]["status"] == "committed"
-    assert third["turn_execution"]["effects"]["host_invoked"] is True
-    assert third["turn_id"] != first["turn_id"]
-    assert workspace_marker.read_text() == fixture_mod["_marker_value"](2)
+    assert third["turn_execution"]["resume_turn_key"] == original_turn_key
+    assert third["turn_execution"]["journal_ref"] == first["turn_execution"]["journal_ref"]
+    assert third["turn_execution"]["effects"]["host_invoked"] is False
+    assert not pending.exists()
+
+    # (b): repairing before 2nd wake commits the original Turn immediately without reinvoking host.
+    fixture_mod_b, runtime_b, marker_b, tick_b = _frozen_postcondition_harness(
+        tmp_path / "repair-before-second", monkeypatch,
+    )
+    pending_b = runtime_b / "benchmark-pending-turn.json"
+    _, b_first, _ = tick_b()
+    assert b_first["ok"] is False
+    b_turn_key = b_first["turn_execution"]["resume_turn_key"]
+    marker_b.write_text(fixture_mod_b["_marker_value"](2), encoding="utf-8")
+    b_rc_2, b_second, _ = tick_b()
+    assert b_rc_2 == 0
+    assert b_second["ok"] is True, b_second
+    assert b_second["turn_execution"]["status"] == "committed"
+    assert b_second["turn_execution"]["resume_turn_key"] == b_turn_key
+    assert b_second["turn_execution"]["effects"]["host_invoked"] is False
+    assert not pending_b.exists()
+
+
+def test_turn_retires_frozen_task_postcondition_when_recovery_cannot_continue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from benchmark.runtime.codex import Execution
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    registry = tmp_path / "registry.json"
+    project.mkdir()
+    runtime.mkdir()
+    registry.write_text("{}", encoding="utf-8")
+    validator = [sys.executable, "-c", "raise SystemExit(0)"]
+    pending = runtime / "benchmark-pending-turn.json"
+    pending.write_text(
+        json.dumps({
+            "resume_turn_key": "sha256:frozen-post",
+            "turn_instance_id": "turn-post",
+            "validation_argv_sha256": Execution(
+                mode="turn", context="resume", validation_command=validator, task_entry="loopx-planned",
+            ).validation_receipt()["validation_argv_sha256"],
+        }),
+        encoding="utf-8",
+    )
+    cli = write_python_host_fixture(
+        tmp_path / "loopx-post-blocked",
+        f"""#!{sys.executable}
+import json, sys
+if "turn" in sys.argv and "run-once" in sys.argv:
+    print(json.dumps({{
+        "ok": False,
+        "status": "failed",
+        "result_kind": "validation_failed",
+        "validation_stage": "task_postcondition",
+        "validation": {{"status": "failed"}},
+        "resume_turn_key": "sha256:frozen-post",
+        "effects": {{"host_invoked": False, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}},
+        "journal_observation": {{
+            "scope": "original_turn",
+            "status": "observed",
+            "recovery_decision": {{"action": "blocked", "can_continue": False}},
+        }},
+    }}))
+    raise SystemExit(1)
+print(json.dumps({{"ok": True, "turn_instance_id": "turn-post"}}))
+""",
+    )
+    wake_logs = tmp_path / "logs" / "wakes"
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    env = worker_env(project) | {
+        "HOME": str(tmp_path / "isolated-home"),
+        "LOOPX_CLI": str(cli),
+        "LOOPX_GOAL_ID": "goal-post",
+        "LOOPX_AGENT_ID": "agent-post",
+        "LOOPX_REGISTRY": str(registry),
+        "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_EXECUTION_MODE": "turn",
+        "LOOPX_TASK_ENTRY": "loopx-planned",
+        "LOOPX_ITERATION_CONTEXT": "resume",
+        "LOOPX_TASK_STAGE": "execute",
+        "LOOPX_VALIDATION_COMMAND_JSON": json.dumps(validator),
+        "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"),
+        "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs),
+        "LOOPX_USAGE_PING": "0",
+    }
+    monkeypatch.setenv("HOME", env["HOME"])
+    receipt = worker.run_once(env)
+    assert receipt["ok"] is False, receipt
+    assert receipt.get("pending_turn_retired_reason") == "frozen_task_postcondition_failed"
+    assert not receipt.get("budget_exhausted")
     assert not pending.exists()
 
 

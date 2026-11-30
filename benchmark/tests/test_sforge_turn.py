@@ -126,7 +126,7 @@ def test_turn_arm_settles_only_independently_validated_original_work(tmp_path, m
     assert fixture["_quota_spend_count"](runtime) == 1
 
 
-def test_turn_arm_retires_frozen_task_postcondition_failed_pending_turn(tmp_path, monkeypatch):
+def test_turn_arm_pauses_and_resumes_frozen_task_postcondition_failed_pending_turn(tmp_path, monkeypatch):
     pytest.importorskip("sforge")
     pytest.importorskip("harbor")
     from sforge.harness.config import SForgeConfig
@@ -177,32 +177,39 @@ def test_turn_arm_retires_frozen_task_postcondition_failed_pending_turn(tmp_path
     ) + ["--once"]
 
     def tick():
-        subprocess.run(command, cwd=project, env=env, capture_output=True, timeout=120)
-        return json.loads(sorted(wake_logs.glob("*/receipt.json"))[-1].read_text())
+        proc = subprocess.run(command, cwd=project, env=env, capture_output=True, timeout=120)
+        return proc.returncode, json.loads(sorted(wake_logs.glob("*/receipt.json"))[-1].read_text())
 
     pending = runtime / "benchmark-pending-turn.json"
-    first = tick()
+    rc_1, first = tick()
+    assert rc_1 == 1
     assert first["ok"] is False
     assert first["turn_execution"]["effects"]["host_invoked"] is True
     assert first["turn_execution"]["validation_stage"] == "task_postcondition"
     assert first["turn_execution"]["validation"]["status"] == "failed"
     assert workspace_marker.read_text() == fixture["_marker_value"](1)
-    assert json.loads(pending.read_text())["resume_turn_key"] == first["turn_execution"]["resume_turn_key"]
+    original_turn_key = first["turn_execution"]["resume_turn_key"]
+    assert json.loads(pending.read_text())["resume_turn_key"] == original_turn_key
 
-    second = tick()
+    rc_2, second = tick()
+    assert rc_2 == 0
     assert second["ok"] is False
+    assert second["budget_exhausted"] is True
+    assert second["frozen_postcondition_paused"] is True
     assert second["turn_execution"]["effects"]["host_invoked"] is False
     assert second["turn_execution"]["validation_stage"] == "task_postcondition"
     assert second["turn_execution"]["validation"]["status"] == "failed"
-    assert second.get("pending_turn_retired_reason") == "frozen_task_postcondition_failed"
-    assert not pending.exists()
+    assert "pending_turn_retired_reason" not in second
+    assert json.loads(pending.read_text())["resume_turn_key"] == original_turn_key
 
-    third = tick()
+    workspace_marker.write_text(fixture["_marker_value"](2), encoding="utf-8")
+    rc_3, third = tick()
+    assert rc_3 == 0
     assert third["ok"] is True, third
     assert third["turn_execution"]["status"] == "committed"
-    assert third["turn_execution"]["effects"]["host_invoked"] is True
-    assert third["turn_id"] != first["turn_id"]
-    assert workspace_marker.read_text() == fixture["_marker_value"](2)
+    assert third["turn_execution"]["resume_turn_key"] == original_turn_key
+    assert third["turn_execution"]["journal_ref"] == first["turn_execution"]["journal_ref"]
+    assert third["turn_execution"]["effects"]["host_invoked"] is False
     assert not pending.exists()
 
 

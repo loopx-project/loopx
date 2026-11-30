@@ -926,10 +926,23 @@ def run_once(env: dict[str, str]) -> dict:
                         if isinstance(result.get("journal_observation"), Mapping)
                         else {}
                     )
+                    recovery_section = (
+                        result.get("recovery")
+                        if isinstance(result.get("recovery"), Mapping)
+                        else {}
+                    )
                     recovery_decision = (
                         journal_obs.get("recovery_decision")
                         if isinstance(journal_obs.get("recovery_decision"), Mapping)
-                        else {}
+                        else (
+                            result.get("recovery_decision")
+                            if isinstance(result.get("recovery_decision"), Mapping)
+                            else (
+                                recovery_section.get("planned")
+                                if isinstance(recovery_section.get("planned"), Mapping)
+                                else {}
+                            )
+                        )
                     )
                     frozen_writeback_failed = had_resume_key and (
                         (
@@ -946,8 +959,25 @@ def run_once(env: dict[str, str]) -> dict:
                     if receipt["ok"]:
                         pending_path.unlink()
                     elif frozen_postcondition_failed:
-                        pending_path.unlink(missing_ok=True)
-                        receipt["pending_turn_retired_reason"] = "frozen_task_postcondition_failed"
+                        if recovery_decision.get("can_continue") is False:
+                            pending_path.unlink(missing_ok=True)
+                            receipt["pending_turn_retired_reason"] = "frozen_task_postcondition_failed"
+                        else:
+                            # Preserve the original Turn while signaling an unattended
+                            # scheduler stop so identical retries do not spin.
+                            from loopx.control_plane.runtime.document_io import (
+                                atomic_write_private_json,
+                            )
+
+                            pending["resume_turn_key"] = (
+                                result.get("resume_turn_key") or pending["resume_turn_key"]
+                            )
+                            pending["frozen_postcondition_failures"] = (
+                                int(pending.get("frozen_postcondition_failures") or 0) + 1
+                            )
+                            atomic_write_private_json(pending_path, pending)
+                            receipt["frozen_postcondition_paused"] = True
+                            receipt["budget_exhausted"] = True
                     elif frozen_writeback_failed:
                         pending_path.unlink(missing_ok=True)
                         receipt["pending_turn_retired_reason"] = "frozen_writeback_failed"
