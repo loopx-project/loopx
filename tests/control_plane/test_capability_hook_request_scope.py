@@ -432,3 +432,76 @@ def test_failed_global_decode_alias_does_not_leave_untracked_snapshot_poisoning(
 
     unscoped_recovered = agent_registry.load_goal_from_registry(global_alias, "g1")
     assert unscoped_recovered is not None and unscoped_recovered["title"] == "A-original"
+
+
+def test_capability_hook_request_scope_pins_and_resets_effect_runtime_request_scope(
+    monkeypatch,
+) -> None:
+    import loopx.control_plane.capability_hooks as capability_hooks
+    import loopx.control_plane.effect_runtime as effect_runtime
+    from loopx.control_plane.hook_runtime.contracts import (
+        InteractionProjectionHookRegistration,
+        TurnStartHookRegistration,
+    )
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    with capability_hook_request_scope():
+        outer = effect_runtime._REQUEST_RUNTIME_REVISION.get()
+        assert outer is not None
+        with capability_hook_request_scope():
+            assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is outer
+
+        observed_scopes = []
+
+        def spy_result(method, _params):
+            observed_scopes.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+            if method == "capability_hook.interaction_projection.validate":
+                return {"status": "skipped"}
+            return {"status": "admitted"}
+
+        monkeypatch.setattr(capability_hooks, "effect_runtime_result", spy_result)
+        capability_hooks.dispatch_interaction_projection_hooks(
+            [
+                InteractionProjectionHookRegistration(
+                    hook_id="fixture.projection",
+                    capability_id="fixture_cap",
+                    projection_slots=("slot_a",),
+                    requested_read_scope=("goal_status",),
+                    producer=lambda: {},
+                )
+            ]
+        )
+        capability_hooks.dispatch_turn_start_hooks(
+            [
+                TurnStartHookRegistration(
+                    hook_id="fixture.turn_start",
+                    capability_id="fixture_cap",
+                    requested_read_scope=("goal_status",),
+                    requested_write_scope=(),
+                    producer=lambda: {},
+                )
+            ]
+        )
+        assert [step for step, _ in observed_scopes] == [
+            "capability_hook.interaction_projection.validate_registration",
+            "capability_hook.interaction_projection.validate",
+            "capability_hook.turn_start.validate_registration",
+            "capability_hook.turn_start.validate",
+        ]
+        assert all(scope is outer for _, scope in observed_scopes)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with capability_hook_request_scope():
+            assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None
+            raise RuntimeError("boom")
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    with effect_runtime.effect_runtime_request_scope():
+        caller_outer = effect_runtime._REQUEST_RUNTIME_REVISION.get()
+        assert caller_outer is not None
+        with capability_hook_request_scope():
+            assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is caller_outer
+        assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is caller_outer
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

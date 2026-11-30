@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import shlex
 import subprocess
@@ -11,6 +13,25 @@ import pytest
 
 from loopx.control_plane.runtime.agent_evidence_history import goal_history_runs
 from loopx.control_plane.work_items.replan_context_codec import project_replan_context, replan_history_from_status
+from loopx.entrypoint import main as entrypoint_main
+
+
+def _run_cli(args: list[str], *, via_subprocess: bool = False) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    returncode = 0
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            returncode = int(entrypoint_main(list(args)))
+    except SystemExit as exc:
+        returncode = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout.getvalue(), stderr=stderr.getvalue())
 
 
 def _run(**changes):
@@ -169,22 +190,21 @@ def test_real_history_reads_the_projected_reference_and_rejects_stale_scope(tmp_
                                     source_status={"registry": str(registry), "runtime_root": str(runtime),
                                                    "run_history": {"goals": []}})
     evidence = context["evidence"][0]
-    prefix = [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json"]
+    prefix = ["--registry", str(registry), "--format", "json"]
     args = shlex.split(evidence["read_action"])[1:]
     assert "--registry" in args and "--runtime-root" in args
-    result = subprocess.run([*prefix, *args], capture_output=True, text=True, check=False)
+    result = _run_cli([*prefix, *args], via_subprocess=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["evidence"]["health_check"] == _run()["health_check"]
     for agent in ("agent-b", "missing-agent"):
-        rejected = subprocess.run([*prefix, *[agent if arg == "agent-a" else arg for arg in args]],
-                                  capture_output=True, text=True, check=False)
+        rejected = _run_cli([*prefix, *[agent if arg == "agent-a" else arg for arg in args]])
         assert rejected.returncode == 1
         assert "unavailable" in json.loads(rejected.stdout)["error"]
     index.write_text("")
-    stale = subprocess.run([*prefix, *args], capture_output=True, text=True, check=False)
+    stale = _run_cli([*prefix, *args])
     assert stale.returncode == 1
     assert "unavailable" in json.loads(stale.stdout)["error"]
-    removed = subprocess.run([*prefix, "evidence-log"], capture_output=True, text=True, check=False)
+    removed = _run_cli([*prefix, "evidence-log"])
     assert removed.returncode == 2
     assert "invalid choice" in removed.stderr
     assert not (runtime / "goals/evidence-goal/rollout-event-log.jsonl").exists()
@@ -219,7 +239,7 @@ def test_old_evidence_survives_display_limit_and_core_goal_uses_registered_state
     assert context["core_goal"]["acceptance_contract"]["scope"]["kind"] == "selected_work"
     command = context["evidence_read_action_template"].replace(
         "{evidence_ref}", context["evidence"][-1]["evidence_ref"])
-    result = subprocess.run([sys.executable, "-m", "loopx.cli", *shlex.split(command)[1:]], capture_output=True, text=True)
+    result = _run_cli(shlex.split(command)[1:])
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["evidence"]["progress_observation"]["evidence_ids"] == ["old-best"]
 
@@ -252,8 +272,7 @@ def test_generated_omitted_read_recovers_full_agent_history_before_limit(tmp_pat
     assert context["evidence_count"] == 221
     assert context["omitted_evidence"]["distinct_observation_count"] == 18
     args = shlex.split(context["omitted_evidence"]["read_action"])[1:]
-    prefix = [sys.executable, "-m", "loopx.cli"]
-    result = subprocess.run([*prefix, *args], capture_output=True, text=True)
+    result = _run_cli(args, via_subprocess=(peer_count == 0))
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
     goal = payload["goals"][0]
@@ -264,7 +283,7 @@ def test_generated_omitted_read_recovers_full_agent_history_before_limit(tmp_pat
         assert {row["progress_observation"]["surface_id"] for row in rows} == expected
     assert goal["latest_status_run"]["agent_id"] == "agent-a"
     short_args = ["10" if arg == "221" else arg for arg in args]
-    short = subprocess.run([*prefix, *short_args], capture_output=True, text=True)
+    short = _run_cli(short_args)
     assert short.returncode == 0, short.stdout + short.stderr
     short_payload = json.loads(short.stdout)
     assert len(short_payload["runs"]) == len(short_payload["goals"][0]["latest_runs"]) == 10
@@ -359,9 +378,11 @@ def test_matched_accounting_keeps_new_health_and_all_published_references(tmp_pa
     source = "".join(json.dumps(row) + "\n" for row in (work, accounting))
     index.write_text(source)
     for row in old["evidence"]:
-        result = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-            "--runtime-root", str(runtime), "--format", "json", "history", "--goal-id", "evidence-goal",
-            "--agent-id", "agent-a", "--evidence-ref", row["evidence_ref"]], capture_output=True, text=True)
+        result = _run_cli([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "history", "--goal-id", "evidence-goal", "--agent-id", "agent-a",
+            "--evidence-ref", row["evidence_ref"],
+        ])
         assert result.returncode == 0, result.stdout + result.stderr
         assert json.loads(result.stdout)["evidence"]["recommended_action"] == work["recommended_action"]
     assert index.read_text() == source

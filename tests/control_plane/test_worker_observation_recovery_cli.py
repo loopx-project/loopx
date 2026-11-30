@@ -1,6 +1,8 @@
 """Worker input aliases and liveness polling preserve the original unknown work."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -14,13 +16,72 @@ import loopx
 from canonical_authority_fixture import isolate_sqlite_runtime
 from research_worker_readback_fixture import AGENT, GOAL, _write_authority
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.quota.host_poll_receipts import (
     read_host_worker_observations,
     receipt_path_for_goal,
 )
+from loopx.entrypoint import main as entrypoint_main
 
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_isolated_runtime(monkeypatch):
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_cli(
+    args: list[str],
+    *,
+    check: bool = False,
+    cwd: Path | None = None,
+    timeout: int = 90,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=check,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    returncode = 0
+    ctx = contextlib.chdir(cwd) if cwd is not None else contextlib.nullcontext()
+    try:
+        with ctx, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            returncode = int(entrypoint_main(list(args)))
+    except SystemExit as exc:
+        returncode = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, args, output=stdout.getvalue(), stderr=stderr.getvalue())
+    return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout.getvalue(), stderr=stderr.getvalue())
+
+
+def _run_emitted_cli(
+    command_tokens: list[str],
+    *,
+    check: bool = True,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if len(command_tokens) >= 3 and command_tokens[1:3] == ["-m", "loopx.cli"]:
+        cli_args = list(command_tokens[3:])
+    elif command_tokens and Path(command_tokens[0]).name == "loopx":
+        cli_args = list(command_tokens[1:])
+    else:
+        return subprocess.run(
+            command_tokens,
+            check=check,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    return _run_cli(cli_args, check=check, timeout=90, via_subprocess=via_subprocess)
 
 
 def _worker_fixture(tmp_path, monkeypatch, provider):
@@ -51,13 +112,13 @@ def _run_worker(runtime, registry, count, host, agent):
     ], cwd=host.parent / "project", capture_output=True, text=True, timeout=120)
 
 
-def _poll(runtime, registry, agent, *, record=False, extra=(), profile="generic_cli", wire=False):
-    result = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--registry", str(registry),
+def _poll(runtime, registry, agent, *, record=False, extra=(), profile="generic_cli", wire=False, via_subprocess=False):
+    result = _run_cli([
+        "--registry", str(registry),
         "--runtime-root", str(runtime), "--format", "json",
         "quota", "should-run", "--goal-id", GOAL, "--agent-id", agent,
         "--runtime-profile", profile, *(["--record-host-poll"] if record else []), *extra,
-    ], cwd=registry.parent / "project", capture_output=True, text=True, timeout=90)
+    ], cwd=registry.parent / "project", timeout=90, via_subprocess=via_subprocess)
     assert result.returncode == 0, result.stdout + result.stderr
     payload = (
         json.loads(result.stdout) if wire
@@ -89,8 +150,11 @@ def test_original_capture_retains_the_emitted_poll_observation(
         native = tmp_path / "native-context"
         native.mkdir(mode=0o700)
         options.extend(["--codex-context-dir", str(native)])
-    emitted = _poll(runtime, registry, AGENT, record=observation != "off", extra=options, wire=True,
-                    profile="codex_app_heartbeat" if wire == "native" else "generic_cli")
+    emitted = _poll(
+        runtime, registry, AGENT, record=observation != "off", extra=options, wire=True,
+        profile="codex_app_heartbeat" if wire == "native" else "generic_cli",
+        via_subprocess=(wire == "native" and observation == "recorded"),
+    )
     original = (capture / "decision.json").read_bytes()
     source = json.loads(original)
     assert source["quota"]["spent_slots"] == 0
@@ -148,8 +212,11 @@ def test_original_capture_retains_the_emitted_poll_observation(
         assert envelope["writeback"]["settlement_identity"] == prior["writeback"]["settlement_identity"]
         assert actual["source_decision_hash"] != prior["action_signature"]["source_decision_hash"]
         assert actual == build_turn_envelope(source)["action_signature"]
-        review = subprocess.run(shlex.split(envelope["replan_action_packet"]["review"]),
-                                check=True, capture_output=True, text=True, timeout=90)
+        inline_subproc = observation == "recorded"
+        review = _run_emitted_cli(
+            shlex.split(envelope["replan_action_packet"]["review"]),
+            via_subprocess=inline_subproc,
+        )
         assert json.loads(review.stdout)["source_hash"] == actual["source_decision_hash"]
         reader = shlex.split((emitted.get("detail_ref") or envelope["detail_ref"])["full_decision"])
     else:
@@ -166,20 +233,14 @@ def test_original_capture_retains_the_emitted_poll_observation(
                 if page["eof"]:
                     assert len(raw) == page["total_bytes"]
                     return json.loads(raw)
-                page = json.loads(subprocess.run(
-                    shlex.split(page["next_command"]),
-                    check=True, capture_output=True, text=True, timeout=90,
-                ).stdout)
+                page = json.loads(_run_emitted_cli(shlex.split(page["next_command"])).stdout)
 
-        first = json.loads(subprocess.run(
-            reader, check=True, capture_output=True, text=True, timeout=90,
-        ).stdout)
+        first = json.loads(_run_emitted_cli(reader, via_subprocess=(observation == "recorded")).stdout)
         if first.get("schema_version") == "context_capture_page_v1":
             recovered = read_paged_json(first)
         elif first.get("schema_version") == "context_capture_navigation_v1":
-            recovered = read_paged_json(json.loads(subprocess.run(
+            recovered = read_paged_json(json.loads(_run_emitted_cli(
                 shlex.split(first["recovery"]["command"]),
-                check=True, capture_output=True, text=True, timeout=90,
             ).stdout))
         else:
             recovered = first
@@ -188,8 +249,7 @@ def test_original_capture_retains_the_emitted_poll_observation(
             assert_complete_turn_decision(recovered)
         assert recovered["host_poll_receipt"] == expected
     else:
-        page = subprocess.run([*reader, "--select", "/host_poll_receipt"],
-                              check=True, capture_output=True, text=True, timeout=90)
+        page = _run_emitted_cli([*reader, "--select", "/host_poll_receipt"])
         recovered = json.loads(page.stdout)
         assert recovered["ok"] is True and recovered["offset"] == 0 and recovered["eof"] is True
         assert len(recovered["content"].encode()) == recovered["total_bytes"]
