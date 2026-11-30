@@ -489,8 +489,10 @@ These reads do not enter the guard, update authority, or spend quota.
 For supporting fields folded by the existing native Progressive owner,
 `context_details.unread_context_index` contains the current complete
 `projection.json` source path/digest and exact `pointers`. The initial reader
-shows that index; a file-backed warm delta repeats it in full even when its
-pointers are unchanged. Each pointer uses the ordinary `context-read`
+and file-backed warm delta show the current source and read obligations.
+The delta encodes the pointer list using the same lossless rules as other fields.
+Use this capture's `recovery.command` with `--select /context_details/unread_context_index`
+to discover the exact current list without the baseline. Each pointer uses the ordinary `context-read`
 `--capture-file`, `--capture-sha256` and `--select` route, independently of any
 previous packet, retained model input or patch chain. These addresses belong to
 the complete source, not the derived `required-context.json` recovery view.
@@ -509,7 +511,9 @@ cross-host rollout and trusted coverage observation remain C1/C2 work.
 
 中文：现有原生 Progressive owner 折叠的支持字段，在
 `context_details.unread_context_index` 中列出当前完整 `projection.json` 的路径、
-摘要和精确 `pointers`。首读呈现该索引；文件 warm delta 即使指针未变也完整重发。
+摘要和精确 `pointers`。首读和基于文件的暖差分都显示当前完整源地址及读取义务。
+差分中的地址清单沿用其他字段的无损编码。无需基线，可在本次捕获的
+`recovery.command` 加 `--select /context_details/unread_context_index` 读回当前清单。
 各指针通过普通 `context-read --capture-file ... --capture-sha256 ... --select ...`
 独立读取，不依赖旧包、模型保留或补丁链；它们属于完整源，不属于派生 required view。
 `coverage_confirmed=false` 表示没有可信模型可见覆盖见证，选读、EOF或文件回执不会

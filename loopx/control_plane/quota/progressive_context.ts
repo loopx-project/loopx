@@ -12,7 +12,8 @@ import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE, hasUnboun
   from "../work_items/interaction_contract.ts";
 import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
   type ProjectionSourceValues} from "./diagnostic_projection.ts";
-import {encodeContextDelivery, fileNavigationPaths} from "./context_delivery.ts";
+import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
+  SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
 import {SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
@@ -1194,15 +1195,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     }
     pointers.push(pointer(path));
   };
-  const details = object(context.context_details), unread = object(details?.unread_context_index);
-  const supportingSource = object(unread?.source);
-  const inlineSupportingDetails = unread && Object.keys(unread).every(key => ["source", "coverage_confirmed", "read_before_dependent_work", "pointers", "source_blocks"].includes(key))
-      && (unread.source_blocks === undefined || Array.isArray(unread.source_blocks)
-        && unread.source_blocks.every(pointer => typeof pointer === "string")) && unread.coverage_confirmed === false
-      && unread.read_before_dependent_work === true && Array.isArray(unread.pointers)
-      && unread.pointers.every(pointer => typeof pointer === "string")
-      && typeof supportingSource?.path === "string" && typeof supportingSource.sha256 === "string"
-      && typeof details?.instruction === "string" && details.instruction.length > 0;
+  const details = object(context.context_details);
+  const supportingSource = supportingIndexSource(details);
   for (const field of decisionFields) include(field);
   // A staged replan has already replaced inline acceptance with a pinned
   // review reader. Deliver its first action and ordering without writeback.
@@ -1418,8 +1412,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       && typeof requirements.cold_read_instruction === "string"
       && Array.isArray(outcomes) && outcomes.length > SCOPED_OUTCOME_THRESHOLD;
     const canDeferSuggested = openingBudget !== undefined && readyIdentity !== undefined && expanded.size > 0
-      && inlineSupportingDetails && details?.outcome_support_from_id === true
-      && details.path === supportingSource?.path && details.sha256 === supportingSource?.sha256
+      && supportingSource && details?.outcome_support_from_id === true
+      && details.path === supportingSource.path && details.sha256 === supportingSource.sha256
       && typeof details.command_template === "string" && details.command_template.length > 0;
     const referenced = canDeferSuggested && Array.isArray(outcomes) ? outcomes.filter((value, index) => {
       const row = object(value);
@@ -1449,8 +1443,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       }
       // The id selection already carries the same absolute outcome address.
       // Keep aliases whose source, value or read guidance cannot be verified.
-      if (!(inlineSupportingDetails && details?.outcome_support_from_id === true
-          && details.path === supportingSource?.path && details.sha256 === supportingSource?.sha256
+      if (!(supportingSource && details?.outcome_support_from_id === true
+          && details.path === supportingSource.path && details.sha256 === supportingSource.sha256
           && typeof outcomeId === "string" && row?.supporting_material_pointer === pointer(outcome)))
         include(...outcome, "supporting_material_pointer");
     });
@@ -1528,8 +1522,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   if (deferredReentry) opening.push(...pointers.splice(planStart));
   // Keep the pinned supporting-read route and its obligations inline.
   // The complete index is available at the same captured address.
-  if (inlineSupportingDetails) {
-    for (const field of ["source", "coverage_confirmed", "read_before_dependent_work"])
+  if (supportingSource) {
+    for (const field of SUPPORTING_INDEX_HEADER_FIELDS)
       include("context_details", "unread_context_index", field);
     include("context_details", "instruction");
     include("context_details", "command_template");
