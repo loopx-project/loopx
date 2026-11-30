@@ -1311,6 +1311,7 @@ def collect_status(
     activation_state_filter: str | None = None,
     agent_lane_id: str | None = None,
     allow_missing_registry: bool = False,
+    allow_unsealed_empty_status: bool = False,
     include_presentation_projections: bool = True,
     tolerate_malformed_settlement_history: bool = False,
 ) -> dict[str, object]:
@@ -1318,6 +1319,7 @@ def collect_status(
         return _collect_status_read_model(
             registry_path=registry_path,
             allow_missing_registry=allow_missing_registry,
+            allow_unsealed_empty_status=allow_unsealed_empty_status,
             runtime_root_override=runtime_root_override,
             limit=limit,
             include_task_graph=include_task_graph,

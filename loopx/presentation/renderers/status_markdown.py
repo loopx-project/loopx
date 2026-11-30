@@ -121,6 +121,7 @@ def append_status_overview_markdown(
         f"- runs: `{payload.get('run_count')}`",
         *render_projection_envelope_markdown(payload.get("projection_envelope")),
     ])
+    _append_scalar_fields(lines, payload, "- ", ("diagnostic_code", "recommended_action"))
     status_contract = _map(payload.get("status_contract"))
     if status_contract:
         lines.append(
