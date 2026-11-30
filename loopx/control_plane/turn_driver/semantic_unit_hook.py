@@ -70,6 +70,7 @@ def _run_semantic_unit_obs_command(
     context_epoch: str,
     prefix_digest: str | None,
     quiescent_boundary: bool,
+    can_measure_savings: bool,
     cwd: object,
 ) -> tuple[dict[str, object] | None, bool]:
     raw_obs = fold_cfg.get("obs_next_cmd")
@@ -106,6 +107,9 @@ def _run_semantic_unit_obs_command(
     )
     if not safety.get("eligible"):
         return obs, False
+    if not can_measure_savings:
+        # An unmeasured baseline cannot justify replacing the original context.
+        return None, False
     argv = list(safety["safety"]["argv"])
     run_result = run_bounded_prefetch_subprocess(
         argv,
@@ -226,16 +230,6 @@ def _evaluate_semantic_unit_fold(
 ) -> dict[str, object]:
     raw_prefix = fold_req.get("prefix_digest")
     prefix_digest = raw_prefix if isinstance(raw_prefix, str) else None
-    obs_payload, obs_executed = _run_semantic_unit_obs_command(
-        fold_req,
-        anchor=anchor,
-        todo_id=todo_id,
-        turn_instance_id=turn_instance_id,
-        context_epoch=context_epoch,
-        prefix_digest=prefix_digest,
-        quiescent_boundary=quiescent,
-        cwd=cwd,
-    )
     encoding_name = str(fold_req.get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
     baseline_tokens = _opt_int(fold_req.get("baseline_tokens"))
     baseline_bytes = _opt_int(fold_req.get("baseline_bytes"))
@@ -252,6 +246,17 @@ def _evaluate_semantic_unit_fold(
         if baseline_bytes is None:
             baseline_bytes = len(baseline_text.encode("utf-8"))
 
+    obs_payload, obs_executed = _run_semantic_unit_obs_command(
+        fold_req,
+        anchor=anchor,
+        todo_id=todo_id,
+        turn_instance_id=turn_instance_id,
+        context_epoch=context_epoch,
+        prefix_digest=prefix_digest,
+        quiescent_boundary=quiescent,
+        can_measure_savings=baseline_tokens is not None and tokenizer_meta is not None,
+        cwd=cwd,
+    )
     replacement_tokens = _opt_int(fold_req.get("replacement_tokens"))
     raw_receipt = fold_req.get("completion_receipt")
     def call_fold(

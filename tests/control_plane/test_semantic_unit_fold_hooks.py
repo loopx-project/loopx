@@ -189,7 +189,15 @@ def test_codex_context_hook_semantic_unit_fold_emits_consumes_and_replays_once(
 
 @pytest.mark.parametrize(
     "case_name",
-    ["missing_receipt", "non_quiescent", "command_error", "negative_savings", "prefix_mismatch"],
+    [
+        "missing_receipt",
+        "non_quiescent",
+        "command_error",
+        "negative_savings",
+        "zero_savings",
+        "tokenizer_unavailable",
+        "prefix_mismatch",
+    ],
 )
 def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_name: str,
@@ -271,6 +279,14 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
         obs_cmd["command"] = ["cat", str(tmp_path / "missing-obs-file.txt")]
     elif case_name == "negative_savings":
         fold_spec["baseline_text"] = "short"
+    elif case_name == "zero_savings":
+        fold_spec.update(
+            baseline_tokens=100,
+            replacement_tokens=100,
+            tokenizer={"name": "fixture", "encoding": "o200k_base"},
+        )
+    elif case_name == "tokenizer_unavailable":
+        monkeypatch.setattr(hook_mod, "count_verifiable_tokens", lambda *args, **kwargs: None)
     elif case_name == "prefix_mismatch":
         fold_spec["prefix_digest"] = "9" * 64
 
@@ -285,6 +301,18 @@ def test_codex_context_hook_semantic_unit_fails_closed_keep_raw(
     assert "retained obligation" in res["hookSpecificOutput"]["additionalContext"]
     if case_name in {"missing_receipt", "non_quiescent", "prefix_mismatch"}:
         assert obs_spawns == [], f"pre-check must prevent obs_next_cmd execution for {case_name}"
+    if case_name == "tokenizer_unavailable":
+        assert fold_out["fallback_reason"] == "token_estimation_unavailable"
+        assert fold_out["baseline_tokens"] is None
+        assert fold_out["replacement_tokens"] is None
+        assert fold_out["net_savings_tokens"] is None
+        assert fold_out["bytes_saved"] == 0
+        assert fold_out["executed"] is False
+        assert obs_spawns == []
+    if case_name == "zero_savings":
+        assert fold_out["fallback_reason"] == "negative_net_savings"
+        assert fold_out["baseline_tokens"] == fold_out["replacement_tokens"] == 100
+        assert fold_out["net_savings_tokens"] == 0
     saved_state = codex_context._state(ctx_dir)
     assert "todo_fail_1" in saved_state["semantic_unit_anchors"]
     assert not saved_state.get("semantic_unit_folds")
