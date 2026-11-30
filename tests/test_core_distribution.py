@@ -970,6 +970,39 @@ def test_installed_core_executes_checks_and_replays_once(core_python, task, chec
         assert journal["host_result"]["agent_vision"]["path_delta"]["outcome"] == checkpoint
 
 
+def test_installed_core_reports_the_update_owner_without_replacing_packages(
+    core_python, tmp_path, without_node, monkeypatch,
+):
+    operation_root = tmp_path / "updates"
+    monkeypatch.setenv("LOOPX_UPDATE_STATE_DIR", str(operation_root))
+    registry, runtime = tmp_path / "registry.json", tmp_path / "runtime"
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def update(*args, expected=0):
+        return json.loads(_run(
+            core_python, [*route, *args], tmp_path, environment=without_node, expected=expected,
+        ).stdout)
+
+    checked = update("update", "check")
+    assert checked["source_version_check"]["status"] == "delegated"
+    assert checked["install_lifecycle"]["owner"] == "python_package_manager"
+    assert checked["install_lifecycle"]["distribution_name"] == "loopx-core"
+    assert checked["source"] == {"distribution": "loopx-core"}
+    planned = update("update", "plan")
+    assert not planned["plan"]["apply_supported"]
+    assert planned["commands"]["apply"] is None
+    assert planned["commands"]["owner_upgrade"] is None
+    assert "separate environment" in planned["recommended_action"]
+    for command in (("update", "apply", "--background"), ("upgrade",)):
+        refused = update(*command, expected=1)
+        assert refused["changes_applied"] is False
+        assert not refused["plan"]["apply_supported"]
+    assert "separate environment" in update("update", "--rollback", "previous", expected=1)["error"]
+    assert update("update", "status")["status"] == "none"
+    assert not registry.exists()
+    assert not operation_root.exists()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="this qualification injects a POSIX SIGKILL")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
 @pytest.mark.parametrize("lease_change", [None, "renew", "release"])

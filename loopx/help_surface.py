@@ -489,6 +489,7 @@ def render_concise_help(
             *workspace,
             "  loopx doctor --installation-only",
             "                                Check this installation.",
+            "  loopx update plan              Inspect the installed split runtime and update path.",
             "", "Global options: --registry PATH   --runtime-root PATH   --format markdown|json   --cli-bin PROGRAM",
             "More: loopx commands; loopx <command> --help", "",
         ])
