@@ -16,7 +16,10 @@ from ..control_plane.goals.acceptance import (
 )
 from ..control_plane.quota.settlement import SettlementIdentity
 from ..control_plane.todos.mutation_api import add_goal_todo, complete_goal_todo
-from ..control_plane.turn_driver.replan_successor import replan_obligation_trigger_todos
+from ..control_plane.turn_driver.replan_successor import (
+    is_todoless_autonomous_replan_plan,
+    replan_obligation_trigger_todos,
+)
 from ..control_plane.work_items.progress_observation import normalize_progress_observation
 from ..control_plane.work_items.progress_result import normalize_progress_identifier
 from ..control_plane.work_items.replan_settlement import project_todo_lifecycle_settlement_reentry
@@ -281,7 +284,13 @@ def build_replan_task_validator(
 ) -> Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]]:
     """Compose optional caller validator with native Todo-less replan validation."""
     def validate_replan(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
-        caller_verdict = caller_validator(plan, result) if caller_validator is not None else None
+        has_reflection = bool(str(result.get("reward_memory_reflection_json") or "").strip())
+        caller_verdict = (
+            caller_validator(plan, result)
+            if caller_validator is not None
+            and (not is_todoless_autonomous_replan_plan(plan) or has_reflection)
+            else None
+        )
         if caller_verdict is not None and caller_verdict.get("status") not in {"passed", "progress"}:
             return caller_verdict
         reflection = (dict(caller_verdict["reward_memory_reflection_validation"])

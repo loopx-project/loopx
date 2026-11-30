@@ -68,6 +68,43 @@ def is_todoless_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
         or _mapping(_mapping(plan.get("turn_envelope")).get("action")).get("selected_todo"))
 
 
+def is_todoless_autonomous_replan_journal(journal: Mapping[str, Any]) -> bool:
+    """Return True when a Turn journal targets a Todo-less autonomous_replan."""
+    receipt = _mapping(journal.get("receipt"))
+    lineage = _mapping(receipt.get("lineage"))
+    plan = _mapping(journal.get("plan"))
+    identity = _mapping(_mapping(_mapping(plan.get("transaction")).get("settlement_plan")).get("identity"))
+    work_contract = _mapping(plan.get("work_contract"))
+    if (
+        str(lineage.get("todo_id") or "").strip()
+        or str(identity.get("todo_id") or "").strip()
+        or bool(work_contract.get("selected_todo"))
+        or bool(_mapping(plan.get("route")).get("selected_todo"))
+        or bool(_mapping(_mapping(plan.get("turn_envelope")).get("action")).get("selected_todo"))
+    ):
+        return False
+    if is_todoless_autonomous_replan_plan(plan):
+        return True
+    obligation = _mapping(work_contract.get("autonomous_replan_obligation"))
+    return bool(
+        str(lineage.get("replan_obligation_id") or "").strip()
+        or (identity.get("binding_kind") == "autonomous_replan" and str(identity.get("replan_obligation_id") or "").strip())
+        or str(obligation.get("obligation_id") or "").strip()
+    )
+
+
+def validation_retry_reinvokes_host(journal: Mapping[str, Any]) -> bool:
+    """Return True when a failed validation Turn must clear cached host_result and re-invoke."""
+    if journal.get("validation_stage") != "task_postcondition":
+        return True
+    task_validation = journal.get("task_validation")
+    return (
+        is_todoless_autonomous_replan_journal(journal)
+        and isinstance(task_validation, Mapping)
+        and task_validation.get("status") == "failed"
+    )
+
+
 def admitted_replan_obligation_and_packet(plan: Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
     """Read the admitted autonomous_replan_obligation and replan_action_packet."""
     for holder_key in ("work_contract", "turn_envelope"):

@@ -899,3 +899,133 @@ def test_retry_remediation_surfaces_validation_and_writeback_reasons_redacted() 
     assert wb_msg is not None
     assert "durable fields vision_summary changed" in wb_msg
     assert "/tmp/secret.json" not in wb_msg
+
+
+def test_todoless_autonomous_replan_skips_workspace_validator_unless_reflection_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    _patch_codex_cli_host(
+        monkeypatch,
+        lambda req, _p, _s: {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute next step.",
+            "next_action": "Execute next step.",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Continuing same Goal path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Governance successor step",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": "governance-successor",
+            }),
+            "summary": "Materialized successor without workspace edits.",
+            "work_evidence": ["artifact:successor-plan"],
+            "validation_evidence": ["check:successor-plan"],
+        },
+    )
+    failing_workspace_validator = "raise SystemExit(1)"
+    rc, out = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", "replan-turn-skip-workspace-val-1",
+        "--validation-command-json", json.dumps([sys.executable, "-c", failing_workspace_validator]),
+        "--no-global-sync", "--execute",
+    ])
+    assert rc == 0, out
+    assert out["status"] == "committed"
+
+
+def test_todoless_autonomous_replan_failed_task_postcondition_reinvokes_host_with_remediation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    seen_remediation: list[str] = []
+    calls = {"host": 0}
+
+    def responder(request: Mapping[str, Any], prompt: str, _schema: dict[str, Any]) -> dict[str, Any]:
+        calls["host"] += 1
+        seen_remediation.append(str(request.get("retry_remediation") or ""))
+        assert (request.get("retry_remediation") or "") in prompt
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": request["turn_key"],
+            "result_kind": "replan_required",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "replan_successor",
+            "recommended_action": "Execute next step.",
+            "next_action": "Execute next step.",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Continuing same Goal path.",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Retryable governance successor",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": "retryable-successor",
+                **({"outcome_id": "nonexistent_outcome"} if calls["host"] == 1 else {}),
+            }),
+            "summary": "Attempt successor creation.",
+            "work_evidence": ["artifact:successor-plan"],
+            "validation_evidence": ["check:successor-plan"],
+        }
+
+    _patch_codex_cli_host(monkeypatch, responder)
+    rc_fail, out_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", "replan-turn-postcond-retry-1",
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_fail == 1
+    assert out_fail["status"] == "failed", out_fail
+    assert out_fail["validation_stage"] == "task_postcondition", out_fail
+    assert out_fail["validation"]["status"] == "failed", out_fail
+
+    inspected = inspect_loopx_turn_journal(
+        runtime,
+        goal_id="loopx-turn-fixture",
+        agent_id="codex-fixture",
+        turn_key=out_fail["resume_turn_key"],
+        retry_failed=True,
+    )
+    assert inspected["recovery_decision"]["action"] == "continue"
+    assert inspected["recovery_decision"]["resume_from"] == "host_execute"
+    assert inspected["recovery_decision"]["reinvoke_host"] is True
+
+    rc_ok, out_ok = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-key", out_fail["resume_turn_key"], "--retry-failed-turn",
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_ok == 0, out_ok
+    assert out_ok["status"] == "committed", out_ok
+    assert calls["host"] == 2
+    assert "nonexistent_outcome" in seen_remediation[1]

@@ -91,6 +91,7 @@ from .replan_successor import (
     has_nonempty_replan_successor,
     parse_host_replan_successor,
     validate_autonomous_replan_host_contract,
+    validation_retry_reinvokes_host,
 )
 from .post_settlement import PostSettlement, recover_post_settlement, run_post_settlement_callback
 from ..capability_hooks import capability_result_fields, project_turn_context
@@ -1573,7 +1574,7 @@ def _host_attempt_requirements(
         journal.get("status") == "failed"
         and isinstance(receipt, Mapping)
         and receipt.get("failed_phase") == "validation"
-        and journal.get("validation_stage") != "task_postcondition"
+        and validation_retry_reinvokes_host(journal)
     )
     needs_host = retry_validation or "typed_result" not in list(journal.get("completed_phases") or [])
     recorded = journal.get("plan")
