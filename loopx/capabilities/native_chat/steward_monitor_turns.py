@@ -451,7 +451,8 @@ def _zero_write_advancement_response(
     nl = resp.get("native_loopx")
     if not isinstance(nl, Mapping) or nl.get("ok") is not False:
         return None
-    return nl if _past_precommit_cooldown(turn, now) else None
+    version = nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION)
+    return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None
 
 
 def _is_zero_effect_pre_dispatch_failed_advancement_turn(
@@ -496,10 +497,9 @@ def _is_precommit_retryable_advancement_turn(
         return False
     if nl.get("schema_version") == LOOPX_TURN_EXECUTION_SCHEMA_VERSION:
         return _has_no_turn_delivery_effects(recorded_effects)
-    # Older Chat records may only carry the writeback refusal or a partial effect record.
-    return (eligibility.get("writeback") is False or recorded_effects.get("state_written") is False) and not any(
-        recorded_effects.get(key) is True for key in _TURN_DELIVERY_EFFECT_FIELDS
-    )
+    # Unversioned Chat records may only carry a writeback refusal or partial effects.
+    historical_refusal = eligibility.get("writeback") is False or recorded_effects.get("state_written") is False
+    return historical_refusal and not any(recorded_effects.get(key) is True for key in _TURN_DELIVERY_EFFECT_FIELDS)
 
 
 def _has_no_turn_delivery_effects(effects: Mapping[str, object]) -> bool:

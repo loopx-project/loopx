@@ -404,7 +404,7 @@ preparation，仅在已验证的结算 effect 中读取恢复租约。这移除�
 
 **管家后续工作重试 checkpoint（2026-11-30）。** 现有[管家重试读者](../../../loopx/capabilities/native_chat/steward_monitor_turns.py)
 在发起有界重试前，要求已保存的当前格式执行结果明确记录未写入状态、未扣额、未确认调度。
-不带版本的 Chat 结果沿用历史解释。[持久化记录对照](../../../tests/capabilities/test_steward_monitor_contract.py)
+不带版本的 Chat 结果沿用历史解释，未知版本需先核验。[持久化记录对照](../../../tests/capabilities/test_steward_monitor_contract.py)
 覆盖完整未写入证据下的重试，以及执行影响缺失、未知或已发生时的拒绝。受管模式模块
 复用一处既有时间戳解析器导入，监控和会话入口均可加载原有 typed owner。
 

@@ -380,7 +380,7 @@ def test_steward_retry_cooldowns_use_the_retained_completion_instant(
     assert StewardTurnHost.monitor_restart_request({**monitor, "error_code": "unrelated"}, now=monitor_due) is None
 
 
-def test_steward_retry_requires_complete_effect_evidence_for_a_versioned_turn(tmp_path: Path) -> None:
+def test_steward_retry_requires_a_known_result_format_and_complete_current_effects(tmp_path: Path) -> None:
     store = ChatSessionStore(tmp_path / "chat")
     proto_store = cast(StewardSessionStoreProtocol, _CountingTurnLookupStore(store))
     session = store.create_session(
@@ -393,22 +393,39 @@ def test_steward_retry_requires_complete_effect_evidence_for_a_versioned_turn(tm
     turn, _ = store.create_turn(sid, client_turn_id=native_steward_client_id(actor, token), message="follow up")
     completed_at = "2000-01-01T00:00:00Z"
     now = datetime(2000, 1, 1, 0, 2, tzinfo=timezone.utc).timestamp()
-    failure = {
-        "schema_version": "loopx_turn_execution_v0", "ok": False, "status": "failed",
+    legacy_failure = {
+        "ok": False, "status": "failed",
         "result_kind": "host_failure", "receipt": {"commit_eligibility": {"writeback": False}},
     }
+    current_failure = {**legacy_failure, "schema_version": "loopx_turn_execution_v0"}
     complete = {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}
 
-    def decision(effects: dict[str, object]) -> str | None:
+    def decision(result: dict[str, object], effects: dict[str, object]) -> str | None:
         store.update_turn(sid, str(turn["turn_id"]), status="completed", completed_at=completed_at,
-                          response={"native_loopx": {**failure, "effects": effects}})
+                          response={"native_loopx": {**result, "effects": effects}})
         return resolve_advancement_turn_id(proto_store, actor, todo, now=now)
 
-    assert decision(complete) == token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    retry = token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    assert decision(current_failure, complete) == retry
     for field in ("state_written", "quota_spent", "scheduler_acknowledged"):
-        assert decision({key: value for key, value in complete.items() if key != field}) is None, field
-        assert decision({**complete, field: None}) is None, field
-        assert decision({**complete, field: True}) is None, field
+        partial = {key: value for key, value in complete.items() if key != field}
+        assert decision(current_failure, partial) is None, field
+        assert decision(current_failure, {**complete, field: None}) is None, field
+        assert decision(current_failure, {**complete, field: True}) is None, field
+
+    legacy_effects = {"state_written": False}
+    assert decision(legacy_failure, legacy_effects) == retry
+    assert decision(legacy_failure, {**legacy_effects, "quota_spent": True}) is None
+    deferred = {"ok": False, "error_code": "turn_todo_selection_deferred",
+                "selection_rejection": {"state": "deferred", "reason_code": "autonomous_replan"}}
+    pre_host = {**complete, "host_invoked": False}
+    current_deferral = {**deferred, "schema_version": "loopx_turn_execution_v0"}
+    assert decision(current_deferral, pre_host) == token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
+    assert decision(current_deferral, complete) == retry
+    for version in ("loopx_turn_execution_future", None, "", 0):
+        assert decision({**legacy_failure, "schema_version": version}, legacy_effects) is None, version
+        assert decision({**deferred, "schema_version": version}, pre_host) is None, version
+        assert decision({**deferred, "schema_version": version}, complete) is None, version
 
 
 def test_both_retry_cooldowns_preserve_far_future_microseconds(monkeypatch: pytest.MonkeyPatch) -> None:
