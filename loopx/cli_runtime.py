@@ -1181,6 +1181,13 @@ def main(argv: list[str] | None = None) -> int:
 			standalone_core=standalone, workspace_installed=standalone and _workspace_installed()), end="")
 		return 0
 	command = _top_level_command(raw_argv)
+	if command != "doctor" and os.environ.get("LOOPX_BYOC_ZERO_EGRESS", "0") != "0":
+		from .control_plane.runtime.byoc_zero_egress import inspect_byoc_zero_egress
+
+		byoc = inspect_byoc_zero_egress()
+		if byoc is not None and not byoc["ready"]:
+			print(f"LoopX BYOC runtime blocked ({byoc['reason']}). Run loopx doctor for details.", file=sys.stderr)
+			return 2
 	if command is None and _standalone_core():
 		# The canonical global parser handles version and malformed/missing
 		# arguments without importing an intentionally omitted command facade.
