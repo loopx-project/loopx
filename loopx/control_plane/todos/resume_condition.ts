@@ -677,10 +677,9 @@ function diagnosedCondition(condition: JsonObject, waitingTodoId: string): JsonO
   };
 }
 
-/** Positive wait proof for consumers that may relax supervision. Historical
- * absence of an invalid marker is not proof of a valid, identified target. */
-export function resumeConditionHasKnownPendingTarget(
-  condition: JsonObject, waitingTodo: JsonObject, agentId: string | null = null,
+/** Validate the pending dependency facts used by a Turn's blocked receipt. */
+export function resumeConditionHasRegisteredPendingTarget(
+  condition: JsonObject, waitingTodo: JsonObject,
 ): boolean {
   const spec = parseResumeWhen(waitingTodo.resume_when);
   if (!spec || condition.resume_when !== spec.normalized || condition.kind !== spec.kind
@@ -690,16 +689,10 @@ export function resumeConditionHasKnownPendingTarget(
   if ((spec.kind === "todo_done" || spec.kind === "monitor_changed")
     && (condition.target_todo_id !== spec.target || spec.target === waitingTodo.todo_id)) return false;
   switch (spec.kind) {
-    case "todo_done": {
-      // A blocked prerequisite owned by the same lane/unclaimed cannot complete by waiting.
-      const normAgent = (v: unknown) => typeof v === "string" ? v.trim().toLowerCase().replaceAll(" ", "-") || null : null;
-      const owner = normAgent(agentId) ?? normAgent(waitingTodo.claimed_by), targetClaim = normAgent(condition.target_claimed_by);
-      const selfBlockedAdvancement = condition.target_status === "blocked" && condition.target_task_class === "advancement_task"
-        && (targetClaim === null || targetClaim === owner);
-      return ["open", "deferred", "blocked"].includes(String(condition.target_status)) && !selfBlockedAdvancement
+    case "todo_done":
+      return ["open", "deferred", "blocked"].includes(String(condition.target_status))
         && ["advancement_task", "user_gate", "user_action", "blocker"].includes(String(condition.target_task_class))
         && (condition.target_archive_state === null || condition.target_archive_state === "active");
-    }
     case "monitor_changed": {
       const observedGeneration = spec.scope
         ? condition.scoped_material_change_generation
@@ -732,6 +725,20 @@ export function resumeConditionHasKnownPendingTarget(
     }
     default: return false;
   }
+}
+
+/** A blocked advancement target can defer supervision when another lane owns it. */
+export function resumeConditionHasKnownPendingTarget(
+  condition: JsonObject, waitingTodo: JsonObject, agentId: string | null = null,
+): boolean {
+  if (!resumeConditionHasRegisteredPendingTarget(condition, waitingTodo)) return false;
+  if (condition.kind !== "todo_done" || condition.target_status !== "blocked" ||
+      condition.target_task_class !== "advancement_task") return true;
+  const normAgent = (value: unknown) => typeof value === "string"
+    ? value.trim().toLowerCase().replaceAll(" ", "-") || null : null;
+  const owner = normAgent(agentId) ?? normAgent(waitingTodo.claimed_by);
+  const targetClaim = normAgent(condition.target_claimed_by);
+  return targetClaim !== null && targetClaim !== owner;
 }
 
 export function evaluateTodoResumeConditions(value: unknown): JsonObject {
