@@ -2059,3 +2059,151 @@ def test_manual_redefer_preserved_across_plan_should_run_and_reconcile(
     row = next(t for t in listed_after["todos"] if t["todo_id"] == staged_id)
     assert row["status"] == "deferred"
     assert row.get("resume_when") == STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_ordinary_wake_without_staged_successor_transfers_zero_archived_todos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.control_plane.turn_driver import replan_successor_publication
+
+    extra_done = tuple(
+        f"- [x] Historical step {i}\n"
+        f"  <!-- loopx:todo todo_id=todo_hist_{i:04d} status=done task_class=advancement_task claimed_by=codex-fixture -->"
+        for i in range(4096)
+    )
+    project, runtime, registry = _write_live_fixture(
+        tmp_path, provider=provider, extra_agent_todo_lines=extra_done,
+    )
+    rc_arch, out_arch = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "archive-completed", "--goal-id", "loopx-turn-fixture",
+        "--role", "agent", "--max-active-done", "0", "--execute",
+    ])
+    assert rc_arch == 0 and out_arch["moved_count"] == 4096, out_arch
+
+    canonical_calls: list[dict[str, Any]] = []
+    real_read_canonical = replan_successor_publication.read_canonical_todos_if_promoted
+
+    def _spy_read_canonical(**kwargs: Any) -> dict[str, Any]:
+        canonical_calls.append(kwargs)
+        return real_read_canonical(**kwargs)
+
+    bounded_calls: list[tuple[dict[str, Any], int, list[Any]]] = []
+    real_list_todos = replan_successor_publication.list_goal_todos
+
+    def _spy_list_todos(**kwargs: Any) -> dict[str, Any]:
+        res = real_list_todos(**kwargs)
+        payload_bytes = len(json.dumps(res, ensure_ascii=False).encode("utf-8"))
+        bounded_calls.append((kwargs, payload_bytes, list(res.get("todos") or [])))
+        return res
+
+    monkeypatch.setattr(replan_successor_publication, "read_canonical_todos_if_promoted", _spy_read_canonical)
+    monkeypatch.setattr(replan_successor_publication, "list_goal_todos", _spy_list_todos)
+
+    rc_guard, guard = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"ordinary-wake-{provider}",
+    ])
+    assert rc_guard == 0, guard
+    assert guard.get("should_run") is True, guard
+    assert guard.get("effective_action") == "normal_run", guard
+    assert (guard.get("selected_todo") or {}).get("todo_id") == "todo_fixture0001", guard
+    assert canonical_calls == []
+    assert len(bounded_calls) == 1
+    call_kwargs, payload_bytes, returned_todos = bounded_calls[0]
+    assert call_kwargs["status"] == "deferred"
+    assert call_kwargs["role"] == "agent"
+    assert call_kwargs["read_scope"] == "active"
+    assert call_kwargs["include_acceptance"] is False
+    assert returned_todos == []
+    assert payload_bytes < 4096
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_before_publish_exit_owner_stop_preserves_deferred_until_owner_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.control_plane.turn_driver.replan_successor_publication import (
+        STAGED_REPLAN_SUCCESSOR_RESUME_WHEN,
+        is_settled_unpublished_replan_successor_todo,
+        projected_settled_unpublished_selected_todo_context_result,
+    )
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    calls = {"host": 0}
+    staged_id, _ = _trigger_before_publish_exit(
+        monkeypatch=monkeypatch, registry=registry, runtime=runtime, host_project=host_project,
+        turn_instance_id=f"replan-stop-{provider}", calls=calls,
+    )
+    assert calls["host"] == 1
+
+    rc_stop, out_stop = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "goal-lifecycle", "--goal-id", "loopx-turn-fixture",
+        "--operation", "stop", "--actor-kind", "owner",
+        "--reason", "Owner paused Goal before publication.", "--execute",
+    ])
+    assert rc_stop == 0 and out_stop["ok"] is True, out_stop
+
+    assert is_settled_unpublished_replan_successor_todo(
+        registry_path=registry, runtime_root=runtime, goal_id="loopx-turn-fixture", todo_id=staged_id,
+    ) is False
+    assert projected_settled_unpublished_selected_todo_context_result(
+        registry_path=registry, runtime_root=runtime, goal_id="loopx-turn-fixture", todo_id=staged_id,
+    ) is None
+
+    rc_plan, plan = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"stopped-plan-{provider}", "--include-transaction-detail",
+    ])
+    assert rc_plan == 0, plan
+    assert not plan["route"].get("selected_todo"), plan
+    assert plan["route"].get("would_invoke_host") is False, plan
+
+    rc_guard_stopped, guard_stopped = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"stopped-guard-{provider}",
+    ])
+    assert rc_guard_stopped == 0, guard_stopped
+    assert guard_stopped.get("should_run") is False, guard_stopped
+    assert not guard_stopped.get("selected_todo"), guard_stopped
+
+    listed_stopped = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    row_stopped = next(t for t in listed_stopped["todos"] if t["todo_id"] == staged_id)
+    assert row_stopped["status"] == "deferred"
+    assert row_stopped.get("resume_when") == STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
+
+    rc_resume, out_resume = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "goal-lifecycle", "--goal-id", "loopx-turn-fixture",
+        "--operation", "resume", "--actor-kind", "owner",
+        "--reason", "Owner resumed Goal.", "--execute",
+    ])
+    assert rc_resume == 0 and out_resume["ok"] is True, out_resume
+
+    rc_guard_resumed, guard_resumed = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"resumed-guard-{provider}",
+    ])
+    assert rc_guard_resumed == 0, guard_resumed
+    assert guard_resumed.get("should_run") is True, guard_resumed
+    assert guard_resumed.get("effective_action") == "normal_run", guard_resumed
+    assert (guard_resumed.get("selected_todo") or {}).get("todo_id") == staged_id, guard_resumed
+    assert calls["host"] == 1
+
+    listed_resumed = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    row_resumed = next(t for t in listed_resumed["todos"] if t["todo_id"] == staged_id)
+    assert row_resumed["status"] == "open"
+    assert not row_resumed.get("resume_when")

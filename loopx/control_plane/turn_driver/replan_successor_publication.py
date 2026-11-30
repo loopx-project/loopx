@@ -13,7 +13,12 @@ from ..coordination.local_authority import (
     local_authority_is_promoted,
     read_canonical_todos_if_promoted,
 )
+from ..goals.activation import goal_is_stopped
+from ..goals.state_resolution import resolve_goal_state
+from ..hook_runtime.request_scope import current_hook_registry_snapshots, load_scoped_registry
+from ..projects.registry_codec import load_registry
 from ..quota.settlement import SettlementIdentity, read_heartbeat_settlement
+from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..todos.list_readback import list_goal_todos
 from ..todos.mutation_api import update_goal_todo
 from .journal_store import load_turn_journal, turn_journal_path
@@ -63,6 +68,47 @@ def has_committed_replan_settlement_proof(
     )
 
 
+def _active_goal_runtime(
+    *,
+    registry_path: Path | None,
+    runtime_root: Path,
+    runtime_root_arg: str | None = None,
+    goal_id: str | None,
+) -> tuple[bool, Path]:
+    if not goal_id or registry_path is None:
+        return False, runtime_root
+    try:
+        registry = (
+            load_scoped_registry(registry_path, loader=load_registry)
+            if current_hook_registry_snapshots() is not None
+            else load_registry(registry_path)
+        )
+        route = resolve_goal_source_runtime_route(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            runtime_root_override=runtime_root_arg,
+            registry=registry,
+        )
+        source_registry_path = Path(str(route["source_registry"]))
+        source_registry = (
+            load_scoped_registry(source_registry_path, loader=load_registry)
+            if current_hook_registry_snapshots() is not None
+            else load_registry(source_registry_path)
+        )
+        goal, _, _ = resolve_goal_state(
+            registry=source_registry,
+            goal_id=goal_id,
+            project_override=None,
+            state_file_override=None,
+        )
+    except (OSError, ValueError):
+        return False, runtime_root
+    if goal is None or goal_is_stopped(goal):
+        return False, runtime_root
+    effective_runtime = Path(str(route["source_runtime_root"])).expanduser().resolve(strict=False)
+    return True, effective_runtime
+
+
 def _read_candidate_todo(
     *,
     registry_path: Path,
@@ -71,16 +117,30 @@ def _read_candidate_todo(
     goal_id: str,
     todo_id: str,
 ) -> Mapping[str, Any] | None:
-    if local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id):
-        canonical = read_canonical_todos_if_promoted(
-            runtime_root=runtime_root, goal_id=goal_id, include_summary=False,
-        )
-        todos = canonical.get("todos") or []
-    else:
-        todos = list_goal_todos(
-            registry_path=registry_path, goal_id=goal_id, runtime_root_arg=runtime_root_arg,
-        ).get("todos") or []
-    return next((t for t in todos if isinstance(t, Mapping) and t.get("todo_id") == todo_id), None)
+    if not todo_id:
+        return None
+    listed = list_goal_todos(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        role="agent",
+        status="deferred",
+        todo_id=todo_id,
+        runtime_root_arg=runtime_root_arg,
+        read_scope="active",
+        include_acceptance=False,
+    )
+    todo = listed.get("todo")
+    if isinstance(todo, Mapping):
+        return todo if todo.get("todo_id") == todo_id and todo.get("archive_state") != "archive" else None
+    todos = listed.get("todos") or []
+    return next(
+        (
+            t
+            for t in todos
+            if isinstance(t, Mapping) and t.get("todo_id") == todo_id and t.get("archive_state") != "archive"
+        ),
+        None,
+    )
 
 
 def _is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
@@ -88,6 +148,7 @@ def _is_staged_deferred_candidate(todo: Mapping[str, Any] | None) -> bool:
         isinstance(todo, Mapping)
         and todo.get("role") == "agent"
         and todo.get("status") == "deferred"
+        and todo.get("archive_state") != "archive"
         and todo.get("resume_when") == STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
         and bool(todo.get("replan_obligation_id"))
         and bool(todo.get("claimed_by"))
@@ -229,14 +290,27 @@ def reconcile_settled_replan_successors(
     goal_ref: Mapping[str, object] | None = None,
 ) -> list[str]:
     """Durably publish any staged successors whose originating replan Turn already committed."""
-    if not goal_id or not local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id):
+    active, effective_runtime = _active_goal_runtime(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        runtime_root_arg=runtime_root_arg,
+        goal_id=goal_id,
+    )
+    if not active or not goal_id or not local_authority_is_promoted(runtime_root=effective_runtime, goal_id=goal_id):
         return []
-    canonical = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root, goal_id=goal_id, include_summary=False,
+    listed = list_goal_todos(
+        registry_path=registry_path,
+        runtime_root_arg=runtime_root_arg or str(effective_runtime),
+        goal_id=goal_id,
+        role="agent",
+        status="deferred",
+        agent_id=agent_id,
+        read_scope="active",
+        include_acceptance=False,
     )
     candidates_by_id = {
         str(t["todo_id"]): t
-        for t in (canonical.get("todos") or [])
+        for t in (listed.get("todos") or [])
         if _is_staged_deferred_candidate(t)
         and t.get("todo_id")
         and (agent_id is None or t.get("claimed_by") == agent_id)
@@ -244,14 +318,14 @@ def reconcile_settled_replan_successors(
     if not candidates_by_id:
         return []
     published: list[str] = []
-    for journal, identity, turn_key in _iter_committed_replan_journals(runtime_root, goal_id):
+    for journal, identity, turn_key in _iter_committed_replan_journals(effective_runtime, goal_id):
         matched = _matching_candidate(candidates_by_id, identity)
         if matched is None:
             continue
         expected_id, _ = matched
         res = publish_settled_replan_successor(
             registry_path=registry_path,
-            runtime_root=runtime_root,
+            runtime_root=effective_runtime,
             runtime_root_arg=runtime_root_arg,
             settlement_identity=identity,
             selected_todo={},
@@ -304,10 +378,18 @@ def is_settled_unpublished_replan_successor_todo(
     """Return True when one deferred candidate has a committed replan Turn not yet published."""
     if not todo_id:
         return False
-    todo = _read_candidate_todo(
+    active, effective_runtime = _active_goal_runtime(
         registry_path=registry_path,
         runtime_root=runtime_root,
         runtime_root_arg=str(runtime_root),
+        goal_id=goal_id,
+    )
+    if not active:
+        return False
+    todo = _read_candidate_todo(
+        registry_path=registry_path,
+        runtime_root=effective_runtime,
+        runtime_root_arg=str(effective_runtime),
         goal_id=goal_id,
         todo_id=todo_id,
     )
@@ -316,7 +398,7 @@ def is_settled_unpublished_replan_successor_todo(
     assert todo is not None
     return todo_id in _settled_unpublished_ready_ids(
         candidates_by_id={todo_id: todo},
-        runtime_root=runtime_root,
+        runtime_root=effective_runtime,
         registry_path=registry_path,
         goal_id=goal_id,
     )
@@ -330,21 +412,33 @@ def projected_settled_unpublished_selected_todo_context_result(
     todo_id: str,
 ) -> dict[str, Any] | None:
     """Build a read-only open Todo context payload for a settled-unpublished successor."""
-    if not todo_id or not local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id):
+    if not todo_id:
         return None
-    canonical = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root, goal_id=goal_id, include_summary=False,
+    active, effective_runtime = _active_goal_runtime(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        runtime_root_arg=str(runtime_root),
+        goal_id=goal_id,
     )
-    raw = next(
-        (t for t in (canonical.get("todos") or []) if isinstance(t, Mapping) and t.get("todo_id") == todo_id),
-        None,
+    if not active or not local_authority_is_promoted(runtime_root=effective_runtime, goal_id=goal_id):
+        return None
+    listed = list_goal_todos(
+        registry_path=registry_path,
+        runtime_root_arg=str(effective_runtime),
+        goal_id=goal_id,
+        role="agent",
+        status="deferred",
+        todo_id=todo_id,
+        read_scope="active",
+        include_acceptance=False,
     )
+    raw = listed.get("todo")
     if not _is_staged_deferred_candidate(raw):
         return None
-    assert raw is not None
+    assert isinstance(raw, Mapping)
     if todo_id not in _settled_unpublished_ready_ids(
         candidates_by_id={todo_id: raw},
-        runtime_root=runtime_root,
+        runtime_root=effective_runtime,
         registry_path=registry_path,
         goal_id=goal_id,
     ):
@@ -358,15 +452,17 @@ def projected_settled_unpublished_selected_todo_context_result(
     )
     if summary_items and isinstance(summary_items[0], Mapping) and summary_items[0].get("content_revision"):
         projected_todo["content_revision"] = summary_items[0]["content_revision"]
+    authority_read = listed.get("authority_read") if isinstance(listed.get("authority_read"), Mapping) else {}
+    source_authority = authority_read.get("source_authority") or listed.get("source")
     return {
         "ok": True,
         "matched": True,
         "ambiguous": False,
         "todo": projected_todo,
-        "source": canonical.get("source_authority"),
+        "source": source_authority,
         "authority_read": {
-            "source_authority": canonical.get("source_authority"),
-            "provider_revision": canonical.get("provider_revision"),
+            "source_authority": source_authority,
+            "provider_revision": authority_read.get("provider_revision"),
             "decision_read_from_provider": True,
             "legacy_fallback_used": False,
         },
@@ -391,12 +487,20 @@ def project_settled_unpublished_replan_todo_fields(
         for r in (rows or [])
     ):
         return dict(canonical["_todo_fields"])
+    active, effective_runtime = _active_goal_runtime(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        runtime_root_arg=str(runtime_root),
+        goal_id=goal_id,
+    )
+    if not active:
+        return dict(canonical["_todo_fields"])
     full_todos = (
         list(canonical["todos"])
         if "todos" in canonical
         else list(
             read_canonical_todos_if_promoted(
-                runtime_root=runtime_root, goal_id=goal_id, include_summary=False,
+                runtime_root=effective_runtime, goal_id=goal_id, include_summary=False,
             ).get("todos")
             or []
         )
@@ -410,7 +514,7 @@ def project_settled_unpublished_replan_todo_fields(
         return dict(canonical["_todo_fields"])
     ready_ids = _settled_unpublished_ready_ids(
         candidates_by_id=candidates_by_id,
-        runtime_root=runtime_root,
+        runtime_root=effective_runtime,
         registry_path=registry_path,
         goal_id=goal_id,
     )
