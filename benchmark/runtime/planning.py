@@ -27,6 +27,7 @@ def render_planning_prompt(packet: dict, env: dict[str, str]) -> str:
         value = float(env[key])
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{key} must be finite and positive")
+    from .codex import claim_ttl_guidance
     from .research_probe import runtime_execution_guidance
 
     batch = ""
@@ -37,6 +38,7 @@ def render_planning_prompt(packet: dict, env: dict[str, str]) -> str:
     return ("$loopx\n\n"
             + runtime_execution_guidance(env)
             + batch
+            + claim_ttl_guidance(env)
             + "Host-supplied planning checkpoint:\n" + json.dumps(packet, ensure_ascii=False))
 
 

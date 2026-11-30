@@ -152,12 +152,18 @@ def execute_turn_run_once(
                 if native_completion_lease_resolver is not None:
                     cached_completion_lease = dict(native_completion_lease_resolver())
                 else:
-                    proof = execution_context.get("task_lease_proof") or {}
+                    proof = task_lease_proof or {}
                     cached_completion_lease = {
                         "task_lease_idempotency_key": proof.get("idempotency_key"),
                         "task_lease_expected_version": proof.get("expected_version"),
                     }
             return dict(cached_completion_lease)
+
+        def on_lease_renewed(new_version: int) -> None:
+            nonlocal cached_completion_lease, task_lease_proof
+            if isinstance(task_lease_proof, Mapping):
+                task_lease_proof = {**task_lease_proof, "expected_version": new_version}
+            cached_completion_lease = None
 
         def rebind_resumed_settlement_lease() -> None:
             nonlocal task_lease_proof, task_lease_epoch, rebound_lease_active
@@ -925,6 +931,8 @@ def execute_turn_run_once(
                     run_codex_cli_host=run_codex_cli_host,
                     on_session_stored=on_candidate_session_stored,
                     on_usage_observed=observe_usage if observe_codex_usage else None,
+                    execution_context=execution_context,
+                    on_lease_renewed=on_lease_renewed,
                 )
 
             def resolve_built_in_session_binding(

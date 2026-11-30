@@ -1110,6 +1110,7 @@ def run_codex_cli_host(
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
     on_usage_observed: Callable[[Mapping[str, Any]], None] | None = None,
     finalize_request: HostRequestFinalizer | None = None,
+    on_heartbeat: Callable[[], object] | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
@@ -1299,8 +1300,10 @@ def run_codex_cli_host(
         events = HostOutputLines(observe_event)
         diagnostics = HostOutputLines(observe_stderr)
         def check_running() -> None:
-            assert admission is not None
-            admission.require_running(operation="codex_cli_host_continue")
+            if admission is not None:
+                admission.require_running(operation="codex_cli_host_continue")
+            if on_heartbeat is not None:
+                on_heartbeat()
 
         with capture_codex_input_source(
             project, lambda: prepared_input, lineage["goal_id"], observed_session, resume_session_id=session_id,
@@ -1309,7 +1312,7 @@ def run_codex_cli_host(
                 command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
                 on_stdout=events.feed, on_stderr=diagnostics.feed,
                 launch_guard=lambda: launch_scope("codex_cli_host_launch"),
-                check_running=check_running if admission is not None else None,
+                check_running=check_running if (admission is not None or on_heartbeat is not None) else None,
             )
             events.finish()
             diagnostics.finish()

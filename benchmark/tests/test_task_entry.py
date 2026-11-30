@@ -114,6 +114,21 @@ def test_observation_guidance_is_optional_without_a_research_stage(tmp_path):
     assert observed_prompt.replace(guidance, "") == ordinary_prompt
 
 
+def test_planning_prompt_includes_claim_ttl_guidance_when_opted_in():
+    from benchmark.runtime.codex import claim_ttl_guidance
+    from benchmark.runtime.planning import render_planning_prompt
+
+    packet = {"input_digest": "original", "text": "Plan the work."}
+    plain = render_planning_prompt(packet, {"LOOPX_TASK_STAGE": "plan"})
+    assert "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS" not in plain
+    opted_env = {"LOOPX_TASK_STAGE": "plan", "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS": "43200"}
+    opted = render_planning_prompt(packet, opted_env)
+    guidance = claim_ttl_guidance(opted_env)
+    assert "--ttl-seconds 43200" in opted
+    assert opted.count(guidance) == 1
+    assert opted.replace(guidance, "") == plain
+
+
 @pytest.mark.parametrize("selection", [
     {"LOOPX_EXECUTION_OBSERVATION": "unknown"},
     {"LOOPX_EXECUTION_OBSERVATION": "local_probe", "LOOPX_EXECUTION_MODE": "plain"},

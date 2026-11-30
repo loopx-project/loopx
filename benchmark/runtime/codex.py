@@ -62,6 +62,18 @@ def claim_ttl_seconds_from_env(env: Mapping[str, str] | None = None) -> int | No
     return normalize_claim_ttl_seconds(int(text))
 
 
+def claim_ttl_guidance(env: Mapping[str, str]) -> str:
+    ttl = claim_ttl_seconds_from_env(env)
+    if ttl is None:
+        return ""
+    return (
+        f"\nLong-wake lease TTL opt-in (`LOOPX_BENCHMARK_CLAIM_TTL_SECONDS={ttl}`): "
+        f"when claiming a Todo with `loopx todo claim`, pass `--ttl-seconds {ttl}` "
+        f"(or renew via `loopx task-lease renew --ttl-seconds {ttl}` before expiry) "
+        "so long execution wakes retain their lease.\n"
+    )
+
+
 MODES = ("plain", "native-goal", "heartbeat", "turn", "loopx-goal")
 CONTEXTS = ("fresh", "resume")
 TASK_ENTRIES = ("seeded-todo", "loopx-planned")
