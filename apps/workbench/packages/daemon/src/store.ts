@@ -663,7 +663,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS todo_proposals (id TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS wishes (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS todo_summaries (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, days INTEGER NOT NULL, started_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS todo_summary_parents (day TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE);
     `);
+    const summaryColumns = new Set((this.db.prepare('PRAGMA table_info(todo_summaries)').all() as Array<{ name: string }>).map(c => c.name));
+    if (!summaryColumns.has('parent_day')) this.db.exec('ALTER TABLE todo_summaries ADD COLUMN parent_day TEXT');
+    if (!summaryColumns.has('parent_heading')) this.db.exec('ALTER TABLE todo_summaries ADD COLUMN parent_heading TEXT');
     if (!todoColumns.has('has_note')) this.transaction(() => {
       const update = this.db.prepare('UPDATE todos SET has_note = ? WHERE id = ?');
       for (const row of this.db.prepare('SELECT todo_id, text FROM todo_notes').iterate()) {
@@ -1523,8 +1527,21 @@ export class Store {
   // ---------- Recent-work summaries ----------
 
   /** The plan page's "summarize recent days" runs: their threads are summaries, not work. */
-  saveSummaryRun(id: string, threadId: string, days: number): void {
-    this.db.prepare('INSERT INTO todo_summaries (id, thread_id, days, started_at) VALUES (?, ?, ?, ?)').run(id, threadId, days, new Date().toISOString());
+  saveSummaryRun(id: string, threadId: string, days: number, parent?: { day: string; heading: string }): void {
+    this.db.prepare('INSERT INTO todo_summaries (id, thread_id, days, started_at, parent_day, parent_heading) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, threadId, days, new Date().toISOString(), parent?.day ?? null, parent?.heading ?? null);
+  }
+  summaryRunParent(threadId: string): { day: string; heading: string } | null {
+    const row = this.db.prepare('SELECT parent_day, parent_heading FROM todo_summaries WHERE thread_id = ?')
+      .get(threadId) as { parent_day: string | null; parent_heading: string | null } | undefined;
+    return row?.parent_day && row.parent_heading ? { day: row.parent_day, heading: row.parent_heading } : null;
+  }
+  summaryParent(day: string): TodoRecord | null {
+    const row = this.db.prepare('SELECT todo_id FROM todo_summary_parents WHERE day = ?').get(day) as { todo_id: string } | undefined;
+    return row ? this.getTodo(row.todo_id) : null;
+  }
+  bindSummaryParent(day: string, todoId: string): void {
+    this.db.prepare('INSERT INTO todo_summary_parents (day, todo_id) VALUES (?, ?)').run(day, todoId);
   }
   latestSummaryRun(): { threadId: string; days: number; startedAt: string } | null {
     const row = this.db.prepare('SELECT thread_id, days, started_at FROM todo_summaries ORDER BY started_at DESC, rowid DESC LIMIT 1').get() as { thread_id: string; days: number; started_at: string } | undefined;

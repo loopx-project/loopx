@@ -156,10 +156,17 @@ export function personalFixture(text) {
   if (command === '由 LoopX 发起的近期总结。') {
     // Follows the summary prompt with the generic commands only, grouping threads by directory.
     const since = text.match(/loochat threads --since ([0-9T:.Z+-]+)/)[1];
-    const heading = text.match(/文字是「([^」]+)」的事项/)[1];
+    const existingParent = text.match(/loochat todo show ([\w-]+) 读取本次总结的父项/)?.[1];
+    const newParent = text.match(/创建本次总结的父项，文字就是「([^」]+)」/)?.[1];
+    const oldHeading = text.match(/文字是「([^」]+)」的事项/)?.[1];
     const recent = cli(['threads', '--since', since]).threads.filter(thread => !thread.self);
     if (recent[0]) cli(['threads', 'show', recent[0].id, '--turns', '1']);
-    const parent = cli(['todo']).find(todo => todo.text === heading && !todo.parentId) ?? cli(['todo', 'add', '--owner', 'me', '--text-file', '-'], heading);
+    const parent = existingParent
+      ? cli(['todo', 'show', existingParent])
+      : newParent
+        ? cli(['todo', 'add', '--owner', 'me', '--text-file', '-'], newParent)
+        : cli(['todo']).find(todo => todo.text === oldHeading && !todo.parentId)
+          ?? cli(['todo', 'add', '--owner', 'me', '--text-file', '-'], oldHeading);
     const groups = new Map();
     for (const thread of recent.filter(thread => !thread.todos.some(todo => todo.parentId === parent.id))) {
       const name = `${thread.cwd.split('/').pop()} 的工作`;

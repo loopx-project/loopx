@@ -1086,6 +1086,59 @@ test('personal agents list and read recent threads, link items to them, delete w
   } finally { await h.close(); }
 });
 
+test('daily summaries keep the same parent and thread links across a title change and both HTTP entrypoints', async () => {
+  const now = new Date();
+  const month = now.getMonth() + 1, day = now.getDate();
+  const date = [month, day].map(part => String(part).padStart(2, '0')).join('-');
+  const plan = { days: 1, title: '总结今天', heading: `${date} 今日 TODO`, dailyParent: true };
+  for (const seedLegacy of [true, false]) {
+    const h = await setup();
+    try {
+      const work = await h.manager.createThread({ agent: 'claude', cwd: h.outside, title: 'Follow up on a release' });
+      await h.manager.startTurn(work.id, { text: 'Follow up on a release' });
+      await wait(() => h.store.getThread(work.id)?.status === 'idle');
+
+      let parentId: string | undefined;
+      let childId: string | undefined;
+      if (seedLegacy) {
+        const parent = h.service.create({ text: `今日 TODO ${month}-${day}`, owner: 'me' });
+        const child = h.service.create({ text: 'Release follow-up', parentId: parent.id, owner: 'me' });
+        h.store.linkTodoThread(child.id, work.id);
+        parentId = parent.id;
+        childId = child.id;
+      }
+
+      const start = async (input: Record<string, unknown>) => {
+        const response = await h.api('/api/todos/summary', 'POST', input);
+        assert.equal(response.status, 201);
+        const thread = await response.json();
+        await wait(() => h.store.getThread(thread.id)?.status === 'idle');
+        return thread;
+      };
+      const first = await start(seedLegacy ? plan : { days: 1 });
+      assert.equal(first.title, seedLegacy ? plan.title : plan.heading);
+      const roots = () => h.store.listTodos().filter(todo => !todo.parentId);
+      assert.equal(roots().length, 1, 'the review-page title change does not create a second root');
+      const root = roots()[0];
+      if (parentId) assert.equal(root.id, parentId);
+      assert.equal(root.text, seedLegacy ? `今日 TODO ${month}-${day}` : plan.heading);
+      const children = () => h.store.listTodos().filter(todo => todo.parentId === root.id);
+      assert.equal(children().length, 1);
+      const child = children()[0];
+      if (childId) assert.equal(child.id, childId);
+      assert.deepEqual(h.store.todoThreadIds(child.id), [work.id]);
+
+      h.service.update(root.id, { rev: root.rev, text: 'Renamed by the user' });
+      await start(seedLegacy ? { days: 1 } : plan);
+      await start({ ...plan, heading: 'Localized plan heading' });
+      await start({ days: 1, heading: `${date} Today's TODO` });
+      assert.deepEqual(roots().map(todo => [todo.id, todo.text]), [[root.id, 'Renamed by the user']]);
+      assert.deepEqual(children().map(todo => todo.id), [child.id]);
+      assert.deepEqual(h.store.todoThreadIds(child.id), [work.id]);
+    } finally { await h.close(); }
+  }
+});
+
 test('subscription CLI and API validate kinds/refs, deduplicate, cap at twenty and let explicit unsubscribe win', async () => {
   const h = await setup(); try {
     const text = h.file('subscriptions.txt', 'Track a topic');

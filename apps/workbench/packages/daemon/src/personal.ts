@@ -493,22 +493,31 @@ export class PersonalService {
       if (parent.parentId) throw new HttpError(400, 'only one level of sub-items is allowed');
       parentId = parent.id;
     }
-    const todo = this.store.transaction(() => {
+    const summaryParent = actor && !signal && !parentId && !links.length && (patch.owner ?? 'me') === 'me'
+      ? this.store.summaryRunParent(actor) : null;
+    const { todo, created } = this.store.transaction(() => {
+      const dailyParent = summaryParent?.heading === text ? summaryParent : null;
+      const existing = dailyParent && this.store.summaryParent(dailyParent.day);
+      if (existing) return { todo: existing, created: false };
       // An agent's "me" item is a suggestion, unless it records existing threads or the person asked
       // for it through the plan page's summary: then it describes work that happened.
       // External provenance never inherits the summary/recorded-thread acceptance shortcuts.
       const recorded = !signal && (links.some(id => id !== actor) || Boolean(actor && this.store.summaryThreadIds().has(actor)));
       const proposed = Boolean(signal || (actor && (patch.owner ?? 'me') === 'me' && !recorded));
       const todo = this.store.createTodo(randomUUID(), text, parentId, { horizon: patch.horizon, owner: patch.owner, dueAt: patch.dueAt, lane: patch.lane, importance: patch.importance, urgentUntil: patch.urgentUntil, source: patch.source, subscriptions: patch.subscriptions, proposed });
+      if (dailyParent) this.store.bindSummaryParent(dailyParent.day, todo.id);
       if (this.recordsSelf(actor, links)) this.store.linkTodoThread(todo.id, actor!);
       for (const id of links) this.store.linkTodoThread(todo.id, id);
       // Provenance lands in the archive's matter links; the source alone is not a delivery.
       if (signal) this.store.associateSignal(signal.key, todo.id);
       // Work the person already marked done in every one of its threads is recorded as done.
-      if (recorded && links.length && links.every(id => this.store.getThread(id)?.doneAt)) return this.store.updateTodo(todo.id, { done: true });
+      if (recorded && links.length && links.every(id => this.store.getThread(id)?.doneAt)) {
+        return { todo: this.store.updateTodo(todo.id, { done: true }), created: true };
+      }
       if (proposed) this.store.saveTodoProposal({ id: randomUUID(), todoId: todo.id, kind: 'add', evidence: '', threadId: actor!, createdAt: new Date().toISOString(), state: 'open' });
-      return todo;
+      return { todo, created: true };
     });
+    if (!created) return todo;
     this.manager.broadcastTodo();
     if (todo.proposed) this.manager.notice(actor!, `待你确认：${todo.text}`, true);
     this.mirror(todo.id);

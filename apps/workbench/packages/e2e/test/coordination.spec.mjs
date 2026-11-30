@@ -20,6 +20,41 @@ const waitIdle = async id => {
   throw new Error('thread did not finish');
 };
 
+test('marking a team member done shows the completion badge in the sidebar', async () => {
+  const title = 'Review the release documentation before publishing';
+  const root = await post('/api/threads', { agent: 'pi', cwd: daemon.workdir, title });
+  await post(`/api/threads/${root.id}/coordination`, {});
+  const directive = Buffer.from(JSON.stringify({
+    args: ['spawn', '--agent', 'claude', '--name', '文档审查', '--message-file', '-', '--request-id', 'member-done'],
+    text: '检查接口与异常处理 LOOCHAT_REPORT',
+  })).toString('base64');
+  await post(`/api/threads/${root.id}/turns`, { text: `LOOCHAT_COMMAND:${directive}` });
+  await waitIdle(root.id);
+  const team = await (await api(daemon, `/api/threads/${root.id}/coordination`)).json();
+  const member = team.members.find(item => item.name === '文档审查');
+  assert.ok(member);
+  await waitIdle(member.id);
+
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  try {
+    const page = await context.newPage();
+    await openUi(page, daemon);
+    const group = page.locator('.sidebar .team-group', { has: page.getByText(title, { exact: true }) });
+    await group.waitFor();
+    const toggle = group.locator('.handover-toggle');
+    if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+    const row = group.locator('.handover-member', { hasText: '文档审查' });
+    await row.waitFor();
+    assert.equal(await row.locator('.fork-done-mark').count(), 0);
+    await row.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '看板状态' }).click();
+    await page.getByRole('menuitemradio', { name: '已完成', exact: true }).click();
+    await row.getByRole('img', { name: '已完成', exact: true }).waitFor();
+    const readback = await (await api(daemon, `/api/threads/${member.id}`)).json();
+    assert.ok(readback.doneAt);
+  } finally { await context.close(); }
+});
+
 for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) {
   test(`collaboration picker, output and draft preservation: ${phone ? 'phone' : 'desktop'} ${colorScheme}`, async () => {
     const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 1000 }, isMobile: phone, hasTouch: phone, colorScheme });

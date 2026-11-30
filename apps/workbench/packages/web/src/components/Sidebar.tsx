@@ -517,14 +517,14 @@ export function Sidebar({
         const mark = threadMark(m, m.id === selectedId, hasDraft(m.id));
         return <button
           key={m.id}
-          className={`handover-member${m.id === selectedId ? ' active' : ''}`}
+          className={`handover-member${m.id === selectedId ? ' active' : ''}${m.doneAt ? ' is-done' : ''}`}
           aria-current={m.id === selectedId ? 'true' : undefined}
           title={m.title}
           onClick={() => onSelect(m.id)}
           onContextMenu={(e) => { e.preventDefault(); onThreadMenu(m, e.clientX, e.clientY); }}
           {...longPress(m)}
         >
-          {memberBadge(m, <IconAgents size={kindSize} />, t('sidebar.kind.team'), mark)}
+          {memberBadge(m, <IconAgents size={kindSize} />, t('sidebar.kind.team'), mark, Boolean(m.doneAt))}
           <span className="handover-member-name team-member-text">{deliveredPreview(m.coordination?.doing ?? '') || m.title}</span>
           <time className="handover-member-time" dateTime={m.updatedAt}>{timeAgo(m.updatedAt, now)}</time>
         </button>;

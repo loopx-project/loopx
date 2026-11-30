@@ -371,6 +371,7 @@ def test_projection_renders_native_archive_with_role_and_replays() -> None:
             "archive_state": "archive",
             "task_class": "advancement_task",
             "created_by": "codex-worker",
+            "created_at": "2026-09-05T00:00:00.123Z",
             "last_actor_agent_id": "codex-worker",
         }
     )

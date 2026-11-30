@@ -15,6 +15,26 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_invalid_byoc_mode_blocks_execution_and_keeps_doctor_readable() -> None:
+    environment = {"LOOPX_BYOC_ZERO_EGRESS": "unrecognized", "LOOPX_USAGE_PING": "1"}
+    refused = run_cli_main("loopx.entrypoint", ["--format", "json", "version"], environment=environment)
+    assert refused.returncode == 2
+    assert "invalid_mode" in refused.stderr
+    assert not refused.stdout
+
+    diagnosis = run_cli_main("loopx.entrypoint", ["--format", "json", "doctor"], environment=environment)
+    assert diagnosis.returncode == 1, diagnosis.stderr
+    assert json.loads(diagnosis.stdout) == {
+        "ok": False,
+        "byoc_zero_egress": {"ready": False, "reason": "invalid_mode", "telemetry_suppressed": True},
+    }
+
+    ordinary = run_cli_main("loopx.entrypoint", ["--format", "json", "version"],
+                            environment={"LOOPX_BYOC_ZERO_EGRESS": "0", "LOOPX_USAGE_PING": "0"})
+    assert ordinary.returncode == 0, ordinary.stderr
+    assert json.loads(ordinary.stdout)["ok"] is True
+
+
 @pytest.mark.parametrize("preview", [False, True])
 def test_goal_start_does_not_load_unselected_issue_fix_execution(tmp_path, preview):
     arguments = ["start-goal", "--help"]
