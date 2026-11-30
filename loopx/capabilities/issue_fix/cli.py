@@ -1548,6 +1548,22 @@ _ERROR_RENDERERS: dict[str, Renderer] = {
 }
 
 
+def _failure_renderer(command: str | None) -> Renderer:
+    """Failures reuse a command renderer, which may print only its own fields; keep the reason."""
+    renderer = (
+        reviewer_renderer(command)
+        if command in REVIEWER_COMMANDS
+        else _ERROR_RENDERERS.get(str(command or ""), render_issue_fix_acceptance_loop_markdown)
+    )
+
+    def render(payload: dict[str, object]) -> str:
+        text = renderer(payload)
+        error = str(payload.get("error"))
+        return text if error in text else text.rstrip("\n") + f"\n- error: {error}\n"
+
+    return render
+
+
 def handle_issue_fix_command(
     args: argparse.Namespace,
     *,
@@ -1658,11 +1674,7 @@ def handle_issue_fix_command(
             )
     except Exception as exc:
         payload = {"ok": False, "mode": "issue-fix", "error": str(exc)}
-        renderer = (
-            reviewer_renderer(command)
-            if command in REVIEWER_COMMANDS
-            else _ERROR_RENDERERS.get(str(command or ""), render_issue_fix_acceptance_loop_markdown)
-        )
+        renderer = _failure_renderer(command)
     payload.pop("origin_request", None)
     print_payload(payload, output_format(args), renderer)
     return 0 if payload.get("ok") else 1
