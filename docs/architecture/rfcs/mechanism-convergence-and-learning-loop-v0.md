@@ -353,6 +353,7 @@ and settled once. Replaying either Turn performed no new Host work, writeback,
 or spend. This fixed-order case qualifies the local behavior under changed
 constraints. Policy benefit requires matched budgets and complete costs.
 [LoopX source revision](https://github.com/loopx-project/loopx/tree/1af849a8a45aebe62fa447ae6f73accf21a4ed6c)
+[Trace the forecast, counterevidence, artifact and settlement for each original Turn](https://github.com/loopx-project/loopx/pull/9683#issuecomment-7294469329).
 
 ## 10. Success criteria
 

@@ -309,6 +309,7 @@ Codex CLI 0.172.0、中等推理强度的 GPT-5.6-Sol，每个任务各一次 Ho
 两轮各在原 Turn 的任务后置检查通过 12 项独立验证，并各结算一次。重放均未再次执行 Host、写回或扣配额。
 这组固定顺序的结果验证了约束变化后的本地行为。策略收益仍需可比预算和完整成本证据。
 [LoopX 源码版本](https://github.com/loopx-project/loopx/tree/1af849a8a45aebe62fa447ae6f73accf21a4ed6c)
+[按原 Turn 核对预测、反证、产物与结算](https://github.com/loopx-project/loopx/pull/9683#issuecomment-7294469329).
 
 ## 10. 成功标准
 
