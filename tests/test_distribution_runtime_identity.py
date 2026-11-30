@@ -327,7 +327,7 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
 def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from importlib.metadata import Distribution, PackageNotFoundError
+    from importlib.metadata import PackageNotFoundError, PathDistribution
     from loopx import python_install_owner as install_owner
 
     site = tmp_path / "site-packages"
@@ -342,6 +342,13 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     for rel, content in files.items():
         (site / rel).write_text(content, encoding="utf-8")
 
+    class ExistingFilesDistribution(PathDistribution):
+        @property
+        def files(self):
+            # Keep the real wheel RECORD visible while simulating a metadata
+            # implementation whose files listing omits missing artifacts.
+            return [entry for entry in super().files or () if self.locate_file(entry).is_file()]
+
     def _make_dist(name: str, owned: list[str]):
         dist_info = site / f"{name.replace('-', '_')}-{manifest.__version__}.dist-info"
         dist_info.mkdir(parents=True, exist_ok=True)
@@ -352,7 +359,7 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
         (dist_info / "RECORD").write_text(
             "".join(f"{entry},,\n" for entry in owned), encoding="utf-8"
         )
-        return Distribution.at(dist_info)
+        return ExistingFilesDistribution(dist_info)
 
     core = _make_dist("loopx-core", ["loopx/release_manifest.py", "loopx/python_install_owner.py"])
     workspace = _make_dist(
