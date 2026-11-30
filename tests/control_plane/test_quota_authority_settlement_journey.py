@@ -792,7 +792,7 @@ def test_first_blocked_writeback_checks_original_lease(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_todo_cli):
+def test_replacement_lease_cannot_write_back_before_guard_qualifies_takeover(hard_lease_todo_cli):
     project, runtime, registry, run = hard_lease_todo_cli
 
     code, claim = run("todo", "claim", "--agent-id", cli.AGENT_ID, "--claimed-by", cli.AGENT_ID)
@@ -814,18 +814,6 @@ def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_tod
     assert replacement_lease["lease_epoch"] > admitted["execution_preparation"]["lease_epoch"]
     before_retry = journal.read_bytes()
 
-    code, recovery = _guard(project, runtime, registry)
-    assert code == 0 and recovery["ok"], recovery
-    assert recovery["normal_delivery_allowed"] is False
-    assert recovery["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
-    debt = recovery["unsettled_host_turn_recovery"]
-    assert debt["prior_turn_instance_id"] == cli.TURN_ID
-    assert debt["repair"] == "execution_loss_closeout"
-    assert debt["execution_loss"]["original_prepared_epoch"] == admitted["execution_preparation"]["lease_epoch"]
-    assert debt["execution_loss"]["current_lease_epoch"] == replacement_lease["lease_epoch"]
-    assert "settlement_owed" not in recovery
-    assert journal.read_bytes() == before_retry
-
     code, refused = _refresh(
         project, runtime, registry,
         "--task-lease-idempotency-key", replacement_lease["idempotency_key"],
@@ -844,6 +832,12 @@ def test_original_turn_refuses_readiness_from_a_replacement_lease(hard_lease_tod
 
     assert readback.prepared_lease["prepared_lease_epoch"] == admitted["execution_preparation"]["lease_epoch"]
     assert readback.prepared_lease["prepared_lease_version"] == original_proof["expected_version"]
+
+    code, recovered = _guard(project, runtime, registry)
+    assert code == 0 and recovered["normal_delivery_allowed"], recovered
+    assert recovered["heartbeat_receipt"]["settlement_identity"] == admitted["heartbeat_receipt"]["settlement_identity"]
+    assert recovered["execution_preparation"]["lease_epoch"] == replacement_lease["lease_epoch"]
+    assert cli._spend_run_count(runtime) == 0
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

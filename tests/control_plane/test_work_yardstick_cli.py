@@ -759,6 +759,22 @@ def test_receipt_reentry_keeps_the_selected_work_outside_the_global_context_wind
         assert "todo_id" not in view and "work_measurements" not in view["graph"]
         # The public CLI wraps the same view with invocation-routing metadata.
         expected = {key: value for key, value in global_view.items() if key != "source_runtime_route"}
+        if view["graph"].get("result_writeback_guidance_summary_only") is True:
+            graph = dict(expected["graph"])
+            cold_read = view["graph"]["result_writeback_guidance_cold_read_command"]
+            argv = shlex.split(cold_read)
+            command = argv[argv.index("explore"):]
+            assert command[:2] == ["explore", "turn-context"]
+            restored = run(project, runtime, path, *command)["graph"]
+            for field in (
+                "result_writeback_guidance", "result_attachment_template", "path_delta_attachment_template",
+                "linked_question_attachment_template", "optional_question_evolution_example",
+                "optional_measurement_example", "optional_execution_observation_example",
+            ):
+                assert restored[field] == graph.pop(field)
+            graph["result_writeback_guidance_summary_only"] = True
+            graph["result_writeback_guidance_cold_read_command"] = cold_read
+            expected = {**expected, "graph": graph}
         reference = view["graph"].get("result_writeback_guidance_ref")
         if reference is not None:
             # An existing native profile shares the unchanged guidance through
