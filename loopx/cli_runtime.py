@@ -839,6 +839,8 @@ def _dispatch_common_command(
 				runtime_root_arg=args.runtime_root,
 				output_format=output_format,
 				print_payload=print_payload,
+				standalone_core=_standalone_core(),
+				registry_was_configured=bool(registry_was_configured),
 			)
 		if args.command == "diagnose":
 			return handle_diagnose_command(

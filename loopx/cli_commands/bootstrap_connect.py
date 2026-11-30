@@ -11,6 +11,7 @@ from ..bootstrap import (
     derive_goal_display_name,
     render_bootstrap_markdown,
 )
+from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
     None,
@@ -193,7 +194,8 @@ def handle_bootstrap_connect_command(
             "ok": False,
             "registry": str(registry_path),
             "error": str(exc),
-                **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
+            **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
+            **node_probe_diagnostic_fields(exc),
         }
     print_payload(payload, args.format, render_bootstrap_markdown)
     return 0 if payload.get("ok") else 1
