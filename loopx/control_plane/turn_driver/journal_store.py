@@ -14,7 +14,12 @@ from ..coordination.shadow_management import (
     runtime_artifact_lock_target,
     shadow_maintenance_lock_target,
 )
-from ..effect_runtime import EffectRuntimeConflict, EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeConflict,
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .turn_journal_runtime import (
     write_turn_journal,
 )
@@ -86,30 +91,47 @@ def write_turn_journal_checkpoint(
             source_admission=source_admission,
         )
 
-    route = _turn_journal_goal_route(path)
-    if route is None:
-        write()
-        return
-    runtime_root, goal_id = route
-
-    def write_under_maintenance() -> None:
-        with exclusive_cross_runtime_file_lock(
-            shadow_maintenance_lock_target(runtime_root, goal_id),
-            operation="turn_journal_runtime_artifact_commit",
-        ):
+    with effect_runtime_request_scope():
+        route = _turn_journal_goal_route(path)
+        if route is None:
             write()
+            return
+        runtime_root, goal_id = route
 
-    if source_admission is not None:
-        write_under_maintenance()
-        return
-    with exclusive_cross_runtime_file_lock(
-        runtime_artifact_lock_target(runtime_root, goal_id),
-        operation="turn_journal_runtime_artifact_guard",
-    ):
-        write_under_maintenance()
+        def write_under_maintenance() -> None:
+            with exclusive_cross_runtime_file_lock(
+                shadow_maintenance_lock_target(runtime_root, goal_id),
+                operation="turn_journal_runtime_artifact_commit",
+            ):
+                write()
+
+        if source_admission is not None:
+            write_under_maintenance()
+            return
+        with exclusive_cross_runtime_file_lock(
+            runtime_artifact_lock_target(runtime_root, goal_id),
+            operation="turn_journal_runtime_artifact_guard",
+        ):
+            write_under_maintenance()
 
 
 def load_loopx_turn_plan_from_journal(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    turn_key: str,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    with effect_runtime_request_scope():
+        return _load_loopx_turn_plan_from_journal_in_scope(
+            runtime_root,
+            goal_id=goal_id,
+            turn_key=turn_key,
+            agent_id=agent_id,
+        )
+
+
+def _load_loopx_turn_plan_from_journal_in_scope(
     runtime_root: Path,
     *,
     goal_id: str,

@@ -9,7 +9,10 @@ stop decision belongs to the packet, not the model's mood.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -17,15 +20,46 @@ from pathlib import Path
 import pytest
 
 from loopx.capabilities.deep_research.runtime import add_source, load_state, start_research
+from loopx.cli import main as cli_main
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 
 
-def _run_cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
-        cwd=cwd,
-        check=False,
-        text=True,
-        capture_output=True,
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_cli(
+    *args: str,
+    cwd: Path,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
+            cwd=cwd,
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+    argv = ["--format", "json", *args]
+    out, err = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli_main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir(prev_cwd)
+    return subprocess.CompletedProcess(
+        args=[sys.executable, "-m", "loopx.cli", *argv],
+        returncode=rc,
+        stdout=out.getvalue(),
+        stderr=err.getvalue(),
     )
 
 
@@ -107,7 +141,10 @@ def _resolve_question(
 
 
 def test_full_round_trip_resolves_question_and_writes_report(tmp_path: Path) -> None:
-    _start(tmp_path)
+    _payload(_run_cli(
+        "deepresearch", "start", "--project", ".", "--question",
+        "How does loopx gate agent loops?", cwd=tmp_path, via_subprocess=True,
+    ))
     added = _payload(
         _run_cli(
             "deepresearch",
