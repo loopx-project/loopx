@@ -16,6 +16,7 @@ from ..global_todos import (
     build_global_todos_error,
     render_global_todos_markdown,
 )
+from ..presentation.global_manager_schema import GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION
 from ..summary_all import (
     build_global_gates,
     build_global_gates_error,
@@ -150,7 +151,7 @@ def handle_summary_all_command(
     except Exception as exc:
         payload = {
             "ok": False,
-            "schema_version": "global_manager_command_response_v0",
+            "schema_version": GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
             "request": {
                 "schema_version": "global_manager_command_request_v0",
                 "command": "/loopx-global-summary",

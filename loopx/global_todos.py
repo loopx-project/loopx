@@ -19,6 +19,9 @@ from .control_plane.quota.error_codes import (
 )
 from .control_plane.runtime.time import now_utc_iso
 from .control_plane.todos.decision_scope import project_global_todo_readiness
+from .presentation.global_manager_schema import (
+    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
+)
 from .presentation.markdown import as_dict, as_list
 from .presentation.public_safety import public_safe_boundary, redact_public_text
 from .quota import build_quota_should_run
@@ -26,7 +29,6 @@ from .status import collect_status
 
 
 COMMAND = "/loopx-global-todos"
-SCHEMA_VERSION = "global_manager_command_response_v0"
 SOURCE_WARNING_LIMIT = 8
 SOURCE_SURFACES = [
     "status attention queue",

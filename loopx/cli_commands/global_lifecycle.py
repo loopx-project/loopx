@@ -25,13 +25,16 @@ from ..control_plane.projection_envelope_facts import (
     source_fact,
 )
 from ..control_plane.runtime.time import now_utc_iso
+from ..presentation.global_manager_schema import (
+    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
+)
 from ..presentation.markdown import as_dict, as_list
 from ..presentation.public_safety import public_safe_boundary, redact_public_text
 from ..status import collect_status
 
 
-COMMAND = "/loopx-global-lifecycle"
-SCHEMA_VERSION = "global_manager_command_response_v0"
+GLOBAL_LIFECYCLE_COMMAND = "/loopx-global-lifecycle"
+COMMAND = GLOBAL_LIFECYCLE_COMMAND
 GAP_LIMIT = 8
 
 
@@ -39,7 +42,7 @@ def _redact_text(value: object, *, limit: int = 220) -> str:
     redacted: str = redact_public_text(
         value,
         limit=limit,
-        replacements={"/loop-global-lifecycle": COMMAND},
+        replacements={"/loop-global-lifecycle": GLOBAL_LIFECYCLE_COMMAND},
         truncation_marker="…",
     )
     return redacted
@@ -50,7 +53,7 @@ def _request(
 ) -> dict[str, Any]:
     return {
         "schema_version": "global_manager_command_request_v0",
-        "command": COMMAND,
+        "command": GLOBAL_LIFECYCLE_COMMAND,
         "legacy_aliases": ["/loop-global-lifecycle"],
         "cli_command": "loopx global-lifecycle",
         "include": ["phases", "milestones", "guards", "next_transitions"],

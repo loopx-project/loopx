@@ -11,6 +11,9 @@ from .control_plane.projection_envelope_facts import (
 from .control_plane.runtime.time import now_utc, now_utc_iso
 from .control_plane.todos.user_gate import open_user_gate_todo_items
 from .global_todos import is_unregistered_agent_scope_miss, registered_goal_agents
+from .presentation.global_manager_schema import (
+    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
+)
 from .presentation.markdown import as_dict as _as_dict
 from .presentation.markdown import as_list as _as_list
 from .presentation.public_safety import public_safe_boundary, redact_public_text
@@ -24,7 +27,6 @@ LEGACY_COMMAND_ALIASES = {
     "/loopx-summary-all": COMMAND,
     "/loop-global-summary": COMMAND,
 }
-SCHEMA_VERSION = "global_manager_command_response_v0"
 
 BOUNDARY = public_safe_boundary()
 
