@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
 	if raw_argv == ["--version"]:
 		print(f"loopx {__version__}")
 		return 0
-	if argv is None:
+	if argv is None and os.environ.get("LOOPX_BYOC_ZERO_EGRESS", "0") == "0":
 		try:
 			native_argv = _native_scheduler_followup_argv(raw_argv)
 		except RuntimeError as exc:

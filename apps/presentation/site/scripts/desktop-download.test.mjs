@@ -58,20 +58,58 @@ test("foreign URL, absent digest, duplicate asset and checksum mismatch are unav
   }
 });
 
-test("inventory is paginated; API credentials never reach manifest redirects", async () => {
-  const requests = [];
-  const request = async (url, options) => {
-    requests.push({ url, options });
-    if (url.includes("api.github.com")) {
-      assert.equal(options.headers.Authorization, "Bearer synthetic-token");
-      return Response.json(url.endsWith("page=1")
-        ? Array.from({ length: 100 }, () => ({ tag_name: "plugin-v100.0.0" })) : [newest.release]);
-    }
-    assert.equal(options.headers, undefined);
-    return new Response(newest.body);
+for (const pageCount of [2, 11]) {
+  for (const overlap of [false, true]) {
+    const expected = overlap ? "rejects an overlapping final page" : "selects the latest complete release";
+    test(`inventory across ${pageCount} pages ${expected}`, async () => {
+      const pages = [], manifests = [];
+      const request = async (url, options) => {
+        if (url.includes("api.github.com")) {
+          assert.equal(options.headers.Authorization, "Bearer synthetic-token");
+          const page = Number(new URL(url).searchParams.get("page"));
+          assert.ok(page >= 1 && page <= pageCount);
+          pages.push(page);
+          if (page === pageCount) {
+            return Response.json(overlap
+              ? [{ id: (page - 1) * 100, tag_name: `plugin-v100.${page - 1}.99` }]
+              : [{ ...newest.release, id: (page - 1) * 100 + 1 }]);
+          }
+          const rows = Array.from({ length: 100 }, (_, index) => ({
+            id: (page - 1) * 100 + index + 1, tag_name: `plugin-v100.${page}.${index}`,
+          }));
+          if (page === 1) rows[0] = { ...older.release, id: 1 };
+          return Response.json(rows, {
+            headers: { Link: `<https://api.github.com/repositories/1/releases?per_page=100&page=${page + 1}>; rel="next"` },
+          });
+        }
+        assert.equal(options.headers, undefined);
+        manifests.push(url);
+        return new Response(await read([older, newest])(url));
+      };
+      const fetched = fetchLatestDesktopDownload({ token: "synthetic-token", request });
+      if (overlap) {
+        await assert.rejects(fetched, /inventory is incomplete.*repeated a release ID/);
+        assert.deepEqual(manifests, []);
+      } else {
+        assert.equal((await fetched).version, "1.4.0");
+        assert.deepEqual(manifests, [`${origin}/v1.4.0/DESKTOP-SHA256SUMS`]);
+      }
+      assert.deepEqual(pages, Array.from({ length: pageCount }, (_, index) => index + 1));
+    });
+  }
+}
+
+test("a full final page is confirmed by an empty page", async () => {
+  let pages = 0;
+  const request = async url => {
+    if (!url.includes("api.github.com")) return new Response(newest.body);
+    pages += 1;
+    return Response.json(pages === 1 ? [
+      newest.release, ...Array.from({ length: 99 }, (_, index) => ({ tag_name: `plugin-v100.0.${index}` })),
+    ] : []);
   };
-  assert.equal((await fetchLatestDesktopDownload({ token: "synthetic-token", request })).version, "1.4.0");
-  assert.equal(requests.length, 3);
+  assert.equal((await fetchLatestDesktopDownload({ request })).version, "1.4.0");
+  assert.equal(pages, 2);
 });
 
 test("API failure, missing complete release and inaccessible manifest fail publication", async () => {
@@ -88,7 +126,7 @@ test("API failure, missing complete release and inaccessible manifest fail publi
 
 test("truncated inventory cannot claim latest release", async () => {
   await assert.rejects(fetchLatestDesktopDownload({ request: async () => Response.json(
-    Array.from({ length: 100 }, () => newest.release)) }), /exceeds 1,000/);
+    Array.from({ length: 100 }, () => newest.release)) }), /inventory is incomplete/);
 });
 
 test("only successful trusted public desktop publication triggers the release refresh", () => {

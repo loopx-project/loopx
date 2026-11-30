@@ -5029,20 +5029,28 @@ def test_owner_event_survives_identity_outage_and_recovers_once(ordinary, unavai
     event = provider.event("notes-app", "identity_outage", "Explain this project")
     try:
         setattr(provider, unavailable, False)
-        assert transport.admit("notes-app", event)["status"] == "audience_rejected"
+        expected_status = "owner_login_unavailable" if unavailable == "owner_ready" else "audience_rejected"
+        assert transport.admit("notes-app", event)["status"] == expected_status
         path = next(transport.root.glob("*.json"))
         captured = json.loads(path.read_text())
         assert captured["status"] == "captured" and captured["event"] == event
         assert transport.pending_delivery_paths() == [path]
         assert store.list_sessions() == [] and transport.core.pending() == []
-        assert provider.writes == [] and provider.reaction_creates == []
+        assert provider.reaction_creates == []
+        if unavailable == "bot_ready":
+            assert provider.writes == []
+        else:
+            assert captured["deliveries"]["owner_login_unavailable"]["verified"] is True
+            assert len(provider.writes) == 1
         assert transport.reconcile_request(path) == 0
         assert json.loads(path.read_text()) == captured
 
-        # The normal scanner can recover the same receipt after a restart;
-        # no source-history replay or second event consumer is involved.
+        # The normal scanner retains outage deduplication across restarts and can
+        # recover the same receipt once relogin completes without second execution.
         restored = LarkPrivateConversations(controller=runtime, runtime_root=store.root.parent,
             runner=provider, cli_bin="lark-cli")
+        assert restored.reconcile_request(path) == 0
+        assert len(provider.writes) == (0 if unavailable == "bot_ready" else 1)
         setattr(provider, unavailable, True)
         restored.reconcile_request(path)
         row = restored.core.pending()[0]
@@ -5071,9 +5079,11 @@ def test_unverified_owner_receipt_does_not_grant_later_execution(ordinary, monke
     event = provider.event("notes-app", "unverified_boundary", "Explain this project")
     try:
         provider.owner_ready = False
-        assert transport.admit("notes-app", event)["status"] == "audience_rejected"
+        assert transport.admit("notes-app", event)["status"] == "owner_login_unavailable"
         path = next(transport.root.glob("*.json"))
         captured = json.loads(path.read_text())
+        writes_during_outage = list(provider.writes)
+        assert len(writes_during_outage) == 1 and provider.reaction_creates == []
         provider.owner_ready = True
         if change == "revoked":
             transport.bindings.disconnect(captured["binding_id"],
@@ -5086,7 +5096,7 @@ def test_unverified_owner_receipt_does_not_grant_later_execution(ordinary, monke
                 **observe(profile), "operator_ref": "f" * 24})
         assert transport.reconcile_request(path) == 0
         assert store.list_sessions() == [] and transport.core.pending() == []
-        assert provider.writes == [] and provider.reaction_creates == []
+        assert provider.writes == writes_during_outage and provider.reaction_creates == []
         assert json.loads(path.read_text())["status"] == "captured"
     finally:
         runtime.close()
@@ -9821,5 +9831,153 @@ def test_project_workspace_write_recovers_loopback_relay_auth_once_ready(
         assert delivered["deliveries"][presentation_phase(row, "terminal")]["verified"]
         starts = [json.loads(line) for line in capture.read_text().splitlines() if json.loads(line).get("method") == "turn/start"]
         assert len(starts) == 2
+    finally:
+        runtime.close()
+
+
+def test_private_owner_login_unavailable_fails_closed_for_non_owner_app_drift_and_cooldown(ordinary):  # noqa: F811
+    store, runtime, provider, transport = connect(ordinary)
+    try:
+        provider.owner_ready = False
+        fail_next_send = [False]
+        pause_send = threading.Event()
+        send_entered = threading.Event()
+        release_send = threading.Event()
+
+        def guarded_runner(args, cwd=None, timeout=None):
+            if ("+messages-send" in args or "+messages-reply" in args) and "--dry-run" not in args:
+                if fail_next_send[0]:
+                    fail_next_send[0] = False
+                    return {"returncode": 1, "stdout": '{"ok": false}', "stderr": "transient send error"}
+                if pause_send.is_set():
+                    pause_send.clear()
+                    send_entered.set()
+                    assert release_send.wait(timeout=5)
+            return provider(args, cwd, timeout)
+
+        guarded = LarkPrivateConversations(controller=runtime, runtime_root=store.root.parent,
+            runner=guarded_runner, cli_bin="lark-cli")
+
+        # 1. Non-owner sender and rotated App stay rejected with zero unauthorized capture or bot writes.
+        other = provider.event("notes-app", "non-owner-during-outage", "Explain this project")
+        other["sender_id"] = "ou_other"
+        provider.messages[other["message_id"]]["sender"]["id"] = "ou_other"
+        assert guarded.admit("notes-app", other)["status"] == "audience_rejected"
+        assert list(guarded.root.glob("*.json")) == [] and provider.writes == []
+        provider.profile_apps["notes-app"] = "cli_rotated_app"
+        rotated_ev = provider.event("notes-app", "rotated-outage", "Hello")
+        assert guarded.admit("notes-app", rotated_ev)["status"] == "audience_rejected"
+        assert provider.writes == []
+        (guarded.root / f"{identity_ref(identity_ref('cli_notes_app'), rotated_ev['message_id'])}.json").unlink(missing_ok=True)
+        provider.profile_apps["notes-app"] = "cli_notes_app"
+
+        # 2. Deleted source or transient bot write failure releases the claim so later owner messages still notify.
+        deleted = provider.event("notes-app", "deleted-outage", "Deleted before bot read")
+        provider.messages[deleted["message_id"]]["deleted"] = True
+        assert guarded.admit("notes-app", deleted)["status"] == "owner_login_unavailable"
+        assert provider.writes == []
+        gate_dir = guarded.root / "owner-login-notices"
+        assert not gate_dir.exists() or list(gate_dir.glob("*.json")) == []
+
+        failed_msg = provider.event("notes-app", "failed-send-outage", "Message during bot glitch")
+        fail_next_send[0] = True
+        assert guarded.admit("notes-app", failed_msg)["status"] == "owner_login_unavailable"
+        assert provider.writes == []
+        assert not gate_dir.exists() or list(gate_dir.glob("*.json")) == []
+
+        # 3. Two concurrent owner messages claim atomically per binding: only one bot notice is sent while both stay captured.
+        first = provider.event("notes-app", "owner-first-outage", "First message during outage")
+        second = provider.event("notes-app", "owner-second-outage", "Second message during outage")
+        pause_send.set()
+        first_res: list[dict[str, str]] = []
+        second_res: list[dict[str, str]] = []
+        t1 = threading.Thread(target=lambda: first_res.append(guarded.admit("notes-app", first)))
+        t1.start()
+        assert send_entered.wait(timeout=5)
+        t2 = threading.Thread(target=lambda: second_res.append(guarded.admit("notes-app", second)))
+        t2.start()
+        t2.join(timeout=5)
+        assert not t2.is_alive()
+        release_send.set()
+        t1.join(timeout=5)
+        assert first_res == [{"status": "owner_login_unavailable"}]
+        assert second_res == [{"status": "owner_login_unavailable"}]
+        assert len(provider.writes) == 1
+        assert provider.writes[0][0] == "notes-app"
+        assert "lark-cli --profile notes-app auth login" in provider.writes[0][1]
+        assert len(list(gate_dir.glob("*.json"))) == 1
+
+        # 4. Restart / fresh transport instance inherits the persisted 30-min cooldown without extra bot spam.
+        restarted = LarkPrivateConversations(controller=runtime, runtime_root=store.root.parent,
+            runner=provider, cli_bin="lark-cli")
+        third = provider.event("notes-app", "owner-third-outage", "Third message after restart")
+        assert restarted.admit("notes-app", third)["status"] == "owner_login_unavailable"
+        assert len(provider.writes) == 1
+        assert transport.core.pending() == []
+
+        # 5. Once owner relogs in, cooldown gate clears and all valid captured messages complete & deliver automatically.
+        provider.owner_ready = True
+        restarted.reconcile()
+        assert list(gate_dir.glob("*.json")) == []
+        for row in restarted.core.pending():
+            assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)["status"] == "completed"
+        restarted.reconcile()
+        for ev in (failed_msg, first, second, third):
+            req_path = restarted.root / f"{identity_ref(identity_ref('cli_notes_app'), ev['message_id'])}.json"
+            row = json.loads(req_path.read_text())
+            assert row["status"] == "delivered" and row["deliveries"]["terminal"]["verified"] is True
+
+        # 6. A subsequent OAuth drop after recovery triggers a fresh bot notice.
+        writes_before_second_outage = len(provider.writes)
+        provider.owner_ready = False
+        fourth = provider.event("notes-app", "owner-fourth-outage", "Message during later outage")
+        assert restarted.admit("notes-app", fourth)["status"] == "owner_login_unavailable"
+        assert len(provider.writes) == writes_before_second_outage + 1
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("auto_topic_lane", [False, True])
+def test_private_progress_edit_and_close_preserve_auto_topic_lane_placement(ordinary, auto_topic_lane):  # noqa: F811
+    store, runtime, provider, transport = connect(ordinary)
+    try:
+        ev = provider.event("notes-app", f"progress-lane-{int(auto_topic_lane)}", "Explain progress editing")
+        assert transport.admit("notes-app", ev)["status"] == "durably_accepted"
+        req_ref = identity_ref(identity_ref("cli_notes_app"), ev["message_id"])
+        req_path = transport.root / f"{req_ref}.json"
+        record = json.loads(req_path.read_text())
+        if auto_topic_lane:
+            record["auto_topic_lane"] = True
+        else:
+            record.pop("auto_topic_lane", None)
+        req_path.write_text(json.dumps(record))
+
+        def inbox():
+            return transport._inbox(record)
+        assert transport._deliver(req_path, record, "progress", "⏳ **正在读取当前工作状态**", inbox=inbox) is True
+        progress = record["deliveries"]["progress"]
+        record["stream"] = {
+            "confirmed_text": progress["text"],
+            "confirmed_attempt": progress["attempt"],
+        }
+        req_path.write_text(json.dumps(record))
+        if auto_topic_lane:
+            assert provider.topic_writes and provider.topic_writes[-1][1] == ev["message_id"]
+        else:
+            assert provider.topic_writes == []
+
+        updated = "⏳ **正在思考**\n\n**思考摘要**\n• **Inspecting live progress**"
+        assert transport._edit_progress(req_path, record, updated, inbox=inbox) is True
+        saved = json.loads(req_path.read_text())
+        assert saved["stream"]["blocker"] is None
+        assert saved["stream"]["edit_attempts"] == 1
+        assert "Inspecting live progress" in saved["stream"]["confirmed_text"]
+
+        assert transport._close_progress(req_path, saved, inbox=inbox) is True
+        closed = json.loads(req_path.read_text())
+        assert closed["stream"]["blocker"] is None
+        assert closed["stream"]["closed"] is True
+        assert closed["stream"]["edit_attempts"] == 2
+        assert closed["stream"]["confirmed_text"] == "回答已生成，完整结果将单独发送。"
     finally:
         runtime.close()
