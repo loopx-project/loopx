@@ -1,0 +1,113 @@
+"""Merge per-shard pytest-split duration subsets into one baseline.
+
+`test-shard` runs with `--store-durations`, so each of the six jobs writes a
+`.test_durations` map that covers only the cases it executed. pytest-split's
+`least_duration` split needs one map covering the whole collection, or it
+degrades to equal-weight rotation. This merges the shard subsets back together
+so the next run can split by measured cost.
+
+Duplicate ids are resolved with the larger duration: an optimistic (too small)
+weight would let a slow case pile into a shard that already runs long, which is
+the failure this baseline exists to prevent.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+from collections.abc import Iterable, Sequence
+
+
+def _validated_entries(payload: object, source: Path) -> dict[str, float]:
+    """Return only finite, non-negative durations, skipping malformed entries."""
+    if not isinstance(payload, dict):
+        raise ValueError(f"{source}: expected a JSON object of test id -> seconds")
+    entries: dict[str, float] = {}
+    for key, value in payload.items():
+        if not isinstance(key, str) or not key:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        seconds = float(value)
+        if not math.isfinite(seconds) or seconds < 0:
+            continue
+        entries[key] = seconds
+    return entries
+
+
+def load_durations(path: Path) -> dict[str, float]:
+    """Read one pytest-split `.test_durations` file."""
+    return _validated_entries(json.loads(path.read_text(encoding="utf-8")), path)
+
+
+def merge_durations(maps: Iterable[dict[str, float]]) -> dict[str, float]:
+    """Union duration maps, keeping the larger measured value per test id."""
+    merged: dict[str, float] = {}
+    for mapping in maps:
+        for key, seconds in mapping.items():
+            previous = merged.get(key)
+            if previous is None or seconds > previous:
+                merged[key] = seconds
+    return merged
+
+
+def discover_durations(inputs_dir: Path) -> list[Path]:
+    """Find every `.test_durations` written under a download-artifact tree."""
+    if not inputs_dir.is_dir():
+        return []
+    return sorted(p for p in inputs_dir.rglob(".test_durations") if p.is_file())
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Replace the baseline without ever exposing a half-written file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
+
+
+def write_durations(path: Path, durations: dict[str, float]) -> None:
+    """Write a stable, reviewable JSON map."""
+    serialized = json.dumps(dict(sorted(durations.items())), ensure_ascii=True, indent=0)
+    atomic_write_text(path, serialized + "\n")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inputs-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, default=Path(".test_durations"))
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    options = _build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+    inputs = discover_durations(options.inputs_dir)
+    if not inputs:
+        print(f"[merge-test-durations] no .test_durations under {options.inputs_dir}", file=sys.stderr)
+        return 1
+    maps = [load_durations(path) for path in inputs]
+    merged = merge_durations(maps)
+    if not merged:
+        print("[merge-test-durations] every input was empty", file=sys.stderr)
+        return 1
+    write_durations(options.output, merged)
+    print(
+        f"[merge-test-durations] merged {len(inputs)} shard subsets into "
+        f"{len(merged)} cases -> {options.output}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
