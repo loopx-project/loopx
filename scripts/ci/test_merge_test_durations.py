@@ -85,6 +85,24 @@ class MergeDurationsTests(unittest.TestCase):
             )
             self.assertEqual(load_durations(out), {"a.py::t": 2.0, "b.py::t": 4.0})
 
+    def test_a_fresh_measurement_replaces_a_larger_previous_estimate(self):
+        # `--store-durations` folded the map it read back into the map it wrote,
+        # so a stale weight could never be corrected downward. A measurement
+        # from this run replaces the estimate outright, even when it is smaller;
+        # cases this run never reached keep the previous estimate.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            previous = root / "previous"
+            write_durations(previous, {"a.py::t": 30.0, "b.py::t": 2.0})
+            _write(root / "python-durations-shard-1" / ".test_durations", {"a.py::t": 1.5})
+            out = root / "merged"
+            self.assertEqual(main([
+                "--inputs-dir", str(root),
+                "--previous", str(previous),
+                "--output", str(out),
+            ]), 0)
+            self.assertEqual(load_durations(out), {"a.py::t": 1.5, "b.py::t": 2.0})
+
     def test_no_collected_shards_is_a_skip_not_a_failure(self):
         # A run without Python shards publishes nothing. Optional collection
         # must stay green, and must not leave an empty baseline behind.

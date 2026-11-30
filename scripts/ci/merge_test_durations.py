@@ -84,12 +84,15 @@ def write_durations(path: Path, durations: dict[str, float]) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs-dir", type=Path, required=True)
+    parser.add_argument("--previous", type=Path, default=None,
+                        help="The estimate this run split from; measured values replace it entry by entry.")
     parser.add_argument("--output", type=Path, default=Path(".test_durations"))
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     options = _build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+    previous = load_durations(options.previous) if options.previous and options.previous.is_file() else {}
     inputs = discover_durations(options.inputs_dir)
     if not inputs:
         # Optional collection: a run with no Python shards publishes nothing,
@@ -97,10 +100,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         # so the distinction survives.
         print("[merge-test-durations] skipped: no shard subsets were produced", file=sys.stderr)
         return 0
-    merged = merge_durations(load_durations(path) for path in inputs)
-    if not merged:
+    measured = merge_durations(load_durations(path) for path in inputs)
+    if not measured:
         print("[merge-test-durations] skipped: every shard subset was empty", file=sys.stderr)
         return 0
+    # A fresh measurement replaces the estimate for that case outright, even when
+    # it is smaller: carrying the old value forward would let a stale weight
+    # outlive the run that measured it. Cases this run did not reach keep the
+    # previous estimate rather than dropping out of the split entirely.
+    merged = {**previous, **measured}
     write_durations(options.output, merged)
     print(
         f"[merge-test-durations] merged {len(inputs)} shard subsets into "
