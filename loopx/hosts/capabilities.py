@@ -122,7 +122,7 @@ BUILTIN_HOST_ADAPTER_MODULES: Mapping[str, str] = {
     "codex-app-server": "loopx.hosts.codex_capabilities",
     "codex-cli": "loopx.hosts.codex_capabilities",
     "codex-cli-hooks": "loopx.hosts.codex_capabilities",
-    "dsh": "loopx.hosts.dsh.turn_host_adapter",
+    "dsh": "loopx.hosts.dsh_capabilities",
     "trae-app": "loopx.hosts.trae_capabilities",
 }
 # Only existing scheduler and Turn identities normalize to built-in descriptors.

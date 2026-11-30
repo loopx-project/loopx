@@ -347,6 +347,24 @@ assert 'loopx.hosts.codex_capabilities' not in sys.modules
     assert completed.returncode == 0, completed.stderr
 
 
+def test_dsh_capability_lookup_leaves_execution_unloaded() -> None:
+    script = """
+import sys
+from loopx.hosts.capabilities import get_host_capabilities
+
+descriptor = get_host_capabilities("dsh")
+assert descriptor is not None and descriptor.supports("session_identity_binding")
+assert "loopx.hosts.dsh" not in sys.modules
+assert "loopx.control_plane.turn_driver.driver" not in sys.modules
+assert "loopx.control_plane.quota.turn_envelope" not in sys.modules
+
+from loopx.hosts.dsh import DSH_HOST_CAPABILITIES
+from loopx.hosts.dsh.turn_host_adapter import DSH_HOST_CAPABILITIES as adapter_descriptor
+assert descriptor is DSH_HOST_CAPABILITIES is adapter_descriptor
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, check=True)
+
+
 def test_codex_capabilities_lookup_avoids_heavy_runtime_imports() -> None:
     script = """
 import sys
