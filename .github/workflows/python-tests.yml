@@ -684,6 +684,14 @@ jobs:
             sudo apparmor_parser -r /etc/apparmor.d/loopx-qualification-bwrap
           fi
           bwrap --unshare-all --ro-bind / / /bin/true
+      - name: Restore the Python test duration baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: .test_durations
+          key: python-test-durations-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            python-test-durations-${{ runner.os }}-
+
       - name: Run test shard
         # Split the whole collection, not a hand-maintained list of directories.
         # Without timing history least_duration alternates equal-weight tests.
@@ -705,6 +713,7 @@ jobs:
           --ci-diagnostics-file ci-shard-diagnostics.json
           --splits 6 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
+          --durations-path .test_durations --store-durations
           --durations=25 --durations-min=1
           --junitxml=junit.xml
           --cov="$PWD/loopx"
@@ -716,6 +725,15 @@ jobs:
           name: python-junit-${{ matrix.shard }}
           path: junit.xml
           if-no-files-found: error
+          retention-days: 7
+      - name: Upload the measured duration subset
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-durations-${{ matrix.shard }}
+          path: .test_durations
+          include-hidden-files: true
+          if-no-files-found: warn
           retention-days: 7
       - name: Upload shard timeout and progress diagnostics
         if: always()
@@ -733,6 +751,31 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
+
+  test-durations-merge:
+    # Feed the next run's split with measured cost instead of equal weights.
+    # Writes are keyed by run id so a re-run never collides with a saved cache.
+    if: ${{ !cancelled() }}
+    needs: [changes, test-shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Collect every shard duration subset
+        uses: actions/download-artifact@v7
+        with:
+          pattern: python-durations-*
+          path: durations
+      - name: Merge the subsets into one baseline
+        run: >-
+          python scripts/ci/merge_test_durations.py
+          --inputs-dir durations
+          --output .test_durations
+      - name: Save the merged baseline for later runs
+        uses: actions/cache/save@v4
+        with:
+          path: .test_durations
+          key: python-test-durations-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}
 
   pytest:
     # Keep the required check name; a skipped/failed shard must not turn it green.
