@@ -337,6 +337,7 @@ outcomes, so the sample gives no calibration evidence for failures.
 Both arms ran without external human intervention. Account billing and
 experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
+[Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
 
 ## 10. Success criteria
 
