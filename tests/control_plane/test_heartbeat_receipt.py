@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import io
+import json
+import os
 from pathlib import Path
+import shlex
+import sys
 
 import pytest
 
@@ -28,6 +34,81 @@ AGENT_ID = "codex-heartbeat-receipt"
 TURN_ID = "turn-heartbeat-receipt-1"
 TODO_ID = "todo_heartbeat_receipt"
 EFFECT_ID = f"{GOAL_ID}:{AGENT_ID}:{TODO_ID}:{TURN_ID}"
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict[str, object]]:
+    if via_subprocess:
+        from tests.control_plane import test_quota_settlement_cli as quota_cli
+
+        kwargs = {"raw_guard": raw_guard}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return quota_cli._run_cli(registry_path, runtime, *args, **kwargs)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    code, stdout, _stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    return code, json.loads(stdout)
+
+
+def _run_generated_cli(
+    command: str,
+    *,
+    registry_path: Path,
+    cwd: Path | None = None,
+    via_subprocess: bool = False,
+) -> tuple[int, dict[str, object]]:
+    if via_subprocess:
+        from tests.control_plane import test_quota_settlement_cli as quota_cli
+
+        kwargs: dict[str, object] = {"registry_path": registry_path}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return quota_cli._run_generated_cli(command, **kwargs)
+    from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+    argv = shlex.split(command)
+    assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
+    if "--registry" not in argv:
+        argv[1:1] = ["--registry", str(registry_path)]
+    code, stdout, _stderr = _invoke_loopx_entrypoint(argv[1:], cwd=cwd)
+    return code, read_cli_policy_payload(stdout, returncode=code)
 
 
 @pytest.mark.parametrize("todo_id", ["todo_BAD_ID", "not_a_todo", "todo_a", "todo_" + "x" * 65])
@@ -381,8 +462,8 @@ def test_cli_reentry_distinguishes_admission_timer_from_later_wait(
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID as actor, GOAL_ID as goal, TODO_ID as work, ALTERNATIVE_TODO_ID as successor,
-        _configure_selectable_alternative, _initialize_fixture_authority, _run_cli,
-        _run_generated_cli, _spend_run_count, _write_fixture,
+        _configure_selectable_alternative, _initialize_fixture_authority,
+        _spend_run_count, _write_fixture,
     )
 
     if provider == "sqlite":
@@ -401,7 +482,7 @@ def test_cli_reentry_distinguishes_admission_timer_from_later_wait(
     binding = ("--goal-id", goal, "--agent-id", actor, "--todo-id", work,
                "--turn-instance-id", turn)
     guard = ("quota", "should-run", "--codex-app", *binding)
-    rc, admitted = _run_cli(registry, runtime, *guard)
+    rc, admitted = _run_cli(registry, runtime, *guard, via_subprocess=preexisting)
     assert rc == 0, admitted
     assert admitted["interaction_contract"]["agent_channel"]["delivery_allowed"] is True
     identity = admitted["heartbeat_receipt"]["settlement_identity"]
@@ -417,7 +498,7 @@ def test_cli_reentry_distinguishes_admission_timer_from_later_wait(
         return read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)["todos"]
 
     before = rows()
-    rc, reentry = _run_cli(registry, runtime, *guard)
+    rc, reentry = _run_cli(registry, runtime, *guard, via_subprocess=preexisting)
     assert rc == 0, reentry
     assert reentry["heartbeat_receipt"]["settlement_identity"] == identity
     if preexisting:
@@ -445,7 +526,9 @@ def test_cli_reentry_distinguishes_admission_timer_from_later_wait(
                 f" --progress-work-item-id {work} --progress-evidence-id evidence:synthetic-result"
                 " --no-global-sync --suppress-external-sinks")
     for attempt in range(2):
-        rc, written = _run_generated_cli(command, registry_path=registry, cwd=project)
+        rc, written = _run_generated_cli(
+            command, registry_path=registry, cwd=project, via_subprocess=preexisting,
+        )
         assert rc == 0, written
         assert written["settlement_result"]["ok"] is True
         assert written["settlement_progress"]["state"] == "settled"
@@ -454,7 +537,7 @@ def test_cli_reentry_distinguishes_admission_timer_from_later_wait(
         ]
         assert written.get("idempotent_replay", False) is bool(attempt)
     assert _spend_run_count(runtime) == 1
-    rc, replay = _run_cli(registry, runtime, *guard)
+    rc, replay = _run_cli(registry, runtime, *guard, via_subprocess=preexisting)
     assert rc == 0, replay
     assert replay["effective_action"] == "heartbeat_settled_skip"
     assert replay["heartbeat_receipt"]["settlement_identity"] == identity
@@ -1032,8 +1115,6 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
         GOAL_ID as goal,
         TODO_ID as work,
         _initialize_fixture_authority,
-        _run_cli,
-        _run_generated_cli,
         _spend_run_count,
         _write_fixture,
     )
@@ -1071,10 +1152,10 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     )
 
     # Dry-run stays strictly read-only even when the historical receipt is broken.
-    _run_cli(registry, runtime, *guard_args, "--dry-run")
+    _run_cli(registry, runtime, *guard_args, "--dry-run", via_subprocess=True)
     assert log_path.read_bytes() == before_bytes
 
-    rc1, retry1 = _run_cli(registry, runtime, *guard_args)
+    rc1, retry1 = _run_cli(registry, runtime, *guard_args, via_subprocess=True)
     assert rc1 == 0, retry1
     assert retry1["ok"] is True
     assert retry1["state"] == "eligible"
@@ -1113,7 +1194,7 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     }
 
     bytes_after_r1 = log_path.read_bytes()
-    rc2, retry2 = _run_cli(registry, runtime, *guard_args)
+    rc2, retry2 = _run_cli(registry, runtime, *guard_args, via_subprocess=True)
     assert rc2 == 0, retry2
     assert retry2["ok"] is True
     assert retry2["state"] == "eligible"
@@ -1145,12 +1226,14 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
         " --progress-evidence-id evidence:recovered-result"
         " --no-global-sync --suppress-external-sinks"
     )
-    rc_wb, written = _run_generated_cli(command, registry_path=registry, cwd=project)
+    rc_wb, written = _run_generated_cli(
+        command, registry_path=registry, cwd=project, via_subprocess=True,
+    )
     assert rc_wb == 0, written
     assert written["settlement_progress"]["state"] == "settled"
     assert _spend_run_count(runtime) == 1
 
-    rc3, settled = _run_cli(registry, runtime, *guard_args)
+    rc3, settled = _run_cli(registry, runtime, *guard_args, via_subprocess=True)
     assert rc3 == 0, settled
     assert settled["effective_action"] == "heartbeat_settled_skip"
     assert (
@@ -1167,7 +1250,6 @@ def test_cli_recovers_prior_turn_orphaned_identity_upgrade_without_blocked_healt
         GOAL_ID as goal,
         TODO_ID as work,
         _initialize_fixture_authority,
-        _run_cli,
         _write_fixture,
     )
 
@@ -1316,7 +1398,6 @@ def test_orphaned_identity_upgrade_without_causal_lineage_fails_closed(
         GOAL_ID as goal,
         TODO_ID as work,
         _initialize_fixture_authority,
-        _run_cli,
         _write_fixture,
     )
 
@@ -1378,8 +1459,6 @@ def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
         GOAL_ID as goal,
         TODO_ID as work,
         _initialize_fixture_authority,
-        _run_cli,
-        _run_generated_cli,
         _spend_run_count,
         _write_fixture,
     )
@@ -1477,7 +1556,7 @@ def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
     }
 
     bytes_after_r1 = log_path.read_bytes()
-    rc2, retry2 = _run_cli(registry, runtime, *guard_args)
+    rc2, retry2 = _run_cli(registry, runtime, *guard_args, via_subprocess=True)
     assert rc2 == 0, retry2
     assert retry2["ok"] is True
     assert retry2["state"] == "eligible"
@@ -1658,7 +1737,6 @@ def test_cli_recovers_prior_turn_rotated_digest_to_inline_without_blocked_health
         GOAL_ID as goal,
         TODO_ID as work,
         _initialize_fixture_authority,
-        _run_cli,
         _write_fixture,
     )
 
@@ -1771,7 +1849,6 @@ def test_rotated_identity_upgrade_with_insufficient_proof_fails_closed(
         GOAL_ID as goal,
         TODO_ID as work,
         _initialize_fixture_authority,
-        _run_cli,
         _write_fixture,
     )
 
@@ -1844,7 +1921,6 @@ def test_cli_rotated_stop_condition_utf16_boundary_matches_ts_owner(
         GOAL_ID as goal,
         TODO_ID as work,
         _initialize_fixture_authority,
-        _run_cli,
         _write_fixture,
     )
 

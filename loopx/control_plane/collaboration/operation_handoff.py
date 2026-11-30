@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 from ...thread_agent_binding import resolve_registry_thread_agent_binding
+from ..effect_runtime import effect_runtime_request_scope
 from ..goals.activation import goal_is_stopped
 from .goal_instance_scope import (
     CollaborationGoalScope,
@@ -75,6 +76,7 @@ def _binding(
     ) == (parameters["goal_id"], parameters["agent_id"])
 
 
+@effect_runtime_request_scope()
 def pending_operation_handoffs(
     runtime_root: Path,
     goal_id: str,
@@ -171,6 +173,7 @@ def pending_operation_handoffs(
         raise ValueError(str(exc)) from exc
 
 
+@effect_runtime_request_scope()
 def agent_operation_action(
     runtime_root: Path,
     registry_path: Path,
