@@ -124,3 +124,82 @@ def test_turn_arm_settles_only_independently_validated_original_work(tmp_path, m
     assert not pending.exists()
     assert workspace_marker.read_text() == fixture["_marker_value"](1)
     assert fixture["_quota_spend_count"](runtime) == 1
+
+
+def test_turn_arm_retires_frozen_task_postcondition_failed_pending_turn(tmp_path, monkeypatch):
+    pytest.importorskip("sforge")
+    pytest.importorskip("harbor")
+    from sforge.harness.config import SForgeConfig
+    from benchmark.runtime.sforge import BenchmarkCodex, SForgeWorker
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    src = Path(__file__).resolve().parents[2]
+    fixture = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    project, runtime, _, registry = fixture["_write_fixture"](tmp_path, turn_count=2)
+    goal, agent = fixture["GOAL_ID"], fixture["AGENT_ID"]
+    initialize_canonical_source_fixture(
+        runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md", provider="sqlite",
+    )
+    codex = fixture["_write_fake_codex"](tmp_path)
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    workspace_marker = project / fixture["MARKER_NAME"]
+    cli = tmp_path / "loopx"
+    cli.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -m loopx.cli \"$@\"\n")
+    cli.chmod(0o755)
+    validator = fixture["_validator_command"](fixture["_marker_value"](2))
+    monkeypatch.setenv("CODEX_AUTH_JSON_PATH", str(tmp_path / "unused"))
+
+    async def installed(self, environment):
+        pass
+
+    monkeypatch.setattr(BenchmarkCodex, "install", installed)
+    worker = SForgeWorker(
+        SForgeConfig(agent_model="fixture", agent_effort="high"),
+        profile="turn-resume", cwd=str(project), validation_command=validator,
+    )
+    worker.install_stop_hook(None, None, tmp_path, None)
+    settings = worker.runtime._worker_env(cwd=str(project))
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
+    wake_logs = tmp_path / "logs" / "wakes"
+    env = dict(os.environ) | settings | {
+        "HOME": str(tmp_path / "isolated-home"), "PATH": os.environ["PATH"], "PYTHONPATH": str(src),
+        "LOOPX_CLI": str(cli), "LOOPX_GOAL_ID": goal, "LOOPX_AGENT_ID": agent,
+        "LOOPX_REGISTRY": str(registry), "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"), "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs), "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "OPENAI_BASE_URL": "http://127.0.0.1:1/v1", "OPENAI_API_KEY": "fixture",
+        "CODEX_BIN": str(codex), "LOOPX_USAGE_PING": "0",
+    }
+    command = worker_command(
+        env, python=sys.executable, source=str(src), state_file=str(tmp_path / "scheduler.json"), host_timeout=90,
+    ) + ["--once"]
+
+    def tick():
+        subprocess.run(command, cwd=project, env=env, capture_output=True, timeout=120)
+        return json.loads(sorted(wake_logs.glob("*/receipt.json"))[-1].read_text())
+
+    pending = runtime / "benchmark-pending-turn.json"
+    first = tick()
+    assert first["ok"] is False
+    assert first["turn_execution"]["effects"]["host_invoked"] is True
+    assert first["turn_execution"]["validation_stage"] == "task_postcondition"
+    assert first["turn_execution"]["validation"]["status"] == "failed"
+    assert workspace_marker.read_text() == fixture["_marker_value"](1)
+    assert json.loads(pending.read_text())["resume_turn_key"] == first["turn_execution"]["resume_turn_key"]
+
+    second = tick()
+    assert second["ok"] is False
+    assert second["turn_execution"]["effects"]["host_invoked"] is False
+    assert second["turn_execution"]["validation_stage"] == "task_postcondition"
+    assert second["turn_execution"]["validation"]["status"] == "failed"
+    assert second.get("pending_turn_retired_reason") == "frozen_task_postcondition_failed"
+    assert not pending.exists()
+
+    third = tick()
+    assert third["ok"] is True, third
+    assert third["turn_execution"]["status"] == "committed"
+    assert third["turn_execution"]["effects"]["host_invoked"] is True
+    assert third["turn_id"] != first["turn_id"]
+    assert workspace_marker.read_text() == fixture["_marker_value"](2)
+    assert not pending.exists()

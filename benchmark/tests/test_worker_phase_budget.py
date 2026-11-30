@@ -376,3 +376,81 @@ print(json.dumps({{'type':'turn.completed'}}),flush=True)
     else:
         assert receipt["ok"] and receipt["return_code"] == 0
         assert "host_failure" not in receipt
+
+
+def test_turn_retires_frozen_task_postcondition_failed_pending_turn(tmp_path, monkeypatch):
+    import runpy
+    import subprocess
+    from benchmark.runtime.scheduler import worker_command
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    src = Path(__file__).resolve().parents[2]
+    fixture_mod = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    project, runtime, _, registry = fixture_mod["_write_fixture"](tmp_path, turn_count=2)
+    goal, agent = fixture_mod["GOAL_ID"], fixture_mod["AGENT_ID"]
+    initialize_canonical_source_fixture(
+        runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md", provider="sqlite",
+    )
+    codex = fixture_mod["_write_fake_codex"](tmp_path)
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    workspace_marker = project / fixture_mod["MARKER_NAME"]
+    cli = write_python_host_fixture(
+        tmp_path / "loopx",
+        f"#!{sys.executable}\nfrom loopx.cli import main\nraise SystemExit(main())\n",
+    )
+    validator = fixture_mod["_validator_command"](fixture_mod["_marker_value"](2))
+    wake_logs = tmp_path / "logs" / "wakes"
+    env = worker_env(project) | {
+        "HOME": str(tmp_path / "isolated-home"),
+        "PYTHONPATH": str(src),
+        "LOOPX_CLI": str(cli),
+        "LOOPX_GOAL_ID": goal,
+        "LOOPX_AGENT_ID": agent,
+        "LOOPX_REGISTRY": str(registry),
+        "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_EXECUTION_MODE": "turn",
+        "LOOPX_TASK_ENTRY": "loopx-planned",
+        "LOOPX_ITERATION_CONTEXT": "resume",
+        "LOOPX_TASK_STAGE": "execute",
+        "LOOPX_VALIDATION_COMMAND_JSON": json.dumps(validator),
+        "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"),
+        "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs),
+        "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "CODEX_BIN": str(codex),
+        "LOOPX_USAGE_PING": "0",
+    }
+    monkeypatch.setenv("HOME", env["HOME"])
+    command = worker_command(
+        env, python=sys.executable, source=str(src), state_file=str(tmp_path / "scheduler.json"), host_timeout=90,
+    ) + ["--once"]
+
+    def tick():
+        subprocess.run(command, cwd=project, env=env, capture_output=True, timeout=120)
+        return json.loads(sorted(wake_logs.glob("*/receipt.json"))[-1].read_text())
+
+    pending = runtime / "benchmark-pending-turn.json"
+    first = tick()
+    assert first["ok"] is False, first
+    assert first["turn_execution"]["effects"]["host_invoked"] is True
+    assert first["turn_execution"]["validation_stage"] == "task_postcondition"
+    assert first["turn_execution"]["validation"]["status"] == "failed"
+    assert workspace_marker.read_text() == fixture_mod["_marker_value"](1)
+    assert json.loads(pending.read_text())["resume_turn_key"] == first["turn_execution"]["resume_turn_key"]
+
+    second = tick()
+    assert second["ok"] is False, second
+    assert second["turn_execution"]["effects"]["host_invoked"] is False
+    assert second["turn_execution"]["validation_stage"] == "task_postcondition"
+    assert second["turn_execution"]["validation"]["status"] == "failed"
+    assert second.get("pending_turn_retired_reason") == "frozen_task_postcondition_failed"
+    assert not pending.exists()
+
+    third = tick()
+    assert third["ok"] is True, third
+    assert third["turn_execution"]["status"] == "committed"
+    assert third["turn_execution"]["effects"]["host_invoked"] is True
+    assert third["turn_id"] != first["turn_id"]
+    assert workspace_marker.read_text() == fixture_mod["_marker_value"](2)
+    assert not pending.exists()

@@ -911,8 +911,21 @@ def run_once(env: dict[str, str]) -> dict:
                     result = read_json(stdout_path.read_text())
                     receipt["turn_execution"] = result
                     receipt["ok"] = receipt["ok"] and result.get("ok") is True
+                    had_resume_key = bool(pending.get("resume_turn_key"))
+                    effects = result.get("effects") if isinstance(result.get("effects"), Mapping) else {}
+                    validation = result.get("validation") if isinstance(result.get("validation"), Mapping) else {}
+                    frozen_postcondition_failed = (
+                        had_resume_key
+                        and result.get("result_kind") == "validation_failed"
+                        and result.get("validation_stage") == "task_postcondition"
+                        and effects.get("host_invoked") is False
+                        and validation.get("status") == "failed"
+                    )
                     if receipt["ok"]:
                         pending_path.unlink()
+                    elif frozen_postcondition_failed:
+                        pending_path.unlink(missing_ok=True)
+                        receipt["pending_turn_retired_reason"] = "frozen_task_postcondition_failed"
                     elif result.get("resume_turn_key"):
                         # Product recovery owns eligibility and retry limits.
                         # Never disguise a failed transaction as a fresh Turn.
