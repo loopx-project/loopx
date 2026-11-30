@@ -317,3 +317,40 @@ def test_pinned_paths_keep_case_sensitive_identity(tmp_path, monkeypatch):
     result = readback(p, receipt, accepted, project=tmp_path, execute=True)
     assert result["downstream_source_refs"] == refs
     assert result["retirement"]["retire_ready"] is True
+
+
+def test_readback_reuses_request_runtime_revision_across_calls(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    monkeypatch.setattr(provider, "_read", reader)
+    p = plan()
+    receipt = provider.execute_public_github(p)["receipt"]
+    accepted = admission(p, receipt)
+    start_research(tmp_path, question=p["request"]["objective"], max_sources=8, max_subquestions=4)
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method, params, **kwargs):
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    first = readback(p, receipt, accepted, project=tmp_path, execute=True)
+    assert first["retirement"]["retire_ready"] is True
+    assert rpc_methods == ["external_evidence.receipt", "external_evidence.admit", "external_evidence.retire"]
+    assert fingerprint_calls == 1
+
+    replay = readback(p, receipt, accepted, project=tmp_path, execute=True)
+    assert replay == first
+    assert rpc_methods == ["external_evidence.receipt", "external_evidence.admit", "external_evidence.retire"] * 2
+    assert fingerprint_calls == 2

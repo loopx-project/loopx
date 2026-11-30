@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..deep_research.runtime import add_source, load_state
 
 
@@ -30,6 +30,7 @@ def _lineage(admission: dict, source: dict) -> dict:
         "receipt_digest": admission["receipt_digest"], "content_digest": source["content_digest"]}
 
 
+@effect_runtime_request_scope()
 def readback(plan: dict, receipt: dict, admission: dict | None = None,
     *, project: Path | None = None, execute: bool = False) -> dict:
     observation = validate_receipt(plan, receipt)

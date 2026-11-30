@@ -1,4 +1,7 @@
 """Explicit authoring scope outranks actor-based defaults, never authority."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
 from pathlib import Path
 
 import pytest
@@ -51,6 +54,31 @@ def stored(state: Path, todo_id):
     return find_todo_block(state.read_text(encoding="utf-8").splitlines(), todo_id=todo_id)[4]
 
 
+def _invoke_json_cli_result(
+    *args: str, registry_path: Path, via_subprocess: bool = False,
+):
+    if via_subprocess:
+        return run_json_cli_result(*args, registry_path=registry_path)
+    from loopx.entrypoint import main as entrypoint_main
+
+    argv = ["--registry", str(registry_path), "--format", "json", *args]
+    stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
+        try:
+            raw_code: object = entrypoint_main(argv)
+        except SystemExit as exc:
+            raw_code = exc.code
+    if raw_code is None:
+        returncode = 0
+    elif isinstance(raw_code, int):
+        returncode = raw_code
+    else:
+        if raw_code:
+            stderr_buffer.write(f"{raw_code}\n")
+        returncode = 1
+    return returncode, json.loads(stdout_buffer.getvalue())
+
+
 @pytest.mark.parametrize("intent, bound, goal, blocks, global_", [
     ({"task_class": "user_action", "agent_id": "agent-a"}, "agent-a", False, None, False),
     ({"task_class": "user_action", "agent_id": "agent-a", "goal_bound": True}, None, True, None, False),
@@ -89,19 +117,23 @@ def test_real_cli_requires_explicit_global_flag_and_preserves_dry_run(authored_g
     common = ("todo", "add", "--goal-id", GOAL, "--role", "user", "--task-class", "user_gate",
         "--text", "Decide whole-goal policy", "--state-file", str(state))
     before = state.read_bytes()
-    code, payload = run_json_cli_result(*common, "--goal-bound", registry_path=registry)
+    code, payload = _invoke_json_cli_result(*common, "--goal-bound", registry_path=registry)
     assert code != 0
     assert state.read_bytes() == before
-    code, preview = run_json_cli_result(*common, "--global-gate", "--agent-id", "agent-a", "--dry-run", registry_path=registry)
+    code, preview = _invoke_json_cli_result(*common, "--global-gate", "--agent-id", "agent-a", "--dry-run", registry_path=registry)
     assert code == 0, preview
     assert state.read_bytes() == before
-    code, written = run_json_cli_result(*common, "--global-gate", "--agent-id", "agent-a", registry_path=registry)
+    code, written = _invoke_json_cli_result(
+        *common, "--global-gate", "--agent-id", "agent-a", registry_path=registry, via_subprocess=True,
+    )
     assert code == 0, written
     todo_id = written["todo_id"]
     assert stored(state, todo_id)["global_gate"] is True
-    code, edited = run_json_cli_result("todo", "update", "--goal-id", GOAL, "--todo-id", todo_id,
+    code, edited = _invoke_json_cli_result(
+        "todo", "update", "--goal-id", GOAL, "--todo-id", todo_id,
         "--role", "user", "--agent-id", "agent-a", "--clear-global-gate", "--blocks-agent", "agent-b",
-        "--state-file", str(state), registry_path=registry)
+        "--state-file", str(state), registry_path=registry, via_subprocess=True,
+    )
     assert code == 0, edited
     assert stored(state, todo_id)["bound_agent"] == "agent-b"
     assert not stored(state, todo_id).get("global_gate")
@@ -121,7 +153,7 @@ def execution_exclusion_goal(authored_goal):
     registry, state = authored_goal
 
     def cli(*args):
-        return run_json_cli_result(
+        return _invoke_json_cli_result(
             "todo", *args, "--goal-id", GOAL, "--state-file", str(state),
             registry_path=registry,
         )

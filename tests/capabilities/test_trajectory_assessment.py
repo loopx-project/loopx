@@ -433,3 +433,34 @@ def test_execute_rejects_forged_key_before_creating_files(prepared, tmp_path):
     with pytest.raises(ValueError, match="key mismatch"):
         execute(prepared, tmp_path / "must-not-exist", codex="must-not-run")
     assert not (tmp_path / "must-not-exist").exists()
+
+
+def test_execute_reuses_request_runtime_revision_across_calls(prepared, tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    fingerprint_calls = 0
+    rpc_methods: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_request = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_request(method, params, **kwargs):
+        rpc_methods.append(method)
+        return real_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+
+    first = execute(prepared, tmp_path / "jobs", codex=provider(tmp_path))
+    assert first["status"] == "succeeded"
+    assert rpc_methods == ["benchmark.trajectory.prepare", "benchmark.trajectory.qualify"]
+    assert fingerprint_calls == 1
+
+    second = execute(prepared, tmp_path / "jobs", codex="must-not-run")
+    assert second["reused"] is True
+    assert rpc_methods == ["benchmark.trajectory.prepare", "benchmark.trajectory.qualify"] * 2
+    assert fingerprint_calls == 2
