@@ -63,7 +63,7 @@ from .turn_todo_writeback import (
     build_replan_task_validator,
     defer_staged_replan_successor,
     materialize_replan_successor_before_refresh,
-    publish_staged_replan_successor,
+    publish_settled_replan_successor,
     refresh_turn_candidate,
     write_turn_validated_completion,
 )
@@ -384,11 +384,6 @@ def execute_turn_run_once(
                         ),
                     })
                     if refresh.get("ok") is True:
-                        if staged_successor is not None:
-                            publish_staged_replan_successor(
-                                registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-                                settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
-                            )
                         committed = True
                         # The shared quota owner treats this receipt as proof of
                         # completed writeback. Keep it absent while a requested
@@ -950,6 +945,14 @@ def execute_turn_run_once(
             **({"host_input_renderer": None} if unmeasurable_operation_host else {}),
         )
         if args.execute:
+            if result.get("status") == "committed":
+                publish_settled_replan_successor(
+                    registry_path=registry_path, runtime_root=runtime_root,
+                    runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity,
+                    selected_todo=selected_todo,
+                    turn_key=str(result.get("turn_key") or result.get("resume_turn_key") or transaction.get("turn_key") or ""),
+                    goal_ref=goal_ref,
+                )
             result.update(drain_committed_turn_post_writeback_hooks(
                 registry_path=registry_path, runtime_root=runtime_root,
                 identity=settlement_identity, goal_ref=goal_ref,

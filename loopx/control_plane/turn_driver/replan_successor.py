@@ -8,13 +8,14 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...authority import validate_public_safe_text
+from ..coordination.coordination_state_contract_generated import COORDINATION_STATE_CONTRACT
 from ..todos.contract import replan_successor_semantic_binding
 from .turn_contract_generated import LoopXTurnResultKind
 
 TURN_REPLAN_SUCCESSOR_SCHEMA_VERSION = "turn_replan_successor_v0"
 HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS = 2_400
 REPLAN_SUCCESSOR_TEXT_MAX_CHARS = 600
-REPLAN_SUCCESSOR_PRIORITIES = frozenset({"P0", "P1", "P2", "P3"})
+REPLAN_SUCCESSOR_PRIORITIES = frozenset(COORDINATION_STATE_CONTRACT["todo_priority"]["values"])
 REPLAN_SUCCESSOR_MODES = frozenset({"create_successor", "settle_no_followup"})
 _OUTCOME_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$")
 _CREATE_FIELDS = frozenset(
@@ -167,9 +168,16 @@ def normalize_turn_replan_successor(value: Mapping[str, Any]) -> dict[str, Any]:
     validate_public_safe_text("host_result.replan_successor.text", text)
 
     raw_priority = value.get("priority")
-    priority = "P1" if raw_priority is None else (raw_priority.strip() if isinstance(raw_priority, str) else "")
+    priority = (
+        "P1"
+        if raw_priority is None
+        else (raw_priority.strip().upper() if isinstance(raw_priority, str) else "")
+    )
     if priority not in REPLAN_SUCCESSOR_PRIORITIES:
-        raise ValueError("replan_successor priority must be P0, P1, P2, or P3")
+        raise ValueError(
+            "replan_successor priority must be one of: "
+            + ", ".join(COORDINATION_STATE_CONTRACT["todo_priority"]["values"])
+        )
 
     raw_action, raw_target = value.get("action_kind"), value.get("target_key")
     if not isinstance(raw_action, str) or not isinstance(raw_target, str):

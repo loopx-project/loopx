@@ -17,11 +17,12 @@ from ..control_plane.goals.acceptance import (
     GoalAcceptanceRejected, inspect_goal_acceptance, public_goal_acceptance, refine_goal_outcome,
 )
 from ..control_plane.quota.execution_preparation import RefreshTaskLeaseUnavailable
-from ..control_plane.quota.settlement import SettlementIdentity
+from ..control_plane.quota.settlement import SettlementIdentity, read_heartbeat_settlement
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.mutation_api import (
     add_goal_todo, complete_goal_todo, supersede_goal_todo, update_goal_todo,
 )
+from ..control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from ..control_plane.turn_driver.replan_successor import (
     is_todoless_autonomous_replan_plan,
     replan_obligation_trigger_todos,
@@ -268,11 +269,44 @@ def defer_staged_replan_successor(
     )
 
 
-def publish_staged_replan_successor(
-    *, registry_path: Path, runtime_root_arg: str | None,
-    settlement_identity: SettlementIdentity, todo_id: str | None = None,
+def publish_settled_replan_successor(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity,
+    selected_todo: Mapping[str, Any],
+    turn_key: str,
+    goal_ref: Mapping[str, object] | None,
+    todo_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Promote a staged deferred successor to runnable open once writeback commits."""
+    """Promote a staged deferred successor to runnable open once Turn settlement commits."""
+    if not settlement_identity.replan_obligation_id or selected_todo.get("todo_id") or not turn_key:
+        return None
+    journal = load_turn_journal(
+        turn_journal_path(runtime_root, goal_id=settlement_identity.goal_id, turn_key=turn_key)
+    )
+    if not isinstance(journal, Mapping) or journal.get("status") != "committed":
+        return None
+    readback = read_heartbeat_settlement(
+        runtime_root,
+        goal_id=settlement_identity.goal_id,
+        agent_id=settlement_identity.agent_id,
+        todo_id=settlement_identity.todo_id,
+        turn_instance_id=settlement_identity.turn_instance_id,
+        replan_obligation_id=settlement_identity.replan_obligation_id,
+        registry_path=registry_path,
+        goal_ref=goal_ref,
+    )
+    if (
+        readback is None
+        or readback.settlement.failure is not None
+        or readback.settlement.value is None
+        or readback.writeback_run is None
+        or readback.writeback_event is None
+        or readback.spend_event is None
+    ):
+        return None
     target_id = todo_id or _staged_successor_todo_id(settlement_identity)
     if _lookup_todo_status(
         registry_path=registry_path, runtime_root_arg=runtime_root_arg,

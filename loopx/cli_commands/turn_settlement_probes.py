@@ -12,7 +12,6 @@ from ..control_plane.quota.settlement import (
 )
 from ..control_plane.todos.durable_completion import read_durable_completion_evidence
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
-from .turn_todo_writeback import publish_staged_replan_successor
 
 EXACT_SETTLEMENT_READBACK_NOT_FOUND = (
     "exact settlement readback unexpectedly returned not-found"
@@ -227,12 +226,6 @@ def build_turn_settlement_resolvers(
                         "explore_result_delivery"
                     ),
                 }
-            if settlement_identity.replan_obligation_id and not selected_todo.get("todo_id"):
-                publish_staged_replan_successor(
-                    registry_path=registry_path,
-                    runtime_root_arg=str(runtime_root),
-                    settlement_identity=settlement_identity,
-                )
             if event is None:
                 append_settlement_event(
                     run,
