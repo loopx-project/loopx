@@ -54,6 +54,24 @@ def _prepare_module():
     return module
 
 
+def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
+    from loopx import __version__
+
+    staged = _prepare_module().prepare_meta_source(tmp_path / "meta-source")
+    assert (staged / "VERSION").read_text(encoding="utf-8").strip() == __version__
+    dependencies = (staged / "requires-release.txt").read_text(encoding="utf-8").splitlines()
+    assert dependencies == [
+        f"loopx-core=={__version__}",
+        f"loopx-workspace=={__version__}",
+        f"loopx-capability-agent-turn-recall=={__version__}",
+        f"loopx-capability-benchmark-toolkit=={__version__}",
+        f"loopx-capability-issue-fix=={__version__}",
+        f"loopx-capability-pull-request-review=={__version__}",
+        f"loopx-capability-research=={__version__}",
+    ]
+    assert not (staged / "loopx").exists()
+
+
 def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     staged = _prepare_module().prepare_core_source(tmp_path / "source")
     for name in ("chat", "web", "canary", "cli.py", "chat.py"):
