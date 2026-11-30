@@ -73,10 +73,12 @@ SPLIT_PACKAGES = (
 SPLIT_PINS = tuple(f"{name}=={SPLIT_VERSION}" for name in SPLIT_PACKAGES[1:])
 
 
-def _write_split_artifact(path, name, *, pins=(), version=SPLIT_VERSION, archive_version=SPLIT_VERSION, dynamic=()):
+def _write_split_artifact(
+    path, name, *, pins=(), version=SPLIT_VERSION, archive_version=SPLIT_VERSION, dynamic=(), metadata_version="2.4",
+):
     prefix = f"{name.replace('-', '_')}-{archive_version}"
     headers = [
-        "Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}",
+        f"Metadata-Version: {metadata_version}", f"Name: {name}", f"Version: {version}",
         *(f"Requires-Dist: {pin}" for pin in pins), *(f"Dynamic: {field}" for field in dynamic),
     ]
     payload = ("\n".join(headers) + "\n\n").encode()
@@ -168,6 +170,29 @@ def test_split_artifacts_refuse_conflicting_companion_pins(split_artifacts, exte
     assert not checksums.exists()
 
 
+@pytest.mark.parametrize(
+    ("metadata_version", "dynamic", "pins"),
+    [
+        ("2.4", ("Requires-Dist",), ()),
+        ("2.4", ("Description", "requires-dist"), (f"loopx-core=={SPLIT_VERSION}",)),
+        ("2.1", (), (f"loopx-core=={SPLIT_VERSION}",)),
+    ],
+)
+def test_split_companion_sdists_must_declare_static_dependencies(split_artifacts, metadata_version, dynamic, pins):
+    packages, checksums, command = split_artifacts
+    artifact = packages / f"loopx_workspace-{SPLIT_VERSION}.tar.gz"
+    _write_split_artifact(artifact, "loopx-workspace", pins=pins, dynamic=dynamic, metadata_version=metadata_version)
+
+    result = command("normalize-sdist", "--source-date-epoch", 1_700_000_000)
+    assert result.returncode == 2, result.stderr
+    assert "split sdist must declare static dependencies" in result.stderr
+    assert artifact.name in result.stderr
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2, result.stderr
+    assert "split sdist must declare static dependencies" in result.stderr
+    assert not checksums.exists()
+
+
 def test_split_artifacts_allow_same_release_pins_with_extras_and_markers(split_artifacts):
     packages, checksums, command = split_artifacts
     pins = (
@@ -175,7 +200,8 @@ def test_split_artifacts_allow_same_release_pins_with_extras_and_markers(split_a
         'tzdata; sys_platform == "win32"',
     )
     for artifact in packages.glob("loopx_workspace-*"):
-        _write_split_artifact(artifact, "loopx-workspace", pins=pins)
+        dynamic = ("Description",) if artifact.suffix != ".whl" else ()
+        _write_split_artifact(artifact, "loopx-workspace", pins=pins, dynamic=dynamic)
 
     result = command("write-checksums", "--output", checksums)
 

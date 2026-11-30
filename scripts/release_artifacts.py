@@ -105,6 +105,16 @@ def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
                     raise ReleaseArtifactError(f"cannot read sdist PKG-INFO in {artifact.name}")
                 with stream:
                     metadata = parser.parse(stream)
+            versions = metadata.get_all("Metadata-Version", [])
+            # Before Metadata 2.2, an sdist's dependencies have no static guarantee.
+            static_version = len(versions) == 1 and re.fullmatch(r"2\.(?:[2-9]|[1-9][0-9]+)", versions[0].strip())
+            if not static_version or any(
+                field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])
+            ):
+                raise ReleaseArtifactError(
+                    f"split sdist must declare static dependencies (Metadata-Version 2.2+, "
+                    f"Requires-Dist cannot be Dynamic): {artifact.name}"
+                )
     except (BadZipFile, EOFError, OSError, RuntimeError, tarfile.TarError) as exc:
         raise ReleaseArtifactError(f"cannot read split artifact metadata from {artifact.name}: {exc}") from exc
     names = [_canonical_distribution_name(name) for name in metadata.get_all("Name", [])]
@@ -117,10 +127,6 @@ def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
 
 def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[str]:
     metadata = _read_split_metadata(artifact, identity)
-    if artifact.suffix != ".whl" and any(
-        field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])
-    ):
-        raise ReleaseArtifactError(f"split metapackage sdist must declare static dependencies: {artifact.name}")
     # The split preparer emits unconditional, exact pins for packages on this release train.
     pin = re.compile(rf"({_DISTRIBUTION_NAME})\s*==\s*{re.escape(identity.version)}")
     names: set[str] = set()
