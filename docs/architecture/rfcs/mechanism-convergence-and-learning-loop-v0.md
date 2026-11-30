@@ -227,6 +227,7 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Scenario | Required composition evidence |
 | --- | --- |
 | Same work across entries | Ordinary, wait, replan, Stop, interruption/replay retain obligations, original identity, once-only settlement and no duplicate Host work. Common rules change in one place after migration; native/plain controls remain. |
+| Globally linked Goal | With a separate shared and source runtime, resolve the Goal's source before ordinary quota admission. Pending recovery, execution preparation and exact receipt readback use that source. Honor an explicit runtime override and reject a missing linked source before any guarded work. |
 | Changed budget or evidence | Reconsider choice/confirmation for the same state with a different remaining budget. Refuted key expectations affect real work; supporting evidence may justify continuation. |
 | Multiple signals and optional capabilities | Preserve original trigger/discharge rules; full review absorbs local evidence without another mandatory Controller, global user gate or per-tool reflection. |
 | Stale, conflicting, late and unknown evidence | Reject wrong scopes/revisions. Forecasts precede results and revisions retain history; late evidence belongs to the original experiment, pending is not zero, and future facts are not backfilled. |
