@@ -69,6 +69,7 @@ export async function fetchLatestDesktopDownload(
   { token, request = fetch }: { token?: string; request?: typeof fetch } = {},
 ): Promise<DesktopDownload> {
   const inventory: Candidate[] = [];
+  const seenReleaseIds = new Set<number>();
   const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   // Bound inventory time independently of the growing release history.
@@ -88,6 +89,14 @@ export async function fetchLatestDesktopDownload(
     if (!Array.isArray(rows)) throw new Error("GitHub release inventory must be an array.");
     if (needsEmptyPage && rows.length > 0) {
       throw new Error("GitHub release inventory is incomplete; retry the site build.");
+    }
+    for (const row of rows) {
+      const id = record(row).id;
+      if (typeof id !== "number" || !Number.isSafeInteger(id)) continue;
+      if (seenReleaseIds.has(id)) {
+        throw new Error("GitHub release inventory is incomplete because a page repeated a release ID. Retry the site build.");
+      }
+      seenReleaseIds.add(id);
     }
     inventory.push(...candidates(rows));
     // Use pagination metadata without forwarding credentials to a Link URL.
