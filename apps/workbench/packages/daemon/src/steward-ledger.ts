@@ -249,11 +249,17 @@ export class StewardLedgerService {
     const byId = new Map(threads.map((t) => [t.id, t]));
     const supersededBy = new Map<string, string>();
     for (const t of threads) {
-      const link = t.handover as (NonNullable<ThreadView['handover']> & { from?: string }) | null | undefined;
-      const srcId = link?.sourceId ?? link?.from;
+      const legacy = t.handover as (NonNullable<ThreadView['handover']> & {
+        from?: string;
+        sourceMoved?: boolean;
+      }) | null | undefined;
+      const legacySource = !t.forkedFrom && !legacy?.detached && !legacy?.sourceMoved
+        ? legacy?.sourceId ?? legacy?.from
+        : undefined;
+      const srcId = t.forkKind === 'handoff' ? (t.forkedFrom ?? legacySource) : legacySource;
       if (srcId && byId.has(srcId) && srcId !== t.id) {
         const src = byId.get(srcId)!;
-        if (!link?.sourceMoved && src.status !== 'running') {
+        if (src.status !== 'running') {
           supersededBy.set(srcId, t.id);
         }
       }

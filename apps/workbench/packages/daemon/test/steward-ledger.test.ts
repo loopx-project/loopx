@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -13,6 +13,7 @@ import { Workdirs } from '../src/workdirs.js';
 import { LocalSessions } from '../src/local-sessions.js';
 import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
+import { GramExclusionIndex } from '../src/gram-exclusion-index.js';
 import {
   sessionEnvironment,
   type AgentAdapter,
@@ -189,20 +190,28 @@ async function createHarness(opts: { localScanEnabled?: boolean } = {}) {
   const oldDone = await manager.createThread({ agent: 'codex', cwd, title: '上周已完成的清理任务' });
   store.db.prepare('UPDATE threads SET done_at = ?, updated_at = ? WHERE id = ?').run(fiveDaysAgo, fiveDaysAgo, oldDone.id);
 
-  const stewardLedger = new StewardLedgerService({ store, manager, localSessions, adapters, dataDir: dir });
+  const ledgerOptions = { store, manager, localSessions, adapters, dataDir: dir };
+  const stewardLedger = new StewardLedgerService(ledgerOptions);
   const sockServer = stewardServer(stewardLedger);
   assert.equal(await listenPrivate(sockServer, stewardLedger.socketPath), true);
 
-  const httpServer = createHttpServer({
-    manager,
-    localSessions,
-    stewardLedger,
-    token: 'owner-http-token-1234',
-    webDir: null,
-    version: 'test',
-  });
-  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
-  const baseUrl = `http://127.0.0.1:${(httpServer.address() as AddressInfo).port}`;
+  async function listenLedger(ledger: StewardLedgerService) {
+    const server = createHttpServer({
+      manager,
+      localSessions,
+      stewardLedger: ledger,
+      token: 'owner-http-token-1234',
+      webDir: null,
+      version: 'test',
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  const http = await listenLedger(stewardLedger);
 
   return {
     dir,
@@ -215,11 +224,22 @@ async function createHarness(opts: { localScanEnabled?: boolean } = {}) {
     seg2,
     oldOpen,
     oldDone,
-    baseUrl,
+    baseUrl: http.baseUrl,
+    async restartLedgerSearch() {
+      const ledger = new StewardLedgerService(ledgerOptions);
+      const restarted = await listenLedger(ledger);
+      return {
+        baseUrl: restarted.baseUrl,
+        async close() {
+          await restarted.close();
+          ledger.dispose();
+        },
+      };
+    },
     async close() {
       await manager.shutdown();
       await new Promise<void>((r) => sockServer.close(() => r()));
-      await new Promise<void>((r) => httpServer.close(() => r()));
+      await http.close();
       stewardLedger.dispose();
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -331,6 +351,69 @@ test('steward_sessions_find and steward_session_read search & read external CLI 
     assert.match(readExternal.chunks[1].text, /gram 缓存未释放/);
 
     assert.equal(h.store.listThreads().length, threadCountBefore, 'zero threads silently imported');
+  } finally {
+    await h.close();
+  }
+});
+
+test('steward HTTP search recovers a handover hit after an interrupted index rebuild', async () => {
+  const h = await createHarness();
+  try {
+    const initialCount = h.store.listThreads().length;
+    const searchPath = '/api/steward/sessions/find?q=uild';
+    const headers = { Authorization: 'Bearer owner-http-token-1234' };
+    const before = await fetch(h.baseUrl + searchPath, { headers });
+    assert.equal(before.status, 200);
+    const beforeSearch = await before.json();
+    assert.equal(beforeSearch.hits.length, 1);
+    assert.equal(beforeSearch.hits[0].jumpTarget.threadId, h.seg2.id);
+
+    const otherIndex = new GramExclusionIndex(join(h.dir, 'next-generation'));
+    otherIndex.rebuild([{ docId: 'another-thread', text: 'unrelated transcript' }]);
+    const segmentPath = join(h.dir, '.search', 'seg-0.json');
+    const nextSegment = readFileSync(join(otherIndex.searchDir, 'seg-0.json'), 'utf8');
+    assert.notEqual(nextSegment, readFileSync(segmentPath, 'utf8'));
+    // The new postings reached disk, but the matching manifest did not.
+    writeFileSync(segmentPath, nextSegment);
+
+    const restarted = await h.restartLedgerSearch();
+    try {
+      const response = await fetch(restarted.baseUrl + searchPath, { headers });
+      assert.equal(response.status, 200);
+      const search = await response.json();
+      assert.deepEqual(
+        search.hits.map((hit: { id: string }) => hit.id),
+        beforeSearch.hits.map((hit: { id: string }) => hit.id),
+      );
+      assert.equal(search.hits[0].jumpTarget.threadId, h.seg2.id);
+      assert.equal(h.store.listThreads().length, initialCount);
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('steward HTTP search folds a current handoff and keeps an ordinary fork independent', async () => {
+  const h = await createHarness();
+  try {
+    h.store.db
+      .prepare('UPDATE threads SET handover = NULL, forked_from = ?, fork_group = ?, fork_kind = ? WHERE id = ?')
+      .run(h.seg1.id, h.seg1.id, 'handoff', h.seg2.id);
+    const find = async () => {
+      const response = await fetch(h.baseUrl + '/api/steward/sessions/find?q=uild', {
+        headers: { Authorization: 'Bearer owner-http-token-1234' },
+      });
+      assert.equal(response.status, 200);
+      const result = await response.json();
+      assert.equal(result.hits.length, 1);
+      return result.hits[0].jumpTarget.threadId;
+    };
+    assert.equal(await find(), h.seg2.id);
+
+    h.store.db.prepare('UPDATE threads SET fork_kind = ? WHERE id = ?').run('fork', h.seg2.id);
+    assert.equal(await find(), h.seg1.id);
   } finally {
     await h.close();
   }

@@ -198,8 +198,8 @@ Do not bypass a newer permission or lifecycle check just to make an older exampl
 
 ## Version baseline
 
-This book targets LoopX release `v2.4.0`. Local command examples were checked against
-the public `loopx 2.4.0` CLI and protocol surface. It requires Python 3.11+ and Node.js 22.22.3+.
+This book targets LoopX release `v2.4.1`. Local command examples were checked against
+the public `loopx 2.4.1` CLI and protocol surface. It requires Python 3.11+ and Node.js 22.22.3+.
 LoopX starts and reuses its managed, idle-exiting TypeScript Effect runtime automatically; users do not
 operate that runtime as a manual daemon.
 
@@ -286,7 +286,7 @@ workflows.
 The onboarding path uses Codex App and Codex CLI as its worked examples, because those two routes can be
 reproduced end to end. LoopX's agent type coverage is wider: `SUPPORTED_AGENT_TYPES` in
 `loopx/host_loop_activation.py` lists 21 types, and 9 of them have a dedicated goal-mode adapter package
-(`claude_goal_mode`, `kunluncode_goal_mode`, `opencode_goal_mode`, `pi_goal_mode`, `zcode_goal_mode`,
-`agy_goal_mode`, `dsh_goal_mode`, `kiro_cli_goal_mode`, and others). Choosing two routes is a teaching
+(`hosts/{agy,dsh,kiro_cli,opencode,opencode2,pi}` consolidated under `loopx/hosts/`, alongside
+`claude_goal_mode`, `kunluncode_goal_mode`, `zcode_goal_mode`, and others). Choosing two routes is a teaching
 tradeoff, not a capability boundary: for another harness, follow its own adapter package and the
 [protocol documentation](/loopx/docs/reference/protocols/).

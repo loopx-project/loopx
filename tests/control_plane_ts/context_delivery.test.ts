@@ -28,6 +28,23 @@ test("only the provider-qualified native replay can retain a complete resume bas
   assert.equal(state.context_epoch, "original");
 });
 
+test("native lifecycle returns only changed fields when the journal caller requests edits", () => {
+  const state = {session_id: "native", cwd: "/workspace", context_epoch: "initial",
+    recovery: {target: {context_epoch: "initial"}, path: "capture.json"}, pending: {read_sections: {"/budget": "digest"}}};
+  const request = {operation: "native_context_lifecycle", state, new_epoch: "next",
+    event: {hook_event_name: "PreCompact", session_id: "native", cwd: "/workspace"}};
+  const {pending, ...retained} = state;
+  assert.deepEqual(evaluateTurnEnvelope(request), {...retained, context_epoch: "next"});
+  const edits = evaluateTurnEnvelope({...request, source_edits: true});
+  assert.deepEqual(edits, {changes: [
+    {path: ["pending"], remove: true},
+    {path: ["context_epoch"], value: "next"},
+  ]});
+  assert.deepEqual(state.pending, pending);
+  assert.deepEqual(evaluateTurnEnvelope({...request, source_edits: true,
+    event: {...request.event, hook_event_name: "Stop"}}), {changes: []});
+});
+
 test("warm progressive edits copy only numbers present in the captured input", () => {
   const goalBody = "Keep the original requirements, recorded evidence and stop conditions. ".repeat(180);
   const original = {goal_id: "goal", goalBody, live_count: 7};
@@ -682,6 +699,30 @@ test("cold-source title deduplication retains full body, distinct title and orig
   assert.equal(original.todo.title, long);
   const distinct = {todo: {...original.todo, title: "A meaningful short title"}};
   assert.strictEqual(compactTodoContextSource(distinct), distinct);
+});
+
+test("Todo context keeps live User gates and readback proof for both registered record formats", () => {
+  const todos = [{todo_id: "user-stop", text: "Wait for approval before publication.", future_detail: true}];
+  const dictionary = ["todo_id", "text", "approval_state"];
+  const readback = {
+    source_authority: "sqlite_v0", provider_revision: "revision-1",
+    decision_read_from_provider: true, legacy_fallback_used: false,
+  };
+  for (const schema_version of ["loopx_todo_canonical_read_record_v0", "loopx_todo_domain_read_record_v0"]) {
+    const metadata = {schema_version, todo_count: 1, records_sha256: "a".repeat(64), future_proof: true};
+    const source = {source: "sqlite_v0", todos, authority_read: {...readback,
+      todo_read_model: {...metadata, contract_fields: dictionary}}};
+    assert.deepEqual(compactTodoContextSource(source),
+      {source: "sqlite_v0", todos, authority_read: {...readback, todo_read_model: metadata}});
+    assert.deepEqual(source.authority_read.todo_read_model.contract_fields, dictionary);
+  }
+  for (const todo_read_model of [
+    {schema_version: "future_todo_read_model", contract_fields: dictionary},
+    {schema_version: "loopx_todo_domain_read_record_v0", contract_fields: ["todo_id", null]},
+  ]) {
+    const source = {todos, authority_read: {...readback, todo_read_model}};
+    assert.strictEqual(compactTodoContextSource(source), source);
+  }
 });
 
 function evidenceContext(): JsonObject {

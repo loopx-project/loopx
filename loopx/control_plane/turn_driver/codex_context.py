@@ -15,6 +15,9 @@ from pathlib import Path
 import stat
 import uuid
 
+from ...hosts.codex_capabilities import (
+    CODEX_CLI_HOOKS_HOST_CAPABILITIES as CODEX_CLI_HOOKS_HOST_CAPABILITIES,
+)
 from .decision_capture import (
     write_decision_capture, capture_context_projection, CONTEXT_CAPTURE_PAGE_GUIDANCE,
     capture_page_range, read_context_capture_file, CONTEXT_CAPTURE_NAVIGATION_GUIDANCE,
@@ -27,7 +30,7 @@ from .native_context_profile import (
     native_context_page_budget,
 )
 from ..content_digest import BARE_SHA256_PATTERN
-from .codex_execution_preparation import compact_execution_preparation_request
+from .codex_execution_preparation import compact_execution_preparation_request, native_preparation_workspace
 
 # Native adapter activation reuses scheduler-owned host declarations. These
 # settings are presentation opt-ins, never host authentication or authority.
@@ -210,6 +213,14 @@ def _save(root: Path, state: dict[str, Any]) -> None:
     write_decision_capture(root / "session.json", state, publish=os.replace)
 
 
+def _write_native_claim_source(root: Path, session: str | None, digest: str) -> None:
+    # Only a live guard records its process workdir. Projecting a saved
+    # capture, including from another checkout, cannot select it again.
+    write_decision_capture(root / "claim-source.json", {
+        "session_id": session, "sha256": digest, "workspace": native_preparation_workspace(Path.cwd()),
+    }, publish=os.replace)
+
+
 def record_native_claim_source(
     payload: Mapping[str, Any], digest: str, *, directory: str | None, context_root: str | None,
 ) -> None:
@@ -227,27 +238,27 @@ def record_native_claim_source(
             return
         # A caller outside the Host can explicitly select its private directory.
         # The journal identifies that session even without an ambient thread ID.
-        write_decision_capture(root / "claim-source.json",
-            {"session_id": session or active_session, "sha256": digest}, publish=os.replace)
+        _write_native_claim_source(root, session or active_session, digest)
 
 
 def _original_native_claim_source(
     root: Path, session: str, digest: object, *, bind_unattached: bool = False,
-) -> bool:
+) -> dict[str, Any] | None:
     if not isinstance(digest, str):
-        return False
+        return None
     try:
         path = root / "claim-source.json"
         saved = _read(path)
     except (OSError, ValueError):
-        return False
-    bound = {"session_id": session, "sha256": digest}
+        return None
+    bound: dict[str, Any] = {"session_id": session, "sha256": digest}
+    if "workspace" in saved:
+        bound["workspace"] = saved["workspace"]
     if bind_unattached and saved == {**bound, "session_id": None}:
-        # An explicit private directory can receive a guard before startup.
-        # Adopt it once from the live session while holding its journal lock.
+        # Adopt a guard captured before startup, retaining its actual workdir.
         write_decision_capture(path, bound, publish=os.replace)
-        return True
-    return saved == bound
+        return bound
+    return bound if saved == bound else None
 
 
 def read_codex_context_reference(directory: str, *, goal_id: str | None, agent_id: str | None) -> tuple[str, str]:
@@ -382,6 +393,8 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
         observe_completed_native_reread, observe_native_read,
     )
 
+    from .semantic_unit_hook import run_locked_semantic_unit_hook, semantic_unit_event_active
+
     if directory is None:
         return {}
     name, session = event.get("hook_event_name"), event.get("session_id")
@@ -391,9 +404,11 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
         return {}  # no parent recovery reference may escape to a subagent
     pages = _context_pages(event.get("tool_response")) if name == "PostToolUse" else []
     raw_pages = pages
-    if name == "PostToolUse" and not pages:
+    if name == "PostToolUse" and not pages and not semantic_unit_event_active(event):
         return {}  # ordinary tool use neither invalidates nor rewrites the journal
+    state: dict[str, Any] = {}
     recovery = None
+    semantic_unit_output: dict[str, Any] | None = None
     try:
         with _locked(directory) as root:
             try:
@@ -423,22 +438,15 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                     checkpoint_native_read(read_state, updated, event, full_pages)
                     observe_completed_native_reread(read_state, updated, event, full_pages)
                     checkpoint_native_selection(state, updated, event, raw_pages, pages)
-                    previous = updated.get("host_execution_preparation")
-                    ready = previous.get("ready_capture") if isinstance(previous, dict) else None
-                    ready_digest = ready.get("sha256") if isinstance(ready, dict) else None
-                    if isinstance(previous, dict) and isinstance(ready_digest, str) and not previous.get("retired_context_readback") and any(
-                        page.get("ok") is True
-                        and ready_digest in (page.get("sha256"), page.get("source_sha256"))
-                        for page in pages
-                    ):
-                        # These bytes were checked against the recorded ready
-                        # capture. An earlier guard read or Hook stdout does not
-                        # show that this recovery path reached the caller.
-                        updated["host_execution_preparation"] = {
-                            **previous,
-                            "ready_read_observed": True,
-                        }
+                    _mark_ready_read_observed(updated, pages)
                 if updated != state:
+                    _save(root, updated)
+                before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
+                semantic_unit_output = run_locked_semantic_unit_hook(
+                    hook_name=name, session=session,
+                    state=state, updated=updated, event=event,
+                )
+                if (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds")) != before_semantic_state:
                     _save(root, updated)
                 saved = updated.get("recovery")
                 current_file_epoch = (isinstance(saved, dict)
@@ -455,15 +463,70 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                 raise
     except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
         recovery_needed = True
-    if (name == "SessionStart" and recovery_needed
-            and isinstance(recovery, dict) and recovery.get("command")):
-        return {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
+    return _resolve_codex_context_hook_output(
+        directory=directory, name=name, state=state, event=event,
+        recovery=recovery, recovery_needed=recovery_needed,
+        semantic_unit_output=semantic_unit_output,
+    )
+
+
+def _mark_ready_read_observed(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:
+    previous = updated.get("host_execution_preparation")
+    ready = previous.get("ready_capture") if isinstance(previous, dict) else None
+    ready_digest = ready.get("sha256") if isinstance(ready, dict) else None
+    if isinstance(previous, dict) and isinstance(ready_digest, str) and not previous.get("retired_context_readback") and any(
+        page.get("ok") is True and ready_digest in (page.get("sha256"), page.get("source_sha256"))
+        for page in pages
+    ):
+        updated["host_execution_preparation"] = {**previous, "ready_read_observed": True}
+
+
+def _resolve_codex_context_hook_output(
+    *,
+    directory: str,
+    name: Any,
+    state: Mapping[str, Any],
+    event: Mapping[str, Any],
+    recovery: Any,
+    recovery_needed: bool,
+    semantic_unit_output: dict[str, Any] | None,
+) -> dict[str, Any]:
+    from .epoch_prefetch import resolve_codex_context_epoch_prefetch_hook, resolve_codex_context_quiet_turn_hook
+    from .semantic_unit_hook import merge_semantic_unit_hook_output
+
+    if name == "SessionStart" and recovery_needed and isinstance(recovery, dict) and recovery.get("command"):
+        prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
+            directory=directory,
+            hook_name=name,
+            state=state,
+            event=event,
+            recovery=recovery,
+            lock_ctx=_locked,
+            read_state_fn=_state,
+            save_state_fn=_save,
+            continuation_text=_context_continuation_instructions(recovery["command"]),
+            raw_guidance_text=(
+                CONTEXT_CAPTURE_SELECTION_GUIDANCE
+                + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
+                + "If you choose to read an entire file: "
+                + CONTEXT_CAPTURE_PAGE_GUIDANCE
+            ),
+        )
+        if prefetch_hook is not None:
+            return merge_semantic_unit_hook_output(prefetch_hook, semantic_unit_output)
+        fallback_out: dict[str, Any] = {"hookSpecificOutput": {"hookEventName": name, "additionalContext":
             "LoopX model-context baseline invalidated. Saved files remain available. "
             + _context_continuation_instructions(recovery["command"])
             + CONTEXT_CAPTURE_SELECTION_GUIDANCE
             + _NATIVE_CONTEXT_OUTPUT_GUIDANCE
             + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE}}
-    return {}
+        return merge_semantic_unit_hook_output(fallback_out, semantic_unit_output)
+    if semantic_unit_output is not None:
+        return semantic_unit_output
+    quiet_hook = resolve_codex_context_quiet_turn_hook(
+        hook_name=name, state=state, event=event, recovery=recovery, root_dir=_private_root(directory),
+    )
+    return quiet_hook if quiet_hook is not None else {}
 
 
 def _preparation_readback(action: dict[str, Any], previous: dict[str, Any], *,
@@ -522,12 +585,16 @@ def native_execution_preparation_request(
             if readback_for is not None and readback_for != source_sha256:
                 return None
             action = {**request, "source_sha256": source_sha256}
+            action.pop("claim_workspace", None)  # Only the live guard marker supplies the workdir.
             claim_source_sha256 = action.get("claim_source_sha256")
-            if not _original_native_claim_source(root, session, claim_source_sha256):
+            marker = _original_native_claim_source(root, session, claim_source_sha256)
+            if marker is None:
                 action.pop("claim_source_sha256", None)
                 if readback_for is not None:
                     return None
                 return action
+            if "workspace" in marker:
+                action["claim_workspace"] = marker["workspace"]
             previous = state.get("host_execution_preparation")
             if isinstance(previous, dict) and (
                 previous.get("source_sha256") == source_sha256
@@ -872,8 +939,7 @@ def _commit_native_context_recovery(
             claim_source = capture_id
         elif not saved_capture and preparation.get("turn_instance_id"):
             claim_source = capture_id if BARE_SHA256_PATTERN.fullmatch(capture_id) else reference["sha256"]
-            write_decision_capture(root / "claim-source.json",
-                {"session_id": session, "sha256": claim_source}, publish=os.replace)
+            _write_native_claim_source(root, session, claim_source)
         if claim_source is not None:
             preparation = compact_execution_preparation_request(payload, claim_source_sha256=claim_source)
     page_bytes, output_bytes = page_budget
@@ -936,6 +1002,8 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           hook_session: str | None = None,
                           saved_capture: bool = False,
                           publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+                          include_goal_acceptance_detail: bool = False,
+                          include_agent_todos_detail: bool = False,
                           ) -> NativeContextPreparation:
     """Commit current recovery before optional projection or candidate updates.
 
@@ -961,6 +1029,8 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
             surface=surface,
             selection_command_args_template=selection_command_args_template,
             captured_decision=captured_decision,
+            include_goal_acceptance_detail=include_goal_acceptance_detail,
+            include_agent_todos_detail=include_agent_todos_detail,
         )[0])
     try:
         with _locked(directory) as root:
@@ -1038,7 +1108,9 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                                 if include_initial_read_plan and progressive else {}),
                             "command_template": recovery["command"] + " --select '<pointer>'",
                         } if presentation else None, consumed_pointers=state.get("consumed_pointers"),
-                        observe_first_read=progressive)
+                        observe_first_read=progressive,
+                        include_goal_acceptance_detail=include_goal_acceptance_detail,
+                        include_agent_todos_detail=include_agent_todos_detail)
                 except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
                     if check_saved_source and isinstance(exc, EffectRuntimeRejected):
                         raise QuotaDecisionTransportError(str(exc)) from exc

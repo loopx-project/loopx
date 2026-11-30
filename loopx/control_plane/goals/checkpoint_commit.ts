@@ -1,7 +1,7 @@
 /** Missing-checkpoint commit. Index/source claims survive the requesting CLI;
  * the real provider fence lasts through the synchronous durable append. */
 import {createHash} from "node:crypto";
-import {closeSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, writeFileSync} from "node:fs";
+import {closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, writeFileSync} from "node:fs";
 import {basename, dirname, extname, isAbsolute, join, relative, resolve, sep} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {settlementIdentity, settlementIdentityPayload} from "../effect_program.ts";
@@ -33,8 +33,41 @@ function unknown(message: string): never {
   throw new EffectRuntimeRequestError(`${message}; read back the original Turn before retrying`, "checkpoint_commit_unknown");
 }
 
+function isExclusiveRegularFile(stats: { isFile(): boolean; nlink: number }): boolean {
+  // lstat().isFile() is true for a hard link, and realpath stays on the
+  // in-directory name. nlink === 1 is the exclusive runs-directory entry.
+  return stats.isFile() && stats.nlink === 1;
+}
+
+function readExclusiveHistory(path: string, label: string): Buffer {
+  let linked: ReturnType<typeof lstatSync> | null = null;
+  try { linked = lstatSync(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  if (linked?.isSymbolicLink()) unknown(`${label} must not be a symbolic link`);
+  if (linked && !isExclusiveRegularFile(linked)) {
+    unknown(linked.isFile() ? `${label} must not be a hard link` : `${label} is not a regular file`);
+  }
+  let descriptor: number;
+  try { descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") unknown(`${label} must not be a symbolic link`);
+    throw error;
+  }
+  try {
+    const opened = fstatSync(descriptor);
+    if (!isExclusiveRegularFile(opened)) {
+      unknown(opened.isFile() ? `${label} must not be a hard link` : `${label} is not a regular file`);
+    }
+    if (
+      linked && (linked.dev !== 0 || linked.ino !== 0) &&
+      (opened.dev !== linked.dev || opened.ino !== linked.ino)
+    ) unknown(`${label} changed before it was read`);
+    return readFileSync(descriptor);
+  } finally { closeSync(descriptor); }
+}
+
 function indexBytes(path: string): Buffer {
-  const bytes = readFileSync(path);
+  const bytes = readExclusiveHistory(path, "checkpoint index");
   // The ordinary history reader tolerates damaged rows. A commit cannot infer
   // absence from that reader or append behind a torn (even JSON-valid) tail.
   if (bytes.length && bytes[bytes.length - 1] !== 10) unknown("checkpoint index has an incomplete tail");
@@ -92,7 +125,7 @@ export function inspectCheckpointReplay(value: unknown): JsonObject {
 }
 
 /** A copied runtime keeps absolute `<old>/goals/<goalId>/runs/<file>` paths.
- * Use that file name only when it is a regular file inside the current runs directory. */
+ * Use that file name only when it is an exclusive regular file inside the current runs directory. */
 function relocatedCheckpointArtifact(rawPath: string, runsDir: string, extension: string, goalId: string): string | null {
   if (!isAbsolute(rawPath)) return null;
   const normalized = resolve(rawPath);
@@ -113,7 +146,7 @@ function relocatedCheckpointArtifact(rawPath: string, runsDir: string, extension
   const candidate = join(runsDirReal, fileName);
   let targetPath: string;
   try {
-    if (!lstatSync(candidate).isFile()) return null;
+    if (!isExclusiveRegularFile(lstatSync(candidate))) return null;
     targetPath = realpathSync(candidate);
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
   const relativePath = relative(runsDirReal, targetPath);
@@ -130,8 +163,9 @@ function runPath(value: unknown, runsDir: string, extension: string, goalId: str
   const raw = requireNonEmptyString(value, "run artifact path");
   const path = resolve(raw);
   if (dirname(path) === resolve(runsDir) && path.endsWith(extension)) {
-    try { if (!lstatSync(path).isFile()) unknown("checkpoint artifact is not a regular file"); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    try {
+      if (!isExclusiveRegularFile(lstatSync(path))) unknown("checkpoint artifact is not a regular file");
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     return path;
   }
   return relocatedCheckpointArtifact(raw, runsDir, extension, goalId) ?? unknown("checkpoint artifact path is invalid");

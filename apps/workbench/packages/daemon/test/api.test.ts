@@ -153,18 +153,19 @@ test('general settings default to a new thread and persist across clients and st
   const path = '/api/general-settings';
   assert.equal((await api(path, {}, false)).status, 401);
   assert.equal((await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread' }) }, false)).status, 401);
-  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true });
+  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true, ledgerCapture: true });
   for (const value of [null, {}, { startupPage: 'unknown', autoArchiveDays: null }, { startupPage: true, autoArchiveDays: null }, { startupPage: 'new-thread', autoArchiveDays: 2 }, { startupPage: 'new-thread', autoArchiveDays: '7' }]) {
     assert.equal((await api(path, { method: 'PUT', body: JSON.stringify(value) })).status, 400);
   }
-  const saved = await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread', autoArchiveDays: 7 }) });
+  const savedSettings = { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true, ledgerCapture: false };
+  const saved = await api(path, { method: 'PUT', body: JSON.stringify(savedSettings) });
   assert.equal(saved.status, 200);
-  assert.deepEqual(await saved.json(), { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true });
-  assert.deepEqual(await (await api(path)).json(), { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true });
+  assert.deepEqual(await saved.json(), savedSettings);
+  assert.deepEqual(await (await api(path)).json(), savedSettings);
   const reopened = new Store(dataDir);
-  try { assert.deepEqual(reopened.hubSetting('general.settings', null), { startupPage: 'recent-thread', autoArchiveDays: 7, autoImportLocal: true }); }
+  try { assert.deepEqual(reopened.hubSetting('general.settings', null), savedSettings); }
   finally { reopened.close(); }
-  assert.deepEqual(await (await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: null }) })).json(), { startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true });
+  assert.deepEqual(await (await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: null }) })).json(), { ...savedSettings, startupPage: 'new-thread', autoArchiveDays: null });
   // The local-session switch is its own field: a save that leaves it out keeps it, a non-boolean is refused.
   const off = await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoImportLocal: false }) });
   assert.equal((await off.json()).autoImportLocal, false);
@@ -1429,7 +1430,17 @@ test('fork works for pi too, and agents say whether they can import and fork', a
   assert.equal(((await res.json()) as { agentSessionId: string }).agentSessionId, 'pi-session-1-clone');
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { history: boolean; fork: boolean } }>;
-  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', false, false], ['claude', true, true], ['pi', true, true]]);
+  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', false, true], ['claude', true, true], ['pi', true, true]]);
+
+  const agyThread = await newThread({ agent: 'agy' });
+  await api(`/api/threads/${agyThread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
+  await finishedEvents(agyThread.id);
+  const agyFork = await api(`/api/threads/${agyThread.id}/fork`, { method: 'POST' });
+  assert.equal(agyFork.status, 201);
+  const agyCopy = (await agyFork.json()) as { id: string; agentSessionId: string; forkedFrom: string };
+  assert.equal(agyCopy.forkedFrom, agyThread.id);
+  assert.notEqual(agyCopy.agentSessionId, 'agy-conv-1');
+  assert.match(agyCopy.agentSessionId, /^[0-9a-f-]{36}$/i);
 });
 
 test('fork at a turn: the copy ends where that turn ended, on the hub and on the agent', async () => {
@@ -1715,7 +1726,15 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.match(((await refused.json()) as { error: string }).error, /not in a git repository/);
   assert.equal((await remove(loose.id, '?worktree=1')).status, 400, 'no worktree to remove');
   const agy = await newThread({ agent: 'agy', cwd: repo });
-  assert.deepEqual(await optionsOf(agy.id), { worktree: { available: false, reason: 'agent' } });
+  assert.deepEqual(await optionsOf(agy.id), { worktree: { available: true, branch: 'main', changes: 0 } });
+  await api(`/api/threads/${agy.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hi' }) });
+  await finishedEvents(agy.id);
+  const agyTree = await forkInto(agy.id);
+  assert.equal(agyTree.status, 201);
+  const agyTreeCopy = (await agyTree.json()) as { id: string; worktree: { root: string } | null; agentSessionId: string };
+  assert.ok(agyTreeCopy.worktree?.root);
+  assert.notEqual(agyTreeCopy.agentSessionId, 'agy-conv-1');
+  await remove(agyTreeCopy.id, '?worktree=1');
 
   // A failure on the agent's side takes the half-made worktree away again.
   const stuck = await manager.createThread({ agent: 'claude', cwd: repo });
@@ -1726,7 +1745,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.equal(git(repo, 'branch', '--list', 'loochat/*').split('\n').filter(Boolean).length, trees - 1);
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { forkInto: boolean } }>;
-  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkInto]).sort(), [['agy', false], ['claude', true], ['pi', true]]);
+  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkInto]).sort(), [['agy', true], ['claude', true], ['pi', true]]);
 });
 
 test('matchTurns pairs the two histories from the start and gives up when they disagree', () => {
@@ -1827,8 +1846,8 @@ test('agy: ACP approvals, images, compact and per-session settings', async () =>
   const said = withPicture.filter((e) => e.turnId === picturedTurn && e.type === 'message.delta').map((e) => e.data.text).join('');
   assert.ok(said.includes(';image:embedded;'), said);
 
-  // What it cannot do is refused up front.
-  assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST' })).status, 400);
+  // What it cannot do is refused up front (per-turn fork and native session listing).
+  assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST', body: JSON.stringify({ turnId: first.turnId }) })).status, 400);
   assert.equal((await api('/api/agents/agy/sessions')).status, 400);
 });
 
@@ -3163,49 +3182,28 @@ test('a page of history collapses a tool call\'s update burst, and the payload t
   assert.equal(unzipped.filter((e) => e.type === 'tool.update').length, 0);
 });
 
-test('handover: the agent writes the summary; the log stands in when it cannot', async () => {
+test('handover GET builds a 0-token brief from the log without running an agent turn', async () => {
   const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) })).json()) as { id: string };
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
   await untilIdle(thread.id);
 
-  // A successor must exist and cannot be the thread's own agent.
-  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'pi' }) })).status, 400);
-  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'nobody' }) })).status, 404);
+  // Legacy POST /handover summary turn endpoint is removed.
+  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) })).status, 404);
 
-  // The handover turn runs like any other; the fake pi echoes the prompt back.
-  const started = (await (await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) })).json()) as { turnId: string };
-  const written = await waitFor(async () => {
-    const r = (await (await api(`/api/threads/${thread.id}/handover?turn=${started.turnId}&target=agy`)).json()) as
-      | { pending: true }
-      | { summary: string; source: string };
-    return 'summary' in r ? r : null;
-  }, 15_000);
-  assert.equal(written.source, 'agent');
-  assert.match(written.summary, /hi there/);
-  assert.match(written.summary, /Antigravity/, 'the prompt names the successor by its label');
-
-  // Without the turn: the hub synthesizes from the log, the brief carrying the last real ask.
-  const synthesized = (await (await api(`/api/threads/${thread.id}/handover?turn=&target=agy`)).json()) as { summary: string; source: string };
+  const synthesized = (await (await api(`/api/threads/${thread.id}/handover`)).json()) as { summary: string; source: string };
   assert.equal(synthesized.source, 'log');
   assert.match(synthesized.summary, /最近的要求：hello/);
-  // The hub-injected handover turn is not one of the asks.
-  assert.doesNotMatch(synthesized.summary, /请写一份交接摘要/);
+  assert.ok(synthesized.summary.includes(`loochat history ${thread.id}`));
 });
 
-test('the sidebar preview line: the newest ask, not a hub-injected handover turn', async () => {
+test('the sidebar preview line shows the newest user ask', async () => {
   const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) })).json()) as { id: string; preview: string | null };
   assert.equal(thread.preview, null);
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '第一个问题' }) });
   await untilIdle(thread.id);
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '第二个问题' }) });
   await untilIdle(thread.id);
-  let listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
-  assert.equal(listed.find((t) => t.id === thread.id)?.preview, '第二个问题');
-
-  // The handover prompt is the hub asking, not the user: the preview stays on the last real ask.
-  await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) });
-  await untilIdle(thread.id);
-  listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
+  const listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
   assert.equal(listed.find((t) => t.id === thread.id)?.preview, '第二个问题');
 });
 
@@ -3556,4 +3554,31 @@ test('outputs diff references read each call through history detail using the ca
     assert.deepEqual(body.content, [{ type: 'diff', path: edit.path, oldText: edit.oldText, newText: edit.newText }]);
     assert.equal(body.output, undefined);
   }
+});
+
+test('DELETE /api/threads/:id?ifEmpty=1 deletes only truly 0-turn threads and preserves threads with completed turns', async () => {
+  const emptyRes = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: workdir }) });
+  assert.equal(emptyRes.status, 201);
+  const emptyThread = (await emptyRes.json()) as { id: string };
+
+  const delEmpty = await api(`/api/threads/${emptyThread.id}?ifEmpty=1`, { method: 'DELETE' });
+  assert.equal(delEmpty.status, 204);
+  assert.equal((await api(`/api/threads/${emptyThread.id}`)).status, 404);
+
+  const usedRes = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: workdir }) });
+  assert.equal(usedRes.status, 201);
+  const usedThread = (await usedRes.json()) as { id: string };
+  const turnRes = await api(`/api/threads/${usedThread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'persist this answer' }) });
+  assert.equal(turnRes.status, 202);
+  await waitFor(async () => ((await (await api(`/api/threads/${usedThread.id}`)).json()) as { status: string }).status !== 'running' ? true : null);
+
+  const delUsed = await api(`/api/threads/${usedThread.id}?ifEmpty=1`, { method: 'DELETE' });
+  assert.equal(delUsed.status, 409);
+  const errBody = (await delUsed.json()) as { code?: string };
+  assert.equal(errBody.code, 'thread_not_empty');
+
+  const stillThere = await api(`/api/threads/${usedThread.id}`);
+  assert.equal(stillThere.status, 200);
+  const log = await events(usedThread.id);
+  assert.ok(log.some(e => e.type === 'turn.done'), 'completed turn remains durable in SQLite');
 });

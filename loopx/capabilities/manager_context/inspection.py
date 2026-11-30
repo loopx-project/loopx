@@ -12,7 +12,7 @@ from typing import Any
 
 from ...chat.manager_details import read_manager_goal_details
 from ...chat.manager_history import delivery_history_window, read_manager_delivery_history
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 
 TOOL_NAME = "loopx_manager_read"
@@ -807,6 +807,7 @@ class ManagerInspection:
         self.record(result)
         return result
 
+    @effect_runtime_request_scope()
     def read(self, tool: str, arguments: Any) -> dict[str, Any]:
         if tool in STEWARD_LEDGER_TOOL_NAMES:
             return self._read_steward_ledger(tool, arguments)

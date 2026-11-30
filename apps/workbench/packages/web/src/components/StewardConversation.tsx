@@ -2,17 +2,27 @@ import React, { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import brandIconLight from '../assets/loo-icon-paper.svg';
 import brandIconDark from '../assets/loo-icon-dark.svg';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit } from '../api';
 import { mentionAt } from '../mentions';
-import { IconSend, IconStop } from './icons';
+import { IconChevron, IconChevronRight, IconSend, IconStop } from './icons';
 import {
   applyManagerEvent, interruptManagerTurn, openManagerSession, readManagerCapabilities, readManagerHistory,
   restoreTrustedOwnerProfile, sendManagerTurn, streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS, type ManagerCapabilities, type ManagerEvent, type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
+
+export interface StewardWaitingItem {
+  goalId: string;
+  title: string;
+  summary: string | null;
+  threadId: string | null;
+}
+
+const STEWARD_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
 /** The questions the greeting offers: one tap starts the steward on them. */
 const GREETING_ASKS = () => [
@@ -55,6 +65,10 @@ export function StewardConversation({
   api,
   ledgerCapture = true,
   onPeekSession,
+  waitingGoals = [],
+  onOpenGoal,
+  onOpenThread,
+  onOpenGoalsOverview,
 }: {
   token: string | undefined;
   failure: LoopxStatusFailure | null;
@@ -62,6 +76,10 @@ export function StewardConversation({
   api?: Api;
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
+  waitingGoals?: StewardWaitingItem[];
+  onOpenGoal?: (goalId: string) => void;
+  onOpenThread?: (threadId: string) => void;
+  onOpenGoalsOverview?: () => void;
 }) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ManagerMessage[] | null>(() => deferSessionOpen ? [] : null);
@@ -77,13 +95,34 @@ export function StewardConversation({
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [trayOpen, setTrayOpen] = useState(false);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     setSessionOpening(false);
     return () => { openingSession.current?.abort(); openingSession.current = null; };
   }, [token]);
+  useEffect(() => {
+    if (waitingGoals.length === 0) setTrayOpen(false);
+  }, [waitingGoals.length]);
+  useEffect(() => {
+    if (!trayOpen || typeof document === 'undefined') return;
+    const onEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented && !document.querySelector('.pop-panel, [role=menu], [role=dialog][aria-modal=true]')) {
+        event.preventDefault();
+        setTrayOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onEsc);
+    return () => document.removeEventListener('keydown', onEsc);
+  }, [trayOpen]);
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || !el.style) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight || 24, 180)}px`;
+  }, [draft]);
   const sessionRef = useRef<string | null>(null);
   const selectedAgentRef = useRef<string | undefined>(undefined);
   const turnRef = useRef<ManagerTurn | null>(null);
@@ -435,160 +474,214 @@ export function StewardConversation({
       {messages === null ? <p className="steward-hint">{t('common.loading')}</p>
         : messages.map(message => message.role === 'user'
           ? <div key={message.id} className="row user"><div className="bubble">{message.text}</div></div>
-          : <div key={message.id} className="row assistant"><div className="markdown"><Markdown remarkPlugins={[remarkGfm]}>{message.text}</Markdown></div></div>)}
+          : <div key={message.id} className="row assistant"><div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{message.text}</Markdown></div></div>)}
       {turn ? <>
         {turn.steps.length ? <ul className="steward-steps" aria-label={t('loopx.stewardSteps')}>
           {turn.steps.map((step, index) => <li key={index}>{step}</li>)}
         </ul> : null}
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>
-          <div className="markdown"><Markdown remarkPlugins={[remarkGfm]}>{turn.answer}</Markdown></div>
+          <div className="markdown"><Markdown remarkPlugins={STEWARD_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{turn.answer}</Markdown></div>
         </div> : null}
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
       {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
       <div ref={scrollAnchor} />
     </div>
-    {/* The app's composer shell, carrying words, optional @ session locator, send, stop. */}
-    <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
-      <div className="composer-anchor" ref={composerAnchorRef}>
-        {mentionActive ? (
-          <div className="pop-panel steward-mention-popover" role="listbox" aria-label={t('loopx.stewardMentionTitle')}>
-            <div className="steward-mention-head">
-              <span className="steward-mention-caption">{t('loopx.stewardMentionTitle')}</span>
-              {pickerOpen && !mentionRange ? (
-                <input
-                  type="search"
-                  className="steward-mention-filter"
-                  value={pickerQuery}
-                  placeholder={t('loopx.stewardMentionPlaceholder')}
-                  aria-label={t('loopx.stewardMentionTitle')}
-                  autoFocus
-                  onChange={ev => setPickerQuery(ev.target.value)}
-                  onKeyDown={ev => {
-                    if (ev.key === 'Escape') {
-                      ev.preventDefault();
-                      setPickerOpen(false);
-                      textareaRef.current?.focus();
-                    } else if (ev.key === 'ArrowDown' && mentionHits.length > 0) {
-                      ev.preventDefault();
-                      setMentionIndex(idx => (idx + 1) % mentionHits.length);
-                    } else if (ev.key === 'ArrowUp' && mentionHits.length > 0) {
-                      ev.preventDefault();
-                      setMentionIndex(idx => (idx - 1 + mentionHits.length) % mentionHits.length);
-                    } else if (ev.key === 'Enter' && mentionHits[mentionIndex]) {
-                      ev.preventDefault();
-                      selectMentionHit(mentionHits[mentionIndex]);
-                    }
-                  }}
-                />
-              ) : null}
-            </div>
-            <div className="steward-mention-list">
-              {mentionHits.length > 0 ? (
-                mentionHits.map((hit, idx) => (
-                  <button
-                    key={hit.id}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === mentionIndex}
-                    className={`steward-mention-row${idx === mentionIndex ? ' active' : ''}`}
-                    onMouseEnter={() => setMentionIndex(idx)}
-                    onClick={() => selectMentionHit(hit)}
-                  >
-                    <span className="steward-mention-row-top">
-                      <span className="steward-mention-title">{hit.title}</span>
-                      <span className={`steward-phase-tag is-${hit.phase}`}>{phaseLabel(hit.phase)}</span>
-                    </span>
-                    <span className="steward-mention-sub">
-                      {hit.agent}
-                      {hit.cwd ? ` · ${folderTail(hit.cwd)}` : ''}
-                      {hit.snippet && hit.snippet !== hit.title ? ` · ${hit.snippet}` : ''}
-                    </span>
-                  </button>
-                ))
-              ) : (
-                <p className="steward-mention-empty">
-                  {mentionLoading ? t('common.loading') : t('loopx.stewardMentionEmpty')}
-                </p>
-              )}
+    {/* The app's floating composer shell, with pending Goal items tucked in a quiet right-edge orb chip above it. */}
+    <div className="steward-composer-slot">
+      <div className="steward-composer-inner">
+        {waitingGoals.length > 0 && (
+          <div className="steward-asks" aria-label={t('loopx.needsYou')}>
+            {trayOpen && (
+              <section className="steward-tray">
+                <ul className="steward-tray-list">
+                  {waitingGoals.slice(0, 5).map(item => (
+                    <li key={item.goalId} className="steward-tray-item">
+                      <button
+                        type="button"
+                        className="steward-tray-row"
+                        onClick={() => {
+                          setTrayOpen(false);
+                          if (item.threadId && onOpenThread) onOpenThread(item.threadId);
+                          else onOpenGoal?.(item.goalId);
+                        }}
+                      >
+                        <span className="steward-tray-title">{item.title}</span>
+                        {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
+                      </button>
+                    </li>
+                  ))}
+                  {waitingGoals.length > 5 && onOpenGoalsOverview && (
+                    <li className="steward-tray-item">
+                      <button type="button" className="steward-tray-more" onClick={() => { setTrayOpen(false); onOpenGoalsOverview(); }}>
+                        <span>{t('overview.viewAll')}</span>
+                        <IconChevronRight size={12} />
+                      </button>
+                    </li>
+                  )}
+                </ul>
+              </section>
+            )}
+            <div className="steward-ask-orb-row">
+              <button type="button" className="steward-ask-orb" aria-expanded={trayOpen} onClick={() => setTrayOpen(open => !open)}>
+                <span className="steward-ask-dot" aria-hidden="true" />
+                <span>{t('loopx.needsYouCount', waitingGoals.length)}</span>
+                <IconChevron size={13} open={trayOpen} />
+              </button>
             </div>
           </div>
-        ) : null}
-        <div className="composer-box">
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={draft}
-            placeholder={t('loopx.stewardAskInput')}
-            disabled={busy || messages === null}
-            aria-label={t('composer.message')}
-            onChange={event => {
-              const nextValue = event.target.value;
-              setDraft(nextValue);
-              if (canLookupSessions) {
-                const start = typeof event.target.selectionStart === 'number' ? event.target.selectionStart : nextValue.length;
-                const end = typeof event.target.selectionEnd === 'number' ? event.target.selectionEnd : start;
-                const found = mentionAt(nextValue, start, end);
-                setMentionRange(found);
-                if (found) setPickerOpen(false);
-              }
-            }}
-            onKeyDown={event => {
-              if (mentionActive) {
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  setMentionRange(null);
-                  setPickerOpen(false);
-                  return;
-                }
-                if (event.key === 'ArrowDown' && mentionHits.length > 0) {
-                  event.preventDefault();
-                  setMentionIndex(idx => (idx + 1) % mentionHits.length);
-                  return;
-                }
-                if (event.key === 'ArrowUp' && mentionHits.length > 0) {
-                  event.preventDefault();
-                  setMentionIndex(idx => (idx - 1 + mentionHits.length) % mentionHits.length);
-                  return;
-                }
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && mentionHits[mentionIndex]) {
-                  event.preventDefault();
-                  selectMentionHit(mentionHits[mentionIndex]);
-                  return;
-                }
-              }
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft); }
-            }}
-          />
-          <div className="composer-bar">
-            {canLookupSessions ? (
-              <button
-                type="button"
-                className="steward-mention-btn"
+        )}
+        <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
+          <div className="composer-anchor" ref={composerAnchorRef}>
+            {mentionActive ? (
+              <div className="pop-panel steward-mention-popover" role="listbox" aria-label={t('loopx.stewardMentionTitle')}>
+                <div className="steward-mention-head">
+                  <span className="steward-mention-caption">{t('loopx.stewardMentionTitle')}</span>
+                  {pickerOpen && !mentionRange ? (
+                    <input
+                      type="search"
+                      className="steward-mention-filter"
+                      value={pickerQuery}
+                      placeholder={t('loopx.stewardMentionPlaceholder')}
+                      aria-label={t('loopx.stewardMentionTitle')}
+                      autoFocus
+                      onChange={ev => setPickerQuery(ev.target.value)}
+                      onKeyDown={ev => {
+                        if (ev.key === 'Escape') {
+                          ev.preventDefault();
+                          setPickerOpen(false);
+                          textareaRef.current?.focus();
+                        } else if (ev.key === 'ArrowDown' && mentionHits.length > 0) {
+                          ev.preventDefault();
+                          setMentionIndex(idx => (idx + 1) % mentionHits.length);
+                        } else if (ev.key === 'ArrowUp' && mentionHits.length > 0) {
+                          ev.preventDefault();
+                          setMentionIndex(idx => (idx - 1 + mentionHits.length) % mentionHits.length);
+                        } else if (ev.key === 'Enter' && mentionHits[mentionIndex]) {
+                          ev.preventDefault();
+                          selectMentionHit(mentionHits[mentionIndex]);
+                        }
+                      }}
+                    />
+                  ) : null}
+                </div>
+                <div className="steward-mention-list">
+                  {mentionHits.length > 0 ? (
+                    mentionHits.map((hit, idx) => (
+                      <button
+                        key={hit.id}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === mentionIndex}
+                        className={`steward-mention-row${idx === mentionIndex ? ' active' : ''}`}
+                        onMouseEnter={() => setMentionIndex(idx)}
+                        onClick={() => selectMentionHit(hit)}
+                      >
+                        <span className="steward-mention-row-top">
+                          <span className="steward-mention-title">{hit.title}</span>
+                          <span className={`steward-phase-tag is-${hit.phase}`}>{phaseLabel(hit.phase)}</span>
+                        </span>
+                        <span className="steward-mention-sub">
+                          {hit.agent}
+                          {hit.cwd ? ` · ${folderTail(hit.cwd)}` : ''}
+                          {hit.snippet && hit.snippet !== hit.title ? ` · ${hit.snippet}` : ''}
+                        </span>
+                      </button>
+                    ))
+                  ) : (
+                    <p className="steward-mention-empty">
+                      {mentionLoading ? t('common.loading') : t('loopx.stewardMentionEmpty')}
+                    </p>
+                  )}
+                </div>
+              </div>
+            ) : null}
+            <div
+              className="composer-box"
+              onPointerMove={(e) => {
+                if (e.pointerType !== 'mouse') return;
+                const r = e.currentTarget.getBoundingClientRect();
+                e.currentTarget.style.setProperty('--lg-mx', `${e.clientX - r.left}px`);
+                e.currentTarget.style.setProperty('--lg-my', `${e.clientY - r.top}px`);
+              }}
+            >
+              <span className="composer-sheen" aria-hidden="true" />
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={draft}
+                placeholder={t('loopx.stewardAskInput')}
                 disabled={busy || messages === null}
-                aria-expanded={mentionActive}
-                aria-label={t('loopx.stewardMentionTitle')}
-                onClick={() => {
-                  if (mentionActive) {
-                    setMentionRange(null);
-                    setPickerOpen(false);
-                  } else {
-                    setPickerQuery('');
-                    setPickerOpen(true);
+                aria-label={t('composer.message')}
+                onChange={event => {
+                  const nextValue = event.target.value;
+                  setDraft(nextValue);
+                  if (canLookupSessions) {
+                    const start = typeof event.target.selectionStart === 'number' ? event.target.selectionStart : nextValue.length;
+                    const end = typeof event.target.selectionEnd === 'number' ? event.target.selectionEnd : start;
+                    const found = mentionAt(nextValue, start, end);
+                    setMentionRange(found);
+                    if (found) setPickerOpen(false);
                   }
                 }}
-              >
-                <span className="steward-mention-at" aria-hidden="true">@</span>
-                <span>{t('loopx.stewardMentionButton')}</span>
-              </button>
-            ) : null}
-            <div className="spacer" />
-            {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
-            {!stoppable ? <button type="submit" className="send-btn" disabled={busy || !draft.trim() || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}
+                onKeyDown={event => {
+                  if (mentionActive) {
+                    if (event.key === 'Escape') {
+                      event.preventDefault();
+                      setMentionRange(null);
+                      setPickerOpen(false);
+                      return;
+                    }
+                    if (event.key === 'ArrowDown' && mentionHits.length > 0) {
+                      event.preventDefault();
+                      setMentionIndex(idx => (idx + 1) % mentionHits.length);
+                      return;
+                    }
+                    if (event.key === 'ArrowUp' && mentionHits.length > 0) {
+                      event.preventDefault();
+                      setMentionIndex(idx => (idx - 1 + mentionHits.length) % mentionHits.length);
+                      return;
+                    }
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && mentionHits[mentionIndex]) {
+                      event.preventDefault();
+                      selectMentionHit(mentionHits[mentionIndex]);
+                      return;
+                    }
+                  }
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft); }
+                }}
+              />
+              <div className="composer-bar">
+                {canLookupSessions ? (
+                  <button
+                    type="button"
+                    className="steward-mention-btn"
+                    disabled={busy || messages === null}
+                    aria-expanded={mentionActive}
+                    aria-label={t('loopx.stewardMentionTitle')}
+                    onClick={() => {
+                      if (mentionActive) {
+                        setMentionRange(null);
+                        setPickerOpen(false);
+                      } else {
+                        setPickerQuery('');
+                        setPickerOpen(true);
+                      }
+                    }}
+                  >
+                    <span className="steward-mention-at" aria-hidden="true">@</span>
+                    <span>{t('loopx.stewardMentionButton')}</span>
+                  </button>
+                ) : null}
+                <div className="spacer" />
+                {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
+                {!stoppable ? <button type="submit" className="send-btn" disabled={busy || !draft.trim() || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}
+              </div>
+            </div>
           </div>
-        </div>
+        </form>
       </div>
-    </form>
+    </div>
   </div>;
 }
 

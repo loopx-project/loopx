@@ -3156,7 +3156,11 @@ def test_unterminated_prior_guard_is_not_a_recovery_precondition(
 def test_recovery_does_not_bind_current_replan_and_reenters_same_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
+    from contextlib import redirect_stdout
+    from io import StringIO
+
     from canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.entrypoint import main as cli_main
 
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -3184,15 +3188,27 @@ def test_recovery_does_not_bind_current_replan_and_reenters_same_turn(
     assert prior_rc == 0, prior
     assert prior["heartbeat_receipt"]["closeout_required"] is True
 
+    # Only the setup mutations share this process. Each quota guard still reads
+    # their persisted effects from a fresh CLI process.
+    def mutate_replan_todo(action: str, *args: str) -> dict[str, Any]:
+        output = StringIO()
+        with redirect_stdout(output):
+            rc = cli_main([
+                "--registry", str(registry_path), "--runtime-root", str(runtime),
+                "--format", "json", "todo", action, "--goal-id", GOAL_ID, *args,
+            ])
+        result = json.loads(output.getvalue())
+        assert rc == 0, result
+        return result
+
     replan_todo_ids = []
     for index in range(15):
-        added_rc, added = _run_cli(
-            registry_path, runtime, "todo", "add", "--goal-id", GOAL_ID,
+        added = mutate_replan_todo(
+            "add",
             "--role", "agent", "--text", f"Review recovery breadth {index}.",
             "--priority", "P1", "--task-class", "advancement_task",
             "--action-kind", "validate", "--claimed-by", AGENT_ID,
         )
-        assert added_rc == 0, added
         replan_todo_ids.append(added["todo_id"])
 
     recovery_rc, recovery = _run_cli(
@@ -3243,13 +3259,12 @@ def test_recovery_does_not_bind_current_replan_and_reenters_same_turn(
     # append-only heartbeat receipt.  The same recovery Turn must then be able
     # to bind an independent successor instead of preserving an obsolete replan.
     for todo_id in replan_todo_ids:
-        retired_rc, retired = _run_cli(
-            registry_path, runtime, "todo", "supersede", "--goal-id", GOAL_ID,
+        mutate_replan_todo(
+            "supersede",
             "--agent-id", AGENT_ID, "--todo-id", todo_id,
             "--successor-todo-id", ALTERNATIVE_TODO_ID,
             "--reason", "Temporary review breadth was resolved by the separate replan scenario.",
         )
-        assert retired_rc == 0, retired
 
     wait_rc, wait = _run_cli(
         registry_path,
@@ -5103,6 +5118,7 @@ def test_unbound_visible_goal_spend_returns_typed_mismatch_without_receipt(
 
 def test_begin_turn_rejects_a_non_receipt_runtime_profile(tmp_path: Path) -> None:
     project, runtime, registry_path = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime)
 
     guard_rc, guard = _run_cli(
         registry_path,
@@ -5124,10 +5140,31 @@ def test_begin_turn_rejects_a_non_receipt_runtime_profile(tmp_path: Path) -> Non
     # Kiro CLI, ZCode, agy, Gemini CLI, Cursor and custom runners all land on
     # generic_cli and mint their own identity instead.
     assert guard["reason"] == (
-        "--begin-turn requires runtime-profile codex_app_heartbeat, "
-        "trae_app, or codex_app_ssh_goal; every other host starts its turn by "
-        "passing its own --turn-instance-id"
+        "--begin-turn requires runtime-profile antigravity_app, "
+        "codex_app_heartbeat, codex_app_ssh_goal, or trae_app; every other "
+        "host starts its turn by passing its own --turn-instance-id"
     )
+    from loopx.control_plane.scheduler.execution_context import (
+        GUIDED_START_TURN_RUNTIME_PROFILES,
+    )
+
+    for allowed in GUIDED_START_TURN_RUNTIME_PROFILES:
+        assert allowed.value in guard["reason"]
+
+    antigravity_rc, antigravity_guard = _run_cli(
+        registry_path,
+        runtime,
+        "quota",
+        "should-run",
+        "--runtime-profile",
+        "antigravity_app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--begin-turn",
+    )
+    assert antigravity_rc == 0, antigravity_guard
 
 
 @pytest.mark.parametrize(

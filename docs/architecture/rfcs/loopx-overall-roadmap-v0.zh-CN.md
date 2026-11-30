@@ -134,7 +134,7 @@ LoopX 的权威与决策基座（`AuthorityStore`、`CAS`、`claim/lease`、`Tur
 |---|---|---|---|
 | **Level 1 · `BoundaryCLI`** | 进程边界隔离的外部 CLI 宿主（`codex-cli`、`claude-code`、`opencode`、`pi`、`zcode`、`kiro-cli`、`kunluncode` 及 skill-facade CLI），LoopX 仅在 Turn 边界接入 | 保持无竞争日常轮次零仪式感（**`Quiet-Turn`**，零每 Turn 必填表单税），在阶段内保持原生 `KeepRaw` 前缀 KV-cache 稳定，并把前缀重定基与精简增量/快照重置推迟到显式静止的 **`EpochReset`** 边界 | [`loopx/host_loop_activation.py`](../../../loopx/host_loop_activation.py)、[`loopx/hosts/skill_facade.py`](../../../loopx/hosts/skill_facade.py)、`context_delivery.ts`（[历史工作集策略](history-working-set-context-policy-v0.zh-CN.md#51-单一投影-owner)） |
 | **Level 2 · `OrchestratedApp`** | 协调并发 lane 与交接的多单元 App、IDE、IM 及 `Controller–Worker` 编排器 | 强化 **`Subagent Scope`** 隔离（`collaboration_brief_v0`、有界 `remaining_work` 投影、按 worker 隔离的 workspace/lease 围栏与异步唤醒谓词），使长程 worker 执行不阻塞 controller 与用户交互，也不跨切片泄漏父上下文重力 | [`controller-executor-unified-contract-v0.zh-CN.md`](controller-executor-unified-contract-v0.zh-CN.md#router-controller-worker)、[`capable-manager-semantic-handoff-v0.zh-CN.md`](capable-manager-semantic-handoff-v0.zh-CN.md) |
-| **Level 3 · `InTree`** | 运行在 LoopX 进程内或直连进程传输的原生协同宿主（如 DeepSeek Harness 的 `loopx turn run-once --host dsh`） | 把受回执门控的 `FoldToReceipt` / `EpochReset` 队列压缩与回合启动时的确定性上下文/产物预取（**`FoldAndPrefetch`**）及类型化故障恢复（`loopx_turn_host_failure_v0`）融合在同一受控生命周期内 | [`loopx/dsh_goal_mode/turn_host_adapter.py`](../../../loopx/dsh_goal_mode/turn_host_adapter.py)、[`harness-selection-dsh-pi-v0.zh-CN.md`](harness-selection-dsh-pi-v0.zh-CN.md) |
+| **Level 3 · `InTree`** | 运行在 LoopX 进程内或直连进程传输的原生协同宿主（如 DeepSeek Harness 的 `loopx turn run-once --host dsh`） | 把受回执门控的 `FoldToReceipt` / `EpochReset` 队列压缩与回合启动时的确定性上下文/产物预取（**`FoldAndPrefetch`**）及类型化故障恢复（`loopx_turn_host_failure_v0`）融合在同一受控生命周期内 | [`loopx/hosts/dsh/turn_host_adapter.py`](../../../loopx/hosts/dsh/turn_host_adapter.py)、[`harness-selection-dsh-pi-v0.zh-CN.md`](harness-selection-dsh-pi-v0.zh-CN.md) |
 
 为避免各宿主适配器在顶层包中重复复制控制面逻辑：
 
@@ -144,11 +144,11 @@ LoopX 的权威与决策基座（`AuthorityStore`、`CAS`、`claim/lease`、`Tur
   围栏保真度），绝不伪造宿主无法执行的自治承诺或预算强约束。
 - **把 `loopx/*_goal_mode/` 收敛至 `loopx/hosts/`：** 按
   [统一契约的退役门禁](controller-executor-unified-contract-v0.zh-CN.md#3-具名退役清单与棘轮规则)与
-  [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json)，将现存
-  `9` 个顶层 `loopx/*_goal_mode/` 包（`agy_goal_mode`、`claude_goal_mode`、`dsh_goal_mode`、
-  `kiro_cli_goal_mode`、`kunluncode_goal_mode`、`opencode2_goal_mode`、`opencode_goal_mode`、
-  `pi_goal_mode`、`zcode_goal_mode`）迁入 `loopx/hosts/` 并收敛至共享 `HostHarnessCapabilities`
-  投影，仅在调用方切换完成前保留 CLI 兼容别名。
+  [`top_level_module_budget.json`](../../../tests/architecture/top_level_module_budget.json)，将
+  `9` 个顶层 `loopx/*_goal_mode/` 包迁入 `loopx/hosts/` 并收敛至共享 `HostHarnessCapabilities`
+  投影（已迁入 `6` 个：`hosts/agy`、`hosts/dsh`、`hosts/kiro_cli`、`hosts/opencode`、
+  `hosts/opencode2`、`hosts/pi`；待迁移 `3` 个：`claude_goal_mode`、`kunluncode_goal_mode`、
+  `zcode_goal_mode`），仅在调用方切换完成前保留 CLI 兼容别名。
 - **漏斗验证门禁：** `BoundaryCLI`、`OrchestratedApp` 与 `InTree` 的协同优化（`Quiet-Turn`、
   `EpochReset`、`Subagent Scope`、`FoldAndPrefetch`）在通过[四层漏斗验证协议](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#55-四层漏斗验证协议)前均为架构与设计目标，不直接等同已测收益或默认切换。
 
@@ -319,6 +319,19 @@ Worker 长操作不能阻塞 controller 处理用户/router 输入；既有 Core
 RFC。然后比较验收成果和完整成本。晚期已验证提升是仍有有效收益空间的积极信号：
 保留最高有效产物，对照可信替代方案研究接续。单独一段平台期不是停止规则；该信号
 不延长预算，也不证明因果优势。具体比较由研究 RFC 拥有。
+
+#### 从 Authority 到上下文的效率分化：Agent 效能优化与纯存储工程优化
+
+对长周期、多 Outcome 的本地 Goal 的结构审计表明，从持久权威状态（`head.projection`、checkpoint 与 commit delta）到单轮上下文投影（`loopx_turn_envelope_v1`、`context_delivery` 及渐进读取器）的映射存在两类性质不同的瓶颈。为优先压缩直接影响模型推理与执行成本的开销、避免阻塞在底层存储重构上，优化拆分为两条优先级明确的路径（以下仅记录单机有界观测与交付排序，不代表百 Agent 规模通过或修改默认行为）：
+
+- **Track A（优先）— 直接面向 Agent 效率与效果的优化：** 直接削减每轮输入冗余、启动读取往返次数、重复上下文干扰与 Prefix KV-Cache 失效的操作：
+  1. *包内细粒度去重（超越整包相等匹配）：* **`#9328` 已落地** 当 `goal_objective` 等外层摘要不同但内部 `outcome_requirements` 完全相同时，通过 `outcome_requirements_ref` 在 `work_context`、`agent_todo_summary` 与 `planning_horizon` 间共享同一份完整要求列表（保留原 source hash 与 CLI/replan 读回）。另一方面，既有的普通 quota CLI 展示投影会在 `heartbeat_recommendation.blocked_priority_fallback` 与根诊断完全一致时输出 `blocked_priority_fallback_ref = "$.blocked_priority_fallback"`，而原始完整 Turn 决策（`loopx_turn_envelope_v1`）、保存的 capture 与 `--include-detail agent-todos` 仍完整保留两份内联 fallback 诊断（其余决策载体中尚未覆盖的重复切片沿同源身份规则按需收敛）。
+  2. *压缩启动 CLI 往返税：* **有界 `normal_run` CLI 开场已通过 `#9253` 落地**——在满足 `MAX_INLINE_WORK_RESPONSE_BYTES` 与输出上限时直接内联 `work_opening` / `before_work` 并保留绑定摘要的 `first_read_command` / `recovery`；后续仅针对超预算情形及其他仍需多跳 `should-run -> context-read --initial-read -> context-read --select` 的准入入口，不弱化必读约束与权限边界。
+  3. *KV-Cache 友好的单调前缀（`KeepRaw` / `FoldToReceipt` / `EpochReset`）：* 同一 epoch 内严格保持前缀追加稳定、仅压缩动态尾部，避免轨迹中途重写已发前缀（见[可回读历史工作集 RFC](history-working-set-context-policy-v0.zh-CN.md#51-单一投影-owner)）。
+- **Track B（延后工程项）— 纯存储与本地传输工程优化：** 改善本地磁盘占用、序列化 CPU 与写放大，但不直接改变模型可见决策质量的工作；排在 Track A 之后或由容量阈值触发：
+  1. *实体归一化／子树哈希化权威快照：* 将单体大 JSON 投影（`head.projection` 与周期性 `checkpoints`）逐步演进为按实体／子树哈希索引及有界保留策略。
+  2. *面向大跨度数组修改的按实体 ID 索引 delta：* 现行 `arraySpliceOperations` 已会裁剪共享前缀与共享后缀，因此队首或中间单条插入只记录单个新增项；真正产生放大的是把尾部移至队首等大跨度重排或跨长区间的多点修改（会重放中间区间内所有历史条目），实体 ID 补丁用于收敛此类大跨度 commit delta 并保持回放 proof 不变。
+  3. *捕获文件去重与保留 GC：* 消除单轮内 `decision.json` 与完全相同的 `delivery.json` 的双份落盘，并为本地 `context-delivery` 历史目录增加有界清理机制。
 
 ### RFC 之外的关键覆盖与 owning sources
 
@@ -547,6 +560,7 @@ Muse 设计页在浏览器超时，其文章通过网页检索读取。本次调
 | [Provider 在效果接受点执行授权（v0）](provider-effect-acceptance-v0.zh-CN.md) | S8/S9，S2/S4 支撑 | 已接受设计；尚未接入 runtime，也未准入 provider | M1：controlled provider 与 deterministic revoke/crash/replay conformance；strict production 接线仍需精确 Goal 生命周期、receipt retention 与独立 provider 资格 |
 | [Research Exploration Control Plane v0](research-exploration-control-plane-v0.zh-CN.md) | S11/S3 | 已接受；M2 composition/successor 局部实现；§11.5 result/adoption 修订为提案 | P1：一条真实 provider result -> 有范围 interpretation -> adopted step/successor，精确 lineage/shared write gate 与 packaged readback；shadow 资格先于 opt-in，保留 composition gap；推断与 M4 portfolio 排序继续 defer |
 | [LoopX × LayerFS 复杂工程探索与效果评测 v0](layerfs-engineering-exploration-evaluation-v0.zh-CN.md) | S4/S8/S11 | 提案；无集成或收益声明 | 有界实验：真实环境 fork/handoff/干净导出，然后匹配预热 worktree 与控制策略进行比较；保留现有研究状态/权限 owner，计入完整成本和负结果；不新增优先级或默认值 |
+| [面向模型与沙箱双中立的快照与分叉 SPI v0](provider-neutral-sandbox-snapshot-fork-spi-v0.zh-CN.md) | S4/S8/S11 | 提案；含 M0 `replay_runtime` 契约一致性测试切片，未接入真实微虚拟机扩展 | 由默认关闭扩展承载 `pause`/`resume`/`snapshot`/`fork`/`destroy` 原语，保持 LoopX 租约/结算权威外置与 `SandboxFidelityTier -> ReplayFidelity` 映射，先过 M1–M3 实机与对照验收 |
 | [Hierarchical Agent Stride Control v0](hierarchical-agent-stride-control-v0.zh-CN.md) | S11/S7 | 已接受；M1 观测及源码层面的 replan 决策接续；自适应策略/恢复接续未资格化 | P2：§7.6 机制/证据范围复盘 -> 真实探针/采用/完整成本；§7.7 同起点接续及恢复验证先于自适应 promotion。保留每 Turn 结算与权限，不按固定小时强制转向、不改变默认 cadence |
 | [Target、Yardstick 与 Stride 联合决策 v0](target-yardstick-stride-decisions-v0.zh-CN.md) | S3/S6/S11 | M1 源码路径、#8382 引用测量 canonical 前缀复用与 #8385 有界 Stride Explore/反转投影已存在；#8441/#8461 预算内规划与三阶段学习边界为提案；数值 fidelity、实际采用与匹配收益（$\Delta J(B \mid s_0) > 0$）未资格化 | P1：保持无变化普通 Turn 零仪式感；复用 Stride/Yardstick owner 做[预算内 EdgeBench pilot](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#edgebench-budgeted-planning)，再验完整预算收益；校准/学习型分配随后依证据推进。M2/M3 保留邻域范围化 fidelity、采用和完整效果/成本资格化，先于推广 |
 | [Goal-scoped Capability Portfolio v0](goal-scoped-capability-portfolio-v0.zh-CN.md) | S1/S3/S6/S8/S11 | 已接受；只读配置/上下文检查切片 | P1：复用既有 owner 验收纠正→新会话决策，再做按需组合与可测方法演化；不建万能记忆库或第二个启用开关 |

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -120,6 +120,16 @@ test('deleting .search or corrupting segments rebuilds cleanly with zero false n
       searchWithExclusion(corruptedReader, docs, '猫'),
       ['doc:cat-single', 'doc:black-cat'],
     );
+
+    // Older manifests do not prove which postings were written with them.
+    const manifestPath = join(searchDir, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    delete manifest.segmentSha256;
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    const legacyReader = new GramExclusionIndex(searchDir);
+    assert.equal(legacyReader.excludeNonMatching('uild', candidates).indexUsed, false);
+    assert.equal(legacyReader.sync(docs).rebuilt, true);
+    assert.deepEqual(searchWithExclusion(legacyReader, docs, 'uild'), ['doc:build-fail']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

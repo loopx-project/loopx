@@ -180,7 +180,7 @@ lifecycle 选择。
 
 ## 版本基线
 
-当前内容面向 LoopX release `v2.4.0`；本地命令示例已按 `loopx 2.4.0` 的
+当前内容面向 LoopX release `v2.4.1`；本地命令示例已按 `loopx 2.4.1` 的
 公开 CLI 与协议表面复核。该版本要求 Python 3.11+ 与 Node.js 22.22.3+。LoopX 会自动管理
 空闲后退出的 TypeScript Effect runtime，用户不需要手工维护 daemon。
 
@@ -257,7 +257,7 @@ live operation 不进入当前主线。需要这些能力时，应回到官方�
 
 接入主线只以 Codex App 与 Codex CLI 为例，因为这两条路径可以端到端复现。LoopX 的 agent type
 覆盖面更宽：`loopx/host_loop_activation.py` 的 `SUPPORTED_AGENT_TYPES` 列出 21 个类型，其中 9 个
-另有独立的 goal-mode 适配包（`claude_goal_mode`、`kunluncode_goal_mode`、`opencode_goal_mode`、
-`pi_goal_mode`、`zcode_goal_mode`、`agy_goal_mode`、`dsh_goal_mode`、`kiro_cli_goal_mode` 等）。
+另有目标模式适配包（`hosts/{agy,dsh,kiro_cli,opencode,opencode2,pi}` 已迁入 `loopx/hosts/`，其余为
+`claude_goal_mode`、`kunluncode_goal_mode`、`zcode_goal_mode` 等）。
 路线选择是教学取舍：其余 harness 的接入差异，以各自适配包和
 [协议文档](/loopx/docs/reference/protocols/) 为准。

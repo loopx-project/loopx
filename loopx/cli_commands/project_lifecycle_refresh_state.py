@@ -13,6 +13,7 @@ import argparse
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import cast
 
 from ..capabilities.explore.activation import (
     sync_explore_graph_after_material_refresh,
@@ -39,6 +40,7 @@ from ..control_plane.work_items.semantic_replan_writeback import (
     ReplanWritebackRejected,
     project_replan_writeback_rejection,
 )
+from ..file_lock import lock_timeout_error_fields
 from ..history import load_registry
 from ..paths import resolve_runtime_root
 from ..state_refresh import (
@@ -476,7 +478,7 @@ def handle_refresh_state_command(
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             code = getattr(exc, "code", None)
             payload = {"ok": False, "goal_id": args.goal_id, "appended": False, "error": str(exc),
-                       **({"error_code": code} if isinstance(code, str) else {})}
+                       **({"error_code": code} if isinstance(code, str) else {}), **lock_timeout_error_fields(exc)}
         print_payload(payload, fmt, render_state_refresh_markdown)
         return 0 if payload["ok"] is True else 1
     agent_vision_packet: dict[str, object] | None = None
@@ -514,6 +516,7 @@ def handle_refresh_state_command(
             "dry_run": bool(args.dry_run),
             "error": str(exc),
             **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
+            **lock_timeout_error_fields(exc),
         }
         print_payload(payload, fmt, render_state_refresh_markdown)
         return 1
@@ -522,12 +525,28 @@ def handle_refresh_state_command(
             raise ValueError("--resume-external-sinks requires the original --turn-instance-id")
         if outcome_update is not None:
             from ..control_plane.goals.acceptance import refine_goal_outcome, public_goal_acceptance
+            raw_refinement = outcome_update["refinement"]
+            refinement = raw_refinement if isinstance(raw_refinement, Mapping) else {}
+            reviewed_work_update = (
+                {
+                    "todo_id": args.todo_id,
+                    "append_explore_result_node_refs": [explore_result["node_id"]],
+                }
+                if explore_result is not None
+                and any(key in refinement for key in ("review", "review_patch"))
+                else None
+            )
             refinement_result = refine_goal_outcome(
-                registry_path=registry_path, runtime_root=args.runtime_root, goal_id=args.goal_id,
-                agent_id=args.agent_id, execute=not args.dry_run, **outcome_update,
-                **({"reviewed_work_update": {"todo_id": args.todo_id,
-                    "append_explore_result_node_refs": [explore_result["node_id"]]}}
-                   if explore_result is not None and any(key in outcome_update["refinement"] for key in ("review", "review_patch")) else {}))
+                registry_path=registry_path,
+                runtime_root=args.runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                execute=not args.dry_run,
+                refinement=refinement,
+                expected_provider_revision=cast(str, outcome_update["expected_provider_revision"]),
+                operation_id=cast(str, outcome_update["operation_id"]),
+                reviewed_work_update=reviewed_work_update,
+            )
             outcome_update_result = public_goal_acceptance(refinement_result, include_contract=False)
             if args.dry_run:
                 # Preview the same ordered composition as execution: the typed
@@ -601,6 +620,7 @@ def handle_refresh_state_command(
             "dry_run": bool(args.dry_run),
             "error": str(exc),
             **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
+            **lock_timeout_error_fields(exc),
         }
         attach_refresh_settlement_recovery(payload, args, registry_path, goal_ref)
         if isinstance(exc, ReplanWritebackRejected):

@@ -4,7 +4,7 @@
 - **替代 / 关闭：** 无
 - **交付成熟度：** 合并后 Partial：既有源码读取链路支持普通执行关联；方法收益及剩余目标架构尚未取得资格。
 - **作者 / 归属：** LoopX maintainers；源码事实由路径支持，目标架构和取舍为 AI 辅助提案，待维护者审阅确认。
-- **创建日期 / 最近规范修订：** 2026-11-14 / 2026-11-15
+- **创建日期 / 最近规范修订：** 2026-11-14 / 2026-11-30
 - **实现基线：** `8d7d234c6f55fa45fa5db0ad5a156dcaaf726d32`（第 4 节的 `main` 均指此版本）。
 - **语义镜像：** [English](mechanism-convergence-and-learning-loop-v0.md)
 - **关联：** [总体路线](loopx-overall-roadmap-v0.zh-CN.md)、[小内核](monorepo-distribution-split-v0.zh-CN.md)、[Controller/统一契约](controller-executor-unified-contract-v0.zh-CN.md)、[Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.zh-CN.md)、[研究探索](research-exploration-control-plane-v0.zh-CN.md)、[记忆效用](post-outcome-memory-utility-attribution-v0.zh-CN.md)、[Goal 契约演化](goal-contract-evolution-v0.zh-CN.md)。
@@ -172,6 +172,8 @@ flowchart TD
 
 允许为这个终态重塑内部 API，并同步迁移真实调用方；不为保留旧代码而永久加 adapter。独立演进的规则仍分别负责。临时共存必须写明调用方、退出条件和恢复用途；完成时修改共同规则只有一个 owner。#8516 的在途原语先按其自身审阅与合入边界处理，不复制另一份实现或预建“机制组合器”。
 
+**方案 A 与 C1 上下文补读。** [方案 A](monorepo-distribution-split-v0.zh-CN.md#产品与-benchmark-执行) 将 Explore 编排、分支规划和回放放入同版 Research wheel。小内核负责既有的 `explore turn-context` 读取，包括有界证据投影、来源 Goal 与 Agent 校验及按修订版本分页。[C1](controller-executor-unified-contract-v0.zh-CN.md#9-验证与验收) 新 Turn 和已保存的 Turn 命令在安装、卸载和重装时共用此读者。Research wheel 未就绪时仍可读取原有范围内的证据并继续补读。可选规划、全量摘要和直接记录 Explore 结果由同版 Research 提供。续页仍校验结果修订版本，投影变化时从首页重读。原捕获、准入、授权结算及证据账本沿用各自的既有归属。
+
 **遵守减法门禁。** 机制收敛遵循规范性的[减法门禁与反上下文重力规则](controller-executor-unified-contract-v0.zh-CN.md#subtraction-gate)（及其[小内核配套规则](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)）：只要统一门面仍与未退役的正常 producer、`raw_quota_turn_view` 类 `v0` 兼容适配器或永久关闭开关（`--context-delivery off`）并存，或验证通过组合式旧 × 新模式矩阵测试与数千行只增不减台账膨胀（如 `main@f15ebdd16b` 与 PR `#8266` 所测），收敛即未完成。每个过渡性适配器或 `legacy_fallback` 路径都必须写明活跃消费者与删除里程碑；每次重构切片都必须在删除被替代的 producer 及 Python/TS 重复包装的同时，完整保留 LoopX 的内核不变量（排他租约/围栏、默认拒绝的权限与 ACL 隔离、一次性幂等结算回执、同源反事实检查点）与失败反例测试集。
 
 ### 5.6 完整场景：预算改变，方法也应改变
@@ -230,6 +232,7 @@ flowchart TD
 | 过时、矛盾、迟到与未知 | 拒绝错范围/版本关联；预测先于结果且修订留历史，迟到证据归原实验，pending 不填零，未来事实不回填。 |
 | 决策与真实执行 | 原决定、方法/候选、成本、独立结果和下一决定相互对应；声明、改名、上下文注入不能替代采用。若扩展 application，另验证原召回集与实际决定版本。 |
 | 跨任务复用与学习 | 原证据及适用条件可追踪；拒绝撤销/过期/错 scope，保留反例。按任务/来源运行隔离评价，未选动作结果未知，记录不自动授权训练。 |
+| C1 工作中卸载 Research wheel | 在[共用实装回归](../../../tests/test_core_research_distribution.py)中，先用同版 Core 和 Research 在已启用 Goal 上记录证据。卸载后，在同一个 Goal 执行历史 Turn 的原补读命令和新 Turn 生成的补读命令，核对证据范围、分页版本、只读行为和仅 Research 提供的命令被拒绝。重装同版后验证原补读及 Research 正常工作流。该证据同时覆盖 C1 上下文连续性与小内核安装和回滚。 |
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
 
@@ -249,7 +252,7 @@ flowchart TD
 | 首个真实方法反馈闭环 | Target/Stride/Explore owner 在具名任务中贯通状态、预期、首段执行、结果与下一判断。 | 用既有模型/记录读回实际采用，包含反证或有据继续；一次补齐实际缺失的 producer/consumer，不以新模型、回执或框架为前置。 |
 | 匹配成果与预测校准 | 原研究实验 owner 先按既有 pilot 比较完整预算成果；有合格事前预测时分别检验耗时/结果等子预测。 | 冻结条件、缺失处理与留出边界；没有收益证据时改进方案，不把更准的预测称作更好的分配。 |
 | 有证据支持的跨任务改进 | Reward Memory 传递条件性经验，原策略 owner 决定是否采用校准/学习值；Skill 另行资格化。 | 新任务中的真实选择、执行与结果，包含失配/反例/撤销及完整成本；application 扩展仅为缺失关联的 caller 实施。 |
-| 执行融合 | C1/C4/C9、#8266/#8484 迁移入口、结果及恢复。 | 对照原单会话的语义、成果/成本和恢复；删除重复正常路径，双角色独立验收。 |
+| 执行融合 | 从已交付的 [C1 工作契约](https://github.com/loopx-project/loopx/pull/8956)、[Complete Turn 默认路径](https://github.com/loopx-project/loopx/pull/9176)及[原 Turn 执行丢失收口](https://github.com/loopx-project/loopx/pull/9246)继续迁移 C1/C4/C9 调用方。 | 对照原单会话的语义、成果、成本和恢复。退役重复正常路径，双角色独立验收。 |
 
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
@@ -324,7 +327,7 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 [CLI 对照](../../../tests/control_plane/test_canonical_authority_fixture.py)
 验证真实 File/SQLite 回读及拒绝时状态不变。此前 PostgreSQL 标签会静默
 初始化 File authority。既有
-[PostgreSQL remote task 候选](../../reference/remote-authority-task-service-v0.md)
+[出站 `RemoteAuthority` 客户端契约](../../../loopx/control_plane/coordination/remote_authority_contract.ts)（以及服务端权威现已归入 `loopx-project/loopx-cloud` 的 [`v2.4.0` PostgreSQL remote task 候选](https://github.com/loopx-project/loopx/blob/v2.4.0/docs/reference/remote-authority-task-service-v0.md)）
 另经真实 TLS、受限角色、任务生命周期和只读 quota 观察验证，仍不准入普通
 host Turn。因此这些服务检查不能取得普通 PostgreSQL 反馈 Turn 资格，
 也不构成本切片新增执行 profile 的理由。
@@ -398,6 +401,12 @@ preparation，仅在已验证的结算 effect 中读取恢复租约。这移除�
 的重放。`main@3d15059fef14` 的换代反例会重跑 Host 并结算；候选拒绝该路径，
 同时保留其余对照。完整执行切换、已安装采用、其他后端资格及独立方法／成果收益
 仍开放。
+
+**管家后续工作重试 checkpoint（2026-11-30）。** 现有[管家重试读者](../../../loopx/capabilities/native_chat/steward_monitor_turns.py)
+在发起有界重试前，要求已保存的当前格式执行结果明确记录未写入状态、未扣额、未确认调度。
+不带版本的 Chat 结果沿用历史解释，未知版本需先核验。[持久化记录对照](../../../tests/capabilities/test_steward_monitor_contract.py)
+覆盖完整未写入证据下的重试，以及执行影响缺失、未知或已发生时的拒绝。受管模式模块
+复用一处既有时间戳解析器导入，监控和会话入口均可加载原有 typed owner。
 
 首个任务须确有反馈或方法选择需求。已有链完整时直接复用；有缺口时由真实消费者证明并修复，不为配合示例制造失败。运行实验、训练模型和发布过程各沿原权限，本文不占用其他 lane 配额或预设 PR 数。
 

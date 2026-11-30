@@ -12,7 +12,10 @@ from ...install_contract import render_host_cli_command
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..settlement_driver import decode_settlement_result
 from .accounting_admission import quota_accounting_admission
-from .error_codes import HeartbeatReceiptIdentityConflictError
+from .error_codes import (
+    HeartbeatReceiptIdentityConflictError,
+    MalformedSettlementStateError,
+)
 from .effect_program import (
     SETTLEMENT_IDENTITY_SCHEMA_VERSION,
     SETTLEMENT_PLAN_SCHEMA_VERSION,
@@ -208,7 +211,24 @@ def attach_settlement_progress(
     payload["settlement_progress"] = dict(progress)
     payload.pop("settlement_owed", None)
     identity = readback.identity.value
-    if payload.get("ok") is not True or progress.get("next_step") != "quota_spend" or identity is None:
+    if payload.get("ok") is not True or identity is None:
+        return
+    if progress.get("checkpoint_recovery_required") is True:
+        argv = [*loopx_cli_argv()]
+        if registry_path is not None:
+            argv.extend(["--registry", str(registry_path)])
+        if runtime_root is not None:
+            argv.extend(["--runtime-root", str(runtime_root)])
+        argv.extend([
+            "--format", "json", "checkpoint-context", "--goal-id", identity.goal_id,
+            "--agent-id", identity.agent_id, "--turn-instance-id", identity.turn_instance_id,
+            "--replan-obligation-id", str(identity.replan_obligation_id),
+        ])
+        if goal_ref is not None:
+            argv.extend(["--goal-instance-id", str(goal_ref["goal_instance_id"])])
+        payload["settlement_progress"]["checkpoint_context_command"] = render_owed_host_command(argv)
+        return
+    if progress.get("next_step") != "quota_spend":
         return
     route = loopx_cli_argv()
     prefix = shlex.join(route)
@@ -251,7 +271,8 @@ def render_settlement_progress_markdown(payload: dict[str, Any]) -> list[str]:
     recovery = payload.get("settlement_recovery")
     if isinstance(recovery, dict):
         identity = recovery["settlement_identity"]
-        lines = [f"- Pending settlement: `{identity['turn_instance_id']}`", recovery["instruction"]]
+        label = "Pending settlement" if recovery.get("settlement_progress") else "Settlement readback"
+        lines = [f"- {label}: `{identity['turn_instance_id']}`", recovery["instruction"]]
         for command in recovery["next_cli_actions"]:
             lines.extend(["", "```sh", command, "```"])
         return lines
@@ -400,6 +421,8 @@ def _read_heartbeat_settlement_payload(
         except EffectRuntimeRejected as exc:
             if exc.diagnostic_code == "heartbeat_receipt_identity_conflict":
                 raise HeartbeatReceiptIdentityConflictError(str(exc)) from None
+            if exc.diagnostic_code == "malformed_settlement_state":
+                raise MalformedSettlementStateError(str(exc)) from None
             raise ValueError(str(exc)) from None
 
     if source_admission is not None:

@@ -222,7 +222,7 @@ def extend_turn_start_dispatch(
     normalized = normalize_required_capabilities(available)
     if not agent_id or not normalized:
         return dispatch
-    from ..capability_hooks import dispatch_turn_start_hooks
+    from ..capability_hooks import dispatch_turn_start_hooks, merge_turn_start_dispatch
 
     extra = dispatch_turn_start_hooks(
         (
@@ -235,12 +235,33 @@ def extend_turn_start_dispatch(
             ),
         )
     )
-    result = dict(dispatch)
-    for key in ("results", "required_reads", "failures"):
-        result[key] = list(dispatch.get(key) or []) + list(extra.get(key) or [])
-    for key in ("registered_count", "invoked_count"):
-        result[key] = int(dispatch.get(key) or 0) + int(extra.get(key) or 0)
-    return result
+    return merge_turn_start_dispatch(dispatch, extra, include_contexts=False)
+
+
+def heartbeat_evidence_poll_possible(
+    runtime_root: Path, *, goal: Mapping[str, Any], available: Any,
+) -> bool:
+    """Only a possible pre-quota poll needs the typed availability read."""
+    from .capability_probe import host_network_sandbox_disabled, probe_host_runtime_capabilities
+    from ..quota.goal_boundary import declared_available_capabilities
+
+    if host_network_sandbox_disabled():
+        return False
+    if "external_evidence_poll" in (
+        *normalize_required_capabilities(available),
+        *declared_available_capabilities(goal),
+        *probe_host_runtime_capabilities(),
+    ):
+        return True
+    # A missing capability store rules out remembered observations. When it
+    # exists or cannot be inspected, the typed owner resolves the Agent scope.
+    try:
+        (runtime_root / "agent-runtime-capabilities").stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def resolve_agent_capabilities(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, cast
+from collections.abc import Mapping
+from typing import cast
 
 from ..acceptance_readback import configured_checks
 
@@ -8,12 +9,15 @@ GOAL_TERMINAL_STATE_SCHEMA_VERSION = "goal_terminal_state_v0"
 GOAL_TERMINAL_SOURCE_COMPLETENESS_SCHEMA_VERSION = "goal_terminal_source_completeness_v0"
 VISION_CHECKPOINT_NO_FOLLOWUP_RESOLUTION = "record_no_followup"
 
-def _strict_zero(value: Any) -> bool:
+Payload = dict[str, object]
+PayloadView = Mapping[str, object]
+
+def _strict_zero(value: object) -> bool:
     return type(value) is int and value == 0
 
 
 def _terminal_todo_source_state(
-    summary: dict[str, Any] | None,
+    summary: PayloadView | None,
     *,
     role: str,
 ) -> tuple[str, bool]:
@@ -60,7 +64,7 @@ def _terminal_todo_source_state(
     return "valid", has_no_followup_intent
 
 
-def _projection_has_empty_terminal_frontier(projection: dict[str, Any] | None) -> bool:
+def _projection_has_empty_terminal_frontier(projection: PayloadView | None) -> bool:
     if not isinstance(projection, dict):
         return False
 
@@ -110,12 +114,12 @@ def _projection_has_empty_terminal_frontier(projection: dict[str, Any] | None) -
 
 def _terminal_todo_source_contract(
     *,
-    user_todo_summary: dict[str, Any] | None,
-    agent_todo_summary: dict[str, Any] | None,
-) -> tuple[dict[str, Any], bool]:
+    user_todo_summary: PayloadView | None,
+    agent_todo_summary: PayloadView | None,
+) -> tuple[Payload, bool]:
     user_status, user_intent = _terminal_todo_source_state(user_todo_summary, role="user")
     agent_status, agent_intent = _terminal_todo_source_state(agent_todo_summary, role="agent")
-    source_completeness: dict[str, object] = {
+    source_completeness: Payload = {
         "schema_version": GOAL_TERMINAL_SOURCE_COMPLETENESS_SCHEMA_VERSION,
         "user_todos": user_status,
         "agent_todos": agent_status,
@@ -138,10 +142,10 @@ def _terminal_todo_source_contract(
 
 def derive_goal_terminal_state(
     *,
-    user_todo_summary: dict[str, Any] | None,
-    agent_todo_summary: dict[str, Any] | None,
-    projection: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    user_todo_summary: PayloadView | None,
+    agent_todo_summary: PayloadView | None,
+    projection: PayloadView,
+) -> tuple[Payload, Payload | None]:
     source_completeness, source_closure_confirmed = _terminal_todo_source_contract(
         user_todo_summary=user_todo_summary,
         agent_todo_summary=agent_todo_summary,
@@ -161,9 +165,9 @@ def derive_goal_terminal_state(
 
 def _terminal_no_followup_resolves_vision_checkpoint(
     *,
-    user_todo_summary: dict[str, Any] | None,
-    agent_todo_summary: dict[str, Any] | None,
-    checkpoint: dict[str, Any] | None,
+    user_todo_summary: PayloadView | None,
+    agent_todo_summary: PayloadView | None,
+    checkpoint: PayloadView | None,
 ) -> bool:
     if not isinstance(checkpoint, dict):
         return False
@@ -180,7 +184,7 @@ def _terminal_no_followup_resolves_vision_checkpoint(
     return source_closure_confirmed
 
 
-def goal_frontier_is_terminal_no_followup(*, projection: dict[str, Any] | None) -> bool:
+def goal_frontier_is_terminal_no_followup(*, projection: PayloadView | None) -> bool:
     if projection is None or not _projection_has_empty_terminal_frontier(projection):
         return False
     terminal_state = projection.get("terminal_state")

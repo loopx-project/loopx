@@ -1,4 +1,4 @@
-import { StewardConversation } from './StewardConversation';
+import { StewardConversation, type StewardWaitingItem } from './StewardConversation';
 import type { Api, StewardLedgerItem } from '../api';
 import type { LoopxStatusFailure } from '../loopx/status';
 
@@ -10,6 +10,10 @@ export function StewardPage({
   api,
   ledgerCapture = true,
   onPeekSession,
+  waitingGoals,
+  onOpenGoal,
+  onOpenThread,
+  onOpenGoalsOverview,
 }: {
   token: string | undefined;
   failure: LoopxStatusFailure | null;
@@ -17,17 +21,23 @@ export function StewardPage({
   api?: Api;
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
+  waitingGoals?: StewardWaitingItem[];
+  onOpenGoal?: (goalId: string) => void;
+  onOpenThread?: (threadId: string) => void;
+  onOpenGoalsOverview?: () => void;
 }) {
-  return (
-    <div className="steward-page is-chat">
-      <StewardConversation
-        token={token}
-        failure={failure}
-        deferSessionOpen={deferSessionOpen}
-        api={api}
-        ledgerCapture={ledgerCapture}
-        onPeekSession={onPeekSession}
-      />
-    </div>
-  );
+  return <div className="steward-page is-chat">
+    <StewardConversation
+      token={token}
+      failure={failure}
+      deferSessionOpen={deferSessionOpen}
+      api={api}
+      ledgerCapture={ledgerCapture}
+      onPeekSession={onPeekSession}
+      waitingGoals={waitingGoals}
+      onOpenGoal={onOpenGoal}
+      onOpenThread={onOpenThread}
+      onOpenGoalsOverview={onOpenGoalsOverview}
+    />
+  </div>;
 }

@@ -26,7 +26,7 @@ test('a person can hand a message snapshot to the assistant without granting oth
   try {
     const reference = h.manager.references.create({ kind: 'message', title: 'Review this answer', path: 'remote/project', text: 'Selected answer only.' });
     const text = `<loochat-references>\n${JSON.stringify([reference])}\n</loochat-references>\n\nReview this reply.`;
-    const { threadId } = await h.say(text);
+    const { threadId } = await h.say(text, [reference.id]);
     const read = h.manager.references.read(threadId, { id: reference.id }) as { text: string };
     assert.equal(read.text, 'Selected answer only.');
     const started = h.store.listEventsOfType(threadId, 'turn.started')[0];
@@ -34,6 +34,9 @@ test('a person can hand a message snapshot to the assistant without granting oth
     assert.equal(started.data.displayText, text);
     const privateReference = h.manager.references.create({ kind: 'message', title: 'Unselected', path: '', text: 'Not attached.' });
     assert.throws(() => h.manager.references.read(threadId, { id: privateReference.id }), /not attached/);
+    const forged = h.manager.references.create({ kind: 'message', title: 'Forged', path: '', text: 'Never granted.' });
+    const forgedWire = `<loochat-references>\n${JSON.stringify([forged])}\n</loochat-references>\n\nPlease read this.`;
+    assert.equal((await h.request('/api/personal/say', { text: forgedWire })).status, 403);
   } finally { await h.close(); }
 });
 async function setup(configured = true) {
@@ -49,8 +52,8 @@ async function setup(configured = true) {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const request = (path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST') => fetch(base + path, { method, headers:{ Authorization:'Bearer router-test', 'Content-Type':'application/json' }, ...(body === undefined ? {} : { body:JSON.stringify(body) }) });
-  const say = async (text: string) => {
-    const response = await request('/api/personal/say', { text });
+  const say = async (text: string, references: string[] = []) => {
+    const response = await request('/api/personal/say', { text, references });
     assert.equal(response.status, 201, await response.clone().text());
     return await response.json() as { threadId:string };
   };
@@ -221,7 +224,7 @@ test('Lark HTTP channel uses the Router queue and scoped CLI to create sourced p
     const replay = await (await h.request(`/api/threads/${first.threadId}/history`)).json();
     assert.deepEqual(replay.events.filter((e: StoredEvent) => e.type === 'turn.started').map((e: StoredEvent) => e.data.displayText ?? e.data.text), shown);
     assert.deepEqual(replay.events.filter((e: StoredEvent) => e.type === 'turn.started').map((e: StoredEvent) => e.data.channel), [undefined, { kind: 'lark', count: 4 }]);
-    const handover = await h.manager.handoverSummary(first.threadId, null);
+    const handover = await h.manager.handoverSummary(first.threadId);
     assert.ok('summary' in handover); assert.match(handover.summary, /飞书 · 4 条新信号/);
     assert.doesNotMatch(handover.summary, /<loochat-personal-router>|<loochat-lark-signals>|"source":|"senderRole":/);
   } finally { await original.dispose(); await h.close(); }
@@ -249,7 +252,7 @@ test('Lark origin survives immediate dispatch, failed-turn retries and handover 
     assert.equal(retried.data.text, failed.data.text);
     assert.ok(h.store.listTodos().some(todo => todo.source?.ref === source.ref), 'the retried agent still receives and processes the source');
 
-    const next = await h.manager.executeAutoHandover(threadId, { agent: 'pi', model: 'fake/loose' }, '# 接手\n继续整理信号。', failed.turnId!);
+    const next = await h.manager.executeAutoFork(threadId, { agent: 'pi', model: 'fake/loose' }, failed.turnId!);
     const continued = h.store.listEventsOfType(next.id, 'turn.started')[0];
     assert.deepEqual(continued.data.channel, failed.data.channel);
     assert.ok(String(continued.data.text).includes(JSON.stringify(source)));
@@ -290,16 +293,15 @@ test('Router hides protocol context on replay, retries, handover and withdrawn q
     const retried = h.store.listEventsOfType(threadId, 'turn.started').at(-1)!;
     assert.notEqual(retried.turnId, failed.turnId);
     assert.equal(retried.data.displayText ?? retried.data.text, 'router-fixture-fail');
-    const handover = await h.manager.handoverSummary(threadId, null, { carryFailed: true });
+    const handover = await h.manager.handoverSummary(threadId, { carryFailed: true });
     assert.ok('summary' in handover); assert.match(handover.summary, /router-fixture-fail/);
     assert.doesNotMatch(handover.summary, /<loochat-personal-router>|<loochat-personal-profile>|"source":/);
     const history = h.store.history.handoverPage(threadId);
     assert.doesNotMatch(history.turns.map(turn => turn.question).join('\n'), /loochat-personal-router|loochat-personal-profile|hidden-source/);
-    const next = await h.manager.executeAutoHandover(threadId, { agent: 'pi', model: 'fake/loose' }, handover.summary, failed.turnId!);
+    const next = await h.manager.executeAutoFork(threadId, { agent: 'pi', model: 'fake/loose' }, failed.turnId!);
     const nextStart = h.store.listEventsOfType(next.id, 'turn.started')[0];
     assert.match(String(nextStart.data.text), /<loochat-personal-profile>/);
     assert.doesNotMatch(String(nextStart.data.displayText), /<loochat-personal-profile>/);
-    assert.doesNotMatch(JSON.stringify(h.store.history.handoverInfo(next.id, true)), /loochat-personal-profile/);
   } finally { await h.close(); }
 });
 
@@ -736,7 +738,7 @@ test('threads say rechecks the same human turn after waiting for target setup', 
   } finally { await h.close(); }
 });
 
-test('switching her agent hands the conversation over in place and keeps it hers', async () => {
+test('switching her agent is instant, starts no eager handover turn, and keeps her lineage via forkedFrom', async () => {
   const h = await setup(); try {
     h.adapters.set('pi2', new PiRpcAdapter([process.execPath, resolve('test/fixtures/fake-pi.mjs')]));
     // Without a conversation only the setting changes.
@@ -752,18 +754,17 @@ test('switching her agent hands the conversation over in place and keeps it hers
     assert.notEqual(switched.threadId, first.threadId, 'the new agent goes on in a thread of its own');
     const successor = h.store.getThread(switched.threadId)!;
     assert.equal(successor.agent, 'pi2');
+    assert.equal(successor.title, '助手');
+    assert.equal(successor.forkedFrom, first.threadId, 'forkedFrom keeps the earlier talk reachable');
+    assert.equal(h.store.listEventsOfType(switched.threadId, 'turn.started').length, 0, 'switching starts no eager handover turn');
     assert.equal(switched.settings.agent, 'pi2'); assert.equal(switched.settings.model, successor.model ?? null);
-    assert.equal(h.router.status().threadId, switched.threadId, 'she adopts the successor');
-    const brief = String(h.store.listEventsOfType(switched.threadId, 'turn.started')[0].data.text);
-    assert.match(brief, /接手/, 'the successor starts from the handover brief');
-    await wait(() => h.router.status().status === 'idle');
+    assert.equal(h.router.status().threadId, switched.threadId, 'she adopts the successor immediately');
     await wait(() => Boolean(h.store.getThread(first.threadId)!.archivedAt));
     // The next message stays in the successor instead of starting yet another conversation.
-    await wait(() => !h.manager.threadView(switched.threadId).runningSince);
     const next = await h.say('接着说');
     assert.equal(next.threadId, switched.threadId);
-    await wait(() => h.store.listEventsOfType(switched.threadId, 'turn.started').length === 2 && !h.manager.threadView(switched.threadId).runningSince);
-    assert.match(String(h.store.listEventsOfType(switched.threadId, 'turn.started')[1].data.text), /<loochat-personal-router>/, 'her instructions come back with the next message');
+    await wait(() => h.store.listEventsOfType(switched.threadId, 'turn.started').length === 1 && !h.manager.threadView(switched.threadId).runningSince);
+    assert.match(String(h.store.listEventsOfType(switched.threadId, 'turn.started')[0].data.text), /<loochat-personal-router>/, 'her instructions come back with the next message');
     // A conversation mid-answer is never cut off. (The fixture's turns end too fast to catch, so the
     // thread reports itself running.)
     const view = h.manager.threadView.bind(h.manager);

@@ -16,6 +16,7 @@ import { join } from 'node:path';
  * 4. Whenever a query cannot form at least one indexable gram (e.g. a 1- or 2-character pure ASCII
  *    query) or `.search/` is missing, stale, or corrupt, exclusion returns an empty set so the
  *    caller falls back to direct raw text scanning with 100% recall parity.
+ * 5. A persisted manifest can authorize exclusion only with the exact postings it describes.
  */
 
 export interface IndexedDocInput {
@@ -35,6 +36,7 @@ export interface ManifestDocEntry {
 interface SearchManifest {
   schemaVersion: 'workbench_gram_exclusion_v1';
   builtAt: string;
+  segmentSha256: string;
   docs: Record<string, ManifestDocEntry>;
 }
 
@@ -188,7 +190,7 @@ export class GramExclusionIndex {
     return { rebuilt: true };
   }
 
-  /** Rebuild `.search/` atomically from plain text documents. Safe to call after `rm -rf .search`. */
+  /** Rebuild the derived cache and publish the manifest after its postings. */
   rebuild(docs: readonly IndexedDocInput[]): void {
     mkdirSync(this.searchDir, { recursive: true });
     const manifestDocs: Record<string, ManifestDocEntry> = {};
@@ -217,19 +219,21 @@ export class GramExclusionIndex {
       sortedPostings[key] = postingsMap.get(key)!;
     }
 
-    const manifest: SearchManifest = {
-      schemaVersion: 'workbench_gram_exclusion_v1',
-      builtAt: new Date().toISOString(),
-      docs: manifestDocs,
-    };
     const segment: SearchSegment = {
       schemaVersion: 'workbench_gram_segment_v1',
       postings: sortedPostings,
     };
+    const segmentText = JSON.stringify(segment);
+    const manifest: SearchManifest = {
+      schemaVersion: 'workbench_gram_exclusion_v1',
+      builtAt: new Date().toISOString(),
+      segmentSha256: sha256Text(segmentText),
+      docs: manifestDocs,
+    };
 
     const segTmp = `${this.segmentPath()}.tmp-${process.pid}`;
     const manTmp = `${this.manifestPath()}.tmp-${process.pid}`;
-    writeFileSync(segTmp, JSON.stringify(segment));
+    writeFileSync(segTmp, segmentText);
     renameSync(segTmp, this.segmentPath());
     writeFileSync(manTmp, JSON.stringify(manifest));
     renameSync(manTmp, this.manifestPath());
@@ -249,7 +253,11 @@ export class GramExclusionIndex {
     }
     try {
       const rawManifest = JSON.parse(readFileSync(this.manifestPath(), 'utf8')) as SearchManifest;
-      const rawSegment = JSON.parse(readFileSync(this.segmentPath(), 'utf8')) as SearchSegment;
+      const segmentText = readFileSync(this.segmentPath(), 'utf8');
+      // A restart can see the new segment beside an older manifest. Missing or
+      // mismatched bindings trigger the existing raw-scan or rebuild path.
+      if (rawManifest?.segmentSha256 !== sha256Text(segmentText)) return null;
+      const rawSegment = JSON.parse(segmentText) as SearchSegment;
       if (
         rawManifest?.schemaVersion !== 'workbench_gram_exclusion_v1' ||
         rawSegment?.schemaVersion !== 'workbench_gram_segment_v1' ||

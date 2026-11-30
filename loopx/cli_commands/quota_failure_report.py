@@ -44,6 +44,7 @@ from ..control_plane.quota.error_codes import (
     QuotaRunIndexConflict,
     quota_error_code,
 )
+from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..file_lock import lock_timeout_error_fields
 
 QUOTA_EVENT_KINDS = {
@@ -87,16 +88,21 @@ def quota_failure_payload(
     registry_path: Path,
     runtime_root_arg: str | None,
     error: Exception,
+    resolved_runtime_root: Path | None = None,
+    goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     command = args.quota_command
     lock_timeout_fields = lock_timeout_error_fields(error)
     verbose_debug = verbose_debug_fields(
         error, verbose=bool(getattr(args, "verbose", False))
     )
+    node_diagnostic = node_probe_diagnostic_fields(error)
     recommended_action = (
         error.recommended_action
         if isinstance(error, EffectRuntimeHostPermissionError)
-        else "fix quota/status collection before spending automatic compute"
+        else node_diagnostic.get(
+            "recommended_action", "fix quota/status collection before spending automatic compute"
+        )
     )
     # Observation and execution callers consume the same authority rejection.
     # Preserve its typed recovery instead of losing it at the early read return.
@@ -133,6 +139,7 @@ def quota_failure_payload(
             **verbose_debug,
             **lock_timeout_fields,
             **authority_failure,
+            **node_diagnostic,
         }
 
     # A managed-runtime failure already carries a bounded, public-safe message
@@ -163,6 +170,7 @@ def quota_failure_payload(
         "recommended_action": recommended_action,
         **verbose_debug,
         **lock_timeout_fields,
+        **node_diagnostic,
     }
     if payload["error_code"] == "quota_unexpected_collection_error":
         payload["error_class"] = type(error).__name__
@@ -180,6 +188,23 @@ def quota_failure_payload(
                 "unbound spend, obtain a fresh preview before retrying."
             ),
         )
+        if error.settlement_identity is not None and resolved_runtime_root is not None:
+            from .refresh_recovery import original_turn_guard_command
+
+            identity = error.settlement_identity
+            guard_command = original_turn_guard_command(
+                identity, registry_path=registry_path, runtime_root=resolved_runtime_root,
+                goal_ref=goal_ref, available_capabilities=args.available_capabilities or (),
+            )
+            payload["settlement_recovery"] = {
+                "required": True,
+                "settlement_identity": identity.as_dict(),
+                "next_cli_actions": [guard_command],
+                "instruction": (
+                    "Read the original Turn. Execute only its settlement_owed command if present. "
+                    "If none is returned, stop this spend retry."
+                ),
+            }
     if isinstance(error, HeartbeatReceiptIdentityConflictError):
         payload.update({
             "status": "heartbeat_receipt_identity_conflict",

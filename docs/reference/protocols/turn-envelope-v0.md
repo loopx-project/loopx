@@ -149,6 +149,29 @@ CLI from becoming another reader of the legacy guidance field.
 事实仍在当前包内，不需再次执行 guard。不同副本和既有详细视图保留；原始决定与
 capture 不变。动作维度等价不意味着不同渲染可以共用原始 source hash。
 
+#### Agent-efficiency vs. storage-engineering boundary
+
+Consistent with the overall roadmap's Track A/Track B prioritization, runtime work on
+`loopx_turn_envelope_v1` and `progressive_context` prioritizes direct **Agent-facing
+efficiency and effectiveness wins (Track A)** ahead of SQLite/capture storage refactors
+(Track B):
+
+- Shipped intra-envelope sharing (`#9328`): `outcome_requirements_ref` across differing
+  outer `goal_objective` carriers alongside exact source-identity readbacks. Separately,
+  per the ordinary quota CLI rule above, the existing ordinary CLI display projection can
+  emit `blocked_priority_fallback_ref` when `heartbeat_recommendation.blocked_priority_fallback`
+  matches the root diagnostic, while raw complete Turn decisions (`compose_complete` /
+  `loopx_turn_envelope_v1`), saved captures, and `--include-detail agent-todos` retain
+  both inline fallback diagnostics.
+- Shipped bounded normal-run CLI inline openings (`#9253`): inlines verified
+  `work_opening` and `before_work` facts within output budgets while retaining
+  digest-bound cold-path `first_read_command` / `recovery` fallbacks; remaining work
+  targets over-budget openings and other admission entrypoints beyond that CLI route.
+- Remaining Track A work: preserving intra-epoch prefix KV-cache stability (`KeepRaw` /
+  `FoldToReceipt` / `EpochReset`) over mid-trajectory prefix mutations.
+
+中文：遵循总路线图 Track A/Track B 分层原则，`loopx_turn_envelope_v1` 与 `progressive_context` 优先推进直接改善 **Agent 效率与效果（Track A）** 的优化，而非先重构 SQLite 或 capture 存储（Track B）：其中 `#9328` 已落地 `goal_objective` 不同时仍共享同内容 `outcome_requirements_ref` 及精确源身份读回（既有普通 quota CLI 展示投影按上文规则在等值时输出 `blocked_priority_fallback_ref`，而 `compose_complete` / `loopx_turn_envelope_v1` 原始完整决策、保存 capture 与 `--include-detail agent-todos` 仍保留两份内联 fallback 诊断），且 `#9253` 已落地有界普通 CLI 轮次内联 `work_opening` / `before_work` 并保留摘要绑定回退读取；剩余推进聚焦超预算情形与其余准入入口的启动压缩，以及 epoch 内前缀 KV-Cache 单调稳定（`KeepRaw` / `FoldToReceipt` / `EpochReset`）。
+
 ### Captured replan reads / 捕获后的重规划读取
 
 For a successful replan with `--decision-output-dir` or `--decision-output-root`,
@@ -170,12 +193,23 @@ the source-bound reader even when native context delta transport is disabled.
 Uncaptured consumers keep the inline path. This changes presentation timing,
 not the Goal requirements or which work is authorized.
 
+When native first read presents an inline Vision replan, it includes the
+existing Vision writeback contract, the required stride fields and bound
+example, and the current CLI actions. The same capture carries the complete
+stride guidance for focused reads when the decision needs it. Review the
+current evidence before authoring, use the original Turn's writeback, then
+verify its settlement.
+
 中文：必读 review 统一交付本次捕获的 Goal 与规划范围，CLI 入口和分段 Host
 呈现不再重复这两份正文。入口保留准入、已选工作、必读项、权限与停止规则，
 CLI 也保留供显式选项使用的当前 action portfolio。执行器签名包和完整 capture
 不变；每个 Turn 决策前须读取自己的 review。依赖或优先级变化会改变绑定源摘要的
 读取命令，关闭原生差分时也生效。未捕获的调用保留原内联路径。这调整交付时序，
 不改变目标要求或授权工作范围。
+
+原生首读呈现内联 Vision 重规划时，提供既有 Vision 写回契约、步幅必填项和绑定
+示例，以及本轮 CLI 动作。需要更完整的步幅依据时，可从同一捕获定向读取。先核对
+当前证据，再使用原 Turn 的写回命令，并读回结算。
 
 Captured reads retain the caller's explicit `--cli-bin` route, including later
 acceptance and Explore reads; an ambient executable cannot silently replace it.
@@ -264,6 +298,16 @@ planning choices, while original priorities, constraints, budgets and stops
 remain binding. Old captures retain their original text. This is an intentional
 change to advisory prompting, not a lossless claim about model behavior.
 
+When an admitted Todo lifecycle is already closed and its Turn still owes a
+Vision checkpoint, the recovered action packet carries the exact lifecycle
+context and `stride_control`. Use that basis to author an evidence-linked path
+and stride decision, then finish the original writeback and quota settlement.
+Independent new work remains eligible for its own Turn.
+
+已准入 Todo 的生命周期收尾后，若原 Turn 仍欠 Vision 检查点，恢复包会提供该
+生命周期对应的上下文和 `stride_control`。模型据此写入关联证据的路径与步幅决策，
+随后完成原写回与额度结算。独立的新工作由自己的 Turn 处理。
+
 The benchmark checkpoint preflight uses the same CLI decision capture with
 TurnEnvelope off. It retains the complete captured source for checkpoint
 selection and verification, and sends the projected CLI view to the model.
@@ -334,6 +378,34 @@ the original admission's lease proof after a renewal in that same generation.
 The submitted version must be between the admitted and current versions,
 inclusive, and the lease must still match the original admission. Ordinary
 refresh without the option still requires the current proof.
+
+An unfinished prepared Turn can also resume after lease expiry through the
+ordinary managed claim and its original `quota should-run`. For local File and
+SQLite authority, a fresh eligible guard checks the same Agent's current lease
+under the canonical maintenance fence and appends a `lease_takeover` receipt.
+The original admission, workspace obligation, quota source and settlement effect
+stay unchanged. The append records both generations and current Todo/acceptance
+digests; it does not accept an old result. The current holder reads current
+requirements, dependencies and artifact revisions, reuses only still-valid
+evidence and runs affected validation before completion or writeback. Stale keys,
+competing holders, unavailable authority and stopped work remain fenced. Existing
+writeback/spend effects are recovered exactly once; takeover cannot reopen a
+closeout that has started. Explicit administrative no-spend closeout remains
+available when no business result can be recovered.
+
+中文：未交账的原轮次在租约过期后，可通过普通领取和原 `quota should-run` 接续。
+本地 File/SQLite 权威源在维护锁下核验同一 Agent 的当前有效租约，追加
+`lease_takeover` 回执，保留原准入、工作区义务、额度来源与结算身份，并记录两代
+租约及当前任务、验收摘要。接管不代表旧成果自动通过：当前持有人核对需求、依赖和
+产物版本，只复用仍有效的证据，完成受影响检查后交账。旧 key、其他持有人、权威源
+不可用和停止状态继续受到保护；已开始的交账只能恢复欠缺步骤，不能重开或重复扣账。
+没有可复用业务成果时，仍可显式执行不扣账的中断关闭。
+
+This requires no saved automation prompt migration and adds no user confirmation.
+It does not attach Codex App to a background lease-renewal timer: automatic
+renewal remains scoped to the existing supervised live-host process.
+中文：该流程不需要迁移已有自动化提示词，也不增加用户确认。它没有为 Codex App
+增加后台续租计时器；自动续租仍限于现有可信宿主进程监督路径。
 When `--delivery-workspace-path` names the producing worktree, the combined
 operation also runs the owed command there, using the originating CLI's
 implementation. The normal workspace and settlement guards still apply; a
@@ -352,6 +424,19 @@ If a failed result exceeds the receipt budget, read the complete selected parent
 controls first and follow any required reader under `quota_spend`. If the
 failure capture cannot be saved, the result returns its original failure controls
 with `result_delivery_error`.
+
+An older blocked writeback may already contain the observation while its
+original replan qualification is still missing. An exact checkpoint supplement
+treats that one indexed observation as its current input when checking novelty.
+Independent historical claims remain in the check, and the supplement leaves
+the original writeback and quota ledger intact. Original-Turn reentry exposes
+the bound `checkpoint-context` command as the remaining action; quota spend
+refuses until the qualification is resolved.
+
+中文：旧版阻塞写回可能已保存原观察，但尚未完成原重规划验收。补写原检查点时，
+新颖性检查把这条已索引观察作为当前输入，同时保留对其他历史记录的去重检查。
+补写保留原写回与额度账本。重进原轮时，宿主直接给出绑定该轮的
+`checkpoint-context` 命令，验收缺失时额度入口拒绝扣费。
 
 An in-flight recommendation does not require keeping a completed Todo open.
 Validate its original declaration, use ordinary completion when satisfied, and
@@ -701,8 +786,9 @@ selected view is bounded, the full canonical detail stays in
 omit only an actually duplicate body; if there are no other fields to retain,
 `work_context.selected_todo_authority` carries the source and revision. All exact
 commands remain in `required_reads`.
-The mixed Goal document remains an exact progressive full read; quota checks
-source availability rather than automatically copying unrelated tasks/history.
+Ordinary quota and heartbeat execution load the exact full mixed Goal document
+before host dispatch. The progressive source reader can also return the source
+reference for a separate read. A missing complete source refuses dispatch.
 No heading heuristic replaces Goal intent. `work_context.complete` does not
 settle pending read obligations. Full delivered sources and related User
 obligations survive budget overflow. Missing,
