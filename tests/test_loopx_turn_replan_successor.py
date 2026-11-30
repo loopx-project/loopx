@@ -703,30 +703,22 @@ def test_settle_no_followup_invalid_explore_rejects_before_todo_mutation_and_rec
     assert settled_todo["no_followup"] is True
 
 
-def test_writeback_aborts_prepared_cleanly_on_replan_writeback_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: Path,
+    registry: Path,
+    host_project: Path,
+    turn_instance_id: str,
+    reject_fn: Any,
+    real_refresh: Any,
 ) -> None:
-    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
-    host_project = project / "isolated-host-workspace"
-    host_project.mkdir()
-    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", reject_fn)
+    calls = {"host": 0}
 
-    real_refresh = turn_run_once_command.refresh_state_run
-
-    def reject_on_commit(**kwargs: Any) -> dict[str, Any]:
-        if not kwargs.get("dry_run"):
-            raise ReplanWritebackRejected(
-                "concurrent obligation rejection",
-                obligation={"obligation_id": "replan-abcdef0123456789"},
-                semantic_delta={"reason_code": "concurrent_replan_rejected"},
-            )
-        return real_refresh(**kwargs)
-
-    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", reject_on_commit)
-
-    _patch_codex_cli_host(
-        monkeypatch,
-        lambda req, _p, _s: {
+    def responder(req: Mapping[str, Any], _p: str, _s: dict[str, Any]) -> dict[str, Any]:
+        calls["host"] += 1
+        return {
             "schema_version": "loopx_turn_result_v0",
             "turn_key": req["turn_key"],
             "result_kind": "replan_required",
@@ -751,14 +743,15 @@ def test_writeback_aborts_prepared_cleanly_on_replan_writeback_rejected(
             "summary": "Attempt writeback.",
             "work_evidence": ["artifact:plan"],
             "validation_evidence": ["check:plan"],
-        },
-    )
+        }
+
+    _patch_codex_cli_host(monkeypatch, responder)
     ok_val = "import json, sys; json.load(sys.stdin); raise SystemExit(0)"
     rc, out = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--project", str(host_project),
-        "--turn-instance-id", "replan-turn-abort-1",
+        "--turn-instance-id", turn_instance_id,
         "--validation-command-json", json.dumps([sys.executable, "-c", ok_val]),
         "--no-global-sync", "--execute",
     ])
@@ -767,8 +760,91 @@ def test_writeback_aborts_prepared_cleanly_on_replan_writeback_rejected(
     assert out["result_kind"] == "writeback_failed"
     journal_path = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=out["resume_turn_key"])
     journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    assert journal["status"] == "failed"
     assert "effect_attempts" not in journal
     assert journal["settlement_result"]["failure"]["kind"] == "writeback_rejected"
+
+    _, listed_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    open_fail = [t for t in listed_fail["todos"] if t.get("status") == "open"]
+    assert open_fail == [], open_fail
+    deferred_fail = [
+        t for t in listed_fail["todos"]
+        if t.get("status") == "deferred" and t.get("title") == "Follow-up step"
+    ]
+    assert len(deferred_fail) == 1, listed_fail
+    staged_id = deferred_fail[0]["todo_id"]
+    assert deferred_fail[0].get("resume_when") == "resume_at:9999-12-31T23:59:59Z"
+
+    rc_plan_fail, plan_fail = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--include-transaction-detail",
+    ])
+    assert rc_plan_fail == 0, plan_fail
+    assert not plan_fail["route"].get("selected_todo"), plan_fail
+    assert plan_fail["route"].get("effective_action") == "autonomous_replan_required", plan_fail
+    assert not plan_fail["work_contract"].get("selected_todo"), plan_fail
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", real_refresh)
+    rc_ok, out_ok = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-key", out["resume_turn_key"], "--retry-failed-turn",
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_ok == 0, out_ok
+    assert out_ok["status"] == "committed"
+    assert calls["host"] == 1
+
+    _, listed_ok = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    successors = [t for t in listed_ok["todos"] if t.get("title") == "Follow-up step"]
+    assert len(successors) == 1, listed_ok
+    assert successors[0]["todo_id"] == staged_id
+    assert successors[0]["status"] == "open"
+    assert not successors[0].get("resume_when")
+
+    rc_plan_ok, plan_ok = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--include-transaction-detail",
+    ])
+    assert rc_plan_ok == 0, plan_ok
+    assert (plan_ok["route"].get("selected_todo") or {}).get("todo_id") == staged_id, plan_ok
+    assert plan_ok["work_contract"]["selected_todo"]["todo_id"] == staged_id, plan_ok
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_writeback_aborts_prepared_cleanly_on_replan_writeback_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    real_refresh = turn_run_once_command.refresh_state_run
+
+    def reject_on_commit(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            raise ReplanWritebackRejected(
+                "concurrent obligation rejection",
+                obligation={"obligation_id": "replan-abcdef0123456789"},
+                semantic_delta={"reason_code": "concurrent_replan_rejected"},
+            )
+        return real_refresh(**kwargs)
+
+    _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
+        monkeypatch=monkeypatch, runtime=runtime, registry=registry, host_project=host_project,
+        turn_instance_id=f"replan-turn-abort-{provider}", reject_fn=reject_on_commit,
+        real_refresh=real_refresh,
+    )
 
 
 def test_create_successor_with_unmarked_durable_vision_change_fails_in_validation_without_creating_todo(
@@ -901,12 +977,13 @@ def test_create_successor_with_unmarked_durable_vision_change_fails_in_validatio
     assert open_todos == [], open_todos
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_writeback_aborts_prepared_cleanly_on_request_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     from loopx.control_plane.effect_runtime import EffectRuntimeRejected
 
-    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     host_project = project / "isolated-host-workspace"
     host_project.mkdir()
     _complete_initial_todo(monkeypatch, runtime, registry, host_project)
@@ -922,8 +999,33 @@ def test_writeback_aborts_prepared_cleanly_on_request_error(
             )
         return real_refresh(**kwargs)
 
-    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", reject_request_on_commit)
+    _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
+        monkeypatch=monkeypatch, runtime=runtime, registry=registry, host_project=host_project,
+        turn_instance_id=f"replan-turn-request-abort-{provider}", reject_fn=reject_request_on_commit,
+        real_refresh=real_refresh,
+    )
 
+
+def test_staged_deferred_successor_superseded_when_retry_switches_to_settle_no_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    real_refresh = turn_run_once_command.refresh_state_run
+
+    def fail_commit_once(**kwargs: Any) -> dict[str, Any]:
+        if not kwargs.get("dry_run"):
+            raise ReplanWritebackRejected(
+                "concurrent obligation rejection",
+                obligation={"obligation_id": "replan-abcdef0123456789"},
+                semantic_delta={"reason_code": "concurrent_replan_rejected"},
+            )
+        return real_refresh(**kwargs)
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", fail_commit_once)
     _patch_codex_cli_host(
         monkeypatch,
         lambda req, _p, _s: {
@@ -943,33 +1045,58 @@ def test_writeback_aborts_prepared_cleanly_on_request_error(
             "replan_successor_json": json.dumps({
                 "schema_version": "turn_replan_successor_v0",
                 "mode": "create_successor",
-                "text": "Follow-up step",
+                "text": "Temporary follow-up",
                 "priority": "P1",
                 "action_kind": "implement",
-                "target_key": "followup-step",
+                "target_key": "tmp-followup",
             }),
-            "summary": "Attempt writeback.",
+            "summary": "Stage successor.",
             "work_evidence": ["artifact:plan"],
             "validation_evidence": ["check:plan"],
         },
     )
-    ok_val = "import json, sys; json.load(sys.stdin); raise SystemExit(0)"
-    rc, out = _cli_json([
+    rc1, out1 = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--project", str(host_project),
-        "--turn-instance-id", "replan-turn-request-abort-1",
-        "--validation-command-json", json.dumps([sys.executable, "-c", ok_val]),
+        "--turn-instance-id", "replan-switch-supersede-1",
         "--no-global-sync", "--execute",
     ])
-    assert rc == 1
-    assert out["status"] == "failed", out
-    assert out["result_kind"] == "writeback_failed"
-    journal_path = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=out["resume_turn_key"])
-    journal = json.loads(journal_path.read_text(encoding="utf-8"))
-    assert journal["status"] == "failed"
-    assert "effect_attempts" not in journal
-    assert journal["settlement_result"]["failure"]["kind"] == "writeback_rejected"
+    assert rc1 == 1 and out1["status"] == "failed", out1
+
+    monkeypatch.setattr(turn_run_once_command, "refresh_state_run", real_refresh)
+    _, listed1 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture",
+    ])
+    staged = next(t for t in listed1["todos"] if t.get("title") == "Temporary follow-up")
+    assert staged["status"] == "deferred"
+
+    from loopx.cli_commands.turn_todo_writeback import materialize_replan_successor_before_refresh
+    from loopx.control_plane.quota.settlement import SettlementIdentity
+    from loopx.control_plane.turn_driver.journal_store import load_turn_journal
+
+    journal1 = load_turn_journal(
+        turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=out1["resume_turn_key"])
+    )
+    sp_id = journal1["plan"]["transaction"]["settlement_plan"]["identity"]
+    sid = SettlementIdentity(
+        goal_id=sp_id["goal_id"], agent_id=sp_id["agent_id"], todo_id=sp_id.get("todo_id") or "",
+        turn_instance_id=sp_id["turn_instance_id"], replan_obligation_id=sp_id["replan_obligation_id"],
+    )
+    _, failure = materialize_replan_successor_before_refresh(
+        journal1["plan"],
+        {"replan_successor": {"schema_version": "turn_replan_successor_v0", "mode": "settle_no_followup"}},
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        settlement_identity=sid, selected_todo={},
+    )
+    assert failure is None
+    _, listed2 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "list", "--goal-id", "loopx-turn-fixture", "--include-archived",
+    ])
+    superseded = next(t for t in listed2["todos"] if t["todo_id"] == staged["todo_id"])
+    assert superseded["status"] == "done" and superseded.get("note") == "superseded", superseded
 
 
 def test_retry_remediation_surfaces_validation_and_writeback_reasons_redacted() -> None:

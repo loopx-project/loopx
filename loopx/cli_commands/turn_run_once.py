@@ -61,6 +61,7 @@ from .turn_settlement_probes import (
 )
 from .turn_todo_writeback import (
     build_replan_task_validator,
+    defer_staged_replan_successor,
     materialize_replan_successor_before_refresh,
     refresh_turn_candidate,
     write_turn_validated_completion,
@@ -340,7 +341,7 @@ def execute_turn_run_once(
             require_effect_ref(effect_ref, SettlementStepKind.DURABLE_WRITEBACK)
             if args.execute and completion_todo_id is None:
                 rebind_resumed_settlement_lease()
-            materialization_failure = (
+            staged_successor, materialization_failure = (
                 materialize_replan_successor_before_refresh(
                     payload,
                     result,
@@ -351,40 +352,51 @@ def execute_turn_run_once(
                     selected_todo=selected_todo,
                 )
                 if completion_todo_id is None
-                else None
+                else (None, None)
             )
             if materialization_failure is not None:
                 return materialization_failure
-            refresh = refresh_candidate(result, completion_todo_id=completion_todo_id,
-                completion_turn_key=completion_turn_key)
-            if refresh.get("ok") and (
-                refresh.get("appended")
-                or refresh.get("idempotent_replay")
-                or refresh.get("receipt_repair_required")
-            ):
-                # Receipt repair returns the verified original Run without
-                # appending it again. Its committed payload can deliver the
-                # requested attachment before repairing the quota receipt.
-                refresh = finish_explore_delivery({
-                    **refresh, "appended": True,
-                    "idempotent_replay": bool(
-                        refresh.get("idempotent_replay") or refresh.get("receipt_repair_required")
-                    ),
-                })
-                if refresh.get("ok") is True:
-                    # The shared quota owner treats this receipt as proof of
-                    # completed writeback. Keep it absent while a requested
-                    # attachment is still pending, even though the Run exists.
-                    append_settlement_event(
-                        refresh,
-                        event_kind="refresh_state",
-                        status="appended",
-                        details={"command": "turn run-once"},
+            committed = False
+            try:
+                refresh = refresh_candidate(result, completion_todo_id=completion_todo_id,
+                    completion_turn_key=completion_turn_key)
+                if refresh.get("ok") and (
+                    refresh.get("appended")
+                    or refresh.get("idempotent_replay")
+                    or refresh.get("receipt_repair_required")
+                ):
+                    # Receipt repair returns the verified original Run without
+                    # appending it again. Its committed payload can deliver the
+                    # requested attachment before repairing the quota receipt.
+                    refresh = finish_explore_delivery({
+                        **refresh, "appended": True,
+                        "idempotent_replay": bool(
+                            refresh.get("idempotent_replay") or refresh.get("receipt_repair_required")
+                        ),
+                    })
+                    if refresh.get("ok") is True:
+                        committed = True
+                        # The shared quota owner treats this receipt as proof of
+                        # completed writeback. Keep it absent while a requested
+                        # attachment is still pending, even though the Run exists.
+                        append_settlement_event(
+                            refresh,
+                            event_kind="refresh_state",
+                            status="appended",
+                            details={"command": "turn run-once"},
+                        )
+                        # Turn callbacks acknowledge committed data, including
+                        # the original primary record returned on receipt repair.
+                        return {**refresh, "appended": True}
+                if staged_successor is not None:
+                    return {**refresh, "staged_replan_successor": {**staged_successor, "status": "deferred"}}
+                return refresh
+            finally:
+                if not committed and staged_successor is not None:
+                    defer_staged_replan_successor(
+                        registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                        settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
                     )
-                    # Turn callbacks acknowledge committed data, including
-                    # the original primary record returned on receipt repair.
-                    return {**refresh, "appended": True}
-            return refresh
 
         def completion_intent(_result: dict[str, object]) -> dict[str, object]:
             todo_id = str(selected_todo.get("todo_id") or "")

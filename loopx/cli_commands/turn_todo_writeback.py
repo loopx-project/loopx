@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import hashlib
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ..authority import validate_public_safe_text
 from ..control_plane.coordination.local_authority import (
@@ -16,7 +18,10 @@ from ..control_plane.goals.acceptance import (
 )
 from ..control_plane.quota.execution_preparation import RefreshTaskLeaseUnavailable
 from ..control_plane.quota.settlement import SettlementIdentity
-from ..control_plane.todos.mutation_api import add_goal_todo, complete_goal_todo
+from ..control_plane.todos.list_readback import list_goal_todos
+from ..control_plane.todos.mutation_api import (
+    add_goal_todo, complete_goal_todo, supersede_goal_todo, update_goal_todo,
+)
 from ..control_plane.turn_driver.replan_successor import (
     is_todoless_autonomous_replan_plan,
     replan_obligation_trigger_todos,
@@ -222,39 +227,118 @@ def _settle_trigger_todos(
     ) for t in reentry["triggers"]]
 
 
+def _staged_successor_todo_id(settlement_identity: SettlementIdentity) -> str:
+    operation_id = f"turn-replan-successor:{settlement_identity.effect_id}"
+    return "todo_" + hashlib.sha256(operation_id.encode("utf-8")).hexdigest()[:24]
+
+
+def _lookup_todo_status(
+    *, registry_path: Path, runtime_root_arg: str | None, goal_id: str, todo_id: str,
+) -> str | None:
+    listed = list_goal_todos(
+        registry_path=registry_path, goal_id=goal_id,
+        runtime_root_arg=runtime_root_arg,
+    )
+    match = next((t for t in listed.get("todos") or [] if isinstance(t, Mapping) and t.get("todo_id") == todo_id), None)
+    return str(match.get("status") or "") if isinstance(match, Mapping) else None
+
+
+def defer_staged_replan_successor(
+    *, registry_path: Path, runtime_root_arg: str | None,
+    settlement_identity: SettlementIdentity, todo_id: str,
+) -> dict[str, Any]:
+    """Hold a staged replan successor non-runnable until writeback settles."""
+    return update_goal_todo(
+        registry_path=registry_path,
+        runtime_root_arg=runtime_root_arg,
+        goal_id=settlement_identity.goal_id,
+        todo_id=todo_id,
+        role="agent",
+        agent_id=settlement_identity.agent_id,
+        status="deferred",
+        resume_when="resume_at:9999-12-31T23:59:59Z",
+        reason="Staged replan successor awaiting writeback settlement.",
+        update_operation_id=f"turn-replan-defer:{settlement_identity.effect_id}:{uuid4().hex[:12]}",
+    )
+
+
 def materialize_replan_successor_before_refresh(
     plan: Mapping[str, Any], result: Mapping[str, Any], *, registry_path: Path,
     runtime_root: Path, runtime_root_arg: str | None,
     settlement_identity: SettlementIdentity, selected_todo: Mapping[str, Any],
-) -> dict[str, object] | None:
-    """Idempotently materialize replan_successor before refresh_state_run."""
+) -> tuple[dict[str, str] | None, dict[str, object] | None]:
+    """Idempotently stage replan_successor before refresh_state_run."""
     spec = result.get("replan_successor")
     if not settlement_identity.replan_obligation_id or selected_todo or not isinstance(spec, Mapping):
-        return None
+        return None, None
+    staged_successor: dict[str, str] | None = None
     try:
         if spec.get("mode") == "create_successor":
             created = _run_successor_add(spec, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                                        settlement_identity=settlement_identity, dry_run=False)
             todo_id = str(created.get("todo_id") or "")
             if not todo_id:
-                return {"ok": False, "appended": False, "reason": "replan successor creation omitted todo_id"}
+                return None, {"ok": False, "appended": False, "reason": "replan successor creation omitted todo_id"}
             raw_oid = spec.get("outcome_id")
+            outcome_id = str(raw_oid) if isinstance(raw_oid, str) and raw_oid else ""
+            if created.get("already_exists") or created.get("status") in {"recovered", "replayed"}:
+                if _lookup_todo_status(
+                    registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                    goal_id=settlement_identity.goal_id, todo_id=todo_id,
+                ) == "deferred":
+                    update_goal_todo(
+                        registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                        goal_id=settlement_identity.goal_id, todo_id=todo_id, role="agent",
+                        agent_id=settlement_identity.agent_id, status="open", clear_resume_when=True,
+                        reason="Re-opening staged replan successor for writeback settlement.",
+                        update_operation_id=f"turn-replan-reopen:{settlement_identity.effect_id}:{uuid4().hex[:12]}",
+                    )
+            staged_successor = {"todo_id": todo_id, **({"outcome_id": outcome_id} if outcome_id else {})}
             _link_successor_to_outcomes(
                 registry_path=registry_path, runtime_root=runtime_root, settlement_identity=settlement_identity,
-                todo_id=todo_id, requested_outcome_id=str(raw_oid) if isinstance(raw_oid, str) and raw_oid else None,
+                todo_id=todo_id, requested_outcome_id=outcome_id or None,
             )
-        elif spec.get("mode") == "settle_no_followup":
+            return staged_successor, None
+        if spec.get("mode") == "settle_no_followup":
+            prior_id = _staged_successor_todo_id(settlement_identity)
+            if _lookup_todo_status(
+                registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                goal_id=settlement_identity.goal_id, todo_id=prior_id,
+            ) == "deferred":
+                supersede_goal_todo(
+                    registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                    goal_id=settlement_identity.goal_id, todo_id=prior_id, role="agent",
+                    agent_id=settlement_identity.agent_id,
+                    reason="Retried autonomous replan switched to settle_no_followup.",
+                )
             _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
                                   runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=False)
-        return None
+        return None, None
     except RefreshTaskLeaseUnavailable:
+        if staged_successor is not None:
+            defer_staged_replan_successor(
+                registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
+            )
         raise
     except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
-        return _rejection_payload(exc)
+        if staged_successor is not None:
+            defer_staged_replan_successor(
+                registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
+            )
+            return None, _rejection_payload(exc, staged_replan_successor={**staged_successor, "status": "deferred"})
+        return None, _rejection_payload(exc)
     except EffectRuntimeRemoteError as exc:
+        if staged_successor is not None:
+            defer_staged_replan_successor(
+                registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                settlement_identity=settlement_identity, todo_id=staged_successor["todo_id"],
+            )
         if exc.diagnostic_code != "request_error":
             raise
-        return _rejection_payload(exc)
+        extra = {"staged_replan_successor": {**staged_successor, "status": "deferred"}} if staged_successor is not None else {}
+        return None, _rejection_payload(exc, **extra)
 
 
 def _safe_validation_summary(prefix: str, detail: object = "") -> str:
