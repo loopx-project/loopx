@@ -1,7 +1,9 @@
 """Real heartbeat coverage for an unbound, automatically scheduled Vision wait."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import replace
+import io
 import json
 from math import ceil
 import os
@@ -24,6 +26,12 @@ TODO = "todo_scheduled_delivery"
 FUTURE = "resume_at:2099-01-01T00:00:00Z"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_module_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
 @pytest.fixture
 def isolated_effect(tmp_path: Path, monkeypatch):
     # Runtime-root alone does not isolate a managed Effect process.
@@ -31,7 +39,7 @@ def isolated_effect(tmp_path: Path, monkeypatch):
         monkeypatch.setenv(variable, str(tmp_path))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     yield
-    restart_effect_runtime()
+    restart_effect_runtime(wait_for_exit=True)
 
 
 def fixture(root: Path, resume: str = FUTURE, *, with_vision: bool = True) -> tuple[Path, Path, Path]:
@@ -78,14 +86,54 @@ def fixture(root: Path, resume: str = FUTURE, *, with_vision: bool = True) -> tu
     return registry, runtime, state
 
 
-def cli(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
-    result = subprocess.run(
-        [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
-         "--runtime-root", str(runtime), "--format", "json", *args],
-        cwd=REPO, env={**os.environ, "PYTHONPATH": str(REPO), "LOOPX_USAGE_PING": "0"},
-        capture_output=True, text=True, check=False, timeout=90,
-    )
-    return result.returncode, read_cli_policy_payload(result.stdout, returncode=result.returncode)
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def cli(
+    registry: Path, runtime: Path, *args: str, via_subprocess: bool = False
+) -> tuple[int, dict]:
+    argv = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args]
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.entrypoint", *argv],
+            cwd=REPO, env={**os.environ, "PYTHONPATH": str(REPO), "LOOPX_USAGE_PING": "0"},
+            capture_output=True, text=True, check=False, timeout=90,
+        )
+        return result.returncode, read_cli_policy_payload(result.stdout, returncode=result.returncode)
+    previous_ping = os.environ.get("LOOPX_USAGE_PING")
+    os.environ["LOOPX_USAGE_PING"] = "0"
+    try:
+        rc, stdout, _stderr = _invoke_loopx_entrypoint(argv, cwd=REPO)
+    finally:
+        if previous_ping is None:
+            os.environ.pop("LOOPX_USAGE_PING", None)
+        else:
+            os.environ["LOOPX_USAGE_PING"] = previous_ping
+    return rc, read_cli_policy_payload(stdout, returncode=rc)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -101,7 +149,7 @@ def test_future_vision_wait_is_quiet_without_binding_or_poll(tmp_path, isolated_
     original_state = state.read_bytes()
     args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL,
             "--agent-id", AGENT, "--turn-instance-id", "scheduled-before-due")
-    rc, first = cli(registry, runtime, *args)
+    rc, first = cli(registry, runtime, *args, via_subprocess=(provider == "sqlite"))
     assert rc == 0, json.dumps(first)
     assert first["decision"] == "agent_scope_wait"
     assert first["heartbeat_receipt"]["status"] == "committed"

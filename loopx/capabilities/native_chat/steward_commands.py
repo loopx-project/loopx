@@ -304,13 +304,21 @@ class ExternalStewardCommissionMixin:
         No provider owns Goal authority or a second scheduler. Confirmation is
         persisted before the canonical action service performs any write.
         """
+        from ...control_plane.effect_runtime import effect_runtime_request_scope
+
+        if self.actions is None:
+            return
+        path = self.root / f"{row['request_ref']}.json"
+        with effect_runtime_request_scope():
+            self._advance_steward_action_locked(path, row)
+
+    def _advance_steward_action_locked(self, path: Path, row: dict[str, Any]) -> None:
         from ...chat_actions import ProtectedActionGate, goal_workspace_ref
         from ...control_plane.effect_runtime import effect_runtime_result
         from . import external_conversations as _ext, steward_pr_merge
 
         if self.actions is None:
             return
-        path = self.root / f"{row['request_ref']}.json"
         with _ext.exclusive_file_lock(path, operation="advance_steward_action"):
             row = _ext._read_json(path)
             if row["status"] != "command_queued":

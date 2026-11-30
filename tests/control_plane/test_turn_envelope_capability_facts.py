@@ -1,9 +1,12 @@
 """One captured native decision must preserve its capability refusal facts."""
 from __future__ import annotations
 
+import contextlib
 from copy import deepcopy
+import io
 import json
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -12,7 +15,10 @@ import sys
 import pytest
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-from loopx.control_plane.effect_runtime import EffectRuntimeRemoteError
+from loopx.control_plane.effect_runtime import (
+    EffectRuntimeRemoteError,
+    restart_effect_runtime,
+)
 from loopx.control_plane.quota.turn_envelope import (
     assert_complete_turn_decision,
     bind_turn_decision_capture,
@@ -30,8 +36,61 @@ from tests.control_plane.canonical_authority_fixture import (
 from tests.control_plane.host_process_fixture import assert_host_task_context
 from tests.control_plane.reward_memory_host_fixture import enable_live_memory
 from tests.control_plane.test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, TODO_ID, _bind_selected_replan_guard, _run_cli, _write_fixture,
+    AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID, _bind_selected_replan_guard,
+    _run_cli as _orig_run_cli, _write_fixture,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_module_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path = REPO_ROOT,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        return _orig_run_cli(registry_path, runtime, *args, cwd=cwd, raw_guard=raw_guard)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    rc, stdout, _stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    return rc, json.loads(stdout)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -65,7 +124,8 @@ def test_real_captured_guard_preserves_required_and_missing_capabilities(
     code, envelope = _run_cli(registry, runtime, "quota", "should-run",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
         "--turn-instance-id", "turn-capability-facts", "--codex-app", *capabilities,
-        "--decision-output-dir", str(capture), cwd=project)
+        "--decision-output-dir", str(capture), cwd=project,
+        via_subprocess=(provider == "sqlite" and mode == "off" and network_available))
     assert code == (0 if network_available else 1), envelope
     full = json.loads((capture / "decision.json").read_text())
     assert envelope == full and full["schema_version"] == "loopx_turn_envelope_v1"
@@ -270,3 +330,125 @@ def test_captured_vision_contract_preserves_closeout_and_original_observation(
         assert prompt_path.read_text() == prompt
     assert saved.read_bytes() == original
     assert {p: p.read_bytes() for p in runtime.rglob("*") if p.is_file()} == before
+
+
+def test_handle_issue_fix_reviewer_command_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    from loopx.capabilities.issue_fix import reviewer_cli
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(
+        reviewer_cli,
+        "_load_goal_for_project",
+        lambda **kwargs: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or ({"id": GOAL_ID}, None)),
+    )
+    monkeypatch.setattr(
+        reviewer_cli,
+        "load_goal_reviewer_notification_sinks_input",
+        lambda **kwargs: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"sinks": []}),
+    )
+    args = argparse.Namespace(
+        issue_fix_command="reviewer-feedback-inbox",
+        goal_id=GOAL_ID,
+        project=None,
+    )
+    result = reviewer_cli.handle_issue_fix_reviewer_command(
+        args,
+        registry_path=None,
+        generated_at="2026-01-01T00:00:00Z",
+        delivery_observed_at="2026-01-01T00:00:00Z",
+    )
+    assert result is not None and result[0]["enabled"] is False
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_steward_action_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat.steward_commands import ExternalStewardCommissionMixin
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    req_path = tmp_path / "req-1.json"
+    row = {
+        "request_ref": "req-1",
+        "status": "command_queued",
+        "command": "cancel_commission",
+        "command_argument": {"argument": "prop-1"},
+        "binding_id": "binding-1",
+        "source": {},
+        "created_at": "2026-01-01T00:00:00Z",
+    }
+    req_path.write_text(json.dumps(row), encoding="utf-8")
+
+    class _FakeBindings:
+        def resolve(self, **kwargs):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"context": {"actor": "owner"}}
+
+    class _FakeActions:
+        def load(self, proposal_id: str):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"proposal_id": proposal_id, "action_kind": "todo.create"}
+
+        def cancel(self, proposal_id: str):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+
+    class _FakeSteward(ExternalStewardCommissionMixin):
+        def __init__(self, root: Path) -> None:
+            self.root = root
+            self.bindings = _FakeBindings()
+            self.actions = _FakeActions()
+            self.controller = SimpleNamespace()
+
+    monkeypatch.setattr(
+        effect_runtime,
+        "effect_runtime_result",
+        lambda op, payload: revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"ok": True},
+    )
+    _FakeSteward(tmp_path)._run_steward_action({"request_ref": "req-1"})
+    saved = json.loads(req_path.read_text(encoding="utf-8"))
+    assert saved["status"] == "command_completed"
+    assert len(revisions) == 4 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_dsh_operation_host_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.turn_driver import dsh_operation_host
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(
+        dsh_operation_host,
+        "assert_turn_host_request_version",
+        lambda req: revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()),
+    )
+
+    def _stop_after_authority(req, *, include_session_lineage=False):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        raise RuntimeError("spy-stop")
+
+    monkeypatch.setattr(dsh_operation_host, "extract_turn_authority", _stop_after_authority)
+    with pytest.raises(RuntimeError, match="spy-stop"):
+        dsh_operation_host._run_dsh_operation_host(
+            {},
+            runtime_root=tmp_path,
+            registry_path=tmp_path / "registry.json",
+            project=tmp_path,
+            dsh_home=tmp_path,
+            operation_module=tmp_path / "op.js",
+            provider="deepseek",
+            model="deepseek-chat",
+            reasoning_effort="low",
+            max_tokens=16,
+            owner=object(),  # type: ignore[arg-type]
+        )
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
