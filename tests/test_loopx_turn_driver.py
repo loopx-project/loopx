@@ -1892,9 +1892,11 @@ def _write_live_fixture(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeypatch, provider):
+    from loopx.rollout_event_log import rollout_event_log_path
+
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    _, _, source_registry = _write_live_fixture(tmp_path, provider=provider)
+    _, source_runtime, source_registry = _write_live_fixture(tmp_path, provider=provider)
     shared_runtime = tmp_path / "shared"
     shared_runtime.mkdir()
     shared_registry = shared_runtime / "registry.global.json"
@@ -1929,6 +1931,8 @@ def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeyp
     assert override_code == 0 and overridden["heartbeat_receipt"] is None
     assert not (shared_runtime / "goals" / goal_id).exists()
 
+    source_index = rollout_event_log_path(source_runtime, goal_id)
+    original_index = source_index.read_bytes() if source_index.exists() else None
     linked["goals"][0]["source_registry"] = str(tmp_path / "missing-registry.json")
     shared_registry.write_text(json.dumps(linked))
     missing_code, missing = run_json_cli_result(*guard, registry_path=shared_registry)
@@ -1937,11 +1941,11 @@ def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeyp
     assert missing_code == 1 and missing["schema_version"] == original["schema_version"]
     assert "source_registry" in missing["error"], missing
 
+    quota_command = [sys.executable, "-m", "loopx.cli", "--registry", str(shared_registry), "--format", "json", "quota"]
     for limit in (256, 384, 512):
         missing_binding = (*binding[:-1], f"linked-source-missing-{limit}")
         bounded = subprocess.run(
-            [sys.executable, "-m", "loopx.cli", "--registry", str(shared_registry), "--format", "json",
-             "quota", "should-run", *missing_binding, "--codex-app", "--context-delivery", "auto",
+            [*quota_command, "should-run", *missing_binding, "--codex-app", "--context-delivery", "auto",
              "--max-page-output-bytes", str(limit)],
             capture_output=True,
             timeout=45,
@@ -1953,6 +1957,20 @@ def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeyp
         assert "source_registry" in failure["reason"] or "no guard was run." in failure["reason"]
         source_code, absent = run_json_cli_result("quota", "receipt", *missing_binding, registry_path=source_registry)
         assert source_code == 0 and absent["heartbeat_receipt"] is None
+
+    spend_binding = (*binding[:-1], "linked-source-missing-spend")
+    spend = subprocess.run(
+        [*quota_command, "spend-slot", *spend_binding, "--execute", "--max-page-output-bytes", "256"],
+        capture_output=True,
+        timeout=45,
+    )
+    assert spend.returncode == 1 and 0 < len(spend.stdout) <= 256, spend.stderr
+    failed_spend = json.loads(spend.stdout)
+    assert failed_spend["ok"] is False and failed_spend["error_code"] == "QUOTA_VALIDATION_FAILED"
+    assert "source_registry" in failed_spend["reason"]
+    source_code, absent = run_json_cli_result("quota", "receipt", *spend_binding, registry_path=source_registry)
+    assert source_code == 0 and absent["heartbeat_receipt"] is None
+    assert (source_index.read_bytes() if source_index.exists() else None) == original_index
     assert not (shared_runtime / "goals" / goal_id).exists()
 
 

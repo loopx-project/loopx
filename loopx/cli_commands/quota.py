@@ -434,7 +434,8 @@ def handle_quota_command(
     if native_result is not None:
         return native_result
     is_guard = args.quota_command == "should-run"
-    limit = getattr(args, "max_page_output_bytes", None) if is_guard and args.format == "json" else None
+    budgeted = args.format == "json" and args.quota_command in {"should-run", "spend-slot"}
+    limit = getattr(args, "max_page_output_bytes", None) if budgeted else None
 
     def execute() -> int:
         try:
@@ -446,7 +447,8 @@ def handle_quota_command(
                 args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                 max_output_bytes=limit,
             )
-            print_payload(blocked, args.format, _quota_renderer(args, failure=True))
+            if blocked:
+                print_payload(blocked, args.format, _quota_renderer(args, failure=True))
             return 1
         if is_guard:
             with effect_runtime_request_scope():
@@ -469,7 +471,7 @@ def handle_quota_command(
             retained_action_selection_todo_id=retained_action_selection_todo_id,
         )
 
-    if limit is None:
+    if not is_guard or limit is None:
         return execute()
     from .quota_failure_report import run_with_quota_failure_reader
 
