@@ -286,6 +286,7 @@ def build_host_delivery_window(
     to this lane's automation. A lane with recent activity and no such tick is
     ``unknown``/``unverified_activity`` while keeping its activity time, so an
     operator still sees the last thing the host recorded.
+    Activity or evidence recorded after the evaluation time cannot prove freshness.
     """
 
     if tolerance < 1:
@@ -306,16 +307,21 @@ def build_host_delivery_window(
         )
     window_minutes = expectation.expected_interval_minutes * tolerance
     reference = now or datetime.now(timezone.utc)
-    age_seconds = max(0, int((reference - observed).total_seconds()))
-    inside_window = age_seconds <= window_minutes * 60
+    age_seconds = int((reference - observed).total_seconds()) if observed <= reference else None
     evidence = _parse_observation_time(delivered_at) if require_evidence else None
     evidenced = (
         evidence is not None
-        and max(0, int((reference - evidence).total_seconds())) <= window_minutes * 60
+        and evidence <= reference
+        and int((reference - evidence).total_seconds()) <= window_minutes * 60
     )
     state = HostDeliveryWindowState.STALE
     reason: HostDeliveryWindowUnknownReason | None = None
-    if inside_window:
+    if age_seconds is None:
+        state, reason = (
+            HostDeliveryWindowState.UNKNOWN,
+            HostDeliveryWindowUnknownReason.UNVERIFIED_ACTIVITY,
+        )
+    elif age_seconds <= window_minutes * 60:
         if require_evidence and not evidenced:
             # The thread moved, but nothing ties that movement to the installed
             # prompt; the activity time is kept for the operator.
@@ -330,7 +336,7 @@ def build_host_delivery_window(
         reason=reason,
         last_observed_at=activity.last_event_at,
         age_seconds=age_seconds,
-        age_hours=round(age_seconds / 3600, 2),
+        age_hours=round(age_seconds / 3600, 2) if age_seconds is not None else None,
         expected_interval_minutes=expectation.expected_interval_minutes,
         window_minutes=window_minutes,
         tolerance=tolerance,
