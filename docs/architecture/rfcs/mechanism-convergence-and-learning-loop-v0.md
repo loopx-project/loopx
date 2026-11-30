@@ -339,6 +339,21 @@ experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
 [Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
 
+**Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
+the same synthetic task and accepted incumbent on isolated SQLite. Each Host
+had a 180-second cap. The fixture varied only the remaining evaluator credits.
+With three credits, the Host kept the incumbent unchanged and used zero credits.
+With seven, the probe found four tail violations against a screening prediction
+of zero. The Host repaired the candidate after reading that result. Confirmation
+checked the exact repaired artifact, preserving tail values and improving the
+ordinary rows. The probe and confirmation used six credits.
+
+Both Turns passed all 12 independent checks in the original task postcondition
+and settled once. Replaying either Turn performed no new Host work, writeback,
+or spend. This fixed-order case qualifies the local behavior under changed
+constraints. Policy benefit requires matched budgets and complete costs.
+[LoopX source revision](https://github.com/loopx-project/loopx/tree/1af849a8a45aebe62fa447ae6f73accf21a4ed6c)
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
