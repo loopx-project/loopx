@@ -194,6 +194,42 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(tmp_path,
     if "remaining_read_command" in decision:
         read_capture(decision["remaining_read_command"])
 
+    # Simulate the native transport's platform in the real CLI subprocess.
+    # The File and SQLite backends retain their actual host environment.
+    cli_without_uid = """
+import os
+from loopx.entrypoint import main
+from loopx.control_plane.turn_driver import codex_context, native_context_profile
+
+class PlatformWithoutUid:
+    def __getattr__(self, name):
+        if name == "getuid":
+            raise AttributeError(name)
+        return getattr(os, name)
+
+platform = PlatformWithoutUid()
+codex_context.os = platform
+native_context_profile.os = platform
+raise SystemExit(main())
+"""
+
+    def ordinary_preview(*context_args):
+        command = shlex.join([sys.executable, "-c", cli_without_uid, "--registry", str(registry),
+            "--runtime-root", str(runtime), "--format", "json", "manager-inbox", "read",
+            "--attention-only", *args, "--turn-instance-id", TURN_ID, *context_args])
+        preview = read_generated(command)
+        item = next(row for row in preview["peer_returns"]["items"] if row["request_id"] == rid)
+        assert item["text"] == "The candidate passed."
+        assert "acknowledge_command" not in item
+
+    # A host can advertise a session and have a context directory without
+    # supporting the private native transport. Preview must still work.
+    ordinary_preview(*location_args)
+    ordinary_preview("--codex-context-dir", str(tmp_path / "missing native context"))
+    with monkeypatch.context() as no_session:
+        no_session.delenv("CODEX_THREAD_ID")
+        ordinary_preview(*location_args)
+
     inbox_read = next(row for row in opening["/interaction_contract/agent_channel/required_reads"]
         if row["kind"] == "operator_inbox")
     inbox_argv = shlex.split(inbox_read["command"])

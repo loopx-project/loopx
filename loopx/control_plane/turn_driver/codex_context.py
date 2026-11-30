@@ -27,7 +27,7 @@ from .decision_capture import (
 from .native_context_profile import (
     NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES, NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     NATIVE_CONTEXT_LARGE_OUTPUT_BYTES, NATIVE_CONTEXT_HISTORY_TOKENS, NATIVE_CONTEXT_OUTPUT_ENV,
-    native_context_page_budget,
+    native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
 from .codex_execution_preparation import compact_execution_preparation_request, native_preparation_workspace
@@ -294,7 +294,7 @@ def native_inbox_read_turn(
 ) -> str | None:
     """Resolve the live Codex App work Turn for an ordinary Inbox read."""
     session = os.environ.get("CODEX_THREAD_ID")
-    if not session or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off":
+    if not session or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off" or not private_capture_supported():
         return None
 
     from ...thread_agent_binding import resolve_registry_thread_agent_binding
