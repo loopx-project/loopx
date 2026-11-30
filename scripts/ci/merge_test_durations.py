@@ -92,13 +92,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     options = _build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     inputs = discover_durations(options.inputs_dir)
     if not inputs:
-        print(f"[merge-test-durations] no .test_durations under {options.inputs_dir}", file=sys.stderr)
-        return 1
-    maps = [load_durations(path) for path in inputs]
-    merged = merge_durations(maps)
+        # Optional collection: a run with no Python shards publishes nothing,
+        # which is a skip, not a failure. Malformed input still raises below,
+        # so the distinction survives.
+        print("[merge-test-durations] skipped: no shard subsets were produced", file=sys.stderr)
+        return 0
+    merged = merge_durations(load_durations(path) for path in inputs)
     if not merged:
-        print("[merge-test-durations] every input was empty", file=sys.stderr)
-        return 1
+        print("[merge-test-durations] skipped: every shard subset was empty", file=sys.stderr)
+        return 0
     write_durations(options.output, merged)
     print(
         f"[merge-test-durations] merged {len(inputs)} shard subsets into "

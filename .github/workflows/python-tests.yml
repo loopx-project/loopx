@@ -315,13 +315,8 @@ jobs:
           tests/control_plane_ts/local_authority_runtime.test.ts
           tests/control_plane_ts/sqlite_runtime_admission.test.ts
 
-      # `follow-imports=silent` keeps the declared contract set under `strict`
-      # while letting follow-up imports resolve types without reporting on
-      # modules this gate never claimed to qualify. Without it the same run
-      # reports thousands of `strict` findings in legacy modules pulled in by
-      # import traversal, so the gate never reports its own 17 files clean.
       - name: Type-check kernel contracts
-        run: python -m mypy --follow-imports=silent
+        run: python -m mypy
 
       # Preserve the kernel gate above, including its import traversal. This
       # additive boundary checks the adapters strictly and analyzes legacy
@@ -612,11 +607,44 @@ jobs:
           npm run typecheck:control-plane
           npm run test:control-plane
 
+  test-durations-snapshot:
+    # Materialize the split baseline exactly once, before the matrix exists.
+    # Six independent cache restores can disagree, and disagreeing weights
+    # partition the suite differently per shard: duplicated and dropped cases
+    # while every shard still exits 0. Publishing one artifact makes the input
+    # identical for all six, or absent for all six.
+    if: ${{ !cancelled() }}
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Restore the newest measured baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: .test_durations
+          key: python-test-durations-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            python-test-durations-${{ runner.os }}-
+      - name: Pin an empty baseline when no history exists
+        # pytest-split reads an empty map as equal weights, which is today's
+        # behaviour, so a first run splits byte-for-byte as it does now.
+        run: |
+          if [ ! -s .test_durations ]; then printf '{}\n' > .test_durations; fi
+      - name: Publish the snapshot every shard will use
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-durations-baseline
+          path: .test_durations
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
   test-shard:
     # The bundle admits only statically qualified candidates or explicit
     # diagnostics. Python can now overlap TS/browser qualification while its
     # six repository-wide slots still bound long-test concurrency.
-    needs: [changes, chat-bundle]
+    needs: [changes, chat-bundle, test-durations-snapshot]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success' &&
           needs.changes.outputs.python_tests == 'true' &&
@@ -684,13 +712,16 @@ jobs:
             sudo apparmor_parser -r /etc/apparmor.d/loopx-qualification-bwrap
           fi
           bwrap --unshare-all --ro-bind / / /bin/true
-      - name: Restore the Python test duration baseline
-        uses: actions/cache/restore@v4
+      - name: Take the shared duration snapshot
+        # One artifact, produced before the matrix started, so every shard
+        # splits from identical weights. A per-shard cache restore can diverge
+        # (a cache saved mid-run, or branch-scoped visibility), and divergent
+        # weights produce different partitions: some cases run twice, others
+        # never run, while every shard still exits 0.
+        uses: actions/download-artifact@v7
         with:
-          path: .test_durations
-          key: python-test-durations-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            python-test-durations-${{ runner.os }}-
+          name: python-durations-baseline
+          path: .
 
       - name: Run test shard
         # Split the whole collection, not a hand-maintained list of directories.
@@ -730,7 +761,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: python-durations-${{ matrix.shard }}
+          name: python-durations-shard-${{ matrix.shard }}
           path: .test_durations
           include-hidden-files: true
           if-no-files-found: warn
@@ -754,8 +785,13 @@ jobs:
 
   test-durations-merge:
     # Feed the next run's split with measured cost instead of equal weights.
+    # Same admission as the shards: with no Python run there is nothing to
+    # collect, and that has to be a skip rather than a failed merge — the
+    # current optional-collection semantics, not a new red check.
     # Writes are keyed by run id so a re-run never collides with a saved cache.
-    if: ${{ !cancelled() }}
+    if: >-
+      ${{ always() && needs.changes.outputs.python_tests == 'true' &&
+          !cancelled() }}
     needs: [changes, test-shard]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -764,7 +800,7 @@ jobs:
       - name: Collect every shard duration subset
         uses: actions/download-artifact@v7
         with:
-          pattern: python-durations-*
+          pattern: python-durations-shard-*
           path: durations
       - name: Merge the subsets into one baseline
         run: >-
