@@ -719,6 +719,9 @@ jobs:
         # weights produce different partitions: some cases run twice, others
         # never run, while every shard still exits 0.
         uses: actions/download-artifact@v7
+        # A missing snapshot must degrade every shard to the same equal-weight
+        # split, not stop the shards that failed to fetch it.
+        continue-on-error: true
         with:
           name: python-durations-baseline
           path: .
@@ -744,7 +747,7 @@ jobs:
           --ci-diagnostics-file ci-shard-diagnostics.json
           --splits 6 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
-          --durations-path .test_durations --store-durations
+          --durations-path .test_durations --ci-durations-out .test_durations.shard
           --durations=25 --durations-min=1
           --junitxml=junit.xml
           --cov="$PWD/loopx"
@@ -762,7 +765,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: python-durations-shard-${{ matrix.shard }}
-          path: .test_durations
+          path: .test_durations.shard
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
@@ -802,10 +805,19 @@ jobs:
         with:
           pattern: python-durations-shard-*
           path: durations
-      - name: Merge the subsets into one baseline
+      - name: Collect the estimate this run split from
+        uses: actions/download-artifact@v7
+        with:
+          name: python-durations-baseline
+          path: baseline
+      - name: Replace the estimate with this run's measurements
+        # Fresh measurements win entry by entry, so a stale weight cannot outlive
+        # the run that measured it. Cases this run never reached keep the estimate
+        # instead of dropping out of the split.
         run: >-
           python scripts/ci/merge_test_durations.py
           --inputs-dir durations
+          --previous baseline/.test_durations
           --output .test_durations
       - name: Save the merged baseline for later runs
         uses: actions/cache/save@v4
