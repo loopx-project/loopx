@@ -27,7 +27,7 @@ AGY_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabili
         host_id="agy",
         integration_tier="orchestrated_app",
         adapter_module="loopx.hosts.agy",
-        supported_capabilities=(),
+        supported_capabilities=("session_identity_binding",),
         hook_events=("Stop",),
         requires_utf8_stdio=True,
         native_goal_primitive=True,
@@ -37,6 +37,25 @@ AGY_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabili
             "schedule wake tools, Stop EOF recovery hook, and "
             "ANTIGRAVITY_CONVERSATION_ID binding."
         ),
+    )
+)
+
+ANTIGRAVITY_APP_HOST_CAPABILITIES: HostHarnessCapabilities = (
+    _register_builtin_host_capabilities(
+        HostHarnessCapabilities(
+            host_id="antigravity-app",
+            integration_tier="orchestrated_app",
+            adapter_module="loopx.hosts.agy",
+            supported_capabilities=("session_identity_binding",),
+            hook_events=("Stop",),
+            requires_utf8_stdio=True,
+            native_goal_primitive=True,
+            native_scheduler_primitive=True,
+            description=(
+                "Antigravity App with native Goal and heartbeat scheduling, Stop "
+                "recovery, and Antigravity conversation identity binding."
+            ),
+        )
     )
 )
 

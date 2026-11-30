@@ -73,15 +73,14 @@ DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabili
         host_id="dsh",
         integration_tier="in_tree_codesigned",
         adapter_module="loopx.hosts.dsh",
-        supported_capabilities=(),
+        supported_capabilities=("session_identity_binding",),
         hook_events=(),
         requires_utf8_stdio=True,
         native_goal_primitive=False,
         native_scheduler_primitive=False,
         description=(
-            "DeepSeek Harness in-tree Turn adapter with typed failure mapping and "
-            "per-request max_tokens output limit only (no native input/context budget "
-            "management)."
+            "DeepSeek Harness in-tree Turn adapter with lineage-bound local sessions, "
+            "typed failure mapping, and a per-request max_tokens output limit."
         ),
     )
 )

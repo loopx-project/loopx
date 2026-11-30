@@ -10,8 +10,14 @@ import threading
 from typing import Literal, TypeGuard
 
 HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION: Literal[
+    "loopx_host_harness_capabilities_v1"
+] = "loopx_host_harness_capabilities_v1"
+_LEGACY_HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION: Literal[
     "loopx_host_harness_capabilities_v0"
 ] = "loopx_host_harness_capabilities_v0"
+HostHarnessCapabilitiesSchemaVersion = Literal[
+    "loopx_host_harness_capabilities_v0", "loopx_host_harness_capabilities_v1"
+]
 
 HostIntegrationTier = Literal[
     "boundary_cli",
@@ -28,6 +34,13 @@ HostHarnessCapabilityFlag = Literal[
     "verifier_hook",
     "native_context_budget",
     "managed_thread_resume",
+    "local_file_pointer_read",
+    "session_identity_binding",
+    "delta_captured_file",
+    "delta_lifecycle_hook",
+    "subagent_branch_fold",
+    "in_tree_span_fold",
+    "trajectory_size_observation",
 ]
 
 HOST_INTEGRATION_TIER_VALUES: tuple[HostIntegrationTier, ...] = (
@@ -36,7 +49,7 @@ HOST_INTEGRATION_TIER_VALUES: tuple[HostIntegrationTier, ...] = (
     "in_tree_codesigned",
 )
 
-HOST_HARNESS_CAPABILITY_FLAG_VALUES: tuple[HostHarnessCapabilityFlag, ...] = (
+_LEGACY_HOST_HARNESS_CAPABILITY_FLAGS: tuple[HostHarnessCapabilityFlag, ...] = (
     "session_fork",
     "epoch_reset",
     "fold_and_prefetch",
@@ -45,6 +58,16 @@ HOST_HARNESS_CAPABILITY_FLAG_VALUES: tuple[HostHarnessCapabilityFlag, ...] = (
     "verifier_hook",
     "native_context_budget",
     "managed_thread_resume",
+)
+HOST_HARNESS_CAPABILITY_FLAG_VALUES: tuple[HostHarnessCapabilityFlag, ...] = (
+    *_LEGACY_HOST_HARNESS_CAPABILITY_FLAGS,
+    "local_file_pointer_read",
+    "session_identity_binding",
+    "delta_captured_file",
+    "delta_lifecycle_hook",
+    "subagent_branch_fold",
+    "in_tree_span_fold",
+    "trajectory_size_observation",
 )
 
 _HOST_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
@@ -73,7 +96,7 @@ _FLAG_ORDER: dict[HostHarnessCapabilityFlag, int] = {
     flag: index for index, flag in enumerate(HOST_HARNESS_CAPABILITY_FLAG_VALUES)
 }
 _HOOK_CAPABILITY_FLAGS: frozenset[HostHarnessCapabilityFlag] = frozenset(
-    {"compact_hook", "verifier_hook"}
+    {"compact_hook", "verifier_hook", "delta_lifecycle_hook"}
 )
 
 _DESCRIPTOR_KEYS: frozenset[str] = frozenset(
@@ -93,12 +116,24 @@ _DESCRIPTOR_KEYS: frozenset[str] = frozenset(
 
 BUILTIN_HOST_ADAPTER_MODULES: Mapping[str, str] = {
     "agy": "loopx.hosts.agy",
+    "antigravity-app": "loopx.hosts.agy",
     "claude": "loopx.claude_goal_mode",
     "codex-app": "loopx.hosts.codex_capabilities",
     "codex-app-server": "loopx.hosts.codex_capabilities",
     "codex-cli": "loopx.hosts.codex_capabilities",
     "codex-cli-hooks": "loopx.hosts.codex_capabilities",
     "dsh": "loopx.hosts.dsh.turn_host_adapter",
+    "trae-app": "loopx.hosts.trae_capabilities",
+}
+# Only existing scheduler and Turn identities normalize to built-in descriptors.
+_RUNTIME_HOST_ALIASES: Mapping[str, str] = {
+    "antigravity_app": "antigravity-app",
+    "claude-code": "claude",
+    "claude_code": "claude",
+    "codex_app": "codex-app",
+    "codex_app_server": "codex-app-server",
+    "codex_cli": "codex-cli",
+    "trae_app": "trae-app",
 }
 _BUILTIN_DESCRIPTORS_LOCK = threading.Lock()
 _BUILTIN_DESCRIPTORS: dict[str, HostHarnessCapabilities] = {}
@@ -234,7 +269,7 @@ def _validate_descriptor_fields(
     native_scheduler_primitive: object,
     description: object,
 ) -> tuple[
-    Literal["loopx_host_harness_capabilities_v0"],
+    HostHarnessCapabilitiesSchemaVersion,
     str,
     HostIntegrationTier,
     str,
@@ -245,17 +280,26 @@ def _validate_descriptor_fields(
     bool,
     str,
 ]:
-    if (
-        not isinstance(schema_version, str)
-        or schema_version != HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
+    if not isinstance(schema_version, str) or schema_version not in (
+        HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION,
+        _LEGACY_HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION,
     ):
         raise ValueError(
             f"unsupported host harness capabilities schema_version: {schema_version!r}"
         )
+    version = (
+        HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
+        if schema_version == HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
+        else _LEGACY_HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
+    )
     validated_host_id = _validate_host_id(host_id)
     validated_tier = validate_host_integration_tier(integration_tier)
     validated_module = _validate_adapter_module(adapter_module)
     validated_flags = _validate_capability_flags(supported_capabilities)
+    if version == _LEGACY_HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION and any(
+        flag not in _LEGACY_HOST_HARNESS_CAPABILITY_FLAGS for flag in validated_flags
+    ):
+        raise ValueError("v1 host harness capability flags require a v1 descriptor")
     validated_hooks = _validate_hook_events(hook_events)
     validated_utf8 = _require_bool(requires_utf8_stdio, "requires_utf8_stdio")
     validated_goal = _require_bool(native_goal_primitive, "native_goal_primitive")
@@ -266,11 +310,11 @@ def _validate_descriptor_fields(
 
     if any(flag in _HOOK_CAPABILITY_FLAGS for flag in validated_flags) and not validated_hooks:
         raise ValueError(
-            "compact_hook and verifier_hook capabilities require non-empty hook_events"
+            "host harness hook capabilities require non-empty hook_events"
         )
 
     return (
-        HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION,
+        version,
         validated_host_id,
         validated_tier,
         validated_module,
@@ -296,7 +340,7 @@ class HostHarnessCapabilities:
     native_goal_primitive: bool = False
     native_scheduler_primitive: bool = False
     description: str = ""
-    schema_version: Literal["loopx_host_harness_capabilities_v0"] = (
+    schema_version: HostHarnessCapabilitiesSchemaVersion = (
         HOST_HARNESS_CAPABILITIES_SCHEMA_VERSION
     )
 
@@ -620,7 +664,9 @@ def get_host_capabilities(
     registry: HostCapabilitiesRegistry | None = None,
 ) -> HostHarnessCapabilities | None:
     target = DEFAULT_HOST_CAPABILITIES_REGISTRY if registry is None else registry
-    return target.get(host_id)
+    descriptor = target.get(host_id)
+    alias = _RUNTIME_HOST_ALIASES.get(host_id)
+    return target.get(alias) if descriptor is None and alias is not None else descriptor
 
 
 def host_supports_capability(
@@ -629,8 +675,9 @@ def host_supports_capability(
     *,
     registry: HostCapabilitiesRegistry | None = None,
 ) -> bool:
-    target = DEFAULT_HOST_CAPABILITIES_REGISTRY if registry is None else registry
-    return target.supports(host_id, capability)
+    flag = validate_host_harness_capability_flag(capability)
+    descriptor = get_host_capabilities(host_id, registry=registry)
+    return descriptor is not None and flag in descriptor.supported_capabilities
 
 
 def list_host_capabilities(
