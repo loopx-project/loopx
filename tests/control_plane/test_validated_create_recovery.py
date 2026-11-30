@@ -35,7 +35,24 @@ from loopx.todos import add_goal_todo, update_goal_todo
 REPO = Path(__file__).resolve().parents[2]
 
 
-def _invoke_loopx_cli(arguments: list[str], *, expected_exit: int = 0) -> dict[str, Any]:
+def _invoke_loopx_cli(
+    arguments: list[str],
+    *,
+    expected_exit: int = 0,
+    via_subprocess: bool = False,
+) -> dict[str, Any]:
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *arguments],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == expected_exit, result.stdout + result.stderr
+        return json.loads(result.stdout)
+
     stdout, stderr = io.StringIO(), io.StringIO()
     previous_cwd = Path.cwd()
     os.chdir(REPO)
@@ -267,7 +284,7 @@ def test_revision_lost_response_still_projects_exact_new_declaration(promoted, m
     command = error.value.payload["recovery_command"]
     assert command[0] == "loopx"
     committed = read(runtime)
-    receipt = _invoke_loopx_cli(list(command[1:]))
+    receipt = _invoke_loopx_cli(list(command[1:]), via_subprocess=True)
     assert receipt["status"] == "found" and receipt["operation_id"] == "revise-after-loss"
     assert read(runtime) == committed
     project(registry, runtime)
@@ -346,7 +363,7 @@ add_goal_todo(registry_path=Path(sys.argv[1]), goal_id="goal-a", role="agent",
         "todo", "add", "--goal-id", "goal-a", "--role", "agent", "--text", "Survive process exit",
         "--claimed-by", "agent-a", "--operation-id", "process-exit-create",
         "--validation-command-json", '["python3", "-c", "pass"]',
-    ])
+    ], via_subprocess=True)
     assert result["status"] == "replayed"
     assert result["todo_id"] == before["todos"][0]["todo_id"]
     assert read(runtime) == before

@@ -1,14 +1,15 @@
 """Execute rejected claim repairs without weakening the real authority owner."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,24 @@ REPO = Path(__file__).resolve().parents[2]
 GOAL, TODO = "claim-arguments", "todo_claim_arguments"
 
 
-def _invoke_loopx_cli_raw(arguments: list[str], *, expected_exit: int = 0) -> str:
+def _invoke_loopx_cli_raw(
+    arguments: list[str],
+    *,
+    expected_exit: int = 0,
+    via_subprocess: bool = False,
+) -> str:
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *arguments],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        assert result.returncode == expected_exit, result.stdout + result.stderr
+        return result.stdout
+
     stdout, stderr = io.StringIO(), io.StringIO()
     previous_cwd = Path.cwd()
     os.chdir(REPO)
@@ -49,8 +67,17 @@ def _invoke_loopx_cli_raw(arguments: list[str], *, expected_exit: int = 0) -> st
     return out
 
 
-def _invoke_loopx_cli(arguments: list[str], *, expected_exit: int = 0) -> dict[str, Any]:
-    return json.loads(_invoke_loopx_cli_raw(arguments, expected_exit=expected_exit))
+def _invoke_loopx_cli(
+    arguments: list[str],
+    *,
+    expected_exit: int = 0,
+    via_subprocess: bool = False,
+) -> dict[str, Any]:
+    return json.loads(
+        _invoke_loopx_cli_raw(
+            arguments, expected_exit=expected_exit, via_subprocess=via_subprocess
+        )
+    )
 
 
 def _teardown_sqlite_runtime() -> None:
@@ -94,8 +121,10 @@ def claim_cli(tmp_path, monkeypatch, request):
         "--task-lease-expected-version", "0",
     ]
 
-    def run(arguments, expected_exit=0):
-        return _invoke_loopx_cli(list(arguments), expected_exit=expected_exit)
+    def run(arguments, expected_exit=0, *, via_subprocess=False):
+        return _invoke_loopx_cli(
+            list(arguments), expected_exit=expected_exit, via_subprocess=via_subprocess
+        )
 
     def snapshot():
         readback = run([*prefix, "todo", "list", "--goal-id", GOAL])
@@ -324,7 +353,12 @@ def test_managed_claim_supersede_preserves_fences_and_replays_once(claim_cli):
 
 @pytest.fixture
 def selected_runtime(claim_cli, tmp_path, monkeypatch):
-    _, _, _, _, _, _, project, _ = claim_cli
+    provider, _, _, _, _, _, project, _ = claim_cli
+    runtime_tmp = tmp_path / "selected-runtime-tmp"
+    runtime_tmp.mkdir()
+    for variable in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(variable, str(runtime_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(runtime_tmp))
     program = "candidate's cli"
     binaries = tmp_path / "candidate bin"
     binaries.mkdir()
@@ -344,7 +378,11 @@ def selected_runtime(claim_cli, tmp_path, monkeypatch):
         assert not marker.exists()
         return json.loads(result.stdout)
 
-    return program, execute
+    try:
+        yield program, execute
+    finally:
+        if provider == "file":
+            _teardown_sqlite_runtime()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable alias and PATH fixture")
@@ -509,7 +547,7 @@ def test_terminal_refusal_recovers_through_ordinary_claim(claim_cli):
     assert "--cli-bin" not in recovery["claim"]["cli_args"]
     assert "task-lease" not in rendered and "handoff_mode:" not in rendered
     prepared = run([*recovery["claim"]["cli_args"],
-        "--claim-operation-id", "after-terminal-refusal"])
+        "--claim-operation-id", "after-terminal-refusal"], via_subprocess=True)
     assert prepared["ok"] and prepared["execution_managed"]
     retry = [*recovery["retry"]["cli_args"], "--claim-operation-id", prepared["claim_operation_id"]]
     assert run(retry)["ok"]
