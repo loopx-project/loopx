@@ -9,6 +9,7 @@ class ReportReviewsRequestMixin:
     def _report_reviews(self, todo_id=None):
         query = parse_qs(urlparse(self.path).query)
         goal_id = query.get("goal_id", [""])[0]
+        search = query.get("query", [""])[0]
         try:
             root = self._goal_result_scope(goal_id)
             if root is None:
@@ -17,9 +18,9 @@ class ReportReviewsRequestMixin:
                 result = read_report_review(registry_path=self.server.registry_path,
                     runtime_root=root, goal_id=goal_id, todo_id=todo_id)
             else:
-                result = self.server.completed_todo_pages.page(scope=("report_reviews", goal_id),
+                result = self.server.completed_todo_pages.page(scope=("report_reviews", goal_id, search),
                     cursor=query.get("cursor", [""])[0], load=lambda: report_review_inventory(
-                        registry_path=self.server.registry_path, runtime_root=root, goal_id=goal_id))
+                        registry_path=self.server.registry_path, runtime_root=root, goal_id=goal_id, query=search))
             self._send_json(result)
         except CanonicalAuthorityRequired as exc:
             if todo_id:
