@@ -113,8 +113,12 @@ def start_or_observe(args: argparse.Namespace, registry_path: Path, *, registry_
         # observer disconnect. No pipe backpressure can block the installation.
         with (folder / "worker.log").open("wb") as log:
             os.chmod(folder / "worker.log", 0o600)
+            # The two creation flags exist only on Windows; the POSIX analyzer types
+            # them out of `subprocess`, so resolve them the same way the other
+            # platform-specific callers in this package do.
             options = {"start_new_session": True} if os.name != "nt" else {
-                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP")
+                | getattr(subprocess, "DETACHED_PROCESS")}
             # Keep relative source/state routes in the caller's cwd, but import
             # the installation that admitted this update. Plain -m can load a
             # different LoopX checkout from cwd before the installed package.

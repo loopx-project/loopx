@@ -562,6 +562,7 @@ def test_cli_rollback_previous_with_temp_home() -> None:
         loopx_bin = home / ".local" / "bin" / "loopx"
         loopx_bin.parent.mkdir(parents=True, exist_ok=True)
         loopx_bin.symlink_to(current_release / "scripts" / "loopx")
+        # Rollback also discovers the project registry in its working directory.
         result = subprocess.run(
             [
                 sys.executable,
@@ -573,9 +574,13 @@ def test_cli_rollback_previous_with_temp_home() -> None:
                 "--rollback",
                 "previous",
             ],
-            cwd=REPO_ROOT,
-            env={"HOME": str(home), "PATH": f"{home / '.local' / 'bin'}:{os.environ.get('PATH', '')}",
-                 "LOOPX_USAGE_PING": "0"},
+            cwd=home,
+            env={
+                "HOME": str(home),
+                "PATH": f"{home / '.local' / 'bin'}:{os.environ.get('PATH', '')}",
+                "PYTHONPATH": str(REPO_ROOT),
+                "LOOPX_USAGE_PING": "0",
+            },
             text=True,
             capture_output=True,
         )

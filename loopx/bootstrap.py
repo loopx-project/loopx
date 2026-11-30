@@ -776,6 +776,10 @@ def render_bootstrap_markdown(payload: dict[str, Any]) -> str:
     ]
     if error := payload.get("error"):
         lines.extend(["", "## Error", str(error)])
+        if diagnostic_code := payload.get("diagnostic_code"):
+            lines.append(f"- diagnostic_code: `{diagnostic_code}`")
+        if recommended_action := payload.get("recommended_action"):
+            lines.append(f"- {recommended_action}")
     lines.extend(["", "## Actions"])
     for action in payload.get("actions") or []:
         lines.append(f"- `{action.get('path')}`: {action.get('action')} ({action.get('goal', '')})")

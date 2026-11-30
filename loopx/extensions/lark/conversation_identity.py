@@ -24,7 +24,10 @@ def identity_ref(*values: str) -> str:
 class LarkOwnerIdentityUnavailable(ValueError):
     """A verified App lacks the separately verified private-chat owner."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, provider_ref: str = "", bot_app_id: str = "", bot_display_name: str = "") -> None:
+        self.provider_ref = provider_ref
+        self.bot_app_id = bot_app_id
+        self.bot_display_name = bot_display_name
         super().__init__("The Lark App is verified, but its owner login is unavailable. Sign in to the same App with the original owner, then retry.")
 
 
@@ -47,15 +50,20 @@ def observe_lark_conversation_identity(*, profile: str, runner: CommandRunner,
     if not isinstance(bot, Mapping) or not (bot.get("available") is True and bot.get("verified") is True):
         raise ValueError("the selected App identity could not be verified")
     provider_ref = identity_ref(app_id)
+    bot_display_name = str(bot.get("appName") or "")
     # A locally configured group grant belongs to this verified App. Its
     # principal never identifies a human or supplies private-owner authority.
     if audience == "group":
         operator_ref = identity_ref(provider_ref, "group")
     elif not isinstance(owner, Mapping):
-        raise LarkOwnerIdentityUnavailable()
+        raise LarkOwnerIdentityUnavailable(
+            provider_ref=provider_ref, bot_app_id=app_id, bot_display_name=bot_display_name,
+        )
     else:
         if not (owner.get("available") is True and owner.get("verified") is True):
-            raise LarkOwnerIdentityUnavailable()
+            raise LarkOwnerIdentityUnavailable(
+                provider_ref=provider_ref, bot_app_id=app_id, bot_display_name=bot_display_name,
+            )
         owner_id = str(owner.get("openId") or "")
         if not OPEN_ID_PATTERN.fullmatch(owner_id):
             raise ValueError("the selected App has no verified owner identity")

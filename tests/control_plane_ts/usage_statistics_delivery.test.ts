@@ -38,6 +38,24 @@ test("first completed command sends today; startup and settings invent no counts
   assert.equal((await inspect(path, ctx)).aggregate_preview, null);
 });
 
+test("BYOC suppresses all usage sends and observations without changing device consent", async t => {
+  const { path, ctx, generation } = await fixture(t);
+  const before = await readFile(path, "utf8");
+  const post: Post = async () => assert.fail("BYOC attempted to send usage statistics");
+  for (const mode of ["1", "invalid"]) {
+    const guarded = { ...ctx, env: { ...ctx.env, LOOPX_BYOC_ZERO_EGRESS: mode } };
+    await observe(path, guarded, generation, row, post);
+    const status = await inspect(path, guarded);
+    assert.equal(status.consent, "enabled");
+    assert.equal(status.sending, false);
+    assert.equal(status.blocked_by, "byoc_zero_egress");
+    assert.equal(status.automatic_notice_required, false);
+    assert.equal(await readFile(path, "utf8"), before);
+  }
+  const ordinary = { ...ctx, env: { ...ctx.env, LOOPX_BYOC_ZERO_EGRESS: "0" } };
+  assert.equal((await inspect(path, ordinary)).sending, true);
+});
+
 test("midnight and high call volume cannot bypass 15-minute spacing; each batch is a delta", async t => {
   const { path, ctx, generation, batches, post, at } = await fixture(t);
   await observe(path, ctx, generation, row, post);

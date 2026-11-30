@@ -240,6 +240,56 @@ def _run(python, arguments, cwd, *, environment=None, expected=0):
     return result
 
 
+@pytest.fixture
+def without_node(case_mktemp):
+    directory = case_mktemp("no-node")
+    empty_path = directory / "bin"
+    empty_path.mkdir()
+    # A separate runtime locator also excludes a previously started daemon.
+    return {
+        "PATH": str(empty_path),
+        "TMPDIR": str(directory),
+        "TEMP": str(directory),
+        "TMP": str(directory),
+        "LOOPX_REGISTRY": "",
+    }
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_installed_core_reads_empty_status_without_node(core_python, tmp_path, without_node, configured):
+    registry = tmp_path / "registry.json"
+    prefix = ["--runtime-root", str(tmp_path / "runtime")]
+    if configured:
+        registry.write_text('{"schema_version": 1, "goals": []}', encoding="utf-8")
+        prefix += ["--registry", str(registry)]
+    arguments = [*prefix, "status", "--format", "json"]
+
+    payload = json.loads(_run(core_python, arguments, tmp_path, environment=without_node).stdout)
+    assert payload["ok"] is True
+    assert payload["goal_count"] == 0
+    assert payload["diagnostic_code"] == "node_unavailable"
+    assert "projection_envelope" not in payload
+    assert not (tmp_path / ".loopx").exists()
+
+    if configured:
+        full = json.loads(_run(
+            core_python, [*arguments, "--write-projection-cache"], tmp_path,
+            environment=without_node, expected=1,
+        ).stdout)
+        assert full["diagnostic_code"] == "node_unavailable"
+        assert "projection_cache" not in full
+
+
+def test_installed_core_connect_reports_missing_node_before_writes(core_python, tmp_path, without_node):
+    registry = tmp_path / ".loopx" / "registry.json"
+    result = _run(core_python, [
+        "--registry", str(registry), "--runtime-root", str(tmp_path / "runtime"), "--format", "json",
+        "connect", "--project", str(tmp_path), "--goal-id", GOAL, "--no-global-sync",
+    ], tmp_path, environment=without_node, expected=1)
+    assert json.loads(result.stdout)["diagnostic_code"] == "node_unavailable"
+    assert not registry.exists()
+
+
 def _resume_without_adapter(arguments, turn_key, *, needs_validator):
     omit = {"--host-adapter-command-json", "--host-adapter-request-schema"}
     if not needs_validator:
@@ -650,6 +700,27 @@ assert result['readback_verified']
         "--validation-command-json", json.dumps([core_python, "-I", "-c", VALIDATOR_SOURCE]),
         "--no-global-sync", "--execute"]
     return workspace, runtime, registry, arguments
+
+
+def test_installed_core_registered_status_and_quota_report_missing_node(
+    core_python, tmp_path, monkeypatch, without_node,
+):
+    workspace, runtime, registry, _ = _prepare_task(
+        tmp_path, monkeypatch, core_python, provider="sqlite", claim=False,
+    )
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    status = json.loads(_run(
+        core_python, [*prefix, "status"], workspace, environment=without_node, expected=1,
+    ).stdout)
+    assert status["diagnostic_code"] == "node_unavailable"
+    assert "projection_envelope" not in status
+
+    quota = json.loads(_run(
+        core_python, [*prefix, "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT],
+        workspace, environment=without_node, expected=1,
+    ).stdout)
+    assert quota["should_run"] is False
+    assert quota["diagnostic_code"] == "node_unavailable"
 
 
 def _spends(runtime):
