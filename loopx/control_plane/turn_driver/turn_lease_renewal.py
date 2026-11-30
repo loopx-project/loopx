@@ -60,8 +60,12 @@ class TurnTaskLeaseMaintainer:
         self.check_interval_seconds = max(0.0, float(check_interval_seconds))
         self._monotonic_clock = monotonic_clock or time.monotonic
         self._utc_now = utc_now or (lambda: datetime.now(timezone.utc))
-        self._last_check_at: float | None = None
+        self._next_check_at: float | None = None
         self._lock = threading.Lock()
+
+    def _schedule_next_check(self, delay_seconds: float, now_mono: float) -> None:
+        capped = min(self.check_interval_seconds, max(0.1, delay_seconds))
+        self._next_check_at = now_mono + capped
 
     def maintain(self, *, force: bool = False) -> bool:
         """Inspect the active lease and renew same-generation within its final third."""
@@ -70,11 +74,11 @@ class TurnTaskLeaseMaintainer:
             now_mono = self._monotonic_clock()
             if (
                 not force
-                and self._last_check_at is not None
-                and (now_mono - self._last_check_at) < self.check_interval_seconds
+                and self._next_check_at is not None
+                and now_mono < self._next_check_at
             ):
                 return False
-            self._last_check_at = now_mono
+            self._schedule_next_check(1.0, now_mono)
             current_key = self.lease_proof.get("idempotency_key")
             expected_version = self.lease_proof.get("expected_version")
             if not isinstance(current_key, str) or not current_key or not _is_valid_positive_int(expected_version):
@@ -104,7 +108,15 @@ class TurnTaskLeaseMaintainer:
             if not _is_valid_positive_int(acquire_ttl) or expires_at is None:
                 return False
             remaining_seconds = (expires_at - self._utc_now()).total_seconds()
-            if remaining_seconds > (acquire_ttl / 3.0):
+            threshold_seconds = acquire_ttl / 3.0
+            if remaining_seconds > threshold_seconds:
+                self._schedule_next_check(
+                    min(
+                        max(0.1, remaining_seconds - threshold_seconds + 0.05),
+                        max(0.1, remaining_seconds * 0.5),
+                    ),
+                    now_mono,
+                )
                 return False
             lease_version = lease.get("version")
             renew_version = lease_version if _is_valid_positive_int(lease_version) else expected_version
@@ -120,15 +132,25 @@ class TurnTaskLeaseMaintainer:
                     expected_version=renew_version,
                 )
             except (TaskLeaseError, LocalCoordinationAuthorityRejection, EffectRuntimeRemoteError, EffectRuntimeStartupError, OSError, ValueError):
+                self._schedule_next_check(min(1.0, max(0.1, remaining_seconds) / 3.0), now_mono)
                 return False
             if renewed.get("ok") is not True:
+                self._schedule_next_check(min(1.0, max(0.1, remaining_seconds) / 3.0), now_mono)
                 return False
             updated_lease = renewed.get("lease")
             if not isinstance(updated_lease, Mapping):
+                self._schedule_next_check(min(1.0, max(0.1, remaining_seconds) / 3.0), now_mono)
                 return False
             new_version = updated_lease.get("version")
             if not _is_valid_positive_int(new_version):
+                self._schedule_next_check(min(1.0, max(0.1, remaining_seconds) / 3.0), now_mono)
                 return False
+            renewed_ttl = updated_lease.get("acquire_ttl_seconds")
+            effective_ttl = float(renewed_ttl if _is_valid_positive_int(renewed_ttl) else acquire_ttl)
+            self._schedule_next_check(
+                min(effective_ttl * (2.0 / 3.0) + 0.05, effective_ttl * 0.5),
+                now_mono,
+            )
             self.lease_proof["expected_version"] = new_version
             if self.on_renewed is not None:
                 self.on_renewed(new_version)

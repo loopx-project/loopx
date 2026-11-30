@@ -215,6 +215,80 @@ def test_turn_task_lease_maintainer_unit_behavior(tmp_path, monkeypatch):
     assert len(renew_calls) == 1
 
 
+def test_turn_task_lease_maintainer_dynamic_scheduling_for_short_ttl(tmp_path, monkeypatch):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite", handoff_mode="hard_lease")
+    todo_id = add_goal_todo(
+        registry_path=registry,
+        goal_id="loopx-turn-fixture",
+        text="Short TTL scheduling test",
+        role="agent",
+        task_class="advancement_task",
+        action_kind="delivery_step",
+        claimed_by="codex-fixture",
+        agent_id="codex-fixture",
+    )["todo_id"]
+    base_time = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    clock_state = {"mono": 0.0, "utc": base_time, "expires": base_time + timedelta(seconds=12)}
+    renew_calls: list[dict[str, Any]] = []
+    should_fail = [False]
+
+    def fake_inspect(**_kwargs):
+        return {
+            "ok": True,
+            "active": True,
+            "lease": {
+                "owner": "codex-fixture",
+                "idempotency_key": "lease-short-12",
+                "lease_epoch": 1,
+                "version": 1,
+                "acquire_ttl_seconds": 12,
+                "expires_at": clock_state["expires"].isoformat(),
+            },
+        }
+
+    def fake_renew(**kwargs):
+        renew_calls.append(kwargs)
+        if should_fail[0]:
+            return {"ok": False}
+        clock_state["expires"] = clock_state["utc"] + timedelta(seconds=12)
+        return {"ok": True, "lease": {"version": 2, "acquire_ttl_seconds": 12}}
+
+    monkeypatch.setattr(turn_lease_renewal, "inspect_task_lease", fake_inspect)
+    monkeypatch.setattr(turn_lease_renewal, "renew_task_lease", fake_renew)
+
+    maintainer = TurnTaskLeaseMaintainer(
+        registry_path=registry, runtime_root=runtime, goal_id="loopx-turn-fixture", todo_id=todo_id,
+        agent_id="codex-fixture", initial_lease_epoch=1,
+        lease_proof={"idempotency_key": "lease-short-12", "expected_version": 1},
+        monotonic_clock=lambda: clock_state["mono"], utc_now=lambda: clock_state["utc"],
+    )
+    # At t=0, remaining=12 > 4: scheduled dynamically (~5.75s, NOT 30s).
+    assert maintainer.maintain(force=True) is False
+    assert maintainer._next_check_at == pytest.approx(6.0, abs=0.2)
+
+    # Advance to t=6.0s (remaining=6.0 > 4.0): inspect and schedule into final-third window (~2.05s).
+    clock_state["mono"] = 6.0
+    clock_state["utc"] = base_time + timedelta(seconds=6.0)
+    assert maintainer.maintain() is False
+    assert maintainer._next_check_at == pytest.approx(8.05, abs=0.05)
+
+    # Advance to t=8.1s (remaining=3.9 <= 4.0): simulate transient failure -> retry soon (<= 1.0s).
+    should_fail[0] = True
+    clock_state["mono"] = 8.1
+    clock_state["utc"] = base_time + timedelta(seconds=8.1)
+    assert maintainer.maintain() is False
+    assert maintainer._next_check_at <= 9.1
+
+    # Advance to t=9.2s: renewal succeeds and schedules ~6s out.
+    should_fail[0] = False
+    clock_state["mono"] = 9.2
+    clock_state["utc"] = base_time + timedelta(seconds=9.2)
+    assert maintainer.maintain() is True
+    assert maintainer.lease_proof["expected_version"] == 2
+    assert maintainer._next_check_at == pytest.approx(15.2, abs=0.1)
+
+
 @pytest.mark.parametrize("result_kind", ["validated_progress", "validated_completion"])
 def test_codex_cli_turn_automatically_renews_short_ttl_hard_lease(tmp_path, monkeypatch, capsys, result_kind):
     monkeypatch.setattr(turn_lease_renewal, "DEFAULT_LEASE_CHECK_INTERVAL_SECONDS", 0.2)
@@ -232,3 +306,31 @@ def test_codex_cli_turn_automatically_renews_short_ttl_hard_lease(tmp_path, monk
         assert code == 0 and inspected["active"] is True, inspected
         assert inspected["lease"]["version"] >= 2, inspected
         assert inspected["lease"]["lease_epoch"] == 1, inspected
+
+
+def test_codex_cli_turn_renews_short_12s_lease_with_default_check_interval(tmp_path, monkeypatch, capsys):
+    # Real default DEFAULT_LEASE_CHECK_INTERVAL_SECONDS (30.0s) without override:
+    # 12s TTL lease + 14s host process must renew at <= 4s remaining and commit cleanly.
+    _, runtime, registry, todo_id, _, argv = _setup_leased_fixture(
+        tmp_path, monkeypatch, result_kind="validated_progress", ttl_seconds=12, sleep_seconds=14.0,
+    )
+    exit_code = cli_main(["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *argv])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 0, payload
+    assert payload["ok"] is True, payload
+    assert payload["status"] == "committed", payload
+    code, inspected = _cli(registry, runtime, "task-lease", "inspect", "--goal-id", "loopx-turn-fixture", "--todo-id", todo_id)
+    assert code == 0 and inspected["active"] is True, inspected
+    assert inspected["lease"]["version"] == 2, inspected
+    assert inspected["lease"]["lease_epoch"] == 1, inspected
+
+
+def test_codex_cli_turn_rejects_expired_lease_when_maintainer_disabled(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(turn_lease_renewal.TurnTaskLeaseMaintainer, "maintain", lambda self, *, force=False: False)
+    _, runtime, registry, todo_id, _, argv = _setup_leased_fixture(
+        tmp_path, monkeypatch, result_kind="validated_progress", ttl_seconds=2, sleep_seconds=2.5,
+    )
+    exit_code = cli_main(["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *argv])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code != 0 and payload["ok"] is False, payload
+    assert payload.get("error_code") == "refresh_task_lease_unavailable", payload
