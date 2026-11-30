@@ -274,14 +274,47 @@ execution and validation took about 510 and 651 seconds respectively, with about
 26 seconds of shared setup. Planning also used more uncached input and output
 tokens. Billing and shared human effort remain unmeasured.
 
+The original Host events show about 143 more native seconds for the planning
+arm across the six pairs. About 51 seconds accumulated before the first
+visible check, 22 from that check to the first visible pass, and 70 after it.
+All 12 runs wrote forecasts before that check. Five method descriptions exceeded the collector's
+290-character limit, which the shared task had omitted. The frozen forecast
+analysis retains those five exclusions.
+
 With the same frozen policy, the two held-out pairs scored 26/26 and 46/48 in
 both arms. All four Turns committed through their visible task validator. The
-second task failed the separate held-out acceptance in both arms. This readback
-uses the repeat after machine sleep interrupted the first run. Three of its
+second task failed the separate held-out acceptance in both arms. The evaluator
+supplies `successor-ready` evidence. Both original artifacts looked for
+`successor_ready` and returned wait on the same two successor transitions. The
+visible example exercised only resuming the original Turn. With the event name
+corrected, the planning artifact passed all 48 checks. The current-method
+artifact also required a `successor` field on the evidence row. The task
+supplies that identity in the request. With both corrections, the current-method
+artifact passed all 48 in a separate diagnostic replay. The registered analysis
+uses the original 46/48 scores. This readback uses the repeat after machine
+sleep interrupted the first run. Three of its
 four prior forecasts were usable. One forecast gave 90% probability to an
 all-pass result that did not occur. The two completed outcomes with recorded
 duration forecasts took 159–234 seconds less than predicted. These observations
 leave calibration stability, transfer improvement and policy benefit open.
+[Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
+
+For the next local comparison, keep the current method as the control. Declare
+the forecast limits and exact input vocabulary in the shared task. Freeze a
+visible check that can distinguish feasible actions and retain separate
+held-out checks. Reserve terminal validation first. Compare methods when fresh
+evidence could change which route fits the remaining budget or can reach
+acceptance. Where the task reaches replan, capture the prediction, decisive
+evidence and cost bound through the existing Stride `next_probe`.
+
+A separately frozen local feasibility pair used one native Codex Turn per arm
+with a 180-second limit. The current method ran first in the fixed order.
+Both arms passed all 26 independent checks and settled the original Turn.
+Execution and independent validation took 86.927 and 92.409 seconds, with
+6.341 seconds of shared setup. The selective method used 13,366 fewer uncached
+input tokens, 14,720 more cached input tokens, and 378 more output tokens.
+This fixed-order pair documents local feasibility. Complete cost and cross-task
+benefit remain open.
 
 ## 10. Success criteria
 
