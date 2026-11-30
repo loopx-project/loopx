@@ -291,11 +291,12 @@ def read_todo_stride_meta_goal(
         source /= hashlib.sha256(agent_id.encode()).hexdigest()
     if not source.exists():
         return None
-    return project_todo_stride_meta_goal(
+    projection = project_todo_stride_meta_goal(
         goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, goal_ref=goal_ref,
         runs=load_index_snapshot(index_path, include_artifact_status=False).records,
         history_newest_first=False, runtime_root=runtime_root, include_evidence=include_evidence,
-    )["current"]
+    )
+    return cast(dict[str, Any] | None, projection["current"])
 
 
 def require_todo_stride_meta_goal_admission(
