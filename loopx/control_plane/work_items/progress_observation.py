@@ -391,6 +391,7 @@ def build_replan_context(
     newest_first_runs: Iterable[PayloadView], source_status: PayloadView | None = None,
     explore_context: PayloadView | None = None, goal_acceptance_contract: PayloadView | None = None,
     todo_items: Iterable[PayloadView] | None = None,
+    preferred_todo_id: str | None = None,
 ) -> Payload:
     from .replan_context_codec import project_replan_context
 
@@ -400,7 +401,7 @@ def build_replan_context(
         goal_id=goal_id, agent_id=resolved_agent, runs=newest_first_runs,
         obligation=obligation, source_status=source_status,
         goal_acceptance_contract=goal_acceptance_contract, history_newest_first=True,
-        explore_context=explore_context, todo_items=todo_items,
+        explore_context=explore_context, todo_items=todo_items, preferred_todo_id=preferred_todo_id,
     ))
 
 
