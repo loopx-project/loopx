@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 import os
+import sys
 from pathlib import Path
 
 from ..hosts.pi.installation import inspect_pi_installations, render_pi_installation_markdown
@@ -182,9 +183,11 @@ def handle_slash_commands_command(
         return None
     if args.inspect:
         if args.surface != ["pi"]:
-            raise ValueError("--inspect requires exactly --surface pi")
+            print("--inspect requires exactly --surface pi", file=sys.stderr)
+            return 2
         if args.dry_run or args.with_goal_bridge:
-            raise ValueError("--inspect cannot be combined with --dry-run or --with-goal-bridge")
+            print("--inspect cannot be combined with --dry-run or --with-goal-bridge", file=sys.stderr)
+            return 2
         payload = inspect_pi_installations(pi_project=args.pi_project)
         print_payload(payload, output_format(args), render_pi_installation_markdown)
         return 0 if payload["ok"] else 1
