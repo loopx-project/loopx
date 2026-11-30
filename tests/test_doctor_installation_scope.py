@@ -591,6 +591,53 @@ def test_inspect_builtin_capability_distribution_handles_corrupt_direct_url_meta
     )
 
 
+@pytest.mark.parametrize(
+    ("core_version", "record_kind", "pins_core", "expected"),
+    [
+        pytest.param("2.4.1", "metadata", True, "loopx-core", id="matching-meta"),
+        pytest.param("2.4.0", "metadata", True, "loopx", id="different-release"),
+        pytest.param("2.4.1", "runtime", True, "loopx", id="monolith-with-shared-files"),
+        pytest.param("2.4.1", "missing", True, "loopx", id="missing-record"),
+        pytest.param("2.4.1", "metadata", False, "loopx", id="no-exact-core-dependency"),
+        pytest.param(None, "metadata", True, "loopx", id="missing-core"),
+    ],
+)
+def test_runtime_distribution_only_defers_for_matching_meta(
+    tmp_path: Path, core_version: str | None, record_kind: str, pins_core: bool, expected: str,
+) -> None:
+    from importlib.metadata import PackageNotFoundError
+
+    from loopx.python_install_owner import installed_loopx_distribution
+
+    metadata = tmp_path / "loopx-2.4.1.dist-info"
+    metadata.mkdir()
+    requirement = "Requires-Dist: loopx-core==2.4.1\n" if pins_core else ""
+    (metadata / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: loopx\nVersion: 2.4.1\n{requirement}", encoding="utf-8",
+    )
+    if record_kind != "missing":
+        records = [f"{metadata.name}/{name},,\n" for name in ("METADATA", "WHEEL", "RECORD")]
+        if record_kind == "runtime":
+            records.append("loopx/__init__.py,,\n")
+        (metadata / "RECORD").write_text("".join(records), encoding="utf-8")
+
+    distributions = {"loopx": PathDistribution(metadata)}
+    if core_version is not None:
+        core_metadata = tmp_path / f"loopx_core-{core_version}.dist-info"
+        core_metadata.mkdir()
+        (core_metadata / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: loopx-core\nVersion: {core_version}\n", encoding="utf-8",
+        )
+        distributions["loopx-core"] = PathDistribution(core_metadata)
+
+    def lookup(name: str) -> PathDistribution:
+        if name not in distributions:
+            raise PackageNotFoundError(name)
+        return distributions[name]
+
+    assert installed_loopx_distribution(lookup).name == expected
+
+
 def test_read_editable_direct_url_rejects_null_dir_info_and_unreadable_file_on_path_distribution(
     tmp_path: Path,
 ) -> None:
