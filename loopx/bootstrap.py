@@ -82,6 +82,14 @@ def read_json_if_exists(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _same_directory(path: str, project: Path) -> bool:
+    candidate = Path(path)
+    try:
+        return candidate.is_absolute() and candidate.samefile(project)
+    except (OSError, ValueError):
+        return False
+
+
 def resolve_project_path(project: Path, path: Path | None) -> Path | None:
     if path is None:
         return None
@@ -330,8 +338,16 @@ def bootstrap_project(
     project = project.expanduser().resolve()
     goal_id = validate_goal_id_path_segment(goal_id or default_goal_id(project))
     registry_path = registry_path.expanduser()
-    if not registry_path.is_absolute():
-        registry_path = project / registry_path
+    project_registry = None if registry_path.is_absolute() else registry_path
+    if project_registry is not None:
+        registry_path = project / project_registry
+    registered_repo = (find_registry_goal(read_json_if_exists(registry_path), goal_id) or {}).get("repo")
+    if isinstance(registered_repo, str) and _same_directory(registered_repo, project):
+        # A Goal registered under another spelling of this directory keeps it;
+        # its canonical creation binding records that spelling.
+        project = Path(registered_repo)
+        if project_registry is not None:
+            registry_path = project / project_registry
     explicit_state_file = state_file is not None
     state_file = state_file or registered_goal_state_file(
         project, goal_id, read_json_if_exists(registry_path)
