@@ -1,4 +1,4 @@
-"""Prepare split LoopX Core, Workspace, Research, and built-in capability distributions.
+"""Prepare split LoopX Core, Workspace, capability, and meta distributions.
 
 Build the returned directory with a PEP 517 frontend. No runtime code is copied
 back into the repository and the ordinary distribution remains unchanged.
@@ -16,6 +16,7 @@ from runpy import run_path
 REPOSITORY = Path(__file__).resolve().parents[2]
 # These are distribution exclusions, not an authority or activation policy.
 EXCLUDED_TREES = ("loopx/web/", "loopx/canary/")
+META_SOURCE_PACKAGE = "loopx-meta"
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 WORKSPACE_MODULES = {
     "loopx/chat.py",
@@ -25,6 +26,10 @@ WORKSPACE_MODULES = {
     "loopx/capabilities/native_chat/steward_monitor.py",
     "loopx/capabilities/native_chat/steward_reports.py",
     "loopx/capabilities/native_chat/steward_turn.py",
+    "loopx/capabilities/native_chat/steward_turn_common.py",
+    "loopx/capabilities/native_chat/steward_turn_context.py",
+    "loopx/capabilities/native_chat/steward_turn_execution.py",
+    "loopx/capabilities/native_chat/steward_turn_recovery.py",
     "loopx/dashboard_launcher.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
@@ -205,7 +210,9 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
     for name in ("LICENSE", "LICENSE-MIT", "NOTICE"):
         shutil.copyfile(repository / name, output / name)
     manifest = "recursive-include loopx *.py *.ts *.json *.mjs *.js *.md *.toml\n"
-    if distribution == WORKSPACE_DISTRIBUTION:
+    if distribution == META_SOURCE_PACKAGE:
+        manifest = "include VERSION requires-release.txt\n"
+    elif distribution == WORKSPACE_DISTRIBUTION:
         manifest += "graft loopx/web/chat\n"
     (output / "MANIFEST.in").write_text(manifest, encoding="utf-8")
     return output
@@ -258,12 +265,31 @@ def prepare_research_source(output: Path, *, repository: Path = REPOSITORY) -> P
     return prepare_capability_source(output, RESEARCH_DISTRIBUTION, repository=repository)
 
 
+def prepare_meta_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
+    repository = repository.resolve()
+    version = run_path(str(repository / "loopx/__init__.py"))["__version__"]
+    output = _stage_source(output, repository, META_SOURCE_PACKAGE, [])
+    companions = ("loopx-core", WORKSPACE_DISTRIBUTION, *sorted(CAPABILITY_ENTRY_MODULES))
+    (output / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    (output / "requires-release.txt").write_text(
+        "".join(f"{distribution}=={version}\n" for distribution in companions),
+        encoding="utf-8",
+    )
+    return output
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--distribution", choices=["loopx-core", WORKSPACE_DISTRIBUTION, *CAPABILITY_ENTRY_MODULES], default="loopx-core")
+    parser.add_argument(
+        "--distribution",
+        choices=["loopx", "loopx-core", WORKSPACE_DISTRIBUTION, *CAPABILITY_ENTRY_MODULES],
+        default="loopx-core",
+    )
     args = parser.parse_args()
-    if args.distribution == "loopx-core":
+    if args.distribution == "loopx":
+        output = prepare_meta_source(args.output)
+    elif args.distribution == "loopx-core":
         output = prepare_core_source(args.output)
     elif args.distribution == WORKSPACE_DISTRIBUTION:
         output = prepare_workspace_source(args.output)

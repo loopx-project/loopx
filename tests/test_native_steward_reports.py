@@ -1926,7 +1926,9 @@ def test_missed_report_keeps_failed_turn_and_returns_only_the_latest_window(
     assert done["loopx_request"]["todo_id"] != original["loopx_request"]["todo_id"]
     assert done["loopx_request"]["report_window_id"] == latest["window_id"]
     assert "report_quota_recovery" not in done["loopx_request"]
-    assert json.loads((cadence.parent / "superseded-cadence" / (old["window_id"] + ".json")).read_text()) == previous
+    active = json.loads(cadence.read_text())
+    predecessor = cadence.parent / "superseded-cadence" / f"{active['supersedes']}.json"
+    assert json.loads(predecessor.read_text()) == previous
     assert [path.read_bytes() for path in old_artifacts] == original_bytes
     assert failure_proof.read_bytes() == retained_bytes
     assert reports.delivery_current(owner, old) is False
@@ -2329,9 +2331,10 @@ def test_empty_items_readback_recovers_on_same_turn_unless_explicitly_contradict
         assert reports.current_window(ctx["owner"])[1]["window_id"] == old["window_id"]
 
 
-def test_consecutive_missed_windows_keep_the_first_unreported_deadline(tmp_path):
+@pytest.mark.parametrize("previous_archive_uses_window_id", [False, True])
+def test_consecutive_missed_windows_keep_the_first_unreported_deadline(tmp_path, previous_archive_uses_window_id):
     from datetime import timezone
-    from loopx.capabilities.periodic_report.cadence_journal import admit_cadence_window, missed_cadence_bounds
+    from loopx.capabilities.periodic_report.cadence_journal import admit_cadence_window, cadence_journal_path, missed_cadence_bounds
 
     schedule = {"schema_version": "periodic_report_schedule_v0", "schedule_id": "daily-report",
         "timezone": "Asia/Shanghai", "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "start_date": "2001-01-01"}
@@ -2346,10 +2349,26 @@ def test_consecutive_missed_windows_keep_the_first_unreported_deadline(tmp_path)
     first = admit(1)
     attempt_directory(tmp_path, first).mkdir(parents=True)
     middle = admit(3)
+    journal = cadence_journal_path(tmp_path, "example")
+    archives = journal.parent / "superseded-cadence"
+    if previous_archive_uses_window_id:
+        # The old writer named the predecessor file after its window.
+        active = json.loads(journal.read_text())
+        (archives / f"{active['supersedes']}.json").rename(archives / f"{first['window_id']}.json")
+        active["supersedes"] = first["window_id"]
+        journal.write_text(json.dumps(active))
     attempt_directory(tmp_path, middle).mkdir(parents=True)
     latest = admit(5)
     assert missed_cadence_bounds(runtime_root=tmp_path, window=latest) == {
         "first_due_at": "2026-01-01T01:00:00Z", "last_due_at": "2026-01-04T01:00:00Z"}
+
+    active = json.loads(journal.read_text())
+    predecessor = archives / f"{active['supersedes']}.json"
+    archived = json.loads(predecessor.read_text())
+    archived["admitted_at"] = "2026-01-03T03:01:00Z"
+    predecessor.write_text(json.dumps(archived))
+    with pytest.raises(ValueError, match="archive identity does not match"):
+        missed_cadence_bounds(runtime_root=tmp_path, window=latest)
 
 
 def test_distinct_due_daily_windows_keep_normal_native_replan_and_quota_rules(steward, tmp_path, monkeypatch):
@@ -2539,6 +2558,7 @@ def test_original_report_resumes_remaining_native_spend_after_generation_done_wi
     todo = next(row for row in StewardMonitor(runtime).todos(actor)
         if row["todo_id"] == original["loopx_request"]["todo_id"])
     assert todo["status"] == "done" and todo["completion_turn_key"] == original["loopx_request"]["turn_instance_id"]
+    from loopx.control_plane.turn_driver import journal_store
     from loopx.control_plane.turn_driver.journal_store import find_loopx_turn_key_by_settlement_identity
     original_key = find_loopx_turn_key_by_settlement_identity(reports.root, goal_id=actor["goal_id"],
         agent_id=actor["agent_id"], todo_id=todo["todo_id"], turn_instance_id=original["loopx_request"]["turn_instance_id"])
@@ -2553,6 +2573,27 @@ def test_original_report_resumes_remaining_native_spend_after_generation_done_wi
     runtime._steward_monitor_next_check.clear()
     assert not pump_steward_monitors(runtime)  # Resume native effects, never a new Chat/model Turn.
     assert capture.read_bytes() == calls and bot.writes == writes
+    if fault in {"spend_rejected", "spend_response_lost"}:
+        path = journal_store.turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=original_key)
+        read_journal = journal_store.load_turn_journal
+        with monkeypatch.context() as unreadable:
+            unreadable.setattr(journal_store, "load_turn_journal",
+                lambda source: None if source == path else read_journal(source))
+            assert transport.steward_reports.reconcile() == 0
+        from loopx.capabilities.native_chat.steward_turn_common import has_committed_steward_result
+        from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+        from loopx.control_plane.turn_driver import turn_journal_runtime
+
+        def journal_read_timed_out(*_args, **_kwargs):
+            raise EffectRuntimeResponseAmbiguous("turn_journal.inspect", timeout=0.1)
+
+        saved = store.load_turn(sid, original["turn_id"])
+        assert has_committed_steward_result(store, saved, runtime_root=reports.root, include_response=True)
+        with monkeypatch.context() as unavailable:
+            unavailable.setattr(turn_journal_runtime, "interpret_turn_journal_projection", journal_read_timed_out)
+            assert not has_committed_steward_result(store, saved, runtime_root=reports.root, include_response=True)
+            assert transport.steward_reports.reconcile() == 0
+        assert bot.writes == writes and capture.read_bytes() == calls
     assert transport.steward_reports.reconcile() == 1, json.dumps([{k: v for k, v in row["payload"].items()
         if k in {"status", "reason", "error", "error_code", "recovery", "receipt", "result_kind", "completed_phases"}}
         for row in store.events_after(sid, original["turn_id"], None) if row["kind"] == "native_loopx.result"])

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import { mkdtemp, open, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { linkSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
+import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   acquireFileMutationLock,
   appendJsonLine,
@@ -116,6 +118,102 @@ test("synchronous JSONL append starts a new row after an unterminated tail", asy
     '{"interrupted":\n{"goal_id":"goal-a"}\n',
   );
 });
+
+function linkOrSkip(t: TestContext, existing: string, path: string): void {
+  try {
+    linkSync(existing, path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EXDEV" || code === "ENOSYS") {
+      t.skip(`hard links are unavailable on this platform (${code})`);
+    }
+    throw error;
+  }
+}
+
+async function symlinkOrSkip(t: TestContext, target: string, path: string): Promise<void> {
+  try {
+    await symlink(target, path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS") {
+      t.skip(`symbolic links are unavailable on this platform (${code})`);
+    }
+    throw error;
+  }
+}
+
+function assertExclusiveAppendRejected(error: unknown, reason: RegExp): void {
+  assert.ok(error instanceof EffectRuntimeRequestError);
+  assert.equal(error.code, "jsonl_append_not_exclusive");
+  assert.match(error.message, reason);
+}
+
+for (const scenario of [
+  {
+    name: "JSONL append",
+    append: (path: string, payload: {goal_id: string}) => appendJsonLine(path, payload),
+  },
+  {
+    name: "synchronous JSONL append",
+    append: async (path: string, payload: {goal_id: string}) => {
+      appendJsonLineSync(path, payload);
+    },
+  },
+]) {
+  test(`${scenario.name} refuses a hard-linked target`, async t => {
+    const root = await workspace(t);
+    const outside = join(root, "outside.jsonl");
+    const target = join(root, "runs", "index.jsonl");
+    const sentinel = "SENTINEL-OUTSIDE\n";
+    await mkdir(join(root, "runs"), { recursive: true });
+    await writeFile(outside, sentinel, "utf8");
+    linkOrSkip(t, outside, target);
+    await assert.rejects(
+      () => scenario.append(target, {goal_id: "goal-a"}),
+      (error: unknown) => {
+        assertExclusiveAppendRejected(error, /hard link/);
+        return true;
+      },
+    );
+    assert.equal(await readFile(outside, "utf8"), sentinel);
+    assert.equal((await lstat(target)).nlink, 2);
+  });
+
+  test(`${scenario.name} refuses a symlink target`, async t => {
+    const root = await workspace(t);
+    const outside = join(root, "outside.jsonl");
+    const target = join(root, "runs", "index.jsonl");
+    const sentinel = "SENTINEL-OUTSIDE\n";
+    await mkdir(join(root, "runs"), { recursive: true });
+    await writeFile(outside, sentinel, "utf8");
+    await symlinkOrSkip(t, outside, target);
+    await assert.rejects(
+      () => scenario.append(target, {goal_id: "goal-a"}),
+      (error: unknown) => {
+        assertExclusiveAppendRejected(error, /symbolic link/);
+        return true;
+      },
+    );
+    assert.equal(await readFile(outside, "utf8"), sentinel);
+    assert.equal((await lstat(target)).isSymbolicLink(), true);
+  });
+
+  test(`${scenario.name} creates an exclusive file and appends another row`, async t => {
+    const root = await workspace(t);
+    const path = join(root, "runs", "index.jsonl");
+    await scenario.append(path, {goal_id: "goal-a"});
+    await scenario.append(path, {goal_id: "goal-b"});
+    assert.equal(
+      await readFile(path, "utf8"),
+      '{"goal_id":"goal-a"}\n{"goal_id":"goal-b"}\n',
+    );
+    const created = await lstat(path);
+    assert.equal(created.isSymbolicLink(), false);
+    assert.equal(created.isFile(), true);
+    assert.equal(created.nlink, 1);
+  });
+}
 
 test("zero-wait acquisition retries a reclaimed dead owner but preserves a live owner", async t => {
   const root = await workspace(t), target = join(root, "state");

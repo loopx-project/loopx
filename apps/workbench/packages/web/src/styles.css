@@ -5030,39 +5030,6 @@ input.picker-search {
 
 /* ---------- Handover ---------- */
 
-.handover {
-  width: min(620px, 100%);
-}
-
-.handover-successor {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 8px;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.handover-successor fieldset {
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.handover-cwd {
-  margin: 0 0 14px;
-  color: var(--muted);
-  font-family: var(--mono);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.handover .dialog-actions {
-  flex-wrap: wrap;
-}
-
 .handover-summary {
   max-height: min(420px, 48dvh);
   overflow: auto;
@@ -7064,11 +7031,6 @@ div.file-card:hover { background: var(--surface); }
   .dialog-actions > button {
     flex: 1;
     min-height: 44px;
-  }
-
-  .handover .dialog-actions > .primary {
-    flex: 1 0 100%;
-    white-space: nowrap;
   }
 
   .tool-btn,
@@ -10493,30 +10455,9 @@ div.file-card:hover { background: var(--surface); }
 .handover-member-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--muted); }
 .handover-member.active .handover-member-name { color: var(--text); }
 .handover-member-role { flex: none; font-size: 11px; color: var(--faint); }
-/* The chain's sessions on one line through their dots, newest on top. */
-.handover-chain .handover-member { position: relative; }
-.handover-chain .handover-member::before { content: ''; position: absolute; left: 13px; top: 0; bottom: 0; width: 1px; background: var(--border-strong); }
-.handover-chain .handover-member:first-child::before { top: 50%; }
-.handover-chain .handover-member:last-child::before { bottom: 50%; }
-.handover-chain .handover-member .dot { position: relative; }
-/* A chain's row: the agent now on it in front, the one it came from behind, cut away where they overlap. */
-.agent-stack { position: relative; flex: none; width: 19px; height: 18px; color: var(--muted); }
-.agent-stack > svg { position: absolute; }
-.agent-stack > svg:first-child { right: 0; bottom: 0; -webkit-mask: radial-gradient(circle at -2px -1px, transparent 7px, var(--text) 7.6px); mask: radial-gradient(circle at -2px -1px, transparent 7px, var(--text) 7.6px); }
-.agent-stack > svg:last-child { left: 0; top: 0; }
-.compact .agent-stack { width: 21px; height: 21px; }
-.compact .agent-stack > svg:first-child { -webkit-mask: radial-gradient(circle at -2px -2px, transparent 8px, var(--text) 8.6px); mask: radial-gradient(circle at -2px -2px, transparent 8px, var(--text) 8.6px); }
 .team-member-text { flex: 1; }
 .team-note { color: var(--positive); }
 .handover-member-time { flex: none; margin-left: auto; padding-left: 6px; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.handover-chain { width: min(420px, calc(100vw - 32px)); }
-.handover-chain .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.handover-chain .dialog-head .dialog-title { margin: 0; }
-.handover-chain-body { display: flex; flex-direction: column; gap: 2px; max-height: min(480px, 65dvh); overflow-y: auto; }
-.handover-entry { display: flex; flex-direction: column; gap: 5px; width: 100%; text-align: left; padding: 12px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text); cursor: pointer; }
-.handover-entry:hover, .handover-entry.current { background: var(--hover); }
-.handover-entry small { color: var(--muted); overflow-wrap: anywhere; }
-.handover-missing { padding: 12px; color: var(--muted); font-size: 12px; }
 @media (max-width: 700px) {
   .handover-toggle { min-height: 32px; font-size: 13px; }
   .handover-member { min-height: 38px; }
@@ -12835,30 +12776,9 @@ button.trace-step-head:hover { background: var(--hover); }
   .voice-orb-trigger > svg { transform: none !important; }
 }
 
-/* Handover segments keep their own history clients inside one continuous document. */
-.merged-history { max-width: var(--content-w); margin: 0 auto; }
-.history-segment + .history-segment { margin-top: 16px; }
 .handover-divider { border: 0; background: none; font-family: inherit; text-align: left; cursor: pointer; width: 100%; }
 .handover-divider:hover { color: var(--text); }
 .handover-divider[aria-expanded="true"] svg:last-child { transform: rotate(90deg); }
-/* The segment boundary reads like the fork mark, a quiet word between two hairlines; under it what the
-   successor was given, folded like the plan in the conversation: one line, the whole text hung under a hairline. */
-.handover-card { margin: 2px 0 6px; }
-.handover-card-head { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 0; border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; text-align: left; cursor: pointer; transition: color 0.12s; }
-.handover-card-head.placeholder { cursor: default; }
-@media (hover: hover) { .handover-card-head:hover { color: var(--text); } }
-.handover-card-head > svg { flex: none; margin-left: auto; }
-.handover-card-kind { flex: none; font-variant-numeric: tabular-nums; }
-.handover-card-preview { min-width: 0; flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); }
-.handover-card-body { max-height: min(420px, 55dvh); overflow: auto; margin: 4px 0 6px 6px; padding: 2px 0 2px 13px; border-left: 1px solid var(--border); color: var(--muted); font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
-.handover-card-body .markdown { font-size: 13px; line-height: 1.65; }
-.handover-card-empty { padding: 2px 0 6px; color: var(--faint); font-size: 12.5px; text-align: center; }
-.chain-later { min-height: 28px; padding: 6px 0; color: var(--muted); font-size: 12px; text-align: center; }
-.chain-beginning { color: var(--muted); font-size: 12px; text-align: center; padding: 8px 0; }
-.handover-readonly { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 2px 16px; width: fit-content; max-width: calc(100% - 32px); margin: 0 auto 8px; padding: 6px 16px; color: var(--muted); font-size: 12px; text-align: center; }
-.handover-readonly.glass-control { --glass-bg: color-mix(in srgb, var(--surface) 88%, transparent); --glass-filter: blur(12px) saturate(180%); border-radius: var(--radius-lg); }
-.handover-readonly-actions { display: flex; align-items: center; justify-content: center; gap: 14px; flex-shrink: 0; }
-.handover-mode { border-bottom: 1px solid var(--border); margin-bottom: 4px; }
 
 /* Handover details expand per instance; the default view remains a compact list. */
 .auto-settings { width: min(720px, calc(100vw - 32px)); }
@@ -12911,8 +12831,6 @@ button.trace-step-head:hover { background: var(--hover); }
 .auto-member-mark { display: inline-flex; vertical-align: middle; }
 
 .auto-add .agent-btn.has-mark > span { display: inline; }
-
-.handover-successor .agent-btn.has-mark > span { display: inline; }
 
 /* ---------- Onboarding & discovery dialog ---------- */
 

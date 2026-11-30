@@ -8,8 +8,72 @@ from loopx.control_plane.turn_driver.host_candidate import extract_turn_authorit
 from loopx.control_plane.quota.turn_envelope import prepare_context_delivery, restore_context_delivery, turn_plan_host_source, quota_action_signature_document, build_turn_envelope
 
 from tests.control_plane.test_quota_settlement_cli import (
-    AGENT_ID, GOAL_ID, _run_cli, _write_fixture,
+    AGENT_ID, GOAL_ID, _run_cli as _orig_run_cli, _write_fixture,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_effect_runtime_for_module():
+    from loopx.control_plane.effect_runtime import restart_effect_runtime
+
+    restart_effect_runtime(wait_for_exit=True)
+    try:
+        yield
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    import contextlib
+    import io
+    import os
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        kwargs = {"raw_guard": raw_guard}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return _orig_run_cli(registry_path, runtime, *args, **kwargs)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    rc, stdout, stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    assert stdout.strip(), stderr
+    return rc, json.loads(stdout)
 
 
 def _plan_authority(plan):
@@ -63,7 +127,7 @@ def test_inactive_preferences_are_silent_and_participating_hook_delivers_current
         return _run_cli(registry, runtime, "semantic-preference", "agent", action, *scope, *args)
     rc, empty = call("read")
     assert rc == 0 and empty["current"]["items"] == [], empty
-    rc, off = _run_cli(registry, runtime, "quota", "should-run", *scope)
+    rc, off = _run_cli(registry, runtime, "quota", "should-run", *scope, via_subprocess=True)
     assert rc == 0, off
     for payload in [off, _run_cli(registry, runtime, "quota", "should-run", *scope)[1]]:
         assert "semantic_preference.agent_context" not in json.dumps(payload)
@@ -337,3 +401,39 @@ def test_permission_denied_hook_is_not_empty_and_recovers(tmp_path, denied_targe
     assert "unavailable_context" not in context
     assert next(x["content"]["current"] for x in context["sources"]
                 if x.get("kind") == "agent_preferences") == written["current"]
+
+
+def test_extend_turn_start_dispatch_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.capabilities.semantic_preference import agent_preferences as agent_preferences_mod
+    from loopx.control_plane import capability_hooks, effect_runtime
+
+    _, runtime, registry = _write_fixture(tmp_path, required_capability="network", provider="sqlite")
+    (runtime / "agent-preferences").mkdir(parents=True, exist_ok=True)
+
+    seen: list[object | None] = []
+    orig_agent_preferences = agent_preferences_mod.agent_preferences
+    orig_dispatch = capability_hooks.dispatch_turn_start_hooks
+
+    def spy_agent_preferences(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_agent_preferences(*args, **kwargs)
+
+    def spy_dispatch(*args, **kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(agent_preferences_mod, "agent_preferences", spy_agent_preferences)
+    monkeypatch.setattr(capability_hooks, "dispatch_turn_start_hooks", spy_dispatch)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    agent_preferences_mod.extend_turn_start_dispatch(
+        {},
+        runtime_root=runtime,
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 2
+    assert all(token is not None for token in seen)
+    assert len({id(token) for token in seen}) == 1

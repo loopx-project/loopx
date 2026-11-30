@@ -24,6 +24,7 @@ from loopx.control_plane.agents.host_thread_activity import (
     HostDeliveryExpectation,
     HostDeliveryScope,
     HostDeliveryWindowState,
+    HostDeliveryWindowUnknownReason,
     HostThreadActivity,
     HostThreadState,
     HostThreadUnknownReason,
@@ -1106,6 +1107,27 @@ def test_delivery_window_separates_fresh_from_stale_by_the_expected_cadence() ->
         ).state
         is HostDeliveryWindowState.FRESH
     )
+
+
+@pytest.mark.parametrize(
+    ("activity_time", "delivery_time", "require_evidence"),
+    [(T1, T3, True), (T3, T1, True), (T3, None, False)],
+)
+def test_delivery_window_does_not_accept_future_timestamps(
+    activity_time: str, delivery_time: str | None, require_evidence: bool
+) -> None:
+    window = build_host_delivery_window(
+        HostThreadActivity(state=HostThreadState.IDLE, last_event_at=activity_time),
+        HostDeliveryExpectation(expected_interval_minutes=5, source="fixture"),
+        now=datetime(2026, 9, 25, 10, 6, tzinfo=timezone.utc),
+        delivered_at=delivery_time,
+        require_evidence=require_evidence,
+    )
+
+    assert window.state is HostDeliveryWindowState.UNKNOWN
+    assert window.reason is HostDeliveryWindowUnknownReason.UNVERIFIED_ACTIVITY
+    assert window.last_observed_at == activity_time
+    assert window.age_seconds == (None if activity_time == T3 else 60)
 
 
 def test_attach_reports_the_window_from_an_installed_automation(tmp_path: Path) -> None:

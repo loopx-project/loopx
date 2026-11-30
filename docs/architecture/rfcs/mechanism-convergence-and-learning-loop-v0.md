@@ -4,7 +4,7 @@
 - **Supersedes / closes:** none
 - **Delivery maturity:** Partial upon merge: ordinary-execution linkage in the existing source reader; method benefit and the remaining target architecture are unqualified.
 - **Authors / owners:** LoopX maintainers; source facts have code references, while the target architecture and trade-offs are AI-assisted proposals pending maintainer review and confirmation.
-- **Created / last normative revision:** 2026-11-14 / 2026-11-15
+- **Created / last normative revision:** 2026-11-14 / 2026-11-30
 - **Implementation baseline:** `8d7d234c6f55fa45fa5db0ad5a156dcaaf726d32`; references to `main` in section 4 mean this revision.
 - **Semantic mirror:** [中文版](mechanism-convergence-and-learning-loop-v0.zh-CN.md)
 - **Related:** [roadmap](loopx-overall-roadmap-v0.md), [small kernel](monorepo-distribution-split-v0.md), [Controller/unified contract](controller-executor-unified-contract-v0.md), [Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.md), [research exploration](research-exploration-control-plane-v0.md), [memory utility](post-outcome-memory-utility-attribution-v0.md), [Goal contract evolution](goal-contract-evolution-v0.md).
@@ -172,6 +172,8 @@ Old context-applied receipts still describe context artifacts only. Missing orig
 
 Reshape internal APIs for this target and migrate real callers together rather than indefinitely adding adapters to preserve old code. Independently evolving rules keep separate owners. Temporary coexistence must name callers, exit conditions and recovery purposes; a common rule has one owner at completion. Respect #8516's review/merge boundary for its in-flight primitives rather than copying an implementation or prebuilding a mechanism-composer.
 
+**Route A and C1 context readback.** [Route A](monorepo-distribution-split-v0.md#product-and-benchmark-execution) ships Explore orchestration, branch planning and replay in the matching Research wheel. The small kernel owns the existing `explore turn-context` read, including the bounded evidence projection, source Goal and Agent checks, and revision-bound paging. Both new [C1](controller-executor-unified-contract-v0.md#9-validation-and-acceptance) Turns and saved Turn commands use this reader across installation, removal and reinstallation. Without a ready Research wheel, the reader returns existing scoped evidence and its read commands. Optional planning, full summaries and direct Explore recording remain gated on the matching wheel. Page continuations still check the result revision and restart at the first page when the projection changes. The original capture, admission, authorized settlement and evidence ledger retain their existing owners.
+
 **Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
 
 ### 5.6 Complete example: budget changes should change the method
@@ -225,17 +227,61 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Scenario | Required composition evidence |
 | --- | --- |
 | Same work across entries | Ordinary, wait, replan, Stop, interruption/replay retain obligations, original identity, once-only settlement and no duplicate Host work. Common rules change in one place after migration; native/plain controls remain. |
+| Globally linked Goal | With a separate shared and source runtime, resolve the Goal's source before ordinary quota admission. Pending recovery, execution preparation and exact receipt readback use that source. Honor an explicit runtime override and reject a missing linked source before any guarded work. |
 | Changed budget or evidence | Reconsider choice/confirmation for the same state with a different remaining budget. Refuted key expectations affect real work; supporting evidence may justify continuation. |
 | Multiple signals and optional capabilities | Preserve original trigger/discharge rules; full review absorbs local evidence without another mandatory Controller, global user gate or per-tool reflection. |
 | Stale, conflicting, late and unknown evidence | Reject wrong scopes/revisions. Forecasts precede results and revisions retain history; late evidence belongs to the original experiment, pending is not zero, and future facts are not backfilled. |
 | Decisions and real execution | Original choice, method/candidate, cost, independent outcome and next decision correspond. Declarations, renaming and context injection do not replace adoption. Any application extension separately qualifies original recall and actual decision revision. |
 | Cross-task reuse and learning | Trace evidence/applicability; reject revoked/expired/wrong-scope sources and retain counterexamples. Separate evaluation by task/source run, preserve unknown unchosen outcomes, and do not infer training authority from records. |
+| Research wheel removal during C1 work | In the [shared installed regression](../../../tests/test_core_research_distribution.py), record evidence on an enabled Goal with matching Core and Research wheels. After removal, execute both the saved Turn’s original read command and the newly emitted command against the same Goal. Check scoped evidence, revision paging, read-only behavior and rejection of companion-only commands. Reinstall the matching wheel and verify the original read and normal Research workflow. This evidence applies to C1 context continuity and small-kernel installation and rollback. |
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
 
+App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.
+
 Qualify implementation through isolated File/SQLite real entrypoints, retaining original required qualification for other affected backends. Product readback covers current basis, prior expectations, negative feedback, next work and unknowns through App/CLI and affected Lark. Semantic tests do not establish benefit.
 
-Effect evaluation reuses the [existing pilot and decision-episode acceptance](long-horizon-harness-benchmark-research-program-v0.md#action-value-episode), freezing task/model, budget/start state, visible information, horizon, arms and analysis. Change execution topology, feedback guidance or learned policy separately, retaining strong continuing controls, failures and complete costs. Distinguish forecast calibration, same-checkpoint continuation contrasts and frozen-policy new-task gains. Single successes, token reduction or receipt growth establish none of these. This RFC runs no such experiments.
+Effect evaluation reuses the [existing pilot and decision-episode acceptance](long-horizon-harness-benchmark-research-program-v0.md#action-value-episode), freezing task/model, budget/start state, visible information, horizon, arms and analysis. Change execution topology, feedback guidance or learned policy separately, retaining strong continuing controls, failures and complete costs. Distinguish forecast calibration, same-checkpoint continuation contrasts and frozen-policy new-task gains. Single successes, token reduction or receipt growth establish none of these. The from-start evidence below covers the selected local engineering tasks.
+
+### Local matched acceptance for engineering workflows
+
+Use the native Codex CLI through the existing LoopX Turn entry point and an
+isolated local backend. Compare the current method policy with the same entry
+point plus budgeted method planning. Both arms start from identical frozen
+inputs. Pin the product and Host revisions, model, reasoning effort, visible
+evidence, tool scope, validator, and full resource ceiling before starting.
+Keep execution topology and memory settings fixed. Use the existing pilot's
+from-start comparison and report it with that scope. A checkpoint comparison
+also needs independent proof that both arms restore the same research state.
+
+Use one paired case to qualify the runner and independent evaluator. Preselect
+two cases each for receipt recovery, bounded readback, and task continuation
+before the outcome comparison. Freeze the permitted Turns and time for every
+pair, including planning and evaluation. Capture the forecast before action
+and record the method actually used, independent outcome, and response to new
+evidence. Include model usage, elapsed time, validation work, and human effort
+in costs. Retain failed and incomplete arms with their observed costs and
+unknown results. Evaluate forecast calibration on prespecified held-out
+episodes and measure transfer separately after freezing the policy.
+
+**Local comparison checkpoint (2026-11-30).** On the source tree subsequently
+merged in [#9631](https://github.com/loopx-project/loopx/pull/9631), six from-start
+pairs used isolated SQLite, the same native Codex CLI profile and one 180-second
+Host Turn per arm. Both methods passed 115/115 independent artifact checks. The
+current-method arm committed five of six Turns. One Host result lacked the
+required `next_action` field. The budgeted-planning arm committed all six. Observed
+execution and validation took about 510 and 651 seconds respectively, with about
+26 seconds of shared setup. Planning also used more uncached input and output
+tokens. Billing and shared human effort remain unmeasured.
+
+With the same frozen policy, the two held-out pairs scored 26/26 and 46/48 in
+both arms. All four Turns committed through their visible task validator. The
+second task failed the separate held-out acceptance in both arms. This readback
+uses the repeat after machine sleep interrupted the first run. Three of its
+four prior forecasts were usable. One forecast gave 90% probability to an
+all-pass result that did not occur. The two completed outcomes with recorded
+duration forecasts took 159–234 seconds less than predicted. These observations
+leave calibration stability, transfer improvement and policy benefit open.
 
 ## 10. Success criteria
 
@@ -249,7 +295,7 @@ Effect evaluation reuses the [existing pilot and decision-episode acceptance](lo
 | First real method-feedback loop | Target/Stride/Explore owners connect state, expectations, first-slice execution, results and next judgment on a named task. | Existing-model/record readback of actual adoption, including counterevidence or justified continuation. Repair real missing producers/consumers together without requiring a new model, receipt or framework. |
 | Matched outcomes and forecast calibration | Original research experiments first compare complete-budget outcomes under the existing pilot; qualifying prior forecasts separately test duration/results and other subpredictions. | Frozen conditions, missingness handling and holdout boundaries. Without benefit evidence, improve the design rather than labeling more accurate forecasts better allocation. |
 | Evidence-supported cross-task improvement | Reward Memory carries conditional experience; the original policy owner decides whether to use calibrated/learned values; Skills qualify separately. | Real choices, execution and outcomes in new tasks, including mismatch/counterexamples/revocation and complete cost. Extend application only for callers missing the needed relation. |
-| Execution convergence | C1/C4/C9 and #8266/#8484 migrate entries, results and recovery. | Original single-session semantic/outcome/cost/recovery controls; remove duplicate normal paths and qualify dual roles separately. |
+| Execution convergence | Continue C1/C4/C9 caller migration from the shipped [C1 work contract](https://github.com/loopx-project/loopx/pull/8956), [Complete Turn default](https://github.com/loopx-project/loopx/pull/9176) and [original-Turn execution-loss closeout](https://github.com/loopx-project/loopx/pull/9246). | Preserve single-session semantics, outcomes, costs and recovery. Retire duplicate normal paths and qualify dual roles separately. |
 
 **Source checkpoint: ordinary execution linkage (2026-11-15).** The existing
 [`work Yardstick reader`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
@@ -447,6 +493,18 @@ replay. On `main@3d15059fef14`, the replaced-generation counterexample reruns th
 Host and settles; the candidate refuses it while retaining the other controls.
 Full execution cutover, installed adoption, other-backend qualification and
 independent method/outcome benefit remain open.
+
+**Steward follow-up retry checkpoint (2026-11-30).** The existing
+[Steward retry reader](../../../loopx/capabilities/native_chat/steward_monitor_turns.py)
+requires a saved execution result in the current format to record no state
+write, quota debit or scheduler acknowledgement before starting a bounded retry.
+Unversioned Chat results retain their historical interpretation. Unknown versions
+require verification before retry. The
+[store-backed check](../../../tests/capabilities/test_steward_monitor_contract.py)
+covers retry with complete zero-write evidence and refusal when an effect is
+missing, unknown or already recorded. The managed-mode module uses one import
+of the existing timestamp parser, so both monitor and conversation entrypoints
+can load the typed owner.
 
 The first task needs an actual feedback or method-choice requirement. Reuse complete existing paths; real consumers must demonstrate gaps before repairing them rather than manufacturing a failure for the example. Experiments, training and procedural publication retain original authority. This document allocates neither another lane's quota nor a prescribed PR count.
 

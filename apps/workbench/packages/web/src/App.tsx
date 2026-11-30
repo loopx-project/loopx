@@ -73,7 +73,6 @@ import { FilesPanel, type FilesTarget } from './components/FilesPanel';
 import { PreviewPanel } from './components/PreviewPanel';
 import { DockPanel } from './components/DockPanel';
 import { PictureDock } from './components/PictureDock';
-import { handoverGroups } from './sidebar';
 import { fileRef } from './files';
 import { AddAgentDialog } from './components/AddAgentDialog';
 import { OnboardingDialog } from './components/OnboardingDialog';
@@ -132,11 +131,9 @@ import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, proj
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
-import { MergedHistory } from './components/MergedHistory';
+import { ThreadView } from './components/ThreadView';
 import { currentPlan, PlanButton } from './components/PlanPanel';
-import { HandoverComposer } from './components/HandoverComposer';
 import { WritingBar } from './components/WritingBar';
-import { handoverHistoryKey, laterSegment, latestHandoverThread, overviewHistoryBoundary } from './handover';
 import { TurnRuler } from './components/TurnRuler';
 import { NewProjectDialog, ProjectPicker, RootsDialog } from './components/Projects';
 import { NoteMarks, type NoteMark } from './components/NoteMarks';
@@ -657,8 +654,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       .catch(() => { if (live) setStartupSettings({ startupPage: 'new-thread', autoArchiveDays: null, autoImportLocal: true }); });
     return () => { live = false; };
   }, [api]);
-  const [singleSegmentId, setSingleSegmentId] = useState<string | null>(null);
-  const [overviewSegment, setOverviewSegment] = useState<{ api: Api; threadId: string; before: number } | null>(null);
   const [coordination, setCoordination] = useState<Coordination | null>(null);
   const memberDefaultsKey = hostId ? `${MEMBER_DEFAULTS_KEY}:${hostId}` : MEMBER_DEFAULTS_KEY;
   const [memberDefaults, setMemberDefaults] = useState(() => savedMemberDefaults(memberDefaultsKey));
@@ -975,11 +970,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   }, [api, threads.length]);
   const onRouterThread = Boolean(selected && routerThreadId === selected.id);
   const routerTitle = t('pet.name');
-  const latestSegment = selected ? latestHandoverThread(selected, threads) : null;
-  const viewingEarlier = Boolean(selected && latestSegment && latestSegment.id !== selected.id);
-  const mergedHandover = !api.demo && singleSegmentId !== selectedId && Boolean(selected?.handover?.mode === 'continue' || viewingEarlier);
-  const historyCutoff = overviewSegment?.api === api && overviewSegment.threadId === selectedId && singleSegmentId !== selectedId ? overviewSegment.before : undefined;
-  useLayoutEffect(() => { setOverviewSegment(value => value?.api === api && value.threadId === selectedId ? value : null); }, [api, selectedId]);
   const selectDraftAgent = (id: string, list = agents) => {
     const caps = list.find(item => item.id === id)?.capabilities;
     setDraftAgent(id);
@@ -1248,7 +1238,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [agentsStart, setAgentsStart] = useState<string | null>(null);
   const stickToBottom = useRef(true);
   const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
-  const readingPosition = useReadingPosition(scrollerRef, stickToBottom, selectedId, events, `${mergedHandover}:${historyEpoch}:${onSettings}`, Boolean(jump));
+  const readingPosition = useReadingPosition(scrollerRef, stickToBottom, selectedId, events, `${historyEpoch}:${onSettings}`, Boolean(jump));
   // The thread on screen, for answers that arrive after the user has moved on.
   const shownThread = useRef<string | null>(null);
   shownThread.current = selectedId;
@@ -1464,7 +1454,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       setHistoryReady(true); setEventsLoading(false); historyCursor.current = null; olderRequest.current = null;
       return;
     }
-    const cached = api && selectedId && historyCutoff === undefined ? peekCachedPage(api, selectedId, undefined, undefined, mergedHandover)?.page ?? null : null;
+    const cached = api && selectedId ? peekCachedPage(api, selectedId)?.page ?? null : null;
     if (cached) {
       setEvents(cached.events); setHistoryTurnIds(cached.turnIds ?? []); setHasOlder(cached.hasOlder);
       setLoadingOlder(false); setHistoryReady(true); setEventsLoading(false);
@@ -1478,7 +1468,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const ctrl = new AbortController();
     stickToBottom.current = true; setAtBottom(true);
     const callbacks: Parameters<typeof watchHistory>[3] = {
-      chain: mergedHandover, maximumSeq: historyCutoff, pinned: selectedId === routerThreadId,
+      pinned: selectedId === routerThreadId,
       page: page => {
         setEvents(page.events); optimistic.reconcile(selectedId, page.events);
         setHistoryTurnIds(page.turnIds ?? []); setEventsLoading(false); setHistoryReady(true);
@@ -1501,7 +1491,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     void watchHistory(api, selectedId, ctrl.signal, callbacks);
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, selectedId, mergedHandover, historyEpoch, historyCutoff]);
+  }, [api, selectedId, historyEpoch]);
 
   /** Prepends the page of turns before the loaded ones, keeping the scroll position on the same content. */
   const loadOlder = async () => {
@@ -1513,7 +1503,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     stickToBottom.current = false;
     setLoadingOlder(true);
     try {
-      const page = await historyPage(api, id, first, undefined, mergedHandover);
+      const page = await historyPage(api, id, first);
       const older = page.events;
       // The answer is for the thread that asked; another one may be open by now.
       if (shownThread.current !== id || olderRequest.current !== request) return;
@@ -1545,14 +1535,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   useEffect(() => {
     const el = scrollerRef.current;
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [displayEvents, selected?.autoHandover?.state, selected?.autoHandover?.step]);
+  }, [displayEvents, selected?.autoHandover?.state]);
 
   // Screenshots and slow-rendering blocks grow the thread after the scroll above, which used to
   // leave a reopened thread parked at the top. Watching the thread's height keeps it pinned. The
   // scroller is watched too: a phone keyboard shrinks it and would hide the newest lines.
   useEffect(() => {
     const el = scrollerRef.current;
-    const content = el?.querySelector('.merged-history, .thread');
+    const content = el?.querySelector('.thread');
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
       if (stickToBottom.current) { readingPosition.capture(); el.scrollTop = el.scrollHeight; }
@@ -1566,7 +1556,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     ro.observe(content);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [selected?.id, eventsLoading, mergedHandover, onSettings]);
+  }, [selected?.id, eventsLoading, onSettings]);
 
   // A phone keyboard does not resize the page: it covers the bottom of it, and the browser pans
   // what is left (the visual viewport) over the page to keep the focused field in sight. So the
@@ -1989,7 +1979,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const openThread = (thread: Thread, draft?: string) => {
     if (draft !== undefined) prefillComposerDraft(hostId ? `host:${hostId}:${thread.id}` : thread.id, draft);
     setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)]);
-    setSingleSegmentId(null);
     setSelectedId(thread.id);
     setView('thread');
     setDrawer(false);
@@ -2056,19 +2045,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     onError: handleError,
     onBusy: setBusyLine,
     onArchived: (thread) => setArchivedUndo({ thread, nonce: Date.now() }),
-    // The handover chain record lives in the thread menu, not as chrome above the conversation.
-    chain: api.demo ? undefined : {
-      threads,
-      isMerged: (thread) => (thread.id === selectedId ? mergedHandover : singleSegmentId !== thread.id),
-      onToggle: (thread) => {
-        setSingleSegmentId((thread.id === selectedId ? mergedHandover : singleSegmentId !== thread.id) ? thread.id : null);
-        setSelectedId(thread.id);
-        setView('thread');
-        setDrawer(false);
-      },
-      onSelect: (id) => pick(id),
-      onRefresh: () => { setSingleSegmentId(null); void refreshThreads(); },
-    },
     // The open thread is already in memory; copying it straight away keeps the browser's
     // "this came from a click" window, which the plain-http copy fallback depends on.
     // Only when all of it is: a long thread has older turns that were never loaded, and the copy
@@ -2184,7 +2160,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const body = optionId === null ? { cancel: true as const } : { optionId };
     const reconcile = async () => {
       if (!id || api.demo) return false;
-      const page = await refreshHistoryPage(api, id, mergedHandover);
+      const page = await refreshHistoryPage(api, id);
       if (shownThread.current === id && shownApi.current === api) {
         setEvents(previous => shownThread.current === id && shownApi.current === api ? mergeHistoryPage(previous, page) : previous);
         setHistoryRevision(revision => Math.max(revision, page.snapshotSeq));
@@ -2206,7 +2182,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   const pick = (id: string) => navigate(() => {
-    setSingleSegmentId(null); setView('thread'); setSelectedId(id); setDrawer(false);
+    setView('thread'); setSelectedId(id); setDrawer(false);
   });
 
   const openSettings = (path = '') => {
@@ -2634,8 +2610,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       ? [
           { id: 'rename', label: t('actions.rename'), hint: t('app.cmd.rename'), keywords: ['rename', 'name'] },
           { id: 'pin', label: selected.pinned ? t('actions.unpin') : t('actions.pin'), hint: t('app.cmd.pin'), keywords: ['pin'] },
-          ...(activeCaps?.fork && !forkBlocked(selected)
-            ? [{ id: 'fork', label: t('sidebar.fork'), hint: t('app.cmd.fork'), keywords: ['fork', 'branch', 'clone'] }]
+          ...(!selected.archivedAt
+            ? [
+                { id: 'fork', label: t('sidebar.fork'), hint: t('app.cmd.fork'), keywords: ['fork', 'branch', 'clone', 'worktree', '分叉'] },
+                { id: 'handoff', label: t('actions.handoffContinue'), hint: t('app.cmd.handoff'), keywords: ['handoff', 'handover', 'continue', 'relay', 'switch', '接力', '续跑', '交接'] },
+              ]
             : []),
           { id: 'export', label: t('app.cmd.exportLabel'), hint: t('app.cmd.export'), keywords: ['export', 'copy'] },
           { id: 'archive', label: t('actions.archive'), hint: t('app.cmd.archive'), keywords: ['archive'] },
@@ -2661,7 +2640,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (id === 'model') return setModelSignal((n) => n + 1);
     if (id === 'permission') return setPermissionSignal((n) => n + 1);
     if (id === 'appearance') return openSettings('appearance');
-    if (selected && (id === 'rename' || id === 'pin' || id === 'fork' || id === 'archive')) threadActions.run(id, selected);
+    if (selected && (id === 'rename' || id === 'pin' || id === 'fork' || id === 'handoff' || id === 'archive')) threadActions.run(id, selected);
   };
 
   // The hub has its own controls for these; going through the agent would leave them out of sync.
@@ -2938,17 +2917,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   ];
   // The same body in both shapes: the standing panel beside the conversation, and the popover a
   // narrow window still gets. Only the standing one keeps itself open behind its own rows.
-  const overviewChain = selected && !demo ? (() => {
-    const group = handoverGroups(threads).find(group => group.members.some(item => item.id === selected.id));
-    if (!group || group.members.length < 2) return undefined;
-    return { rows: group.members, latestId: group.latest.id, viewingId: selected.id, onOpen: (id: string) => {
-      const before = overviewHistoryBoundary(id, group.members);
-      setOverviewSegment(before === undefined ? null : { api, threadId: id, before });
-      setSingleSegmentId(null);
-      setOverviewDetail(d => d && d.section === 'chain' && !compact ? { ...d, threadId: id } : d);
-      pick(id);
-    } };
-  })() : undefined;
   const overviewBody = (close: () => void, persistent: boolean, detail?: OverviewSection) => onSteward ? (
     <StewardOverview focusedGoal={goalDetailFocus?.api === api && goalDetailFocus.threadId === null ? goalDetailFocus : undefined} token={token} goals={loopxStatus?.goals ?? []} attention={loopxStatus?.attention ?? []}
       failure={loopxRead.failure} loading={loopxRead.loading} onChanged={goalsChanged} onRetry={loopxRead.reload}
@@ -2959,7 +2927,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   ) : selected && !isOptimisticThreadId(selected.id) && api && (
     <ThreadOverview key={`${hostId ?? ''}:${selected.id}:${detail ?? 'preview'}`}
       goalExpanded={Boolean(selected.loopxInfo && !selected.loopxInfo.missing && (goalDetailsExpanded?.threadId === selected.id ? goalDetailsExpanded.expanded : goalDetailFocus?.api === api && goalDetailFocus.threadId === selected.id))}
-      chain={overviewChain} detail={detail} onLoadingChange={setOverviewLoading}
+      detail={detail} onLoadingChange={setOverviewLoading}
       onViewAll={(section, returnToPreview = true) => setOverviewDetail({ api, threadId: selected.id, section, returnToPreview })}
       api={api} threadId={selected.id} updatedAt={selected.updatedAt} active={selected.status === 'running'}
       team={overviewTeam} agents={agents} plan={topPlan} roots={threadRoots}
@@ -3470,34 +3438,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           {selected && eventsLoading && <ConversationSkeleton />}
           {showcase && selected && !eventsLoading && !timeline.items.length && showcase.intro(selected.id)}
           {selected ? (
-            <MergedHistory
-              key={`${handoverHistoryKey(selected, threads)}:${mergedHandover}`}
-              api={api} thread={selected} merged={mergedHandover} ready={historyReady} agentLabel={agentLabel}
-              beforeItems={historyCutoff !== undefined ? <div className="row chain-followups"><button className="text-btn" onClick={() => setSingleSegmentId(selected.id)}>{t('overview.followups')}</button></div> : undefined}
-              laterOf={latestSegment ? thread => laterSegment(thread, latestSegment, threads) : undefined}
-              onBrowseOlder={() => { stickToBottom.current = false; setAtBottom(false); }}
-              canFork={thread => ({ enabled: Boolean(thread.agentSessionId && capsOf(thread.agent)?.fork), any: Boolean(capsOf(thread.agent)?.forkAt) })}
-              onSegmentFork={(thread, turn) => threadActions.forkAt(thread, turn)}
-              onSegmentFile={async (thread, raw) => {
-                const ref = fileRef(raw);
-                let file;
-                try {
-                  file = await api.threadText(thread.id, ref.path);
-                } catch (error) {
-                  if (error instanceof ApiError && error.status === 404) {
-                    try {
-                      const listing = await api.threadTree(thread.id, ref.path);
-                      setAgentsOpen(false); setFilesThreadId(thread.id);
-                      setFiles({ path: null, folder: listing.path, seq: ++filesSeq.current });
-                      return;
-                    } catch { /* Not a folder either. */ }
-                  }
-                  throw error;
-                }
-                setAgentsOpen(false); setFilesThreadId(thread.id);
-                setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
-              }}
-              onSegmentPreview={(thread, path) => setPreview({ threadId: thread.id, path })}
+            <ThreadView
+              key={selected.id}
               historyApi={api ?? undefined}
               onQuote={(quote, turnId, threadId) => {
                 const id = `note-${Date.now()}`;
@@ -3536,19 +3478,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               hasOlder={hasOlder}
               loadingOlder={loadingOlder}
               onLoadOlder={loadOlder}
-              // Under each answer, like Codex: one click copies the thread up to there and opens the
-              // copy. Only once there is a conversation to fork; a click while it cannot run says why.
+              // Under each answer, like Codex: 1-click native fork (or fallback handoff sheet while running).
               // The button appears the moment the log says a turn is over; the thread list hears of it
               // a beat later, so the log's word on whether a turn is running is the one to go by.
               onFork={
-                selected.agentSessionId && activeCaps?.fork
-                  ? (turnId) => threadActions.forkAt(timeline.running ? selected : { ...selected, status: 'idle' }, turnId)
+                !selected.archivedAt
+                  ? (turnId) => threadActions.forkAt(
+                      { ...selected, status: timeline.running || (!historyReady && selected.status === 'running') ? 'running' : 'idle' },
+                      turnId,
+                    )
                   : undefined
               }
+              onHandoff={!selected.archivedAt ? () => threadActions.handoff(selected) : undefined}
               forkAnyTurn={Boolean(activeCaps?.forkAt)}
               revision={historyRevision}
               onEdit={
-                selected.agentSessionId && activeCaps?.editMessage && !mergedHandover
+                selected.agentSessionId && activeCaps?.editMessage
                   ? async (turnId, edit) => {
                       stickToBottom.current = true;
                       await api.editTurn(selected.id, turnId, edit);
@@ -3560,9 +3505,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 busy: takingOver,
                 go: takeoverChoice ? () => {
                   setTakingOver(true);
-                  void threadActions.takeOver(selected, takeoverChoice).catch(() => undefined).finally(() => setTakingOver(false));
+                  void threadActions.forkContinue(selected, takeoverChoice).catch(() => undefined).finally(() => setTakingOver(false));
                 } : undefined,
-                choose: () => threadActions.handover(selected),
+                choose: () => threadActions.forkSubchat(selected),
               } : null}
               resume={!api.demo && selected.autoHandover?.resume !== undefined ? {
                 armed: Boolean(selected.autoHandover.resume),
@@ -3584,7 +3529,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               <h2>{draftScratch ? t('app.emptyScratch') : t('app.emptyIn', folderName(draftCwd))}</h2>
             </div>
           )}
-          {selected && <AutoHandoverNotice api={api} thread={selected} agents={agents} />}
+          {selected && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
 
@@ -3609,12 +3554,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }} />}
         {showcase ? showcase.composer(selectedId) : <>
         {selected?.coordination?.team && selected.coordination.rootId === selected.id && ['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) && <div className="team-task-notice">{selected.coordination.team.status === 'needs_attention' && <span>{selected.coordination.team.error}</span>}{selected.coordination.team.status === 'awaiting_confirm' && <button className="ghost" onClick={() => void api.configureCoordination(selected.id, { action: 'confirm' }).then(value => { setCoordination(value); void refreshThreads(); }).catch(handleError)}>{t('teams.confirm')}</button>}</div>}
-        {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : viewingEarlier && latestSegment ? <HandoverComposer
-          key={latestSegment.id} api={api} thread={latestSegment} sourceId={selected!.id} label={agentLabel(latestSegment.agent)} hostId={hostId}
-          attachBlocked={capsOf(latestSegment.agent)?.images ? null : t('app.noImages', agentLabel(latestSegment.agent))}
-          onLatest={() => pick(latestSegment.id)} onRefresh={() => { setSingleSegmentId(null); void refreshThreads(); }} onError={handleError}
-          note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null} onNotesChange={onNotesChange}
-        /> : <Composer
+        {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : <Composer
           draftKey={composerDraftKey}
           draftGeneration={draftGeneration}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
@@ -3626,7 +3566,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             try { await voice.appendText(text, images.map(img => ({ data: img.data, mimeType: img.mimeType })), await Promise.all(videos.map(async video => (await api.uploadVideo(selectedId!, video.file)).id))); }
             catch (error) { handleError(error); throw error; }
           } : send}
-          referenceSource={!demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.handover?.sourceId } : undefined}
+          referenceSource={!demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.forkedFrom ?? selected?.handover?.sourceId } : undefined}
           reference={messageReference?.scope === composerScope ? messageReference : null}
           onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
           mentionOptions={collaborationOptions}
@@ -3644,7 +3584,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           onStop={stop}
           header={header}
           writingMode={draftTeam ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
-          takeover={outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note, references) => threadActions.takeOver(selected!, agent, note, references) } : undefined}
+          takeover={outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
           banner={<>{selected && !api.demo && drivenByApp(selected.loopxInfo, selected.origin) && <p className="loopx-driven" role="status">{t('loopx.driven')}</p>}{writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
             onOpen={file => void openFileLink(file).catch(handleError)}
             habits={habitsPath ? { path: habitsPath, ready: habitsReady } : null}
@@ -3696,7 +3636,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         />}
         </>}
         {/* Guided demos replace the composer, but use the same approval and question sheets. */}
-        {!viewingEarlier && waitingOn && selected && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
+        {waitingOn && selected && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
           <ActionSheet
             key={waitingOn.target.item.key}
             target={waitingOn.target}
@@ -3925,7 +3865,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           const container = range?.commonAncestorContainer instanceof Element ? range.commonAncestorContainer : range?.commonAncestorContainer?.parentElement;
           const targetEl = container?.closest<HTMLElement>('[data-note-target]');
           const targetDraftKey = targetEl?.dataset.noteTarget || composerDraftKey;
-          const targetThreadId = targetEl?.dataset.noteThread || (viewingEarlier ? latestSegment?.id : selectedId);
+          const targetThreadId = targetEl?.dataset.noteThread || selectedId;
           // Messages go to the panel the passage was selected in; a passage from another thread says where it is.
           const source = noteSource(range, targetThreadId);
           setNoteSignal({ draftKey: targetDraftKey, note: { id, quote, comment, nonce: Date.now(), ...(file ? { file } : {}), ...(source ? { source } : {}) } });

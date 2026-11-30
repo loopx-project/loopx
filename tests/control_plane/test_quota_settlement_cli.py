@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 import shlex
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,11 @@ import pytest
 
 from examples.control_plane.quota_plan_fixtures import write_codex_heartbeat_fixture
 from loopx.bootstrap_command_pack import build_start_goal_guided_packet
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
+from tests.managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 from loopx.control_plane.work_items.delivery_outcome import (
     PROGRESS_DELIVERY_OUTCOMES,
     DeliveryOutcome,
@@ -40,9 +48,13 @@ from loopx.rollout_event_log import (
 )
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_source_fixture,
+    isolate_sqlite_runtime,
     read_fixture_todos,
 )
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_IN_SETTLEMENT_CLI_MODULE = False
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL_ID = "settlement-cli-fixture"
@@ -56,6 +68,80 @@ REENTRY_TODO_ID = "todo_fixture_network_reentry"
 DUE_MONITOR_TODO_ID = "todo_fixture_due_monitor"
 TURN_ID = "turn-settlement-cli-1"
 SELECTED_REPLAN_TODO_ID = "todo_chain_000000000000"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    global _IN_SETTLEMENT_CLI_MODULE
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("quota-settlement-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    previous_flag = _IN_SETTLEMENT_CLI_MODULE
+    _IN_SETTLEMENT_CLI_MODULE = True
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        _IN_SETTLEMENT_CLI_MODULE = previous_flag
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
+
+
+def _can_run_cli_inprocess(argv: list[str]) -> bool:
+    if not _IN_SETTLEMENT_CLI_MODULE:
+        return False
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    if subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
+        return False
+    if os.environ.get("LOOPX_TEST_FORCE_SUBPROCESS_CLI") == "1":
+        return False
+    if os.environ.get("LOOPX_USAGE_PING") == "1":
+        return False
+    if any(token in ("scheduler-ack-current", "scheduler-fail-current") for token in argv):
+        return False
+    pythonpath = os.environ.get("PYTHONPATH")
+    return pythonpath in (None, "", str(REPO_ROOT))
+
+
+def _invoke_loopx_cli(argv: list[str], *, cwd: Path) -> tuple[int, str]:
+    if _can_run_cli_inprocess(argv):
+        from loopx.entrypoint import main as loopx_cli_main
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        previous_cwd = Path.cwd()
+        previous_ping = os.environ.get("LOOPX_USAGE_PING")
+        try:
+            os.environ["LOOPX_USAGE_PING"] = "0"
+            os.chdir(cwd)
+            with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                try:
+                    code = int(loopx_cli_main(argv))
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+        finally:
+            os.chdir(previous_cwd)
+            if previous_ping is None:
+                os.environ.pop("LOOPX_USAGE_PING", None)
+            else:
+                os.environ["LOOPX_USAGE_PING"] = previous_ping
+        return code, stdout_buf.getvalue()
+    result = subprocess.run(
+        [sys.executable, "-m", "loopx.entrypoint", *argv],
+        cwd=cwd,
+        check=False,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(REPO_ROOT),
+            "LOOPX_USAGE_PING": os.environ.get("LOOPX_USAGE_PING", "0"),
+        },
+    )
+    return result.returncode, result.stdout
 
 
 @pytest.fixture
@@ -223,29 +309,17 @@ def _run_cli(
     # to exercise omitted/default activation; explicit on/off is never replaced.
     if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
         args = (*args, "--context-delivery", "off")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.entrypoint",
-            "--registry",
-            str(registry_path),
-            "--runtime-root",
-            str(runtime),
-            "--format",
-            "json",
-            *args,
-        ],
-        cwd=cwd,
-        check=False,
-        capture_output=True,
-        text=True,
-        env={
-            **os.environ,
-            "PYTHONPATH": str(REPO_ROOT),
-        },
-    )
-    return result.returncode, json.loads(result.stdout)
+    argv = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        *args,
+    ]
+    returncode, stdout = _invoke_loopx_cli(argv, cwd=cwd)
+    return returncode, json.loads(stdout)
 
 
 def _initialize_fixture_authority(
@@ -275,15 +349,8 @@ def _run_generated_cli(
     assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
     if "--registry" not in argv:
         argv[1:1] = ["--registry", str(registry_path)]
-    result = subprocess.run(
-        [sys.executable, "-m", "loopx.entrypoint", *argv[1:]],
-        cwd=cwd,
-        check=False,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
-    )
-    return result.returncode, read_cli_policy_payload(result.stdout, returncode=result.returncode)
+    returncode, stdout = _invoke_loopx_cli(argv[1:], cwd=cwd)
+    return returncode, read_cli_policy_payload(stdout, returncode=returncode)
 
 
 def _spend_run_count(runtime: Path, *, goal_id: str = GOAL_ID) -> int:
@@ -884,10 +951,6 @@ def test_todoless_replan_upgrades_legacy_review_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """A legacy review receipt gains its source without rebinding the Turn."""
-    if provider == "sqlite":
-        from canonical_authority_fixture import isolate_sqlite_runtime
-
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(
@@ -2068,14 +2131,11 @@ def test_typed_blocked_retry_with_peer_hard_lease(
     """A peer's overlapping execution lease must not strand exact closeout."""
     from canonical_authority_fixture import (
         initialize_canonical_authority,
-        isolate_sqlite_runtime,
     )
     from loopx.control_plane.coordination.runtime_shadow import (
         build_todo_runtime_shadow_projection,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     state = _configure_completion_validation_todo(project)
     _configure_selectable_alternative(project)
@@ -2210,9 +2270,6 @@ def _receipt_retry_with_vision_fixture(
     tmp_path, monkeypatch, provider, *, peer_agent=None, prior_work_turns=0,
 ):
     """Create the wait through its actual admission and blocked-writeback owners."""
-    from canonical_authority_fixture import isolate_sqlite_runtime
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     if prior_work_turns:
         configuration = json.loads(registry.read_text())
@@ -2533,11 +2590,9 @@ def test_settlement_read_snapshot_is_explicit_and_preserves_complete_facts() -> 
 def test_large_goal_preserves_bound_wait_recovery_and_once_only_settlement(
     tmp_path: Path, provider: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
@@ -2654,10 +2709,7 @@ def test_same_todo_writeback_reentry_only_settles_original_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A sealed writeback cannot admit more work just because its Todo stays open."""
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     todo_id = TODO_ID
     if writeback_kind == "replan":
@@ -2755,15 +2807,12 @@ def test_same_todo_writeback_reentry_only_settles_original_turn(
 def test_in_flight_progress_preserves_todo_across_heartbeat_settlements(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    from canonical_authority_fixture import isolate_sqlite_runtime
     from loopx.control_plane.work_items.delivery_outcome import (
         qualifies_turn_scoped_settlement,
     )
 
     project, runtime, registry_path = _write_fixture(tmp_path)
     first_turn_id = "turn-settlement-continuation-1"
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     _initialize_fixture_authority(project, runtime, provider=provider)
     guard_rc, guard = _run_cli(
         registry_path,
@@ -3105,10 +3154,7 @@ def test_open_completion_todo_accepts_only_matching_in_flight_writeback(
 def test_unterminated_prior_guard_is_not_a_recovery_precondition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     for case, committed in (("committed", True), ("unterminated", False)):
         case_root = tmp_path / case
@@ -3159,11 +3205,8 @@ def test_recovery_does_not_bind_current_replan_and_reenters_same_turn(
     from contextlib import redirect_stdout
     from io import StringIO
 
-    from canonical_authority_fixture import isolate_sqlite_runtime
     from loopx.entrypoint import main as cli_main
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     _append_newly_due_monitor(project)
@@ -3465,14 +3508,12 @@ def test_reopened_prior_turn_recovers_before_its_bound_successor(
 ) -> None:
     """Real lifecycle changes must not create a pair of reciprocal recoveries."""
     from canonical_authority_fixture import (
-        initialize_canonical_authority, isolate_sqlite_runtime,
+        initialize_canonical_authority,
     )
     from loopx.control_plane.coordination.runtime_shadow import (
         build_todo_runtime_shadow_projection,
     )
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     todos = read_fixture_todos(project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md")
@@ -3558,12 +3599,6 @@ def test_prior_host_closeout_survives_hidden_todo_lifecycle(
     provider: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from canonical_authority_fixture import (
-        isolate_sqlite_runtime,
-    )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     guard = (
@@ -3646,12 +3681,6 @@ def test_prior_host_closeout_reads_archived_exact_todo(
     provider: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from canonical_authority_fixture import (
-        isolate_sqlite_runtime,
-    )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     guard = (
         "quota",
@@ -5118,6 +5147,7 @@ def test_unbound_visible_goal_spend_returns_typed_mismatch_without_receipt(
 
 def test_begin_turn_rejects_a_non_receipt_runtime_profile(tmp_path: Path) -> None:
     project, runtime, registry_path = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime)
 
     guard_rc, guard = _run_cli(
         registry_path,
@@ -5139,10 +5169,31 @@ def test_begin_turn_rejects_a_non_receipt_runtime_profile(tmp_path: Path) -> Non
     # Kiro CLI, ZCode, agy, Gemini CLI, Cursor and custom runners all land on
     # generic_cli and mint their own identity instead.
     assert guard["reason"] == (
-        "--begin-turn requires runtime-profile codex_app_heartbeat, "
-        "trae_app, or codex_app_ssh_goal; every other host starts its turn by "
-        "passing its own --turn-instance-id"
+        "--begin-turn requires runtime-profile antigravity_app, "
+        "codex_app_heartbeat, codex_app_ssh_goal, or trae_app; every other "
+        "host starts its turn by passing its own --turn-instance-id"
     )
+    from loopx.control_plane.scheduler.execution_context import (
+        GUIDED_START_TURN_RUNTIME_PROFILES,
+    )
+
+    for allowed in GUIDED_START_TURN_RUNTIME_PROFILES:
+        assert allowed.value in guard["reason"]
+
+    antigravity_rc, antigravity_guard = _run_cli(
+        registry_path,
+        runtime,
+        "quota",
+        "should-run",
+        "--runtime-profile",
+        "antigravity_app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--begin-turn",
+    )
+    assert antigravity_rc == 0, antigravity_guard
 
 
 @pytest.mark.parametrize(
@@ -5720,10 +5771,7 @@ def test_ready_deferred_priority_advises_but_does_not_veto_agent_choice(
     provider: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     _configure_ready_deferred_priority_preemption(project)
@@ -5831,12 +5879,6 @@ def test_same_turn_bound_p0_does_not_project_p1_after_p0_becomes_deferred(
     monkeypatch: pytest.MonkeyPatch,
     renew_before_wait: bool,
 ) -> None:
-    from canonical_authority_fixture import (
-        isolate_sqlite_runtime,
-    )
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     state_path = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
@@ -6000,10 +6042,7 @@ def test_same_turn_bound_p0_does_not_project_p1_after_p0_becomes_deferred(
 def test_due_successor_replan_replays_until_the_same_task_is_reopened(
     tmp_path: Path, provider: str, handoff_mode: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace(
@@ -7253,10 +7292,7 @@ def test_todoless_autonomous_replan_settles_quota_refresh_spend_chain(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_blocked_replan_keeps_material_checkpoint_in_native_readback(tmp_path, monkeypatch, provider):
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_autonomous_replan_fixture(project, runtime, registry_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
@@ -7601,9 +7637,7 @@ def test_autonomous_replan_semantic_delta_keeps_accountable_receipt_chain(
     instead of being mislabeled as a noop after it discharges the obligation.
     """
 
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selected_todo_replan_fixture(project, registry_path)
     _initialize_git_checkout(project)
@@ -8005,10 +8039,6 @@ def test_replan_reentry_after_outcome_work_refinement_keeps_original_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, vision_gap: bool,
 ) -> None:
     """Refreshing cumulative requirements must not rebind an admitted review."""
-    if provider == "sqlite":
-        from canonical_authority_fixture import isolate_sqlite_runtime
-
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace("status: active-read-only", "status: active"))
@@ -8207,10 +8237,6 @@ def test_peer_refresh_rejects_implicit_canonical_workspace_before_writeback(
     provider: str,
     bounded_result: bool,
 ) -> None:
-    if provider == "sqlite":
-        from canonical_authority_fixture import isolate_sqlite_runtime
-
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     _initialize_git_checkout(project)
@@ -8606,14 +8632,11 @@ def test_bound_recovery_does_not_infer_missing_original_todo(
 def test_completed_todo_reentry_preserves_original_settlement_commands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, archived_with_alternatives: bool,
 ) -> None:
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
     project, runtime, registry_path = _write_fixture(tmp_path)
     state_path = _configure_read_only_todo(project)
     if archived_with_alternatives:
         _configure_selectable_alternative(project)
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     _initialize_fixture_authority(project, runtime, provider=provider)
     guard_args = (
         "quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
@@ -8697,7 +8720,6 @@ def test_completed_todo_reentry_preserves_original_settlement_commands(
 def test_original_turn_closes_automatically_archived_todo_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, goal_commitment: bool,
 ) -> None:
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
     # A real validator checks a synthetic result; its counter detects any
     # repeated validation during closeout or receipt recovery.
@@ -8725,8 +8747,6 @@ def test_original_turn_closes_automatically_archived_todo_once(
         ),
         encoding="utf-8",
     )
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     _initialize_fixture_authority(project, runtime, provider=provider,
                                   handoff_mode="hard_lease", leases=[])
     goal_counter = project / "goal-validator-count.txt"
@@ -8926,10 +8946,7 @@ def test_read_only_settlement_omits_non_causal_delivery_workspace(
         ),
         encoding="utf-8",
     )
-    from canonical_authority_fixture import isolate_sqlite_runtime
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     _initialize_fixture_authority(project, runtime, provider=provider)
     binding = (
         "--agent-id",
@@ -10241,10 +10258,6 @@ def test_required_write_scopes_preserves_causality_and_workspace_proof_end_to_en
 def test_required_write_scopes_blocks_canonical_git_checkout_on_file_and_sqlite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    if provider == "sqlite":
-        from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry_path = _write_fixture(tmp_path)
     subprocess.run(["git", "-C", str(project), "init", "-q"], check=True)
     subprocess.run(["git", "-C", str(project), "config", "user.email", "a@b.c"], check=True)

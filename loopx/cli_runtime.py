@@ -79,10 +79,23 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 	"history",
 }
 # Retired from Core-only suppression once Explore CLI ships via RESEARCH_DISTRIBUTION.
-_FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset()
+# Full-install selected commands bypass the eager full-CLI facade while
+# preserving standalone-core distribution checks and install-hint refusals.
+_WORKSPACE_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
+	{
+		"explore",
+		"canary",
+		"pr-review",
+		"benchmark",
+		"issue-fix",
+		"deepresearch",
+		"external-evidence",
+		"agent-turn-recall",
+	}
+) | _WORKSPACE_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
-_WORKSPACE_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -293,22 +306,27 @@ def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
 	return 2
 
 
-def _top_level_command(argv: list[str]) -> str | None:
+def _command_argv(argv: list[str]) -> list[str]:
 	index = 0
 	while index < len(argv):
 		value = argv[index]
 		if value in GLOBAL_OPTIONS_WITH_VALUE:
 			if index + 1 >= len(argv):
-				return None
+				return []
 			index += 2
 			continue
 		if value.startswith(GLOBAL_OPTIONS_WITH_EQUALS):
 			index += 1
 			continue
 		if value.startswith("-"):
-			return None
-		return value
-	return None
+			return []
+		return argv[index:]
+	return []
+
+
+def _top_level_command(argv: list[str]) -> str | None:
+	command_argv = _command_argv(argv)
+	return command_argv[0] if command_argv else None
 
 
 def parse_cli_args(parser: LoopXArgumentParser, argv: list[str]) -> argparse.Namespace:
@@ -469,7 +487,7 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 	elif command in PROJECT_LIFECYCLE_COMMANDS:
 		from .cli_commands.project_lifecycle import register_project_lifecycle_commands
 
-		register_project_lifecycle_commands(subparsers, add_subcommand_format)
+		register_project_lifecycle_commands(subparsers, add_subcommand_format, command=command)
 	elif command == "todo":
 		from .cli_commands.todo_registration import register_todo_command
 
@@ -578,6 +596,38 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.explore import register_explore_commands
 
 		register_explore_commands(subparsers, add_subcommand_format)
+	elif command == "canary":
+		from .cli_commands.canary import register_canary_commands
+
+		register_canary_commands(subparsers, add_subcommand_format)
+	elif command == "pr-review":
+		from .cli_commands.pr_review import register_pr_review_command
+
+		register_pr_review_command(subparsers, add_subcommand_format)
+	elif command == "benchmark":
+		from .cli_commands.benchmark_dispatch import register_benchmark_command_group
+
+		register_benchmark_command_group(subparsers, add_subcommand_format)
+	elif command == "agent-turn-recall":
+		from .capabilities.agent_turn_recall.cli import register_agent_turn_recall_commands
+
+		register_agent_turn_recall_commands(subparsers, add_subcommand_format)
+	elif command == "issue-fix":
+		from .capabilities.issue_fix.cli import register_issue_fix_commands
+
+		register_issue_fix_commands(subparsers, add_subcommand_format)
+	elif command == "deepresearch":
+		from .cli_commands.deepresearch import register_deepresearch_command
+
+		register_deepresearch_command(subparsers, add_subcommand_format)
+	elif command == "external-evidence":
+		from .capabilities.external_research.cli import register_external_evidence_commands
+
+		register_external_evidence_commands(subparsers, add_subcommand_format)
+	elif command in _WORKSPACE_COMMANDS:
+		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+
+		register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 	else:  # pragma: no cover - caller guards the private interface
 		raise ValueError(f"unsupported selected command: {command}")
 	return parser
@@ -683,7 +733,7 @@ def _dispatch_common_command(
 	if args.command in PROJECT_LIFECYCLE_COMMANDS:
 		from .cli_commands.project_lifecycle import handle_project_lifecycle_command
 		from .cli_rollout import append_cli_rollout_event
-		if args.command == "refresh-state" and getattr(args, "execution_loss_closeout", False):
+		if args.command != "refresh-state" or getattr(args, "execution_loss_closeout", False):
 			return handle_project_lifecycle_command(
 				args, registry_path=registry_path, print_payload=print_payload,
 				output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
@@ -697,12 +747,11 @@ def _dispatch_common_command(
 		return handle_project_lifecycle_command(
 			args, registry_path=registry_path, print_payload=print_payload,
 			output_format=output_format, append_cli_rollout_event=append_cli_rollout_event,
-			post_writeback_hooks=(periodic_report_post_writeback_hooks_for_goal(
+			post_writeback_hooks=periodic_report_post_writeback_hooks_for_goal(
 				registry_path=registry_path, goal_id=args.goal_id,
 				runtime_root=effective_runtime_root(registry_path, args.runtime_root),
-			) if args.command == "refresh-state" else ()),
-			post_writeback_projection_builder=(build_periodic_report_post_writeback_projection
-				if args.command == "refresh-state" else None),
+			),
+			post_writeback_projection_builder=build_periodic_report_post_writeback_projection,
 		)
 	if args.command == "manager-inbox":
 		from .cli_commands.manager_inbox import handle_manager_inbox
@@ -834,6 +883,8 @@ def _dispatch_common_command(
 				runtime_root_arg=args.runtime_root,
 				output_format=output_format,
 				print_payload=print_payload,
+				standalone_core=_standalone_core(),
+				registry_was_configured=bool(registry_was_configured),
 			)
 		if args.command == "diagnose":
 			return handle_diagnose_command(
@@ -863,15 +914,27 @@ def _dispatch_common_command(
 				print_payload=print_payload,
 				append_cli_rollout_event=append_cli_rollout_event,
 			)
-		from .capabilities.periodic_report.post_writeback_hook import (
-			build_periodic_report_post_writeback_projection,
-			periodic_report_post_writeback_hooks_for_goal,
-		)
 		from .cli_commands.todo import handle_todo_command
 		from .cli_rollout import append_cli_rollout_event
-		from .paths import (
-			effective_runtime_root,
-		)
+		if args.todo_command == "complete":
+			from .capabilities.periodic_report.post_writeback_hook import (
+				build_periodic_report_post_writeback_projection,
+				periodic_report_post_writeback_hooks_for_goal,
+			)
+			from .paths import effective_runtime_root
+
+			post_writeback_hooks = periodic_report_post_writeback_hooks_for_goal(
+				registry_path=registry_path,
+				goal_id=args.goal_id,
+				runtime_root=effective_runtime_root(
+					registry_path,
+					args.runtime_root,
+				),
+			)
+			post_writeback_projection_builder = build_periodic_report_post_writeback_projection
+		else:
+			post_writeback_hooks = ()
+			post_writeback_projection_builder = None
 
 		return handle_todo_command(
 			args,
@@ -880,23 +943,8 @@ def _dispatch_common_command(
 			format_name=output_format(args),
 			print_payload=print_payload,
 			append_cli_rollout_event=append_cli_rollout_event,
-			post_writeback_hooks=(
-				periodic_report_post_writeback_hooks_for_goal(
-					registry_path=registry_path,
-					goal_id=args.goal_id,
-					runtime_root=effective_runtime_root(
-						registry_path,
-						args.runtime_root,
-					),
-				)
-				if args.todo_command == "complete"
-				else ()
-			),
-			post_writeback_projection_builder=(
-				build_periodic_report_post_writeback_projection
-				if args.todo_command == "complete"
-				else None
-			),
+			post_writeback_hooks=post_writeback_hooks,
+			post_writeback_projection_builder=post_writeback_projection_builder,
 		)
 	if args.command == "quota":
 		from .cli_commands.quota import handle_quota_command
@@ -910,9 +958,17 @@ def _dispatch_common_command(
 			append_cli_rollout_event=append_cli_rollout_event,
 		)
 	if args.command == "explore":
-		from .cli_commands.explore import handle_explore_command
+		explore_handler: Callable[..., int | None]
+		if args.explore_command == "turn-context":
+			from .cli_commands.explore_turn_context import handle_explore_turn_context
 
-		return handle_explore_command(
+			explore_handler = handle_explore_turn_context
+		else:
+			from .cli_commands.explore import handle_explore_command
+
+			explore_handler = handle_explore_command
+
+		return explore_handler(
 			args,
 			registry_path=registry_path,
 			runtime_root_arg=args.runtime_root,
@@ -1033,6 +1089,16 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 			args, registry_path=registry_path,
 			registry_was_supplied=user_supplied_registry(raw_argv),
 			print_payload=print_payload, output_format=output_format,
+		)
+	elif args.command == "canary":
+		from .cli_commands.canary import handle_canary_command
+
+		result = handle_canary_command(
+			args,
+			registry_path=registry_path,
+			runtime_root_arg=args.runtime_root,
+			output_format=output_format,
+			print_payload=print_payload,
 		)
 	elif args.command == "deepresearch":
 		from .cli_commands.deepresearch import handle_deepresearch_command
@@ -1168,6 +1234,13 @@ def main(argv: list[str] | None = None) -> int:
 			standalone_core=standalone, workspace_installed=standalone and _workspace_installed()), end="")
 		return 0
 	command = _top_level_command(raw_argv)
+	if command != "doctor" and os.environ.get("LOOPX_BYOC_ZERO_EGRESS", "0") != "0":
+		from .control_plane.runtime.byoc_zero_egress import inspect_byoc_zero_egress
+
+		byoc = inspect_byoc_zero_egress()
+		if byoc is not None and not byoc["ready"]:
+			print(f"LoopX BYOC runtime blocked ({byoc['reason']}). Run loopx doctor for details.", file=sys.stderr)
+			return 2
 	if command is None and _standalone_core():
 		# The canonical global parser handles version and malformed/missing
 		# arguments without importing an intentionally omitted command facade.
@@ -1236,9 +1309,17 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 		register(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command in {"explore", "deepresearch", "external-evidence"} and _standalone_core():
+		parser, subparsers = build_cli_parser()
+		if _command_argv(raw_argv)[:2] == ["explore", "turn-context"]:
+			from .cli_commands.explore_turn_context import register_explore_turn_context
+
+			explore = subparsers.add_parser("explore")
+			register_explore_turn_context(
+				explore.add_subparsers(dest="explore_command", required=True), add_subcommand_format
+			)
+			return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 		from .capabilities.deep_research.catalog_entry import RESEARCH_INSTALL_HINT, research_workflows_installed
 
-		parser, subparsers = build_cli_parser()
 		if not research_workflows_installed(builtin_cli_present=False):
 			parser.error(f"{command} is unavailable in the standalone core. {RESEARCH_INSTALL_HINT}")
 		if command == "explore":
@@ -1278,7 +1359,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 	if command == "history" and "loopx.cli" in sys.modules:
 		# An explicitly loaded facade keeps its existing handler/renderer bindings.
 		return _run_full_cli(raw_argv)
-	if command in _SELECTED_COMMANDS or (command == "explore" and not _standalone_core()):
+	if command in _SELECTED_COMMANDS or (
+		command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
+	):
 		try:
 			args = parse_cli_args(_build_selected_parser(command), raw_argv)
 		except _SelectedParseRejected:

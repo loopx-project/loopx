@@ -38,7 +38,7 @@
       "lines": 1700
     },
     "loopx/capabilities/issue_fix/cli.py": {
-      "any_count": 5,
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/capabilities/reward_memory/utility_reducer.py": {
@@ -80,7 +80,7 @@
       "lines": 662
     },
     "loopx/control_plane/agents/agent_scope.py": {
-      "any_count": 13,
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/control_plane/agents/management_projection.py": {
@@ -89,11 +89,11 @@
       "lines": 826
     },
     "loopx/control_plane/goals/goal_frontier/__init__.py": {
-      "any_count": 115,
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/control_plane/goals/goal_frontier/terminal.py": {
-      "any_count": 15,
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/control_plane/quota/heartbeat_recommendation.py": {
@@ -145,7 +145,7 @@
       "dict_any_count": 0
     },
     "loopx/extensions/lark/presentation/kanban.py": {
-      "any_count": 62,
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/global_registry.py": {
@@ -178,7 +178,7 @@
       "lines": 1427
     },
     "loopx/slash_command_install.py": {
-      "any_count": 11,
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/state_projection.py": {
@@ -187,7 +187,7 @@
       "lines": 795
     },
     "loopx/state_refresh.py": {
-      "any_count": 30,
+      "any_count": 0,
       "dict_any_count": 0
     },
     "loopx/status.py": {
@@ -205,7 +205,7 @@
       "lines": 1062
     },
     "loopx/worker_bridge.py": {
-      "any_count": 28,
+      "any_count": 15,
       "dict_any_count": 0
     }
   },

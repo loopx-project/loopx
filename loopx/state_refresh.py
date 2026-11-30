@@ -56,6 +56,7 @@ from .control_plane.work_items.recommendation_source_io import (
     recommendation_source_context,
     recommendation_source_guard,
 )
+from .control_plane.work_items.replan_context_codec import mark_todo_stride_meta_goal_source
 from .control_plane.work_items.refresh_recommendation import (
     DEFAULT_REFRESH_ACTION as DEFAULT_REFRESH_ACTION,
     RECOMMENDED_ACTION_SOURCE_ACTIVE_NEXT_ACTION as RECOMMENDED_ACTION_SOURCE_ACTIVE_NEXT_ACTION,
@@ -678,6 +679,7 @@ def refresh_state_run(
                 if admission.settlement_readback is not None:
                     persist_external_delivery_pause(admission.settlement_readback, runtime_root, goal_ref=goal_ref)
                 generated_at = qualification.generated_at
+                mark_todo_stride_meta_goal_source(index_path, index_record)
                 runs_dir.mkdir(parents=True, exist_ok=True)
                 json_path, markdown_path = reserve_unique_run_paths(runs_dir, generated_at)
                 index_record["json_path"] = str(json_path)
