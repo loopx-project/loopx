@@ -31,7 +31,7 @@ from benchmark.runtime.scheduler import phase_work_reserve
 
 
 def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> bool:
-    """Return True when a Turn failed pre-dispatch because its work/selection changed."""
+    """Return True only when a pre-dispatch rejection proves zero effects."""
     if result.get("error_code") not in {
         "current_turn_work_changed",
         "current_turn_selection_changed",
@@ -39,14 +39,39 @@ def _is_predispatch_superseded_turn_rejection(result: Mapping[str, object]) -> b
     }:
         return False
     effects = result.get("effects")
-    effects_map = effects if isinstance(effects, Mapping) else {}
-    if effects_map.get("host_invoked") is not False:
+    if not isinstance(effects, Mapping) or "host_invoked" not in effects:
         return False
-    if effects_map.get("durable_writeback") or effects_map.get("quota_spent"):
+    # `build_turn_error_payload(..., execution_started=True)` emits `effects["host_invoked"] = None`
+    # for `current_invocation` exceptions unless explicit `execution_effects` are attached,
+    # while `journal_observation.recorded_effects` carries the authoritative original-turn proof.
+    if effects.get("host_invoked") not in {False, None}:
+        return False
+    if effects.get("durable_writeback") or effects.get("quota_spent"):
         return False
     journal_obs = result.get("journal_observation")
-    recorded = journal_obs.get("recorded_effects") if isinstance(journal_obs, Mapping) else None
-    if isinstance(recorded, Mapping) and any(recorded.values()):
+    if not isinstance(journal_obs, Mapping):
+        return False
+    if journal_obs.get("available") is False:
+        return False
+    if journal_obs.get("status") in {None, "unavailable"}:
+        return False
+    if journal_obs.get("error") is not None or journal_obs.get("readback_error") is not None:
+        return False
+    if journal_obs.get("journal_consistent") is False:
+        return False
+    recorded = journal_obs.get("recorded_effects")
+    if not isinstance(recorded, Mapping):
+        return False
+    state_written = (
+        recorded.get("state_written")
+        if "state_written" in recorded
+        else recorded.get("durable_writeback")
+    )
+    if (
+        recorded.get("host_invoked") is not False
+        or state_written is not False
+        or recorded.get("quota_spent") is not False
+    ):
         return False
     return True
 
