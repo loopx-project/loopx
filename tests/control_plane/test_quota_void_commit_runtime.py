@@ -1086,3 +1086,42 @@ def test_execute_from_preview_holds_lock_and_forwards_original_index_basis(
     assert payload["appended"] is True
     assert timeline == ["lock-enter", "runtime", "lock-exit"]
     assert captured["expected_index_digest"] == preview_basis
+
+
+def test_commit_quota_slot_void_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    runtime_root = tmp_path / "runtime"
+    index_path, _target_path = _write_spend_target(runtime_root)
+    orig_digest = void_commit.quota_spend_index_digest
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def spy_digest(path: Path) -> str | None:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_digest(path)
+
+    def spy_call(_method: str, params: dict[str, Any]) -> dict[str, Any]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return _typed_result(params, runtime_root)
+
+    monkeypatch.setattr(void_commit, "quota_spend_index_digest", spy_digest)
+    monkeypatch.setattr(void_commit, "effect_runtime_result", spy_call)
+
+    payload = commit_quota_slot_void(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=TARGET_AT,
+        before=_decision(2),
+        execute=False,
+        source="heartbeat",
+        reason_summary=REASON,
+    )
+    assert payload["dry_run"] is True
+    assert index_path.is_file()
+    assert len(revisions) == 2
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -16,6 +16,7 @@ import pytest
 from canonical_authority_fixture import initialize_canonical_source_fixture
 from loopx.bootstrap_command_pack import build_start_goal_guided_packet
 from loopx.cli import main
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.goals.planning_batch import (
     CliPlanningBatchBackend,
     DirectPlanningBatchBackend,
@@ -73,6 +74,27 @@ def _run_cli(*argv: str, expected_rc: int = 0) -> dict[str, object]:
     payload = json.loads(out.getvalue())
     assert rc == expected_rc, payload
     return payload
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_cli_in_process(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = main(argv)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+    return subprocess.CompletedProcess(
+        args=[sys.executable, "-m", "loopx.cli", *argv],
+        returncode=rc,
+        stdout=out.getvalue(),
+        stderr=err.getvalue(),
+    )
 
 
 def test_todo_plan_batch_schema_and_help_work_without_goal_id():
@@ -325,12 +347,7 @@ def test_product_cli_advertised_template_binds_input_digest_and_rejects_mismatch
     def run_template(template: str, proposal_file: Path) -> subprocess.CompletedProcess[str]:
         tokens = shlex.split(template.replace("'<proposal.json>'", shlex.quote(str(proposal_file))))
         assert tokens[0] == "loopx"
-        return subprocess.run(
-            [sys.executable, "-m", "loopx.cli", *tokens[1:]],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        return _run_cli_in_process(tokens[1:])
 
     base_proposal = {
         "input_digest": before["input_digest"],
@@ -713,12 +730,7 @@ def test_product_cli_checkpoint_three_command_example_round_trip(
 
     def run_cmd(tokens: list[str]) -> dict[str, object]:
         assert tokens[0] == "loopx"
-        proc = subprocess.run(
-            [sys.executable, "-m", "loopx.cli", *tokens[1:]],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        proc = _run_cli_in_process(tokens[1:])
         assert proc.returncode == 0, proc.stdout + proc.stderr
         return json.loads(proc.stdout)
 

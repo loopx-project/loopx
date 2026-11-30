@@ -164,3 +164,41 @@ print(json.dumps(build_result"""))
     journals = list((worker.root / "goals" / worker.goal_id / "turns").glob("*.json"))
     assert len(journals) == 1
     assert json.loads(journals[0].read_text())["completed_phases"].count("quota_spend") == 1
+
+
+def test_delegation_validation_capture_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import delegation_validation
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def spy_inspect(**_kwargs: object) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"todo": None}
+
+    def spy_effect(_method: str, _params: dict[str, object]) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"state": "ready", "effects": []}
+
+    def spy_files_current(**_kwargs: object) -> bool:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return True
+
+    monkeypatch.setattr(delegation_validation, "inspect_goal_acceptance", spy_inspect)
+    monkeypatch.setattr(delegation_validation, "effect_runtime_result", spy_effect)
+    monkeypatch.setattr(delegation_validation, "validation_effect_files_current", spy_files_current)
+
+    captured = delegation_validation.capture(
+        SimpleNamespace(registry=tmp_path / "registry.json", root=tmp_path / "runtime", goal_id="g1"),
+        {"id": "b1", "agent_id": "a1", "todo_id": None, "workspace": str(tmp_path)},
+    )
+    assert captured["files_current"] is True
+    assert len(revisions) == 3
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
