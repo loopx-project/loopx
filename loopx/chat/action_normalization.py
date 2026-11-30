@@ -32,6 +32,15 @@ class ChatActionNormalizationMixin:
     def _normalize(
         self, action_kind: str, parameters: Mapping[str, Any]
     ) -> dict[str, Any]:
+        """Normalize an action payload inside a single effect-runtime request scope."""
+        from ..control_plane.effect_runtime import effect_runtime_request_scope
+
+        with effect_runtime_request_scope():
+            return self._normalize_scoped(action_kind, parameters)
+
+    def _normalize_scoped(
+        self, action_kind: str, parameters: Mapping[str, Any]
+    ) -> dict[str, Any]:
         # Imported lazily to retain the compatibility helpers in chat_actions
         # without introducing a module initialization cycle.
         from ..chat_actions import (

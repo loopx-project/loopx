@@ -1,7 +1,9 @@
 """Native delivery assumptions, invalidation, recovery and scope isolation."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,63 @@ import sys
 
 import pytest
 
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.turn_driver import codex_context as context
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_entrypoint_inprocess(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    stdin_text: str | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    previous_env = os.environ.copy() if env is not None else None
+    previous_stdin = sys.stdin
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        if env is not None:
+            os.environ.clear()
+            os.environ.update(env)
+        if stdin_text is not None:
+            sys.stdin = io.TextIOWrapper(io.BytesIO(stdin_text.encode("utf-8")), encoding="utf-8")
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        sys.stdin = previous_stdin
+        if previous_env is not None:
+            os.environ.clear()
+            os.environ.update(previous_env)
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return subprocess.CompletedProcess(
+        args=list(argv),
+        returncode=(int(exit_code) if isinstance(exit_code, int) else 0),
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
+    )
 
 
 def test_shared_root_keeps_interleaved_native_sessions_independent(tmp_path, monkeypatch):
@@ -204,8 +262,7 @@ def test_native_configuration_cli_is_read_only_and_usable_without_registry(tmp_p
     assert "max_output_tokens=22000" in native["developer_instructions"]
     assert "max_output_tokens=24000" in native["developer_instructions"]
     assert "hooks.state" not in native and list(tmp_path.iterdir()) == []
-    missing_identity = subprocess.run(command[:-2], cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(repo)}, capture_output=True, text=True, timeout=15)
+    missing_identity = _invoke_entrypoint_inprocess(command[3:-2], cwd=tmp_path)
     assert missing_identity.returncode == 1 and not json.loads(missing_identity.stdout)["ok"]
 
 
@@ -456,9 +513,11 @@ print(json.dumps(prepare_codex_context(json.load(sys.stdin), directory=str(root)
     assert context._state(tmp_path)["cwd"] == str(workspace)
     journal = (tmp_path / "session.json").read_bytes()
     for cwd in (command_cwd, workspace):
-        read = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json", "quota", "context-read",
-            "--codex-context-dir", str(tmp_path), "--goal-id", "fixture", "--agent-id", "agent"],
-            cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=True)
+        read = _invoke_entrypoint_inprocess([
+            "--format", "json", "quota", "context-read",
+            "--codex-context-dir", str(tmp_path), "--goal-id", "fixture", "--agent-id", "agent",
+        ], cwd=cwd, env=env)
+        assert read.returncode == 0, read.stderr
         page = json.loads(read.stdout)
         assert page["ok"] and page["sha256"] == second["recovery"]["sha256"]
     assert (tmp_path / "session.json").read_bytes() == journal
@@ -659,7 +718,6 @@ def test_hook_cli_rejects_changed_page_bytes_and_recovers_original(tmp_path, mon
             alias_target = tmp_path / "same-bytes.json"
             alias_target.write_bytes(source_raw)
             source.symlink_to(alias_target)
-    repo = Path(__file__).resolve().parents[2]
     registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
     cmd = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry), "--runtime-root", str(runtime),
         "--format", "json", "quota", "context-hook", "--context-delivery", "on", "--codex-app",
@@ -670,9 +728,12 @@ def test_hook_cli_rejects_changed_page_bytes_and_recovers_original(tmp_path, mon
             "content": [{"type": "text", "text": json.dumps(page)} for page in values]}
         if nested:
             response = {"exit_code": 0, "output": json.dumps(response)}
-        result = subprocess.run(cmd, input=json.dumps({**event, "hook_event_name": "PostToolUse",
-            "tool_use_id": "capture-read", "tool_response": response}), capture_output=True, text=True,
-            cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(repo)}, timeout=20)
+        result = _invoke_entrypoint_inprocess(
+            cmd[3:],
+            stdin_text=json.dumps({**event, "hook_event_name": "PostToolUse",
+                "tool_use_id": "capture-read", "tool_response": response}),
+            cwd=tmp_path,
+        )
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == {}
 
@@ -1041,8 +1102,11 @@ def test_real_hook_cli_is_transport_only_without_registry_or_installation(tmp_pa
     cmd = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry), "--runtime-root", str(runtime),
         "quota", "context-hook", "--context-delivery", "on", "--codex-app", "--codex-context-dir", str(directory)]
     event = dict(session_id="session", cwd=str(tmp_path), hook_event_name="SessionStart", source="startup")
-    result = subprocess.run(cmd, input=json.dumps(event), capture_output=True, text=True, timeout=20,
-        cwd=Path(__file__).resolve().parents[2])
+    result = _invoke_entrypoint_inprocess(
+        cmd[3:],
+        stdin_text=json.dumps(event),
+        cwd=Path(__file__).resolve().parents[2],
+    )
     assert result.returncode == 0 and json.loads(result.stdout) == {}, result.stderr
     assert context._state(directory)["session_id"] == "session"
     assert not registry.exists() and not runtime.exists()
@@ -1058,13 +1122,20 @@ def test_real_hook_cli_handles_standalone_and_late_postcompact(tmp_path, monkeyp
     assert "candidate" in before
     registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
     installed_cli = os.environ.get("LOOPX_NATIVE_CONTEXT_CLI")
-    cli = [installed_cli] if installed_cli else [sys.executable, "-m", "loopx.entrypoint"]
 
     def hook(name, *, enabled=True, **fields):
-        result = subprocess.run([*cli, "--registry", str(registry), "--runtime-root", str(runtime),
+        hook_args = [
+            "--registry", str(registry), "--runtime-root", str(runtime),
             "quota", "context-hook", "--context-delivery", "on" if enabled else "off", "--codex-app",
-            "--codex-context-dir", str(tmp_path)], input=json.dumps({**event, "hook_event_name": name, **fields}),
-            capture_output=True, text=True, timeout=20, cwd=Path(__file__).resolve().parents[2])
+            "--codex-context-dir", str(tmp_path),
+        ]
+        stdin_payload = json.dumps({**event, "hook_event_name": name, **fields})
+        repo_root = Path(__file__).resolve().parents[2]
+        if installed_cli:
+            result = subprocess.run([installed_cli, *hook_args], input=stdin_payload,
+                capture_output=True, text=True, timeout=20, cwd=repo_root)
+        else:
+            result = _invoke_entrypoint_inprocess(hook_args, stdin_text=stdin_payload, cwd=repo_root)
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
@@ -1113,11 +1184,18 @@ def test_real_hook_cli_retires_unreadable_journal_before_io_recovers(tmp_path, m
     journal.chmod(0o644)  # The real reader must reject a non-private journal.
     registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
     installed_cli = os.environ.get("LOOPX_NATIVE_CONTEXT_CLI")
-    cli = [installed_cli] if installed_cli else [sys.executable, "-m", "loopx.entrypoint"]
-    result = subprocess.run([*cli, "--registry", str(registry),
-        "--runtime-root", str(runtime), "quota", "context-hook", "--context-delivery", "on", "--codex-app",
-        "--codex-context-dir", str(tmp_path)], input=json.dumps({**event, "hook_event_name": "PreCompact"}),
-        capture_output=True, text=True, timeout=20, cwd=Path(__file__).resolve().parents[2])
+    hook_args = [
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "quota", "context-hook", "--context-delivery", "on", "--codex-app",
+        "--codex-context-dir", str(tmp_path),
+    ]
+    stdin_payload = json.dumps({**event, "hook_event_name": "PreCompact"})
+    repo_root = Path(__file__).resolve().parents[2]
+    if installed_cli:
+        result = subprocess.run([installed_cli, *hook_args], input=stdin_payload,
+            capture_output=True, text=True, timeout=20, cwd=repo_root)
+    else:
+        result = _invoke_entrypoint_inprocess(hook_args, stdin_text=stdin_payload, cwd=repo_root)
     assert result.returncode == 0 and json.loads(result.stdout) == {}, result.stderr
     if journal.exists():
         journal.chmod(0o600)  # Simulate IO recovery; never rewrite the candidate.
@@ -1431,3 +1509,90 @@ def test_codex_context_hook_shares_effect_runtime_request_scope(tmp_path, monkey
     assert len(seen) == 3
     assert all(token is not None for token in seen)
     assert len({id(token) for token in seen}) == 1
+
+
+def test_build_boundary_projection_repair_hint_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import projection_repair
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def fake_coverage(required: list[str], grants: list[list[str]]) -> list[list[bool]]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return [[False for _ in required] for _ in grants]
+
+    monkeypatch.setattr(projection_repair, "_write_scope_coverage", fake_coverage)
+    repair = projection_repair.build_boundary_projection_repair_hint(
+        {
+            "write_scope": ["tests/**"],
+            "checkpointed_boundary_authority": {
+                "entries": [{"decision_id": "d1", "active": False, "write_scope": ["docs/**"]}],
+            },
+        },
+        {"open_count": 1},
+        candidate_should_run=True,
+        selected_todo={
+            "todo_id": "todo_1",
+            "status": "open",
+            "task_class": "advancement_task",
+            "required_write_scopes": ["docs/**"],
+        },
+    )
+    assert repair is not None and repair["missing_write_scopes"] == ["docs/**"]
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_record_quota_slot_spend_from_preview_shares_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import spend_commit
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    @contextmanager
+    def fake_admission(**_kwargs: object):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        yield {"ok": True}
+
+    def fake_commit(*_args: object, **_kwargs: object) -> dict:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"payload": {"ok": True, "appended": True}}
+
+    monkeypatch.setattr(spend_commit, "quota_accounting_admission", fake_admission)
+    monkeypatch.setattr(spend_commit, "_quota_spend_commit_result", fake_commit)
+    payload = spend_commit.record_quota_slot_spend_from_preview(
+        {"ok": True, "goal_id": "g1", "expected_index_digest": "sha256:" + "0" * 64},
+        {"runtime_root": str(tmp_path)},
+        goal_id="g1",
+        execute=True,
+    )
+    assert payload["ok"] is True
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_chat_action_normalization_shares_request_scope() -> None:
+    from loopx.chat.action_normalization import ChatActionNormalizationMixin
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    class _DummyNormalizer(ChatActionNormalizationMixin):
+        def _normalize_scoped(self, action_kind: str, parameters):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"action_kind": action_kind, "ok": True}
+
+    result = _DummyNormalizer()._normalize("goal.create", {})
+    assert result["ok"] is True
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

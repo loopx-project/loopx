@@ -17,6 +17,7 @@ import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from loopx.configure_goal import configure_goal
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 from loopx.control_plane.todos.machine_section_projection import render_canonical_todo_sections
 from loopx.control_plane.turn_driver.codex_context import codex_context_hook
@@ -68,6 +69,60 @@ def _run_cli_inprocess(
     if check:
         assert rc == 0, (stdout, stderr)
     return rc, data
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _strip_loopx_cli_prefix(parts: list[str]) -> list[str] | None:
+    if len(parts) >= 3 and parts[1] == "-m" and parts[2] in {"loopx.cli", "loopx.entrypoint"}:
+        return parts[3:]
+    if parts and Path(parts[0]).name in {"loopx", "loopx.exe"}:
+        return parts[1:]
+    return None
+
+
+def _run_emitted_cli_inprocess(
+    cmd: list[str] | str,
+    *,
+    cwd: Path,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    parts = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+    stripped = _strip_loopx_cli_prefix(parts)
+    if stripped is None:
+        return subprocess.run(parts, cwd=cwd, capture_output=True, text=True, check=check)
+
+    from loopx.cli import main as cli_main
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(cwd)
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            try:
+                rc = cli_main(stripped)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    rc = 0
+                elif isinstance(code, int):
+                    rc = code
+                else:
+                    err_buf.write(str(code))
+                    rc = 1
+    finally:
+        os.chdir(previous_cwd)
+    returncode = int(rc) if isinstance(rc, int) else 0
+    stdout = out_buf.getvalue()
+    stderr = err_buf.getvalue()
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, parts, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(parts, returncode, stdout, stderr)
 
 
 def _seed_mature_goal(
@@ -370,12 +425,7 @@ def test_mature_goal_scoped_envelope_inspect_detail_replan_and_settle_parity(tmp
         + " --select /interaction_contract/cli_channel/settlement_plan/identity"
         + f" --select /interaction_contract/agent_channel/work_context/sources/{ga_index}/content/goal_acceptance_contract"
     )
-    captured_cold_read = subprocess.run(
-        shlex.split(recovery_read_cmd),
-        cwd=env["project"],
-        capture_output=True,
-        text=True,
-    )
+    captured_cold_read = _run_emitted_cli_inprocess(recovery_read_cmd, cwd=env["project"])
     assert captured_cold_read.returncode == 0, captured_cold_read.stdout + captured_cold_read.stderr
     read_page = json.loads(captured_cold_read.stdout)
     assert read_page["ok"] is True and read_page["eof"] is True
@@ -398,7 +448,7 @@ def test_mature_goal_scoped_envelope_inspect_detail_replan_and_settle_parity(tmp
         "--select", f"/interaction_contract/agent_channel/work_context/sources/{ga_index}/content/goal_acceptance_contract",
         "--page-bytes", "64000", "--max-page-output-bytes", "64000",
     ]
-    decision_read = subprocess.run(decision_reader_cmd, cwd=env["project"], capture_output=True, text=True)
+    decision_read = _run_emitted_cli_inprocess(decision_reader_cmd, cwd=env["project"])
     assert decision_read.returncode == 0, decision_read.stdout + decision_read.stderr
     decision_selected = {
         row["pointer"]: row["value"]
@@ -410,11 +460,9 @@ def test_mature_goal_scoped_envelope_inspect_detail_replan_and_settle_parity(tmp
     assert decision_selected[f"/interaction_contract/agent_channel/work_context/sources/{ga_index}/content/goal_acceptance_contract"] == wc_ga
 
     # Explore cold_read_command inherits registry & runtime-root and executes verbatim.
-    explore_cold_read = subprocess.run(
-        shlex.split(step1["optional_attachments"][0]["cold_read_command"]),
+    explore_cold_read = _run_emitted_cli_inprocess(
+        step1["optional_attachments"][0]["cold_read_command"],
         cwd=env["project"],
-        capture_output=True,
-        text=True,
     )
     assert explore_cold_read.returncode == 0, explore_cold_read.stderr
     explore_payload = json.loads(explore_cold_read.stdout)
@@ -604,12 +652,7 @@ def test_scoped_acceptance_cold_read_binds_original_workspace_across_sibling_cwd
 
     # Run BOTH emitted cold_read_commands verbatim from Workspace B without adding flags.
     for cmd in (summary_cmd, row_cmd):
-        proc = subprocess.run(
-            shlex.split(cmd),
-            cwd=ws_b["project"],
-            capture_output=True,
-            text=True,
-        )
+        proc = _run_emitted_cli_inprocess(cmd, cwd=ws_b["project"])
         assert proc.returncode == 0, proc.stdout + proc.stderr
         inspected = json.loads(proc.stdout)
         outcomes = inspected["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
@@ -635,7 +678,7 @@ def test_scoped_acceptance_cold_read_binds_original_workspace_across_sibling_cwd
         str(rel_native),
         {"hook_event_name": "SessionStart", "session_id": f"cross-ws-rel-{provider}", "cwd": str(ws_a_rel["project"]), "source": "startup"},
     )
-    rel_proc = subprocess.run(
+    rel_proc = _run_emitted_cli_inprocess(
         [
             sys.executable, "-m", "loopx.cli",
             "--runtime-root", str(ws_a_rel["runtime"]),
@@ -646,8 +689,6 @@ def test_scoped_acceptance_cold_read_binds_original_workspace_across_sibling_cwd
             "--decision-output-root", str(rel_captures),
         ],
         cwd=ws_a_rel["project"],
-        capture_output=True,
-        text=True,
     )
     assert rel_proc.returncode == 0, rel_proc.stdout + rel_proc.stderr
     rel_view = json.loads(rel_proc.stdout)
@@ -658,12 +699,7 @@ def test_scoped_acceptance_cold_read_binds_original_workspace_across_sibling_cwd
         for s in rel_req_ctx["interaction_contract"]["agent_channel"]["work_context"]["sources"]
         if s.get("source") == "goal_acceptance"
     )["outcome_requirements"]
-    rel_cold_proc = subprocess.run(
-        shlex.split(rel_reqs["cold_read_command"]),
-        cwd=ws_b["project"],
-        capture_output=True,
-        text=True,
-    )
+    rel_cold_proc = _run_emitted_cli_inprocess(rel_reqs["cold_read_command"], cwd=ws_b["project"])
     assert rel_cold_proc.returncode == 0, rel_cold_proc.stdout + rel_cold_proc.stderr
     rel_outcomes = json.loads(rel_cold_proc.stdout)["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
     assert len(rel_outcomes) == 9
@@ -762,12 +798,7 @@ def test_captured_turn_recovers_admission_time_outcomes_after_goal_advances(
 
     # 3. Immutable capture readback (both summary and compacted row capture_read_command)
     #    recovers the exact admission-time outcomes/requirements (NO post-admission requirement).
-    summary_capture_proc = subprocess.run(
-        shlex.split(req_reqs["capture_read_command"]),
-        cwd=env["project"],
-        capture_output=True,
-        text=True,
-    )
+    summary_capture_proc = _run_emitted_cli_inprocess(req_reqs["capture_read_command"], cwd=env["project"])
     assert summary_capture_proc.returncode == 0, summary_capture_proc.stdout + summary_capture_proc.stderr
     summary_page = json.loads(summary_capture_proc.stdout)
     assert summary_page["ok"] is True and summary_page["eof"] is True
@@ -778,12 +809,7 @@ def test_captured_turn_recovers_admission_time_outcomes_after_goal_advances(
     assert [r["id"] for r in captured_reqs["outcomes"][1]["requirements"]] == orig_req_ids
     assert all(r["id"] != "hreq-post-admission" for r in captured_reqs["outcomes"][1]["requirements"])
 
-    row_capture_proc = subprocess.run(
-        shlex.split(row1["capture_read_command"]),
-        cwd=env["project"],
-        capture_output=True,
-        text=True,
-    )
+    row_capture_proc = _run_emitted_cli_inprocess(row1["capture_read_command"], cwd=env["project"])
     assert row_capture_proc.returncode == 0, row_capture_proc.stdout + row_capture_proc.stderr
     row_page = json.loads(row_capture_proc.stdout)
     assert row_page["ok"] is True and row_page["eof"] is True
@@ -792,12 +818,7 @@ def test_captured_turn_recovers_admission_time_outcomes_after_goal_advances(
     assert [r["id"] for r in captured_row["requirements"]] == orig_req_ids
 
     # 4. Live cold_read_command and --include-detail goal_acceptance inspect current live revision.
-    live_proc = subprocess.run(
-        shlex.split(req_reqs["cold_read_command"]),
-        cwd=env["project"],
-        capture_output=True,
-        text=True,
-    )
+    live_proc = _run_emitted_cli_inprocess(req_reqs["cold_read_command"], cwd=env["project"])
     assert live_proc.returncode == 0, live_proc.stdout + live_proc.stderr
     live_inspect_reqs = json.loads(live_proc.stdout)["goal_acceptance_contract"]["outcome_requirements"]
     assert live_inspect_reqs["revision"] == admitted_rev + 1
@@ -1018,10 +1039,7 @@ def test_unscoped_prereqs_recovery_and_first_read_keep_file_and_sqlite_lean_with
     pre_read_cmd = pre_required["context_details"]["command_template"].replace(
         "'<pointer>'", shlex.quote(f"{hist_ptr}/requirements"),
     )
-    pre_read = subprocess.run(
-        shlex.split(pre_read_cmd),
-        cwd=env["project"], capture_output=True, text=True,
-    )
+    pre_read = _run_emitted_cli_inprocess(pre_read_cmd, cwd=env["project"])
     assert pre_read.returncode == 0, pre_read.stderr
     pre_selected = json.loads(json.loads(pre_read.stdout)["content"])["selections"]
     assert len(pre_selected) == 1 and len(pre_selected[0]["value"]) == 8
@@ -1054,7 +1072,7 @@ def test_unscoped_prereqs_recovery_and_first_read_keep_file_and_sqlite_lean_with
         page_cmd = shlex.split(claimed_view["first_read_command"])
         if next_offset is not None:
             page_cmd.extend(["--offset", str(next_offset)])
-        first_read = subprocess.run(page_cmd, cwd=env["project"], capture_output=True, text=True)
+        first_read = _run_emitted_cli_inprocess(page_cmd, cwd=env["project"])
         assert first_read.returncode == 0, first_read.stderr
         page = json.loads(first_read.stdout)
         first_chunks.append(page["content"])
@@ -1170,7 +1188,7 @@ def test_explicit_goal_acceptance_detail_retains_historical_requirements_directl
         "'<pointer>'", shlex.quote(f"{plain_hist[0]['supporting_material_pointer']}/requirements"),
     )
     plain_recovered = json.loads(
-        json.loads(subprocess.run(shlex.split(plain_cmd), cwd=env["project"], capture_output=True, text=True, check=True).stdout)["content"]
+        json.loads(_run_emitted_cli_inprocess(plain_cmd, cwd=env["project"], check=True).stdout)["content"]
     )
     assert len(plain_recovered["selections"][0]["value"]) == 8
 
@@ -1228,12 +1246,12 @@ def test_explicit_goal_acceptance_detail_retains_historical_requirements_directl
     assert all(row.get("summary_only") is True and "requirements" not in row for row in hist_ordinary)
     recovered = json.loads(
         json.loads(
-            subprocess.run(
-                shlex.split(hist_ordinary[0]["capture_read_command"].replace(
+            _run_emitted_cli_inprocess(
+                hist_ordinary[0]["capture_read_command"].replace(
                     "outcome_requirements/outcomes/1",
                     "outcome_requirements/outcomes/1/requirements",
-                )),
-                cwd=env["project"], capture_output=True, text=True, check=True,
+                ),
+                cwd=env["project"], check=True,
             ).stdout
         )["content"]
     )
