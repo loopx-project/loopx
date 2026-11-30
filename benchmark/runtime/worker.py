@@ -933,24 +933,31 @@ def run_once(env: dict[str, str]) -> dict:
 
                         atomic_write_private_json(pending_path, pending)
                     if not receipt["ok"] and phase_selected_turn_timeout:
-                        host_failure = (
-                            result.get("host_failure")
-                            if isinstance(result.get("host_failure"), Mapping)
-                            else {}
-                        )
-                        reason = result.get("reason")
-                        if result.get("result_kind") == "host_failure" and (
-                            reason == "codex_cli_timeout"
-                            or host_failure.get("kind") == "timeout"
-                            or (
-                                reason == "codex_cli_stop_unconfirmed"
-                                and turn_timeout_budget is not None
-                                and turn_work_deadline is not None
-                                and (
-                                    time.time() >= turn_work_deadline - 1.0
-                                    or work_wall_seconds >= max(0.0, turn_timeout_budget - 1.0)
+                        raw_host_failure = result.get("host_failure")
+                        normalized_failure: Mapping[str, object] | None = None
+                        if isinstance(raw_host_failure, Mapping):
+                            try:
+                                from loopx.control_plane.turn_driver.host_failure import (
+                                    normalize_host_failure_record,
                                 )
+
+                                normalized_failure = normalize_host_failure_record(raw_host_failure)
+                            except (TypeError, ValueError):
+                                normalized_failure = None
+                        budget_exhausted = (
+                            turn_timeout_budget is not None
+                            and turn_work_deadline is not None
+                            and (
+                                time.time() >= turn_work_deadline - 1.0
+                                or work_wall_seconds >= max(0.0, turn_timeout_budget - 1.0)
                             )
+                        )
+                        if (
+                            result.get("result_kind") == "host_failure"
+                            and result.get("reason") == "codex_cli_timeout"
+                            and normalized_failure is not None
+                            and normalized_failure.get("kind") == "executor_timeout"
+                            and budget_exhausted
                         ):
                             receipt["budget_exhausted"] = True
     except subprocess.TimeoutExpired:

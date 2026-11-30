@@ -454,50 +454,22 @@ def _turn_phase_env(
     return env, clock
 
 
-@pytest.mark.parametrize(
-    "cli_payload",
-    [
-        {"ok": False, "result_kind": "host_failure", "reason": "codex_cli_timeout"},
-        {
-            "ok": False,
-            "result_kind": "host_failure",
-            "reason": "other_reason",
-            "host_failure": {"kind": "timeout"},
-        },
-    ],
-    ids=["codex_cli_timeout", "host_failure_kind_timeout"],
-)
-def test_turn_phase_selected_timeout_sets_budget_exhausted_and_exits_75(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_payload: dict[str, object]
-):
-    env, _clock = _turn_phase_env(
-        tmp_path, monkeypatch, work_seconds=30.0, cli_payload=cli_payload
-    )
-    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
-    rc = worker.main()
-    assert rc == 75
-    receipt = _receipt(env)
-    assert receipt["ok"] is False
-    assert receipt["budget_exhausted"] is True
+def _timeout_host_failure() -> dict[str, object]:
+    from loopx.control_plane.turn_driver.host_failure import build_host_failure_record
+
+    return build_host_failure_record("executor_timeout", attempt=1)
 
 
-def test_turn_phase_stop_unconfirmed_at_deadline_exits_75_and_scheduler_replan_stops_cleanly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-):
+def _run_turn_scheduler_phase_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_payload: dict[str, object],
+    *, work_seconds: float, cli_advance_clock_seconds: float, second_tick: bool = False,
+) -> tuple[int, dict[str, object], list[str], int | None]:
     from tests import test_external_scheduler_worker as scheduler_fixture
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     scheduler = scheduler_fixture.worker
-    payload = {
-        "ok": False,
-        "result_kind": "host_failure",
-        "reason": "codex_cli_stop_unconfirmed",
-        "quota_slot_spend_count": 0,
-    }
     env, _clock = _turn_phase_env(
-        tmp_path,
-        monkeypatch,
-        work_seconds=30.0,
-        cli_payload=payload,
+        tmp_path, monkeypatch, work_seconds=work_seconds, cli_payload=cli_payload,
     )
     repo_root = str(Path(__file__).resolve().parents[2])
     entry = tmp_path / "turn_phase_worker.py"
@@ -508,14 +480,14 @@ def test_turn_phase_stop_unconfirmed_at_deadline_exits_75_and_scheduler_replan_s
         "from types import SimpleNamespace\n"
         "from benchmark.runtime import worker\n"
         f"deadline = float({env['LOOPX_PHASE_DEADLINE_EPOCH']!r})\n"
-        "clock = [deadline - 190.0]\n"
+        f"clock = [deadline - {160.0 + work_seconds!r}]\n"
         "worker.time = SimpleNamespace(time=lambda: clock[0], time_ns=time.time_ns, monotonic=time.monotonic)\n"
         "orig = worker.native_child_process\n"
         "@contextmanager\n"
         "def advancing(*a, **kw):\n"
         "    with orig(*a, **kw) as proc:\n"
         "        yield proc\n"
-        "        clock[0] += 29.5\n"
+        f"        clock[0] += {cli_advance_clock_seconds!r}\n"
         "worker.native_child_process = advancing\n"
         "raise SystemExit(worker.main())\n",
         encoding="utf-8",
@@ -548,14 +520,152 @@ def test_turn_phase_stop_unconfirmed_at_deadline_exits_75_and_scheduler_replan_s
         "_observe_worker_replan",
         lambda _p, _a, _att, status: observed_statuses.append(status) if status else None,
     )
-    assert scheduler.run_worker(args) == 0
+    rc = scheduler.run_worker(args)
+    rc2 = scheduler.run_worker(args) if second_tick else None
+    return rc, _receipt(env), observed_statuses, rc2
+
+
+def test_turn_confirmed_phase_timeout_sets_budget_exhausted_and_stops_scheduler_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+):
+    payload = {
+        "ok": False,
+        "result_kind": "host_failure",
+        "reason": "codex_cli_timeout",
+        "host_failure": _timeout_host_failure(),
+        "quota_slot_spend_count": 0,
+    }
+    direct_dir = tmp_path / "direct"
+    direct_dir.mkdir()
+    env, _clock = _turn_phase_env(
+        direct_dir,
+        monkeypatch,
+        work_seconds=30.0,
+        cli_payload=payload,
+        cli_advance_clock_seconds=29.5,
+    )
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    assert worker.main() == 75
+    direct_receipt = _receipt(env)
+    assert direct_receipt["ok"] is False
+    assert direct_receipt["budget_exhausted"] is True
+
+    rc, sched_receipt, observed_statuses, _ = _run_turn_scheduler_phase_timeout(
+        tmp_path / "sched",
+        monkeypatch,
+        payload,
+        work_seconds=30.0,
+        cli_advance_clock_seconds=29.5,
+    )
+    assert rc == 0
     assert observed_statuses == []
-    receipt = _receipt(env)
-    assert receipt["budget_exhausted"] is True
-    assert receipt["ok"] is False
+    assert sched_receipt["budget_exhausted"] is True
+    assert sched_receipt["ok"] is False
     out = capsys.readouterr().out
     assert "status=wake_requested_stop wake_rc=75" in out
     assert "replan_outcome_unknown" not in out
+
+
+def test_turn_stop_unconfirmed_at_deadline_preserves_failure_and_replan_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+):
+    payload = {
+        "ok": False,
+        "result_kind": "host_failure",
+        "reason": "codex_cli_stop_unconfirmed",
+        "quota_slot_spend_count": 0,
+    }
+    direct_dir = tmp_path / "direct"
+    direct_dir.mkdir()
+    env, _clock = _turn_phase_env(
+        direct_dir,
+        monkeypatch,
+        work_seconds=30.0,
+        cli_payload=payload,
+        cli_advance_clock_seconds=29.5,
+    )
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    assert worker.main() == 1
+    direct_receipt = _receipt(env)
+    assert direct_receipt["ok"] is False
+    assert not direct_receipt.get("budget_exhausted")
+
+    rc, sched_receipt, observed_statuses, rc2 = _run_turn_scheduler_phase_timeout(
+        tmp_path / "sched",
+        monkeypatch,
+        payload,
+        work_seconds=30.0,
+        cli_advance_clock_seconds=29.5,
+        second_tick=True,
+    )
+    assert rc == 1
+    assert rc2 == 2
+    assert observed_statuses == ["replan_outcome_unknown"]
+    assert sched_receipt["ok"] is False
+    assert not sched_receipt.get("budget_exhausted")
+    assert "status=host_failure_hold kind=unknown attempt=1 next=original_host_recovery" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "cli_payload",
+    [
+        {
+            "ok": False,
+            "result_kind": "host_failure",
+            "reason": "codex_cli_timeout",
+            "host_failure": {"kind": "timeout"},
+        },
+        {
+            "ok": False,
+            "result_kind": "host_failure",
+            "reason": "other_reason",
+            "host_failure": {"kind": "timeout"},
+        },
+        {
+            "ok": False,
+            "result_kind": "host_failure",
+            "reason": "codex_cli_timeout",
+        },
+    ],
+    ids=["invalid_kind_timeout_with_reason", "invalid_kind_timeout_other_reason", "missing_host_failure"],
+)
+def test_turn_unregistered_or_invalid_host_failure_exits_1_without_budget_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_payload: dict[str, object],
+):
+    env, _clock = _turn_phase_env(
+        tmp_path,
+        monkeypatch,
+        work_seconds=30.0,
+        cli_payload=cli_payload,
+        cli_advance_clock_seconds=29.5,
+    )
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    assert worker.main() == 1
+    receipt = _receipt(env)
+    assert receipt["ok"] is False
+    assert not receipt.get("budget_exhausted")
+
+
+def test_turn_codex_cli_timeout_with_remaining_budget_exits_1_without_budget_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    env, _clock = _turn_phase_env(
+        tmp_path,
+        monkeypatch,
+        work_seconds=60.0,
+        cli_payload={
+            "ok": False,
+            "result_kind": "host_failure",
+            "reason": "codex_cli_timeout",
+            "host_failure": _timeout_host_failure(),
+        },
+        cli_advance_clock_seconds=30.0,
+    )
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    assert worker.main() == 1
+    receipt = _receipt(env)
+    assert receipt["ok"] is False
+    assert not receipt.get("budget_exhausted")
 
 
 def test_turn_independent_earlier_timeout_does_not_set_budget_exhausted(
@@ -566,7 +676,12 @@ def test_turn_independent_earlier_timeout_does_not_set_budget_exhausted(
         monkeypatch,
         work_seconds=300.0,
         independent=10.0,
-        cli_payload={"ok": False, "result_kind": "host_failure", "reason": "codex_cli_timeout"},
+        cli_payload={
+            "ok": False,
+            "result_kind": "host_failure",
+            "reason": "codex_cli_timeout",
+            "host_failure": _timeout_host_failure(),
+        },
         cli_advance_clock_seconds=10.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
