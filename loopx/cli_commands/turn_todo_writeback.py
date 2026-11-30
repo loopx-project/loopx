@@ -14,6 +14,7 @@ from ..control_plane.effect_runtime import EffectRuntimeRemoteError
 from ..control_plane.goals.acceptance import (
     GoalAcceptanceRejected, inspect_goal_acceptance, public_goal_acceptance, refine_goal_outcome,
 )
+from ..control_plane.quota.execution_preparation import RefreshTaskLeaseUnavailable
 from ..control_plane.quota.settlement import SettlementIdentity
 from ..control_plane.todos.mutation_api import add_goal_todo, complete_goal_todo
 from ..control_plane.turn_driver.replan_successor import (
@@ -128,6 +129,8 @@ def refresh_turn_candidate(
         return refresh_state_fn(**kwargs)
     try:
         return refresh_state_fn(**kwargs)
+    except RefreshTaskLeaseUnavailable:
+        raise
     except (
         ReplanWritebackRejected,
         LocalCoordinationAuthorityRejection,
@@ -244,6 +247,8 @@ def materialize_replan_successor_before_refresh(
             _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
                                   runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=False)
         return None
+    except RefreshTaskLeaseUnavailable:
+        raise
     except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
         return _rejection_payload(exc)
     except EffectRuntimeRemoteError as exc:
@@ -356,6 +361,8 @@ def build_replan_task_validator(
             return {"status": "failed", "validator_kind": "callback",
                     "summary": _safe_validation_summary(f"independent native semantic replan preview rejected ({code})", exc),
                     "recovery_kind": "replan_required"}
+        except RefreshTaskLeaseUnavailable:
+            raise
         except (ValueError, LocalCoordinationAuthorityRejection, GoalAcceptanceRejected) as exc:
             return {"status": "failed", "validator_kind": "callback",
                     "summary": _safe_validation_summary("independent native semantic replan preview rejected", exc),

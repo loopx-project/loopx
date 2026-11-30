@@ -1029,3 +1029,43 @@ def test_todoless_autonomous_replan_failed_task_postcondition_reinvokes_host_wit
     assert out_ok["status"] == "committed", out_ok
     assert calls["host"] == 2
     assert "nonexistent_outcome" in seen_remediation[1]
+
+
+def test_refresh_turn_candidate_reraises_refresh_task_lease_unavailable(tmp_path: Path) -> None:
+    from loopx.cli_commands.turn_todo_writeback import refresh_turn_candidate
+    from loopx.control_plane.quota.execution_preparation import RefreshTaskLeaseUnavailable
+    from loopx.control_plane.quota.settlement import SettlementIdentity
+
+    def failing_refresh(**_kwargs: Any) -> dict[str, object]:
+        raise RefreshTaskLeaseUnavailable("lease unavailable for Turn")
+
+    identity = SettlementIdentity(
+        goal_id="fixture-goal",
+        agent_id="codex-fixture",
+        todo_id="todo_fixture0001",
+        turn_instance_id="turn-1",
+    )
+    with pytest.raises(RefreshTaskLeaseUnavailable, match="lease unavailable"):
+        refresh_turn_candidate(
+            {
+                "result_kind": "validated_progress",
+                "classification": "fixture_progress",
+                "recommended_action": "Continue",
+                "delivery_batch_scale": "single_surface",
+                "delivery_outcome": "outcome_progress",
+            },
+            refresh_state_fn=failing_refresh,
+            split_vision_fn=lambda _r: (None, None),
+            registry_path=tmp_path / "registry.json",
+            runtime_root_arg=str(tmp_path / "runtime"),
+            goal_id="fixture-goal",
+            agent_id="codex-fixture",
+            selected_todo={"todo_id": "todo_fixture0001"},
+            settlement_identity=identity,
+            delivery_workspace_path=tmp_path,
+            task_lease_proof={"idempotency_key": "k1", "expected_version": 1},
+            rebound_lease_active=False,
+            retry_failed_turn=False,
+            no_global_sync=True,
+            goal_ref=None,
+        )
