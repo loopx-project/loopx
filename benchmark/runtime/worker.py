@@ -669,9 +669,13 @@ def run_once(env: dict[str, str]) -> dict:
             phase_deadline_epoch=env.get("LOOPX_PHASE_DEADLINE_EPOCH"))
     session_wake = None
     phase_work_deadline = None
+    turn_phase_deadline: float | None = None
+    turn_phase_reserve = 0.0
+    initial_turn_timeout = execution.timeout_seconds
     phase_selected_turn_timeout = False
     turn_timeout_budget: float | None = None
     turn_work_deadline: float | None = None
+    pending: dict[str, object] = {}
     official_worker_deadline = (
         time.time() + execution.timeout_seconds
         if execution.official_stop_hook and execution.timeout_seconds is not None
@@ -701,17 +705,21 @@ def run_once(env: dict[str, str]) -> dict:
             if execution.mode == "heartbeat" or execution.official_stop_hook:
                 phase_work_deadline = phase_deadline - reserve
             elif execution.mode == "turn" and math.isfinite(phase_deadline):
-                phase_work_deadline = phase_deadline
+                # Do not clamp outer communicate at phase_deadline: keep the
+                # 150s allowance so a dispatched Turn child can finish reporting
+                # codex_cli_stop_unconfirmed and resume_turn_key cleanly.
+                turn_phase_deadline = phase_deadline
+                turn_phase_reserve = reserve
                 turn_work_budget = remaining - reserve
                 turn_work_deadline = phase_deadline - reserve
                 phase_selected_turn_timeout = (
-                    execution.timeout_seconds is None
-                    or turn_work_budget <= execution.timeout_seconds
+                    initial_turn_timeout is None
+                    or turn_work_budget <= initial_turn_timeout
                 )
                 turn_timeout_budget = turn_work_budget if phase_selected_turn_timeout else None
             execution = replace(
-                execution, timeout_seconds=(remaining - reserve if execution.timeout_seconds is None
-                                             else min(execution.timeout_seconds, remaining - reserve))
+                execution, timeout_seconds=(remaining - reserve if initial_turn_timeout is None
+                                             else min(initial_turn_timeout, remaining - reserve))
             )
         claim_ttl_seconds = claim_ttl_seconds_from_env(env)
         prepare_codex_home(
@@ -848,6 +856,28 @@ def run_once(env: dict[str, str]) -> dict:
                     lock = wake_context.enter_context(try_exclusive_file_lock(pending_path))
                     if lock is None:
                         raise RuntimeError("Another benchmark wake owns the pending Turn")
+                    if turn_phase_deadline is not None:
+                        remaining_before_launch = turn_phase_deadline - time.time()
+                        if remaining_before_launch <= turn_phase_reserve:
+                            receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
+                            return receipt
+                        turn_work_budget = remaining_before_launch - turn_phase_reserve
+                        turn_work_deadline = turn_phase_deadline - turn_phase_reserve
+                        phase_selected_turn_timeout = (
+                            initial_turn_timeout is None
+                            or turn_work_budget <= initial_turn_timeout
+                        )
+                        turn_timeout_budget = (
+                            turn_work_budget if phase_selected_turn_timeout else None
+                        )
+                        execution = replace(
+                            execution,
+                            timeout_seconds=(
+                                turn_work_budget
+                                if initial_turn_timeout is None
+                                else min(initial_turn_timeout, turn_work_budget)
+                            ),
+                        )
                     pending = pending_turn(pending_path, turn_id, execution)
                     receipt["turn_instance_id"] = pending["turn_instance_id"]
                 command = (
@@ -901,7 +931,7 @@ def run_once(env: dict[str, str]) -> dict:
                                 except subprocess.TimeoutExpired:
                                     # This specific wait selected the phase cap. A
                                     # renderer/provider/independent timeout is not it.
-                                    if phase_limited:
+                                    if phase_limited and execution.mode != "turn":
                                         receipt["budget_exhausted"] = True
                                     raise
                                 receipt["return_code"] = process.returncode
@@ -963,6 +993,31 @@ def run_once(env: dict[str, str]) -> dict:
     except subprocess.TimeoutExpired:
         receipt["ok"] = False
         receipt["timed_out"] = True
+        if (
+            execution.mode == "turn"
+            and stage == "execute"
+            and pending.get("turn_instance_id")
+            and not pending.get("resume_turn_key")
+        ):
+            try:
+                from loopx.control_plane.runtime.document_io import (
+                    atomic_write_private_json,
+                )
+                from loopx.control_plane.turn_driver.journal_store import (
+                    find_loopx_turn_key_by_instance,
+                )
+
+                recovered_key = find_loopx_turn_key_by_instance(
+                    Path(env["LOOPX_RUNTIME_ROOT"]),
+                    goal_id=env["LOOPX_GOAL_ID"],
+                    agent_id=env["LOOPX_AGENT_ID"],
+                    turn_instance_id=str(pending["turn_instance_id"]),
+                )
+                if recovered_key:
+                    pending["resume_turn_key"] = recovered_key
+                    atomic_write_private_json(pending_path, pending)
+            except Exception:
+                pass
     except BaseException as exc:
         receipt["ok"] = False
         receipt.update(_error_tail(exc))
