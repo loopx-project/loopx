@@ -15,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import {
   goalHeartbeatReceiptsFromSnapshot,
+  heartbeatReceiptStatus,
   readGoalRolloutEventSnapshot,
   strictGoalRolloutEvents,
 } from "../../loopx/control_plane/rollout_receipt_log.ts";
@@ -607,4 +608,85 @@ test("a quota audit cannot manufacture a missing heartbeat receipt", async (t) =
     surface: scope.surface, stateKey: scope.state_key,
   });
   await assert.rejects(readFile(statePath, "utf8"), { code: "ENOENT" });
+});
+
+test("heartbeatReceiptStatus handles earlier, duplicate, unterminated, and superseding receipts in one scan", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  assert.equal(
+    await heartbeatReceiptStatus({
+      runtimeRoot,
+      goalId: scope.goal_id,
+      agentId: scope.agent_id,
+      turnInstanceId: "turn-target",
+    }),
+    "missing",
+  );
+
+  // An earlier receipt for another Turn does not retire a subsequent Turn.
+  await appendReceipt(runtimeRoot, "turn-earlier");
+  assert.equal(
+    await heartbeatReceiptStatus({
+      runtimeRoot,
+      goalId: scope.goal_id,
+      agentId: scope.agent_id,
+      turnInstanceId: "turn-target",
+    }),
+    "missing",
+  );
+
+  // Target receipt + duplicate same-Turn receipt remain fresh.
+  await appendReceipt(runtimeRoot, "turn-target");
+  await appendReceipt(runtimeRoot, "turn-target");
+  // An unterminated trailing superseding row never committed and cannot retire turn-target.
+  const path = receiptPath(runtimeRoot);
+  await appendFile(
+    path,
+    JSON.stringify({
+      schema_version: "loopx_rollout_event_v0",
+      event_kind: "quota_should_run",
+      goal_id: scope.goal_id,
+      agent_id: scope.agent_id,
+      run_id: "turn-unterminated",
+    }),
+    "utf8",
+  );
+  assert.equal(
+    await heartbeatReceiptStatus({
+      runtimeRoot,
+      goalId: scope.goal_id,
+      agentId: scope.agent_id,
+      turnInstanceId: "turn-target",
+    }),
+    "fresh",
+  );
+
+  // Reset trailing incomplete line before committing a genuine later Turn,
+  // even when followed by another copy of turn-target.
+  await writeFile(
+    path,
+    `${[
+      "turn-earlier",
+      "turn-target",
+      "turn-later",
+      "turn-target",
+    ]
+      .map((runId) => JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        event_kind: "quota_should_run",
+        goal_id: scope.goal_id,
+        agent_id: scope.agent_id,
+        run_id: runId,
+      }))
+      .join("\n")}\n`,
+    "utf8",
+  );
+  assert.equal(
+    await heartbeatReceiptStatus({
+      runtimeRoot,
+      goalId: scope.goal_id,
+      agentId: scope.agent_id,
+      turnInstanceId: "turn-target",
+    }),
+    "stale",
+  );
 });
