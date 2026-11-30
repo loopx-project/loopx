@@ -1429,3 +1429,104 @@ def test_reject_is_terminal_without_executor_claim(tmp_path: Path) -> None:
     assert rejected["status"] == "rejected"
     assert rejected["operation"]["claim"] is None
     assert rejected["operation"]["outcome"]["outcome"] == "rejected_by_operator"
+
+
+def test_operation_handoff_entrypoints_reuse_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+    from loopx.control_plane.collaboration.operation_handoff import pending_operation_handoffs
+
+    service, store = _service(tmp_path)
+    root = store.root.parent.parent
+    handler = _managed_handler(service, store)
+    native = {"thread_id": "owned-managed-thread", "host_turn_id": "native-turn-spy"}
+
+    confirmed = []
+    for key in ("spy-handoff-1", "spy-handoff-2"):
+        req = _request()
+        req["idempotency_key"] = key
+        req["normalized_parameters"].pop("executor")
+        req["normalized_parameters"]["projection"]["simulated"] = False
+        proposal = handler("loopx_operation", {"action": "prepare", "request": req}, native)["proposal"]
+        delivered = store.record_operation_delivery(proposal["proposal_id"], delivery=_delivery(proposal))
+        confirmed.append(
+            store.decide_operation(proposal["proposal_id"], decision="confirm", confirmation=_confirmation(delivered))
+        )
+
+    fingerprint_calls = 0
+    rpc_calls: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_rpc = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint():
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_rpc(method, params=None, *args, **kwargs):
+        rpc_calls.append(method)
+        return real_rpc(method, params, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_rpc)
+
+    agent_id = EXECUTION_ACTOR["agent_id"]
+    managed_actor = {
+        "goal_id": GOAL_ID,
+        "agent_id": agent_id,
+        "todo_id": "todo-managed",
+        "host_surface": "loopx-managed-codex",
+        "thread_id": native["thread_id"],
+        "profile_digest": "c" * 64,
+        "model": "test-model",
+        "reasoning_effort": "xhigh",
+        "host_turn_id": native["host_turn_id"],
+    }
+    first = confirmed[0]
+
+    with collaboration_goal_scope(
+        service.registry_path, goal_id=GOAL_ID, agents=(agent_id,),
+    ) as scope:
+        fingerprint_calls = 0
+        rpc_calls.clear()
+        handoffs = pending_operation_handoffs(
+            root,
+            GOAL_ID,
+            agent_id,
+            registry_path=service.registry_path,
+            scope=scope,
+            cursor_scope="a" * 64,
+        )
+        assert len(handoffs["items"]) == 2
+        assert len(rpc_calls) >= 2
+        assert fingerprint_calls == 1
+
+    fingerprint_calls = 0
+    rpc_calls.clear()
+    consumed = agent_operation_action(
+        root,
+        service.registry_path,
+        proposal_id=first["proposal_id"],
+        actor=managed_actor,
+        action="consume",
+        consumption_id="spy-consume-1",
+    )
+    assert consumed["execution_allowed"] is True
+    assert len(rpc_calls) >= 2
+    assert fingerprint_calls == 1
+
+    fingerprint_calls = 0
+    rpc_calls.clear()
+    reported = agent_operation_action(
+        root,
+        service.registry_path,
+        proposal_id=first["proposal_id"],
+        actor=managed_actor,
+        action="report",
+        outcome=_agent_result(first, "spy-consume-1", result="executed"),
+    )
+    assert reported["ok"] is True
+    assert len(rpc_calls) >= 2
+    assert fingerprint_calls == 1

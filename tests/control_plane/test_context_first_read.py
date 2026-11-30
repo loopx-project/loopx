@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from argparse import Namespace
+import contextlib
 from copy import deepcopy
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -17,6 +20,72 @@ from loopx.cli_commands.quota_capture import handle_native_context_command
 from loopx.control_plane.turn_driver import codex_context
 from loopx.control_plane.turn_driver.decision_capture import capture_page_range
 from tests.control_plane.codex_checkpoint_fixture import selected_context_values
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_entrypoint_stdout(
+    argv: list[str], *, cwd: Path | None = None, via_subprocess: bool = False,
+) -> tuple[int, str, str]:
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.entrypoint", *argv],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.returncode, result.stdout, result.stderr
+    return _invoke_loopx_entrypoint(argv, cwd=cwd)
+
+
+def _run_cli_fast(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+) -> tuple[int, dict]:
+    if via_subprocess:
+        from test_quota_settlement_cli import _run_cli
+
+        kwargs = {"raw_guard": raw_guard}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return _run_cli(registry_path, runtime, *args, **kwargs)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    code, stdout, _stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    return code, json.loads(stdout)
 
 
 def test_small_native_navigation_keeps_both_reader_routes():
@@ -212,10 +281,12 @@ def test_native_selection_opening_fits_before_candidate_scope(tmp_path, monkeypa
     runtime = tmp_path / "unused-runtime"
 
     def cli(*args):
-        output = subprocess.check_output([sys.executable, "-m", "loopx.entrypoint",
-            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args])
+        code, output, stderr = _run_entrypoint_stdout([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *args,
+        ])
+        assert code == 0, stderr
         result = json.loads(output)
-        assert result["ok"] and len(output) <= 12000
+        assert result["ok"] and len(output.encode("utf-8")) <= 12000
         return result
 
     def read(command):
@@ -397,7 +468,7 @@ def test_cba_active_write_scope_stays_on_demand_while_summary_counts_stay_on_pag
 def test_claim_preparation_keeps_required_write_scopes_off_quota_surface(tmp_path, monkeypatch, provider):
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_repository_write_todo, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _initialize_git_checkout, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _initialize_git_checkout, _spend_run_count, _write_fixture,
     )
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
@@ -422,7 +493,7 @@ def test_claim_preparation_keeps_required_write_scopes_off_quota_surface(tmp_pat
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
 
     def cli(*args):
-        code, result = _run_cli(registry, runtime, *args, cwd=workspace)
+        code, result = _run_cli_fast(registry, runtime, *args, cwd=workspace)
         assert code == 0 and result["ok"], result
         return result
 
@@ -588,14 +659,12 @@ def test_cli_initial_pages_prioritize_required_facts_and_keep_the_complete_index
     view = native_context_capture_view(decision, tmp_path)
     raw = Path(view["recovery"]["path"]).read_bytes()
     registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
-    base = [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
-        "--runtime-root", str(runtime), "--format", "json"]
+    base = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
 
     def invoke(command):
         words = shlex.split(command)
-        result = subprocess.run([*base, *words[words.index("quota"):]], cwd=tmp_path,
-            capture_output=True, text=True, check=False)
-        return result.returncode, json.loads(result.stdout)
+        code, stdout, _stderr = _run_entrypoint_stdout([*base, *words[words.index("quota"):]], cwd=tmp_path)
+        return code, json.loads(stdout)
 
     words = shlex.split(view["first_read_command"])
     for option in ("--page-bytes", "--max-page-output-bytes"):
@@ -784,12 +853,12 @@ def test_cli_current_goal_and_action_precede_complete_scoped_preferences(tmp_pat
         words = shlex.split(command)
         for option in ("--page-bytes", "--max-page-output-bytes"):
             words[words.index(option) + 1] = "8192"
-        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
-            "--runtime-root", str(runtime), "--format", "json", *words[words.index("quota"):]],
-            cwd=tmp_path, capture_output=True, text=True, check=False)
-        page = json.loads(result.stdout)
-        assert result.returncode == 0 and page["ok"] and page["offset"] == len(content), page
-        assert len(result.stdout.encode()) <= 8192
+        result_code, stdout, stderr = _run_entrypoint_stdout([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *words[words.index("quota"):],
+        ], cwd=tmp_path)
+        page = json.loads(stdout)
+        assert result_code == 0 and page["ok"] and page["offset"] == len(content), (stderr, page)
+        assert len(stdout.encode("utf-8")) <= 8192
         assert capture_page_range(page, raw=raw, digest=view["recovery"]["sha256"]) is None
         pages.append(page)
         content += page["content"].encode()
@@ -821,7 +890,7 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
     from test_codex_context_lifecycle import deliver, setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count, _initialize_fixture_authority,
-        _run_cli, _spend_run_count, _write_fixture,
+        _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
     from loopx.boundary_authority import build_checkpointed_boundary_authority_entry
@@ -866,7 +935,7 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
     event = setup(journal, monkeypatch)
 
     def cli(*args):
-        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        code, result = _run_cli_fast(registry, runtime, *args, cwd=project)
         assert code == 0 and result["ok"], result
         return result
 
@@ -1495,8 +1564,9 @@ def test_native_ready_opening_bounds_suggested_outcomes(
     command = view["first_read_command"]
     while command:
         words = shlex.split(command)
-        page = json.loads(subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-            *words[words.index("quota"):]]))
+        code, stdout, stderr = _run_entrypoint_stdout(["--format", "json", *words[words.index("quota"):]])
+        assert code == 0, stderr
+        page = json.loads(stdout)
         assert page["ok"], page
         opening_pages.append(page)
         command = page.get("next_command")
@@ -1548,8 +1618,11 @@ def test_native_ready_opening_bounds_suggested_outcomes(
         assert f"{outcomes_path}/0" not in consumed and f"{outcomes_path}/1" not in consumed
 
         detail_words = shlex.split(view["recovery"]["command"] + " --select " + f"{outcomes_path}/0")
-        detail_page = json.loads(subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-            *detail_words[detail_words.index("quota"):]]))
+        detail_code, detail_stdout, detail_stderr = _run_entrypoint_stdout([
+            "--format", "json", *detail_words[detail_words.index("quota"):],
+        ])
+        assert detail_code == 0, detail_stderr
+        detail_page = json.loads(detail_stdout)
         assert detail_page["ok"] and detail_page["eof"]
         deliver(tmp_path, event, [detail_page])
         assert f"{outcomes_path}/0" in codex_context._state(tmp_path).get("consumed_pointers", {})
@@ -1570,7 +1643,7 @@ def test_native_ready_opening_bounds_suggested_outcomes(
 
 def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents(tmp_path, monkeypatch):
     from test_codex_context_lifecycle import setup
-    from test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _initialize_fixture_authority, _run_cli, _write_fixture
+    from test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _initialize_fixture_authority, _write_fixture
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -1579,7 +1652,7 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
     state.write_text(state.read_text(encoding="utf-8").replace("status: active-read-only", "status: active"), encoding="utf-8")
     registry.write_text(registry.read_text(encoding="utf-8").replace('"active-read-only"', '"active"'), encoding="utf-8")
     _initialize_fixture_authority(project, runtime, provider="sqlite", handoff_mode="hard_lease")
-    code, claim = _run_cli(registry, runtime, "todo", "claim", "--goal-id", GOAL_ID,
+    code, claim = _run_cli_fast(registry, runtime, "todo", "claim", "--goal-id", GOAL_ID,
         "--todo-id", TODO_ID, "--agent-id", AGENT_ID, "--claimed-by", AGENT_ID, cwd=project)
     assert code == 0 and claim["ok"], claim
     for oid in ("first", "second", "third", "fourth"):
@@ -1594,9 +1667,9 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
                 } for item in range(25)],
                 "source": {"ref": f"fixture:{oid}-{index}", "summary": ("Supporting source evidence. " * 14).strip()},
             }), encoding="utf-8")
-            code, inspected = _run_cli(registry, runtime, "goal-acceptance", "inspect", "--goal-id", GOAL_ID, cwd=project)
+            code, inspected = _run_cli_fast(registry, runtime, "goal-acceptance", "inspect", "--goal-id", GOAL_ID, cwd=project)
             assert code == 0 and inspected["ok"], inspected
-            code, refined = _run_cli(registry, runtime, "goal-acceptance", "refine", "--goal-id", GOAL_ID,
+            code, refined = _run_cli_fast(registry, runtime, "goal-acceptance", "refine", "--goal-id", GOAL_ID,
                 "--agent-id", AGENT_ID, "--document", str(document),
                 "--expected-provider-revision", inspected["provider_revision"],
                 "--operation-id", f"op-{oid}-{index}", "--execute", cwd=project)
@@ -1605,7 +1678,7 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
     journal.mkdir(mode=0o700)
     captures.mkdir(mode=0o700)
     setup(journal, monkeypatch)
-    code, packet = _run_cli(registry, runtime, "quota", "should-run", "--codex-app",
+    code, packet = _run_cli_fast(registry, runtime, "quota", "should-run", "--codex-app",
         "--context-delivery", "on", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", TODO_ID, "--turn-instance-id", "cli-bounded-opening",
         "--codex-context-dir", str(journal), "--decision-output-root", str(captures), cwd=project)
@@ -1615,7 +1688,7 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
         parts = []
         while command:
             words = shlex.split(command)
-            rc, page = _run_cli(registry, runtime, *words[words.index("quota"):], cwd=project)
+            rc, page = _run_cli_fast(registry, runtime, *words[words.index("quota"):], cwd=project)
             assert rc == 0 and page["ok"], page
             parts.append(page["content"])
             command = page.get("next_command")
@@ -1905,8 +1978,9 @@ def test_native_first_read_reuses_requirement_bodies_after_canonical_correction(
         result = []
         while command:
             words = shlex.split(command)
-            page = json.loads(subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-                *words[words.index("quota"):]]))
+            code, stdout, stderr = _run_entrypoint_stdout(["--format", "json", *words[words.index("quota"):]])
+            assert code == 0, stderr
+            page = json.loads(stdout)
             assert page["ok"]
             result.append(page)
             command = page.get("next_command")
@@ -2012,8 +2086,8 @@ def test_native_first_read_reuses_only_observed_current_fields(tmp_path, monkeyp
         found = []
         while command:
             words = shlex.split(command)
-            out = subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-                *words[words.index("quota"):]])
+            code, out, stderr = _run_entrypoint_stdout(["--format", "json", *words[words.index("quota"):]])
+            assert code == 0, stderr
             page = json.loads(out)
             assert page["ok"], page
             found.append(page)
@@ -2105,12 +2179,12 @@ def test_native_first_read_goal_narrative_reuse(tmp_path, monkeypatch, decision,
         pages, size, offset = [], 0, 0
         while command:
             words = shlex.split(command)
-            stdout = subprocess.check_output([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-                *words[words.index("quota"):]])
+            code, stdout, stderr = _run_entrypoint_stdout(["--format", "json", *words[words.index("quota"):]])
+            assert code == 0, stderr
             page = json.loads(stdout)
             assert page["ok"] and page["offset"] == offset, page
             pages.append(page)
-            size += len(stdout)
+            size += len(stdout.encode("utf-8"))
             offset += len(page["content"].encode())
             command = page.get("next_command")
         assert pages[-1]["eof"] and offset == pages[-1]["total_bytes"]
@@ -2418,7 +2492,7 @@ def test_native_first_read_reuses_only_observed_write_scope(tmp_path, monkeypatc
     from test_codex_context_lifecycle import deliver, setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -2439,7 +2513,7 @@ def test_native_first_read_reuses_only_observed_write_scope(tmp_path, monkeypatc
     scope_path = "/goal_boundary/write_scope"
 
     def cli(*args, registry_path=registry):
-        code, payload = _run_cli(registry_path, runtime, *args, cwd=project)
+        code, payload = _run_cli_fast(registry_path, runtime, *args, cwd=project)
         assert code == 0 and payload["ok"], payload
         return payload
 
@@ -2475,9 +2549,10 @@ def test_native_first_read_reuses_only_observed_write_scope(tmp_path, monkeypatc
 
     def read_page(command):
         words = shlex.split(command)
-        result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
-            *words[words.index("quota"):]], cwd=project, capture_output=True)
-        return result.returncode, json.loads(result.stdout), len(result.stdout)
+        code, stdout, _stderr = _run_entrypoint_stdout(
+            ["--format", "json", *words[words.index("quota"):]], cwd=project,
+        )
+        return code, json.loads(stdout), len(stdout.encode("utf-8"))
 
     def read(command):
         pages, size, offset = [], 0, 0
@@ -2611,7 +2686,7 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
     from test_codex_context_lifecycle import deliver, setup
     from test_quota_settlement_cli import (
         AGENT_ID, ALTERNATIVE_TODO_ID, GOAL_ID, TODO_ID, _heartbeat_receipt_count,
-        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+        _initialize_fixture_authority, _spend_run_count, _write_fixture,
     )
     from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -2641,7 +2716,7 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
     captures.mkdir(mode=0o700)
 
     def cli(*args):
-        code, payload = _run_cli(registry, runtime, *args, cwd=project)
+        code, payload = _run_cli_fast(registry, runtime, *args, cwd=project)
         assert code == 0 and payload["ok"], payload
         return payload
 
@@ -2687,13 +2762,15 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
         pages, size, offset = [], 0, 0
         while command:
             args = shlex.split(command)
-            stdout = subprocess.check_output([sys.executable, "-m", "loopx.entrypoint",
+            code, stdout, stderr = _run_entrypoint_stdout([
                 "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-                *args[args.index("quota"):]], cwd=project)
+                *args[args.index("quota"):],
+            ], cwd=project)
+            assert code == 0, stderr
             page = json.loads(stdout)
             assert page["ok"] and page["offset"] == offset, page
             pages.append(page)
-            size += len(stdout)
+            size += len(stdout.encode("utf-8"))
             offset += len(page["content"].encode())
             command = page.get("next_command")
         assert pages[-1]["eof"] and offset == pages[-1]["total_bytes"]

@@ -211,3 +211,188 @@ def test_operation_source_appearing_after_committed_read_is_observed_on_next_rea
     with pytest.raises(ValueError):
         read_inbox(tmp_path, registry, "research", "worker")
     assert {p: p.read_bytes() for p in reads} == reads
+
+
+def test_inbox_multi_rpc_entrypoints_reuse_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from examples.operation_action_fixtures import confirmation as _confirmation, delivery as _delivery, request as _request
+    from loopx.chat_action_store import ChatActionStore
+    from loopx.chat_actions import ChatActionService
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import inbox
+    from loopx.control_plane.collaboration.request_control_source import execute_request_control
+    from loopx.control_plane.goals.activation import build_goal_activation
+
+    # Legacy fixture: inbox.pending() fans out into pending_operation_handoffs() -> >= 3 RPCs.
+    legacy_root = tmp_path / "legacy-runtime"
+    legacy_project = tmp_path / "legacy-project"
+    legacy_project.mkdir(parents=True)
+    (legacy_project / "ACTIVE_GOAL_STATE.md").write_text("---\ngoal_id: goal-op\n---\n", encoding="utf-8")
+    legacy_registry = legacy_project / ".loopx" / "registry.json"
+    legacy_registry.parent.mkdir(parents=True)
+    legacy_registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": "goal-op",
+                        "repo": str(legacy_project),
+                        "state_file": "ACTIVE_GOAL_STATE.md",
+                        "activation": build_goal_activation(
+                            state="active",
+                            updated_at="2026-01-01T00:00:00Z",
+                            reason="fixture active",
+                        ),
+                        "coordination": {
+                            "registered_agents": ["worker", "source"],
+                            "thread_agent_bindings": [
+                                {"agent_id": "worker", "host_surface": "codex-app", "thread_id": "thread-spy"},
+                            ],
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    brief = {
+        "schema_version": "collaboration_brief_v0",
+        "purpose": "Inspect the artifact",
+        "context": "Keep request-scope spy inputs synthetic",
+        "constraints": [],
+        "inputs": [],
+        "acceptance": ["Return checked findings"],
+        "return_requirement": "Reply to the source",
+    }
+    request(legacy_root, legacy_registry, "goal-op", "source", "worker", "spy-legacy", brief)
+    op_request = _request(goal_id="goal-op")
+    op_request["normalized_parameters"]["agent_id"] = "worker"
+    op_request["normalized_parameters"]["operation_kind"] = "finance.order.execute"
+    op_request["normalized_parameters"]["destination_account_ref"] = "account:synthetic-fixture"
+    op_request["normalized_parameters"]["projection"]["simulated"] = False
+    op_request["normalized_parameters"]["executor"] = {
+        "kind": "agent_session",
+        "revision": "agent-session-handoff-v0",
+        "host_surface": "codex-app",
+        "thread_id": "thread-spy",
+    }
+    store = ChatActionStore(legacy_root / "chat" / "actions")
+    proposal = ChatActionService(store=store, registry_path=legacy_registry).preview(op_request)
+    delivered = store.record_operation_delivery(proposal["proposal_id"], delivery=_delivery(proposal))
+    store.decide_operation(proposal["proposal_id"], decision="confirm", confirmation=_confirmation(delivered))
+
+    # Source-session fixture: acknowledge() and record_result() each invoke lifecycle + publication RPCs.
+    root = tmp_path / "exact-runtime"
+    registry = tmp_path / "exact-registry.json"
+    with source_session_registry_transaction(
+        registry,
+        operation="create_inbox_spy_fixture",
+        create=lambda: {
+            "profile_id": "source_session_v1",
+            "common_runtime_root": str(root),
+            "goals": [
+                {
+                    "id": "goal-a",
+                    "repo": str(tmp_path),
+                    "status": "active",
+                    "goal_instance_id": "ginst_" + "a" * 32,
+                    "coordination": {"registered_agents": ["worker", "source"]},
+                }
+            ],
+            "session_bindings": [],
+            "session_receipts": [],
+            "lifetime_receipts": [],
+        },
+    ) as transaction:
+        transaction.commit(transaction.payload_copy())
+    goal_ref = {"goal_id": "goal-a", "goal_instance_id": "ginst_" + "a" * 32}
+    created = request(root, registry, "goal-a", "source", "worker", "spy-req", brief, caller_goal_ref=goal_ref)
+    request_id = created["request_id"]
+    inspected = execute_request_control(
+        registry_path=registry,
+        runtime_root=root,
+        goal_ref=goal_ref,
+        receiver_agent_id="worker",
+        request_id=request_id,
+        actor_agent_id="worker",
+        operation="inspect",
+        execute=True,
+    )
+    view = inspected["view"]
+    revised = execute_request_control(
+        registry_path=registry,
+        runtime_root=root,
+        goal_ref=goal_ref,
+        receiver_agent_id="worker",
+        request_id=request_id,
+        actor_agent_id="source",
+        operation="revise",
+        execute=True,
+        parameters={
+            "operation_id": "spy-revise",
+            "expected_revision": view["revision"],
+            "expected_digest": view["revision_digest"],
+            "brief": {**brief, "context": "Revised controlled synthetic artifact"},
+            "reason": "Seed request_control for multi-RPC assessment.",
+        },
+    )["view"]
+
+    fingerprint_calls = 0
+    rpc_calls: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_rpc = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint():
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_rpc(method, params=None, *args, **kwargs):
+        rpc_calls.append(method)
+        return real_rpc(method, params, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_rpc)
+
+    with collaboration_goal_scope(legacy_registry, goal_id="goal-op", agents=("worker",)) as legacy_scope:
+        fingerprint_calls = 0
+        rpc_calls.clear()
+        page = pending(legacy_root, "goal-op", "worker", scope=legacy_scope)
+        assert len(page["items"]) == 1 and len(page["operation_handoffs"]) == 1
+        assert len(rpc_calls) >= 2
+        assert fingerprint_calls == 1
+
+    with collaboration_goal_scope(registry, goal_id="goal-a", agents=("worker",)) as scope:
+        exact_page = pending(root, "goal-a", "worker", scope=scope)
+        row = exact_page["items"][0]
+
+        fingerprint_calls = 0
+        rpc_calls.clear()
+        acked = inbox.acknowledge(
+            root,
+            "goal-a",
+            "worker",
+            request_id,
+            "adopt",
+            "Inspecting artifact.",
+            scope=scope,
+            request_revision=revised["revision"],
+            request_revision_digest=revised["revision_digest"],
+        )
+        assert acked["ok"] is True
+        assert len(rpc_calls) >= 2
+        assert fingerprint_calls == 1
+
+        fingerprint_calls = 0
+        rpc_calls.clear()
+        recorded = inbox.record_result(
+            root,
+            row,
+            "conclusion",
+            "Verified finding.",
+            scope=scope,
+            route={"goal_ref": goal_ref},
+            request_revision=revised["revision"],
+        )
+        assert recorded["ok"] is True
+        assert len(rpc_calls) >= 2
+        assert fingerprint_calls == 1
