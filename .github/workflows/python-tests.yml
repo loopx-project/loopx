@@ -87,7 +87,8 @@ jobs:
           extra=()
           if [[ "$FORCE_FULL" == true ]]; then extra+=(--force-full); fi
           if [[ "$EVENT_NAME" == pull_request ]]; then
-            python scripts/ci/review_gate.py classify --base "$BASE_SHA" --head "$HEAD_SHA" --plan impact-plan.json "${extra[@]}" >> "$GITHUB_OUTPUT"
+            python scripts/ci/review_gate.py classify --base "$BASE_SHA" --head "$HEAD_SHA" \
+              --tested-merge "$CHECKOUT_SHA" --plan impact-plan.json "${extra[@]}" >> "$GITHUB_OUTPUT"
           else
             python scripts/ci/review_gate.py classify --base "$CHECKOUT_SHA" --head "$CHECKOUT_SHA" --non-pr --plan impact-plan.json >> "$GITHUB_OUTPUT"
           fi
@@ -659,6 +660,9 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: package-lock.json
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - name: Install test dependencies
         run: |
           python -m pip install --disable-pip-version-check -e ".[test]"
