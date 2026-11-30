@@ -494,7 +494,8 @@ For an Antigravity App Goal, generate the ordinary thin heartbeat with
 `.loopx/registry.json` uses that project's route, even inside another Git checkout.
 Use the same private capture root across Turns.
 LoopX defaults to the runtime's `context-delivery` directory. Use the returned
-`quota context-read` commands for the current capture and any exact baseline.
+navigation's `quota context-read` commands for the current capture and any exact
+baseline. The file Delta includes the corresponding paths and SHA-256 digests.
 A different or missing `ANTIGRAVITY_CONVERSATION_ID` or an unavailable baseline
 returns the current full view. A file baseline does not establish retained
 model input or authorize work. Pass `--context-delivery off` to return to full

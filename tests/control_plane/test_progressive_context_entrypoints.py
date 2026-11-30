@@ -167,6 +167,14 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     assert delivery["target"]["session_id"] == "conversation-one"
     assert requirement in json.dumps(current)
 
+    for key in ("recovery", "baseline_reference"):
+        _, published_reference = read_context_read_reference(second[key]["reference_file"])
+        assert delivery[key]["path"] == published_reference["path"]
+        assert delivery[key]["sha256"] == published_reference["sha256"]
+        assert "command" not in delivery[key]
+        assert "instruction" not in delivery[key]
+        assert second[key]["command"]
+
     def full(target, source):
         return {"schema_version": "context_delivery_v1", "mode": "full",
             "target": target, "context": source, "ancestry": 0}

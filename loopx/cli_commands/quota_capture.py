@@ -96,7 +96,19 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     ancestry = projected.get("ancestry", 0)
     publish_wire = captured_recovery is None and not (typed and mode == "full")
     wire = directory / "delivery.json"
-    raw = _native_output_bytes(projected) if publish_wire else b""
+    wire_payload = projected
+    if (publish_wire and context_directory is None and mode == "delta"
+            and projected.get("continuity_basis") == "captured_file"):
+        # Standalone file navigation already supplies both complete reader
+        # commands. Preserve their exact file bindings inside the change tree's
+        # envelope without repeating the commands and reader instructions.
+        wire_payload = dict(projected)
+        for key in ("recovery", "baseline_reference"):
+            pointer = projected.get(key)
+            if isinstance(pointer, dict):
+                wire_payload[key] = {name: value for name, value in pointer.items()
+                    if name not in ("command", "instruction")}
+    raw = _native_output_bytes(wire_payload) if publish_wire else b""
     reference = ({"path": str(wire), "sha256": hashlib.sha256(raw).hexdigest()}
         if publish_wire else captured_recovery or projected["recovery"])
     current = captured_recovery or (projected.get("recovery") if typed else None) or reference
@@ -212,7 +224,7 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     # A guard exposes only a small reference, after its immutable target exists.
     # Do not publish an unused delta or register two competing pending views.
     if publish_wire:
-        write_decision_capture(wire, projected)
+        write_decision_capture(wire, wire_payload)
     from ..control_plane.turn_driver.codex_context import register_native_context_view
 
     observed = register_native_context_view(context_directory,
