@@ -1,0 +1,44 @@
+"""configure-goal --registered-agent never clears a roster from values that parse to no id."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from loopx.configure_goal import configure_goal
+from loopx.control_plane.testing.canary_harness import write_fixture_registry
+
+
+def _registry(tmp_path: Path) -> Path:
+    project = tmp_path / "project"
+    project.mkdir()
+    state = project / "state.md"
+    state.write_text("---\nstatus: active\n---\n# Example\n", encoding="utf-8")
+    registry = tmp_path / "registry.json"
+    write_fixture_registry(project=project, runtime_root=tmp_path / "runtime", registry_path=registry,
+                           goal_id="selected", domain="engineering", adapter_kind="generic_project_goal_v0",
+                           state_file=str(state), registered_agents=["agent-a", "agent-b"])
+    return registry
+
+
+def _roster(registry: Path) -> list[str]:
+    return json.loads(registry.read_text())["goals"][0].get("coordination", {}).get("registered_agents", [])
+
+
+@pytest.mark.parametrize("values", [[""], [","], [" , "], ["", ","]])
+@pytest.mark.parametrize("execute", [False, True])
+def test_empty_or_delimiter_only_values_are_rejected(tmp_path: Path, values: list[str], execute: bool) -> None:
+    registry = _registry(tmp_path)
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="delimiter-only values"):
+        configure_goal(registry_path=registry, goal_id="selected", registered_agents=values, execute=execute)
+    assert registry.read_bytes() == before
+
+
+def test_valid_ids_and_explicit_clear_keep_working(tmp_path: Path) -> None:
+    registry = _registry(tmp_path)
+    configure_goal(registry_path=registry, goal_id="selected", registered_agents=["agent-a,,agent-c"], execute=True)
+    assert _roster(registry) == ["agent-a", "agent-c"]
+    configure_goal(registry_path=registry, goal_id="selected", clear_registered_agents=True, execute=True)
+    assert _roster(registry) == []
