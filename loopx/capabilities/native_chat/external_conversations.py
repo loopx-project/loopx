@@ -28,6 +28,7 @@ from ...chat_store import (
     ChatSessionStore,
     _atomic_write_json as _atomic_write_json,
     _read_json as _read_json,
+    public_chat_turn,
     RESUMABLE_SESSION_STATES,
 )
 from ...control_plane import effect_runtime
@@ -1647,11 +1648,11 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             observations["background_turn_ids"] = completed_turn_ids(controller, current["session_id"])
         if row["command"] in {"status", "help"}:
             active_id = current.get("active_turn_id") if current else None
+            active = public_chat_turn(controller.store.load_turn(current["session_id"], active_id)) if active_id else None
             observations = {"context": selected["context"],
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "queued_count": len(controller.store.queued_turns(current["session_id"])) if current else 0,
-                "active_turn": ({key: value for key, value in controller.store.load_turn(current["session_id"], active_id).items()
-                    if key != "attachments"} if active_id else None)}
+                "active_turn": ({key: value for key, value in active.items() if key != "attachments"} if active else None)}
             if row["command"] == "status" and target:
                 observations["automation_cadence"] = self._automation_cadence_observation(target)
         # Routing needs presence, not private image bytes. Persisted attachments

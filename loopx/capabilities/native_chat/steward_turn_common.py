@@ -2,12 +2,24 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+
+from ...control_plane.effect_program import SettlementIdentity
+from ...control_plane.runtime.effect_client_errors import (
+    EffectRuntimeResponseAmbiguous,
+    EffectRuntimeTransientIOError,
+)
+from ...control_plane.turn_driver.transaction import (
+    LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
+    LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
+)
+from ...control_plane.turn_driver.turn_contract_generated import LoopXTurnResultKind
 
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeAdapter
@@ -18,6 +30,7 @@ if TYPE_CHECKING:
     )
 
 MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS = 300
+SAVED_REPORT_CANDIDATE_SUFFIX = ".saved-candidate"
 _WORKER_EXITED_ERROR = (
     "The LoopX Chat execution worker exited before this turn finished. "
     "Your conversation is saved; execution may have occurred. This turn was not retried automatically."
@@ -452,6 +465,123 @@ def report_turn(
             raise ValueError(f"the report {label} continuation changed its original identity")
         return continued
     return original
+
+
+def _recovered_steward_result_matches_journal(
+    execution: Mapping[str, object],
+    *,
+    runtime_root: Path,
+    identity: SettlementIdentity,
+    turn_key: str,
+) -> bool:
+    from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+    from ...control_plane.turn_driver.recovery import LOOPX_TURN_RECOVERY_AUDIT_SCHEMA_VERSION
+    from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
+    from ...paths import validate_goal_id_path_segment
+
+    recovery = as_mapping(execution.get("recovery"))
+    planned, actual = as_mapping(recovery.get("planned")), as_mapping(recovery.get("actual"))
+    if (
+        recovery.get("schema_version") != LOOPX_TURN_RECOVERY_AUDIT_SCHEMA_VERSION
+        or planned.get("action") != "continue"
+        or planned.get("reinvoke_host") is not False
+        or actual.get("status") != "finished"
+        or actual.get("journal_status") != "committed"
+        or actual.get("host_invoked") is not False
+    ):
+        return False
+    try:
+        path = turn_journal_path(runtime_root, goal_id=validate_goal_id_path_segment(identity.goal_id), turn_key=turn_key)
+        journal = load_turn_journal(path)
+    except (OSError, ValueError):
+        return False
+    if (
+        journal is None or journal.get("status") != "committed"
+        or journal.get("receipt") != execution.get("receipt")
+        or journal.get("settlement_result") != execution.get("settlement_result")
+        or journal.get("result_kind") != execution.get("result_kind")
+    ):
+        return False
+    transaction = as_mapping(as_mapping(journal.get("plan")).get("transaction"))
+    journal_identity = as_mapping(as_mapping(transaction.get("settlement_plan")).get("identity"))
+    if journal_identity.get("turn_instance_id") != identity.turn_instance_id:
+        return False
+    proof = interpret_turn_journal_projection(journal, goal_id=identity.goal_id, agent_id=identity.agent_id, turn_key=turn_key)
+    effects = as_mapping(proof.get("recorded_effects"))
+    return proof.get("replay_legal") is True and effects.get("state_written") is True and effects.get("quota_spent") is True
+
+
+def committed_steward_result_matches_request(
+    result: object, request: Mapping[str, object], *, runtime_root: Path,
+) -> bool:
+    """Qualify the saved material Turn and bind its receipt to this Chat request."""
+    execution = as_mapping(result)
+    receipt = as_mapping(execution.get("receipt"))
+    actor = as_mapping(request.get("actor"))
+    lineage = as_mapping(receipt.get("lineage"))
+    goal_id, agent_id, turn_key = actor.get("goal_id"), actor.get("agent_id"), execution.get("resume_turn_key")
+    todo_id, turn_instance_id = request.get("todo_id"), request.get("turn_instance_id")
+    if (
+        execution.get("schema_version") != LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+        or execution.get("status") != "committed"
+        or execution.get("ok") is not True
+        or execution.get("dry_run") is not False
+        or execution.get("result_kind") not in (LoopXTurnResultKind.VALIDATED_PROGRESS, LoopXTurnResultKind.VALIDATED_COMPLETION)
+        or receipt.get("schema_version") != LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION
+        or receipt.get("ok") is not True or receipt.get("status") != "committed"
+        or as_mapping(execution.get("settlement_result")).get("ok") is not True
+        or as_mapping(execution.get("scheduler")).get("completed") is not True
+        or not isinstance(goal_id, str) or not isinstance(agent_id, str) or not isinstance(turn_key, str)
+        or not isinstance(todo_id, str) or not isinstance(turn_instance_id, str)
+        or receipt.get("turn_key") != turn_key
+        or lineage.get("goal_id") != goal_id or lineage.get("agent_id") != agent_id
+        or lineage.get("todo_id") != todo_id
+    ):
+        return False
+
+    from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
+
+    # The runtime may temporarily withhold the proof while the saved Turn stays readable.
+    with suppress(EffectRuntimeResponseAmbiguous, EffectRuntimeTransientIOError):
+        try:
+            identity = SettlementIdentity(goal_id, agent_id, todo_id, turn_instance_id)
+            effect_id = receipt.get("settlement_effect_id")
+            if identity.effect_id != effect_id and request.get("work_kind") == "report":
+                # Stopped reports may settle a saved editorial candidate for this same window.
+                identity = replace(identity, turn_instance_id=turn_instance_id + SAVED_REPORT_CANDIDATE_SUFFIX)
+            if identity.effect_id != effect_id:
+                return False
+        except ValueError:
+            return False
+        try:
+            ValidatedTurnReceipt.from_execution(execution)
+        except (TypeError, ValueError):
+            # An effect completed in a prior attempt may be absent from this invocation's flags.
+            return _recovered_steward_result_matches_journal(
+                execution, runtime_root=runtime_root, identity=identity, turn_key=turn_key,
+            )
+        return True
+    return False
+
+
+def has_committed_steward_result(
+    store: StewardStoreProtocol, turn: Mapping[str, object], *, runtime_root: Path, include_response: bool = False,
+) -> bool:
+    """Read qualified material settlement from the original Chat Turn."""
+    request = as_mapping(turn.get("loopx_request"))
+    session_id = as_mapping(request.get("actor")).get("session_id")
+    turn_id = turn.get("turn_id")
+    if not isinstance(session_id, str) or turn.get("session_id") != session_id or not isinstance(turn_id, str):
+        return False
+    if include_response and committed_steward_result_matches_request(
+        as_mapping(turn.get("response")).get("native_loopx"), request, runtime_root=runtime_root,
+    ):
+        return True
+    return any(
+        event.get("kind") == "native_loopx.result"
+        and committed_steward_result_matches_request(event.get("payload"), request, runtime_root=runtime_root)
+        for event in store.events_after(session_id, turn_id, None)
+    )
 
 
 def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[str, object]:
