@@ -226,25 +226,15 @@ export interface CoordinationMessage {
   resultFile?: { name: string; size: number; truncated?: boolean };
 }
 export interface HandoverTarget { agent: string; model?: string }
-/** How another account of the same agent takes over: a copy of the conversation, or a brief. Absent on older daemons. */
-export type HandoverMethod = 'resume' | 'summary';
-export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean; method?: HandoverMethod }
-/** Quota-aware context compression ahead of the handover: another agent (a third-party bridge,
- *  say) reads the hub's transcript and writes the brief, so official-account quota buys no summarizing.
- *  `agents` are asked in order, the next when one is unavailable or fails; none means a native
- *  /compact in place. Absent on older daemons. */
-export interface AutoCompactSettings { enabled: boolean; threshold: number; agents: HandoverTarget[]; minChars: number; chunkChars: number; maxChars: number }
-export interface AutoCompactStatus { last?: { threadId: string; successorId?: string; native: boolean; chars: number; chunks: number; at: string }; error?: { threadId: string; message: string; at: string }; skipped?: { threadId: string; reason: string; chars: number; at: string } }
+export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean }
 /** A watch waiting for the thread's agent quota to reset; the daemon then resends the failed turn. */
 export interface ResumeView { origin: 'user' | 'global'; resetsAt: string | null; nextCheckAt: string; lastError?: string }
 /** A transient failure the daemon is retrying by itself (`turn.retry` marks each attempt). */
 export interface AutoRetryView { attempts: number; max: number; nextAt: string }
 export interface AutoHandoverView {
   enabled: boolean; source: 'thread' | 'collaboration' | 'global'; override: boolean | null;
-  state?: 'checking' | 'preparing' | 'countdown' | 'stopped' | 'failed';
-  target?: HandoverTarget; deadline?: string; reason?: 'near' | 'exhausted'; error?: string;
-  /** Where a preparing handover is; all but `summary` are past the point of calling it off. */
-  step?: 'summary' | 'switch' | 'copy' | 'handover';
+  state?: 'checking' | 'forking' | 'forked' | 'preparing' | 'countdown' | 'stopped' | 'failed';
+  target?: HandoverTarget; deadline?: string; reason?: 'near' | 'exhausted'; forkedThreadId?: string; error?: string;
   /** Present when this thread waits for its quota to come back; absent on older daemons. */
   resume?: ResumeView | null;
 }
@@ -284,6 +274,8 @@ export interface Thread {
   forkedFrom: string | null;
   /** Root thread id of a grouped fork family, if this thread is a grouped sub-conversation. */
   forkGroup?: string | null;
+  /** Kind of derived thread nested under a topic: native fork, new-session handoff, or side-chat ask. */
+  forkKind?: 'fork' | 'handoff' | 'ask' | null;
   /** Short purpose tag for a forked sub-conversation (e.g. "analyze one-pager", "write code"). */
   forkTag?: string | null;
   handover?: { sourceId: string; title: string; agent: string; mode?: 'continue' | 'branch'; automatic?: boolean; detached?: boolean; method?: 'resume' | 'summary'; sourceSeq?: number; sourceMoved?: boolean } | null;
@@ -1465,17 +1457,12 @@ export class Api {
   }
 
   /** `forward` reads the eight turns after `after`, from the conversation's beginning on; otherwise the newest eight before `before`. */
-  historyPage(id: string, before?: number, after?: number, chain = false, signal?: AbortSignal, forward = false): Promise<HistoryPage> {
+  historyPage(id: string, before?: number, after?: number, signal?: AbortSignal, forward = false): Promise<HistoryPage> {
     const params = new URLSearchParams();
     if (before) params.set('before', String(before));
     if (after) params.set('after', String(after));
-    if (chain) params.set('chain', '1');
     if (forward) params.set('forward', '1');
     return this.request('GET', `/api/threads/${id}/history${params.size ? `?${params}` : ''}`, undefined, { signal });
-  }
-
-  historyHandover(id: string, full = false): Promise<{ source: { sourceId: string; agent: string; title: string }; method: 'resume' | 'summary' | null; turnId: string | null; reason: string | null; size: number; preview: string; text?: string }> {
-    return this.request('GET', `/api/threads/${id}/history/handover${full ? '?text=1' : ''}`);
   }
 
   historySummary(id: string, turn: string, cursor?: number, version?: number): Promise<{ prompt: string; text: string; snapshotSeq: number; nextOffset: number | null }> {
@@ -1486,8 +1473,8 @@ export class Api {
     return this.request('GET', `/api/threads/${id}/history?head=1`);
   }
 
-  historyWork(id: string, ref: DetailRef, cursor?: number, chain = false): Promise<HistoryWork> {
-    return this.request('GET', `/api/threads/${id}/history/work?${chain ? 'chain=1&' : ''}turn=${encodeURIComponent(ref.turnId)}&id=${ref.id}${cursor ? `&cursor=${cursor}&version=${ref.version}` : ''}`);
+  historyWork(id: string, ref: DetailRef, cursor?: number): Promise<HistoryWork> {
+    return this.request('GET', `/api/threads/${id}/history/work?turn=${encodeURIComponent(ref.turnId)}&id=${ref.id}${cursor ? `&cursor=${cursor}&version=${ref.version}` : ''}`);
   }
 
   historyDetail(id: string, ref: DetailRef, cursor?: number, path?: string): Promise<HistoryDetail> {
@@ -1530,6 +1517,10 @@ export class Api {
     worktree?: boolean;
     /** In no project: the hub gives the thread a scratch folder of its own; `cwd` is ignored. */
     scratch?: boolean;
+    /** Optional parent topic id to nest this derived thread under in the sidebar. */
+    forkGroup?: string | null;
+    /** Kind of derived thread nested under a parent topic. */
+    forkKind?: 'fork' | 'handoff' | 'ask' | null;
   }): Promise<Thread> {
     return this.request('POST', '/api/threads', input);
   }
@@ -1801,6 +1792,10 @@ export class Api {
       done?: boolean;
       /** Places the thread on the board by hand; clears done. */
       stage?: ProgressReport['stage'];
+      /** Root topic id to nest under, or null to promote out to a standalone topic. */
+      forkGroup?: string | null;
+      /** Kind of derived thread nested under a topic. */
+      forkKind?: 'fork' | 'handoff' | 'ask' | null;
       /** Short purpose tag for a grouped forked sub-conversation. */
       forkTag?: string | null;
     },
@@ -1851,14 +1846,28 @@ export class Api {
   /** With `turnId` the copy ends where that turn ended; with `worktree` it runs in a git worktree of its own. */
   forkThread(
     threadId: string,
-    opts: { turnId?: string; worktree?: boolean; agent?: string; grouped?: boolean; lightweight?: boolean; forkTag?: string | null; firstMessage?: string } = {},
+    opts: {
+      turnId?: string;
+      worktree?: boolean;
+      agent?: string;
+      model?: string | null;
+      grouped?: boolean;
+      lightweight?: boolean;
+      continueFromSource?: boolean;
+      forkKind?: 'fork' | 'handoff' | 'ask' | null;
+      forkTag?: string | null;
+      firstMessage?: string;
+    } = {},
   ): Promise<Thread> {
     const body = {
       ...(opts.turnId ? { turnId: opts.turnId } : {}),
       ...(opts.agent ? { agent: opts.agent } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
       ...(opts.worktree ? { worktree: true } : {}),
       ...(opts.grouped ? { grouped: true } : {}),
       ...(opts.lightweight ? { lightweight: true } : {}),
+      ...(opts.continueFromSource ? { continueFromSource: true } : {}),
+      ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
     };
@@ -1866,8 +1875,8 @@ export class Api {
   }
 
   /** What forking this thread can offer besides a copy in the same directory. */
-  forkOptions(threadId: string): Promise<ForkOptions> {
-    return this.request('GET', `/api/threads/${threadId}/fork-options`);
+  forkOptions(threadId: string, opts: { lightweight?: boolean } = {}): Promise<ForkOptions> {
+    return this.request('GET', `/api/threads/${threadId}/fork-options${opts.lightweight ? '?lightweight=1' : ''}`);
   }
 
   /** Pulls in turns the terminal added to this thread's session. */
@@ -1888,8 +1897,6 @@ export class Api {
   /** Creates an empty successor in the same directory and worktree, without starting an agent turn. */
   handoverSettings(): Promise<HandoverSettings> { return this.request('GET', '/api/handover-settings'); }
   saveHandoverSettings(value: HandoverSettings): Promise<HandoverSettings> { return this.request('PUT', '/api/handover-settings', value); }
-  autoCompactSettings(): Promise<{ settings: AutoCompactSettings; status: AutoCompactStatus }> { return this.request('GET', '/api/autocompact-settings'); }
-  saveAutoCompactSettings(value: AutoCompactSettings): Promise<AutoCompactSettings> { return this.request('PUT', '/api/autocompact-settings', value); }
   autoHandover(id: string): Promise<AutoHandoverView & { targets: HandoverTarget[] }> { return this.request('GET', `/api/threads/${id}/auto-handover`); }
   /** The thread's native goal, for the goal card above the input. */
   threadGoal(id: string): Promise<{ goal: GoalView | null }> { return this.request('GET', `/api/threads/${id}/goal`); }
@@ -1900,32 +1907,9 @@ export class Api {
   cancelAutoHandover(id: string): Promise<AutoHandoverView> { return this.request('DELETE', `/api/threads/${id}/auto-handover`); }
   setCollaborationHandover(id: string, enabled: boolean): Promise<Coordination> { return this.request('PATCH', `/api/threads/${id}/collaboration-handover`, { enabled }); }
 
-  createHandoverThread(threadId: string, agent: string, model?: string, mode?: 'continue' | 'branch', takeTeam?: boolean): Promise<Thread> {
-    return this.request('POST', `/api/threads/${threadId}/handover-thread`, { agent, model, mode, ...(takeTeam === false ? { takeTeam: false } : {}) });
-  }
-  /** Hands the thread to `target` now: its conversation, queue and any collaboration lead. */
-  takeOver(threadId: string, target: string | HandoverTarget, note?: string, references: string[] = []): Promise<Thread> {
-    const body: HandoverTarget & { note?: string; references: string[] } = { ...(typeof target === 'string' ? { agent: target } : target), references };
-    if (note !== undefined) body.note = note;
-    return this.request('POST', `/api/threads/${threadId}/takeover`, body);
-  }
-  detachAutomaticHandover(threadId: string): Promise<{ detached: string[]; thread: Thread }> {
-    return this.request('DELETE', `/api/threads/${threadId}/handover-link`);
-  }
-
-  /** Asks the thread's agent to write a handover summary for another agent, in its own session. */
-  startHandover(threadId: string, target: string): Promise<{ turnId: string }> {
-    return this.request('POST', `/api/threads/${threadId}/handover`, { target });
-  }
-
-  /** The handover summary: `{ pending: true }` while the handover turn is still running. */
-  handoverSummary(
-    threadId: string,
-    turn = '',
-    target = '',
-  ): Promise<{ pending: true } | { summary: string; source: 'agent' | 'log' }> {
-    const q = `turn=${encodeURIComponent(turn)}&target=${encodeURIComponent(target)}`;
-    return this.request('GET', `/api/threads/${threadId}/handover?${q}`);
+  /** Read-only 0-token handover brief for copying to another tool or agent. */
+  handoverSummary(threadId: string): Promise<{ summary: string; source: 'log' }> {
+    return this.request('GET', `/api/threads/${threadId}/handover`);
   }
 
   /** CLIs on PATH that look like another copy of a known agent, offered for adding. */

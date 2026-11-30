@@ -253,20 +253,13 @@ export function buildActivity(threads: Thread[], search: string, now: Date, sele
   const visible = matching(threads, search);
   // Finished threads leave the activity order for the bottom fold, as they left the filed order.
   const [busy, done] = visible.reduce(([busy, done]: [Thread[], Thread[]], t) => (t.doneAt ? [busy, [...done, t]] : [[...busy, t], done]), [[], []]);
-  // A handover chain is one entry, kept whole: it stands under its most pressing member, and under
-  // the day any of them last moved. Split by urgency, the original and its successor would sit in
-  // different groups, far apart.
-  const chains = handoverGroups(busy).map(({ members }) => ({
-    members,
-    urgent: Math.min(...members.map((t) => urgency(t, selectedId) ?? Infinity)),
-    moved: members.reduce((time, t) => (t.updatedAt > time ? t.updatedAt : time), ''),
-  }));
-  const newestFirst = (a: { moved: string }, b: { moved: string }) => (a.moved < b.moved ? 1 : a.moved > b.moved ? -1 : 0);
+  const newestFirst = (a: Thread, b: Thread) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0);
 
-  const priority = chains
-    .filter((c) => c.urgent !== Infinity)
-    .sort((a, b) => a.urgent - b.urgent || newestFirst(a, b))
-    .flatMap((c) => c.members);
+  const priority = busy
+    .map((thread) => ({ thread, urgent: urgency(thread, selectedId) ?? Infinity }))
+    .filter((entry) => entry.urgent !== Infinity)
+    .sort((a, b) => a.urgent - b.urgent || newestFirst(a.thread, b.thread))
+    .map((entry) => entry.thread);
 
   const today = startOfDay(now);
   const ages: Array<{ key: string; label: string; within: number }> = [
@@ -277,11 +270,11 @@ export function buildActivity(threads: Thread[], search: string, now: Date, sele
     { key: 'older', label: t('sidebar.group.older'), within: Infinity },
   ];
   const byAge = new Map<string, Thread[]>();
-  for (const chain of chains.filter((c) => c.urgent === Infinity).sort(newestFirst)) {
+  for (const thread of busy.filter((t) => urgency(t, selectedId) === null).sort(newestFirst)) {
     // Rounded: a day that a clock change made 23 or 25 hours long is still one day.
-    const days = Math.round((today - startOfDay(new Date(chain.moved))) / DAY_MS);
+    const days = Math.round((today - startOfDay(new Date(thread.updatedAt))) / DAY_MS);
     const { key } = ages.find((a) => days <= a.within)!;
-    byAge.set(key, [...(byAge.get(key) ?? []), ...chain.members]);
+    byAge.set(key, [...(byAge.get(key) ?? []), thread]);
   }
 
   return {
@@ -293,116 +286,43 @@ export function buildActivity(threads: Thread[], search: string, now: Date, sele
   };
 }
 
-/**
- * Group explicit handovers only, within the caller's existing section or project. The groups are
- * the most recently moved first, or with `keepOrder` in the order their first thread has in `threads`.
- */
-export function handoverGroups(threads: Thread[], keepOrder = false): Array<{ key: string; latest: Thread; members: Thread[] }> {
-  const byId = new Map(threads.map((t) => [t.id, t]));
-  const root = (t: Thread): string => {
-    const seen = new Set<string>();
-    while (t.handover && !t.handover.detached && !seen.has(t.id)) {
-      seen.add(t.id);
-      const parent = byId.get(t.handover.sourceId);
-      if (!parent) return t.handover.sourceId;
-      t = parent;
-    }
-    return seen.has(t.id) ? [...seen].sort()[0] : t.id;
-  };
-  const groups = new Map<string, Thread[]>();
-  for (const t of threads) {
-    const key = root(t);
-    groups.set(key, [...(groups.get(key) ?? []), t]);
-  }
-  return [...groups].map(([key, members]) => {
-    members.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-    const parents = new Set(members.map((t) => t.handover?.sourceId));
-    return { key, latest: members.find((t) => !parents.has(t.id)) ?? members[0], members };
-  }).sort((a, b) => {
-    if (keepOrder) return Math.min(...a.members.map((t) => threads.indexOf(t))) - Math.min(...b.members.map((t) => threads.indexOf(t)));
-    const newest = (members: Thread[]) => members.reduce((time, t) => t.updatedAt > time ? t.updatedAt : time, '');
-    return newest(b.members).localeCompare(newest(a.members));
-  });
-}
-
 export interface ForkSubchatItem {
   thread: Thread;
-  /** True when this forked branch itself underwent handover(s) and still occupies one row. */
-  handedOver: boolean;
 }
 
 /**
- * Grouped forks folded by their `forkGroup` root id. If a forked branch itself handed over, its
- * handover chain collapses into a single row (`handedOver: true`) so the sidebar never nests two levels.
+ * Grouped forks folded by their `forkGroup` root id, sorted newest first.
  */
 export function forkGroupsByRoot(threads: Thread[]): Map<string, ForkSubchatItem[]> {
   const byId = new Map(threads.map((t) => [t.id, t]));
-  const hasVisibleRoot = (groupId: string): boolean => {
-    if (byId.has(groupId)) return true;
-    // The original root may have handed over to a newer segment that is visible.
-    for (const t of threads) {
-      if (t.forkGroup) continue;
-      let cur: Thread | undefined = t;
-      const seen = new Set<string>();
-      while (cur?.handover && !cur.handover.detached && !seen.has(cur.id)) {
-        seen.add(cur.id);
-        if (cur.handover.sourceId === groupId) return true;
-        cur = byId.get(cur.handover.sourceId);
-      }
-    }
-    return false;
-  };
   const buckets = new Map<string, Thread[]>();
   for (const t of threads) {
     if (!t.forkGroup || t.forkGroup === t.id) continue;
     // Skip active collaboration members here so they are not shown twice.
     if (t.coordination && !t.coordination.retired && t.coordination.rootId !== t.id) continue;
-    if (!hasVisibleRoot(t.forkGroup)) continue;
+    if (!byId.has(t.forkGroup)) continue;
     buckets.set(t.forkGroup, [...(buckets.get(t.forkGroup) ?? []), t]);
   }
   const result = new Map<string, ForkSubchatItem[]>();
   for (const [groupId, list] of buckets) {
-    const collapsed = handoverGroups(list).map(({ latest, members }) => ({
-      thread: latest,
-      handedOver: members.length > 1,
-    }));
-    result.set(groupId, collapsed);
+    const sorted = [...list].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id));
+    result.set(groupId, sorted.map((thread) => ({ thread })));
   }
   return result;
 }
 
+/** The threads listed as top-level rows: grouped forks fold under their topic, team members under their lead. */
 export function ownRows(threads: Thread[]): Thread[] {
   const byId = new Map(threads.map((t) => [t.id, t]));
-  const chains = new Map<string, Set<string>>();
-  const chainOf = (rootId: string): Set<string> => {
-    const cached = chains.get(rootId);
-    if (cached) return cached;
-    const chain = new Set<string>();
-    let cur = byId.get(rootId);
-    while (cur && !chain.has(cur.id)) {
-      chain.add(cur.id);
-      cur = cur.handover && !cur.handover.detached ? byId.get(cur.handover.sourceId) : undefined;
-    }
-    chains.set(rootId, chain);
-    return chain;
-  };
-  const groupedForkIds = new Set<string>();
   const visibleRootIds = new Set<string>();
   for (const t of threads) {
-    if (!t.forkGroup) {
+    if (!t.forkGroup && (!t.coordination || t.coordination.rootId === t.id || !byId.has(t.coordination.rootId))) {
       visibleRootIds.add(t.id);
-      for (const s of chainOf(t.id)) visibleRootIds.add(s);
-    }
-  }
-  for (const t of threads) {
-    if (t.forkGroup && t.forkGroup !== t.id && visibleRootIds.has(t.forkGroup)) {
-      groupedForkIds.add(t.id);
     }
   }
   return threads.filter((t) => {
-    if (groupedForkIds.has(t.id)) return false;
-    return !t.coordination || t.coordination.rootId === t.id || !byId.has(t.coordination.rootId)
-      || Boolean(t.coordination.retired) && chainOf(t.coordination.rootId).has(t.id);
+    if (t.forkGroup && t.forkGroup !== t.id && visibleRootIds.has(t.forkGroup)) return false;
+    return !t.coordination || t.coordination.rootId === t.id || !byId.has(t.coordination.rootId);
   });
 }
 

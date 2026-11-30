@@ -27,7 +27,7 @@ export function threadSummary(t: Thread, selectedId: string | null, goals: Loopx
     archived: t.archivedAt !== null,
     scheduled: Boolean(t.schedule),
     worktree: Boolean(t.worktree),
-    handover: Boolean(t.handover),
+    handover: Boolean(t.forkKind === 'handoff' || t.handover),
     teamSize: t.coordination && t.coordination.rootId === t.id ? t.coordination.children : 0,
     doneAt: t.doneAt ?? null,
     // Content: the host hands it on only to views holding `progress.report`.

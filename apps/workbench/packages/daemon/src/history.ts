@@ -1,4 +1,3 @@
-import type { HandoverLink } from './handover-mode.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { StoredEvent } from './events.js';
 import { compactDeltas, replaceMessageTail, toolText } from './events.js';
@@ -7,7 +6,6 @@ import { HttpError } from './errors.js';
 import { diffStats } from './history-diff.js';
 import { realpath } from 'node:fs/promises';
 import { outputPath } from './outputs.js';
-import { handoverPreview } from './handover.js';
 
 /** Read-model events are explicitly distinct from the complete event log. */
 export interface HistoryEvent extends Omit<StoredEvent, 'type'> { type: string }
@@ -226,8 +224,8 @@ export class HistoryStore {
   latest(thread: string): number {
     return Number((this.db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM events WHERE thread_id=?').get(thread) as any).n);
   }
-  private rows(thread: string, start: number, end: number, hiddenStart = 0): HistoryEvent[] {
-    return (this.db.prepare('SELECT thread_id, turn_id, seq, type, ts, CASE WHEN seq=? AND type=\'turn.started\' THEN \'{"text":"","handoverCollapsed":true}\' ELSE data END AS data FROM history_rows WHERE thread_id=? AND seq>=? AND seq<? AND ' + visibleVoice('history_rows') + ' ORDER BY seq').all(hiddenStart, thread, start, end) as unknown as Row[]).map(eventOf);
+  private rows(thread: string, start: number, end: number): HistoryEvent[] {
+    return (this.db.prepare('SELECT thread_id, turn_id, seq, type, ts, data FROM history_rows WHERE thread_id=? AND seq>=? AND seq<? AND ' + visibleVoice('history_rows') + ' ORDER BY seq').all(thread, start, end) as unknown as Row[]).map(eventOf);
   }
   private bounds(thread: string, turn: string): { start: number; end: number } {
     const row = this.db.prepare("SELECT seq FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread, turn) as { seq: number } | undefined;
@@ -265,7 +263,7 @@ export class HistoryStore {
     return promise;
   }
   /** Read only event envelopes to locate answers. Never parse tool payloads or build projections. */
-  private directSummary(thread: string, start: number, end: number, hiddenStart = 0): HistoryEvent[] {
+  private directSummary(thread: string, start: number, end: number): HistoryEvent[] {
     // Collapse text/thinking runs before returning metadata to JS. The window reads no data column.
     const spans = this.db.prepare(`WITH ordered AS (
       SELECT thread_id, turn_id, seq, type, ts, LAG(type) OVER (ORDER BY seq) AS previous
@@ -296,7 +294,6 @@ export class HistoryStore {
         if (row.end_ts) data.endedAt = row.end_ts;
         data.detail = { turnId: row.turn_id, id: row.seq, version: data.version };
       }
-      else if (type === 'turn.started' && row.seq === hiddenStart) data = { text: '', handoverCollapsed: true };
       else if (type !== 'message.delta') {
         data = JSON.parse(String((type === 'approval.request' ? readApproval : type === 'turn.started' ? readStart : read).get(thread, row.seq)!.data));
       }
@@ -319,7 +316,7 @@ export class HistoryStore {
     }
     return out;
   }
-  private turnView(thread: string, turn: string | null, start: number, end: number, hiddenStart = 0): HistoryEvent[] {
+  private turnView(thread: string, turn: string | null, start: number, end: number): HistoryEvent[] {
     if (turn) {
       const first = this.db.prepare("SELECT thread_id, turn_id, seq, type, ts, '{}' AS data FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread, turn) as unknown as Row | undefined;
       const marker = first && this.summaryEvent(eventOf(first));
@@ -331,8 +328,8 @@ export class HistoryStore {
     }
     // Existing projections are optional. Missing ones must never delay the first response.
     const covered = this.db.prepare('SELECT 1 FROM history_coverage WHERE thread_id=? AND start_seq<=? AND end_seq>=?').get(thread, start, end - 1);
-    if (!covered) return this.directSummary(thread, start, end, hiddenStart);
-    const rows = compactHistory(this.rows(thread, start, end, hiddenStart));
+    if (!covered) return this.directSummary(thread, start, end);
+    const rows = compactHistory(this.rows(thread, start, end));
     const done = rows.some(e => e.type === 'turn.done' || e.type === 'turn.error');
     if (!done) {
       const resolved = new Set(rows.filter(e => e.type === 'approval.resolved').map(e => e.data.approvalId));
@@ -356,12 +353,9 @@ export class HistoryStore {
       ORDER BY e.seq ${order} LIMIT 9`).all(thread, end, after) as { seq: number; turn_id: string | null }[];
   }
   /**
-   * The newest eight turns before `before`, or with `forward` the eight right after `after`, so a
-   * conversation read from its beginning (the next segment of a handover chain) is paged the way it
-   * happened. A forward page that is not the last gives the `after` of the next one as `nextCursor`.
+   * The newest eight turns before `before`, or with `forward` the eight right after `after`.
    */
-  async page(thread: string, before?: number, after = 0, chain = false, forward = false): Promise<HistoryPage> {
-    const hiddenStart = chain ? this.handoverStart(thread) : 0;
+  async page(thread: string, before?: number, after = 0, forward = false): Promise<HistoryPage> {
     const snapshotSeq = this.latest(thread);
     let end = Math.min(before ?? snapshotSeq + 1, snapshotSeq + 1);
     // Each committed utterance is a page boundary, so opening a long call does not eagerly load its entire transcript.
@@ -378,10 +372,10 @@ export class HistoryStore {
     // A usage reading can precede all eight visible turns; paging must not erase the meter.
     const usage = this.db.prepare("SELECT * FROM events WHERE thread_id=? AND type='usage.updated' AND seq<? ORDER BY seq DESC LIMIT 1").get(thread, start) as unknown as Row | undefined;
     if (usage && !after) events.push(eventOf(usage));
-    if (!selected.length) events.push(...this.directSummary(thread, start, end, hiddenStart));
+    if (!selected.length) events.push(...this.directSummary(thread, start, end));
     else {
-      events.push(...this.directSummary(thread, start, selected[0].seq, hiddenStart));
-      selected.forEach((s, i) => events.push(...this.turnView(thread, s.turn_id, s.seq, selected[i + 1]?.seq ?? end, hiddenStart)));
+      events.push(...this.directSummary(thread, start, selected[0].seq));
+      selected.forEach((s, i) => events.push(...this.turnView(thread, s.turn_id, s.seq, selected[i + 1]?.seq ?? end)));
     }
     // Read only the indexed turn boundaries, never the message/tool payloads. Paging keeps
     // the initial index; live turn.started events extend it in the client.
@@ -429,39 +423,6 @@ export class HistoryStore {
     const row = this.db.prepare("SELECT json_extract(data, '$.text') AS prompt FROM events WHERE thread_id=? AND turn_id=? AND type='turn.started' AND json_extract(data, '$.handover') IS NOT NULL LIMIT 1").get(thread, turn);
     if (!row) throw new HttpError(404, 'handover summary not found');
     return { ...this.handoverText(thread, turn, offset, snapshot), prompt: String(row.prompt ?? '') };
-  }
-  private handoverStart(thread: string): number {
-    const record = this.db.prepare('SELECT handover, created_at FROM threads WHERE id=?').get(thread);
-    // Read as part of a chain, the first turn of a handed-over segment is its folded card, whether the
-    // relay was automatic or by hand. Read on its own (not a chain), nothing is hidden.
-    if (!record?.handover || (JSON.parse(String(record.handover)) as HandoverLink).detached) return 0;
-
-    return Number(this.db.prepare(`SELECT e.seq FROM events e JOIN threads t ON t.id=e.thread_id
-      WHERE e.thread_id=? AND t.handover IS NOT NULL AND e.type='turn.started' ORDER BY e.seq LIMIT 1`).get(thread)?.seq ?? 0);
-  }
-
-  /** The merged view never receives the first handover prompt until its separator is opened. */
-  handoverEvent(event: HistoryEvent): HistoryEvent {
-    return event.type === 'turn.started' && event.seq === this.handoverStart(event.threadId)
-      ? { ...event, data: { text: '', handoverCollapsed: true } } : event;
-  }
-
-  handoverInfo(thread: string, full = false) {
-    const link = this.db.prepare('SELECT handover FROM threads WHERE id=?').get(thread)?.handover;
-    if (!link) throw new HttpError(404, 'no handover source');
-    const source = JSON.parse(String(link)) as { sourceId: string; agent: string; title: string; method?: 'resume' | 'summary' };
-    const first = Number(this.db.prepare("SELECT seq FROM events WHERE thread_id=? AND type='turn.started' ORDER BY seq LIMIT 1").get(thread)?.seq ?? 0);
-    // Folded, only the start of the text is read: enough for a preview and its size, not the whole brief.
-    const row = this.db.prepare(`SELECT turn_id, ${full ? "COALESCE(json_extract(data, '$.displayText'), json_extract(data, '$.text'))" : "substr(COALESCE(json_extract(data, '$.displayText'), json_extract(data, '$.text')), 1, 1200)"} AS text,
-      length(COALESCE(json_extract(data, '$.displayText'), json_extract(data, '$.text'))) AS size
-      FROM events WHERE thread_id=? AND seq=?`).get(thread, first);
-    const error = this.db.prepare(`SELECT json_extract(data, '$.code') AS code FROM events WHERE thread_id=? AND type='turn.error'
-      AND turn_id=(SELECT turn_id FROM events WHERE thread_id=? AND type='turn.started' ORDER BY seq DESC LIMIT 1) ORDER BY seq DESC LIMIT 1`)
-      .get(source.sourceId, source.sourceId);
-    const text = typeof row?.text === 'string' ? row.text : '';
-    return { source, method: source.method ?? null, turnId: row?.turn_id ?? null, reason: typeof error?.code === 'string' ? error.code : null,
-      size: Number(row?.size ?? 0), preview: handoverPreview(text),
-      ...(full ? { text } : {}) };
   }
 
   /** Merge only answer text, without loading tool payloads or building write-side projections. */
@@ -534,29 +495,28 @@ export class HistoryStore {
       nextOffset: next < answer.length ? next : null };
   }
   /** Reconnect replaces affected turns from a bounded snapshot, never replays tool payloads. */
-  async since(thread: string, after: number, chain = false): Promise<{ events: HistoryEvent[]; turns: string[]; snapshotSeq: number }> {
+  async since(thread: string, after: number): Promise<{ events: HistoryEvent[]; turns: string[]; snapshotSeq: number }> {
     const snapshotSeq = this.latest(thread);
-    const hiddenStart = chain ? this.handoverStart(thread) : 0;
     const turns = (this.db.prepare('SELECT DISTINCT turn_id FROM events WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NOT NULL').all(thread, after, snapshotSeq) as { turn_id: string }[]).map(r => r.turn_id);
     const events: HistoryEvent[] = [];
     for (const turn of turns) {
       const { start, end } = this.bounds(thread, turn);
       const until = Math.min(end, snapshotSeq + 1);
-      events.push(...this.turnView(thread, turn, start, until, hiddenStart).filter(e => e.turnId === turn));
+      events.push(...this.turnView(thread, turn, start, until).filter(e => e.turnId === turn));
     }
     const global = this.db.prepare('SELECT * FROM events WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NULL AND ' + visibleVoice('events') + ' ORDER BY seq').all(thread, after, snapshotSeq) as unknown as Row[];
     events.push(...global.map(eventOf));
     events.sort((a,b) => a.seq - b.seq);
     return { events, turns, snapshotSeq };
   }
-  async work(thread: string, turn: string, block: number, cursor = 0, _expectedVersion?: number, chain = false): Promise<{ events: HistoryEvent[]; files: unknown[]; version: number; nextCursor: number | null }> {
+  async work(thread: string, turn: string, block: number, cursor = 0, _expectedVersion?: number): Promise<{ events: HistoryEvent[]; files: unknown[]; version: number; nextCursor: number | null }> {
     const { start, end } = this.bounds(thread, turn);
     // A stale expectedVersion is accepted: a running turn's end keeps moving, and the entry
     // list only ever grows, so a cursor still names the same window. Rejecting it made live
     // work panels page back to the start on every refresh. The returned version is current,
     // so the next continuation continues from what the server now knows.
     await this.ensure(thread, start, end);
-    const rows = compactHistory(this.rows(thread, start, end, chain ? this.handoverStart(thread) : 0));
+    const rows = compactHistory(this.rows(thread, start, end));
     const partition = partitionHistory(rows);
     const entries = partition.blocks.get(block);
     if (!entries) throw new HttpError(404, 'work block not found');
