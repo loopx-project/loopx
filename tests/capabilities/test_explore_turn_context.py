@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import shlex
 import subprocess
@@ -7,6 +9,7 @@ import sys
 
 import pytest
 
+from loopx.entrypoint import main
 from loopx.capabilities.explore.turn_context import (
     explore_turn_context,
     extend_turn_start_dispatch,
@@ -28,6 +31,31 @@ from loopx.control_plane.coordination.goal_storage_initialization import (
 )
 from loopx.explore_graph import compact_explore_graph_policy
 from loopx.todos import add_goal_todo
+
+
+def _run_cli(
+    args: list[str],
+    *,
+    check: bool = False,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    returncode = 0
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            returncode = int(main(list(args)))
+    except SystemExit as exc:
+        returncode = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, args, output=stdout.getvalue(), stderr=stderr.getvalue())
+    return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout.getvalue(), stderr=stderr.getvalue())
 
 
 def registry(tmp_path, *, graph=False, planning=False, provider="file"):
@@ -99,16 +127,16 @@ def test_decision_reads_reject_incomplete_evidence_and_recover(tmp_path, command
                                 else {"status": "invented"})}
         damaged = json.dumps(node) + "\n" + json.dumps(altered) + "\n"
     log.write_text(damaged)
-    args = [sys.executable, "-m", "loopx.cli", "--registry", str(path),
-            "--runtime-root", str(root), "--format", "json", "explore", command,
-            "--goal-id", "research"]
+    args = ["--registry", str(path), "--runtime-root", str(root),
+            "--format", "json", "explore", command, "--goal-id", "research"]
     if command in {"turn-context", "worker-branch-plan"}:
         args += ["--agent-id", "worker"]
     output = tmp_path / "graph.json"
     if command == "graph":
         output.write_text("previous export")
         args += ["--graph-format", "json", "--out", str(output)]
-    rejected = subprocess.run(args, capture_output=True, text=True)
+    via_subprocess = command == "turn-context" and damage == "truncated"
+    rejected = _run_cli(args, via_subprocess=via_subprocess)
     assert rejected.returncode != 0, rejected.stdout
     packet = json.loads(rejected.stdout)
     assert packet["ok"] is False and "Explore result" in packet["error"]
@@ -116,7 +144,7 @@ def test_decision_reads_reject_incomplete_evidence_and_recover(tmp_path, command
     if command == "graph":
         assert output.read_text() == "previous export"
     log.write_bytes(healthy)
-    recovered = subprocess.run(args, capture_output=True, text=True)
+    recovered = _run_cli(args, via_subprocess=via_subprocess)
     assert recovered.returncode == 0, recovered.stdout
     assert json.loads(recovered.stdout)["ok"] is True
     assert log.read_bytes() == healthy
@@ -320,10 +348,7 @@ def test_hook_cli_preserves_linked_evidence_beyond_recent_window(tmp_path):
     )
     command = shlex.split(hook["required_reads"][0]["command"])
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-    result = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", *command[1:]],
-        check=True, capture_output=True, text=True,
-    )
+    result = _run_cli(command[1:], check=True)
     packet = json.loads(result.stdout)
     assert "Result 0" not in str(packet["graph"]["recent_findings"])
     branch = packet["harness"]["selected_branches"][0]
@@ -377,20 +402,14 @@ def test_legacy_planning_does_not_grant_existing_sink_publication(tmp_path):
 def test_real_quota_delivers_replayable_context_without_admitting_unhealthy_goal(
     tmp_path,
 ):
-    import subprocess
-    import sys
-
     path = registry(tmp_path, graph=True)
     prefix = [
-        sys.executable,
-        "-m",
-        "loopx.cli",
         "--format",
         "json",
         "--registry",
         str(path),
     ]
-    packet_run = subprocess.run(
+    packet_run = _run_cli(
         prefix
         + [
             "quota",
@@ -402,8 +421,7 @@ def test_real_quota_delivers_replayable_context_without_admitting_unhealthy_goal
             "--turn-instance-id",
             "fixture-turn",
         ],
-        capture_output=True,
-        text=True,
+        via_subprocess=True,
     )
     packet = json.loads(packet_run.stdout)
     assert packet["ok"] is False  # This fixture deliberately has no healthy adapter.
@@ -416,12 +434,7 @@ def test_real_quota_delivers_replayable_context_without_admitting_unhealthy_goal
         if r["kind"] == "explore_turn_context"
     )
     assert not any(r.get("kind") == "explore_turn_context" for r in channel["required_reads"])
-    read = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", *shlex.split(source["command"])[1:]],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    read = _run_cli(shlex.split(source["command"])[1:], check=True)
     result = json.loads(read.stdout)
     # The CLI adds its route receipt; the registered reader returns the same
     # canonical context without transport diagnostics.
@@ -450,9 +463,6 @@ def test_disabled_activation_preserves_caller_authorization_observation(tmp_path
 
 
 def test_real_cli_recent_context_includes_revisited_old_node(tmp_path):
-    import subprocess
-    import sys
-
     path = registry(tmp_path, graph=True)
     root = tmp_path / "runtime"
     log = explore_result_log_path(root, "research")
@@ -467,16 +477,13 @@ def test_real_cli_recent_context_includes_revisited_old_node(tmp_path):
         recorded_at="2026-02-01T00:00:00Z",
     ))
     before = log.read_bytes()
-    prefix = [sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(path),
-              "--runtime-root", str(root), "explore"]
-    result = subprocess.run(prefix + ["turn-context", "--goal-id", "research", "--agent-id", "worker"],
-                            capture_output=True, text=True, check=True)
+    prefix = ["--format", "json", "--registry", str(path), "--runtime-root", str(root), "explore"]
+    result = _run_cli(prefix + ["turn-context", "--goal-id", "research", "--agent-id", "worker"], check=True)
     graph = json.loads(result.stdout)["graph"]
     assert [row["node_id"] for row in graph["recent_nodes"]] == ["route-0", "route-4", "route-3"]
     assert graph["recent_nodes"][0]["blocked_reason"] == "Required observation is unavailable"
     assert graph["omitted_nodes"] == 2
-    summary = subprocess.run(prefix + ["summary", "--goal-id", "research"],
-                             capture_output=True, text=True, check=True)
+    summary = _run_cli(prefix + ["summary", "--goal-id", "research"], check=True)
     canonical = json.loads(summary.stdout)
     assert canonical["ok"] is True
     assert [row["node_id"] for row in canonical["nodes"]] == [f"route-{i}" for i in range(5)]
@@ -501,10 +508,9 @@ def test_cli_recent_evidence_orders_instants_across_timezone_offsets(tmp_path):
             supersedes="result-0" if index == 3 else None,
         ))
     before = log.read_bytes()
-    prefix = [sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(path),
-              "--runtime-root", str(root), "explore"]
+    prefix = ["--format", "json", "--registry", str(path), "--runtime-root", str(root), "explore"]
     def read(command):
-        result = subprocess.run(prefix + command, capture_output=True, text=True, check=True)
+        result = _run_cli(prefix + command, check=True)
         return json.loads(result.stdout)
 
     summary = read(["summary", "--goal-id", "research", "--finding-limit", "1"])
@@ -555,10 +561,7 @@ def test_linked_evidence_hazards_survive_detail_caps(tmp_path):
     )
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     command = shlex.split(hook["required_reads"][0]["command"])
-    result = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", *command[1:]],
-        check=True, capture_output=True, text=True,
-    )
+    result = _run_cli(command[1:], check=True)
     packet = json.loads(result.stdout)
     audit = packet["harness"]["selected_branches"][0]["typed_evidence_audit"]
     assert "linked_finding_refuted" in audit["hazards"]
@@ -659,8 +662,7 @@ def test_many_durable_refs_keep_bounded_audit_and_full_cold_read(tmp_path):
     assert "unknown_result_node_ref" in audit["hazards"]
     # Follow the actual full-audit command carried by the compact packet.
     command = packet["harness"]["plan_command"]
-    result = subprocess.run([sys.executable, "-m", "loopx.cli", *command[1:]],
-                            capture_output=True, text=True, check=True)
+    result = _run_cli(command[1:], check=True)
     full = json.loads(result.stdout)["selected_branches"][0]["typed_evidence_audit"]
     assert full["requested_node_refs"] == full["unknown_node_refs"] == refs
     assert full["score_delta"] == 0

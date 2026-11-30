@@ -141,3 +141,68 @@ def test_lazy_report_exports_retain_owner_identity_and_patch_points(tmp_path, mo
         registry_path=registry, runtime_root=tmp_path / "runtime",
         identity=SimpleNamespace(goal_id="fixture-goal"), goal_ref=None,
         available_capabilities=None) == {}
+
+
+def test_drain_committed_turn_post_writeback_hooks_shares_single_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import loopx.control_plane.effect_runtime as effect_runtime
+    import loopx.cli_commands.turn_post_writeback as turn
+
+    observed_scopes = []
+    registry = tmp_path / "registry.json"
+    registry.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(
+        turn,
+        "periodic_report_post_writeback_hooks_for_goal",
+        lambda **_kwargs: (SimpleNamespace(hook_id="periodic_report.runtime_trigger"),),
+    )
+
+    def spy_read_settlement(*_args, **_kwargs):
+        observed_scopes.append(("read_heartbeat_settlement", effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return SimpleNamespace(
+            writeback_run={"generated_at": "2026-11-30T00:00:00Z", "todo_source": {"source_authority": "file"}}
+        )
+
+    def spy_effect(method, request, **_kwargs):
+        observed_scopes.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        event_kind = "terminal" if "terminal" in request else "refresh"
+        return {
+            "status": "loaded",
+            "completion": {"completed_at": "2026-11-30T00:00:01Z", "completion_receipt_id": f"rec-{event_kind}"},
+            "source": {"provider_revision": "rev-1", "operation_id": f"op-{event_kind}"},
+        }
+
+    monkeypatch.setattr(turn, "read_heartbeat_settlement", spy_read_settlement)
+    monkeypatch.setattr(turn, "read_report_source_history", lambda **_kwargs: ())
+    monkeypatch.setattr(turn, "effect_runtime_result", spy_effect)
+    monkeypatch.setattr(turn, "dispatch_committed_cli_post_writeback_hooks", lambda **kwargs: {"event": kwargs["event_kind"]})
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = turn.drain_committed_turn_post_writeback_hooks(
+        registry_path=registry,
+        runtime_root=tmp_path / "runtime",
+        identity=SimpleNamespace(
+            goal_id="fixture-goal",
+            agent_id="agent-a",
+            todo_id="todo-1",
+            turn_instance_id="turn-1",
+            replan_obligation_id=None,
+            effect_id="eff-1",
+        ),
+        goal_ref=None,
+        available_capabilities=["shell"],
+    )
+    assert result == {
+        "post_writeback_hooks": {"event": "refresh_state"},
+        "terminal_post_writeback_hooks": {"event": "todo_complete"},
+    }
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [step for step, _ in observed_scopes] == [
+        "read_heartbeat_settlement",
+        "coordination.local_authority.todo_source",
+        "coordination.local_authority.todo_source",
+    ]
+    scopes = [scope for _, scope in observed_scopes]
+    assert all(scope is not None for scope in scopes)
+    assert len({id(scope) for scope in scopes}) == 1

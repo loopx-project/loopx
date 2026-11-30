@@ -71,21 +71,25 @@ def retain_creation_write_approval(service: Any, proposal_id: str, review: dict[
 def retain_original_task_request(service: Any, proposal_id: str, session: dict[str, Any]) -> dict[str, Any] | None:
     """Persist the same reviewed request before queueing, without executing it."""
     from ..capabilities.native_chat.steward_managed_mode import StewardManagedMode
-    from ..control_plane.effect_runtime import effect_runtime_result
+    from ..control_plane.effect_runtime import (
+        effect_runtime_request_scope,
+        effect_runtime_result,
+    )
     from ..control_plane.goals.acceptance import inspect_goal_acceptance
     proposal = service.store.load(proposal_id)
     if proposal["normalized_parameters"].get("start_execution") is not True:
         return None
     controller = service.runtime_controller
-    basis = inspect_goal_acceptance(registry_path=service.registry_path,
-        runtime_root=str(controller.coordination_runtime_root), goal_id=session["goal_id"],
-        agent_id=session["managed_agent_id"])
-    selection = effect_runtime_result("goal.task.creation_selection", {"basis": basis})
-    request = effect_runtime_result("goal.creation.execution_request.prepare", {
-        "proposal": proposal, "session": session,
-        "goal": StewardManagedMode(controller, None)._goal(session["goal_id"]),
-        "current_original_task": selection,
-    })
+    with effect_runtime_request_scope():
+        basis = inspect_goal_acceptance(registry_path=service.registry_path,
+            runtime_root=str(controller.coordination_runtime_root), goal_id=session["goal_id"],
+            agent_id=session["managed_agent_id"])
+        selection = effect_runtime_result("goal.task.creation_selection", {"basis": basis})
+        request: dict[str, Any] = effect_runtime_result("goal.creation.execution_request.prepare", {
+            "proposal": proposal, "session": session,
+            "goal": StewardManagedMode(controller, None)._goal(session["goal_id"]),
+            "current_original_task": selection,
+        })
     prior = ((proposal.get("checkpoint") or {}).get("steps") or {}).get("original_task_requested")
     receipt = {"outcome": "original_task_requested", **request, "source": {
         "request_digest": proposal["request_digest"],

@@ -253,3 +253,69 @@ def test_operation_replay_cancel_and_stale_transitions(tmp_path: Path) -> None:
     assert stale["status"] == "stale"
     assert isinstance(stale["stale"], dict)
     assert stale["stale"]["expected_state_fingerprint"] == "fp-expected"
+
+
+def test_retain_original_task_request_shares_single_effect_runtime_request_scope(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    import loopx.capabilities.native_chat.steward_managed_mode as managed_mode
+    import loopx.control_plane.effect_runtime as effect_runtime
+    import loopx.control_plane.goals.acceptance as goal_acceptance
+    from loopx.chat.goal_creation_execution import retain_original_task_request
+
+    observed_scopes = []
+    saved_checkpoints = []
+
+    def spy_inspect(**_kwargs):
+        observed_scopes.append(("inspect_goal_acceptance", effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return {"basis": "fixture"}
+
+    def spy_result(method, _payload):
+        observed_scopes.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if method == "goal.task.creation_selection":
+            return {"todo_id": "todo-1"}
+        if method == "goal.creation.execution_request.prepare":
+            return {"operation_id": "op-1", "todo_id": "todo-1"}
+        raise AssertionError(f"unexpected method: {method}")
+
+    class _StubMode:
+        def __init__(self, *_args):
+            pass
+
+        def _goal(self, _goal_id):
+            return {"goal_id": "cart-repair"}
+
+    proposal = {
+        "normalized_parameters": {"start_execution": True},
+        "request_digest": "req-digest",
+        "expected_state_fingerprint": "fp-1",
+        "checkpoint": {"steps": {}},
+    }
+    store = SimpleNamespace(
+        load=lambda _pid: proposal,
+        save_checkpoint=lambda pid, *, step, receipt: saved_checkpoints.append((pid, step, receipt)),
+    )
+    service = SimpleNamespace(
+        store=store,
+        registry_path=Path("/tmp/registry.json"),
+        runtime_controller=SimpleNamespace(coordination_runtime_root=Path("/tmp/runtime")),
+    )
+    session = {"goal_id": "cart-repair", "managed_agent_id": "codex", "upstream_thread_id": "thr-1"}
+
+    monkeypatch.setattr(goal_acceptance, "inspect_goal_acceptance", spy_inspect)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", spy_result)
+    monkeypatch.setattr(managed_mode, "StewardManagedMode", _StubMode)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = retain_original_task_request(service, "prop-1", session)
+    assert result == {"operation_id": "op-1", "todo_id": "todo-1"}
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [step for step, _ in observed_scopes] == [
+        "inspect_goal_acceptance",
+        "goal.task.creation_selection",
+        "goal.creation.execution_request.prepare",
+    ]
+    scopes = [scope for _, scope in observed_scopes]
+    assert all(scope is not None for scope in scopes)
+    assert len({id(scope) for scope in scopes}) == 1
+    assert len(saved_checkpoints) == 1 and saved_checkpoints[0][1] == "original_task_requested"

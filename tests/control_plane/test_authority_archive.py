@@ -2,6 +2,8 @@
 
 The source is canonical fixture state; promotion itself is qualified separately.
 """
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -9,8 +11,39 @@ from pathlib import Path
 
 import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from loopx.control_plane.effect_runtime import restart_effect_runtime
+from loopx.entrypoint import main
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def _run_cli(
+    args: list[str],
+    *,
+    check: bool = False,
+    cwd: Path | None = None,
+    timeout: int = 90,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=check,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    returncode = 0
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            returncode = int(main(list(args)))
+    except SystemExit as exc:
+        returncode = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, args, output=stdout.getvalue(), stderr=stderr.getvalue())
+    return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout.getvalue(), stderr=stderr.getvalue())
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -47,16 +80,17 @@ def test_archive_cli_complete_isolated_recovery(tmp_path, monkeypatch, provider)
                 if p.is_file() and p.suffix not in {"-wal", "-shm"} and not p.name.endswith(("-wal", "-shm"))}
     before = files()
 
-    def cli(*args, exit_code=0):
-        process = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-                                  "--format", "json", "authority-archive", *args],
-                                 cwd=REPO, capture_output=True, text=True, timeout=90, check=False)
+    def cli(*args, exit_code=0, via_subprocess=False):
+        process = _run_cli(
+            ["--registry", str(registry), "--format", "json", "authority-archive", *args],
+            cwd=REPO, timeout=90, via_subprocess=via_subprocess,
+        )
         assert process.returncode == exit_code, process.stdout + process.stderr
         return json.loads(process.stdout)
 
     archive = tmp_path / "backup.ndjson"
     try:
-        exported = cli("export", "--goal-id", goal, "--archive", str(archive))
+        exported = cli("export", "--goal-id", goal, "--archive", str(archive), via_subprocess=True)
         assert exported["status"] == "exported"
         assert not exported["authority_changed"]
         verified = cli("verify", "--archive", str(archive))
@@ -128,8 +162,7 @@ def test_archive_cli_complete_isolated_recovery(tmp_path, monkeypatch, provider)
         assert registry.read_bytes() == registry_before and state.read_bytes() == state_before
         assert files() == before
     finally:
-        subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-                       cwd=REPO, capture_output=True, text=True, timeout=30, check=True)
+        restart_effect_runtime(wait_for_exit=True)
 
 
 def test_upgrade_cli_requires_migration_and_keeps_verified_backup(tmp_path, monkeypatch):
@@ -147,28 +180,32 @@ def test_upgrade_cli_requires_migration_and_keeps_verified_backup(tmp_path, monk
     document["schema_version"] = "loopx_file_authority_store_v0"
     store.write_text(json.dumps(document))
     before = store.read_bytes()
-    identified = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json",
-        "authority-archive", "inspect", "--source", str(store)], capture_output=True, text=True,
-        check=True, timeout=60)
-    inspection = json.loads(identified.stdout)["inspection"]
-    assert inspection["artifact_kind"] == "authority_store"
-    assert inspection["upgrade_required"] is True
-    assert inspection["verification"] == "metadata_only"
-    command = [sys.executable, "-m", "loopx.cli", "--registry", str(registry),
-               "--runtime-root", str(runtime), "--format", "json", "authority-archive", "upgrade"]
-    checked = subprocess.run([*command, "--require-current"], capture_output=True, text=True, timeout=60)
-    assert checked.returncode == 1
-    assert store.read_bytes() == before
-    preview = subprocess.run(command, capture_output=True, text=True, check=True, timeout=60)
-    assert json.loads(preview.stdout)["results"][0]["status"] == "planned"
-    executed = subprocess.run([*command, "--execute"], capture_output=True, text=True, check=True, timeout=60)
-    result = json.loads(executed.stdout)
-    assert result["status"] == "upgraded"
-    backup = Path(result["results"][0]["backup_directory"])
-    assert (backup / "source.json").read_bytes() == before
-    assert json.loads((backup / "manifest.json").read_text())["cursor"] == document["cursor"]
-    assert json.loads(store.read_text())["provider_revision"] == document["provider_revision"]
-    subprocess.run([*command, "--require-current"], capture_output=True, text=True, check=True, timeout=60)
+    try:
+        identified = _run_cli(
+            ["--format", "json", "authority-archive", "inspect", "--source", str(store)],
+            check=True, timeout=60, via_subprocess=True,
+        )
+        inspection = json.loads(identified.stdout)["inspection"]
+        assert inspection["artifact_kind"] == "authority_store"
+        assert inspection["upgrade_required"] is True
+        assert inspection["verification"] == "metadata_only"
+        command = ["--registry", str(registry), "--runtime-root", str(runtime),
+                   "--format", "json", "authority-archive", "upgrade"]
+        checked = _run_cli([*command, "--require-current"], timeout=60)
+        assert checked.returncode == 1
+        assert store.read_bytes() == before
+        preview = _run_cli(command, check=True, timeout=60)
+        assert json.loads(preview.stdout)["results"][0]["status"] == "planned"
+        executed = _run_cli([*command, "--execute"], check=True, timeout=60)
+        result = json.loads(executed.stdout)
+        assert result["status"] == "upgraded"
+        backup = Path(result["results"][0]["backup_directory"])
+        assert (backup / "source.json").read_bytes() == before
+        assert json.loads((backup / "manifest.json").read_text())["cursor"] == document["cursor"]
+        assert json.loads(store.read_text())["provider_revision"] == document["provider_revision"]
+        _run_cli([*command, "--require-current"], check=True, timeout=60)
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
 
 
 @pytest.mark.parametrize("legacy_runtime", [False, True])
