@@ -168,6 +168,86 @@ class _FakeController:
         self.codex_home = root
 
 
+@pytest.mark.parametrize(
+    ("start", "answer_source", "reread", "can_recover"),
+    [
+        (0, "initial", "restored", False),
+        (2, "initial", "restored", False),
+        (2, "confirmation", "restored", False),
+        (2, "initial", "timeout", False),
+        (2, "confirmation", "still-missing", False),
+        (2, "page", "not-needed", False),
+        (2, "absent", "not-needed", True),
+    ],
+)
+def test_antigravity_report_rereads_all_pages_when_snapshots_show_a_missing_final_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: int, answer_source: str, reread: str, can_recover: bool,
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter
+
+    window = _sample_window(tmp_path)
+    upstream_turn_id = "agy_turn_reread"
+    original = _sample_original(window, upstream_turn_id=upstream_turn_id)
+    original["delta_count"] = 0
+    store = _MemoryStore({("sess-1", "chat-turn-1"): original})
+    anchor = {"thread_id": "cascade-1", "start_step_index": start}
+    monkeypatch.setattr(store, "load_session", lambda _session: {"agent_id": "antigravity"})
+    monkeypatch.setattr(store, "events_after", lambda *_args: [{
+        "kind": "turn.started",
+        "payload": {"upstream_turn_id": upstream_turn_id, "threadId": "cascade-1", "native_input": anchor},
+    }])
+    monkeypatch.setattr(antigravity_adapter, "discover_antigravity_language_server", lambda **_kwargs: {
+        "url": "http://127.0.0.1", "csrf_token": "test-csrf",
+    })
+
+    def step(index: int, kind: str, **fields: object) -> dict[str, object]:
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **fields,
+        }
+
+    user_step = step(start, "USER_INPUT")
+    final = step(start + 1, "PLANNER_RESPONSE", plannerResponse={"response": "This report already has an answer."})
+    historical_steps = [step(1, "PLANNER_RESPONSE", plannerResponse={"response": "Earlier report."})] if start else []
+    missing = step(start + 1, "ERROR_MESSAGE")
+    snapshots = 0
+    offsets: list[int] = []
+
+    def rpc(_url: str, _csrf: str, method: str, payload: dict[str, object], *, timeout: float) -> dict[str, object]:
+        nonlocal snapshots
+        assert payload["cascadeId"] == "cascade-1"
+        if method == "GetCascadeTrajectory":
+            snapshots += 1
+            source = "initial" if snapshots == 1 else "confirmation"
+            return {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "numTotalSteps": start + 2,
+                "trajectory": {
+                    "cascadeId": "cascade-1",
+                    "steps": [final] if answer_source == source else historical_steps,
+                },
+            }
+        assert method == "GetCascadeTrajectorySteps"
+        offset = payload["stepOffset"]
+        assert offset in (start, start + 1)
+        assert payload["startIndex"] == offset and payload["endIndex"] == start + 2
+        offsets.append(cast(int, offset))
+        if offset == start:
+            return {"steps": [user_step]}
+        if len(offsets) > 2 and reread == "timeout":
+            raise OSError("Synthetic pagination timeout")
+        reread_restored_answer = len(offsets) > 2 and reread == "restored"
+        return {"steps": [final if answer_source == "page" or reread_restored_answer else missing]}
+
+    monkeypatch.setattr(antigravity_adapter, "_rpc_post", rpc)
+    assert verify_report_window_failure(_FakeController(tmp_path), store, original, window) is can_recover
+    expected_page_offsets = [start, start + 1]
+    assert offsets == expected_page_offsets * (1 if reread == "not-needed" else 2)
+    assert is_report_failure_contradicted(tmp_path, original, window) is (not can_recover)
+
+
 def test_report_failure_split_zero_any_ceilings_and_exports() -> None:
     paths = [
         REPO_ROOT / "loopx/capabilities/native_chat/report_failure_probe.py",

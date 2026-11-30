@@ -226,7 +226,7 @@ def _antigravity_trajectory_steps(
     *,
     start: int = 0,
 ) -> list[ProofObject] | None:
-    """Load complete trajectory steps from an idle Antigravity cascade."""
+    """Read the report steps, preserving any observed final answer across snapshots."""
     from .antigravity_adapter import _read_trajectory_steps, _rpc_post
     from .antigravity_cascade import _require_step_page_identity
     from .antigravity_discovery import _trajectory_has_required_identity
@@ -236,14 +236,15 @@ def _antigravity_trajectory_steps(
     trajectory = _mapping(traj.get("trajectory"))
     total = traj.get("numTotalSteps")
     inline_steps = trajectory.get("steps")
+    inline_report_steps: list[ProofObject] = []
     if start:
         if not _is_strict_int(total) or total < start:
             return None
-        current, covered = _report_inline_steps(inline_steps, start, total)
+        inline_report_steps, covered = _report_inline_steps(inline_steps, start, total)
         if start == total:
-            return None if _steps_block_report_timeout(current) else []
+            return None if _steps_block_report_timeout(inline_report_steps) else []
         if covered:
-            return current
+            return inline_report_steps
     if type(total) is int and total > 0:
         if (
             not start
@@ -268,24 +269,54 @@ def _antigravity_trajectory_steps(
             _require_step_page_identity(response, cascade_id)
             return response.get("steps")
 
-        try:
-            loaded = _read_trajectory_steps(fetch_page, start=start, total=total)
+        def read_pages() -> list[ProofObject] | None:
+            try:
+                loaded = _read_trajectory_steps(fetch_page, start=start, total=total)
+            except (CodexChatAgentError, OSError, ValueError):
+                return None
             if loaded is None or (start and loaded[1] != total):
                 return None
-            after = _rpc_post(
-                url, csrf_token, "GetCascadeTrajectory", {"cascadeId": cascade_id}, timeout=2.5
-            )
-        except (CodexChatAgentError, OSError, ValueError):
+            return [step for _, step in loaded[0]]
+
+        if not start:
+            inline_report_steps, _ = _report_inline_steps(inline_steps, start, total)
+        observed_answer_steps = None
+        if _antigravity_has_final_response(inline_report_steps):
+            observed_answer_steps = inline_report_steps
+        paged_steps = read_pages()
+        if paged_steps is not None:
+            paged_has_answer = _antigravity_has_final_response(paged_steps)
+            confirmation: ProofMapping
+            try:
+                confirmation = _rpc_post(
+                    url, csrf_token, "GetCascadeTrajectory", {"cascadeId": cascade_id}, timeout=2.5
+                )
+            except (CodexChatAgentError, OSError, ValueError):
+                confirmation = {}
+            confirmed_total = confirmation.get("numTotalSteps")
+            if (
+                confirmation.get("status") == "CASCADE_RUN_STATUS_IDLE"
+                and confirmed_total == total
+                and (not start or _is_strict_int(confirmed_total))
+                and _trajectory_has_required_identity(confirmation, cascade_id)
+            ):
+                confirmed_steps, _ = _report_inline_steps(
+                    _mapping(confirmation.get("trajectory")).get("steps"), start, total
+                )
+                if _antigravity_has_final_response(confirmed_steps):
+                    observed_answer_steps = confirmed_steps
+                if paged_has_answer or observed_answer_steps is None:
+                    return paged_steps
+            elif paged_has_answer:
+                return observed_answer_steps
+
+        if observed_answer_steps is None:
             return None
-        confirmed_total = after.get("numTotalSteps")
-        if (
-            after.get("status") != "CASCADE_RUN_STATUS_IDLE"
-            or (start and not _is_strict_int(confirmed_total))
-            or confirmed_total != total
-            or not _trajectory_has_required_identity(after, cascade_id)
-        ):
-            return None
-        return [cast(ProofObject, step) for _, step in loaded[0]]
+        reread_steps = read_pages()
+        if reread_steps is not None and _antigravity_has_final_response(reread_steps):
+            return reread_steps
+        # A failed or stale reread cannot erase an answer we already saw.
+        return observed_answer_steps
     if total == 0 or (total is None and isinstance(inline_steps, list) and len(inline_steps) == 0):
         return []
     return None
