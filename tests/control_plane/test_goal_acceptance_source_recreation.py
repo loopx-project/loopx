@@ -398,3 +398,74 @@ def test_historical_replay_does_not_replace_a_later_acceptance_successor(
         "lifecycle_state": "active",
         "goal_ref": goal_c,
     }
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_recreate_goal_instance_shares_effect_runtime_request_scope_and_unwind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals import acceptance, source_session_turn_effects
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry_path = tmp_path / "project" / ".loopx" / "registry.json"
+    _write_source_registry(registry_path)
+    _promote(
+        tmp_path=tmp_path,
+        registry_path=registry_path,
+        provider=provider,
+        legacy_acceptance=True,
+    )
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_rpc = effect_runtime.effect_runtime_result
+
+    def counting_rpc(method: str, params: dict[str, Any], **kwargs: Any):
+        nonlocal rpc_calls
+        assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None
+        rpc_calls += 1
+        return original_rpc(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    for mod in (effect_runtime, source_session_recreation, source_session_turn_effects, acceptance):
+        if hasattr(mod, "effect_runtime_result"):
+            monkeypatch.setattr(mod, "effect_runtime_result", counting_rpc)
+
+    recreated = recreate_goal_instance(
+        RecreateGoalRequest(
+            registry_path=registry_path,
+            goal_id=GOAL_ID,
+            goal_instance_id=INSTANCE_A,
+            operation_id="recreate-scoped-a-to-b",
+        )
+    )
+    assert recreated["ok"] is True
+    assert rpc_calls >= 3
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_rpc(*_args: Any, **_kwargs: Any):
+        raise RuntimeError("synthetic recreation failure")
+
+    monkeypatch.setattr(source_session_turn_effects, "effect_runtime_result", failing_rpc)
+    with pytest.raises(RuntimeError, match="synthetic recreation failure"):
+        recreate_goal_instance(
+            RecreateGoalRequest(
+                registry_path=registry_path,
+                goal_id=GOAL_ID,
+                goal_instance_id=recreated["goal_ref"]["goal_instance_id"],
+                operation_id="recreate-scoped-fail",
+            )
+        )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
