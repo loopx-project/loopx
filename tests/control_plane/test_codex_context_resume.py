@@ -1,7 +1,9 @@
 """Native replay continuity: completed deliveries, real history changes, fallback."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -12,9 +14,61 @@ from pathlib import Path
 import pytest
 
 from loopx.cli_commands.quota_capture import model_context_reference, native_context_capture_view
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.quota.turn_envelope import restore_context_delivery
 from loopx.control_plane.turn_driver import codex_context as context
 from tests.control_plane.test_codex_context_lifecycle import project, read_pages, setup
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_module_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_entrypoint(
+    argv: list[str],
+    *,
+    stdin_text: str | None = None,
+    cwd: Path | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    previous_stdin = sys.stdin
+    previous_env = {key: os.environ.get(key) for key in (env_overrides or {})}
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        if env_overrides:
+            os.environ.update(env_overrides)
+        if stdin_text is not None:
+            sys.stdin = io.TextIOWrapper(io.BytesIO(stdin_text.encode("utf-8")), encoding="utf-8")
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        sys.stdin = previous_stdin
+        for key, prev in previous_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
 def assert_file_delta(wire, previous, expected):
@@ -175,11 +229,20 @@ def test_native_resume_retains_only_replayed_complete_selections(tmp_path, monke
     cli = [sys.executable, "-m", "loopx.entrypoint", "--format", "json", "quota"]
     environment = {**os.environ, "PYTHONPATH": str(repo), "CODEX_THREAD_ID": "session"}
 
-    def command(args, event=None):
-        result = subprocess.run([*cli, *args], input=json.dumps(event) if event else None,
-            capture_output=True, text=True, cwd=tmp_path, env=environment, timeout=20, check=False)
-        assert result.returncode == 0, result.stdout + result.stderr
-        return json.loads(result.stdout)
+    def command(args, event=None, *, via_subprocess=False):
+        if via_subprocess:
+            result = subprocess.run([*cli, *args], input=json.dumps(event) if event else None,
+                capture_output=True, text=True, cwd=tmp_path, env=environment, timeout=20, check=False)
+            assert result.returncode == 0, result.stdout + result.stderr
+            return json.loads(result.stdout)
+        code, stdout, stderr = _invoke_loopx_entrypoint(
+            ["--format", "json", "quota", *args],
+            stdin_text=json.dumps(event) if event else None,
+            cwd=tmp_path,
+            env_overrides={"CODEX_THREAD_ID": "session"},
+        )
+        assert code == 0, stdout + stderr
+        return json.loads(stdout)
 
     reread = replay.startswith("reread")
     paged = reread or replay in {"paged", "out_of_order", "lost_page", "missing_hook", "batched"}
@@ -192,7 +255,7 @@ def test_native_resume_retains_only_replayed_complete_selections(tmp_path, monke
         source = ["--capture-file", recovery["path"], "--capture-sha256", recovery["sha256"]]
     page = command(["context-read", *source, "--select", address,
         "--page-bytes", "3000" if paged or replay == "partial" else "64000",
-        "--max-page-output-bytes", "64000"])
+        "--max-page-output-bytes", "64000"], via_subprocess=(replay == "present"))
     assert page["ok"] and page["eof"] == (not paged and replay != "partial")
     hook = ["context-hook", "--context-delivery", "on", "--codex-app", "--codex-context-dir", str(tmp_path)]
     pages = [page]
@@ -460,10 +523,13 @@ def test_real_hook_rejects_fifo_history_without_waiting_for_a_writer(tmp_path, m
            "on" if enabled else "off", "--codex-app", "--codex-context-dir", str(tmp_path)]
 
     def hook(values):
-        result = subprocess.run(cli, input=json.dumps({**event, **values}), capture_output=True,
-            text=True, timeout=5, cwd=Path(__file__).resolve().parents[2], check=False)
-        assert result.returncode == 0, result.stderr
-        return json.loads(result.stdout)
+        code, stdout, stderr = _invoke_loopx_entrypoint(
+            cli[3:],
+            stdin_text=json.dumps({**event, **values}),
+            cwd=Path(__file__).resolve().parents[2],
+        )
+        assert code == 0, stderr
+        return json.loads(stdout)
 
     result = hook(fields)
     if not enabled:
@@ -556,14 +622,15 @@ def test_full_capture_resume_requires_the_observed_native_output(tmp_path, monke
     def read(*args):
         body, wire_bytes, first_page = bytearray(), 0, None
         while True:
-            result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json", "quota",
-                "context-read", *args], capture_output=True, text=True, timeout=20, check=False)
-            assert result.returncode == 0, result.stdout + result.stderr
-            page = json.loads(result.stdout)
+            code, stdout, stderr = _invoke_loopx_entrypoint(
+                ["--format", "json", "quota", "context-read", *args],
+            )
+            assert code == 0, stdout + stderr
+            page = json.loads(stdout)
             assert page["ok"] and page["offset"] == len(body)
             first_page = first_page or page
             body.extend(page["content"].encode())
-            wire_bytes += len(result.stdout.encode())
+            wire_bytes += len(stdout.encode())
             if page["eof"]:
                 assert len(body) == page["total_bytes"]
                 return first_page, body.decode(), wire_bytes

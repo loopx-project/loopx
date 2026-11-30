@@ -27,6 +27,7 @@ from ...paths import effective_runtime_root
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
     EffectRuntimeResponseAmbiguous,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from .completion_policy import build_completion_policy_request
@@ -361,6 +362,99 @@ def terminal_canonical_todo_if_promoted(
     project: Path | None = None,
     state_file: Path | None = None,
 ) -> dict[str, Any] | None:
+    """Execute terminal canonical Todo lifecycle within a single request scope."""
+    with effect_runtime_request_scope():
+        return _terminal_canonical_todo_if_promoted_scoped(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            command=command,
+            todo_id=todo_id,
+            role=role,
+            actor_agent_id=actor_agent_id,
+            authority_reason=authority_reason,
+            decision_outcome=decision_outcome,
+            evidence=evidence,
+            completion_result_file=completion_result_file,
+            note=note,
+            reason=reason,
+            completion_turn_key=completion_turn_key,
+            completion_identity_source=completion_identity_source,
+            completion_delivery_workspace=completion_delivery_workspace,
+            completion_validation_workspace_path=completion_validation_workspace_path,
+            claim_operation_id=claim_operation_id,
+            task_lease_idempotency_key=task_lease_idempotency_key,
+            task_lease_expected_version=task_lease_expected_version,
+            no_followup=no_followup,
+            successor_todo_ids=successor_todo_ids,
+            claimed_by=claimed_by,
+            clear_claim=clear_claim,
+            next_agent_todo=next_agent_todo,
+            next_user_todo=next_user_todo,
+            next_user_task_class=next_user_task_class,
+            next_claimed_by=next_claimed_by,
+            next_task_class=next_task_class,
+            next_action_kind=next_action_kind,
+            next_task_repository=next_task_repository,
+            next_required_capabilities=next_required_capabilities,
+            next_continuation_policy=next_continuation_policy,
+            next_excluded_agents=next_excluded_agents,
+            self_merged=self_merged,
+            dry_run=dry_run,
+            review_basis=review_basis,
+            routing_registry_witness=routing_registry_witness,
+            expected_todo_text_sha256=expected_todo_text_sha256,
+            require_captured_todo_text=require_captured_todo_text,
+            project=project,
+            state_file=state_file,
+        )
+
+
+def _terminal_canonical_todo_if_promoted_scoped(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    command: str,
+    todo_id: str,
+    role: str | None,
+    actor_agent_id: str | None,
+    authority_reason: str | None,
+    decision_outcome: str | None,
+    evidence: str | None,
+    completion_result_file: Path | None,
+    note: str | None,
+    reason: str | None,
+    completion_turn_key: str | None,
+    completion_identity_source: str | None,
+    completion_delivery_workspace: Mapping[str, Any] | None,
+    completion_validation_workspace_path: Path | None,
+    claim_operation_id: str | None,
+    task_lease_idempotency_key: str | None,
+    task_lease_expected_version: int | None,
+    no_followup: bool,
+    successor_todo_ids: list[str],
+    claimed_by: str | None,
+    clear_claim: bool,
+    next_agent_todo: str | None,
+    next_user_todo: str | None,
+    next_user_task_class: str | None,
+    next_claimed_by: str | None,
+    next_task_class: str | None,
+    next_action_kind: str | None,
+    next_task_repository: str | None,
+    next_required_capabilities: list[str] | None,
+    next_continuation_policy: str | None,
+    next_excluded_agents: list[str] | None,
+    self_merged: bool,
+    dry_run: bool,
+    review_basis: Mapping[str, Any] | None = None,
+    routing_registry_witness: dict[str, str] | None = None,
+    expected_todo_text_sha256: str | None = None,
+    require_captured_todo_text: bool = False,
+    project: Path | None = None,
+    state_file: Path | None = None,
+) -> dict[str, Any] | None:
     try:
         canonical = read_canonical_todos_if_promoted(
             runtime_root=runtime_root, goal_id=goal_id
@@ -585,6 +679,31 @@ def terminal_canonical_todo_if_promoted(
 
 
 def archive_canonical_todos_if_promoted(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    role: str,
+    max_active_done: int,
+    dry_run: bool,
+    project: Path | None = None,
+    state_file: Path | None = None,
+) -> dict[str, Any] | None:
+    """Archive completed canonical Todos within a single request scope."""
+    with effect_runtime_request_scope():
+        return _archive_canonical_todos_if_promoted_scoped(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            role=role,
+            max_active_done=max_active_done,
+            dry_run=dry_run,
+            project=project,
+            state_file=state_file,
+        )
+
+
+def _archive_canonical_todos_if_promoted_scoped(
     *,
     registry_path: Path,
     runtime_root: Path,

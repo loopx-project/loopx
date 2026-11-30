@@ -1,13 +1,16 @@
 """Captured replan reads separate decision facts from authoring without re-admission."""
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import shlex
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,8 +25,82 @@ from loopx.control_plane.quota.turn_envelope import (
 from tests.control_plane.codex_checkpoint_fixture import reference_metadata_oracle
 from test_replan_host_context_projection import _quota_payload
 from test_replan_progress_native_cli import (
-    AGENT, GOAL, TODO, TURN, call_progress_cli, make_progress_cli_fixture,
+    AGENT, GOAL, TODO, TURN, call_progress_cli as _orig_call_progress_cli, make_progress_cli_fixture,
 )
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_staged_read_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_module(
+    module: str,
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    if module == "loopx.cli":
+        from loopx.cli import main as target_main
+    elif module == "loopx.entrypoint":
+        from loopx.entrypoint import main as target_main
+    else:
+        raise ValueError(f"unsupported loopx CLI module: {module}")
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    previous_env = {key: os.environ.get(key) for key in (env_overrides or {})}
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        if env_overrides:
+            os.environ.update(env_overrides)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = target_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        for key, prev in previous_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def call_progress_cli(
+    fixture: dict[str, Any],
+    *args: str,
+    expected_code: int = 0,
+    via_subprocess: bool = False,
+) -> dict[str, Any]:
+    if via_subprocess:
+        return _orig_call_progress_cli(fixture, *args, expected_code=expected_code)
+    if args[:2] == ("quota", "should-run") and not any(
+        arg == "--context-delivery" or arg.startswith("--context-delivery=") for arg in args
+    ):
+        args = (*args, "--context-delivery", "off")
+    returncode, stdout, stderr = _invoke_loopx_module(
+        "loopx.cli",
+        ["--registry", str(fixture["registry"]), "--runtime-root", str(fixture["runtime"]), "--format", "json", *args],
+        cwd=fixture["project"],
+        env_overrides={"LOOPX_USAGE_PING": "0"},
+    )
+    assert returncode == expected_code, (stdout, stderr)
+    return json.loads(stdout)
 
 
 def json_bytes(value):
@@ -369,6 +446,14 @@ def test_review_routes_to_selection_before_the_bound_writer(tmp_path, monkeypatc
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "on")
 
     def invoke(argv):
+        if len(argv) >= 3 and argv[1] == "--cli-bin":
+            code, stdout, stderr = _invoke_loopx_module(
+                "loopx.entrypoint",
+                argv[1:],
+                cwd=fixture["project"],
+                env_overrides={"LOOPX_USAGE_PING": "0"},
+            )
+            return subprocess.CompletedProcess(argv, code, stdout, stderr)
         return subprocess.run(argv, cwd=fixture["project"], capture_output=True, text=True, timeout=60)
 
     try:
@@ -907,11 +992,12 @@ def test_historical_replan_reader_keeps_unicode_capture_hash(tmp_path):
     # Python sorts Unicode code points, independently of JS's UTF-16 default.
     canonical = json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     digest = f"sha256:{sha256(canonical).hexdigest()}"
-    result = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json", "quota", "replan-view",
-        "--decision-file", str(capture), "--source-hash", digest, "--replan-stage", "review"],
-        capture_output=True, text=True, timeout=15)
-    assert result.returncode == 0, result.stdout
-    review = json.loads(result.stdout)
+    rc, out, err = _invoke_loopx_module("loopx.entrypoint", [
+        "--format", "json", "quota", "replan-view",
+        "--decision-file", str(capture), "--source-hash", digest, "--replan-stage", "review",
+    ])
+    assert rc == 0, out + err
+    review = json.loads(out)
     assert review["source_hash"] == digest
     assert review["core_goal"] == source["autonomous_replan_obligation"]["replan_context"]["core_goal"]
     writer = shlex.split(review["next"]["writeback"])
@@ -973,7 +1059,8 @@ def test_measurement_groups_keep_bounded_replan_detail_and_reachable_remainder(t
     try:
         call_progress_cli(fixture, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
             "--agent-id", AGENT, "--todo-id", TODO, "--turn-instance-id", TURN,
-            "--decision-output-dir", str(captured), "--context-delivery", "on", "--delta-delivery", "off")
+            "--decision-output-dir", str(captured), "--context-delivery", "on", "--delta-delivery", "off",
+            via_subprocess=(provider == "sqlite" and wide == "m"))
         original = (captured / "decision.json").read_bytes()
         source = json.loads(original)
         graph = explore_source(source)["content"]["graph"]
@@ -1011,4 +1098,102 @@ def test_measurement_groups_keep_bounded_replan_detail_and_reachable_remainder(t
         stale = call_progress_cli(fixture, *command[command.index("explore"):], expected_code=1)
         assert "Explore evidence changed" in json.dumps(stale)
     finally:
-        restart_effect_runtime()
+        restart_effect_runtime(wait_for_exit=True)
+
+
+def test_archive_canonical_todos_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import provider_terminal_lifecycle
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(
+        provider_terminal_lifecycle,
+        "read_canonical_todos_if_promoted",
+        lambda **kwargs: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {
+            "provider_revision": "rev-1",
+            "todos": [],
+        }),
+    )
+
+    def _stop_on_rpc(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        raise RuntimeError("spy-stop")
+
+    monkeypatch.setattr(provider_terminal_lifecycle, "effect_runtime_result", _stop_on_rpc)
+    with pytest.raises(RuntimeError, match="spy-stop"):
+        provider_terminal_lifecycle.archive_canonical_todos_if_promoted(
+            registry_path=tmp_path / "registry.json",
+            runtime_root=tmp_path,
+            goal_id="goal-a",
+            role="agent",
+            max_active_done=5,
+            dry_run=True,
+        )
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_external_source_policy_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import source_grant_observation
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(
+        source_grant_observation,
+        "_source_ingress",
+        lambda rt, session, turn: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {
+            "session_id": "s1",
+            "client_turn_id": "t1",
+            "channel": "cli",
+        }),
+    )
+    monkeypatch.setattr(
+        source_grant_observation,
+        "effect_runtime_result",
+        lambda method, payload, **kw: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {}),
+    )
+    monkeypatch.setattr(
+        source_grant_observation,
+        "_source_policy",
+        lambda rt, ingress: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"allowed": True}),
+    )
+    ingress, policy = source_grant_observation.external_source_policy(
+        tmp_path,
+        {"session_id": "s1"},
+        {"client_turn_id": "t1"},
+    )
+    assert ingress["channel"] == "cli" and policy["allowed"] is True
+    assert len(revisions) == 3 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_build_global_gates_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx import summary_all
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(
+        summary_all,
+        "collect_status",
+        lambda **kwargs: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"ok": True, "goals": []}),
+    )
+    monkeypatch.setattr(
+        summary_all,
+        "effect_runtime_result",
+        lambda method, payload, **kw: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"ok": True}),
+    )
+    out = summary_all.build_global_gates(
+        registry_path=tmp_path / "registry.json",
+        runtime_root_override=None,
+        agent_id="antigravity",
+        limit=10,
+    )
+    assert out["ok"] is True
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
