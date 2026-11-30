@@ -1326,9 +1326,7 @@ def collect_status(
             goal_id=goal_id,
             available_capabilities=available_capabilities,
             recent_run_limit=recent_run_limit,
-            include_goal_subagent_configuration=(
-                include_goal_subagent_configuration
-            ),
+            include_goal_subagent_configuration=include_goal_subagent_configuration,
             include_zcode_goal_eligibility=include_zcode_goal_eligibility,
             activation_state_filter=activation_state_filter,
             agent_lane_id=agent_lane_id,
