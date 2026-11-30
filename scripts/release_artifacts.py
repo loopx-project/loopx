@@ -16,7 +16,11 @@ import sys
 import tarfile
 import tempfile
 from dataclasses import dataclass
+from email.message import Message
+from email.parser import BytesHeaderParser
+from email.policy import default as email_policy
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 
 class ReleaseArtifactError(ValueError):
@@ -49,32 +53,109 @@ def load_identity(project_root: Path) -> ReleaseIdentity:
         raise ReleaseArtifactError(str(exc)) from exc
 
 
+def _distribution_pair(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path, Path]:
+    prefix = f"{identity.distribution_prefix}-{identity.version}"
+    wheels = list(dist_dir.glob(f"{prefix}-*.whl"))
+    sdists = list(dist_dir.glob(f"{prefix}.tar.gz"))
+    if len(wheels) != 1 or len(sdists) != 1:
+        raise ReleaseArtifactError(
+            "expected exactly one wheel and one sdist for "
+            f"{identity.name} {identity.version}; found wheels={len(wheels)}, sdists={len(sdists)}"
+        )
+    return wheels[0], sdists[0]
+
+
+def _canonical_distribution_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
+    if artifact.is_symlink() or not artifact.is_file():
+        raise ReleaseArtifactError(f"split artifact must be a regular file: {artifact.name}")
+    prefix = f"{identity.distribution_prefix}-{identity.version}"
+    parser = BytesHeaderParser(policy=email_policy)
+    try:
+        if artifact.suffix == ".whl":
+            directory = f"{prefix}.dist-info/"
+            with ZipFile(artifact) as archive:
+                paths = archive.namelist()
+                metadata_paths = [
+                    name for name in paths if name.count("/") == 1 and name.endswith(".dist-info/METADATA")
+                ]
+                if metadata_paths != [directory + "METADATA"]:
+                    raise ReleaseArtifactError(f"expected one matching wheel METADATA in {artifact.name}")
+                if identity.name == "loopx" and (
+                    any(not name.startswith(directory) for name in paths) or directory + "entry_points.txt" in paths
+                ):
+                    raise ReleaseArtifactError(f"split loopx wheel must contain distribution metadata only: {artifact.name}")
+                with archive.open(metadata_paths[0]) as stream:
+                    metadata = parser.parse(stream)
+        else:
+            with tarfile.open(artifact, "r:gz") as archive:
+                members = [
+                    item for item in archive.getmembers() if item.name.count("/") == 1 and item.name.endswith("/PKG-INFO")
+                ]
+                if len(members) != 1 or members[0].name != f"{prefix}/PKG-INFO" or not members[0].isfile():
+                    raise ReleaseArtifactError(f"expected one matching sdist PKG-INFO in {artifact.name}")
+                stream = archive.extractfile(members[0])
+                if stream is None:
+                    raise ReleaseArtifactError(f"cannot read sdist PKG-INFO in {artifact.name}")
+                with stream:
+                    metadata = parser.parse(stream)
+    except (BadZipFile, EOFError, OSError, RuntimeError, tarfile.TarError) as exc:
+        raise ReleaseArtifactError(f"cannot read split artifact metadata from {artifact.name}: {exc}") from exc
+    names = [_canonical_distribution_name(name) for name in metadata.get_all("Name", [])]
+    if names != [identity.name] or metadata.get_all("Version", []) != [identity.version]:
+        raise ReleaseArtifactError(
+            f"split artifact metadata identity does not match {identity.name} {identity.version}: {artifact.name}"
+        )
+    return metadata
+
+
+def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[str]:
+    metadata = _read_split_metadata(artifact, identity)
+    if artifact.suffix != ".whl" and any(
+        field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])
+    ):
+        raise ReleaseArtifactError(f"split metapackage sdist must declare static dependencies: {artifact.name}")
+    # The split preparer emits unconditional, exact pins for packages on this release train.
+    pin = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*==\s*" + re.escape(identity.version))
+    names: set[str] = set()
+    for requirement in metadata.get_all("Requires-Dist", []):
+        match = pin.fullmatch(requirement.strip())
+        if match is None:
+            raise ReleaseArtifactError(
+                f"split metapackage dependencies must be exact pins to {identity.version}: {artifact.name}"
+            )
+        name = _canonical_distribution_name(match[1])
+        if not name.startswith("loopx-") or name in names:
+            raise ReleaseArtifactError(f"split metapackage requires distinct LoopX packages: {artifact.name}")
+        names.add(name)
+    missing = {"loopx-core", "loopx-workspace"} - names
+    if missing:
+        raise ReleaseArtifactError(f"split metapackage is missing required pins for {', '.join(sorted(missing))}")
+    return names
+
+
 def distribution_files(
     dist_dir: Path, identity: ReleaseIdentity, *, split: bool = False,
 ) -> tuple[Path, ...]:
     if not dist_dir.is_dir():
         raise ReleaseArtifactError(f"distribution directory does not exist: {dist_dir}")
+    if split and identity.name != "loopx":
+        raise ReleaseArtifactError("split candidates require the loopx release identity")
 
-    identities = [identity]
+    wheel, sdist = _distribution_pair(dist_dir, identity)
+    expected = [wheel, sdist]
     if split:
-        if identity.name != "loopx":
-            raise ReleaseArtifactError("split candidates require the loopx release identity")
-        identities.extend(
-            ReleaseIdentity(name, identity.version) for name in ("loopx-core", "loopx-workspace")
-        )
-
-    expected: list[Path] = []
-    for distribution in identities:
-        prefix = f"{distribution.distribution_prefix}-{distribution.version}"
-        wheel_files = list(dist_dir.glob(f"{prefix}-*.whl"))
-        sdist_files = list(dist_dir.glob(f"{prefix}.tar.gz"))
-        if len(wheel_files) != 1 or len(sdist_files) != 1:
-            raise ReleaseArtifactError(
-                "expected exactly one wheel and one sdist for "
-                f"{distribution.name} {distribution.version}; found wheels={len(wheel_files)}, "
-                f"sdists={len(sdist_files)}"
-            )
-        expected.extend((*wheel_files, *sdist_files))
+        names = _split_dependency_names(wheel, identity)
+        if names != _split_dependency_names(sdist, identity):
+            raise ReleaseArtifactError("split metapackage wheel and sdist declare different dependencies")
+        for name in sorted(names):
+            dependency = ReleaseIdentity(name, identity.version)
+            for artifact in _distribution_pair(dist_dir, dependency):
+                _read_split_metadata(artifact, dependency)
+                expected.append(artifact)
     unexpected = sorted(
         path.name
         for path in dist_dir.iterdir()
@@ -367,7 +448,7 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (normalize, write, verify):
         command.add_argument(
             "--split", action="store_true",
-            help="require the same-version loopx, loopx-core and loopx-workspace candidate artifacts",
+            help="require the split loopx metapackage and all of its exact same-version dependencies",
         )
 
     recovery = subparsers.add_parser("verify-publication-run", help="verify a tagged build for publication recovery")
