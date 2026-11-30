@@ -13,6 +13,7 @@ from ..chat_server import (
     DEFAULT_CHAT_PORT,
     serve_chat,
 )
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..dashboard_launcher import launch_dashboard
 from ..runtime_activation import replace_managed_loopx_chat as replace_existing_loopx_chat
 from ..heartbeat_prequota import (
@@ -198,6 +199,24 @@ def handle_support_control_command(
 ) -> int | None:
     if args.command not in SUPPORT_CONTROL_COMMANDS:
         return None
+    with effect_runtime_request_scope():
+        return _handle_support_control_command_scoped(
+            args,
+            registry_path=registry_path,
+            registry_was_supplied=registry_was_supplied,
+            print_payload=print_payload,
+            output_format=output_format,
+        )
+
+
+def _handle_support_control_command_scoped(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    registry_was_supplied: bool,
+    print_payload: PrintPayload,
+    output_format: FormatSelector,
+) -> int | None:
 
     if args.command == "automation-prompts":
         from .automation_prompts import render, run

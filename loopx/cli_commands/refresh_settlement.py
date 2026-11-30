@@ -18,6 +18,7 @@ from ..command_invocation import loopx_cli_argv
 from ..control_plane.effect_program import (
     SETTLEMENT_RECEIPT_SCHEMA_VERSION, SettlementStepKind, decode_settlement_receipt_payload,
 )
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.quota.error_codes import QuotaRunIndexConflict
 from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
@@ -32,25 +33,26 @@ def settle_requested_refresh(payload, args, registry_path, goal_ref):
     from ..control_plane.projects.registry_codec import load_registry
     from ..paths import resolve_runtime_root
 
-    runtime_root = resolve_runtime_root(load_registry(registry_path), args.runtime_root)
-    settle_refreshed_turn(payload, registry_path=registry_path, runtime_root=runtime_root,
-        goal_id=args.goal_id, agent_id=args.agent_id, todo_id=args.todo_id,
-        replan_obligation_id=args.replan_obligation_id,
-        turn_instance_id=args.turn_instance_id, goal_ref=goal_ref,
-        delivery_workspace_path=(
-            Path(args.delivery_workspace_path)
-            if args.delivery_workspace_path else None
-        ))
-    if getattr(args, "settlement_receipt", False):
-        from ..control_plane.quota.error_codes import QuotaDecisionTransportError
-        try:
-            view = present_settled_refresh(payload, runtime_root=runtime_root)
-        except QuotaDecisionTransportError as exc:
-            payload.update(ok=False, error=str(exc))
-            return  # Exact committed receipts stay visible; never re-admit.
-        if view is not payload:
-            payload.clear()
-            payload.update(view)
+    with effect_runtime_request_scope():
+        runtime_root = resolve_runtime_root(load_registry(registry_path), args.runtime_root)
+        settle_refreshed_turn(payload, registry_path=registry_path, runtime_root=runtime_root,
+            goal_id=args.goal_id, agent_id=args.agent_id, todo_id=args.todo_id,
+            replan_obligation_id=args.replan_obligation_id,
+            turn_instance_id=args.turn_instance_id, goal_ref=goal_ref,
+            delivery_workspace_path=(
+                Path(args.delivery_workspace_path)
+                if args.delivery_workspace_path else None
+            ))
+        if getattr(args, "settlement_receipt", False):
+            from ..control_plane.quota.error_codes import QuotaDecisionTransportError
+            try:
+                view = present_settled_refresh(payload, runtime_root=runtime_root)
+            except QuotaDecisionTransportError as exc:
+                payload.update(ok=False, error=str(exc))
+                return  # Exact committed receipts stay visible; never re-admit.
+            if view is not payload:
+                payload.clear()
+                payload.update(view)
 
 
 def _has_verified_fresh_spend(
@@ -127,6 +129,31 @@ def settle_refreshed_turn(
     settled_replay = not isinstance(owed, dict) and payload.get("settlement_progress", {}).get("state") == "settled"
     if not isinstance(owed, dict) and not settled_replay:
         return  # Missing checkpoints and typed no-spend closeout.
+    with effect_runtime_request_scope():
+        _settle_refreshed_turn_scoped(
+            payload,
+            owed=owed,
+            settled_replay=settled_replay,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            replan_obligation_id=replan_obligation_id,
+            turn_instance_id=turn_instance_id,
+            goal_ref=goal_ref,
+            delivery_workspace_path=delivery_workspace_path,
+        )
+
+
+def _settle_refreshed_turn_scoped(
+    payload: dict[str, Any], *, owed: Any, settled_replay: bool,
+    registry_path: Path, runtime_root: Path,
+    goal_id: str, agent_id: str, todo_id: str | None,
+    replan_obligation_id: str | None, turn_instance_id: str,
+    goal_ref: Mapping[str, str] | None,
+    delivery_workspace_path: Path | None = None,
+) -> None:
     identity = payload.get("settlement_identity")
     expected = SettlementIdentity(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
         replan_obligation_id=replan_obligation_id, turn_instance_id=turn_instance_id).as_dict()

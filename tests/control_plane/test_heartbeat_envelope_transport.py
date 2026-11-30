@@ -18,10 +18,94 @@ from loopx.heartbeat_prompt import build_heartbeat_prompt
 from tests.control_plane.cli_output_fixture import stable_budget_fixture_root
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, ALTERNATIVE_TODO_ID, REPO_ROOT,
-    _write_fixture, _configure_selectable_alternative, _run_cli,
+    _write_fixture, _configure_selectable_alternative, _run_cli as _orig_run_cli,
     _initialize_fixture_authority,
-    _run_generated_cli, _heartbeat_receipt_count, _spend_run_count,
+    _run_generated_cli as _orig_run_generated_cli, _heartbeat_receipt_count, _spend_run_count,
+    read_cli_policy_payload,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_effect_runtime_for_module():
+    from loopx.control_plane.effect_runtime import restart_effect_runtime
+
+    restart_effect_runtime(wait_for_exit=True)
+    try:
+        yield
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+    import contextlib
+    import io
+    from loopx.entrypoint import main as entrypoint_main
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    previous_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                exit_code = entrypoint_main(argv)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    exit_code = 0
+                elif isinstance(code, int):
+                    exit_code = code
+                else:
+                    stderr_buf.write(str(code))
+                    exit_code = 1
+    finally:
+        if previous_cwd is not None:
+            os.chdir(previous_cwd)
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _run_cli(
+    registry_path: Path,
+    runtime: Path,
+    *args: str,
+    cwd: Path | None = None,
+    raw_guard: bool = True,
+    via_subprocess: bool = False,
+):
+    if via_subprocess:
+        kwargs = {"raw_guard": raw_guard}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return _orig_run_cli(registry_path, runtime, *args, **kwargs)
+    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
+        args = (*args, "--context-delivery", "off")
+    rc, stdout, stderr = _invoke_loopx_entrypoint(
+        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
+        cwd=cwd,
+    )
+    assert stdout.strip(), stderr
+    return rc, json.loads(stdout)
+
+
+def _run_generated_cli(
+    command: str,
+    *,
+    registry_path: Path,
+    cwd: Path | None = None,
+    via_subprocess: bool = False,
+):
+    if via_subprocess:
+        kwargs = {"registry_path": registry_path}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        return _orig_run_generated_cli(command, **kwargs)
+    argv = shlex.split(command)
+    assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
+    if "--registry" not in argv:
+        argv[1:1] = ["--registry", str(registry_path)]
+    rc, stdout, _stderr = _invoke_loopx_entrypoint(argv[1:], cwd=cwd)
+    return rc, read_cli_policy_payload(stdout, returncode=rc)
 
 
 def assert_explicit_off_keeps_legacy_prompt(original, disabled):
@@ -123,7 +207,7 @@ def test_captured_scheduler_ack_is_inline_and_failure_detail_stays_on_original_s
     code, envelope = _run_cli(registry, runtime, 'quota', 'should-run',
         '--goal-id', GOAL_ID, '--agent-id', AGENT_ID, '--todo-id', TODO_ID,
         '--turn-instance-id', TURN_ID, '--codex-app',
-        '--decision-output-dir', str(capture), cwd=project)
+        '--decision-output-dir', str(capture), cwd=project, via_subprocess=(provider == 'sqlite'))
     assert code == 0, envelope
     original = (capture / 'decision.json').read_bytes()
     source = json.loads(original)['scheduler_hint']['app_automation']
@@ -327,7 +411,7 @@ def test_real_worker_generated_guard_selection_reentry_and_settle_once(
     assert identity['todo_id'] == ALTERNATIVE_TODO_ID
     assert identity['turn_instance_id'] == TURN_ID
     before = _heartbeat_receipt_count(runtime, TURN_ID)
-    rc, replay = _run_generated_cli(command, registry_path=registry)
+    rc, replay = _run_generated_cli(command, registry_path=registry, via_subprocess=True)
     assert rc == 0, replay
     assert _heartbeat_receipt_count(runtime, TURN_ID) == before
     if captured:
@@ -497,3 +581,90 @@ def test_ssh_goal_capture_fits_host_with_full_command_paths(tmp_path, path_width
         with pytest.raises(ValueError, match="4000-character"):
             build_heartbeat_prompt(**args, context_delivery="on", decision_output_root=captures,
                 codex_context_root=str(context), agent_scopes=[c * 320 for c in "stu"])
+
+
+def test_handle_support_control_command_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.cli_commands import automation_prompts, support_control
+    from loopx.control_plane import effect_runtime
+
+    seen: list[object | None] = []
+    monkeypatch.setattr(
+        automation_prompts, "run",
+        lambda _a, _r: seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"ok": True},
+    )
+
+    def spy_print(*_args, **_kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    rc = support_control.handle_support_control_command(
+        SimpleNamespace(command="automation-prompts"),
+        registry_path=tmp_path / "registry.json",
+        registry_was_supplied=False,
+        print_payload=spy_print,
+        output_format=lambda _a: "json",
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert rc == 0
+    assert len(seen) == 2 and all(t is not None for t in seen) and len({id(t) for t in seen}) == 1
+
+
+def test_settle_requested_refresh_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.cli_commands import refresh_settlement
+    from loopx.control_plane import effect_runtime
+
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime)
+    seen: list[object | None] = []
+
+    monkeypatch.setattr(
+        refresh_settlement, "settle_refreshed_turn",
+        lambda *_a, **_kw: seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()),
+    )
+    monkeypatch.setattr(
+        refresh_settlement, "present_settled_refresh",
+        lambda payload, **_kw: seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or payload,
+    )
+
+    payload = {"ok": True}
+    args = SimpleNamespace(
+        settle_turn=True, settlement_receipt=True, runtime_root=str(runtime),
+        goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
+        replan_obligation_id=None, turn_instance_id=TURN_ID, delivery_workspace_path=None,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    refresh_settlement.settle_requested_refresh(payload, args, registry, None)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 2 and all(t is not None for t in seen) and len({id(t) for t in seen}) == 1
+
+
+def test_handle_benchmark_trajectory_command_shares_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.capabilities.benchmark_toolkit import trajectory_assessment_store
+    from loopx.cli_commands import benchmark_trajectory
+    from loopx.control_plane import effect_runtime
+
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime)
+    seen: list[object | None] = []
+
+    monkeypatch.setattr(
+        trajectory_assessment_store, "discover",
+        lambda **_kw: seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"ok": True, "packs": []},
+    )
+
+    def spy_print(*_args, **_kwargs):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    rc = benchmark_trajectory.handle_benchmark_trajectory_command(
+        SimpleNamespace(benchmark_command="trajectory-packs", runtime_root=str(runtime), goal_id=GOAL_ID),
+        registry_path=registry,
+        print_payload=spy_print,
+        output_format=lambda _a: "json",
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert rc == 0
+    assert len(seen) == 2 and all(t is not None for t in seen) and len({id(t) for t in seen}) == 1

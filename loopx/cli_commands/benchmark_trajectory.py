@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..capabilities.benchmark_toolkit.trajectory_assessment import (
     execute,
     prepare,
@@ -176,12 +177,13 @@ def handle_benchmark_trajectory_command(
     args, *, registry_path, print_payload, output_format
 ) -> int | None:
     try:
-        return _handle_benchmark_trajectory_command(
-            args,
-            registry_path=registry_path,
-            print_payload=print_payload,
-            output_format=output_format,
-        )
+        with effect_runtime_request_scope():
+            return _handle_benchmark_trajectory_command(
+                args,
+                registry_path=registry_path,
+                print_payload=print_payload,
+                output_format=output_format,
+            )
     except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
         result = {"ok": False, "status": "failed", "error": str(exc)}
         print_payload(
