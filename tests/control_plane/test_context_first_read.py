@@ -2715,8 +2715,12 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
     captures = tmp_path / "captures"
     captures.mkdir(mode=0o700)
 
+    use_subprocess = revision == "selected_evidence"
+
     def cli(*args):
-        code, payload = _run_cli_fast(registry, runtime, *args, cwd=project)
+        code, payload = _run_cli_fast(
+            registry, runtime, *args, cwd=project, via_subprocess=use_subprocess,
+        )
         assert code == 0 and payload["ok"], payload
         return payload
 
@@ -2765,7 +2769,7 @@ def test_native_first_read_reuses_only_the_observed_selected_todo_note(
             code, stdout, stderr = _run_entrypoint_stdout([
                 "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
                 *args[args.index("quota"):],
-            ], cwd=project)
+            ], cwd=project, via_subprocess=use_subprocess)
             assert code == 0, stderr
             page = json.loads(stdout)
             assert page["ok"] and page["offset"] == offset, page
