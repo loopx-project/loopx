@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import subprocess
 import sys
@@ -13,15 +15,36 @@ from loopx.capabilities.multi_subagent.native_child_receipts import (
     native_child_activity,
     record_native_child,
 )
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.projects.registry_codec import (
     source_session_registry_transaction,
 )
+from loopx.entrypoint import main as entrypoint_main
 from loopx.rollout_event_log import (
     append_rollout_event,
     build_rollout_event,
     load_rollout_events,
     rollout_event_log_path,
 )
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime_after_test():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_cli(args: list[str], *, via_subprocess: bool = False) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run([sys.executable, "-m", "loopx.cli", *args], text=True, capture_output=True)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        try:
+            code = int(entrypoint_main(args))
+        except SystemExit as exc:
+            raw_code = exc.code
+            code = 0 if raw_code is None else (int(raw_code) if isinstance(raw_code, int) else 1)
+    return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
 
 
 GOAL = "native-child-fixture"
@@ -266,28 +289,27 @@ def test_cli_readback_and_disabled_policy_do_not_mutate(tmp_path: Path):
     }]}))
     runtime_root = tmp_path / "runtime"
     _admit(runtime_root)
-    base = [sys.executable, "-m", "loopx.cli", "--registry", str(registry),
+    base = ["--registry", str(registry),
             "--runtime-root", str(runtime_root), "--format", "json",
             "native-child", "--goal-id", GOAL, "--agent-id", AGENT,
             "--turn-instance-id", TURN]
     command = [*base, "record", "--operation-id", "op-1", "--stage", "decision",
                "--operation", "spawn", "--outcome", "started",
                "--entrypoint-id", "generic_host"]
-    preview = subprocess.run(command, text=True, capture_output=True)
+    preview = _run_cli(command)
     assert preview.returncode == 0, preview.stderr
     assert json.loads(preview.stdout)["dry_run"] is True
     assert len(load_rollout_events(rollout_event_log_path(runtime_root, GOAL))) == 1
-    recorded = subprocess.run([*command, "--execute"], text=True, capture_output=True)
+    recorded = _run_cli([*command, "--execute"], via_subprocess=True)
     assert recorded.returncode == 0, recorded.stderr
-    read = subprocess.run([*base, "read"], text=True, capture_output=True)
+    read = _run_cli([*base, "read"])
     assert read.returncode == 0, read.stderr
     assert json.loads(read.stdout)["native_child_activity"]["launched_count"] == 1
-    context = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", "--registry", str(registry),
+    context = _run_cli(
+        ["--registry", str(registry),
          "--runtime-root", str(runtime_root), "agent-context", "--format", "json",
          "--goal-id", GOAL, "--agent-id", AGENT, "--phase", "after_delegate_result",
          "--turn-instance-id", TURN],
-        text=True, capture_output=True,
     )
     assert context.returncode == 0, context.stderr
     context_payload = json.loads(context.stdout)
@@ -299,7 +321,7 @@ def test_cli_readback_and_disabled_policy_do_not_mutate(tmp_path: Path):
     disabled = json.loads(registry.read_text())
     disabled["goals"][0]["spawn_policy"]["allowed"] = False
     registry.write_text(json.dumps(disabled))
-    rejected = subprocess.run([*base, "read"], text=True, capture_output=True)
+    rejected = _run_cli([*base, "read"])
     assert rejected.returncode == 1
     assert "enabled multi_subagent" in json.loads(rejected.stdout)["error"]
 
@@ -331,12 +353,12 @@ def test_cli_acknowledges_only_a_delivered_native_child_result(tmp_path: Path):
         "result_ids": [created["result_id"]],
         "observed_at": "2026-11-13T00:00:00.000000+00:00",
     })
-    command = [sys.executable, "-m", "loopx.cli", "--registry", str(registry),
+    command = ["--registry", str(registry),
                "--runtime-root", str(runtime_root), "--format", "json",
                "native-child", "--goal-id", GOAL, "--agent-id", AGENT,
                "--turn-instance-id", TURN, "acknowledge-result",
                "--result-id", created["result_id"], "--disposition", "accepted"]
-    preview = subprocess.run(command, text=True, capture_output=True)
+    preview = _run_cli(command)
     assert preview.returncode == 0, preview.stderr
     assert json.loads(preview.stdout)["preview"] is True
     assert len(effect_runtime_result("multi_subagent.native_result_inbox", {
@@ -346,7 +368,7 @@ def test_cli_acknowledges_only_a_delivered_native_child_result(tmp_path: Path):
     disabled = json.loads(registry.read_text())
     disabled["goals"][0]["spawn_policy"]["allowed"] = False
     registry.write_text(json.dumps(disabled))
-    applied = subprocess.run([*command, "--execute"], text=True, capture_output=True)
+    applied = _run_cli([*command, "--execute"])
     assert applied.returncode == 0, applied.stderr
     assert effect_runtime_result("multi_subagent.native_result_inbox", {
         "operation": "list", "runtime_root": str(runtime_root),

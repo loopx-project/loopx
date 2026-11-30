@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import copy
+import io
 import json
 import os
 import runpy
@@ -13,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx import __version__
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.actual_default_model_behavior_portfolio import (
     ACTUAL_DEFAULT_MODEL_BEHAVIOR_CONTRAST_COUNT,
     ACTUAL_DEFAULT_MODEL_BEHAVIOR_REPEAT_ATTEMPTS,
@@ -24,10 +27,48 @@ from loopx.control_plane.testing.release_commit_qualification import (
     build_exact_release_commit_qualification,
     collect_release_source_identity,
 )
+from loopx.entrypoint import main as entrypoint_main
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "1" * 40
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_effect_runtime_after_test():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_loopx_cli(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            cwd=cwd,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved_cwd = Path.cwd() if cwd is not None else None
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = int(entrypoint_main(args))
+            except SystemExit as exc:
+                raw_code = exc.code
+                code = 0 if raw_code is None else (int(raw_code) if isinstance(raw_code, int) else 1)
+    finally:
+        if saved_cwd is not None:
+            os.chdir(saved_cwd)
+    return subprocess.CompletedProcess(args, code, stdout.getvalue(), stderr.getvalue())
 TREE = "2" * 40
 DIGEST = "sha256:" + "3" * 64
 
@@ -266,11 +307,8 @@ def test_release_qualification_cli_matches_clean_git_source_and_is_read_only(
     manifest_path = tmp_path / "qualification.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    result = subprocess.run(
+    result = _run_loopx_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "--format",
             "json",
             "canary",
@@ -281,9 +319,7 @@ def test_release_qualification_cli_matches_clean_git_source_and_is_read_only(
             str(source_repo),
         ],
         cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
+        via_subprocess=True,
     )
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
@@ -294,11 +330,8 @@ def test_release_qualification_cli_matches_clean_git_source_and_is_read_only(
     assert str(tmp_path) not in result.stdout
 
     (source_repo / "source.txt").write_text("dirty release source\n", encoding="utf-8")
-    result = subprocess.run(
+    result = _run_loopx_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "--format",
             "json",
             "canary",
@@ -309,9 +342,6 @@ def test_release_qualification_cli_matches_clean_git_source_and_is_read_only(
             str(source_repo),
         ],
         cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
     )
     assert result.returncode == 1
     payload = json.loads(result.stdout)
@@ -340,10 +370,10 @@ def test_release_qualification_refuses_invalid_build_version(
     manifest = tmp_path / "qualification.json"
     manifest.write_text(json.dumps(_manifest(source=source)), encoding="utf-8")
     before = {path.name: path.read_bytes() for path in (repo / "pyproject.toml", manifest)}
-    result = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "canary",
+    result = _run_loopx_cli([
+        "--format", "json", "canary",
         "release-qualification", "--manifest-json", str(manifest), "--repo-root", str(repo),
-    ], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    ], cwd=REPO_ROOT)
 
     assert result.returncode == 1, result.stdout
     payload = json.loads(result.stdout)
@@ -359,11 +389,8 @@ def test_release_qualification_refuses_invalid_build_version(
 
 def test_release_qualification_cli_redacts_manifest_path_errors(tmp_path: Path) -> None:
     missing = tmp_path / "private-release-name.json"
-    result = subprocess.run(
+    result = _run_loopx_cli(
         [
-            sys.executable,
-            "-m",
-            "loopx.cli",
             "--format",
             "json",
             "canary",
@@ -372,9 +399,6 @@ def test_release_qualification_cli_redacts_manifest_path_errors(tmp_path: Path) 
             str(missing),
         ],
         cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
     )
     assert result.returncode == 1
     payload = json.loads(result.stdout)

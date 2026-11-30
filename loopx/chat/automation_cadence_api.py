@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 from ..control_plane.effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..control_plane.quota.automation_cadence_readback import (
@@ -220,53 +221,54 @@ class AutomationCadenceRequestMixin:
             )
             self._registry_and_goal(request["goal_id"])
             preview_revision = request.pop("preview_revision")
-            result = effect_runtime_result(
-                "quota.automation_cadence.manage", request, retry_safe=False
-            )
-            payload = _public(
-                result,
-                goal_id=request["goal_id"],
-                agent_id=request["agent_id"],
-                automation_id=request["automation_id"],
-            )
-            payload.update(
-                {"preview_revision": preview_revision, "written": result["written"]}
-            )
-            if execute:
-                try:
-                    readback = effect_runtime_result(
-                        "quota.automation_cadence.manage",
-                        {
-                            "runtime_root": str(self.server.runtime_root),
-                            "operation": "read",
-                            "goal_id": request["goal_id"],
-                            "agent_id": request["agent_id"],
-                            "automation_id": request["automation_id"],
-                        },
-                        retry_safe=True,
-                    )
-                    payload = _public(
-                        readback,
-                        goal_id=request["goal_id"],
-                        agent_id=request["agent_id"],
-                        automation_id=request["automation_id"],
-                    )
-                    payload.update(
-                        {
-                            "written": True,
-                            "readback_verified": readback["configuration_revision"]
-                            == request["expected_revision"] + 1
-                            and any(
-                                rule["agent_id"] == request["agent_id"]
-                                and rule["automation_id"] == request["automation_id"]
-                                and rule["min_interval_minutes"]
-                                == request["min_interval_minutes"]
-                                for rule in readback["sources"]
-                            ),
-                        }
-                    )
-                except Exception:  # noqa: BLE001 - preserve the known write fact.
-                    payload.update({"written": True, "readback_verified": False})
+            with effect_runtime_request_scope():
+                result = effect_runtime_result(
+                    "quota.automation_cadence.manage", request, retry_safe=False
+                )
+                payload = _public(
+                    result,
+                    goal_id=request["goal_id"],
+                    agent_id=request["agent_id"],
+                    automation_id=request["automation_id"],
+                )
+                payload.update(
+                    {"preview_revision": preview_revision, "written": result["written"]}
+                )
+                if execute:
+                    try:
+                        readback = effect_runtime_result(
+                            "quota.automation_cadence.manage",
+                            {
+                                "runtime_root": str(self.server.runtime_root),
+                                "operation": "read",
+                                "goal_id": request["goal_id"],
+                                "agent_id": request["agent_id"],
+                                "automation_id": request["automation_id"],
+                            },
+                            retry_safe=True,
+                        )
+                        payload = _public(
+                            readback,
+                            goal_id=request["goal_id"],
+                            agent_id=request["agent_id"],
+                            automation_id=request["automation_id"],
+                        )
+                        payload.update(
+                            {
+                                "written": True,
+                                "readback_verified": readback["configuration_revision"]
+                                == request["expected_revision"] + 1
+                                and any(
+                                    rule["agent_id"] == request["agent_id"]
+                                    and rule["automation_id"] == request["automation_id"]
+                                    and rule["min_interval_minutes"]
+                                    == request["min_interval_minutes"]
+                                    for rule in readback["sources"]
+                                ),
+                            }
+                        )
+                    except Exception:  # noqa: BLE001 - preserve the known write fact.
+                        payload.update({"written": True, "readback_verified": False})
             self._send_json(payload)
         except InvalidAutomationCadenceOwnerResult:
             self._send_error(
