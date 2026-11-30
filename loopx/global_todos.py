@@ -26,7 +26,8 @@ from .status import collect_status
 
 
 COMMAND = "/loopx-global-todos"
-SCHEMA_VERSION = "global_manager_command_response_v0"
+GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION = "global_manager_command_response_v0"
+SCHEMA_VERSION = GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION
 SOURCE_WARNING_LIMIT = 8
 SOURCE_SURFACES = [
     "status attention queue",

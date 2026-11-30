@@ -25,13 +25,14 @@ from ..control_plane.projection_envelope_facts import (
     source_fact,
 )
 from ..control_plane.runtime.time import now_utc_iso
+from ..global_todos import GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION
 from ..presentation.markdown import as_dict, as_list
 from ..presentation.public_safety import public_safe_boundary, redact_public_text
 from ..status import collect_status
 
 
-COMMAND = "/loopx-global-lifecycle"
-SCHEMA_VERSION = "global_manager_command_response_v0"
+GLOBAL_LIFECYCLE_COMMAND = "/loopx-global-lifecycle"
+COMMAND = GLOBAL_LIFECYCLE_COMMAND
 GAP_LIMIT = 8
 
 
