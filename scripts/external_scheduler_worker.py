@@ -1168,9 +1168,9 @@ def _run_worker_locked(
                     resolved_replans = _read_resolved_replan_attempts(state, payload, args, prior)
                     if resolved_replans:
                         _save_state(state_path, state)
-                    retry_replan = _host_retry_replan(state, payload, args, prior) if host_guard and prior else None
-                    if retry_replan is None and not host_guard:
-                        retry_replan = _turn_retry_replan(state, payload, args)
+                    host_retry_replan = _host_retry_replan(state, payload, args, prior) if host_guard and prior else None
+                    turn_retry_replan = _turn_retry_replan(state, payload, args) if not host_guard else None
+                    retry_replan = host_retry_replan or turn_retry_replan
                     if prior.get("replan_obligation_id") and retry_replan is None:
                         scope_now = _admission_scope(payload, args)
                         bound = [attempt for attempt in state.get("replan_attempts", [])
@@ -1189,6 +1189,15 @@ def _run_worker_locked(
                         _log("status=replan_outcome_unknown next=use_original_host_recovery "
                              "goal_complete=false new_wake=false")
                         return 2
+                    wake_cmd = args.wake_cmd
+                    if turn_retry_replan is not None:
+                        controlled = _controlled_turn_recovery_command(
+                            args.wake_cmd,
+                            resume_turn_key=str(turn_retry_replan["resume_turn_key"]),
+                        )
+                        if controlled is None:
+                            raise ValueError("controlled Turn recovery command unavailable")
+                        wake_cmd = controlled
                     attempt = retry_replan if retry_replan is not None else _replan_attempt(payload, args)
                     if attempt is not None:
                         attempts = state.setdefault("replan_attempts", [])
@@ -1233,15 +1242,6 @@ def _run_worker_locked(
                         if handoff is not None and not state.get("recovery_handoff_delivered"):
                             environment.update(LOOPX_RECOVERY_HANDOFF=handoff["path"],
                                                LOOPX_RECOVERY_HANDOFF_SHA256=handoff["sha256"])
-                    wake_cmd = args.wake_cmd
-                    if retry_replan is not None:
-                        controlled = _controlled_turn_recovery_command(
-                            args.wake_cmd,
-                            resume_turn_key=str(retry_replan["resume_turn_key"]),
-                        )
-                        if controlled is None:
-                            raise ValueError("controlled Turn recovery command unavailable")
-                        wake_cmd = controlled
                     wake_result = _run_wake(
                         wake_cmd,
                         timeout_seconds=getattr(args, "wake_timeout_seconds", None),
