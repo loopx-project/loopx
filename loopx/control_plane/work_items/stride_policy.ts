@@ -5,7 +5,7 @@ import schema from "../stride_strategy_schema.json" with {type: "json"};
 import decisionSchema from "../stride_decision_schema.json" with {type: "json"};
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import type {JsonObject} from "../effect_program.ts";
-import {requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
+import {jsonObject, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 import {EXPLORE_RESULT_PAGE_MAX, normalizeExploreResultPages} from "../capabilities/explore_result_page.ts";
 import {PLANNING_TODO_ID} from "./planning_relations.ts";
 
@@ -421,6 +421,10 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = (follow?.previous_decision as JsonObject | undefined)?.evidence_ref ?? null;
   const basis = context.explore_basis as JsonObject | undefined;
+  const hasOpenMetaGoal = Array.isArray(context.todo_meta_goals) && context.todo_meta_goals.some(row => {
+    const goal = jsonObject(jsonObject(row)?.meta_goal);
+    return goal !== null && goal.resolution === undefined;
+  });
   const example: JsonObject = {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
@@ -444,16 +448,15 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     decision_value_review: {...decisionValueReview},
     review_text_limit: decisionSchema.review_text_limit,
     review_reference_limit: STRIDE_REVIEW_REFERENCE_LIMIT,
-    meta_goal_option: {
+    ...(hasOpenMetaGoal ? {meta_goal_option: {
       attachment: "agent_vision.stride_decision.meta_goal",
       required_fields: ["todo_id", "objective", "resolution_criterion", "evidence_refs"],
       continuation_required_fields: ["todo_id", "previous_decision_ref"],
       field_limits: STRIDE_META_GOAL_LIMITS,
-      rule: "Optionally set a question and evidence criterion for one open Todo you can retain. Add retain:<todo_id> to todo_delta. " +
-        "Start with empty evidence_refs. To carry an open question, supply the Todo id and its exact previous_decision_ref. " +
-        "The original objective and criterion are read from that decision. When evidence_refs is omitted, reuse eligible subsequent same-Todo references from path_delta and previous_review. " +
-        "Changing the action or resolving the question requires that evidence. Add resolution only when answered. Keep each axis reason distinct and state a fact or reference once where it serves both decisions.",
-    },
+      rule: "Carry the original question and criterion using the Todo id and its exact previous_decision_ref from todo_meta_goals. " +
+        "Omit evidence_refs to reuse subsequent settled same-Todo citations from path_delta and previous_review. " +
+        "Changing action or resolving the question requires that evidence. Set resolution only when answered. Reuse shared facts and citations.",
+    }} : {}),
     previous_decision_ref: previous,
     ...(follow ? {decision_followthrough: follow} : {}),
     previous_review_options: {adoption: decisionSchema.adoption_options, information_gain: decisionSchema.information_options, goal_gain: decisionSchema.gain_options},
@@ -470,7 +473,9 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     attachment: "agent_vision.stride_decision", requires_evidence_linked_path: true,
     required_on_periodic_review: true,
     rule: "Enabled periodic and observed-stall reviews require a current evidence-linked Vision path and stride decision before any settlement, including progress/successor/blocker/terminal exits. " +
-      "Each axis needs plan/reason: grow useful completed scope on a supported route; switch names reference method and changed mechanism; verify resolves a grow-or-switch question. Apply these plans to the actual Todo scope and acceptance using the existing Todo authoring/update commands, then record the verified IDs in todo_delta. Retain unfinished useful work; do not create successor microtasks merely to count progress. On grow, consolidate fragmented setup, implementation, integration and decisive validation into a coherent accepted deliverable or complete interpretable experiment, including engineering/maintenance. The next admitted work must execute that scope, method and validation plan; changing review frequency or repeating the proposal is not adoption. Keep the configured review interval and preserve dependencies, acceptance, risk, authority and per-Turn settlement boundaries. " +
+      "Each axis needs plan/reason: grow useful completed scope on a supported route; switch names reference method and changed mechanism; verify resolves a grow-or-switch question. Apply plans to the actual Todo scope and acceptance via existing Todo authoring/update commands. Record verified IDs in todo_delta. Retain unfinished useful work (retain:<todo_id>); do not create successor microtasks merely to count progress. " +
+      "Optional open Todo meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. " +
+      "On grow, consolidate fragmented setup, implementation, integration and decisive validation into a coherent accepted deliverable or complete interpretable experiment, including engineering/maintenance. The next admitted work must execute that scope, method and validation plan; changing review frequency or repeating the proposal is not adoption. Keep the configured review interval and preserve dependencies, acceptance, risk, authority and per-Turn settlement boundaries. " +
       "Review the exact previous decision's adoption/information/goal gain and delivered Explore sources in their review fields. Apply review_reference_limit separately to previous_review.evidence_refs and explore_review.considered_refs. Missing/omitted/unread/unprojected evidence stays unknown, not exhausted. Guidance adds no fields/gates; the example is syntax, not an action recommendation. Claims certify no authority, execution or utility. Other legal outcomes cannot bypass a due review.",
   };
 }

@@ -14,6 +14,7 @@ import shlex
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ..runtime.time import parse_timestamp
 from ..runtime.agent_evidence_history import goal_history_runs
+from ...paths import validate_goal_id_path_segment
 
 
 def _source_text(value: Any) -> str | None:
@@ -30,7 +31,7 @@ def replan_history_from_status(status: Mapping[str, Any], goal_id: str) -> list[
     # A real host route supplies both authorities. Pure snapshot callers stay
     # pure; live replan/handoff reads are independent of the display limit.
     if status.get("registry") and status.get("runtime_root"):
-        from ...history import load_index_snapshot, validate_goal_id_path_segment
+        from ...history import load_index_snapshot
 
         goal = validate_goal_id_path_segment(goal_id)
         path = Path(str(status["runtime_root"])) / "goals" / goal / "runs" / "index.jsonl"
@@ -282,8 +283,6 @@ def read_todo_stride_meta_goal(
     *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str | None = None,
     goal_ref: Mapping[str, Any] | None = None, include_evidence: bool = False,
 ) -> dict[str, Any] | None:
-    from ...history import load_index_snapshot, validate_goal_id_path_segment
-
     goal_id = validate_goal_id_path_segment(goal_id)
     index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
     source = _meta_goal_source_directory(index_path, goal_id, todo_id, goal_ref)
@@ -291,6 +290,9 @@ def read_todo_stride_meta_goal(
         source /= hashlib.sha256(agent_id.encode()).hexdigest()
     if not source.exists():
         return None
+
+    from ...history import load_index_snapshot
+
     projection = project_todo_stride_meta_goal(
         goal_id=goal_id, agent_id=agent_id, todo_id=todo_id, goal_ref=goal_ref,
         runs=load_index_snapshot(index_path, include_artifact_status=False).records,

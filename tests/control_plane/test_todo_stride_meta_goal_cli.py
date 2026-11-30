@@ -71,11 +71,18 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
         if settle:
             spend(turn, task)
 
-    def review(turn, *, scope=todo):
+    def review(turn, *, scope=todo, continues=False):
         guard(turn)
         packet = guard(turn, scope)
+        stride_control = packet["replan_action_packet"]["stride_control"]
+        assert "retain:<todo_id>" in stride_control["rule"]
+        assert "meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}" in stride_control["rule"]
+        if continues:
+            assert "previous_decision_ref" in stride_control["meta_goal_option"]["rule"]
+        else:
+            assert "meta_goal_option" not in stride_control
         return (packet["autonomous_replan_obligation"]["replan_context"],
-                deepcopy(packet["replan_action_packet"]["stride_control"]["minimal_example"]))
+                deepcopy(stride_control["minimal_example"]))
 
     def store(turn, packet, *, expected=0):
         path = project / "stride-vision.json"
@@ -118,7 +125,7 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     work("peak-representative", todo, [17, 25], meta_decision=initial["decision_ref"])
     previous = initial["decision_ref"]
     if compact:
-        context, stride = review("review-still-open")
+        context, stride = review("review-still-open", continues=True)
         stride["meta_goal"] = {"todo_id": todo, "previous_decision_ref": previous}
         packet = proposal(context, stride)
         [representative] = context["decision_followthrough"]["observations"]
@@ -176,7 +183,7 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
         result_class = "unchanged"
         resolution = "The tail exceeded the limit at 32 seconds. Compare a different mechanism next."
 
-    context, stride = review("review-peak-result")
+    context, stride = review("review-peak-result", continues=True)
     [basis] = context["todo_meta_goals"]
     assert basis["decision_ref"] == previous
     assert len(basis["evidence"]) == (1 if compact else 2)
