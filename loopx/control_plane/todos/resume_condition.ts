@@ -679,7 +679,9 @@ function diagnosedCondition(condition: JsonObject, waitingTodoId: string): JsonO
 
 /** Positive wait proof for consumers that may relax supervision. Historical
  * absence of an invalid marker is not proof of a valid, identified target. */
-export function resumeConditionHasKnownPendingTarget(condition: JsonObject, waitingTodo: JsonObject): boolean {
+export function resumeConditionHasKnownPendingTarget(
+  condition: JsonObject, waitingTodo: JsonObject, agentId: string | null = null,
+): boolean {
   const spec = parseResumeWhen(waitingTodo.resume_when);
   if (!spec || condition.resume_when !== spec.normalized || condition.kind !== spec.kind
     || (condition.target !== undefined && condition.target !== spec.target)) return false;
@@ -688,12 +690,16 @@ export function resumeConditionHasKnownPendingTarget(condition: JsonObject, wait
   if ((spec.kind === "todo_done" || spec.kind === "monitor_changed")
     && (condition.target_todo_id !== spec.target || spec.target === waitingTodo.todo_id)) return false;
   switch (spec.kind) {
-    case "todo_done":
-      // A blocked prerequisite is still identified unfinished work. Waiting
-      // for its completion neither resolves its blocker nor resumes its owner.
-      return ["open", "deferred", "blocked"].includes(String(condition.target_status))
+    case "todo_done": {
+      // A blocked prerequisite owned by the same lane/unclaimed cannot complete by waiting.
+      const normAgent = (v: unknown) => typeof v === "string" ? v.trim().toLowerCase().replaceAll(" ", "-") || null : null;
+      const owner = normAgent(agentId) ?? normAgent(waitingTodo.claimed_by), targetClaim = normAgent(condition.target_claimed_by);
+      const selfBlockedAdvancement = condition.target_status === "blocked" && condition.target_task_class === "advancement_task"
+        && (targetClaim === null || targetClaim === owner);
+      return ["open", "deferred", "blocked"].includes(String(condition.target_status)) && !selfBlockedAdvancement
         && ["advancement_task", "user_gate", "user_action", "blocker"].includes(String(condition.target_task_class))
         && (condition.target_archive_state === null || condition.target_archive_state === "active");
+    }
     case "monitor_changed": {
       const observedGeneration = spec.scope
         ? condition.scoped_material_change_generation
