@@ -322,8 +322,19 @@ def _handle_turn_command_scoped(
             turn_start_hook_dispatch = {}
             if args.turn_command == "run-once" and args.execute:
                 from ..capabilities.periodic_report.cadence_runtime import extend_cadence_turn_start_dispatch
+                from ..control_plane.turn_driver.replan_successor_publication import (
+                    reconcile_settled_replan_successors,
+                )
                 from .lark_inbox import dispatch_goal_lark_turn_start_hooks
 
+                reconcile_settled_replan_successors(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    runtime_root_arg=runtime_root_arg,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    goal_ref=goal_ref,
+                )
                 turn_start_hook_dispatch = dispatch_goal_lark_turn_start_hooks(
                     registry_path=registry_path,
                     runtime_root_arg=runtime_root,

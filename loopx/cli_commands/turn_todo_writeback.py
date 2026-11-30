@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-import hashlib
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -17,15 +16,19 @@ from ..control_plane.goals.acceptance import (
     GoalAcceptanceRejected, inspect_goal_acceptance, public_goal_acceptance, refine_goal_outcome,
 )
 from ..control_plane.quota.execution_preparation import RefreshTaskLeaseUnavailable
-from ..control_plane.quota.settlement import SettlementIdentity, read_heartbeat_settlement
+from ..control_plane.quota.settlement import SettlementIdentity
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.mutation_api import (
     add_goal_todo, complete_goal_todo, supersede_goal_todo, update_goal_todo,
 )
-from ..control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
 from ..control_plane.turn_driver.replan_successor import (
     is_todoless_autonomous_replan_plan,
     replan_obligation_trigger_todos,
+)
+from ..control_plane.turn_driver.replan_successor_publication import (
+    publish_settled_replan_successor as publish_settled_replan_successor,
+    reconcile_settled_replan_successors as reconcile_settled_replan_successors,
+    staged_successor_todo_id as _staged_successor_todo_id,
 )
 from ..control_plane.work_items.progress_observation import normalize_progress_observation
 from ..control_plane.work_items.progress_result import normalize_progress_identifier
@@ -234,11 +237,6 @@ def _settle_trigger_todos(
     ) for t in reentry["triggers"]]
 
 
-def _staged_successor_todo_id(settlement_identity: SettlementIdentity) -> str:
-    operation_id = f"turn-replan-successor:{settlement_identity.effect_id}"
-    return "todo_" + hashlib.sha256(operation_id.encode("utf-8")).hexdigest()[:24]
-
-
 def _lookup_todo_status(
     *, registry_path: Path, runtime_root_arg: str | None, goal_id: str, todo_id: str,
 ) -> str | None:
@@ -266,64 +264,6 @@ def defer_staged_replan_successor(
         resume_when="resume_at:9999-12-31T23:59:59Z",
         reason="Staged replan successor awaiting writeback settlement.",
         update_operation_id=f"turn-replan-defer:{settlement_identity.effect_id}:{uuid4().hex[:12]}",
-    )
-
-
-def publish_settled_replan_successor(
-    *,
-    registry_path: Path,
-    runtime_root: Path,
-    runtime_root_arg: str | None,
-    settlement_identity: SettlementIdentity,
-    selected_todo: Mapping[str, Any],
-    turn_key: str,
-    goal_ref: Mapping[str, object] | None,
-    todo_id: str | None = None,
-) -> dict[str, Any] | None:
-    """Promote a staged deferred successor to runnable open once Turn settlement commits."""
-    if not settlement_identity.replan_obligation_id or selected_todo.get("todo_id") or not turn_key:
-        return None
-    journal = load_turn_journal(
-        turn_journal_path(runtime_root, goal_id=settlement_identity.goal_id, turn_key=turn_key)
-    )
-    if not isinstance(journal, Mapping) or journal.get("status") != "committed":
-        return None
-    readback = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=settlement_identity.goal_id,
-        agent_id=settlement_identity.agent_id,
-        todo_id=settlement_identity.todo_id,
-        turn_instance_id=settlement_identity.turn_instance_id,
-        replan_obligation_id=settlement_identity.replan_obligation_id,
-        registry_path=registry_path,
-        goal_ref=goal_ref,
-    )
-    if (
-        readback is None
-        or readback.settlement.failure is not None
-        or readback.settlement.value is None
-        or readback.writeback_run is None
-        or readback.writeback_event is None
-        or readback.spend_event is None
-    ):
-        return None
-    target_id = todo_id or _staged_successor_todo_id(settlement_identity)
-    if _lookup_todo_status(
-        registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-        goal_id=settlement_identity.goal_id, todo_id=target_id,
-    ) != "deferred":
-        return None
-    return update_goal_todo(
-        registry_path=registry_path,
-        runtime_root_arg=runtime_root_arg,
-        goal_id=settlement_identity.goal_id,
-        todo_id=target_id,
-        role="agent",
-        agent_id=settlement_identity.agent_id,
-        status="open",
-        clear_resume_when=True,
-        reason="Publishing settled replan successor.",
-        update_operation_id=f"turn-replan-successor-publish:{settlement_identity.effect_id}",
     )
 
 
