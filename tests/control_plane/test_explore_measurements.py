@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from tests.control_plane.test_explore_result_writeback import fixture, payload
-from loopx.cli import main as loopx_cli_main
+from loopx.entrypoint import main as loopx_cli_main
 from loopx.capabilities.explore.result_log import (
     build_explore_finding_event,
     build_explore_result_projection,
@@ -31,7 +31,20 @@ from loopx.control_plane.effect_runtime import (
 REPO = Path(__file__).resolve().parents[2]
 
 
-def _invoke_loopx_argv(arguments: list[str]) -> tuple[int, str, str]:
+def _invoke_loopx_argv(
+    arguments: list[str],
+    *,
+    via_subprocess: bool = False,
+) -> tuple[int, str, str]:
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *arguments],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.returncode, result.stdout, result.stderr
     stdout, stderr = io.StringIO(), io.StringIO()
     previous_cwd = Path.cwd()
     os.chdir(REPO)
@@ -244,9 +257,14 @@ def test_cli_reuses_explicit_context_and_preserves_normalized_history(tmp_path, 
     for index, score in enumerate([8, 9, 6, None]):
         row = {key: value for key, value in measurement(str(index), score).items() if key not in shared}
         observations.write_text(json.dumps([row]))
-        rc, out, err = _invoke_loopx_argv(command + ["--title", f"Measured candidate {index}",
-            "--finding-id", f"candidate-{index}", "--evidence-ref", row["evidence_ref"],
-            "--measurements-json", str(observations), "--measurement-context-json", str(conditions)])
+        rc, out, err = _invoke_loopx_argv(
+            command + [
+                "--title", f"Measured candidate {index}",
+                "--finding-id", f"candidate-{index}", "--evidence-ref", row["evidence_ref"],
+                "--measurements-json", str(observations), "--measurement-context-json", str(conditions),
+            ],
+            via_subprocess=(index == 0),
+        )
         assert rc == 0, out + err
         events = load_explore_result_events_strict(log, goal_id="goal-a")
         assert events[-1]["measurements"] == [measurement(str(index), score)]
@@ -279,9 +297,14 @@ def test_cli_reuses_explicit_context_and_preserves_normalized_history(tmp_path, 
     conditions.write_text(json.dumps({**shared, "evaluation_ref": "evaluator:changed"}))
     observations.write_text(json.dumps([{**row, "value": 99,
         "candidate_ref": "candidate:changed", "evidence_ref": "result:changed"}]))
-    rc_changed, out_c, err_c = _invoke_loopx_argv(command + ["--title", "Changed evaluation conditions",
-        "--finding-id", "changed-condition", "--evidence-ref", "result:changed",
-        "--measurements-json", str(observations), "--measurement-context-json", str(conditions)])
+    rc_changed, out_c, err_c = _invoke_loopx_argv(
+        command + [
+            "--title", "Changed evaluation conditions",
+            "--finding-id", "changed-condition", "--evidence-ref", "result:changed",
+            "--measurements-json", str(observations), "--measurement-context-json", str(conditions),
+        ],
+        via_subprocess=True,
+    )
     assert rc_changed == 0, out_c + err_c
     groups = context(args)["graph"]["measurement_feedback"]
     assert len(groups) == 2
@@ -434,7 +457,7 @@ def test_cli_capture_readback_and_malformed_history_recovery(tmp_path):
         "--goal-id", "research", "--agent-id", "worker", "--node", "prefix-bound",
         "--title", "Measured candidate", "--finding-id", "cli-score", "--status", "tentative",
         "--evidence-ref", "validation:counterexample-1", "--measurements-json", str(document)]
-    rc, out, err = _invoke_loopx_argv(command)
+    rc, out, err = _invoke_loopx_argv(command, via_subprocess=True)
     assert rc == 0, out + err
     assert context(args)["graph"]["measurement_feedback"][0]["best"]["value"] == 0
     log = explore_result_log_path(args["runtime_root"], "research")
@@ -447,7 +470,7 @@ def test_cli_capture_readback_and_malformed_history_recovery(tmp_path):
     log.write_bytes(healthy)
     assert context(args)["graph"]["measurement_feedback"][0]["best"]["value"] == 0
     document.write_text(json.dumps([{**measurement("invalid", 9), "evidence_ref": "validation:unrelated"}]))
-    rc_bad, _, _ = _invoke_loopx_argv(command)
+    rc_bad, _, _ = _invoke_loopx_argv(command, via_subprocess=True)
     assert rc_bad != 0
     assert log.read_bytes() == healthy
 

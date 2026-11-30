@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from tests.capabilities.test_explore_turn_context import registry
-from loopx.cli import main as loopx_cli_main
+from loopx.entrypoint import main as loopx_cli_main
 from loopx.control_plane.effect_runtime import (
     EffectRuntimeRejected,
     close_stale_cleanup_sweeps,
