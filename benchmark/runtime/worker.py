@@ -162,9 +162,14 @@ def heartbeat_body(env: dict[str, str], turn_id: str, *, native_goal: bool,
     )
 
 
+class _TurnLaunchBudgetExhausted(Exception):
+    """Raised right before Popen when post-pending phase budget is exhausted."""
+
+
 @contextmanager
 def child_process(command: list[str], *, env: dict[str, str], stdout, stderr,
-                  goal_admission=None, check_current_launch=None, process_observation=None):
+                  goal_admission=None, check_current_launch=None, process_observation=None,
+                  before_popen_guard=None):
     process = None
     scope_error = None
     try:
@@ -176,6 +181,8 @@ def child_process(command: list[str], *, env: dict[str, str], stdout, stderr,
         # launch with the existing Goal lifetime owner, never the whole model run.
         with (goal_admission.launch_lifetime(operation="codex_agent_host_launch")
               if goal_admission is not None else nullcontext()):
+            if before_popen_guard is not None:
+                before_popen_guard()
             # The child can write a native event before Popen returns.
             launch_started_at_unix = time.time()
             process = subprocess.Popen(
@@ -232,7 +239,7 @@ def heartbeat_launch_check(env, session_wake, *, original_quota=None):
 
 @contextmanager
 def native_child_process(command, *, env, stdout, stderr, session_wake, receipt, wake,
-                         timeout=None, original_quota=None):
+                         timeout=None, original_quota=None, before_popen_guard=None):
     """Share invocation ownership across ordinary and checkpoint launches."""
     guard = None
     scope = nullcontext(command)
@@ -256,7 +263,8 @@ def native_child_process(command, *, env, stdout, stderr, session_wake, receipt,
         with child_process(routed, env=env, stdout=stdout, stderr=stderr,
                 goal_admission=session_wake.admission if session_wake is not None else None,
                 check_current_launch=heartbeat_launch_check(env, session_wake, original_quota=original_quota),
-                **({"process_observation": observation} if observation is not None else {})) as process:
+                **({"process_observation": observation} if observation is not None else {}),
+                **({"before_popen_guard": before_popen_guard} if before_popen_guard is not None else {})) as process:
             yield process
     if guard is not None and guard.refusal_code is not None:
         from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
@@ -850,50 +858,66 @@ def run_once(env: dict[str, str]) -> dict:
                     work_wall_seconds += max(0.0, time.monotonic() - work_started)
             else:
                 pending = {}
+                created_new_pending = False
                 if execution.mode == "turn" and stage == "execute":
                     from loopx.file_lock import try_exclusive_file_lock
 
                     lock = wake_context.enter_context(try_exclusive_file_lock(pending_path))
                     if lock is None:
                         raise RuntimeError("Another benchmark wake owns the pending Turn")
-                    if turn_phase_deadline is not None:
-                        remaining_before_launch = turn_phase_deadline - time.time()
-                        if remaining_before_launch <= turn_phase_reserve:
-                            receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
-                            return receipt
-                        turn_work_budget = remaining_before_launch - turn_phase_reserve
-                        turn_work_deadline = turn_phase_deadline - turn_phase_reserve
-                        phase_selected_turn_timeout = (
-                            initial_turn_timeout is None
-                            or turn_work_budget <= initial_turn_timeout
-                        )
-                        turn_timeout_budget = (
-                            turn_work_budget if phase_selected_turn_timeout else None
-                        )
-                        execution = replace(
-                            execution,
-                            timeout_seconds=(
-                                turn_work_budget
-                                if initial_turn_timeout is None
-                                else min(initial_turn_timeout, turn_work_budget)
-                            ),
-                        )
+                    if turn_phase_deadline is not None and turn_phase_deadline - time.time() <= turn_phase_reserve:
+                        receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
+                        return receipt
+                    had_existing_pending = pending_path.exists()
                     pending = pending_turn(pending_path, turn_id, execution)
-                    receipt["turn_instance_id"] = pending["turn_instance_id"]
-                command = (
-                    turn_command(
-                        env,
-                        execution,
-                        pending["turn_instance_id"],
-                        pending.get("resume_turn_key"),
-                        recover_instance=pending["turn_instance_id"] != turn_id,
-                    )
-                    if execution.mode == "turn" and stage == "execute"
-                    else native_command(
-                        env, execution, stage, wake, session_wake, native_hook_args=native_hook_args
-                    )
-                )
+                    created_new_pending = not had_existing_pending
+
+                def _abort_turn_launch_on_budget() -> dict:
+                    if created_new_pending:
+                        pending_path.unlink(missing_ok=True)
+                        receipt.pop("turn_instance_id", None)
+                    else:
+                        receipt["turn_instance_id"] = pending["turn_instance_id"]
+                    receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
+                    return receipt
+
                 with stdout_path.open("w") as stdout:
+                    if execution.mode == "turn" and stage == "execute":
+                        if turn_phase_deadline is not None:
+                            remaining_at_dispatch = turn_phase_deadline - time.time()
+                            if remaining_at_dispatch <= turn_phase_reserve:
+                                return _abort_turn_launch_on_budget()
+                            turn_work_budget = remaining_at_dispatch - turn_phase_reserve
+                            turn_work_deadline = turn_phase_deadline - turn_phase_reserve
+                            phase_selected_turn_timeout = (
+                                initial_turn_timeout is None
+                                or turn_work_budget <= initial_turn_timeout
+                            )
+                            turn_timeout_budget = (
+                                turn_work_budget if phase_selected_turn_timeout else None
+                            )
+                            execution = replace(
+                                execution,
+                                timeout_seconds=(
+                                    turn_work_budget
+                                    if initial_turn_timeout is None
+                                    else min(initial_turn_timeout, turn_work_budget)
+                                ),
+                            )
+                        receipt["turn_instance_id"] = pending["turn_instance_id"]
+                    command = (
+                        turn_command(
+                            env,
+                            execution,
+                            pending["turn_instance_id"],
+                            pending.get("resume_turn_key"),
+                            recover_instance=pending["turn_instance_id"] != turn_id,
+                        )
+                        if execution.mode == "turn" and stage == "execute"
+                        else native_command(
+                            env, execution, stage, wake, session_wake, native_hook_args=native_hook_args
+                        )
+                    )
                     allowance = 150 if execution.mode == "turn" and stage == "execute" else 0
                     if stage == "plan":
                         # Planning and execution consume the same phase budget.
@@ -918,24 +942,34 @@ def run_once(env: dict[str, str]) -> dict:
                             work_wall_seconds += max(0.0, time.monotonic() - work_started)
                         receipt["ok"] = receipt["return_code"] == 0
                     else:
+                        def _turn_before_popen_guard() -> None:
+                            if turn_phase_deadline is not None and turn_phase_deadline - time.time() <= turn_phase_reserve:
+                                raise _TurnLaunchBudgetExhausted()
+
                         work_started = time.monotonic()
                         try:
-                            with native_child_process(command, env=env, stdout=stdout, stderr=stderr,
-                                    session_wake=session_wake, receipt=receipt, wake=wake,
-                                    timeout=timeout) as process:
-                                if session_wake is not None:
-                                    receipt["host_invoked"] = True
-                                timeout, phase_limited = _phase_timeout(timeout, phase_work_deadline)
-                                try:
-                                    process.communicate(input=body, timeout=timeout)
-                                except subprocess.TimeoutExpired:
-                                    # This specific wait selected the phase cap. A
-                                    # renderer/provider/independent timeout is not it.
-                                    if phase_limited and execution.mode != "turn":
-                                        receipt["budget_exhausted"] = True
-                                    raise
-                                receipt["return_code"] = process.returncode
-                                receipt["ok"] = process.returncode == 0
+                            try:
+                                with native_child_process(command, env=env, stdout=stdout, stderr=stderr,
+                                        session_wake=session_wake, receipt=receipt, wake=wake,
+                                        timeout=timeout,
+                                        **({"before_popen_guard": _turn_before_popen_guard}
+                                           if execution.mode == "turn" and stage == "execute" and turn_phase_deadline is not None
+                                           else {})) as process:
+                                    if session_wake is not None:
+                                        receipt["host_invoked"] = True
+                                    timeout, phase_limited = _phase_timeout(timeout, phase_work_deadline)
+                                    try:
+                                        process.communicate(input=body, timeout=timeout)
+                                    except subprocess.TimeoutExpired:
+                                        # This specific wait selected the phase cap. A
+                                        # renderer/provider/independent timeout is not it.
+                                        if phase_limited and execution.mode != "turn":
+                                            receipt["budget_exhausted"] = True
+                                        raise
+                                    receipt["return_code"] = process.returncode
+                                    receipt["ok"] = process.returncode == 0
+                            except _TurnLaunchBudgetExhausted:
+                                return _abort_turn_launch_on_budget()
                         finally:
                             work_wall_seconds += max(0.0, time.monotonic() - work_started)
                 if stage == "plan" and receipt["ok"]:
