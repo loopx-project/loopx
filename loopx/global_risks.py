@@ -10,7 +10,10 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from .control_plane.effect_runtime import effect_runtime_result
+from .control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .control_plane.projection_envelope_facts import render_projection_envelope_markdown
 
 class _CollectStatus(Protocol):
@@ -176,6 +179,21 @@ def build_global_risks_error(
 
 
 def build_global_risks(
+    *, registry_path: Path, runtime_root_override: str | None,
+    agent_id: str | None, time_range: str, limit: int,
+) -> dict[str, Any]:
+    """Collect status and project global risks inside a single request scope."""
+    with effect_runtime_request_scope():
+        return _build_global_risks_scoped(
+            registry_path=registry_path,
+            runtime_root_override=runtime_root_override,
+            agent_id=agent_id,
+            time_range=time_range,
+            limit=limit,
+        )
+
+
+def _build_global_risks_scoped(
     *, registry_path: Path, runtime_root_override: str | None,
     agent_id: str | None, time_range: str, limit: int,
 ) -> dict[str, Any]:

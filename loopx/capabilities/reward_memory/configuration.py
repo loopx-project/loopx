@@ -14,7 +14,11 @@ from ...control_plane.reward_memory import (
     reward_memory_goal_policy,
     reward_memory_host_coverage,
 )
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...agent_registry import normalize_registered_agents
 from .experiment import (
     load_reward_memory_experiment_config,
@@ -35,6 +39,13 @@ def reward_memory_goal_configuration_summary(
     reported as currently verified. No provider is contacted and nothing is
     written.
     """
+    with effect_runtime_request_scope():
+        return _reward_memory_goal_configuration_summary_scoped(goal)
+
+
+def _reward_memory_goal_configuration_summary_scoped(
+    goal: Mapping[str, Any],
+) -> dict[str, Any]:
 
     policy = reward_memory_goal_policy(goal)
     binding_revision = ""
@@ -192,6 +203,33 @@ def plan_reward_memory_goal_configuration(
     agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate one Goal-local Reward Memory change before registry mutation."""
+    with effect_runtime_request_scope():
+        return _plan_reward_memory_goal_configuration_scoped(
+            goal=goal,
+            goal_id=goal_id,
+            registered_agents=registered_agents,
+            requested_config_path=requested_config_path,
+            requested_agents=requested_agents,
+            clear=clear,
+            observed_at=observed_at,
+            execute=execute,
+            agent_id=agent_id,
+        )
+
+
+def _plan_reward_memory_goal_configuration_scoped(
+    *,
+    goal: Mapping[str, Any],
+    goal_id: str,
+    registered_agents: Sequence[str],
+    requested_config_path: str | None,
+    requested_agents: Sequence[str] | None,
+    clear: bool,
+    observed_at: str,
+    execute: bool,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Plan Reward Memory configuration within the active request scope."""
 
     if agent_id is not None or requested_config_path is not None or requested_agents is not None or clear:
         try:
