@@ -433,25 +433,27 @@ def handle_quota_command(
     )
     if native_result is not None:
         return native_result
-    try:
-        registry_path, runtime_root_arg = _quota_goal_source(
-            registry_path, runtime_root_arg, getattr(args, "goal_id", None),
-        )
-    except QuotaCommandValidationError as exc:
-        blocked = _export("quota_validation_failure_payload")(
-            args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
-        )
-        print_payload(blocked, args.format, _quota_renderer(args, failure=True))
-        return 1
-    limit = getattr(args, "max_page_output_bytes", None)
+    is_guard = args.quota_command == "should-run"
+    limit = getattr(args, "max_page_output_bytes", None) if is_guard and args.format == "json" else None
 
     def execute() -> int:
-        if args.quota_command == "should-run":
+        try:
+            source_registry, source_runtime = _quota_goal_source(
+                registry_path, runtime_root_arg, getattr(args, "goal_id", None),
+            )
+        except QuotaCommandValidationError as exc:
+            blocked = _export("quota_validation_failure_payload")(
+                args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
+                max_output_bytes=limit,
+            )
+            print_payload(blocked, args.format, _quota_renderer(args, failure=True))
+            return 1
+        if is_guard:
             with effect_runtime_request_scope():
                 return _execute_quota_command(
                     args,
-                    registry_path=registry_path,
-                    runtime_root_arg=runtime_root_arg,
+                    registry_path=source_registry,
+                    runtime_root_arg=source_runtime,
                     print_payload=print_payload,
                     append_cli_rollout_event=append_cli_rollout_event,
                     capture_directory=capture_directory,
@@ -459,15 +461,15 @@ def handle_quota_command(
                 )
         return _execute_quota_command(
             args,
-            registry_path=registry_path,
-            runtime_root_arg=runtime_root_arg,
+            registry_path=source_registry,
+            runtime_root_arg=source_runtime,
             print_payload=print_payload,
             append_cli_rollout_event=append_cli_rollout_event,
             capture_directory=capture_directory,
             retained_action_selection_todo_id=retained_action_selection_todo_id,
         )
 
-    if args.quota_command != "should-run" or args.format != "json" or limit is None:
+    if limit is None:
         return execute()
     from .quota_failure_report import run_with_quota_failure_reader
 

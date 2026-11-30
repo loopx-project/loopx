@@ -1936,6 +1936,23 @@ def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeyp
     missing_code, missing = run_json_cli_result(*receipt, registry_path=shared_registry)
     assert missing_code == 1 and missing["schema_version"] == original["schema_version"]
     assert "source_registry" in missing["error"], missing
+
+    for limit in (256, 384, 512):
+        missing_binding = (*binding[:-1], f"linked-source-missing-{limit}")
+        bounded = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--registry", str(shared_registry), "--format", "json",
+             "quota", "should-run", *missing_binding, "--codex-app", "--context-delivery", "auto",
+             "--max-page-output-bytes", str(limit)],
+            capture_output=True,
+            timeout=45,
+        )
+        assert bounded.returncode == 1, bounded.stderr
+        assert 0 < len(bounded.stdout) <= limit
+        failure = json.loads(bounded.stdout)
+        assert failure["ok"] is False and failure["error_code"] == "QUOTA_VALIDATION_FAILED"
+        assert "source_registry" in failure["reason"] or "no guard was run." in failure["reason"]
+        source_code, absent = run_json_cli_result("quota", "receipt", *missing_binding, registry_path=source_registry)
+        assert source_code == 0 and absent["heartbeat_receipt"] is None
     assert not (shared_runtime / "goals" / goal_id).exists()
 
 
