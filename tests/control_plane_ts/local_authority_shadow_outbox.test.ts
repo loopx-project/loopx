@@ -32,12 +32,14 @@ const GOAL_B = {
 };
 
 test("released Todo manifests replay without rewriting history and allow the next capture", async (t) => {
-  const scopedMonitorFields = ["material_change_scope", "material_change_scope_generations"];
+  const beforeCreatedAt = ["created_at"];
+  const beforeScopedMonitor = [...beforeCreatedAt, "material_change_scope", "material_change_scope_generations"];
   for (const absent of [
-    scopedMonitorFields,
-    [...scopedMonitorFields, "completion_receipt_id"],
-    [...scopedMonitorFields, "completion_receipt_id", "completion_result"],
-    [...scopedMonitorFields, "completion_receipt_id", "completion_result", "completion_validation_revision", "completion_validation_revision_history"],
+    beforeCreatedAt,
+    beforeScopedMonitor,
+    [...beforeScopedMonitor, "completion_receipt_id"],
+    [...beforeScopedMonitor, "completion_receipt_id", "completion_result"],
+    [...beforeScopedMonitor, "completion_receipt_id", "completion_result", "completion_validation_revision", "completion_validation_revision_history"],
   ]) {
     const f = await fixture(t);
     const commit = f.store.commitAuthority.bind(f.store);
