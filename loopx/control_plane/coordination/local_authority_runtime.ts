@@ -1283,8 +1283,13 @@ export async function updateLocalCoordinationTodo(
       observationUpdate || completionUpdate || validationRevisionUpdate ||
       input.schema_version === COORDINATION_TODO_REVIEWED_UPDATE_REQUEST_SCHEMA;
     if (!reviewed && ["lifecycle_grants", "authority_reason", "registry_source",
-      "expected_provider_revision", "expected_registry_sha256"].some(field => Object.hasOwn(input, field))) {
+      "expected_provider_revision", "expected_registry_sha256",
+      "active_goal_registry_path"].some(field => Object.hasOwn(input, field))) {
       throw new TypeError("Todo update admission and revision fields require request v2");
+    }
+    if (input.active_goal_registry_path !== undefined &&
+        (typeof input.active_goal_registry_path !== "string" || !isAbsolute(input.active_goal_registry_path))) {
+      throw new TypeError("active_goal_registry_path must be an absolute path");
     }
     const grants = reviewed ? input.lifecycle_grants : [];
     if (!Array.isArray(grants)) throw new TypeError("lifecycle_grants must be an array");
@@ -1314,6 +1319,8 @@ export async function updateLocalCoordinationTodo(
             expected_provider_revision: requireAuthorityStoreId(input.expected_provider_revision, "expected_provider_revision")}),
           ...(input.expected_registry_sha256 == null ? {} : {
             expected_registry_sha256: claimAgentValue(input.expected_registry_sha256, "expected_registry_sha256")}),
+          ...(input.active_goal_registry_path == null ? {} : {
+            active_goal_registry_path: input.active_goal_registry_path}),
         } : {}),
         lease_idempotency_key: input.lease_idempotency_key == null ? null :
           requireAuthorityStoreId(input.lease_idempotency_key, "lease_idempotency_key"),

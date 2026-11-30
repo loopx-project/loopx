@@ -203,9 +203,12 @@ def publish_settled_replan_successor(
             reason="Publishing settled replan successor.",
             update_operation_id=f"turn-replan-successor-publish:{settlement_identity.effect_id}",
             dry_run=dry_run,
+            require_active_goal=True,
         )
     except LocalCoordinationAuthorityRejection as exc:
         if dry_run and exc.code == "coordination_operation_identity_mismatch":
+            return None
+        if exc.code in {"goal_stopped", "authority_source_changed"}:
             return None
         raise
 

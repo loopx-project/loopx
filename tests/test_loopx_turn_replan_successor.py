@@ -2176,6 +2176,8 @@ def test_before_publish_exit_owner_stop_preserves_deferred_until_owner_resume(
     ])
     assert rc_guard_stopped == 0, guard_stopped
     assert guard_stopped.get("should_run") is False, guard_stopped
+    assert guard_stopped.get("effective_action") == "quota_skip", guard_stopped
+    assert guard_stopped.get("pause_cause") == "goal_stopped", guard_stopped
     assert not guard_stopped.get("selected_todo"), guard_stopped
 
     listed_stopped = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
@@ -2201,6 +2203,136 @@ def test_before_publish_exit_owner_stop_preserves_deferred_until_owner_resume(
     assert guard_resumed.get("should_run") is True, guard_resumed
     assert guard_resumed.get("effective_action") == "normal_run", guard_resumed
     assert (guard_resumed.get("selected_todo") or {}).get("todo_id") == staged_id, guard_resumed
+    assert calls["host"] == 1
+
+    listed_resumed = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    row_resumed = next(t for t in listed_resumed["todos"] if t["todo_id"] == staged_id)
+    assert row_resumed["status"] == "open"
+    assert not row_resumed.get("resume_when")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_reconcile_concurrent_owner_stop_at_update_entry_preserves_deferred_until_owner_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.control_plane.todos import provider_update
+    from loopx.control_plane.turn_driver import replan_successor_publication
+    from loopx.control_plane.turn_driver.replan_successor_publication import (
+        STAGED_REPLAN_SUCCESSOR_RESUME_WHEN,
+    )
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    calls = {"host": 0}
+    staged_id, _ = _trigger_before_publish_exit(
+        monkeypatch=monkeypatch, registry=registry, runtime=runtime, host_project=host_project,
+        turn_instance_id=f"replan-race-{provider}", calls=calls,
+    )
+    assert calls["host"] == 1
+
+    # 1. Pause at update_goal_todo entry -> concurrent owner stop -> resume update_goal_todo.
+    real_update = replan_successor_publication.update_goal_todo
+    stop_injected = {"entry": False}
+
+    def _racing_update_entry(**kwargs: Any) -> dict[str, Any]:
+        if not stop_injected["entry"]:
+            stop_injected["entry"] = True
+            rc_stop, out_stop = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "goal-lifecycle", "--goal-id", "loopx-turn-fixture",
+                "--operation", "stop", "--actor-kind", "owner",
+                "--reason", "Concurrent owner stop at update_goal_todo entry.", "--execute",
+            ])
+            assert rc_stop == 0 and out_stop["ok"] is True, out_stop
+        return real_update(**kwargs)
+
+    monkeypatch.setattr(replan_successor_publication, "update_goal_todo", _racing_update_entry)
+    rc_guard_1, guard_1 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"race-guard-1-{provider}",
+    ])
+    assert stop_injected["entry"] is True
+    assert rc_guard_1 == 0, guard_1
+    assert guard_1.get("should_run") is False, guard_1
+    assert guard_1.get("effective_action") == "quota_skip", guard_1
+    assert guard_1.get("pause_cause") == "goal_stopped", guard_1
+    assert not guard_1.get("selected_todo"), guard_1
+
+    listed_stopped = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    row_stopped = next(t for t in listed_stopped["todos"] if t["todo_id"] == staged_id)
+    assert row_stopped["status"] == "deferred"
+    assert row_stopped.get("resume_when") == STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
+    monkeypatch.setattr(replan_successor_publication, "update_goal_todo", real_update)
+
+    # 2. Resume Goal, then verify TS commit-boundary lock also blocks a concurrent owner stop
+    #    happening right before _dispatch_canonical_todo_update (after Python registry hash).
+    rc_resume_1, out_resume_1 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "goal-lifecycle", "--goal-id", "loopx-turn-fixture",
+        "--operation", "resume", "--actor-kind", "owner",
+        "--reason", "Owner resumed Goal after entry race.", "--execute",
+    ])
+    assert rc_resume_1 == 0 and out_resume_1["ok"] is True, out_resume_1
+
+    real_dispatch = provider_update._dispatch_canonical_todo_update
+    stop_injected_ts = {"dispatch": False}
+
+    def _racing_ts_dispatch(req: dict[str, Any], *, registry_path: Path) -> Any:
+        if not stop_injected_ts["dispatch"]:
+            stop_injected_ts["dispatch"] = True
+            rc_stop2, out_stop2 = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "goal-lifecycle", "--goal-id", "loopx-turn-fixture",
+                "--operation", "stop", "--actor-kind", "owner",
+                "--reason", "Concurrent owner stop before TS commit.", "--execute",
+            ])
+            assert rc_stop2 == 0 and out_stop2["ok"] is True, out_stop2
+        return real_dispatch(req, registry_path=registry_path)
+
+    monkeypatch.setattr(provider_update, "_dispatch_canonical_todo_update", _racing_ts_dispatch)
+    rc_guard_2, guard_2 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"race-guard-2-{provider}",
+    ])
+    assert stop_injected_ts["dispatch"] is True
+    assert rc_guard_2 == 0, guard_2
+    assert guard_2.get("should_run") is False, guard_2
+    assert guard_2.get("effective_action") == "quota_skip", guard_2
+    assert guard_2.get("pause_cause") == "goal_stopped", guard_2
+    assert not guard_2.get("selected_todo"), guard_2
+
+    listed_stopped_2 = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    row_stopped_2 = next(t for t in listed_stopped_2["todos"] if t["todo_id"] == staged_id)
+    assert row_stopped_2["status"] == "deferred"
+    assert row_stopped_2.get("resume_when") == STAGED_REPLAN_SUCCESSOR_RESUME_WHEN
+    monkeypatch.setattr(provider_update, "_dispatch_canonical_todo_update", real_dispatch)
+
+    # 3. Final owner resume opens that exact staged successor on the next guard.
+    rc_resume_2, out_resume_2 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "goal-lifecycle", "--goal-id", "loopx-turn-fixture",
+        "--operation", "resume", "--actor-kind", "owner",
+        "--reason", "Final owner resume.", "--execute",
+    ])
+    assert rc_resume_2 == 0 and out_resume_2["ok"] is True, out_resume_2
+
+    rc_guard_3, guard_3 = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"race-guard-3-{provider}",
+    ])
+    assert rc_guard_3 == 0, guard_3
+    assert guard_3.get("should_run") is True, guard_3
+    assert guard_3.get("effective_action") == "normal_run", guard_3
+    assert (guard_3.get("selected_todo") or {}).get("todo_id") == staged_id, guard_3
     assert calls["host"] == 1
 
     listed_resumed = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
