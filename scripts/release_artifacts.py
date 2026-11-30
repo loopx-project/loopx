@@ -16,7 +16,11 @@ import sys
 import tarfile
 import tempfile
 from dataclasses import dataclass
+from email.message import Message
+from email.parser import BytesHeaderParser
+from email.policy import default as email_policy
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 
 class ReleaseArtifactError(ValueError):
@@ -49,19 +53,109 @@ def load_identity(project_root: Path) -> ReleaseIdentity:
         raise ReleaseArtifactError(str(exc)) from exc
 
 
-def distribution_files(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path, ...]:
-    if not dist_dir.is_dir():
-        raise ReleaseArtifactError(f"distribution directory does not exist: {dist_dir}")
+def _distribution_pair(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path, Path]:
     prefix = f"{identity.distribution_prefix}-{identity.version}"
-    wheel_files = sorted(dist_dir.glob(f"{prefix}-*.whl"))
-    sdist_files = sorted(dist_dir.glob(f"{prefix}.tar.gz"))
-    if len(wheel_files) != 1 or len(sdist_files) != 1:
+    wheels = list(dist_dir.glob(f"{prefix}-*.whl"))
+    sdists = list(dist_dir.glob(f"{prefix}.tar.gz"))
+    if len(wheels) != 1 or len(sdists) != 1:
         raise ReleaseArtifactError(
             "expected exactly one wheel and one sdist for "
-            f"{identity.name} {identity.version}; found wheels={len(wheel_files)}, "
-            f"sdists={len(sdist_files)}"
+            f"{identity.name} {identity.version}; found wheels={len(wheels)}, sdists={len(sdists)}"
         )
-    expected = tuple(sorted((*wheel_files, *sdist_files), key=lambda path: path.name))
+    return wheels[0], sdists[0]
+
+
+def _canonical_distribution_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
+    if artifact.is_symlink() or not artifact.is_file():
+        raise ReleaseArtifactError(f"split artifact must be a regular file: {artifact.name}")
+    prefix = f"{identity.distribution_prefix}-{identity.version}"
+    parser = BytesHeaderParser(policy=email_policy)
+    try:
+        if artifact.suffix == ".whl":
+            directory = f"{prefix}.dist-info/"
+            with ZipFile(artifact) as archive:
+                paths = archive.namelist()
+                metadata_paths = [
+                    name for name in paths if name.count("/") == 1 and name.endswith(".dist-info/METADATA")
+                ]
+                if metadata_paths != [directory + "METADATA"]:
+                    raise ReleaseArtifactError(f"expected one matching wheel METADATA in {artifact.name}")
+                if identity.name == "loopx" and (
+                    any(not name.startswith(directory) for name in paths) or directory + "entry_points.txt" in paths
+                ):
+                    raise ReleaseArtifactError(f"split loopx wheel must contain distribution metadata only: {artifact.name}")
+                with archive.open(metadata_paths[0]) as stream:
+                    metadata = parser.parse(stream)
+        else:
+            with tarfile.open(artifact, "r:gz") as archive:
+                members = [
+                    item for item in archive.getmembers() if item.name.count("/") == 1 and item.name.endswith("/PKG-INFO")
+                ]
+                if len(members) != 1 or members[0].name != f"{prefix}/PKG-INFO" or not members[0].isfile():
+                    raise ReleaseArtifactError(f"expected one matching sdist PKG-INFO in {artifact.name}")
+                stream = archive.extractfile(members[0])
+                if stream is None:
+                    raise ReleaseArtifactError(f"cannot read sdist PKG-INFO in {artifact.name}")
+                with stream:
+                    metadata = parser.parse(stream)
+    except (BadZipFile, EOFError, OSError, RuntimeError, tarfile.TarError) as exc:
+        raise ReleaseArtifactError(f"cannot read split artifact metadata from {artifact.name}: {exc}") from exc
+    names = [_canonical_distribution_name(name) for name in metadata.get_all("Name", [])]
+    if names != [identity.name] or metadata.get_all("Version", []) != [identity.version]:
+        raise ReleaseArtifactError(
+            f"split artifact metadata identity does not match {identity.name} {identity.version}: {artifact.name}"
+        )
+    return metadata
+
+
+def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[str]:
+    metadata = _read_split_metadata(artifact, identity)
+    if artifact.suffix != ".whl" and any(
+        field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])
+    ):
+        raise ReleaseArtifactError(f"split metapackage sdist must declare static dependencies: {artifact.name}")
+    # The split preparer emits unconditional, exact pins for packages on this release train.
+    pin = re.compile(r"([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*==\s*" + re.escape(identity.version))
+    names: set[str] = set()
+    for requirement in metadata.get_all("Requires-Dist", []):
+        match = pin.fullmatch(requirement.strip())
+        if match is None:
+            raise ReleaseArtifactError(
+                f"split metapackage dependencies must be exact pins to {identity.version}: {artifact.name}"
+            )
+        name = _canonical_distribution_name(match[1])
+        if not name.startswith("loopx-") or name in names:
+            raise ReleaseArtifactError(f"split metapackage requires distinct LoopX packages: {artifact.name}")
+        names.add(name)
+    missing = {"loopx-core", "loopx-workspace"} - names
+    if missing:
+        raise ReleaseArtifactError(f"split metapackage is missing required pins for {', '.join(sorted(missing))}")
+    return names
+
+
+def distribution_files(
+    dist_dir: Path, identity: ReleaseIdentity, *, split: bool = False,
+) -> tuple[Path, ...]:
+    if not dist_dir.is_dir():
+        raise ReleaseArtifactError(f"distribution directory does not exist: {dist_dir}")
+    if split and identity.name != "loopx":
+        raise ReleaseArtifactError("split candidates require the loopx release identity")
+
+    wheel, sdist = _distribution_pair(dist_dir, identity)
+    expected = [wheel, sdist]
+    if split:
+        names = _split_dependency_names(wheel, identity)
+        if names != _split_dependency_names(sdist, identity):
+            raise ReleaseArtifactError("split metapackage wheel and sdist declare different dependencies")
+        for name in sorted(names):
+            dependency = ReleaseIdentity(name, identity.version)
+            for artifact in _distribution_pair(dist_dir, dependency):
+                _read_split_metadata(artifact, dependency)
+                expected.append(artifact)
     unexpected = sorted(
         path.name
         for path in dist_dir.iterdir()
@@ -69,7 +163,7 @@ def distribution_files(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path,
     )
     if unexpected:
         raise ReleaseArtifactError(f"unexpected files in distribution directory: {unexpected}")
-    return expected
+    return tuple(sorted(expected, key=lambda path: path.name))
 
 
 def sha256(path: Path) -> str:
@@ -89,12 +183,7 @@ def _safe_archive_name(name: str) -> bool:
     return bool(name) and not path.is_absolute() and ".." not in path.parts
 
 
-def normalize_sdist(dist_dir: Path, identity: ReleaseIdentity, source_date_epoch: int) -> None:
-    if source_date_epoch < 0:
-        raise ReleaseArtifactError("source date epoch must be non-negative")
-    files = distribution_files(dist_dir, identity)
-    sdist = next(path for path in files if path.name.endswith(".tar.gz"))
-    temporary = sdist.with_name(f".{sdist.name}.tmp")
+def _normalize_sdist_archive(sdist: Path, target_path: Path, source_date_epoch: int) -> None:
     try:
         with tarfile.open(sdist, mode="r:gz") as source:
             members = sorted(source.getmembers(), key=lambda member: member.name)
@@ -105,7 +194,7 @@ def normalize_sdist(dist_dir: Path, identity: ReleaseIdentity, source_date_epoch
                 for member in members
                 if member.isfile()
             }
-        with temporary.open("wb") as raw_stream:
+        with target_path.open("wb") as raw_stream:
             with gzip.GzipFile(
                 filename="",
                 mode="wb",
@@ -131,17 +220,34 @@ def normalize_sdist(dist_dir: Path, identity: ReleaseIdentity, source_date_epoch
                         }
                         data = io.BytesIO(payloads[member.name]) if member.isfile() else None
                         target.addfile(normalized, data)
-        temporary.replace(sdist)
-    except (OSError, tarfile.TarError) as exc:
+    except (EOFError, OSError, tarfile.TarError) as exc:
         raise ReleaseArtifactError(f"cannot normalize sdist {sdist}: {exc}") from exc
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-    print(f"normalized {sdist} with SOURCE_DATE_EPOCH={source_date_epoch}")
 
 
-def write_manifest(dist_dir: Path, output: Path, identity: ReleaseIdentity) -> None:
-    files = distribution_files(dist_dir, identity)
+def normalize_sdist(
+    dist_dir: Path, identity: ReleaseIdentity, source_date_epoch: int, *, split: bool = False,
+) -> None:
+    if source_date_epoch < 0:
+        raise ReleaseArtifactError("source date epoch must be non-negative")
+    files = distribution_files(dist_dir, identity, split=split)
+    archives = [path for path in files if path.name.endswith(".tar.gz")]
+    try:
+        with tempfile.TemporaryDirectory(prefix=".normalize-sdists-", dir=dist_dir) as temporary:
+            staging = Path(temporary)
+            # Parse every archive before replacing any original artifact.
+            for archive in archives:
+                _normalize_sdist_archive(archive, staging / archive.name, source_date_epoch)
+            for archive in archives:
+                (staging / archive.name).replace(archive)
+                print(f"normalized {archive} with SOURCE_DATE_EPOCH={source_date_epoch}")
+    except OSError as exc:
+        raise ReleaseArtifactError(f"cannot stage normalized source distributions: {exc}") from exc
+
+
+def write_manifest(
+    dist_dir: Path, output: Path, identity: ReleaseIdentity, *, split: bool = False,
+) -> None:
+    files = distribution_files(dist_dir, identity, split=split)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(f".{output.name}.tmp")
     temporary.write_text(render_manifest(files), encoding="ascii")
@@ -149,8 +255,10 @@ def write_manifest(dist_dir: Path, output: Path, identity: ReleaseIdentity) -> N
     print(f"wrote {output} for {len(files)} distributions")
 
 
-def verify_manifest(dist_dir: Path, checksum_file: Path, identity: ReleaseIdentity) -> None:
-    files = distribution_files(dist_dir, identity)
+def verify_manifest(
+    dist_dir: Path, checksum_file: Path, identity: ReleaseIdentity, *, split: bool = False,
+) -> None:
+    files = distribution_files(dist_dir, identity, split=split)
     expected = render_manifest(files)
     try:
         observed = checksum_file.read_text(encoding="ascii")
@@ -187,8 +295,33 @@ def verify_publication_run(repo: str, run_id: str, tag: str, commit: str) -> Non
     print(f"verified successful build {run_id} for {tag}@{commit}")
 
 
+def require_stable_python_update_entrypoint(
+    packages: tuple[Path, ...], identity: ReleaseIdentity,
+) -> None:
+    # Released Python updaters invoke this module from the updated environment.
+    entrypoint = "loopx/cli.py"
+    source_entrypoint = f"{identity.distribution_prefix}-{identity.version}/{entrypoint}"
+    for package in packages:
+        try:
+            if package.suffix == ".whl":
+                with ZipFile(package) as archive:
+                    present = entrypoint in archive.namelist()
+            else:
+                with tarfile.open(package, "r:gz") as archive:
+                    present = any(
+                        member.name == source_entrypoint and member.isfile() for member in archive
+                    )
+        except (BadZipFile, OSError, EOFError, tarfile.TarError) as exc:
+            raise ReleaseArtifactError(f"cannot read stable Python artifact {package.name}: {exc}") from exc
+        if not present:
+            raise ReleaseArtifactError(
+                f"stable Python updates require {entrypoint} in {package.name}"
+            )
+
+
 def publication_files(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path, ...]:
-    files = (*distribution_files(dist_dir / "packages", identity),
+    packages = distribution_files(dist_dir / "packages", identity)
+    files = (*packages,
              dist_dir / "SHA256SUMS", dist_dir / "RELEASE-SOURCES.json",
              *sorted((dist_dir / "runtime").iterdir()))
     if any(path.is_symlink() or not path.is_file() for path in files):
@@ -196,6 +329,8 @@ def publication_files(dist_dir: Path, identity: ReleaseIdentity) -> tuple[Path, 
     if len({path.name.casefold() for path in files}) != len(files):
         raise ReleaseArtifactError("publication names collide ignoring case")
     verify_manifest(dist_dir / "packages", dist_dir / "SHA256SUMS", identity)
+    if identity.name == "loopx":
+        require_stable_python_update_entrypoint(packages, identity)
     return tuple(files)
 
 
@@ -337,6 +472,12 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--dist-dir", type=Path, required=True)
     verify.add_argument("--checksum-file", type=Path, required=True)
 
+    for command in (normalize, write, verify):
+        command.add_argument(
+            "--split", action="store_true",
+            help="require the split loopx metapackage and all of its exact same-version dependencies",
+        )
+
     recovery = subparsers.add_parser("verify-publication-run", help="verify a tagged build for publication recovery")
     recovery.add_argument("--repo", required=True)
     recovery.add_argument("--run-id", required=True)
@@ -376,11 +517,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             print(f"validated release tag {args.tag}")
         elif args.command == "normalize-sdist":
-            normalize_sdist(args.dist_dir, identity, args.source_date_epoch)
+            normalize_sdist(args.dist_dir, identity, args.source_date_epoch, split=args.split)
         elif args.command == "write-checksums":
-            write_manifest(args.dist_dir, args.output, identity)
+            write_manifest(args.dist_dir, args.output, identity, split=args.split)
         elif args.command == "verify-checksums":
-            verify_manifest(args.dist_dir, args.checksum_file, identity)
+            verify_manifest(args.dist_dir, args.checksum_file, identity, split=args.split)
         elif args.command == "verify-publication-run":
             verify_publication_run(args.repo, args.run_id, identity.tag, args.commit)
         elif args.command == "check-stable-runtime":
