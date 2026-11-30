@@ -1152,10 +1152,10 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     )
 
     # Dry-run stays strictly read-only even when the historical receipt is broken.
-    _run_cli(registry, runtime, *guard_args, "--dry-run")
+    _run_cli(registry, runtime, *guard_args, "--dry-run", via_subprocess=True)
     assert log_path.read_bytes() == before_bytes
 
-    rc1, retry1 = _run_cli(registry, runtime, *guard_args)
+    rc1, retry1 = _run_cli(registry, runtime, *guard_args, via_subprocess=True)
     assert rc1 == 0, retry1
     assert retry1["ok"] is True
     assert retry1["state"] == "eligible"
@@ -1194,7 +1194,7 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
     }
 
     bytes_after_r1 = log_path.read_bytes()
-    rc2, retry2 = _run_cli(registry, runtime, *guard_args)
+    rc2, retry2 = _run_cli(registry, runtime, *guard_args, via_subprocess=True)
     assert rc2 == 0, retry2
     assert retry2["ok"] is True
     assert retry2["state"] == "eligible"
@@ -1226,12 +1226,14 @@ def test_cli_recovers_legacy_main_orphaned_identity_upgrade_receipt_and_settles(
         " --progress-evidence-id evidence:recovered-result"
         " --no-global-sync --suppress-external-sinks"
     )
-    rc_wb, written = _run_generated_cli(command, registry_path=registry, cwd=project)
+    rc_wb, written = _run_generated_cli(
+        command, registry_path=registry, cwd=project, via_subprocess=True,
+    )
     assert rc_wb == 0, written
     assert written["settlement_progress"]["state"] == "settled"
     assert _spend_run_count(runtime) == 1
 
-    rc3, settled = _run_cli(registry, runtime, *guard_args)
+    rc3, settled = _run_cli(registry, runtime, *guard_args, via_subprocess=True)
     assert rc3 == 0, settled
     assert settled["effective_action"] == "heartbeat_settled_skip"
     assert (
@@ -1554,7 +1556,7 @@ def test_cli_recovers_legacy_main_rotated_digest_to_inline_review_and_settles(
     }
 
     bytes_after_r1 = log_path.read_bytes()
-    rc2, retry2 = _run_cli(registry, runtime, *guard_args)
+    rc2, retry2 = _run_cli(registry, runtime, *guard_args, via_subprocess=True)
     assert rc2 == 0, retry2
     assert retry2["ok"] is True
     assert retry2["state"] == "eligible"
