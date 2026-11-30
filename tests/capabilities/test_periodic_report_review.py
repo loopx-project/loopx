@@ -78,7 +78,9 @@ def test_http_catalog_search_precedes_paging_and_preserves_exact_edition(review_
         assert exact["review"]["todo_id"] == first["todo_id"] and exact["review"]["status"] == "open"
         assert report_review_inventory(**review_goal) == before
     finally:
-        server.shutdown(); server.server_close(); thread.join(timeout=5)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_review_configuration_is_opt_in_and_only_on_original_report_conversation():
