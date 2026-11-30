@@ -12,7 +12,7 @@ from typing import Any, TYPE_CHECKING, cast
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
-from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..control_plane.coordination.local_authority_shadow_projection import source_effect_runtime_result
 from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock, write_json_atomic
 
@@ -339,58 +339,59 @@ class GoalStorageRequestMixin:
                     request["writers_stopped"] = body["writers_stopped"]
             path = self._storage_preview_path(goal_id)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with exclusive_file_lock(path), ExitStack() as source_lock:
-                if action == "apply":
-                    from ..registry import find_registry_goal, load_registry
+            with effect_runtime_request_scope():
+                with exclusive_file_lock(path), ExitStack() as source_lock:
+                    if action == "apply":
+                        from ..registry import find_registry_goal, load_registry
 
-                    invoked = Path(self.server.registry_path).resolve()
-                    source_lock.enter_context(exclusive_cross_runtime_file_lock(
-                        invoked, operation="cold_source_import",
-                    ))
-                    # A global index selects the source but is not in the
-                    # typed cutover's source locks. Re-read its mapping under
-                    # the registry writer's lock and retain it through Apply.
-                    registry = load_registry(invoked)
-                    current_goal = find_registry_goal(registry, goal_id)
-                    if current_goal is None:
-                        raise ValueError("registered Goal source changed")
-                    selected = self._storage_source_registry(
-                        goal_id, registry, current_goal, root, registry_path=invoked,
-                    )
-                    request["expected_source_registry"] = str(selected)
-                    if selected == invoked:
-                        # The typed owner locks this same file and verifies
-                        # its immutable plan witness before fencing. Do not
-                        # hold a second process's lock across that call.
-                        source_lock.close()
-                if action == "readback":
-                    known, saved = os.path.lexists(path), None
-                else:
-                    known, saved = self._storage_preview_read(path, goal_id)
-                carrier = {"goal_id": goal_id, "operation_id": operation,
-                           "plan_sha256": request.get("expected_plan_sha256", "")}
-                if action == "apply":
-                    if known and saved != carrier:
-                        self._storage_changed_preview(goal_id)
-                        return
-                    if not known:
-                        verified = source_effect_runtime_result("coordination.cold_source.import",
-                            {key: value for key, value in {**request, "action": "readback"}.items()
-                             if key != "writers_stopped"}, timeout=300.0, retry_safe=False)
-                        if not verified.get("ok"):
-                            self._storage_send(verified, goal_id)
+                        invoked = Path(self.server.registry_path).resolve()
+                        source_lock.enter_context(exclusive_cross_runtime_file_lock(
+                            invoked, operation="cold_source_import",
+                        ))
+                        # A global index selects the source but is not in the
+                        # typed cutover's source locks. Re-read its mapping under
+                        # the registry writer's lock and retain it through Apply.
+                        registry = load_registry(invoked)
+                        current_goal = find_registry_goal(registry, goal_id)
+                        if current_goal is None:
+                            raise ValueError("registered Goal source changed")
+                        selected = self._storage_source_registry(
+                            goal_id, registry, current_goal, root, registry_path=invoked,
+                        )
+                        request["expected_source_registry"] = str(selected)
+                        if selected == invoked:
+                            # The typed owner locks this same file and verifies
+                            # its immutable plan witness before fencing. Do not
+                            # hold a second process's lock across that call.
+                            source_lock.close()
+                    if action == "readback":
+                        known, saved = os.path.lexists(path), None
+                    else:
+                        known, saved = self._storage_preview_read(path, goal_id)
+                    carrier = {"goal_id": goal_id, "operation_id": operation,
+                               "plan_sha256": request.get("expected_plan_sha256", "")}
+                    if action == "apply":
+                        if known and saved != carrier:
+                            self._storage_changed_preview(goal_id)
                             return
+                        if not known:
+                            verified = source_effect_runtime_result("coordination.cold_source.import",
+                                {key: value for key, value in {**request, "action": "readback"}.items()
+                                 if key != "writers_stopped"}, timeout=300.0, retry_safe=False)
+                            if not verified.get("ok"):
+                                self._storage_send(verified, goal_id)
+                                return
+                            self._storage_preview_write(path, carrier)
+                    result = source_effect_runtime_result("coordination.cold_source.import", request,
+                        timeout=300.0, retry_safe=False)
+                    if result.get("ok") and (action == "prepare" or not known):
+                        carrier["plan_sha256"] = _token(result, "plan_sha256", 64)
                         self._storage_preview_write(path, carrier)
-                result = source_effect_runtime_result("coordination.cold_source.import", request,
-                    timeout=300.0, retry_safe=False)
-                if result.get("ok") and (action == "prepare" or not known):
-                    carrier["plan_sha256"] = _token(result, "plan_sha256", 64)
-                    self._storage_preview_write(path, carrier)
-                    result["pending_preview"] = carrier
-            # Read the current store independently. Original intent/receipt
-            # success never certifies a later provider or hides a read failure.
-            observed = self._storage_owner(goal_id, action="migration-readback")
-            result["current"] = observed.get("current") if observed.get("ok") else None
+                        result["pending_preview"] = carrier
+                # Read the current store independently. Original intent/receipt
+                # success never certifies a later provider or hides a read failure.
+                observed = self._storage_owner(goal_id, action="migration-readback")
+                result["current"] = observed.get("current") if observed.get("ok") else None
             self._storage_send(result, goal_id)
         except (KeyError, TypeError, ValueError):
             self._send_error("Invalid Goal import request.", status=400, error_code="invalid_goal_storage_request")

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import os
@@ -10,10 +12,21 @@ from typing import Any
 
 import pytest
 
-from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from loopx.cli import main as cli_main
+from loopx.control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_result,
+    restart_effect_runtime,
+)
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
 from loopx.registry import registry_goals
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -137,22 +150,50 @@ def _write_orphaned_global_registry(
     return source_registry, global_registry
 
 
-def _run_cli(registry_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.cli",
-            "--registry",
-            str(registry_path),
-            "--format",
-            "json",
-            *args,
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
+def _run_cli(
+    registry_path: Path,
+    *args: str,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    cli_args = [
+        "--registry",
+        str(registry_path),
+        "--format",
+        "json",
+        *args,
+    ]
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *cli_args],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(REPO_ROOT)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                code = cli_main(cli_args)
+                returncode = 0 if code is None else int(code)
+            except SystemExit as exc:
+                if exc.code is None:
+                    returncode = 0
+                elif isinstance(exc.code, int):
+                    returncode = exc.code
+                else:
+                    stderr_buf.write(str(exc.code) + "\n")
+                    returncode = 1
+    finally:
+        os.chdir(old_cwd)
+    return subprocess.CompletedProcess(
+        args=["loopx", *cli_args],
+        returncode=returncode,
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
     )
 
 
@@ -546,7 +587,9 @@ def test_projected_action_runs_verbatim_against_non_default_registry(
     tmp_path: Path,
 ) -> None:
     _project, registry_path = _write_registry(tmp_path)
-    projected = _run_cli(registry_path, "goal-actions", "--goal-id", GOAL_ID)
+    projected = _run_cli(
+        registry_path, "goal-actions", "--goal-id", GOAL_ID, via_subprocess=True
+    )
     action = json.loads(projected.stdout)["actions"][0]
 
     executed = _run_projected_argv(action["execution"]["argv"])

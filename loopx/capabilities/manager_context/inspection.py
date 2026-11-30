@@ -592,30 +592,31 @@ class ManagerInspection:
                 permitted = [gid for gid in permitted if gid not in stopped]
             selected = permitted[offset:offset + limit]
             page, contexts, collected = [], [], []
-            for selected_id in selected:
-                context = manager_turn_context(
-                    self.registry_path,
-                    {"channel_id": self.channel_id or ("manager" if self.owner_scope else "manager.external.inspection")},
-                    self.runtime_root, authorized_goal_ids=ids, requested_goal_ids=[selected_id],
-                    include_stopped=include_stopped or goal_id is not None, include_details=False,
-                )
-                if not self.scope_valid():
-                    return {"ok": False, "error": "authorization_changed"}
-                rows = context.get("goals", [])
-                if len(rows) != 1 or rows[0].get("goal_id") != selected_id:
-                    raise ValueError("requested portfolio row is unavailable")
-                contexts.append(context)
-                collected.extend(rows)
-                bounded = effect_runtime_result("presentation.goal_attention.bound", {"goals": collected})["goals"]
-                # Apply the existing encoded-row budget while collecting. At
-                # most one lookahead row is read again on the next page; do not
-                # collect every later Goal only to discard it in read(). A lone
-                # oversized row keeps the existing explicit gap/continuation.
-                if len(json.dumps(bounded, ensure_ascii=False)) > 24000 and page:
-                    break
-                page = bounded
-                if len(json.dumps(page, ensure_ascii=False)) > 24000:
-                    break
+            with effect_runtime_request_scope():
+                for selected_id in selected:
+                    context = manager_turn_context(
+                        self.registry_path,
+                        {"channel_id": self.channel_id or ("manager" if self.owner_scope else "manager.external.inspection")},
+                        self.runtime_root, authorized_goal_ids=ids, requested_goal_ids=[selected_id],
+                        include_stopped=include_stopped or goal_id is not None, include_details=False,
+                    )
+                    if not self.scope_valid():
+                        return {"ok": False, "error": "authorization_changed"}
+                    rows = context.get("goals", [])
+                    if len(rows) != 1 or rows[0].get("goal_id") != selected_id:
+                        raise ValueError("requested portfolio row is unavailable")
+                    contexts.append(context)
+                    collected.extend(rows)
+                    bounded = effect_runtime_result("presentation.goal_attention.bound", {"goals": collected})["goals"]
+                    # Apply the existing encoded-row budget while collecting. At
+                    # most one lookahead row is read again on the next page; do not
+                    # collect every later Goal only to discard it in read(). A lone
+                    # oversized row keeps the existing explicit gap/continuation.
+                    if len(json.dumps(bounded, ensure_ascii=False)) > 24000 and page:
+                        break
+                    page = bounded
+                    if len(json.dumps(page, ensure_ascii=False)) > 24000:
+                        break
             if self.registry_path.read_bytes() != inventory_bytes:
                 raise ValueError("Goal inventory changed during collection")
             coverages = [context.get("coverage", {}) for context in contexts]

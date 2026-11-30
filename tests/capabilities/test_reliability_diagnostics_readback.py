@@ -1,4 +1,6 @@
 from datetime import datetime
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,21 +15,83 @@ from loopx.capabilities.reliability_diagnostics import (
     ledger_path,
     run_dsh_fixture,
 )
+from loopx.cli import main as cli_main
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 
 
-def run_status(runtime, *extra, as_of="2026-09-01T12:02:00+00:00", raw=False):
-    root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", "--runtime-root", str(runtime),
-         "--format", "json", "reliability-diagnostics", "status", "--goal-id",
-         FIXTURE_GOAL_ID, *(["--as-of", as_of] if as_of is not None else []), *extra],
-        cwd=root,
-        env={**os.environ, "PYTHONPATH": str(root)},
-        capture_output=True,
-        text=True,
-        check=not raw,
-        timeout=30,
+@pytest.fixture(autouse=True, scope="module")
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_in_process(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                code = cli_main(args)
+                returncode = 0 if code is None else int(code)
+            except SystemExit as exc:
+                if exc.code is None:
+                    returncode = 0
+                elif isinstance(exc.code, int):
+                    returncode = exc.code
+                else:
+                    stderr_buf.write(str(exc.code) + "\n")
+                    returncode = 1
+    finally:
+        os.chdir(old_cwd)
+    return subprocess.CompletedProcess(
+        args=["loopx", *args],
+        returncode=returncode,
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
     )
+
+
+def run_status(
+    runtime,
+    *extra,
+    as_of="2026-09-01T12:02:00+00:00",
+    raw=False,
+    via_subprocess: bool = False,
+):
+    root = Path(__file__).resolve().parents[2]
+    args = [
+        "--runtime-root",
+        str(runtime),
+        "--format",
+        "json",
+        "reliability-diagnostics",
+        "status",
+        "--goal-id",
+        FIXTURE_GOAL_ID,
+        *(["--as-of", as_of] if as_of is not None else []),
+        *extra,
+    ]
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *args],
+            cwd=root,
+            env={**os.environ, "PYTHONPATH": str(root)},
+            capture_output=True,
+            text=True,
+            check=not raw,
+            timeout=30,
+        )
+    else:
+        result = _run_in_process(args, root)
+        if not raw and result.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode,
+                result.args,
+                output=result.stdout,
+                stderr=result.stderr,
+            )
     return result if raw else json.loads(result.stdout)
 
 
@@ -36,7 +100,7 @@ def test_receipt_opt_in_preserves_projection_and_real_ledger(tmp_path):
     append_ledger_records(path, run_dsh_fixture()["ledger_records"])
     before = path.read_bytes()
     plain = run_status(tmp_path)
-    combined = run_status(tmp_path, "--with-receipt")
+    combined = run_status(tmp_path, "--with-receipt", via_subprocess=True)
     assert "receipt" not in plain
     assert combined["projection"] == plain["projection"]
     assert combined["receipt"]["status"] == "degraded"
