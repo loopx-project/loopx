@@ -252,6 +252,53 @@ Shrink failures without dropping the causal prerequisite that made them fail.
 Persist only counterexamples protecting durable behavior. Avoid keeping a
 one-off base/head comparison framework after its compatibility purpose expires.
 
+### Verify Tree for semantic transitions
+
+A Verify Tree connects a user outcome to the behavior that protects it and the
+evidence used to judge that behavior. Each node retains the rule and rationale,
+the owning transition and applicable scope, the deciding evidence, and the
+shortest useful counterexample. An observation that suggests a rule retains its
+conditions and counterevidence until the owning contract adopts it. Reference
+existing contracts, tests, and measurements at their source. Evidence applies
+to its recorded source, implementation, verifier, and scope. Missing or
+unreadable evidence remains unavailable.
+
+For the Turn-to-successor slice, the outcome is that an interrupted Turn
+preserves committed work and lets eligible follow-up work proceed. Track the
+original operation and lease generation, durable commit, receipt observation,
+successor publication and admission, and result delivery separately. The
+successor Turn has its own admission decision.
+
+| Check | Sequence and expected observation |
+| --- | --- |
+| Original effect recovery | The provider commits, its response is lost, and the process restarts. Read back the same operation. A committed result returns the original receipt without another debit. A known absent effect may retry with the same identity and current authority. An unknown effect remains pending reconciliation. |
+| Expired lease | A new lease generation becomes current before the old executor's first writeback arrives. Reject new protected effects from the old generation. Historical readback still follows its own authorization. |
+| Stale successor evidence | A successor is recorded and then reassigned or deferred before a late acknowledgement is used. In a replan that relies on successor evidence to close the original Turn, reject the stale acknowledgement as current evidence, retain the original recovery identity, and require independent admission for the successor. |
+| Conditional progress | With durable state readable, the applicable gate clear, current authority and budget available, and a fair opportunity to schedule, recovery makes the eligible successor runnable. Record the assumptions and check the observed result. |
+| Context folding | In a tree-backed fold, an ordinary completion receipt alone yields `KeepRaw`. A verifier pass must bind the current candidate, acceptance basis, verifier version, and work scope. Failed, stale, or unavailable verification retains the raw context. |
+
+Reuse the [bounded Turn model](../../../tests/models/turn_recovery/README.md)
+for event orderings and the [stateful recovery tests](../../../tests/control_plane/test_turn_recovery_state_machine.py)
+for generated sequences and durable readback. The current model abstracts
+settlement as one step. A composition check must expose the commit, receipt, and
+successor boundaries it claims to cover. Replay the counterexample and a normal
+control through the affected production entrypoint and backends. Use a small
+proof where a stable pure rule merits it, as in the
+[lease deadline model](../../../tests/models/host_lease/README.md).
+The [Resonate specification](https://github.com/resonatehq/resonate-specification/blob/6b120adc47a45f5b2e796fede1ae6b245e1a6d66/README.md#layout)
+illustrates how an abstract model, a model that exposes interleavings, and a
+checker for implementation traces supply different evidence.
+
+Attach microbenchmarks to the part they measure and record input, units,
+environment, mode, and baseline. Apply an existing performance budget where one
+is declared. For claims about end-to-end cost, compare the same accepted work
+and scope. Keep the tree version fixed when improving execution within a task or
+comparing a replacement implementation. When evolving the tree, compare old and
+new judgments on the same traces, including a case withheld from rule design.
+When applying the tree to a new domain, reuse the composition and evidence
+conventions. The domain owner supplies the rules, verifier, and authorized
+fixtures for that domain.
+
 ## 10. Operational contract
 
 No new service or operator action. Existing state/projection contracts expose

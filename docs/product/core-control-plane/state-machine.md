@@ -46,6 +46,22 @@ name the causal receipts, safety invariants, conditional progress assumptions,
 fault sequences and affected real entrypoints. Preserve independent user and
 agent channels: a scoped user gate can coexist with runnable unrelated work.
 
+### Example: Turn recovery and the next Todo
+
+A Turn can have a committed debit while the next Todo is still awaiting
+publication. After a restart, look up the original effect using its operation
+identity. Recover the committed receipt, retry an authoritatively absent effect
+under current authority, or keep an unknown result pending. The scheduler
+evaluates the next Todo from its current owner, dependencies, and gates. A later
+assignment, deferral, or lease change may invalidate earlier readiness evidence.
+Result delivery and receiver adoption have their own evidence.
+
+The [Verify Tree example](../../architecture/rfcs/composable-state-machines-recovery-verification-v0.md#verify-tree-for-semantic-transitions)
+connects these transitions to behavior checks, the recovery model, and replay
+evidence. A local performance result belongs alongside the behavior it measures.
+Use production replay to qualify behavior and matched end-to-end measurement
+to substantiate cost claims.
+
 ## How The Machines Compose
 
 ```mermaid
