@@ -467,7 +467,12 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
           {threadError && <p className="chat-error" role="alert">{threadError} <button className="ghost" onClick={() => onOpenThread(threadId!)}>{t('threadPeek.open')}</button></p>}
           {!loaded && !threadError && <div className="loading-note">{t('common.loading')}</div>}
           {/* After an agent switch the earlier talk is one tap away, at the top where it would have been. */}
-          {loaded && cursor === null && thread?.handover?.sourceId && <button className="chat-earlier" onClick={() => onOpenThread(thread.handover!.sourceId)}>{t('desk.earlierWith', agentLabel(thread.handover.agent))}</button>}
+          {(() => {
+            const earlierId = thread?.forkedFrom ?? thread?.handover?.sourceId;
+            if (!loaded || cursor !== null || !earlierId) return null;
+            const earlierAgent = threads.find((x) => x.id === earlierId)?.agent ?? thread?.handover?.agent;
+            return <button className="chat-earlier" onClick={() => onOpenThread(earlierId)}>{t('desk.earlierWith', earlierAgent ? agentLabel(earlierAgent) : t('desk.title'))}</button>;
+          })()}
           {loaded && <ThreadView historyApi={api} historyThreadId={threadId!}
             threads={threads} onOpenThread={onOpenThread}
             items={timeline.items} roots={thread ? [thread.cwd, thread.cwdReal] : []} loadImage={loadImage} loadFile={loadFile}

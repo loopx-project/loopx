@@ -20,9 +20,9 @@ test('history pages are cached per api, thread and cursor', async () => {
   let calls = 0;
   const api = {
     demo: false,
-    historyPage: async (id: string, before?: number, after?: number, chain?: boolean): Promise<HistoryPage> => {
+    historyPage: async (id: string, before?: number, after?: number): Promise<HistoryPage> => {
       calls++;
-      return { events: [pageEvent(id, calls)], snapshotSeq: calls, nextCursor: before ?? after ?? null, hasOlder: chain === true };
+      return { events: [pageEvent(id, calls)], snapshotSeq: calls, nextCursor: before ?? after ?? null, hasOlder: false };
     },
   } as unknown as Api;
   const first = await historyPage(api, 'thread-a');
@@ -141,18 +141,17 @@ test('decision recovery bypasses cached pages and refreshes the compact page cac
   let signal: AbortSignal | undefined;
   const api = {
     demo: false,
-    historyPage: async (_id: string, _before?: number, _after?: number, chain?: boolean, requestSignal?: AbortSignal): Promise<HistoryPage> => {
-      assert.equal(chain, true);
+    historyPage: async (_id: string, _before?: number, _after?: number, requestSignal?: AbortSignal): Promise<HistoryPage> => {
       signal = requestSignal;
       return { events: [pageEvent('th', ++calls)], snapshotSeq: calls, nextCursor: null, hasOlder: false };
     },
   } as unknown as Api;
-  await historyPage(api, 'th', undefined, undefined, true);
-  const fresh = await refreshHistoryPage(api, 'th', true);
+  await historyPage(api, 'th');
+  const fresh = await refreshHistoryPage(api, 'th');
   assert.equal(fresh.snapshotSeq, 2);
   context.mock.timers.tick(20_000);
   assert.equal(signal?.aborted, false, 'the completed refresh clears its timer');
-  assert.equal((await historyPage(api, 'th', undefined, undefined, true)).snapshotSeq, 2);
+  assert.equal((await historyPage(api, 'th')).snapshotSeq, 2);
   assert.equal(calls, 2);
 });
 
