@@ -347,7 +347,11 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
     )
     if scope.get("bound_steward") is True and isinstance(context.get("bound_steward"), dict):
         from ..capabilities.native_chat.external_conversations import ChatExternalConversations
+        from ..capabilities.native_chat.steward_managed_mode import bound_steward_managed_monitors
         context["bound_steward"]["executions"] = ChatExternalConversations(controller).commission_evidence(session)
+        managed_steward = bound_steward_managed_monitors(controller, session)
+        if managed_steward is not None:
+            context["bound_steward"]["managed_steward"] = managed_steward
         if not observation_only:
             from ..capabilities.steward_memory.runtime import recall_steward_memory_for_turn
             recalled_memory = recall_steward_memory_for_turn(runtime_root=runtime_root, session=session, scope=scope, turn=turn, message=str(turn.get("message") or ""))
