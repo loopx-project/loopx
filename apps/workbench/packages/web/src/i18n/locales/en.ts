@@ -1366,6 +1366,7 @@ export const en: Messages = {
   'trace.planReturned': (said: string) => `Sent back: ${said}`,
   'trace.allowed': (title: string) => `Allowed · ${title}`,
   'trace.rejected': (title: string) => `Rejected · ${title}`,
+  'trace.approvalCancelled': (title: string) => `Approval cancelled · ${title}`,
   'composer.planExit': 'Leave plan mode',
   'composer.planPill': 'Plan',
   'composer.appendOne': 'Add a message…',

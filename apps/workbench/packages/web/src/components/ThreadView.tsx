@@ -1304,12 +1304,13 @@ function planTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   return { icon: 'hand', text: t('trace.planReturned', said) };
 }
 
-/** A tool approval: allowed, or refused (which a cancellation amounts to here). */
+/** Keep the history of an approval aligned with the recorded outcome. */
 function approvalTrace(item: Extract<Item, { kind: 'approval' }>, roots: string[]): Trace {
   const decision = item.decision;
   if (!decision) return null;
   const title = shortenPaths(item.title, roots);
-  const allowed = 'optionId' in decision && item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
+  if ('cancelled' in decision) return { icon: 'hand', text: t('trace.approvalCancelled', title) };
+  const allowed = item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
   return { icon: allowed ? 'check' : 'hand', text: allowed ? t('trace.allowed', title) : t('trace.rejected', title) };
 }
 

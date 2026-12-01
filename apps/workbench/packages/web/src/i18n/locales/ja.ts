@@ -1364,6 +1364,7 @@ export const ja: Messages = {
   'trace.planReturned': (said: string) => `差し戻しました：${said}`,
   'trace.allowed': (title: string) => `許可しました · ${title}`,
   'trace.rejected': (title: string) => `拒否しました · ${title}`,
+  'trace.approvalCancelled': (title: string) => `承認を取り消しました · ${title}`,
   'composer.planExit': '計画モードを終了',
   'composer.planPill': '計画',
   'composer.appendOne': '追記する…',

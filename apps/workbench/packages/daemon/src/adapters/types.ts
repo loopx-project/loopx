@@ -44,6 +44,8 @@ export interface PermissionOption {
 }
 
 export interface ApprovalRequest {
+  /** Ends the card when the native request loses its turn or tool call. */
+  signal?: AbortSignal;
   title: string;
   options: PermissionOption[];
   /** Raw tool-call payload from the agent, shown to the user as-is. */

@@ -1366,6 +1366,7 @@ export const zh = {
   'trace.planReturned': (said: string) => `已退回方案：${said}`,
   'trace.allowed': (title: string) => `已允许 · ${title}`,
   'trace.rejected': (title: string) => `已拒绝 · ${title}`,
+  'trace.approvalCancelled': (title: string) => `审批已取消 · ${title}`,
   'composer.planExit': '退出计划模式',
   'composer.planPill': '计划',
   'composer.appendOne': '追加一条…',

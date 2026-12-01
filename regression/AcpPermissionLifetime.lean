@@ -1,0 +1,26 @@
+import Std
+
+/- A local ACP client replies only for the pending request in the active turn.
+   The agent receives this reply and owns subsequent tool execution. -/
+namespace AcpPermissionLifetime
+
+structure Request where
+  turn : Nat
+  tool : Nat
+  rpc : Nat
+  deriving DecidableEq
+
+def reply (pending : Option Request) (original : Request) (offered : List Nat)
+    (choice : Nat) : Option Nat :=
+  if pending = some original ∧ choice ∈ offered then some choice else none
+
+theorem revoked (r : Request) (options : List Nat) (choice : Nat) :
+    reply none r options choice = none := by simp [reply]
+
+theorem superseded (old fresh : Request) (h : fresh ≠ old) (options : List Nat) (choice : Nat) :
+    reply (some fresh) old options choice = none := by simp [reply, h]
+
+theorem current_offered (r : Request) (options : List Nat) (choice : Nat) (h : choice ∈ options) :
+    reply (some r) r options choice = some choice := by simp [reply, h]
+
+end AcpPermissionLifetime

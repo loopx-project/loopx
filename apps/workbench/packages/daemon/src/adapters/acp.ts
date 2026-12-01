@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { formQuestions } from './questions.js';
 import type { PlanQuota, QuotaWindow, WorkMode } from './types.js';
 import { acpUsage } from './usage.js';
@@ -17,6 +18,7 @@ import type {
   AgentSession,
   AgentSessionSummary,
   ApprovalDecision,
+  PermissionOption,
   EffortLevel,
   HistoryTurn,
   ModelOption,
@@ -90,6 +92,10 @@ export function acpRateLimitQuota(meta: unknown): PlanQuota | null {
   return windows.length ? { windows, checkedAt: new Date().toISOString() } : null;
 }
 
+function terminalToolStatus(status: unknown): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'canceled';
+}
+
 export function mapAcpUpdate(update: any): EmittedEvent | null {
   // Claude's bridge uses an explicit compaction entity or a tagged synthetic tool call.
   const compactMeta = update?._meta?.jetbrains?.air?.contextCompaction;
@@ -116,15 +122,14 @@ export function mapAcpUpdate(update: any): EmittedEvent | null {
           title: update.title ?? '',
           kind: update.kind ?? 'other',
           status: update.status ?? 'in_progress',
-          // The raw tool name (Claude's bridge sends it, e.g. `mcp__server__tool`), kept for the
-          // activity page. ACP itself does not define it, so older bridges simply leave it out.
+          // Older ACP bridges omit the programmatic tool name.
           ...(typeof update.name === 'string' && update.name ? { tool: update.name } : {}),
           input: update.rawInput,
           content: update.content ?? [],
         },
       };
     case 'tool_call_update': {
-      const done = update.status === 'completed' || update.status === 'failed';
+      const done = terminalToolStatus(update.status);
       // A call surfaced while its input still streamed (Claude's bridge: "Terminal", no input) is
       // named by a later update; the command or path it carries must not be dropped.
       const data = {
@@ -268,6 +273,59 @@ export class AcpSession implements AgentSession {
   /** Plan usage observed in-band, as the agent answers (Claude Code's rate_limit_event). */
   onQuota?: (quota: PlanQuota) => void;
   private hooks: TurnHooks | null = null;
+  // ACP tool ids are unique for the native session, including across prompt turns.
+  private readonly retiredTools = new Set<string>();
+  private permissionTurn: {
+    lifetime: AbortController;
+    tools: Set<string>;
+    calls: Map<string, { stop: AbortController; tool: Record<string, unknown>; rpcId?: number | string }>;
+  } | null = null;
+
+  private startPermissions(): void {
+    this.endPermissions();
+    this.permissionTurn = { lifetime: new AbortController(), tools: new Set(), calls: new Map() };
+  }
+
+  private policyChanges = 0;
+
+  private async changePermissionPolicy(apply: () => Promise<void>): Promise<void> {
+    this.policyChanges++;
+    try {
+      this.cancelPendingPermissions();
+      await apply();
+    } finally {
+      this.policyChanges--;
+    }
+  }
+
+  private cancelPendingPermissions(): void {
+    const calls = this.permissionTurn?.calls;
+    if (!calls) return;
+    const pending = [...calls.values()];
+    calls.clear();
+    for (const request of pending) request.stop.abort();
+  }
+
+  cancelPermission(rpcId: unknown): void {
+    if (typeof rpcId !== 'number' && typeof rpcId !== 'string') return;
+    for (const request of this.permissionTurn?.calls.values() ?? []) {
+      if (request.rpcId === rpcId) {
+        request.stop.abort();
+        return;
+      }
+    }
+  }
+
+  private endPermissions(): void {
+    const turn = this.permissionTurn;
+    this.permissionTurn = null;
+    if (turn) {
+      for (const id of turn.tools) this.retiredTools.add(id);
+      turn.lifetime.abort();
+    }
+    this.toolCalls.clear();
+  }
+
   private sessionHooks?: SessionHooks;
   /**
    * Work the agent started between prompts, e.g. Claude Code waking up when a background task
@@ -286,7 +344,7 @@ export class AcpSession implements AgentSession {
   private configRequests = 0;
   /** The latest snapshot of each tool call, so a permission request that names only the call id
    * (DeepSeek Harness does) can still show what is being approved. Bounded; the oldest drops out. */
-  private readonly toolCalls = new Map<string, { title?: string; kind?: string; rawInput?: unknown; content?: unknown }>();
+  private readonly toolCalls = new Map<string, Record<string, unknown>>();
   private activeLive: LiveUsage | null = null;
   private nativeThinking = false;
   private updateQueue: Promise<void> = Promise.resolve();
@@ -340,11 +398,49 @@ export class AcpSession implements AgentSession {
     const turn = this.background;
     if (!turn) return;
     this.background = null;
+    this.backgroundPendingRequests = 0;
+    this.endPermissions();
     this.sessionHooks?.turnFinished(turn.id, { stopReason });
+  }
+
+  /** Apply authority changes on receipt, before asynchronous thinking or UI projection. */
+  private observePermissionTool(tool: any): boolean {
+    const turn = this.permissionTurn;
+    if (typeof tool?.toolCallId !== 'string' ||
+        (tool.sessionUpdate !== 'tool_call' && tool.sessionUpdate !== 'tool_call_update')) return true;
+    const id = tool.toolCallId;
+    if (this.retiredTools.has(id)) return terminalToolStatus(tool.status) ||
+      (tool.sessionUpdate === 'tool_call_update' && tool.status == null);
+    turn?.tools.add(id);
+    const active = turn?.calls.get(id);
+    const intentFields = ['kind', 'name', 'rawInput', 'locations', 'title'];
+    if (terminalToolStatus(tool.status)) {
+      this.retiredTools.add(id);
+      active?.stop.abort();
+    } else if (active && intentFields.some(field =>
+      tool[field] != null && !isDeepStrictEqual(tool[field], active.tool[field]))) {
+      active.stop.abort();
+    }
+    if (turn) {
+      const fields = [...intentFields, 'content'].filter(field => tool[field] != null);
+      if (fields.length) {
+        if (!this.toolCalls.has(id) && this.toolCalls.size >= 100) this.toolCalls.delete(this.toolCalls.keys().next().value!);
+        const details = Object.fromEntries(fields.map(field => [field, tool[field]]));
+        this.toolCalls.set(id, { ...this.toolCalls.get(id), ...details });
+      }
+    }
+    return true;
   }
 
   /** Called by the peer for every session/update notification. */
   onUpdate(update: unknown): void {
+    if (!this.observePermissionTool(update)) return;
+    const mode = update as { sessionUpdate?: string; currentModeId?: string } | null;
+    if (mode?.sessionUpdate === 'current_mode_update') {
+      const next = mode.currentModeId === 'plan' ? 'plan' : 'execute';
+      if (next !== this.workMode) this.cancelPendingPermissions();
+      this.workMode = next;
+    }
     if (this.syncThinking && this.activeLive && this.hooks) {
       const live = this.activeLive;
       const hooks = this.hooks;
@@ -370,10 +466,6 @@ export class AcpSession implements AgentSession {
       const quota = acpRateLimitQuota(value._meta['_claude/rateLimit']);
       if (quota) this.onQuota?.(quota);
     }
-    if (value?.sessionUpdate === 'tool_call' && typeof value.toolCallId === 'string') {
-      if (this.toolCalls.size >= 100) this.toolCalls.delete(this.toolCalls.keys().next().value!);
-      this.toolCalls.set(value.toolCallId, { title: value.title, kind: value.kind, rawInput: value.rawInput, content: value.content });
-    }
     const modeUpdate = update as any;
     if (modeUpdate?.sessionUpdate === 'config_option_update') {
       this.configOptions = modeUpdate.configOptions ?? [];
@@ -384,8 +476,8 @@ export class AcpSession implements AgentSession {
       }
     }
     if (modeUpdate?.sessionUpdate === 'current_mode_update') {
-      this.workMode = modeUpdate.currentModeId === 'plan' ? 'plan' : 'execute';
-      this.onWorkMode?.(this.workMode);
+      const mode = modeUpdate.currentModeId === 'plan' ? 'plan' : 'execute';
+      this.onWorkMode?.(mode);
     }
     // Output with no prompt open is the agent working on its own. A finished background task
     // only updates its tool call; the model speaking or calling a tool starts a cycle, which
@@ -393,7 +485,10 @@ export class AcpSession implements AgentSession {
     // Hooks are set after session/load, so replay is not this.
     if (!this.hooks && !this.background && this.sessionHooks
       && ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'plan'].includes(value?.sessionUpdate)) {
+      if (value.sessionUpdate === 'tool_call' && terminalToolStatus(value.status)) return;
       const id = `background-${++this.backgroundTurns}`;
+      this.startPermissions();
+      this.observePermissionTool(value);
       this.backgroundTools.clear();
       this.background = { id, hooks: this.sessionHooks.turnStarted(id, { background: true }) };
     }
@@ -401,9 +496,9 @@ export class AcpSession implements AgentSession {
     if (!hooks) return; // replay during session/load, or stray updates
     if (!this.hooks && this.background && typeof value?.toolCallId === 'string') {
       if (value.sessionUpdate === 'tool_call') {
-        if (value.status === 'completed' || value.status === 'failed') this.backgroundTools.delete(value.toolCallId);
+        if (terminalToolStatus(value.status)) this.backgroundTools.delete(value.toolCallId);
         else this.backgroundTools.add(value.toolCallId);
-      } else if (value.sessionUpdate === 'tool_call_update' && (value.status === 'completed' || value.status === 'failed')) {
+      } else if (value.sessionUpdate === 'tool_call_update' && (terminalToolStatus(value.status))) {
         this.backgroundTools.delete(value.toolCallId);
       }
     }
@@ -423,59 +518,89 @@ export class AcpSession implements AgentSession {
   }
 
   /** Called by the peer for session/request_permission. */
-  async onPermission(params: any): Promise<unknown> {
-    if (this.syncThinking) await this.updateQueue;
+  async onPermission(params: any, rpcId?: number | string): Promise<unknown> {
+    const cancelled = { outcome: { outcome: 'cancelled' } };
+    const turn = this.permissionTurn;
     const hooks = this.turnHooks;
-    if (!hooks) return { outcome: { outcome: 'cancelled' } };
-    const inBackground = !this.hooks && Boolean(this.background);
-    if (inBackground) {
+    if (!turn || !hooks || this.policyChanges || !params?.sessionId || params.sessionId !== this.agentSessionId) return cancelled;
+    const id = params?.toolCall?.toolCallId;
+    if (typeof id !== 'string' || !id.trim()) return cancelled;
+    const prior = turn.calls.get(id);
+    prior?.stop.abort();
+    if (terminalToolStatus(params.toolCall.status)) this.retiredTools.add(id);
+    if (this.retiredTools.has(id)) return cancelled;
+    turn.tools.add(id);
+    if (!Array.isArray(params.options) || !params.options.length ||
+        params.options.some((o: PermissionOption) => !o || typeof o.optionId !== 'string' || !o.optionId.trim())) return cancelled;
+    const options = new Set(params.options.map((o: PermissionOption) => o.optionId));
+    if (options.size !== params.options.length) return cancelled;
+    const tool = { ...params.toolCall };
+    if (tool.title == null && tool.rawInput == null) {
+      for (const [field, value] of Object.entries(this.toolCalls.get(id) ?? {})) tool[field] ??= value;
+    }
+    const current = { stop: new AbortController(), tool, rpcId };
+    turn.calls.set(id, current);
+    const signal = AbortSignal.any([turn.lifetime.signal, current.stop.signal]);
+    const background = this.background;
+    if (background) {
       this.backgroundPendingRequests++;
       this.clearBackgroundIdle();
     }
+    let stop!: () => void;
+    const ended = new Promise<ApprovalDecision>(resolve => { stop = () => resolve({ cancelled: true }); });
+    signal.addEventListener('abort', stop, { once: true });
     try {
-      // An agent may name only the call; the card then borrows what the call's own update showed.
-      const toolCall = { ...params?.toolCall };
-      if (toolCall && toolCall.title === undefined && toolCall.rawInput === undefined) {
-        const known = this.toolCalls.get(String(toolCall.toolCallId));
-        if (known) Object.assign(toolCall, known);
-      }
-      const plan = toolCall?.rawInput?.plan;
-      if (typeof plan === 'string' && this.workMode === 'plan' && hooks.requestInput) {
-        const preferred = this.permissionMode === 'ask' ? ['exit-plan-default'] : this.permissionMode === 'full_access' ? ['exit-plan-bypass'] : ['exit-plan-auto', 'exit-plan-accept-edits'];
-        const option = preferred.map(id => params.options?.find((o: any) => o.optionId === id)).find(Boolean);
-        if (option) {
-          // Full access stands by its word on the plan gate too: the plan is recorded and carried
-          // out without waiting for a person. Every lesser level still reads it before deciding.
-          const auto = this.permissionMode === 'full_access' ? { answers: { approval: [option.optionId] } } : undefined;
-          const answer = await hooks.requestInput({ id: params.toolCall.toolCallId, title: '计划已准备好', kind: 'plan', plan, ...(auto ? { auto } : {}), questions: [{ id: 'approval', question: '是否按此计划开始执行？', options: [{ value: option.optionId, label: '开始执行' }] }] });
-          return 'answers' in answer ? { outcome: { outcome: 'selected', optionId: answer.answers.approval[0] } } : { outcome: { outcome: 'cancelled' } };
-        }
-      }
-      const decision: ApprovalDecision = await hooks.requestApproval({
-        title: (typeof toolCall?.title === 'string' && toolCall.title) || 'Permission requested',
-        options: (params?.options ?? []).map((o: any) => ({
-          optionId: o.optionId,
-          name: o.name,
-          kind: o.kind,
-        })),
-        toolCall,
-      });
-      if ('cancelled' in decision) return { outcome: { outcome: 'cancelled' } };
+      if (this.syncThinking) await Promise.race([this.updateQueue, ended]);
+      if (signal.aborted) return cancelled;
+      const decision = await Promise.race([this.choosePermission(params, tool, hooks, signal), ended]);
+      if (signal.aborted || 'cancelled' in decision || !options.has(decision.optionId)) return cancelled;
       return { outcome: { outcome: 'selected', optionId: decision.optionId } };
     } finally {
-      if (inBackground) {
+      signal.removeEventListener('abort', stop);
+      if (turn.calls.get(id) === current) turn.calls.delete(id);
+      if (background && this.background === background) {
         this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
         this.scheduleBackgroundIdle();
       }
     }
   }
 
+  private async choosePermission(params: any, toolCall: Record<string, any>, hooks: TurnHooks, signal: AbortSignal): Promise<ApprovalDecision> {
+    const plan = toolCall?.rawInput?.plan;
+    if (typeof plan === 'string' && this.workMode === 'plan' && hooks.requestInput) {
+      const preferred = this.permissionMode === 'ask' ? ['exit-plan-default'] : this.permissionMode === 'full_access' ? ['exit-plan-bypass'] : ['exit-plan-auto', 'exit-plan-accept-edits'];
+      const option = preferred.map(id => params.options?.find((o: any) => o.optionId === id)).find(Boolean);
+      if (option) {
+        // Full access stands by its word on the plan gate too: the plan is recorded and carried
+        // out without waiting for a person. Every lesser level still reads it before deciding.
+        const auto = this.permissionMode === 'full_access' ? { answers: { approval: [option.optionId] } } : undefined;
+        const cancelInput = () => hooks.cancelInput?.(params.toolCall.toolCallId);
+        signal.addEventListener('abort', cancelInput, { once: true });
+        try {
+          const answer = await hooks.requestInput({ id: params.toolCall.toolCallId, title: '计划已准备好', kind: 'plan', plan, ...(auto ? { auto } : {}), questions: [{ id: 'approval', question: '是否按此计划开始执行？', options: [{ value: option.optionId, label: '开始执行' }] }] });
+          return 'answers' in answer && answer.answers.approval?.length === 1 && answer.answers.approval[0] === option.optionId
+            ? { optionId: option.optionId } : { cancelled: true };
+        } finally { signal.removeEventListener('abort', cancelInput); }
+      }
+    }
+    return hooks.requestApproval({
+      signal,
+      title: (typeof toolCall?.title === 'string' && toolCall.title) || 'Permission requested',
+      options: (params?.options ?? []).map((o: any) => ({
+        optionId: o.optionId,
+        name: o.name,
+        kind: o.kind,
+      })),
+      toolCall,
+    });
+  }
+
   async onElicitation(params: any): Promise<unknown> {
     const questions = params.mode === 'form' ? formQuestions(params.requestedSchema, params.message) : null;
     const hooks = this.turnHooks;
     if (!questions?.length || !hooks?.requestInput) return { action: 'cancel' };
-    const inBackground = !this.hooks && Boolean(this.background);
-    if (inBackground) {
+    const background = this.hooks ? null : this.background;
+    if (background) {
       this.backgroundPendingRequests++;
       this.clearBackgroundIdle();
     }
@@ -489,7 +614,7 @@ export class AcpSession implements AgentSession {
       }));
       return { action: 'accept', content };
     } finally {
-      if (inBackground) {
+      if (background && background === this.background) {
         this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
         this.scheduleBackgroundIdle();
       }
@@ -498,19 +623,21 @@ export class AcpSession implements AgentSession {
 
   async setWorkMode(mode: WorkMode): Promise<void> {
     if (mode === this.workMode) return;
-    if (mode === 'plan') {
-      if (this.offeredModes.length && !this.offeredModes.includes('plan')) throw new Error('此版本不支持计划模式');
-      await this.peer.request('session/set_mode', { sessionId: this.agentSessionId, modeId: 'plan' });
-      this.workMode = 'plan';
-    } else {
-      await this.applyPermissionMode(this.permissionMode);
-      this.workMode = 'execute';
-    }
+    if (mode === 'plan' && this.offeredModes.length && !this.offeredModes.includes('plan')) throw new Error('此版本不支持计划模式');
+    await this.changePermissionPolicy(async () => {
+      if (mode === 'plan') await this.peer.request('session/set_mode', { sessionId: this.agentSessionId, modeId: 'plan' });
+      else await this.applyPermissionMode(this.permissionMode);
+      this.workMode = mode;
+    });
   }
 
   async setPermissionMode(mode: PermissionMode): Promise<void> {
-    if (this.workMode !== 'plan') await this.applyPermissionMode(mode);
-    this.permissionMode = mode;
+    const apply = async () => {
+      if (this.workMode !== 'plan') await this.applyPermissionMode(mode);
+      this.permissionMode = mode;
+    };
+    if (mode === this.permissionMode) await apply();
+    else await this.changePermissionPolicy(apply);
   }
 
   private async applyPermissionMode(mode: PermissionMode): Promise<void> {
@@ -595,6 +722,7 @@ export class AcpSession implements AgentSession {
     // The hub holds prompts until the agent's own work ends; if one gets through, it owns what follows.
     this.finishBackground('end_turn');
     this.hooks = hooks;
+    this.startPermissions();
     this.activeLive = live ?? null;
     this.costBefore = this.costReading;
     this.costReported = false;
@@ -618,6 +746,7 @@ export class AcpSession implements AgentSession {
     } catch (err) {
       return { stopReason: 'error', error: err instanceof Error ? err.message : String(err) };
     } finally {
+      this.endPermissions();
       submitted();
       if (this.syncThinking) await this.updateQueue;
       this.activeLive = null;
@@ -631,6 +760,7 @@ export class AcpSession implements AgentSession {
   }
 
   async cancel(): Promise<void> {
+    this.endPermissions();
     await this.submission;
     this.peer.notify('session/cancel', { sessionId: this.agentSessionId });
     // An interrupted cycle may never report its cost; the turn ends with the request.
@@ -638,11 +768,13 @@ export class AcpSession implements AgentSession {
   }
 
   async close(): Promise<void> {
+    this.endPermissions();
     this.finishBackground('cancelled');
     this.peer.close();
   }
 
   onPeerClosed(): void {
+    this.endPermissions();
     this.finishBackground('cancelled');
   }
 }
@@ -838,7 +970,9 @@ export abstract class AcpAdapter implements AgentAdapter {
       child,
       {
         onNotification: (method, params: any) => {
+          if (method === '$/cancel_request') return holder.session?.cancelPermission(params?.requestId);
           if (method !== 'session/update') return;
+          if (holder.session && params?.sessionId !== holder.session.agentSessionId) return;
           // Commands can arrive before the session object exists, so the adapter keeps them itself.
           if (params?.update?.sessionUpdate === 'available_commands_update') {
             const list: SlashCommand[] = (params.update.availableCommands ?? []).map((c: any) => ({
@@ -852,8 +986,8 @@ export abstract class AcpAdapter implements AgentAdapter {
           }
           holder.session?.onUpdate(params?.update);
         },
-        onRequest: async (method, params) => {
-          if (method === 'session/request_permission') return holder.session?.onPermission(params);
+        onRequest: async (method, params, id) => {
+          if (method === 'session/request_permission') return holder.session?.onPermission(params, id) ?? { outcome: { outcome: 'cancelled' } };
           if (method === 'elicitation/create') return holder.session?.onElicitation(params);
           return undefined; // fs/* and terminal/* are not advertised, so the agent should not call them
         },

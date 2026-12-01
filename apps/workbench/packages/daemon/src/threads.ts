@@ -3393,6 +3393,12 @@ export class ThreadManager {
     if (session) await session.cancel();
   }
 
+  private approvalTurnIsCurrent(threadId: string, turnId: string): boolean {
+    const run = this.running.get(threadId);
+    const native = [...(this.nativeTurns.get(threadId)?.values() ?? [])].includes(turnId);
+    return this.approvalTurns.get(turnId) === threadId && !run?.cancelRequested && (run?.turnId === turnId || native);
+  }
+
   /**
    * Answers a pending approval. Returns false if there is none with this id.
    * An option the agent did not offer is an error: agents treat unknown ids as a refusal,
@@ -3401,6 +3407,11 @@ export class ThreadManager {
   resolveApproval(approvalId: string, decision: ApprovalDecision): boolean {
     const p = this.approvals.get(approvalId);
     if (!p) return false;
+    if (!('cancelled' in decision) && !this.approvalTurnIsCurrent(p.threadId, p.turnId)) {
+      this.approvals.delete(approvalId);
+      p.resolve({ cancelled: true });
+      return false;
+    }
     if (!('cancelled' in decision) && !p.optionIds.includes(decision.optionId)) {
       throw new HttpError(400, `not one of the offered options: ${decision.optionId}`);
     }
@@ -3936,23 +3947,24 @@ export class ThreadManager {
         ? Promise.resolve({ cancelled: true }) : this.inputs.request(threadId, turnId, req),
       cancelInput: id => this.inputs.cancel(threadId, id, true),
       requestApproval: (req: ApprovalRequest) => {
-        const run = this.running.get(threadId);
-        const native = [...(this.nativeTurns.get(threadId)?.values() ?? [])].includes(turnId);
-        if (this.approvalTurns.get(turnId) !== threadId || run?.cancelRequested || (run?.turnId !== turnId && !native)) return Promise.resolve({ cancelled: true });
+        if (req.signal?.aborted || !this.approvalTurnIsCurrent(threadId, turnId)) return Promise.resolve({ cancelled: true });
         // A Goal conversation never asks the person: what its sandbox does not allow is simply refused.
         const refused = this.loopx?.refuse(threadId, req);
         if (refused) return Promise.resolve(refused);
         const approvalId = randomUUID();
         return new Promise<ApprovalDecision>((resolve) => {
+          const cancel = () => this.resolveApproval(approvalId, { cancelled: true });
           this.approvals.set(approvalId, {
             threadId,
             turnId,
             optionIds: req.options.map((o) => o.optionId),
             resolve: (decision) => {
+              req.signal?.removeEventListener('abort', cancel);
               this.emitThreadEvent(threadId, turnId, 'approval.resolved', { approvalId, decision });
               resolve(decision);
             },
           });
+          req.signal?.addEventListener('abort', cancel, { once: true });
           this.emitThreadEvent(threadId, turnId, 'approval.request', {
             approvalId,
             title: req.title,
