@@ -199,6 +199,9 @@ def _isolated_worker_effect_runtime(tmp_path_factory, request):
     temporary = tmp_path_factory.mktemp("effect-runtime")
     request.config.stash[_WORKER_TEMP] = temporary
     with pytest.MonkeyPatch.context() as patch:
+        # The public tokenizer vocabulary cache belongs to the caller's temp root.
+        if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+            patch.setenv("TIKTOKEN_CACHE_DIR", str(Path(tempfile.gettempdir()) / "data-gym-cache"))
         for variable in ("TMPDIR", "TEMP", "TMP"):
             patch.setenv(variable, str(temporary))
         patch.setattr(tempfile, "tempdir", str(temporary))
