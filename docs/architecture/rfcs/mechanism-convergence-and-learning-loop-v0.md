@@ -483,8 +483,9 @@ command, and returned the same settlement on replay.
 
 One native File attempt used Codex App server 0.172.0 with GPT-5.6-Sol at
 medium effort. The model read the staged review and writer and executed the
-combined command. App server interrupted the caller after durable writeback
-and one debit, at 119.958 seconds. In the same session, a second native Turn
+combined command. After observing durable writeback and one debit, the
+experiment runner requested interruption through App server. The first native
+phase took 119.958 seconds. In the same session, a second native Turn
 read the original settlement through a fixture wrapper for the typed readback
 owner, completing in 13.427 seconds. The original capture and Vision stayed
 unchanged. The next guard kept the future monitor quiet. This observation
