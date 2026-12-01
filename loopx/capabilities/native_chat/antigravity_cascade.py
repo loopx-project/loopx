@@ -160,6 +160,13 @@ def _antigravity_has_final_response(steps: Sequence[object]) -> bool:
         planner = step.get("plannerResponse")
         if not isinstance(planner, Mapping) or planner.get("toolCalls"):
             continue
+        status = step.get("status")
+        if (
+            status in ("CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_ERROR")
+            or (status == "CORTEX_STEP_STATUS_DONE"
+                and planner.get("stopReason") == "STOP_REASON_CLIENT_STREAM_ERROR")
+        ):
+            continue
         for answer in (planner.get("response"), planner.get("modifiedResponse")):
             if isinstance(answer, str) and answer.strip():
                 return True
@@ -887,12 +894,10 @@ def _process_turn_steps(
             )
         observed = native_step_progress.get((step_idx, step_type))
         terminal_status = observed.terminal_status if observed else None
-        text = (
-            _planner_visible_text(pr)
-            if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-            and "CORTEX_STEP_STATUS_CANCELED" not in (step_status, terminal_status)
-            else ""
+        can_preview = step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and (
+            "CORTEX_STEP_STATUS_CANCELED" not in (step_status, terminal_status)
         )
+        text = _planner_visible_text(pr) if can_preview else ""
         # Accepted reasoning drives idle timing even when there is no event subscriber.
         if event_sink is not None or step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             raw_phases: object = activity.observe(step_idx, step, terminal_status=terminal_status)
@@ -900,8 +905,12 @@ def _process_turn_steps(
                 for phase in raw_phases:
                     if _is_dict(phase):
                         event_sink("agent.phase", phase)
-        if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            if text and _stream_planner_step(
+        if can_preview:
+            cleared = (
+                step_idx in answer_stream.text_by_step and _is_dict(pr)
+                and "" in (pr.get("response"), pr.get("modifiedResponse"))
+            )
+            if (text or cleared) and _stream_planner_step(
                 step_idx=step_idx,
                 step_status=step_status,
                 text=text,

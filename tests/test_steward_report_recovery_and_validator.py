@@ -507,6 +507,7 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
                     "trajectory": trajectory,
                     "status": "CASCADE_RUN_STATUS_IDLE",
                     "numTotalSteps": len(steps),
+                    "lastModifiedTime": "t1",
                 }
             elif method == "GetCascadeTrajectorySteps":
                 offset = body["stepOffset"]

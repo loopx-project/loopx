@@ -47,6 +47,7 @@ class AntigravityRpcResponseDict(TypedDict, total=False):
     trajectory: AntigravityTrajectoryDict
     steps: list[AntigravityStepDict]
     numTotalSteps: int
+    lastModifiedTime: str
     status: str
     cascadeId: str
     clientModelConfigs: list[dict[str, object]]

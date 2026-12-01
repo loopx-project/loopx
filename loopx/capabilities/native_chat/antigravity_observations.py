@@ -480,32 +480,45 @@ def _read_report_timeout_snapshot(
     inline_steps, inline_covered = _report_inline_steps(_subdict(traj, "trajectory").get("steps"), start, total)
     if _steps_block_report_timeout(inline_steps):
         return None
-    if total > start and not inline_covered:
-        deadline = monotonic_fn() + 5.0
+    if total == start or inline_covered:
+        return traj
+    deadline = monotonic_fn() + 5.0
 
-        def read(method: str, **payload: object) -> AntigravityRpcResponseDict:
-            remaining = deadline - monotonic_fn()
-            if remaining <= 0:
-                raise ValueError("Antigravity timeout recovery step observation expired")
-            response = post(method, payload, remaining)
-            if method == "GetCascadeTrajectorySteps":
-                _require_step_page_identity(response, cascade_id)
-            return response
+    def read(method: str, **payload: object) -> AntigravityRpcResponseDict:
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            raise ValueError("Antigravity timeout recovery step observation expired")
+        response = post(method, payload, remaining)
+        if method == "GetCascadeTrajectorySteps":
+            _require_step_page_identity(response, cascade_id)
+            if "lastModifiedTime" in response and response.get("lastModifiedTime") != traj.get("lastModifiedTime"):
+                raise ValueError("Antigravity step page belongs to another trajectory version")
+        return response
 
-        try:
+    try:
+        # Allow one replacement snapshot under the original read deadline.
+        for _ in range(2):
             loaded = _read_cascade_steps(read, start=start, total=total)
             if loaded is None or loaded[1] != total or _steps_block_report_timeout([step for _, step in loaded[0]]):
                 return None
             after = read("GetCascadeTrajectory")
-        except (CodexChatAgentError, OSError, ValueError):
-            return None
-        confirmed_total = after.get("numTotalSteps")
-        if not _trajectory_is_idle_for(after, cascade_id) or not _is_strict_int(confirmed_total) or confirmed_total != total:
-            return None
-        confirmed_steps, _ = _report_inline_steps(_subdict(after, "trajectory").get("steps"), start, total)
-        if _steps_block_report_timeout(confirmed_steps):
-            return None
-    return traj
+            confirmed_total = after.get("numTotalSteps")
+            if not _trajectory_is_idle_for(after, cascade_id) or not _is_strict_int(confirmed_total) or confirmed_total != total:
+                return None
+            confirmed_steps, covered = _report_inline_steps(_subdict(after, "trajectory").get("steps"), start, total)
+            if _steps_block_report_timeout(confirmed_steps):
+                return None
+            if covered:
+                return after
+            revision = after.get("lastModifiedTime")
+            if not isinstance(revision, str) or not revision.strip():
+                return None
+            if revision == traj.get("lastModifiedTime"):
+                return after
+            traj = after
+    except (CodexChatAgentError, OSError, ValueError):
+        return None
+    return None
 
 
 def observe_failed_report(

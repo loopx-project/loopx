@@ -4765,6 +4765,15 @@ def _build_synthetic_antigravity_timeout_request():
                                  "stopReason": "STOP_REASON_STOP_PATTERN"}},
         ]}}, False, id="inline-final"),
         pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_CANCELED",
+             "plannerResponse": {"response": "Synthetic canceled draft"}},
+        ]}}, True, id="inline-canceled-draft"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Synthetic failed draft",
+                                 "stopReason": "STOP_REASON_CLIENT_STREAM_ERROR"}},
+        ]}}, True, id="inline-disconnected-draft"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
             {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
             {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
              "plannerResponse": {"modifiedResponse": "Synthetic revised answer",
@@ -4811,6 +4820,8 @@ def test_antigravity_timeout_recovery_respects_snapshot_evidence_before_quota(la
         ("short-pages", [0, 1], 1, False),
         ("foreign-page", [0, 1], 1, False),
         ("unavailable-page", [0], 1, False),
+        ("unversioned-pages", [0, 1], 2, False),
+        ("foreign-page-version", [0, 1], 1, False),
         ("count-changed", [0, 1], 2, False),
         ("final-on-confirmation", [0, 1], 2, False),
         ("invalid-count", [], 1, False),
@@ -4848,8 +4859,11 @@ def test_antigravity_timeout_recovery_checks_paged_evidence(
             "status": "CASCADE_RUN_STATUS_IDLE",
             "numTotalSteps": "2" if case == "invalid-count" else 2,
             "trajectory": {"cascadeId": target},
+            **({"lastModifiedTime": "t1"} if case != "unversioned-pages" else {}),
         },
-        step_page_fields={1: {"cascadeId": "other-cascade"}} if case == "foreign-page" else {},
+        step_page_fields={1: {"cascadeId": "other-cascade"}} if case == "foreign-page" else (
+            {1: {"lastModifiedTime": "t2"}} if case == "foreign-page-version" else {}
+        ),
     )
     if case == "unavailable-page":
         language_server["raw_rpc_responses"] = {"GetCascadeTrajectorySteps": (503, b"{}")}
@@ -4915,7 +4929,8 @@ def test_antigravity_failed_report_observes_only_its_anchored_range(language_ser
         for index, step in enumerate(steps)
     ]
     trajectory = {"cascadeId": cascade_id}
-    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": len(steps), "trajectory": trajectory}
+    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": len(steps),
+                "trajectory": trajectory, "lastModifiedTime": "t1"}
     confirmed = {"trajectory": {"cascadeId": cascade_id, "steps": steps}}
     if case == "final-on-confirmation":
         confirmed["trajectory"]["steps"] = [*steps[:-1], answer]
@@ -4979,7 +4994,8 @@ def test_antigravity_timeout_recovery_rechecks_native_evidence_after_quota(langu
         {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
          "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
     ]
-    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2, "trajectory": {"cascadeId": target}}
+    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2,
+                "trajectory": {"cascadeId": target}, "lastModifiedTime": "t1"}
     if layout == "inline":
         snapshot["trajectory"]["steps"] = steps
     language_server.update(
@@ -5048,6 +5064,65 @@ def test_antigravity_timeout_page_deadline_withholds_recovery_before_quota():
     )
     assert result is None
     assert calls == [("GetCascadeTrajectory", 2.5), ("GetCascadeTrajectorySteps", 4.0)]
+
+
+@pytest.mark.parametrize(
+    ("change", "accepted", "snapshots", "pages"),
+    [
+        ("stable", True, 4, 4),
+        ("final-on-second-read", False, 3, 4),
+        ("final-after-last-page", False, 4, 6),
+        ("unchanged-failure-in-new-version", True, 5, 6),
+        ("version-keeps-changing", False, 5, 6),
+    ],
+)
+def test_antigravity_timeout_recovery_respects_the_confirmed_paged_version(
+    language_server, monkeypatch, change, accepted, snapshots, pages,
+):
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+
+    target = "synthetic-cascade"
+    steps = [
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}},
+        {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
+    ]
+    summary = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2,
+               "trajectory": {"cascadeId": target}, "lastModifiedTime": "t1"}
+    language_server.update(
+        active=True, frames=[], frame={"steps": steps}, polled_trajectory_response=summary, step_page_fields={},
+    )
+    original_post = native._rpc_post
+    reads = 0
+
+    def post(url, token, method, payload, *, timeout=15.0):
+        nonlocal reads
+        if method == "GetCascadeTrajectory":
+            reads += 1
+            final_appears = (reads == 3 and change == "final-on-second-read") or (
+                reads == 4 and change == "final-after-last-page"
+            )
+            if final_appears:
+                steps[1] = {**steps[1], "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": {
+                    "response": "Synthetic completed report", "stopReason": "STOP_REASON_STOP_PATTERN",
+                }}
+                summary["lastModifiedTime"] = "t2"
+            if reads == 4 and change in {"unchanged-failure-in-new-version", "version-keeps-changing"}:
+                summary["lastModifiedTime"] = "t2"
+            if reads == 5 and change == "version-keeps-changing":
+                summary["lastModifiedTime"] = "t3"
+        return original_post(url, token, method, payload, timeout=timeout)
+
+    monkeypatch.setattr(native, "_rpc_post", post)
+    request = _build_synthetic_antigravity_timeout_request()
+    assert (request is not None) is accepted
+    if request is not None:
+        assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
+    calls = [method for method, _ in language_server["calls"]]
+    assert calls.count("GetUserStatus") == 1
+    assert calls.count("GetCascadeTrajectory") == snapshots
+    assert calls.count("GetCascadeTrajectorySteps") == pages
 
 
 @pytest.mark.parametrize("layout", ["paged", "running-snapshot"])
@@ -5139,6 +5214,10 @@ def test_antigravity_rejects_nontext_visible_answer_fields(tmp_path, language_se
                      "First section。\n\nSecond section", "Second section", False, id="new-step"),
         pytest.param([["Earlier draft。\n"], ["Revision"], ["Revision with a suffix"]],
                      "Earlier draft。\n", "Revision with a suffix", True, id="replace-then-grow"),
+        pytest.param([["Earlier draft。\n"], [""], ["Earlier draft。\nNew suffix"]],
+                     "Earlier draft。\n", "Earlier draft。\nNew suffix", True, id="clear-then-grow"),
+        pytest.param([["Earlier draft。\n"], [None], ["Earlier draft。\nNew suffix"]],
+                     "Earlier draft。\nNew suffix", "Earlier draft。\nNew suffix", False, id="missing-then-grow"),
         pytest.param([["Draft header。\nStale buffered tail"], ["Draft header。"]],
                      "Draft header。\n", "Draft header。", True, id="shorten-with-buffered-tail"),
         pytest.param([["Short buffered draft"], ["Replacement"]],
@@ -5175,7 +5254,8 @@ def test_antigravity_stream_pauses_after_nonappend_revision(tmp_path, monkeypatc
                 status = "CORTEX_STEP_STATUS_CANCELED"
             rows.append({
                 "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": status,
-                "plannerResponse": {"response": text, "thinking": f"Synthetic activity for frame {frame}",
+                "plannerResponse": {"thinking": f"Synthetic activity for frame {frame}",
+                                    **({"response": text} if text is not None else {}),
                                     **({"stopReason": "STOP_REASON_STOP_PATTERN"} if terminal else {})},
                 "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
             })
