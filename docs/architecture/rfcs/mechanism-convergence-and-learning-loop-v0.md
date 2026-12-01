@@ -414,6 +414,30 @@ recovery, the DeepSeek profile, and complete costs.
 
 [Recompute both native Turns and reconstruct the historical transport tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474).
 
+### C1 recovery after native interruption
+
+On 2026-12-01, a separate File pair used the same proof and full projection
+through the Codex native App server 0.172.0 with GPT-5.6-Sol at medium effort.
+Complete Turn ran first. Each arm had one attempt, with 45 seconds for admission
+and 180 seconds for recovery. App server interrupted the native Turn immediately
+after the original guard returned. A second native Turn in the same session
+read the original capture and continued its LoopX Turn. The original capture
+stayed byte-for-byte unchanged. Each arm admitted once, entered interruption
+with zero debits, and reached an independently verified original closeout with
+one debit. Each recovered from one rejected detail read during continuation.
+
+| Contract | Recovery capture read attempts | Uncached input tokens | Cached input tokens | Output tokens | Setup through receipt check |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Complete Turn | 3 | 72,308 | 552,576 | 4,649 | 125.920 s |
+| Original quota packet | 6 | 81,232 | 767,488 | 5,495 | 148.501 s |
+
+Complete Turn used less measured time and fewer model tokens in this recovery
+pair. The cold pair above measured higher time and token use. These are
+fixed-order observations. Ordinary warm continuation on new work, missing
+baselines, later interruption after writeback, DeepSeek and complete costs
+still require evidence.
+[Recompute both interrupted runs, original receipts and usage](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121).
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
