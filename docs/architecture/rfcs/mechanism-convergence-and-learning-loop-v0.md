@@ -425,6 +425,15 @@ once, and returned a terminal receipt that a separate read verified. Complete
 Turn performed runtime-owned spend and made an additional capture read that
 returned 52,018 bytes. The observed time and model token counts increased in this
 pair. Billing and study design effort remain unmeasured.
+
+A scripted CLI replay used the same Complete Turn source and fixture proof.
+With `--context-delivery off`, the inline JSON and original capture decoded to
+the same object, including the settlement plan. Both arms verified the proof,
+admitted and debited once, and independently verified the original terminal
+receipt. The added full reread returned 53,445 bytes and took the tool-call count
+from five to six. To attribute the extra read in a native follow-up, observe
+whether the tool output was truncated and what context the model retained.
+
 [C1 adoption](controller-executor-unified-contract-v0.md#default-adoption-and-retirement-qualification)
 uses the recovery and warm-continuation observations below within their stated scope.
 
