@@ -2543,8 +2543,49 @@ def test_exact_origin_turn_locator_bounds_journal_reads_and_recovers_missing_or_
     assert not (shared_runtime / "goals" / "loopx-turn-fixture").exists()
     assert origin_journal_path.read_bytes() == origin_journal_bytes
 
+    # Invalid UTF-8 locator -> normal plan and wake return 0, leave Todo deferred,
+    # scan 0 history snapshots, and spend 0 quota.
+    saved_locator_bytes = locator_path.read_bytes()
+    ledger_path = runtime / "goals" / "loopx-turn-fixture" / "rollout-event-log.jsonl"
+    spent_before_bad = sum(
+        1 for line in ledger_path.read_text(encoding="utf-8").splitlines() if '"quota_slot_spent"' in line
+    )
+    locator_path.write_bytes(b"\xff\xfe\x80invalid")
+    journal_reads.clear()
+    for plan_args in (
+        ["--registry", str(registry), "--runtime-root", str(runtime)],
+        ["--registry", str(shared_registry)],
+    ):
+        rc_utf8_plan, utf8_plan = _cli_json([
+            *plan_args, "--format", "json",
+            "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+            "--turn-instance-id", f"utf8-plan-{provider}", "--include-transaction-detail",
+        ])
+        assert rc_utf8_plan == 0, utf8_plan
+        assert not (utf8_plan["route"].get("selected_todo") or {}).get("todo_id"), utf8_plan
+    assert journal_reads == []
+    for wake_args in (
+        ["--registry", str(registry), "--runtime-root", str(runtime)],
+        ["--registry", str(shared_registry)],
+    ):
+        rc_utf8_guard, utf8_guard = _cli_json([
+            *wake_args, "--format", "json",
+            "quota", "should-run", "--codex-app", "--context-delivery", "off",
+            "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+            "--turn-instance-id", f"utf8-locator-guard-{provider}",
+        ])
+        assert rc_utf8_guard == 0, utf8_guard
+        assert not utf8_guard.get("selected_todo"), utf8_guard
+    assert journal_reads == []
+    listed_utf8 = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    row_utf8 = next(t for t in listed_utf8["todos"] if t["todo_id"] == staged_id)
+    assert row_utf8["status"] == "deferred"
+    spent_after_bad = sum(
+        1 for line in ledger_path.read_text(encoding="utf-8").splitlines() if '"quota_slot_spent"' in line
+    )
+    assert spent_after_bad == spent_before_bad
+
     # Corrupt locator -> automatic recovery leaves Todo deferred without scanning 512 snapshots.
-    saved_locator_text = locator_path.read_text(encoding="utf-8")
     locator_path.write_text("{corrupt-json", encoding="utf-8")
     journal_reads.clear()
     rc_bad_guard, bad_guard = _cli_json([
@@ -2571,7 +2612,7 @@ def test_exact_origin_turn_locator_bounds_journal_reads_and_recovers_missing_or_
 
     # Restore valid locator -> `quota should-run` via linked global registry reads <= 2 exact origin reads,
     # publishes staged_id, and removes locator_path.
-    locator_path.write_text(saved_locator_text, encoding="utf-8")
+    locator_path.write_bytes(saved_locator_bytes)
     journal_reads.clear()
     rc_good_guard, good_guard = _cli_json([
         "--registry", str(shared_registry), "--format", "json",
@@ -2590,7 +2631,7 @@ def test_exact_origin_turn_locator_bounds_journal_reads_and_recovers_missing_or_
     assert row_after["status"] == "open"
     assert not row_after.get("resume_when")
 
-    # Also verify explicit `--resume-turn-key` recovery when locator is corrupt/missing.
+    # Also verify explicit `--resume-turn-key` recovery when locator contains invalid UTF-8 bytes.
     project2, runtime2, registry2 = _write_live_fixture(tmp_path / "explicit", provider=provider)
     host_project2 = project2 / "isolated-host-workspace"
     host_project2.mkdir()
@@ -2600,8 +2641,12 @@ def test_exact_origin_turn_locator_bounds_journal_reads_and_recovers_missing_or_
         monkeypatch=monkeypatch, registry=registry2, runtime=runtime2, host_project=host_project2,
         turn_instance_id=f"replan-explicit-recover-{provider}", calls=calls2,
     )
+    ledger2 = runtime2 / "goals" / "loopx-turn-fixture" / "rollout-event-log.jsonl"
+    spent_before_explicit = sum(
+        1 for line in ledger2.read_text(encoding="utf-8").splitlines() if '"quota_slot_spent"' in line
+    )
     locator_path2 = runtime2 / "goals" / "loopx-turn-fixture" / "replan-successors" / f"{staged_id2}.json"
-    locator_path2.write_text("{corrupt", encoding="utf-8")
+    locator_path2.write_bytes(b"\xff\xfe\x80invalid")
     rc_explicit, out_explicit = _cli_json([
         "--registry", str(registry2), "--runtime-root", str(runtime2), "--format", "json",
         "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
@@ -2612,6 +2657,10 @@ def test_exact_origin_turn_locator_bounds_journal_reads_and_recovers_missing_or_
     assert out_explicit.get("replayed") is True, out_explicit
     assert calls2["host"] == 1
     assert not locator_path2.exists()
+    spent_after_explicit = sum(
+        1 for line in ledger2.read_text(encoding="utf-8").splitlines() if '"quota_slot_spent"' in line
+    )
+    assert spent_after_explicit == spent_before_explicit
     _assert_successor_published(registry2, runtime2, staged_id2)
 
 

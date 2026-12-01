@@ -245,7 +245,7 @@ def _load_replan_successor_turn_locator(
         return None
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(doc, Mapping):
         return None
@@ -661,7 +661,8 @@ def projected_settled_unpublished_selected_todo_context_result(
     )
     if summary_items and isinstance(summary_items[0], Mapping) and summary_items[0].get("content_revision"):
         projected_todo["content_revision"] = summary_items[0]["content_revision"]
-    authority_read = listed.get("authority_read") if isinstance(listed.get("authority_read"), Mapping) else {}
+    raw_authority_read = listed.get("authority_read")
+    authority_read: Mapping[str, Any] = raw_authority_read if isinstance(raw_authority_read, Mapping) else {}
     source_authority = authority_read.get("source_authority") or listed.get("source")
     return {
         "ok": True,
