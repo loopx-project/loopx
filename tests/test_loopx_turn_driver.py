@@ -3366,12 +3366,13 @@ def run_dsh_turn(**kwargs):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
-@pytest.mark.parametrize("mode", ["off", "active", "epoch", "missing", "changed", "wrong_turn"])
+@pytest.mark.parametrize("mode", ["off", "active", "epoch", "stage_unavailable", "missing", "changed", "wrong_turn"])
 def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypatch, capsys, mode):
     from hashlib import sha256
+    from shlex import split
     from loopx.cli_commands import turn_dsh_host
     from loopx.control_plane.turn_driver import host_binding
-    from loopx.hosts.dsh import turn_host_adapter
+    from loopx.hosts.dsh import context_pages, turn_host_adapter
 
     monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-dsh-context-pages")
@@ -3383,10 +3384,16 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
                      encoding="utf-8")
     original_host = turn_dsh_host.run_dsh_host
     checked = {}
+    if mode == "stage_unavailable":
+        def refuse_staging(_capture_dir):
+            raise OSError("fixture page staging unavailable")
+
+        monkeypatch.setattr(context_pages, "_attempt_directory", refuse_staging)
 
     def intercept(request, *, config, prepare_session=None, before_prompt=None):
         capture = request["detail_ref"]["captured_decision"]
         source = Path(capture["path"])
+        checked["source"] = source
         checked["original"] = source.read_bytes()
         if mode == "wrong_turn":
             request = {**request, "detail_ref": {**request["detail_ref"],
@@ -3409,7 +3416,16 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
         model_input, _ = json.JSONDecoder().raw_decode(prompt.split("\nTurn request:\n", 1)[1])
         detail = model_input["detail_ref"]
         assert model_input["task_context"]["selected_todo"]["todo_id"] == "todo_fixture0001"
-        assert "full_decision" in detail
+        reader = split(detail["full_decision"])
+        if mode == "off":
+            assert reader == ["cat", "--", str(checked["source"])]
+            assert "with --select '<pointer>'" not in prompt
+        else:
+            command = reader.index("quota")
+            assert reader[command:command + 2] == ["quota", "context-read"]
+            assert reader[reader.index("--capture-file") + 1] == str(checked["source"])
+            assert reader[reader.index("--capture-sha256") + 1] == sha256(checked["original"]).hexdigest()
+            assert "with --select '<pointer>'" in prompt
         if mode in {"active", "epoch"}:
             reference = detail["dsh_read"]
             path = checked["pages"] = Path(reference["file_path"])

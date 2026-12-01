@@ -187,6 +187,22 @@ dependency still selects `0.1.5rc1`.
 同一 Goal 的普通会话和 operation-tool 会话在 Host Session 存储中分别绑定。当前可选安装仍固定
 `0.1.5rc1`。
 
+For an ordinary built-in Turn, opt in with `--dsh-context-pages`. The prompt
+includes line-sized native `read` ranges for the original observation. When
+the task needs specific fields, run its `detail_ref.full_decision` command with
+one or more `--select '<pointer>'` arguments and follow any returned
+`next_command` for those fields. The reader verifies the original file against
+the admitted digest. It remains the recovery route if the temporary native
+pages are unavailable. Missing or changed originals require restoring the
+same capture before dependent work. Omit `--dsh-context-pages` to use the
+standard delivery.
+
+普通内置 Turn 可通过 `--dsh-context-pages` 启用原生分页。任务只需要特定字段时，在
+`detail_ref.full_decision` 提供的命令上追加一个或多个 `--select '<pointer>'`，再按返回的
+`next_command` 读完所需字段。读取器按准入时绑定的摘要校验原始文件，临时分页不可用时
+也可执行。原始文件丢失或变更时，恢复同一份捕获再继续依赖该信息的工作。省略此参数使用
+常规交付方式。
+
 ## Host Selection And Managed Executor Readback
 
 The Turn host is **selected, never inferred from an incidental environment**. An
