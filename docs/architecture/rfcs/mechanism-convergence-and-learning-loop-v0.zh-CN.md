@@ -391,8 +391,26 @@ Complete Turn 由运行时负责扣额，额外一次捕获内容补读返回了
 每个原始唤醒各准入一次、扣额一次。
 
 三组 Complete Turn 都至少有一次唤醒未观察到指定摘要和 EOF，按预登记规则没有
-合格的完整读页对照。这轮固定顺序用例记录了实际补读、用量和结果。重规划、写回后
-中断、DeepSeek 和完整成本仍需验收。[绑定源码的计数与补跑读回](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733)。
+合格的完整读页对照。这轮固定顺序用例记录了实际补读、用量和结果。
+[绑定源码的计数与补跑读回](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733)。
+
+### C1 原生 App 分阶段重规划
+
+先前的 File 用例显式指定捕获目录，开启 Progressive、关闭 Delta，走无会话状态的完整投影。
+CLI 诊断复现了该路径的三页首读。原生尝试在 180 秒上限前未完成持久写回，扣额为零。
+[原超时记录](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7300798469)。
+
+分阶段用例用实际 App 会话 ID 初始化生产生命周期处理器。Delta 已开启，会话没有前序基线，
+本次准入仍发出完整引用。File 和 SQLite 的 CLI 检查先读一页，再沿绑定原捕获的审阅和写回入口执行。
+两者均拒绝错误捕获摘要，通过合并命令完成原 Turn 的一次结算，重放返回同一结算。
+
+一例实际 File 用例使用 Codex App server 0.172.0 和中等推理强度的 GPT-5.6-Sol。
+模型读完分阶段审阅和写回要求，执行合并命令。试验程序观察到写回落盘和一次扣额后，
+通过 App server 主动发起中断。首段原生运行用时 119.958 秒。同会话的第二个原生 Turn
+通过测试包装调用类型化回执读者，
+在 13.427 秒读回原结算。原捕获和 Vision 保持不变，下一次 guard 返回 `monitor_quiet_skip`。
+这轮覆盖 File 上的直接重规划路径。配对完整成本和 DeepSeek 仍需验收。
+[分阶段命令与回执证据](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7301065257)。
 
 ## 10. 成功标准
 
