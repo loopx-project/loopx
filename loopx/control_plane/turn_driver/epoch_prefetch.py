@@ -1468,6 +1468,17 @@ def prepare_turn_epoch_context(
     return prefetch_receipt, quiet_meta, updated_request
 
 
+def project_epoch_prefetch_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the Turn verdict's content boundary when reading a Stage receipt."""
+    projected = dict(receipt)
+    if projected.get("operator") == "KeepRaw":
+        # Keep the Stage digest and failure facts for audit. Clear both copies
+        # of the rejected body using the same empty values as a Stage fallback.
+        projected["prefetched_output"] = ""
+        projected["hydrated_text"] = None
+    return projected
+
+
 def attach_turn_replay_epoch_metadata(
     payload: dict[str, Any],
     *,
@@ -1499,7 +1510,7 @@ def attach_turn_replay_epoch_metadata(
         host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
     )
     if replay_prefetch is not None:
-        payload["epoch_prefetch"] = replay_prefetch
+        payload["epoch_prefetch"] = project_epoch_prefetch_receipt(replay_prefetch)
     if replay_quiet is not None:
         payload["quiet_turn"] = replay_quiet
     return payload
@@ -1570,7 +1581,7 @@ def attach_epoch_metadata_to_journal(
     prefetch_receipt = epoch_metadata.get("epoch_prefetch")
     quiet_meta = epoch_metadata.get("quiet_turn")
     if isinstance(prefetch_receipt, Mapping) and "epoch_prefetch" not in journal:
-        journal["epoch_prefetch"] = dict(prefetch_receipt)
+        journal["epoch_prefetch"] = project_epoch_prefetch_receipt(prefetch_receipt)
     if isinstance(quiet_meta, Mapping):
         journal["quiet_turn"] = dict(quiet_meta)
 
