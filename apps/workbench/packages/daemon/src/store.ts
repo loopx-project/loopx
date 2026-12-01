@@ -55,6 +55,19 @@ export interface SignalRecord {
   material?: SignalMaterial;
 }
 type SignalRow = { key: string; at: string; payload: string; disposition: string; updated_at: string; material?: string | null };
+type SignalQuery = { matterId?: string; pending?: boolean; limit?: number; materialScope?: string };
+type MatterSignalCursor = { matterId: string; priority: number; at: string; key: string };
+
+function matterSignalCursor(value: string, matterId: string): MatterSignalCursor {
+  if (value.length <= 8192 && /^[\w-]+$/.test(value)) {
+    try {
+      const cursor = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+      if (cursor?.matterId === matterId && (cursor.priority === 0 || cursor.priority === 1)
+          && typeof cursor.at === 'string' && typeof cursor.key === 'string' && cursor.key) return cursor;
+    } catch { /* Malformed cursors use the same client error as an incorrect scope. */ }
+  }
+  throw new HttpError(400, 'invalid matter signal cursor');
+}
 const toSignal = (row: SignalRow): SignalRecord => ({ key: row.key, at: row.at, payload: JSON.parse(row.payload), disposition: JSON.parse(row.disposition), updatedAt: row.updated_at,
   ...(row.material ? { material: JSON.parse(row.material) as SignalMaterial } : {}) });
 
@@ -1354,19 +1367,37 @@ export class Store {
     return new Map(rows.map(row => [row.matterId, row.count]));
   }
 
-  listSignals(options: { matterId?: string; pending?: boolean; limit?: number; materialScope?: string } = {}): SignalRecord[] {
-    const reviewOrder = options.matterId ? `(json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND EXISTS (
+  listSignals(options: SignalQuery = {}): SignalRecord[] {
+    return this.signalRows(options).map(toSignal);
+  }
+
+  matterSignalPage(matterId: string, materialScope: string | undefined, cursor: string | null) {
+    const pageSize = 50;
+    const after = cursor === null ? undefined : matterSignalCursor(cursor, matterId);
+    const rows = this.signalRows({ matterId, materialScope, limit: pageSize + 1 }, after);
+    const page = rows.slice(0, pageSize);
+    const last = page.at(-1);
+    const nextCursor = rows.length > pageSize && last ? Buffer.from(JSON.stringify({
+      matterId, priority: last.priority, at: last.at, key: last.key,
+    })).toString('base64url') : null;
+    return { signals: page.map(toSignal), nextCursor };
+  }
+
+  private signalRows(options: SignalQuery, after?: MatterSignalCursor) {
+    const priority = options.matterId ? `CASE WHEN json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND EXISTS (
       SELECT 1 FROM json_each(s.disposition, '$.workerStates') w WHERE json_extract(w.value, '$.matterId') = $matter
-      AND json_extract(w.value, '$.state') = 'unconfirmed')) DESC,` : '';
-    const rows = this.db.prepare(`SELECT s.*, m.material FROM signals s LEFT JOIN signal_materials m
-      ON m.signal_key = s.key AND m.scope = $scope WHERE
-      ($matter IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = $matter))
-      AND ($pending = 0 OR json_extract(s.disposition, '$.pending') = 1)
-      ORDER BY ${reviewOrder} s.at DESC, s.key LIMIT $limit`).all({
+      AND json_extract(w.value, '$.state') = 'unconfirmed') THEN 1 ELSE 0 END` : '0';
+    return this.db.prepare(`WITH matching AS (
+      SELECT s.*, ${priority} AS priority FROM signals s
+      WHERE ($matter IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = $matter))
+        AND ($pending = 0 OR json_extract(s.disposition, '$.pending') = 1)
+      ) SELECT s.*, m.material FROM matching s LEFT JOIN signal_materials m ON m.signal_key = s.key AND m.scope = $scope
+      ${after ? 'WHERE s.priority < $priority OR (s.priority = $priority AND (s.at < $at OR (s.at = $at AND s.key > $key)))' : ''}
+      ORDER BY ${options.matterId ? 's.priority DESC,' : ''} s.at DESC, s.key LIMIT $limit`).all({
         $scope: options.materialScope ?? null, $matter: options.matterId ?? null, $pending: options.pending ? 1 : 0,
+        ...(after ? { $priority: after.priority, $at: after.at, $key: after.key } : {}),
         $limit: Math.max(1, Math.min(options.limit ?? 100, 1000)),
-      }) as SignalRow[];
-    return rows.map(toSignal);
+      }) as Array<SignalRow & { priority: number }>;
   }
 
   /** Explicit meeting identity, not a title, document token, meeting number or delivery ID. */

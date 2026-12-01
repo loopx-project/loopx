@@ -395,9 +395,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   /** Whether there is any list to show yet, cached or live: until then an empty one means "not read", not "none". */
   const [threadsKnown, setThreadsKnown] = useState(() => !keepThreads || cachedThreads(hostId) !== null);
   const [sections, setSections] = useState<Section[]>([]);
-  const [todos, setTodos] = useState<Todo[]>([]);
-  const [todosLoading, setTodosLoading] = useState(true);
-  const [todosError, setTodosError] = useState('');
+  const [todoRead, setTodoRead] = useState<{ api: Api; todos: Todo[]; failed: boolean } | null>(null);
+  const todos = useMemo(() => todoRead?.api === api ? todoRead.todos : [], [api, todoRead]);
   // The LoopX core status: the Goals group, the work pages and the steward brief all read this.
   const loopxRead = useLoopxStatus(token);
   const loopxStatus = loopxRead.status;
@@ -1289,12 +1288,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const request = ++todosRequest.current;
     try {
       const value = await api.todos();
-      if (request === todosRequest.current) { setTodos(value); setTodosError(''); }
-    } catch (e) { if (request === todosRequest.current) setTodosError(String(e)); }
-    finally { if (request === todosRequest.current) setTodosLoading(false); }
+      if (request === todosRequest.current) setTodoRead({ api, todos: value, failed: false });
+    } catch {
+      if (request === todosRequest.current) setTodoRead(previous => ({ api, todos: previous?.api === api ? previous.todos : [], failed: true }));
+    }
   }, [api]);
   useEffect(() => {
-    setTodosLoading(true); setTodosError(''); setTodos([]); void reloadTodos();
+    void reloadTodos();
     return () => { todosRequest.current++; };
   }, [reloadTodos]);
   const reloadSchedules = useCallback(
@@ -1371,6 +1371,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     threadFeed.stream(false);
     const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let todoTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleTodoRead = () => {
+      if (todoTimer !== undefined) return;
+      todoTimer = setTimeout(() => { todoTimer = undefined; void reloadTodos(); }, 150);
+    };
     const refresh = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
@@ -1404,11 +1409,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 modelVersions.current[agent] = (modelVersions.current[agent] ?? 0) + 1;
                 setModelsByAgent(previous => ({ ...previous, [agent]: models }));
                 setModelLogin(current => models.length && current?.scope === api && current.client === api && current.key === agent ? null : current);
-              } else refresh();
+              } else {
+                if (ev.type === 'todo.updated') scheduleTodoRead();
+                refresh();
+              }
             },
             ctrl.signal,
             undefined,
-            () => threadFeed.stream(true),
+            () => {
+              threadFeed.stream(true);
+              // Catch a receipt that changed between the initial Todo read and subscribing.
+              scheduleTodoRead();
+            },
           );
         } catch (e) {
           if (e instanceof AuthError) return signOut(e.code === 'link_expired' ? t('auth.linkExpired') : e.code === 'link_revoked' ? t('auth.linkRevoked') : t('app.tokenExpired'));
@@ -1423,6 +1435,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     return () => {
       ctrl.abort();
       clearTimeout(timer);
+      clearTimeout(todoTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
@@ -1865,6 +1878,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const setActiveOverviewOpen = onSteward ? setStewardOverviewOpen : setOverviewOpen;
   const [overviewDetail, setOverviewDetail] = useState<{ api: Api; threadId: string; section: OverviewSection; returnToPreview: boolean } | null>(null);
   const [overviewSignal, setOverviewSignal] = useState(0);
+  const [workerOverviewRequest, setWorkerOverviewRequest] = useState<Api | null>(null);
+  useEffect(() => {
+    if (onSteward && workerOverviewRequest === api) {
+      if (!overviewDock) setOverviewSignal(n => n + 1);
+      setWorkerOverviewRequest(null);
+    }
+  }, [onSteward, api, overviewDock, workerOverviewRequest]);
   const [goalDetailsExpanded, setGoalDetailsExpanded] = useState<{ threadId: string; expanded: boolean } | null>(null);
   const onGoalDetailsChange = useCallback((threadId: string, expanded: boolean) => {
     setGoalDetailsExpanded(current => current?.threadId === threadId && current.expanded === expanded ? current : { threadId, expanded });
@@ -1904,6 +1924,21 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const sideOpen = sideKeys || dockOpen;
   const overviewRoom = overviewDock && activeOverviewOpen && !sideOpen && !activeOverviewDetail && (onSteward || (Boolean(selected || threadPending) && hostUp));
   const overviewShown = overviewRoom && (onSteward || (Boolean(selected) && !isOptimisticThreadId(selected?.id)));
+  function clearOverviewPanels() {
+    if (desktop === 'open') setDesktop('minimized');
+    setFiles(null);
+    setTraceOpen(false);
+    setGitOpen(false);
+    setAgentsOpen(false);
+    setReferenceId(null);
+    setOverviewDetail(null);
+    setPreview(null);
+    setDiffFile(null);
+    setPicture(null);
+    setTermOpen(false);
+    setTerminalTarget(null);
+    setTerminalClient(null);
+  }
   /** Only the person turns the standing panel off; the switch above remembers it. */
   const closeOverview = useCallback(() => { if (overviewDock) setActiveOverviewOpen(false); }, [overviewDock, setActiveOverviewOpen]);
   // A page the agent wrote, rendered in a sandboxed iframe.
@@ -2258,9 +2293,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   // The steward takes the place of a thread; Goal work stays in the shared overview.
-  const openSteward = () => navigate(() => {
+  const openSteward = (destination?: 'worker-deliveries') => navigate(() => {
     setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
     setSelectedId(null); setView('steward'); setDrawer(false);
+    if (destination === 'worker-deliveries') {
+      if (desktop === 'open' || sideOpen) clearOverviewPanels();
+      setStewardOverviewOpen(true);
+      setWorkerOverviewRequest(api);
+    }
   });
   const openGoalsBoard = () => navigate(() => {
     setExtTarget(goalsBoardTarget(extensionStorage('board')));
@@ -2812,8 +2852,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const overviewTeam = teamShown && coordination?.rootId === selected?.id ? coordination : null;
   const teamNeeds = overviewTeam?.members.filter((member) => memberProgress(member) === 'need').length ?? 0;
   const waitingOnUser = loopxStatus?.attention.filter(item => loopxNeedsYou.has(item.goalId)) ?? [];
+  const workerReviewAvailable = !showcase && !api.demo && hostUp;
+  const workerReviewFailed = workerReviewAvailable && todoRead?.api === api && todoRead.failed;
+  const workerReviewMatters = workerReviewAvailable
+    ? todos.filter(todo => (todo.unconfirmedWorkerDeliveries ?? 0) > 0) : [];
+  const workerReviewCount = workerReviewMatters.reduce((sum, todo) => sum + (todo.unconfirmedWorkerDeliveries ?? 0), 0);
   const goalNeeds = selected?.loopxInfo && !selected.loopxInfo.missing && loopxNeedsYou.has(selected.loopxInfo.goalId) ? 1 : 0;
-  const overviewNeeds = onSteward ? waitingOnUser.length : teamNeeds + goalNeeds;
+  const overviewNeeds = onSteward ? waitingOnUser.length + workerReviewMatters.length : teamNeeds + goalNeeds;
   const overviewBusy = onSteward ? loopxRead.loading : overviewLoading;
   const goalsChanged = () => { loopxRead.reload(); void refreshThreads(); };
   // The conversation's turns, for naming the section each change belongs to in the diff dialog.
@@ -2918,7 +2963,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // The same body in both shapes: the standing panel beside the conversation, and the popover a
   // narrow window still gets. Only the standing one keeps itself open behind its own rows.
   const overviewBody = (close: () => void, persistent: boolean, detail?: OverviewSection) => onSteward ? (
-    <StewardOverview focusedGoal={goalDetailFocus?.api === api && goalDetailFocus.threadId === null ? goalDetailFocus : undefined} token={token} goals={loopxStatus?.goals ?? []} attention={loopxStatus?.attention ?? []}
+    <StewardOverview workerReview={workerReviewCount || workerReviewFailed ? { api, matters: workerReviewMatters, retry: workerReviewFailed ? reloadTodos : undefined } : undefined} focusedGoal={goalDetailFocus?.api === api && goalDetailFocus.threadId === null ? goalDetailFocus : undefined} token={token} goals={loopxStatus?.goals ?? []} attention={loopxStatus?.attention ?? []}
       failure={loopxRead.failure} loading={loopxRead.loading} onChanged={goalsChanged} onRetry={loopxRead.reload}
       threads={threads} defaultAgent={goalCaps.find(cap => cap.agent === draftAgent && cap.available)?.agent ?? goalCaps.find(cap => cap.available)?.agent ?? ''} pickDirectory={pickGoalDir}
       onOpenThread={id => { if (!persistent) close(); openThreadById(id); }}
@@ -3148,6 +3193,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             </div>
             {!selected && !threadPending && host && hostUp && <div className="topbar-sub">{host.label}</div>}
             <div className="topbar-chips">
+              {(workerReviewCount > 0 || workerReviewFailed) && (onSteward || (view === 'thread' && !selectedId && !threadPending)) && (
+                <button type="button" className="topbar-chip attention worker-review-entry" onClick={() => openSteward('worker-deliveries')}>{workerReviewFailed ? t('desk.signal.reviewUnavailable') : t('desk.signal.reviewCount', workerReviewCount)}</button>
+              )}
               {selected?.coordination?.team && <div className={`topbar-chip team-task-status${['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) ? ' attention' : ''}`}><span className="team-task-name">{selected.coordination.team.name}</span><span> · {t(`teams.${selected.coordination.team.status}`)}</span></div>}
               {busyLine && busyLine.threadId === selected?.id && <div className="topbar-chip topbar-sub topbar-busy">{busyLine.message}</div>}
               {atMember && (
@@ -3171,19 +3219,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                   title={overviewNeeds ? t('overview.needsYou', overviewNeeds) : t('overview.label')}
                   onClick={() => {
                     if (desktop === 'open' || sideOpen) {
-                      if (desktop === 'open') setDesktop('minimized');
-                      setFiles(null);
-                      setTraceOpen(false);
-                      setGitOpen(false);
-                      setAgentsOpen(false);
-                      setReferenceId(null);
-                      setOverviewDetail(null);
-                      setPreview(null);
-                      setDiffFile(null);
-                      setPicture(null);
-                      setTermOpen(false);
-                      setTerminalTarget(null);
-                      setTerminalClient(null);
+                      clearOverviewPanels();
                       setActiveOverviewOpen(true);
                     } else {
                       setActiveOverviewOpen(!activeOverviewOpen);

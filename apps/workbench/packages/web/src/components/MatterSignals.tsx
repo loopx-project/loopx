@@ -40,19 +40,24 @@ function MaterialDetails({ signal, view, partial, onRead }: { signal: MatterSign
   </>;
 }
 
-type MatterSignalsProps = { api: Api; matterId: string; reviewCount: number };
+type MatterSignalsProps = { api: Api; matterId: string; reviewCount: number; label?: string };
 
 /** Identity changes discard list and body caches before another matter can be shown. */
-export function MatterSignals({ api, matterId, reviewCount }: MatterSignalsProps) {
-  return <MatterSignalList key={matterId} api={api} matterId={matterId} reviewCount={reviewCount} />;
+export function MatterSignals(props: MatterSignalsProps) {
+  return <MatterSignalList key={props.matterId} {...props} />;
 }
 
 /** Two levels of disclosure: neither the list nor a meeting body is read until explicitly asked. */
-function MatterSignalList({ api, matterId, reviewCount }: MatterSignalsProps) {
+function MatterSignalList({ api, matterId, reviewCount, label }: MatterSignalsProps) {
   const [openApi, setOpenApi] = useState<Api | null>(null);
   const open = openApi === api;
   const [retry, setRetry] = useState(0);
-  const [signals, setSignals] = useState<MatterSignal[] | null>(null);
+  const [page, setPage] = useState<Awaited<ReturnType<Api['matterSignals']>> | null>(null);
+  const [cursors, setCursors] = useState<string[]>([]);
+  const countAtLastRead = useRef(reviewCount);
+  const cursor = cursors.at(-1);
+  const signals = page?.signals;
+  const nextCursor = page?.nextCursor;
   const [error, setError] = useState('');
   const [materials, setMaterials] = useState<Map<string, MaterialView>>(() => new Map());
   const bodyId = useId();
@@ -62,7 +67,7 @@ function MatterSignalList({ api, matterId, reviewCount }: MatterSignalsProps) {
   currentApi.current = api;
   useEffect(() => {
     ++generation.current;
-    setOpenApi(null); setSignals(null); setError(''); setMaterials(new Map());
+    setOpenApi(null); setPage(null); setCursors([]); setError(''); setMaterials(new Map());
     materialPending.current.clear();
     return () => { ++generation.current; };
   }, [api]);
@@ -72,13 +77,21 @@ function MatterSignalList({ api, matterId, reviewCount }: MatterSignalsProps) {
   };
   useEffect(() => {
     if (!open) return;
+    if (cursor && countAtLastRead.current !== reviewCount) {
+      changePage([]);
+      return;
+    }
+    countAtLastRead.current = reviewCount;
     let current = true;
     setError('');
-    void api.matterSignals(matterId).then(value => {
-      if (current) setSignals(value.signals);
+    void api.matterSignals(matterId, cursor).then(value => {
+      if (current) setPage(value);
     }).catch(e => { if (current) setError(errorText(e)); });
     return () => { current = false; };
-  }, [api, matterId, open, reviewCount, retry]);
+  }, [api, matterId, open, reviewCount, retry, cursor]);
+  function changePage(next: string[]) {
+    setPage(null); setError(''); setCursors(next);
+  }
   const readMaterial = (key: string) => {
     if (materialPending.current.has(key)) return;
     materialPending.current.add(key);
@@ -99,7 +112,10 @@ function MatterSignalList({ api, matterId, reviewCount }: MatterSignalsProps) {
     if (nextOpen && !view?.result && !view?.error) readMaterial(key);
   };
   return <div className="desk-subscriptions desk-signals">
-    <button className="desk-subscriptions-toggle" aria-expanded={open} onClick={() => setOpenApi(open ? null : api)}>{signals ? t('desk.signalCount', signals.length) : t('desk.signals')}{!open && reviewCount > 0 && <span className="personal-warning">{t('desk.signal.reviewCount', reviewCount)}</span>}<IconChevron size={13} open={open} /></button>
+    <button className="desk-subscriptions-toggle" aria-expanded={open} onClick={() => {
+      if (!open && cursor) changePage([]);
+      setOpenApi(open ? null : api);
+    }}>{label ?? (signals && !cursor && !nextCursor ? t('desk.signalCount', signals.length) : t('desk.signals'))}{reviewCount > 0 && (!open || label) && <span className="personal-warning">{t('desk.signal.reviewCount', reviewCount)}</span>}<IconChevron size={13} open={open} /></button>
     {open && (error ? <p className="desk-signals-note problem" role="alert">{error} <button className="ghost" onClick={() => setRetry(n => n + 1)}>{t('common.retry')}</button></p>
       : !signals ? <p className="desk-signals-note" role="status">{t('common.loading')}</p>
       : !signals.length ? <p className="desk-signals-note">{t('desk.noSignals')}</p>
@@ -111,6 +127,8 @@ function MatterSignalList({ api, matterId, reviewCount }: MatterSignalsProps) {
           : view?.error ? { text: t('desk.material.failed'), warn: true }
           : signalMaterialLine(material, Boolean(view?.result));
         const destination = signalDestination(signal.disposition, matterId);
+        const reviewSource = signal.disposition.workerStates?.some(w => w.matterId === matterId && w.state === 'unconfirmed');
+        const sourceUrl = reviewSource && signalSourceUrl(signal.source?.url);
         const summary = signal.summary || signal.meeting?.title || t('desk.signal.noSummary');
         const id = `${bodyId}-${encodeURIComponent(signal.key)}`;
         const read = !view?.result && !view?.error;
@@ -124,8 +142,16 @@ function MatterSignalList({ api, matterId, reviewCount }: MatterSignalsProps) {
               <button className="desk-signal-material-toggle" aria-expanded={view?.open ?? false} aria-controls={id} aria-label={t(read ? 'desk.material.readFor' : 'desk.material.detailsFor', summary)} onClick={() => toggleMaterial(signal.key)}>{t(read ? 'desk.material.read' : 'desk.material.details')}<IconChevron size={12} open={view?.open ?? false} /></button>
             </>}
           </div>
+          {reviewSource && <div className="desk-material-source">
+            <span>{[signal.source?.from, signal.source?.ref || signal.key].filter(Boolean).join(' · ')}</span>
+            {sourceUrl && <a href={sourceUrl} target="_blank" rel="noopener noreferrer">{t('desk.material.openSource')}</a>}
+          </div>}
           {signal.meeting && view?.open && <div id={id} className="desk-signal-material"><MaterialDetails signal={signal} view={view} partial={partial} onRead={() => readMaterial(signal.key)} /></div>}
         </li>;
       })}</ul>)}
+    {open && (cursor || nextCursor) && <div className="matter-signal-pages">
+      {cursor && <button type="button" className="ghost" onClick={() => changePage(cursors.slice(0, -1))}>{t('desk.signal.previousPage')}</button>}
+      {nextCursor && <button type="button" className="ghost" onClick={() => changePage([...cursors, nextCursor])}>{t('desk.signal.nextPage')}</button>}
+    </div>}
   </div>;
 }

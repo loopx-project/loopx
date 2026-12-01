@@ -421,8 +421,12 @@ export function createHttpServer(deps: HttpDeps): Server {
     // What has reached a matter: the archive the channel keeps of every signal and where it went.
     if (path === '/api/personal/signals' && method === 'GET') {
       const matterId = url.searchParams.get('matterId') ?? undefined;
-      const rows = manager.personal.store.listSignals({ ...(matterId ? { matterId } : {}), limit: 50, materialScope: manager.lark.materialScope() });
-      return sendJson(res, 200, { signals: rows.map(({ payload, disposition, ...rest }) => {
+      const cursor = url.searchParams.get('cursor');
+      if (cursor !== null && !matterId) throw new HttpError(400, 'a signal cursor requires its matter');
+      const scope = manager.lark.materialScope();
+      const page = matterId ? manager.personal.store.matterSignalPage(matterId, scope, cursor)
+        : { signals: manager.personal.store.listSignals({ limit: 50, materialScope: scope }) };
+      return sendJson(res, 200, { ...page, signals: page.signals.map(({ payload, disposition, ...rest }) => {
         const signal = payload as { summary?: unknown; source?: unknown; meeting?: unknown };
         return { ...rest, summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
       }) });

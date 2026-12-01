@@ -1343,7 +1343,11 @@ export class Api {
   larkStatus(): Promise<LarkChannelStatus> { return this.request('GET', '/api/personal/channels/lark/status'); }
   runLark(): Promise<LarkChannelStatus> { return this.request('POST', '/api/personal/channels/lark/run'); }
   searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]> { return this.request('GET', `/api/personal/channels/lark/search?kind=${kind}&q=${encodeURIComponent(q)}`); }
-  matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
+  matterSignals(matterId: string, cursor?: string): Promise<{ signals: MatterSignal[]; nextCursor?: string | null }> {
+    const query = new URLSearchParams({ matterId });
+    if (cursor) query.set('cursor', cursor);
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }
   /** The desk's companion: whether its frames are here yet. Always this hub's own, never another machine's. */

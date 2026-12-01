@@ -1211,3 +1211,31 @@ test('signals propose matters with archived provenance and never redefine approv
     assert.deepEqual(h.store.getSignal('lark-calendar:evt9')?.disposition.matterIds, [todo.id, added.id]);
   } finally { await h.close(); }
 });
+
+test('matter source pages resume after the last sort position even if the boundary row disappears', async () => {
+  const h = await setup();
+  try {
+    const matter = 'review-pages', sibling = 'other-matter';
+    h.store.createTodo(matter, 'First matter', null, {});
+    h.store.createTodo(sibling, 'Second matter', null, {});
+    const held = { outcome: 'unconfirmed' as const, matterIds: [matter, sibling],
+      workerStates: [{ matterId: matter, state: 'unconfirmed' as const }], deliveries: [{ matterId: sibling, threadId: h.thread.id }] };
+    const keys = Array.from({ length: 51 }, (_, i) => 'lark-message:page-' + String(i + 1).padStart(3, '0'));
+    for (const key of keys) h.store.insertSignal(key, { summary: key }, held, '2026-06-01T00:00:00Z');
+    h.store.insertSignal('confirmed', { summary: 'Already delivered' }, { outcome: 'delivered', matterIds: [matter] }, '2026-07-01T00:00:00Z');
+    const root = '/api/personal/signals';
+    const endpoint = root + '?matterId=' + matter;
+    const page = await (await h.api(endpoint)).json();
+    assert.deepEqual(page.signals.map((row: { key: string }) => row.key), keys.slice(0, 50));
+    assert.equal(typeof page.nextCursor, 'string');
+    const cursor = encodeURIComponent(page.nextCursor);
+    assert.equal((await h.api(root + '?cursor=' + cursor)).status, 400);
+    assert.equal((await h.api(root + '?matterId=' + sibling + '&cursor=' + cursor)).status, 400);
+    assert.equal((await h.api(endpoint + '&cursor=bad')).status, 400);
+    h.store.db.prepare('DELETE FROM signals WHERE key=?').run(keys[49]);
+    h.store.insertSignal('newer', {}, held, '2026-08-01T00:00:00Z');
+    const last = await (await h.api(endpoint + '&cursor=' + cursor)).json();
+    assert.deepEqual(last.signals.map((row: { key: string }) => row.key), [keys[50], 'confirmed']);
+    assert.equal(last.nextCursor, null);
+  } finally { await h.close(); }
+});

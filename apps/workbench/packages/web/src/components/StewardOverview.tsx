@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { Thread } from '../api';
+import type { Api, Thread, Todo } from '../api';
 import { t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
 import { needsYouGoalIds, type LoopxAttention, type LoopxGoal, type LoopxStatusFailure } from '../loopx/status';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
+import { MatterSignals } from './MatterSignals';
 import { IconChevron, IconChevronRight, IconHand, IconPlay, IconRefresh, IconStop, IconCrab } from './icons';
 
 /** The steward reads and manages Goals in the same paper overview as a conversation. */
-export function StewardOverview({ token, goals, attention, failure, loading, onChanged, onRetry, threads, onOpenThread, defaultAgent, pickDirectory, onOpenAll, onBrowseFiles, focusedGoal }: {
+export function StewardOverview({ workerReview, token, goals, attention, failure, loading, onChanged, onRetry, threads, onOpenThread, defaultAgent, pickDirectory, onOpenAll, onBrowseFiles, focusedGoal }: {
+  workerReview?: { api: Api; matters: Todo[]; retry?: () => void };
   token: string | undefined;
   goals: LoopxGoal[];
   attention: LoopxAttention[];
@@ -40,6 +42,11 @@ export function StewardOverview({ token, goals, attention, failure, loading, onC
 
   return <div className="thread-overview steward-overview" data-ready="true" aria-busy={loading}>
     <div className="overview-content">
+      {workerReview && <section className="overview-group worker-review-matters" aria-label={t('desk.signal.workerReview')}>
+        <h3>{t('desk.signal.workerReview')}</h3>
+        {workerReview.retry && <p className="desk-signals-note problem" role="alert">{t('desk.signal.reviewUnavailable')} <button type="button" className="ghost" onClick={workerReview.retry}>{t('common.retry')}</button></p>}
+        {workerReview.matters.map(todo => <MatterSignals key={todo.id} api={workerReview.api} matterId={todo.id} label={todo.text} reviewCount={todo.unconfirmedWorkerDeliveries ?? 0} />)}
+      </section>}
       {!failure && cannotJoin && <p className="overview-empty" role="status">{t('loopx.overview.noAgent')}</p>}
       {failure ? <p className="overview-empty" role="alert">{t('loopx.goal.stateUnavailable')}</p> : <>
         {needs.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={needs.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.needsYou')} count={needs.length} icon={<IconHand size={14} />} waiting>
