@@ -244,8 +244,10 @@ def _host_dispatch_receipt_fields(
         return {}
     from ..turn_driver.journal_store import TURN_KEY_RE
 
-    if identity.todo_id is None or not TURN_KEY_RE.fullmatch(turn_key):
-        raise ValueError("Host dispatch requires a Todo-bound Turn and its exact journal key")
+    if identity.binding_kind not in (
+        SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN,
+    ) or not TURN_KEY_RE.fullmatch(turn_key):
+        raise ValueError("Host dispatch requires a Todo or autonomous replan binding and its exact journal key")
     previous_key = (
         previous_details.get("host_dispatch_turn_key")
         if isinstance(previous_details, Mapping) else None
@@ -280,7 +282,7 @@ def ensure_turn_heartbeat_settlement_receipt(
     obligation was selected.  Persist that explicit empty selection so an
     obligation opened while the host is running cannot retroactively reject
     the admitted Turn.  Old envelopes without the field stay legacy-unscoped.
-    A Todo-bound Host can bind its exact journal when submission begins.
+    A Host bound to a Todo or autonomous replan can bind its exact journal before submitting input.
     """
 
     normalized_semantic_replan_obligation_id = (

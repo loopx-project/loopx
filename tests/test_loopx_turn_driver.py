@@ -2019,7 +2019,16 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
         except KeyboardInterrupt:
             pytest.fail(f"Stale plan submitted a second prompt, with {len(submissions)} total submissions")
         assert stale.get("error_code") == "goal_launch_not_allowed", stale
-        assert stale["effects"]["host_invoked"] is not True and len(submissions) == 1
+        assert stale["effects"]["host_invoked"] is False and stale["effects"]["quota_spent"] is False, stale
+        assert "resume_turn_key" not in stale and "journal_ref" not in stale, stale
+        assert stale["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == "original-dsh-turn", stale
+        assert stale["resume_turn_instance_id"] == "original-dsh-turn", stale
+        assert "--resume-turn-instance-id original-dsh-turn" in render_loopx_turn_execution_markdown(stale)
+        resumed = observe(*execute, "--resume-turn-instance-id", stale["resume_turn_instance_id"])
+        assert resumed["recovery_decision"]["reason"] == "host_outcome_unknown", resumed
+        assert resumed["recovery_decision"]["reinvoke_host"] is False, resumed
+        assert resumed["resume_turn_key"] == _turn_journal(runtime)["turn_key"]
+        assert len(submissions) == 1
     elif interrupted:
         interrupt_original()
     else:
@@ -2034,6 +2043,10 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
     quota = observe("quota", "should-run", "--codex-app", "--context-delivery", "off", *lineage, *fresh)
     if interrupted:
         assert quota.get("unsettled_host_turn_recovery", {}).get("prior_turn_instance_id") == "original-dsh-turn", quota
+        blocked = observe(*execute, "--turn-instance-id", "blocked-dsh-turn")
+        assert blocked["resume_turn_instance_id"] == "original-dsh-turn", blocked
+        assert "resume_turn_key" not in blocked and "journal_ref" not in blocked, blocked
+        assert blocked["effects"]["host_invoked"] is False and blocked["effects"]["quota_spent"] is False, blocked
         execution = observe(*execute, "--todo-id", "todo_fixture0001", "--turn-instance-id", "independent-dsh-turn")
         assert execution["effects"]["host_invoked"] is False
         assert execution["effects"]["quota_spent"] is False

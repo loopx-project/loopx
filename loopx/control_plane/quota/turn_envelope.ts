@@ -1950,6 +1950,12 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
  */
 function scopedTurnSettlementIdentity(work: JsonObject, turnInstanceId?: unknown): JsonObject | null {
   assertSupportedQuotaPacket(work);
+  if (work.effective_action === EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY &&
+      object(work.action).delivery_allowed === false) {
+    // A blocked Turn displays the prior settlement for recovery. The original
+    // Turn retains its settlement identity.
+    return null;
+  }
   const writeback = object(work.writeback);
   const plan = Object.keys(object(writeback.settlement_plan)).length ? object(writeback.settlement_plan)
     : {identity: writeback.settlement_identity};

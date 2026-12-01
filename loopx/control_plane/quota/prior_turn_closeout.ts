@@ -129,7 +129,8 @@ export function selectCloseoutCandidates(
     const admittedReplan = admitsAutonomousReplan(effective, fact);
     const admittedTodoReplan = admittedReplan && binding.binding_kind === "todo";
     let dispatchJournal: CloseoutCandidateCheck["dispatchJournal"];
-    if (binding.binding_kind === "todo" && !fact.closeout_required && !admittedReplan) {
+    if ((binding.binding_kind === "todo" || binding.binding_kind === "autonomous_replan") &&
+        !fact.closeout_required) {
       // Later same-Turn guard observations may omit this dispatch fact. Only
       // a receipt bound to the same settlement can publish its locator.
       for (const entry of entries) {
@@ -210,8 +211,9 @@ export function missingCloseoutReceipts(
     const identity = settlementIdentity({
       goal_id: scope.goalId, agent_id: scope.agentId, ...candidateReadbackBinding(check.candidate),
     });
-    if (identity.binding_kind === "todo" && hasStoppedDispatchJournal(scope.runtimeRoot, check.dispatchJournal.turnKey,
-      identity, check.dispatchJournal.goalRef)) return undefined;
+    if ((identity.binding_kind === "todo" || identity.binding_kind === "autonomous_replan") &&
+        hasStoppedDispatchJournal(scope.runtimeRoot, check.dispatchJournal.turnKey,
+          identity, check.dispatchJournal.goalRef)) return undefined;
   }
   return missingReceipts;
 }
