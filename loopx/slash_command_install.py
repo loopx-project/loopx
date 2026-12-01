@@ -13,8 +13,8 @@ from .hosts.agy import (
     ANTIGRAVITY_MCP_CONFIG_FILENAME,
     agy_home as _agy_home,
     antigravity_config_home as _antigravity_config_home,
-    build_antigravity_hooks_template,
 )
+from .hosts.agy.hooks_sync import merge_antigravity_hooks_json
 from .hosts.slash_command_config_io import (
     merge_managed_json_entry as _merge_managed_json_entry,
     read_managed_json_entry as _read_managed_json_entry,
@@ -726,30 +726,21 @@ def _merge_managed_hooks_json(
     registry: str | None = None,
     resolve_local_executable: bool = True,
 ) -> str:
-    """Add or remove the managed ``loopx`` Stop recovery hook in Antigravity ``hooks.json``."""
-    return _merge_managed_json_entry(
+    """Add, update, or retire LoopX ``Stop`` recovery hook(s) in Antigravity ``hooks.json``."""
+    return merge_antigravity_hooks_json(
         config_path=config_path,
         marker_path=config_path.parent / ANTIGRAVITY_HOOKS_MARKER_NAME,
-        marker_section="hooks",
         marker_schema_version=ANTIGRAVITY_HOOKS_MARKER_SCHEMA_VERSION,
         entry_key=MANAGED_MCP_KEY,
-        container_key=None,
-        legacy_container_key="hooks",
-        invalid_status="blocked_invalid_antigravity_hooks_json",
-        user_owned_status="skipped_user_owned_hooks_entry",
-        missing_dependency_status="skipped_mcp_dependency_missing",
-        entry_factory=lambda: build_antigravity_hooks_template(
-            cli_bin=cli_bin,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            runtime_root=runtime_root,
-            conversation_id=conversation_id,
-            registry=registry,
-            resolve_local_executable=resolve_local_executable,
-        )[MANAGED_MCP_KEY],
-        resolve_before_dry_run=True,
+        cli_bin=cli_bin,
         uninstall=uninstall,
         execute=execute,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        runtime_root=runtime_root,
+        conversation_id=conversation_id,
+        registry=registry,
+        resolve_local_executable=resolve_local_executable,
     )
 
 
