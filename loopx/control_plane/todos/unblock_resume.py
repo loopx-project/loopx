@@ -12,16 +12,21 @@ def require_completion_decision_outcome(
     *,
     materialized: bool,
 ) -> str | None:
-    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ..effect_runtime import (
+        EffectRuntimeRejected,
+        effect_runtime_request_scope,
+        effect_runtime_result,
+    )
 
     # The shared plan validates its input even with no dependent rows. Python
     # transports the locked source fact; it does not own a second outcome rule.
     try:
-        effect_runtime_result("todo.user_completion.plan", {
-            "schema_version": "todo_user_completion_request_v0",
-            "source": dict(completion_todo or {}), "todos": [],
-            "decision_outcome": decision_outcome, "materialized": materialized,
-        })
+        with effect_runtime_request_scope():
+            effect_runtime_result("todo.user_completion.plan", {
+                "schema_version": "todo_user_completion_request_v0",
+                "source": dict(completion_todo or {}), "todos": [],
+                "decision_outcome": decision_outcome, "materialized": materialized,
+            })
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     return decision_outcome
@@ -77,7 +82,7 @@ def apply_completed_user_todo_lifecycle(
     apply_update: Callable[..., dict[str, Any]],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Adapt the locked Markdown snapshot to the shared typed effect owner."""
-    from ..effect_runtime import effect_runtime_result
+    from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
     source = dict(completion_todo or {})
     source["todo_id"] = update_result.get("todo_id") or fallback_todo_id
@@ -92,10 +97,11 @@ def apply_completed_user_todo_lifecycle(
             rows.extend({**todo, "role": role} for todo in todo_blocks(
                 lines, start, end, role=role, source_section=section,
             ))
-    plan = effect_runtime_result("todo.user_completion.plan", {
-        "schema_version": "todo_user_completion_request_v0",
-        "source": source, "todos": rows, "decision_outcome": decision_outcome,
-    })
+    with effect_runtime_request_scope():
+        plan = effect_runtime_result("todo.user_completion.plan", {
+            "schema_version": "todo_user_completion_request_v0",
+            "source": source, "todos": rows, "decision_outcome": decision_outcome,
+        })
     if not isinstance(plan, dict) or not isinstance(plan.get("updates"), dict):
         raise TypeError("invalid typed User completion plan")
     if plan["updates"]:

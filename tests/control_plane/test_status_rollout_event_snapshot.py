@@ -517,3 +517,34 @@ def test_attention_queue_todo_text_stays_authoritative_over_events(
     assert "title_source" not in row
     assert row["text"] == "Resume after PR 41."
     assert row["latest_event_summary"] == "todo update recorded for todo_wait_pr_41"
+
+
+def test_reconcile_active_state_item_pins_request_runtime_revision(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import attention_queue
+
+    revisions = []
+    original = attention_queue.effect_runtime_result
+
+    def spy_effect_runtime_result(name, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(name, payload, **kwargs)
+
+    monkeypatch.setattr(attention_queue, "effect_runtime_result", spy_effect_runtime_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    reconciled_item, _warning = attention_queue._reconcile_active_state_item(
+        {"id": "goal_1"},
+        None,
+        {"goal_id": "goal_1", "todo_id": "todo_1", "text": "Item"},
+        None,
+        SimpleNamespace(
+            active_state_projection_warning=lambda _g, _r: {
+                "code": "active_state_projection_lag",
+                "summary": "stale projection",
+            }
+        ),
+    )
+    assert isinstance(reconciled_item, dict)
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

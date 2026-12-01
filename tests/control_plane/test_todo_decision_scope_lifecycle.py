@@ -436,3 +436,44 @@ def test_custom_gate_consumes_only_its_explicit_custom_requirement(tmp_path: Pat
             text="Unknown kind must not become custom authority.", task_class="user_gate",
             blocks_agent=AGENT_ID, decision_scope="othre:action:study_conflict_review")
     assert state.read_bytes() == before
+
+
+def test_unblock_resume_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import unblock_resume
+
+    revisions = []
+    original = effect_runtime.effect_runtime_result
+
+    def spy_effect_runtime_result(name, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(name, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", spy_effect_runtime_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    outcome = unblock_resume.require_completion_decision_outcome(
+        {
+            "todo_id": "todo_u1",
+            "role": "user",
+            "task_class": "user_gate",
+            "unblocks_todo_id": "todo_a1",
+        },
+        "approve",
+        materialized=True,
+    )
+    assert outcome == "approve"
+    unblock_resume.apply_completed_user_todo_lifecycle(
+        ["## Agent Todo", "", "## User Todo", ""],
+        completion_todo={
+            "todo_id": "todo_u1",
+            "role": "user",
+            "task_class": "user_gate",
+        },
+        update_result={"todo_id": "todo_u1", "unblocks_todo_id": "todo_a1"},
+        fallback_todo_id="todo_u1",
+        decision_outcome="approve",
+        updated_at="2026-12-02T00:00:00Z",
+        apply_update=lambda *_args, **_kwargs: {},
+    )
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

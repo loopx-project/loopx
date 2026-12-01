@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import cast
 
 from ..coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..goals.legacy_event_source import RetiredTodoEventSourceError
 from .attention_queue_types import (
     ACTIONABLE_REGISTRY_SEVERITIES as ACTIONABLE_REGISTRY_SEVERITIES,
@@ -154,15 +154,16 @@ def _reconcile_active_state_item(
     warning = context.active_state_projection_warning(goal, current_run)
     if not warning:
         return item, None
-    reconciled = effect_runtime_result(
-        "presentation.goal_attention.reconcile",
-        {
-            "item": item,
-            "active_state_item": active_state_item,
-            "warning": warning,
-            "historical_run": current_run,
-        },
-    )
+    with effect_runtime_request_scope():
+        reconciled = effect_runtime_result(
+            "presentation.goal_attention.reconcile",
+            {
+                "item": item,
+                "active_state_item": active_state_item,
+                "warning": warning,
+                "historical_run": current_run,
+            },
+        )
     reconciled_item = reconciled["item"]
     reconciled_warning = reconciled["warning"]
     if not isinstance(reconciled_item, dict):
