@@ -88,7 +88,7 @@ def register_turn_commands(
     plan.add_argument(
         "--include-transaction-detail",
         action="store_true",
-        help="Include session binding and transaction receipt planning detail.",
+        help="Include session binding, registered host capabilities, and transaction receipt planning detail.",
     )
     plan.add_argument("--limit", type=int, default=5)
 

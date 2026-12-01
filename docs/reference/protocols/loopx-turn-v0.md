@@ -189,11 +189,16 @@ plan** JSON block retains the complete source contract, session and transaction
 that the same explicit JSON detail view exposes. Read the full source for
 requirements or evidence beyond the summary; neither view authorizes execution.
 The default short Markdown view and recorded v0 rendering remain unchanged.
+Both detail formats include `host.supported_capabilities` when the selected
+Turn host has a registered descriptor. Read current launchability from
+`managed_executor` and the planned session action from `session`.
 
 使用 `loopx turn plan --include-transaction-detail --format markdown` 检查是否应运行、
 有效动作、原因及已选工作的摘要。**Full plan** JSON 块保留同一显式 JSON 详情视图中的
 完整来源合同、session 与 transaction。摘要之外的要求与证据须查看完整来源；两种视图
 均不授予执行权限。默认简短 Markdown 视图与历史 v0 呈现保持原样。
+所选 Turn 宿主有已注册描述符时，两种详情均包含 `host.supported_capabilities`。
+当前能否启动见 `managed_executor`，本轮会话动作见 `session`。
 
 The example uses the repository's TraeX adapter and an integration-supplied
 validator. The two programs separate the executor's completion claim from

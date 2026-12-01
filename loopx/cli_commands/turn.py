@@ -533,6 +533,11 @@ def _handle_turn_command_scoped(
                     boundary.pop("opaque_session_handle_omitted", None)
                 project_turn_plan_inspection(payload, runtime_root)
             else:
+                from ..hosts.capabilities import get_host_capabilities
+
+                descriptor = get_host_capabilities(args.host)
+                if descriptor is not None:
+                    payload["host"]["supported_capabilities"] = list(descriptor.supported_capabilities)
                 # The typed settlement plan is used by validation and
                 # execution, but is not part of the agent-facing CLI contract.
                 transaction = payload.get("transaction")

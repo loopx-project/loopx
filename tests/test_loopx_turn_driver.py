@@ -1915,6 +1915,10 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch)
             assert cli_main([*argv, *context_flags]) == 0
         plan = json.loads(output.getvalue())
         assert plan["effects"]["host_invoked"] is False
+        assert plan["host"]["kind"] == "dsh"
+        assert set(plan["host"]["supported_capabilities"]) == {
+            "local_file_pointer_read", "session_identity_binding",
+        }
         return plan["session"]["action"]
 
     assert session_action() == "start_new"
@@ -2549,6 +2553,8 @@ def test_turn_cli_inspection_cannot_become_execution(
         body, _, _ = read_pinned_cli_body(inspection["detail_ref"]["command"])
         recovered = json.loads(body)
         assert "future_fixture_observation" not in inspection["work_contract"]
+    if not transaction_detail:
+        assert "supported_capabilities" not in inspection["host"]
     assert json.dumps(recovered, sort_keys=True) == json.dumps(
         original_plans[0]["work_contract"], sort_keys=True)
     assert recovered["future_fixture_observation"]["numbers"][-1] == 2**60 + 1
