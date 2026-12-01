@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
+from ..control_plane.effect_runtime import (
+    EffectRuntimeRemoteError,
+    EffectRuntimeStartupError,
+    effect_runtime_request_scope,
+)
 
 
 def register_goal_direction(subparsers: argparse._SubParsersAction[argparse.ArgumentParser], add_format: Callable[..., Any]) -> None:
@@ -21,6 +25,7 @@ def register_goal_direction(subparsers: argparse._SubParsersAction[argparse.Argu
     add_format(parser)
 
 
+@effect_runtime_request_scope()
 def handle_goal_direction(args: argparse.Namespace, *, registry_path: Path,
                           output_format: Callable[..., str], print_payload: Callable[..., Any]) -> int | None:
     if args.command != "goal-direction":

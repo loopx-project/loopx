@@ -18,6 +18,7 @@ from ..control_plane.effect_runtime import (
     EffectRuntimeNodeProbeError,
     EffectRuntimeStartupError,
     MINIMUM_NODE_VERSION_TEXT,
+    effect_runtime_request_scope,
 )
 from ..control_plane.runtime.node_probe import node_probe_remediation
 from ._host_thread import current_host_thread_id
@@ -399,6 +400,7 @@ def _resolve_start_goal_input(
     return goal_text, route, parsed_fine_grained, parsed_new_peer
 
 
+@effect_runtime_request_scope()
 def handle_start_goal_command(
     args: argparse.Namespace,
     print_payload: PrintPayload,

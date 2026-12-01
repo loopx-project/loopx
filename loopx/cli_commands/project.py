@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from ..control_plane.coordination.legacy_writer_fence import LegacyCoordinationWriterFenced
 from ..control_plane.coordination.shadow_management import ShadowManagementError
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
+from ..control_plane.effect_runtime import (
+    EffectRuntimeRemoteError,
+    EffectRuntimeStartupError,
+    effect_runtime_request_scope,
+)
 
 import argparse
 from collections.abc import Callable, Mapping
@@ -139,6 +143,7 @@ def render_project_command_markdown(payload: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+@effect_runtime_request_scope()
 def handle_project_command(
     args: argparse.Namespace,
     *,
