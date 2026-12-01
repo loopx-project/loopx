@@ -19,6 +19,7 @@ from typing import Any
 from .cli_resolution import run_lark_command_with_dispatch_guard
 from .inbox_reply import _default_runner, _json_object, _message
 from .outbound import normalize_lark_outbound_text
+from .post_delivery import attachment_reply
 from .presentation.markdown_post import lark_markdown_readback_attachment_keys, lark_markdown_readback_matches
 from ...capabilities.native_chat.file_discovery import read_reply_image, reply_image_attachment
 from ...chat.attachments import normalize_chat_image_attachments
@@ -235,8 +236,10 @@ def _uploaded_resources(*, root, profile, provider_ref, attachments, cache_dir, 
     return tuple(keys)
 
 
-def verify_result_files(*, profile, message_id, text, attachments, keys, runner=None, private_transport=None):
-    """Read back actual bytes; matching a filename or text tag is insufficient."""
+def verify_result_files(*, project, config_path, profile, attempt, text, attachments, keys, runner=None, private_transport=None):
+    """Read back the recorded post and verify the downloaded file bytes."""
+    text, file_attempt = attachment_reply(project=project, config_path=config_path, attempt=attempt, text=text)
+    message_id = file_attempt["message_ref"]
     with TemporaryDirectory(prefix="loopx-lark-result-readback-") as temporary:
         cwd = Path(temporary).resolve()
         result = _call(["lark-cli", "--profile", profile, "im", "+messages-mget",

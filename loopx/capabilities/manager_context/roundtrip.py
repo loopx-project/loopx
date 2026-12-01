@@ -714,7 +714,8 @@ def _return_provider(plan, source, sender, record_attempt):
         verifier = getattr(sender, "verify", None)
         if not callable(verifier):
             return {"kind": "verify_unavailable"}
-        return {"kind": "verified", "verification": verifier(route, session, turn, plan["text"], attempt)}
+        return {"kind": "verified", "verification": verifier(
+            {**route, "original_publisher": plan.get("original_publisher")}, session, turn, plan["text"], attempt)}
     provider = getattr(sender, "send_with_attempt", None)
     if callable(provider):
         sent = provider(route, session, turn, plan["text"], record_attempt)
@@ -768,6 +769,9 @@ class _ReturnAttemptRecorder:
 
     def __call__(self, attempt):
         self._save("attempt", attempt=dict(attempt))
+
+    def record_lark_attempt(self, attempt, publisher):
+        self._save("attempt", attempt=dict(attempt), original_publisher=dict(publisher))
 
 
 def _deliver_return(host, path, sender, frozen_route):

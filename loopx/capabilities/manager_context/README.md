@@ -960,6 +960,14 @@ reported root and thread IDs must agree with the recorded route. Incomplete
 placement keeps the locator available for another read. A proven conflict leaves
 the result explicitly unverified.
 
+For a single-message Steward return to a Lark group, the sender verifies the
+App before dispatch. The delivery checkpoint records that App and any verified
+bot open ID alongside the original provider locator. Readback checks that the
+active identity and the message author match the recorded evidence. A withdrawn
+message or a confirmed author conflict stays explicitly unverified. If an older
+incomplete receipt lacks the original publisher, LoopX retains its locator for
+reconciliation.
+
 Core-bound private stewards use their existing independently verified App/owner
 binding and original admitted source, without requiring a legacy Goal-channel
 binding. Sending and saved-attempt verification both revalidate the steward
