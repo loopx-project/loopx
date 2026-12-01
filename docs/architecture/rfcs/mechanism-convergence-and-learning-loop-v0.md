@@ -176,6 +176,18 @@ Reshape internal APIs for this target and migrate real callers together rather t
 
 **C9 lease lifecycle requests.** The [Python lifecycle adapter](../../../loopx/control_plane/work_items/task_lease_acquire_adapter.py) sends renew, transfer and release. A promoted Goal continues to select its canonical provider even during provider loss. The [TypeScript lifecycle owner](../../../loopx/control_plane/work_items/task_lease_lifecycle.ts) still replays the original source-backed receipt, releases the exact retained lease and closes a verified historical fence. Those operations preserve the original operation identity and lease generation.
 
+An isolated Goal using the Core 2.4.1 wheel completed File → SQLite → File
+through `task-lease` and `authority-archive`. Transfer, renewal and release
+replayed their original receipts and lease generations on both providers. An
+isolated archive restore passed the history and receipt-index audit. An active
+lease and an incorrect plan digest blocked migration. A stale version or a
+missing selected SQLite store blocked the lease command. Restoring SQLite made
+the original release receipt readable again. A new lease acquired and released
+on SQLite kept its release receipt after returning to File. Historical receipt
+replay, expired lease release and verified fence close passed their existing checks.
+[Tested source](https://github.com/loopx-project/loopx/tree/66ab11110755cc3c5901b6a79025840232d1c956) ·
+[Reviewed provider cutover](../../reference/file-authority-state-log.md#reviewed-filesqlite-cutover)
+
 **Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
 
 ### 5.6 Complete example: budget changes should change the method
