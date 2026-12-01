@@ -1048,6 +1048,101 @@ def test_source_goal_change_after_session_selection_prevents_host_launch(
     assert binding.read_bytes() == original_binding
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "binding_moved", "writeback_failed"])
+def test_epoch_candidate_adopts_only_after_validation_and_preserves_newer_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, outcome: str,
+) -> None:
+    import io
+    from contextlib import redirect_stdout
+
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
+    from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    executable, host_log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture"}
+    _store_codex_cli_session(
+        runtime, lineage=lineage, session_scope="agent", session_id="original-native-session",
+    )
+    binding = _session_files(runtime)[0]
+    previous = binding.read_bytes()
+    source = tmp_path / "history.json"
+    digest = write_decision_capture(source, {
+        "continuation": "Verified prior fixture observation",
+        "history": ["Previous validated historical observation for this isolated fixture."] * 1600,
+    })
+    config = {
+        "enabled": True, "initiator": "turn_driver", "context_epoch": "candidate-fixture",
+        "prefetch_command": [
+            sys.executable, "-m", "loopx.cli", "--format", "json", "quota", "context-read",
+            "--capture-file", str(source), "--capture-sha256", digest, "--select", "/continuation",
+        ],
+        "reclaimed_turns": 1,
+        "source_ref": {"path": str(source), "sha256": digest},
+    }
+    checked = tmp_path / "validator-ran"
+    validator = tmp_path / "validate.py"
+    validator.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        f"binding = Path({str(binding)!r})\n"
+        f"assert binding.read_bytes() == {previous!r}\n"
+        f"Path({str(checked)!r}).touch()\n"
+        f"case = {outcome!r}\n"
+        "if case == 'binding_moved':\n"
+        "    newer = json.loads(binding.read_bytes())\n"
+        "    newer['session_id'] = 'newer-native-session'\n"
+        "    binding.write_text(json.dumps(newer))\n"
+        "sys.exit(9 if case == 'rejected' else 0)\n",
+        encoding="utf-8",
+    )
+    args = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", lineage["goal_id"], "--agent-id", lineage["agent_id"],
+        "--host", "codex-cli", "--project", str(project), "--codex-bin", str(executable),
+        "--codex-sandbox", "read-only", "--no-global-sync", "--iteration-context", "fresh",
+        "--epoch-prefetch-json", json.dumps(config),
+        "--validation-command-json", json.dumps([sys.executable, str(validator)]), "--execute",
+    ]
+    if outcome == "writeback_failed":
+        monkeypatch.setattr(
+            "loopx.cli_commands.turn_run_once.refresh_state_run",
+            lambda *args, **kwargs: {"ok": False, "appended": False, "reason": "fixture writeback refused"},
+        )
+    output = io.StringIO()
+    with redirect_stdout(output):
+        code = cli_main([*args, "--turn-instance-id", "stage-session-candidate"])
+    result = json.loads(output.getvalue())
+    assert checked.exists(), (result.get("reason"), result.get("epoch_prefetch"))
+    assert result["epoch_prefetch"]["operator"] == "EpochReset"
+    current = load_codex_cli_session(runtime, lineage=lineage, session_scope="agent")
+    assert current is not None
+    if outcome in {"rejected", "writeback_failed"}:
+        assert code == 1
+        assert result["validation"]["status"] == ("failed" if outcome == "rejected" else "passed")
+        assert binding.read_bytes() == previous
+        assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
+    else:
+        assert code == 0 and result["status"] == "committed"
+        expected_id = "newer-native-session" if outcome == "binding_moved" else "session-fixture-0001"
+        assert current["session_id"] == expected_id
+        assert result["session_binding_updated"] is (outcome == "accepted")
+        accepted_binding = binding.read_bytes()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            assert cli_main([*args, "--resume-turn-key", result["resume_turn_key"]]) == 0
+        replay = json.loads(output.getvalue())
+        assert replay["replayed"] and not any(replay["effects"].values())
+        assert binding.read_bytes() == accepted_binding
+    assert len(host_log.read_text().splitlines()) == 1
+
+
 def test_codex_source_session_descriptor_persists_exact_goal_ref(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

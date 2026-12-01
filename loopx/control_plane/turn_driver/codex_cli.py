@@ -25,6 +25,7 @@ from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
     _lineage,
+    _read_codex_cli_session_document,
     _store_codex_cli_session,
     _valid_session_id,
     codex_cli_session_binding as codex_cli_session_binding,
@@ -42,6 +43,7 @@ from .executor import (
     HOST_RESULT_TEXT_LIMITS,
     MATERIAL_HOST_RESULT_KINDS,
 )
+from .host_binding import HostResultWithSessionCandidate
 from ..capability_hooks import capability_result_fields
 from .execution_profile import require_supported_reasoning_effort
 from .host_failure import BuiltInHostError
@@ -917,6 +919,50 @@ def _run_codex_exec(
     return observation
 
 
+def _check_native_exit_and_record_session(
+    observed: Mapping[str, Any],
+    failures: CodexFailureObservation,
+    observed_sessions: list[str],
+    *,
+    output_complete: bool,
+    expected_session_id: str | None,
+    session_scope: str,
+    store_session: Callable[[str], None] | None,
+    discard_session: Callable[[], None],
+) -> None:
+    returncode = observed["returncode"]
+    if observed["outcome"] not in {"exited", "timeout"}:
+        raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
+    if (session_scope == "agent" or store_session is None) and (
+        len(observed_sessions) > 1 or (returncode == 0 and not observed_sessions)
+    ):
+        raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
+    if expected_session_id and any(candidate != expected_session_id for candidate in observed_sessions):
+        raise BuiltInHostError("codex_cli_resume_session_identity_changed")
+    resumable = bool(observed_sessions and store_session is not None)
+    if observed["outcome"] == "timeout":
+        if observed_sessions and store_session is not None:
+            store_session(observed_sessions[0])
+        raise BuiltInHostError(
+            "codex_cli_timeout",
+            failure_kind="executor_timeout",
+            recovery_kind="resume_session" if resumable else None,
+        )
+    category = failures.category(complete=output_complete)
+    invalidating = returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES
+    if store_session is not None:
+        if invalidating and session_scope == "todo":
+            discard_session()
+        if observed_sessions and not invalidating:
+            store_session(observed_sessions[0])
+    if returncode != 0:
+        raise BuiltInHostError(
+            f"codex_cli_{category}",
+            failure_kind=_FAILURE_KINDS.get(category, "unknown"),
+            recovery_kind="resume_session" if resumable and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES else None,
+        )
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
@@ -958,8 +1004,19 @@ def run_codex_cli_host(
         raise ValueError("iteration context policy must be fresh or resume")
     fresh_iteration = context_policy.get("mode") == "fresh"
     session_scope = str(context_policy.get("binding_scope") or "todo")
+    prefetch = _mapping(request.get("epoch_prefetch"))
     if fresh_iteration and goal_admission is not None:
         goal_admission.require_current()
+    # A qualified EpochReset can still fail the independent task validator.
+    # Hold the previous binding until the governed Turn accepts the result.
+    defer_binding = fresh_iteration and prefetch.get("operator") == "EpochReset"
+    previous_binding = (
+        _read_codex_cli_session_document(
+            runtime_root, lineage=lineage, session_scope=session_scope,
+        )
+        if defer_binding
+        else None
+    )
     binding = None if fresh_iteration else select_codex_cli_session(
         runtime_root, lineage=lineage, session_scope=session_scope,
         goal_admission=goal_admission,
@@ -1105,47 +1162,36 @@ def run_codex_cli_host(
             )
             events.finish()
             diagnostics.finish()
-        returncode = observed["returncode"]
-        timed_out = observed["outcome"] == "timeout"
-        output_observation_incomplete = not (observed["output_complete"] and events.complete and diagnostics.complete)
-        if observed["outcome"] not in {"exited", "timeout"}:
-            raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
-        if session_scope == "agent" and (
-            len(observed_session) > 1 or (returncode == 0 and not observed_session)
-        ):
-            raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
-        if session_id and any(candidate != session_id for candidate in observed_session):
-            raise BuiltInHostError("codex_cli_resume_session_identity_changed")
-        if timed_out:
-            if observed_session:
-                store_session(observed_session[0])
-            raise BuiltInHostError(
-                "codex_cli_timeout",
-                failure_kind="executor_timeout",
-                recovery_kind=("resume_session" if observed_session else None),
-            )
-        category = failures.category(complete=not output_observation_incomplete)
-        if session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
-            discard_session()
-        if observed_session and (
-            returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
-        ):
-            store_session(observed_session[0])
-        if returncode != 0:
-            raise BuiltInHostError(
-                f"codex_cli_{category}",
-                failure_kind=_FAILURE_KINDS.get(category, "unknown"),
-                recovery_kind=(
-                    "resume_session"
-                    if observed_session
-                    and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
-                    else None
-                ),
-            )
+        output_complete = observed["output_complete"] and events.complete and diagnostics.complete
+        _check_native_exit_and_record_session(
+            observed, failures, observed_session,
+            output_complete=output_complete,
+            expected_session_id=session_id, session_scope=session_scope,
+            store_session=None if defer_binding else store_session,
+            discard_session=discard_session,
+        )
         try:
             result = json.loads(output_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise BuiltInHostError("codex_cli_final_result_missing") from exc
         if not isinstance(result, dict):
             raise BuiltInHostError("codex_cli_final_result_not_object")
-        return normalize_codex_result(request, result)
+        normalized = normalize_codex_result(request, result)
+        if not defer_binding:
+            return normalized
+        if not output_complete or (
+            previous_binding is not None
+            and previous_binding.get("session_id") == observed_session[0]
+        ):
+            raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
+        return HostResultWithSessionCandidate(
+            normalized,
+            {
+                "lineage": lineage,
+                "session_scope": session_scope,
+                "previous_binding": previous_binding,
+                "session_id": observed_session[0],
+                "goal_ref": exact_goal_ref,
+                "session_profile_digest": profile_digest,
+            },
+        )

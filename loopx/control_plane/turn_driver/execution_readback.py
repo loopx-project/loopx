@@ -69,6 +69,8 @@ def execution_payload(
         **({"host_evidence": host_evidence} if host_evidence else {}),
         "validation": journal.get("task_validation"),
         **({"validation_stage": journal["validation_stage"]} if journal.get("validation_stage") else {}),
+        **({"session_binding_updated": journal["session_binding_updated"]}
+           if "session_binding_updated" in journal else {}),
         "receipt": journal.get("receipt"),
         "scheduler": journal.get("scheduler"),
         **subagent.subagent_execution_payload_projection(journal),

@@ -45,6 +45,35 @@ from .execution_profile import (
     managed_execution_profile_line,
     managed_profile_unavailable_reason,
 )
+from .turn_contract_generated import LoopXTurnResultKind
+
+
+class HostResultWithSessionCandidate(dict[str, Any]):
+    """Carry local transport evidence outside the model's result object."""
+
+    def __init__(self, result: dict[str, Any], candidate: dict[str, Any]) -> None:
+        super().__init__(result)
+        self.candidate = candidate
+
+
+def settle_validated_session_candidate(
+    journal: dict[str, Any],
+    result_kind: str,
+    adopt: Callable[[Mapping[str, Any]], bool] | None,
+) -> None:
+    """Record native adoption only after the typed settlement has succeeded."""
+    candidate = journal.get("host_session_candidate")
+    if (
+        adopt is not None
+        and isinstance(candidate, Mapping)
+        and "session_binding_updated" not in journal
+        and journal["task_validation"].get("status") == "passed"
+        and result_kind in (
+            LoopXTurnResultKind.VALIDATED_PROGRESS,
+            LoopXTurnResultKind.VALIDATED_COMPLETION,
+        )
+    ):
+        journal["session_binding_updated"] = adopt(candidate)
 
 # The shipped default is resolved from one fact: whether the operator configured
 # a credential for the managed endpoint. An explicit selection always wins over

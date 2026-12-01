@@ -1164,8 +1164,18 @@ policy independently from the Todo and Goal lifecycle:
   isolates conversations per Todo. These scopes use separate persistence keys;
   existing Todo-scoped bindings are not automatically adopted into agent scope.
 - `fresh` starts a clean session. After a native ID is observed, that session
-  replaces the binding for the selected scope, including on timeout. It implies
-  no new Todo, successor, retry, progress or Goal.
+  normally replaces the binding for the selected scope, including on timeout.
+  It implies no new Todo, successor, retry, progress or Goal.
+
+When an opt-in `EpochReset` supplies the fresh Codex exec context, the observed
+session remains a candidate until independent validation passes and the original
+Turn settles. A failed Turn keeps the previous binding. The final write compares
+that binding with the original snapshot. If a newer binding exists, it wins.
+`session_binding_updated` reports the result of this adoption when attempted.
+
+显式启用的 `EpochReset` 为新的 Codex exec 会话提供上下文时，独立验收通过并完成
+原 Turn 结算后才采用候选会话。失败时保留原绑定。写入时对比原绑定快照，已有更新
+的绑定优先。`session_binding_updated` 回报实际尝试采用的结果。
 
 The Codex exec binding includes the exact Goal lifetime where available and a
 profile digest for agent scope: workspace, Codex home/settings, executable,
