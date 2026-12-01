@@ -26,6 +26,8 @@ process observation has attempt 1. The supervisor owns the durable attempt count
 for its configuration. Keep provider prose, tool output and credentials out of
 the failure record. A matching attempt ID is required to adopt a session or
 qualify a retry. An absent or mismatched ID leaves the original attempt pending.
+When recovery includes a handoff, a successful receipt also echoes the original
+`recovery_handoff_sha256`. Missing or mismatched confirmation holds the original attempt.
 Invalid or truncated output, process timeout, a changed session and unrecognized
 failures also remain unknown.
 

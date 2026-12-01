@@ -1,6 +1,7 @@
 """File/SQLite -> real CLI quota -> external worker, with only Host work faked."""
 from contextlib import contextmanager
 from copy import deepcopy
+from hashlib import sha256
 from http.client import HTTPConnection
 import json
 from pathlib import Path
@@ -201,8 +202,10 @@ def _worker_http_readback(args, *, registry_path=None):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("matching", [True, False], ids=["current-attempt", "foreign-attempt"])
-def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, provider, matching):
+@pytest.mark.parametrize("receipt_case", [
+    "current-attempt", "foreign-attempt", "current-handoff", "missing-handoff", "wrong-handoff",
+])
+def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, provider, receipt_case):
     _, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
     calls = tmp_path / "wake-calls"
     wake = tmp_path / "host.py"
@@ -212,10 +215,15 @@ def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, 
         f"with Path({str(calls)!r}).open('a') as calls:\n"
         "    calls.write('wake\\n')\n"
         "attempt = os.environ['LOOPX_HOST_ATTEMPT_ID']\n"
-        f"if {not matching!r}:\n"
+        f"if {receipt_case == 'foreign-attempt'!r}:\n"
         "    attempt = ('0' if attempt[0] != '0' else '1') + attempt[1:]\n"
-        "print(json.dumps({'ok': True, 'host_attempt_id': attempt, "
-        "'session': {'binding_scope': 'agent', 'session_id': 'replan-session'}}))\n"
+        "result = {'ok': True, 'host_attempt_id': attempt, "
+        "'session': {'binding_scope': 'agent', 'session_id': 'replan-session'}}\n"
+        f"if {receipt_case == 'current-handoff'!r}:\n"
+        "    result['recovery_handoff_sha256'] = os.environ['LOOPX_RECOVERY_HANDOFF_SHA256']\n"
+        f"if {receipt_case == 'wrong-handoff'!r}:\n"
+        "    result['recovery_handoff_sha256'] = '0' * 64\n"
+        "print(json.dumps(result))\n"
     )
     args = _args(
         fake_cli=Path(sys.executable).parent / "loopx", state_file=tmp_path / "worker-state.json",
@@ -223,16 +231,26 @@ def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, 
     )
     args.registry, args.runtime_root = str(tmp_path / "registry.json"), str(runtime)
     args.goal_id, args.agent_id, args.wake_host_failure = GOAL, AGENT, True
+    handoff_requested = receipt_case.endswith("-handoff")
+    if handoff_requested:
+        handoff = tmp_path / "recovery.json"
+        handoff.write_text('{"ok":true,"handoff_text":"Read the retained report."}')
+        Path(args.state_file).write_text(json.dumps({
+            "recovery_handoff": {"path": str(handoff), "sha256": sha256(handoff.read_bytes()).hexdigest()},
+        }))
     before = index.read_bytes()
 
-    expected_rc = 0 if matching else 2
+    confirmed = receipt_case in {"current-attempt", "current-handoff"}
+    expected_rc = 0 if confirmed else 2
     assert worker.run_worker(args) == expected_rc
     state = json.loads(Path(args.state_file).read_text())
     assert len(state["replan_attempts"]) == 1
     original = state["replan_attempts"][0]
     assert original["wake_rc"] == 0
-    assert original["status"] == ("returned" if matching else "unknown")
-    if matching:
+    assert original["status"] == ("returned" if confirmed else "unknown")
+    if handoff_requested:
+        assert state.get("recovery_handoff_delivered", False) is confirmed
+    if confirmed:
         assert "host_attempt" not in state
     else:
         assert state["host_attempt"]["host_failure"]["kind"] == "unknown"
@@ -246,7 +264,7 @@ def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, 
     assert observed["read_status"] == "read"
     assert len(observed["rows"]) == 1
     row = observed["rows"][0]
-    assert row["status"] == ("replan_paused" if matching else "replan_outcome_unknown")
+    assert row["status"] == ("replan_paused" if confirmed else "replan_outcome_unknown")
     assert row["obligation_id"] == original["obligation_id"] and row["agent_id"] == AGENT
     with _worker_http_readback(args) as read:
         assert read() == observed

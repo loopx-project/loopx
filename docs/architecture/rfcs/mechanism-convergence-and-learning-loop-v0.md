@@ -785,8 +785,10 @@ The guarded wake validates the existing Host attempt echo through the same typed
 owner. Session adoption and retry eligibility require the matching attempt ID.
 A receipt with an absent or mismatched ID leaves the original attempt pending.
 The guarded replan uses this same observation for worker state and status
-readback. A zero exit with an unconfirmed receipt keeps the original replan
-outcome unknown. Original settlement still owns acknowledgement and spend.
+readback. A successful receipt also confirms the original digest when a
+recovery handoff is pending. A zero exit with an unconfirmed attempt or handoff
+keeps the original replan outcome unknown and holds the wake across restart.
+Original settlement still owns acknowledgement and spend.
 [Worker and status readback regression](../../../tests/control_plane/test_external_worker_replan_cli.py)
 The [original worker](../../../tests/test_external_scheduler_worker.py),
 [boundary checks](../../../tests/control_plane/test_host_failure_policy_transport.py)

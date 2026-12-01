@@ -647,7 +647,8 @@ def _host_attempt(state: dict[str, Any], scope: str) -> dict[str, Any]:
     return prior
 
 
-def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: float) -> dict[str, Any] | None:
+def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: float, *,
+                 handoff_sha256: str | None = None) -> dict[str, Any] | None:
     """Decode native IO for the typed owner to qualify against the original attempt."""
     from loopx.control_plane.effect_runtime import effect_runtime_result
     from loopx.control_plane.turn_driver.codex_sessions import _valid_session_id
@@ -678,10 +679,14 @@ def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: floa
     receipt_attempt_id = receipt.get("host_attempt_id")
     if not isinstance(receipt_attempt_id, str) or len(receipt_attempt_id) != len(expected_attempt_id):
         receipt_attempt_id = None
+    ok = receipt.get("ok")
+    if ok is True and handoff_sha256 is not None and receipt.get("recovery_handoff_sha256") != handoff_sha256:
+        _log("status=recovery_handoff_unconfirmed next=original_host_recovery")
+        ok = None
     observed = effect_runtime_result("host_failure.observe", {
         "expected_attempt_id": expected_attempt_id, "receipt_attempt_id": receipt_attempt_id,
         "session_id": session_id, "prior_session_id": attempt.get("session_id") or None,
-        "ok": receipt.get("ok") if type(receipt.get("ok")) is bool else None,
+        "ok": ok if type(ok) is bool else None,
         "timed_out": bool(receipt.get("timed_out")), "error_kind": bool(receipt.get("error_kind")),
         "has_host_failure": "host_failure" in receipt, "native_failure": native_failure,
         "transport_ok": result.failure_kind is None, "exit_zero": result.returncode == 0,
@@ -894,6 +899,7 @@ def _run_worker_locked(
                 wake_stderr_tail = ""
                 if args.wake_cmd:
                     environment = None
+                    handoff = None
                     if host_guard:
                         from loopx.control_plane.turn_driver.host_failure import host_failure_retry_available
 
@@ -974,8 +980,9 @@ def _run_worker_locked(
                         # after the same native Host returns a successful receipt.
                         for key in ("LOOPX_RECOVERY_HANDOFF", "LOOPX_RECOVERY_HANDOFF_SHA256"):
                             environment.pop(key, None)
-                        handoff = state.get("recovery_handoff")
-                        if handoff is not None and not state.get("recovery_handoff_delivered"):
+                        if not state.get("recovery_handoff_delivered"):
+                            handoff = state.get("recovery_handoff")
+                        if handoff is not None:
                             environment.update(LOOPX_RECOVERY_HANDOFF=handoff["path"],
                                                LOOPX_RECOVERY_HANDOFF_SHA256=handoff["sha256"])
                     wake_result = _run_wake(
@@ -989,7 +996,10 @@ def _run_worker_locked(
                     expected_stop = (stop_code is not None and wake_failure_kind is None
                                      and wake_rc == stop_code)
                     failure = (
-                        _host_result(wake_result, state["host_attempt"], clock())
+                        _host_result(
+                            wake_result, state["host_attempt"], clock(),
+                            handoff_sha256=handoff["sha256"] if handoff is not None else None,
+                        )
                         if host_guard and not expected_stop else None
                     )
                     wake_failed = wake_failure_kind is not None or wake_rc != 0 or failure is not None
@@ -1014,10 +1024,7 @@ def _run_worker_locked(
                     if host_guard:
                         if failure is None:
                             state.pop("host_attempt", None)
-                            if handoff is not None and not state.get("recovery_handoff_delivered"):
-                                receipt = json.loads(wake_result.stdout)
-                                if receipt.get("recovery_handoff_sha256") != handoff["sha256"]:
-                                    raise ValueError("Native Host did not confirm the recovery handoff input")
+                            if handoff is not None:
                                 state["recovery_handoff_delivered"] = True
                         else:
                             state["host_attempt"] = failure
