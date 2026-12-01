@@ -86,6 +86,11 @@ def register_turn_commands(
         default_execution_mode=resolved_default_execution_mode,
     )
     plan.add_argument(
+        "--project",
+        help="Project root used for a read-only DSH session lookup (default: current directory).",
+    )
+    _add_dsh_sdk_arguments(plan)
+    plan.add_argument(
         "--include-transaction-detail",
         action="store_true",
         help="Include session binding and transaction receipt planning detail.",
@@ -277,58 +282,10 @@ def register_turn_commands(
             "sessions without modifying user configuration."
         ),
     )
-    run_once.add_argument(
-        "--dsh-provider",
-        help=(
-            "Provider for the built-in dsh host; defaults to the managed "
-            "execution profile (LOOPX_TURN_PROVIDER)."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-model",
-        help=(
-            "Model for the built-in dsh host; defaults to the managed "
-            "execution profile (LOOPX_TURN_MODEL)."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-reasoning-effort",
-        help=(
-            "Reasoning effort for the built-in dsh host; defaults to the "
-            "managed execution profile (LOOPX_TURN_REASONING_EFFORT)."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-max-tokens",
-        type=int,
-        help=(
-            "Per-model-request output-token cap; defaults to LoopX's bounded "
-            "managed-host value. This is not a whole-Turn or tool-call budget."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-home",
-        help=(
-            "Explicit DeepSeek Harness home; defaults to DSH_HOME or "
-            "<project>/.local/.dsh-sessions."
-        ),
-    )
-    run_once.add_argument(
-        "--dsh-cordis",
-        help="cordis.yml used by the built-in dsh host runtime.",
-    )
-    run_once.add_argument("--dsh-runtime-bin")
+    _add_dsh_sdk_arguments(run_once)
     run_once.add_argument(
         "--dsh-operation-module",
         help="Opt in to the owned DSH operation transport with this absolute compiled native-operation module. Requires the real SDK, not --dsh-runner; installation grants no execution permission.",
-    )
-    run_once.add_argument(
-        "--dsh-runner",
-        help=(
-            "Explicit runner hook intended for hermetic tests; this is not a "
-            "permission boundary. Path to a Python module exposing "
-            "run_dsh_turn(...) used instead of the DeepSeek Harness SDK."
-        ),
     )
     run_once.add_argument("--timeout-seconds", type=float, default=None,
                           help="Optional execution deadline; by default wait for host completion or cancellation.")
@@ -407,9 +364,9 @@ def _add_turn_decision_arguments(
     parser.add_argument(
         "--turn-instance-id",
         help=(
-            "Caller-stable public-safe identity for one logical Turn. Reusing the "
-            "same id replays idempotently; use a new id for a new Turn with the "
-            "same semantic action."
+            "Caller-stable public-safe identity for one logical Turn. To recover "
+            "its original plan after a lost reply, use run-once --resume-turn-instance-id. "
+            "Use a new id for new work."
         ),
     )
     parser.add_argument(
@@ -444,4 +401,56 @@ def _add_turn_decision_arguments(
         "--available-capability",
         dest="available_capabilities",
         action="append",
+    )
+
+
+def _add_dsh_sdk_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dsh-provider",
+        help=(
+            "Provider for the built-in dsh host; defaults to the managed "
+            "execution profile (LOOPX_TURN_PROVIDER)."
+        ),
+    )
+    parser.add_argument(
+        "--dsh-model",
+        help=(
+            "Model for the built-in dsh host; defaults to the managed "
+            "execution profile (LOOPX_TURN_MODEL)."
+        ),
+    )
+    parser.add_argument(
+        "--dsh-reasoning-effort",
+        help=(
+            "Reasoning effort for the built-in dsh host; defaults to the "
+            "managed execution profile (LOOPX_TURN_REASONING_EFFORT)."
+        ),
+    )
+    parser.add_argument(
+        "--dsh-max-tokens",
+        type=int,
+        help=(
+            "Per-model-request output-token cap; defaults to LoopX's bounded "
+            "managed-host value. This is not a whole-Turn or tool-call budget."
+        ),
+    )
+    parser.add_argument(
+        "--dsh-home",
+        help=(
+            "Explicit DeepSeek Harness home; defaults to DSH_HOME or "
+            "<project>/.local/.dsh-sessions."
+        ),
+    )
+    parser.add_argument(
+        "--dsh-cordis",
+        help="cordis.yml used by the built-in dsh host runtime.",
+    )
+    parser.add_argument("--dsh-runtime-bin")
+    parser.add_argument(
+        "--dsh-runner",
+        help=(
+            "Explicit runner hook intended for hermetic tests; this is not a "
+            "permission boundary. Path to a Python module exposing "
+            "run_dsh_turn(...) used instead of the DeepSeek Harness SDK."
+        ),
     )

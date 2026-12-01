@@ -124,12 +124,17 @@ def build_loopx_turn_transaction_plan(
     host: str,
     execution_mode: str,
     session_action: str,
+    automatic_session_binding: bool = False,
     scheduler_owner: str = "none",
     turn_instance_id: str | None = None,
     goal_ref: Mapping[str, object] | None = None,
     settlement_identity: SettlementIdentity | None = None,
 ) -> dict[str, Any]:
     normalized_instance_id = normalize_turn_instance_id(turn_instance_id)
+    # Automatic lookup may change after the first dispatch. Keep the key
+    # used on the cold Turn so a repeated invocation can replay that journal.
+    if automatic_session_binding and session_action == "resume":
+        session_action = "start_new"
     identity = {
         "lineage": dict(lineage),
         "host": host,

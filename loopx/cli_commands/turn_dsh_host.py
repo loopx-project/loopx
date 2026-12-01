@@ -23,13 +23,13 @@ from ..control_plane.operator_provider import (
 DshHostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 
 
-def build_dsh_host_runner(
+def resolve_dsh_host_config(
     args: argparse.Namespace,
     *,
     workspace: Path,
     environ: Mapping[str, str],
-) -> DshHostRunner:
-    """Bind CLI-owned DSH options to the in-process Turn host adapter."""
+) -> DshHostConfig:
+    """Use the same CLI options for DSH session lookup and dispatch."""
     # The Turn planner and this host launch receive the same already-resolved
     # environment. Forward only the operator provider pair: unrelated service
     # variables are not part of the child host's credential contract.
@@ -38,7 +38,8 @@ def build_dsh_host_runner(
         for name in (*OPERATOR_CREDENTIAL_ENV_VARS, OPERATOR_ENDPOINT_ENV_VAR)
         if environ and environ.get(name)
     }
-    config = DshHostConfig(
+    timeout = getattr(args, "timeout_seconds", None)
+    return DshHostConfig(
         workspace=workspace,
         env=credential,
         **{
@@ -51,12 +52,22 @@ def build_dsh_host_runner(
                 "dsh_home": Path(args.dsh_home) if args.dsh_home else None,
                 "cordis": Path(args.dsh_cordis) if args.dsh_cordis else None,
                 "runtime_bin": args.dsh_runtime_bin,
-                "request_timeout_seconds": None if args.timeout_seconds is None else max(1.0, args.timeout_seconds - 5.0),
+                "request_timeout_seconds": None if timeout is None else max(1.0, timeout - 5.0),
                 "dsh_runner": Path(args.dsh_runner) if args.dsh_runner else None,
             }.items()
             if value is not None
         },
     )
+
+
+def build_dsh_host_runner(
+    args: argparse.Namespace,
+    *,
+    workspace: Path,
+    environ: Mapping[str, str],
+) -> DshHostRunner:
+    """Bind CLI-owned DSH options to the in-process Turn host adapter."""
+    config = resolve_dsh_host_config(args, workspace=workspace, environ=environ)
 
     def run(request: Mapping[str, Any]) -> dict[str, Any]:
         return run_dsh_host(request, config=config)

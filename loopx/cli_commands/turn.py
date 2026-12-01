@@ -431,6 +431,24 @@ def _handle_turn_command_scoped(
                 session_scope = "agent"
             if native_session_binding_resolver is not None:
                 session_binding = native_session_binding_resolver(decision)
+            # Resolve machine authentication once for session lookup, readback
+            # and host launch. Host lookup never creates a session or sends input.
+            operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
+            automatic_dsh_binding = (
+                args.host == "dsh" and not dsh_operation_module and not resume_requested
+                and native_session_binding_resolver is None
+            )
+            if (
+                automatic_dsh_binding and args.iteration_context == "resume"
+                and not getattr(args, "dsh_runner", None)
+                and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value
+            ):
+                from .turn_dsh_host import resolve_dsh_host_config
+
+                config = resolve_dsh_host_config(
+                    args, workspace=Path(args.project or Path.cwd()), environ=operator_environ,
+                )
+                session_binding = config.read_session_binding(decision, goal_ref or {})
             if (
                 args.turn_command == "run-once"
                 and (args.host == "codex-cli" or dsh_operation_module)
@@ -452,6 +470,7 @@ def _handle_turn_command_scoped(
                 execution_mode=args.execution_mode,
                 scheduler_owner=args.scheduler_owner,
                 session_binding=session_binding,
+                automatic_session_binding=automatic_dsh_binding,
                 turn_instance_id=args.turn_instance_id,
                 iteration_context_policy=args.iteration_context,
                 session_scope=session_scope,
@@ -464,8 +483,6 @@ def _handle_turn_command_scoped(
                 # Private operation metadata stays outside model input. A resumed
                 # Turn keeps this locator and its original captured request.
                 payload["delegation_operation_locator"] = json.loads(args.delegation_context_json)
-            # Resolve machine authentication once for the readback and host launch.
-            operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
             payload["managed_executor"] = managed_executor_cli_binding(args, environ=operator_environ)
             if (
                 args.turn_command == "run-once"

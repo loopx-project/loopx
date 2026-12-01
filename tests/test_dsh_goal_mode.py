@@ -5,7 +5,6 @@ import json
 import subprocess
 import sys
 from hashlib import sha256
-from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1626,7 +1625,9 @@ def test_dsh_sdk_overrides_follow_each_verified_turn(
     assert pinned["LOOPX_TURN_KEY"] == "stale-turn"
 
 
-@pytest.mark.parametrize("scenario", ["restore", "first", "bound_missing", "other_id", "outside", "occupied"])
+@pytest.mark.parametrize("scenario", [
+    "restore", "first", "bound_missing", "binding_removed", "other_id", "outside", "occupied", "fresh",
+])
 def test_qualified_dsh_resume_dispatches_once_in_the_bound_workspace(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str,
 ) -> None:
@@ -1635,7 +1636,6 @@ def test_qualified_dsh_resume_dispatches_once_in_the_bound_workspace(
             super().__init__(message)
             self.code, self.message, self.data = code, message, None
 
-    monkeypatch.setattr(metadata, "version", lambda _name: "0.2.2rc2")
     monkeypatch.setitem(sys.modules, "deepseek_harness.errors", SimpleNamespace(JsonRpcError=FixtureRpcError))
     calls: list[tuple[str, str]] = []
     workspace = tmp_path / "project"
@@ -1661,30 +1661,57 @@ def test_qualified_dsh_resume_dispatches_once_in_the_bound_workspace(
             run=run,
         )
 
-    def dispatch(action: str, *, endpoint: str = "http://127.0.0.1:4000") -> object:
-        return turn_host_adapter._run_sdk_resume(
-            SimpleNamespace(run=cold, resume_session=resume), prompt="Continue the authorized work",
-            session_id="test-lineage", session={"action": action},
-            config={"cwd": str(workspace), "dsh_home": str(tmp_path / "sdk"),
-                    "provider": "deepseek-official", "model": "mock",
-                    "env": {"DEEPSEEK_BASE_URL": endpoint}},
+    def binding_for(endpoint: str = "http://127.0.0.1:4000"):
+        return turn_host_adapter._sdk_session_binding(
+            {"cwd": str(workspace), "dsh_home": str(tmp_path / "sdk"),
+             "provider": "deepseek-official", "model": "mock",
+             "env": {"DEEPSEEK_BASE_URL": endpoint}},
+            "test-lineage",
+        )
+
+    original = binding_for()
+    if scenario in {"bound_missing", "fresh"}:
+        original.store(original.initial_id, create_only=True)
+
+    def dispatch(action: str, *, endpoint: str = "http://127.0.0.1:4000", mode: str = "resume") -> object:
+        def start(prompt: str, *, session_id: str) -> object:
+            value = cold(prompt, session_id=session_id)
+            return SimpleNamespace(session_id=session_id) if mode == "fresh" else value
+
+        return turn_host_adapter._run_bound_sdk_session(
+            SimpleNamespace(run=start, resume_session=resume),
+            "Continue the authorized work", "test-iteration",
+            {"action": action, "context_policy": {"mode": mode}}, binding_for(endpoint),
         )
 
     if scenario == "restore":
         assert dispatch("start_new") == "continued"
         assert [op for op, _id in calls] == ["restore", "continued"]
         assert calls[0][1] == calls[1][1]
+        assert original.read() == calls[0][1]
         assert dispatch("start_new", endpoint="http://127.0.0.1:4001") == "continued"
         assert calls[2][1] != calls[0][1]
     elif scenario == "first":
         assert dispatch("start_new") == "new"
         assert [op for op, _id in calls] == ["restore", "cold"]
         assert calls[0][1] == calls[1][1]
+        assert original.read() == calls[0][1]
+    elif scenario == "fresh":
+        result = dispatch("start_new", mode="fresh")
+        assert result.session_id != original.initial_id
+        assert original.read() == result.session_id
+        assert dispatch("resume") == "continued"
+        assert calls == [(operation, result.session_id) for operation in ("cold", "restore", "continued")]
+    elif scenario in {"bound_missing", "binding_removed"}:
+        with pytest.raises(BuiltInHostError, match="--iteration-context fresh") as failure:
+            # Generic stdio may not know there is a binding when it plans.
+            dispatch("start_new" if scenario == "bound_missing" else "resume")
+        assert failure.value.failure_kind == "session_missing"
+        assert calls == ([("restore", original.initial_id)] if scenario == "bound_missing" else [])
     else:
         error = turn_host_adapter.DshHostResultError if scenario in {"outside", "other_id"} else FixtureRpcError
-        action = "resume" if scenario == "bound_missing" else "start_new"
         with pytest.raises(error):
-            dispatch(action)
+            dispatch("start_new")
         assert [op for op, _id in calls] == ["restore"]
 
 

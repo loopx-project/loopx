@@ -1033,6 +1033,24 @@ def test_turn_plan_resumes_only_a_matching_session_binding() -> None:
     assert payload["boundary"]["opaque_session_handle_omitted"] is True
 
 
+def test_automatic_session_lookup_preserves_the_original_turn_transaction() -> None:
+    options = dict(
+        host="dsh", execution_mode="isolated-headless",
+        turn_instance_id="original-ordinary-turn", automatic_session_binding=True,
+    )
+    cold = build_loopx_turn_plan(_envelope(), **options)
+    warm = build_loopx_turn_plan(_envelope(), **options, session_binding={
+        "schema_version": LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION,
+        "goal_id": "fixture-goal",
+        "agent_id": "codex-fixture",
+        "todo_id": "todo_fixture0001",
+    })
+
+    assert cold["session"]["action"] == "start_new"
+    assert warm["session"]["action"] == "resume"
+    assert cold["transaction"] == warm["transaction"]
+
+
 @pytest.mark.parametrize("field", ["goal_id", "agent_id", "todo_id"])
 def test_agent_session_scope_preserves_current_turn_identity(field) -> None:
     binding = {
@@ -3122,6 +3140,8 @@ def run_dsh_turn(**kwargs):
         assert exit_code == 0, json.dumps(payload, indent=2)
         assert payload["result_kind"] == "iteration_failed"
         assert payload["status"] == "stopped"
+        assert payload["classification"] == "fixture_iteration_failed"
+        assert payload["next_action"] == "Await a new controller-authorized iteration."
         assert payload["effects"]["state_written"] is False
         assert payload["effects"]["quota_spent"] is False
         return payload

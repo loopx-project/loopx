@@ -9,6 +9,7 @@ from .host_binding import managed_executor_payload_entry, managed_executor_remed
 from .host_failure import project_host_failure
 from .lane_fence import turn_lane_in_flight_projection
 from .transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+from .turn_contract_generated import LoopXTurnResultKind
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -41,6 +42,14 @@ def execution_payload(
         if isinstance(host_result.get(field), list)
         and host_result[field]
     }
+    # A validated failed iteration can carry useful recovery guidance even
+    # when its generic transport cannot emit a built-in Host failure record.
+    failed_iteration_guidance = {
+        field: host_result[field]
+        for field in ("classification", "next_action")
+        if isinstance(host_result.get(field), str) and host_result[field]
+    } if (journal.get("status") == "stopped"
+          and host_result.get("result_kind") == LoopXTurnResultKind.ITERATION_FAILED.value) else {}
     return {
         "ok": journal.get("status")
         in {
@@ -66,6 +75,7 @@ def execution_payload(
             "would_invoke_host": plan["route"]["would_invoke_host"],
         }} if not execute else {}),
         "result_kind": journal.get("result_kind"),
+        **failed_iteration_guidance,
         **({"host_evidence": host_evidence} if host_evidence else {}),
         "validation": journal.get("task_validation"),
         **({"validation_stage": journal["validation_stage"]} if journal.get("validation_stage") else {}),

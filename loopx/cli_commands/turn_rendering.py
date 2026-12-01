@@ -251,9 +251,10 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
                     "Retry policy is a scheduling hint. Recovery must still be admitted against the original Turn journal."]
                    if retry else []),
                  *([f"- failure_reason: {payload.get('reason')}"]
-                   if host_failure.get("kind") == "output_budget_exhausted" else [])]
+                   if host_failure.get("kind") in {"output_budget_exhausted", "session_missing"} else [])]
                 if host_failure else []
             ),
+            *([f"- next action: {payload['next_action']}"] if payload.get("next_action") else []),
             f"- validation: {validation.get('status')}",
             f"- recovery_kind: {validation.get('recovery_kind')}",
             f"- next_phase: {receipt.get('next_phase')}",

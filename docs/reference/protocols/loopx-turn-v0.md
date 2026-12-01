@@ -1193,6 +1193,23 @@ sessions retain their existing Todo-bound approval/handoff contract; this CLI
 option applies to exec conversations. Other hosts retain their adapter's
 Todo-based session contract.
 
+For the ordinary DSH adapter with the supported SDK and bundled runtime,
+`turn plan --host dsh --include-transaction-detail` reads the same local
+session binding as `turn run-once`. Pass the same project and DSH profile
+options to both commands. The binding identifies the most recent native
+session for that Goal lifetime, Agent, Todo, workspace and DSH profile.
+Changing the workspace, store or execution profile selects separate history.
+Planning reads the binding without launching DSH. Execution checks the
+recorded session before sending model input. A missing transcript stops the
+Turn before model input and progress settlement. Restore the history or start
+a new authorized Turn with `--iteration-context fresh`. The DSH stdio adapter checks the
+same binding at dispatch, since a generic plan cannot inspect its private
+provider configuration. It reports a typed `iteration_failed` result with
+the recovery action in the execution readback. A fresh Turn that returns its
+exact native session becomes the binding for subsequent resume attempts.
+The binding is local lookup metadata. The original Turn remains the authority
+for work, and model-context retention requires separate evidence.
+
 For a managed `turn run-once --host codex-cli --codex-operation-tools`
 invocation, set `LOOPX_CODEX_OPERATION_WORKER_USER` and
 `LOOPX_CODEX_OPERATION_WORKER_HOME` to opt into Linux process isolation. The
@@ -1211,10 +1228,11 @@ Turn journal keeps its original effect identity and recovery rules. This
 profile protects local LoopX writeback. Additional business write endpoints
 need their own credentials and authorization checks.
 
-Use a new `turn_instance_id` for each new iteration. Reuse the same id only for
-an explicit replay or failed-Turn recovery. The context policy controls Host
-memory, while the TurnEnvelope and durable LoopX frontier remain the sole
-authority for work selection and continuation.
+Use a new `turn_instance_id` for each new iteration. Recover the original
+transaction with `--resume-turn-key` or `--resume-turn-instance-id`. Both use
+the saved plan even when the current work frontier has moved. The context
+policy controls Host memory, while the TurnEnvelope and durable LoopX frontier
+own work selection and continuation.
 
 `run-once --resume-turn-key` loads that original plan before fresh selection or
 Turn-start context, inbox synchronization and recall. It does not mint a new
