@@ -1591,4 +1591,100 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
       }
     }
   })
+
+  it('short-circuits known fact-overflow KeepRaw and invalid receipts before launching obsRunner (including serial retries) while allowing exact 512-char limit', async () => {
+    // 1. 512-char fact runs obsRunner once and folds cleanly.
+    const cwdOk = await mkdtemp(join(tmpdir(), 'dsh-fold-512-'))
+    const harnessOk = await createRealSessionHarness(cwdOk)
+    try {
+      const prefixSeqs = appendPrefixQ(harnessOk.session)
+      const obsRunner = vi.fn<TodoUnitObsRunner>(async () => ({
+        exitCode: 0,
+        output: 'NEXT_512_OK',
+      }))
+      const driver = new LoopXContinuationDriver({
+        isLiveAgent: () => true,
+        todoUnitFold: { enabled: true, minNetSavingsTokens: 64 },
+        runObsCommand: obsRunner,
+      })
+      driver.anchorTodoUnit(harnessOk.agent, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-512',
+        contextEpoch: 'epoch-512',
+        anchorStepIndex: 2,
+      })
+      appendTodoExploratorySuffix(harnessOk.session, '512-ok', 2)
+      const outcome512 = await driver.onTodoUnitSettled(harnessOk.agent, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-512',
+        contextEpoch: 'epoch-512',
+        nowStepIndex: 6,
+        completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-512', failureFacts: [] },
+        failureFacts: ['f'.repeat(512)],
+        openObligations: [],
+        obsNextCmd: { command: ['git', 'status', '--short'] },
+      })
+      expect(outcome512.operator).toBe('FoldToReceipt')
+      expect(obsRunner).toHaveBeenCalledTimes(1)
+      expect(harnessOk.session.surface.nodes.length).toBe(prefixSeqs.length + 1)
+    } finally {
+      await harnessOk.dispose()
+      await rm(cwdOk, { recursive: true, force: true })
+    }
+
+    // 2. 513-char overflow and invalid receipt short-circuit before running obsRunner (0 calls on first attempt + serial retry).
+    const cwdOver = await mkdtemp(join(tmpdir(), 'dsh-fold-513-'))
+    const harnessOver = await createRealSessionHarness(cwdOver)
+    try {
+      appendPrefixQ(harnessOver.session)
+      const suffixSeqs = appendTodoExploratorySuffix(harnessOver.session, '513-overflow', 2)
+      const beforeNodes = [...harnessOver.session.surface.nodes]
+      const beforeMessages = harnessOver.session.deriveMessages()
+      const runnerSpy = vi.fn<FileRunner>(async () => ({ exitCode: 0, stdout: 'should-not-run', stderr: '' }))
+      const driver = new LoopXContinuationDriver({
+        isLiveAgent: () => true,
+        runner: runnerSpy,
+        todoUnitFold: { enabled: true, minNetSavingsTokens: 64 },
+      })
+      driver.anchorTodoUnit(harnessOver.agent, {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-513',
+        contextEpoch: 'epoch-513',
+        anchorStepIndex: 2,
+        anchorSurfaceSeq: suffixSeqs[0],
+      })
+
+      const overflowReq = {
+        todoId: VALID_RECEIPT.todoId,
+        turnInstanceId: 'turn-513',
+        contextEpoch: 'epoch-513',
+        nowStepIndex: 6,
+        completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-513', failureFacts: [] },
+        failureFacts: ['x'.repeat(513)],
+        openObligations: [],
+        obsNextCmd: { command: ['git', 'status', '--short'] as const },
+      }
+      const first = await driver.onTodoUnitSettled(harnessOver.agent, overflowReq)
+      const retry = await driver.onTodoUnitSettled(harnessOver.agent, overflowReq)
+
+      expect(runnerSpy).not.toHaveBeenCalled()
+      expect(first.operator).toBe('KeepRaw')
+      expect(first.fallbackReason).toBe('failure_facts_budget_exceeded')
+      expect(retry).toEqual(first)
+      expect(harnessOver.session.surface.nodes).toEqual(beforeNodes)
+      expect(harnessOver.session.deriveMessages()).toEqual(beforeMessages)
+
+      // Existing invalid-receipt precedence remains ahead of fact-overflow check and runs 0 probes.
+      const invalidPrecedence = await driver.onTodoUnitSettled(harnessOver.agent, {
+        ...overflowReq,
+        completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-bad', sha256: 'not-hex', failureFacts: [] },
+      })
+      expect(runnerSpy).not.toHaveBeenCalled()
+      expect(invalidPrecedence.operator).toBe('KeepRaw')
+      expect(invalidPrecedence.fallbackReason).toBe('invalid_completion_sha256')
+    } finally {
+      await harnessOver.dispose()
+      await rm(cwdOver, { recursive: true, force: true })
+    }
+  })
 })

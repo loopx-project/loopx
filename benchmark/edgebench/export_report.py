@@ -44,6 +44,10 @@ def _validate_turn_validator(runner, profile):
 
 def _validate_semantic_unit_fold(runner, profile):
     key = "semantic_unit_fold_sha256"
+    if runner.get("worker") != "turn-resume":
+        if key in runner or key in profile:
+            raise ValueError("Unexpected semantic_unit_fold_sha256 on non-turn-resume worker")
+        return
     runner_digest = runner.get(key)
     profile_digest = profile.get(key)
     if runner_digest is None and profile_digest is None:

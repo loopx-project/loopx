@@ -34,7 +34,7 @@ import {
   createDefaultDshObsRunner,
   decodeQuotaSettlementReadback,
   extractTodoIdFromQuotaAndHeartbeat,
-  hasValidDshToolCallPairing,
+  preflightTodoUnitFoldForObs,
   recordDshTodoUnitAnchor,
   validateTodoUnitObsForExecution,
 } from './todo-unit-fold.ts'
@@ -1095,28 +1095,23 @@ export class LoopXContinuationDriver {
       && request.quiescentBoundary !== false
     const sessionCwd = agent.session.header.cwd
     let storedAnchor = retained.todoUnitAnchors?.get(request.todoId)
-    const activeAnchor = request.anchor ?? storedAnchor
     let effectiveRequest: TodoUnitFoldRequest = {
       ...request,
       quiescentBoundary: quiescent,
     }
     let foldSession = agent.session
+    const preflight = preflightTodoUnitFoldForObs(agent.session, policy, effectiveRequest, storedAnchor)
+    if (!preflight.ok) {
+      return preflight.outcome
+    }
     if (
-      quiescent
-      && typeof sessionCwd === 'string'
+      typeof sessionCwd === 'string'
       && sessionCwd.length > 0
-      && activeAnchor !== undefined
-      && activeAnchor.todoId === request.todoId
-      && activeAnchor.turnInstanceId === request.turnInstanceId
-      && activeAnchor.contextEpoch === request.contextEpoch
-      && request.completionReceipt?.exitCode === 0
-      && request.completionReceipt.todoId.trim() === request.todoId
-      && hasValidDshToolCallPairing(agent.session, activeAnchor.prefixNodeCount)
       && this.runObsCommand !== undefined
     ) {
       const safeArgv = validateTodoUnitObsForExecution(request.obsNextCmd)
       if (safeArgv !== null && request.obsNextCmd !== undefined) {
-        const prefetchPin = captureTodoUnitPrefetchPin(agent, state, retained, request.todoId, activeAnchor)
+        const prefetchPin = captureTodoUnitPrefetchPin(agent, state, retained, request.todoId, preflight.anchor)
         const obsRes = await this.runObsCommand(safeArgv, sessionCwd)
         const interferenceReason = detectTodoUnitPrefetchInterference(
           this.disposed,

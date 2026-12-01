@@ -768,9 +768,14 @@ def test_report_validates_and_preserves_semantic_unit_fold_digest(
 ):
     runs, selection, output, _ = trial
     task = runs / "run" / "case"
-    for name, fold_digest in (("runtime-receipt", receipt_digest), ("worker-profile", profile_digest)):
+    for name, role_key, fold_digest in (
+        ("runtime-receipt", "worker", receipt_digest),
+        ("worker-profile", "profile", profile_digest),
+    ):
         path = task / (name + ".json")
         record = json.loads(path.read_text())
+        record[role_key] = "turn-resume"
+        record["validation_argv_sha256"] = "a" * 64
         if fold_digest is not None:
             record["semantic_unit_fold_sha256"] = fold_digest
         write(path, record)
@@ -797,3 +802,41 @@ def test_report_validates_and_preserves_semantic_unit_fold_digest(
         reseal(output, "settings/run.json")
         with pytest.raises(ValueError, match="Semantic unit fold digest"):
             verify(output)
+
+
+def test_report_rejects_semantic_unit_fold_digest_on_non_turn_worker(trial):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+
+    # Historical/unconfigured single worker without semantic_unit_fold_sha256 succeeds.
+    export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    assert "semantic_unit_fold_sha256" not in json.loads((output / "settings/run.json").read_text())["runner"]
+
+    # Tampering settings/run.json to inject matching fold digests onto single + resealing fails --verify.
+    settings_path = output / "settings/run.json"
+    tampered = json.loads(settings_path.read_text())
+    tampered["runner"]["semantic_unit_fold_sha256"] = "d" * 64
+    tampered["worker_profile"]["semantic_unit_fold_sha256"] = "d" * 64
+    write(settings_path, tampered)
+    reseal(output, "settings/run.json")
+    with pytest.raises(ValueError, match="non-turn-resume"):
+        verify(output)
+    cli_verify = subprocess.run(
+        [sys.executable, "-m", "benchmark.edgebench.export_report", "--verify", str(output)],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_verify.returncode != 0
+    assert "non-turn-resume" in cli_verify.stderr
+
+    # Exporting a single worker with matching fold digests on receipt & profile also rejects upfront.
+    for name in ("runtime-receipt", "worker-profile"):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        record["semantic_unit_fold_sha256"] = "d" * 64
+        write(path, record)
+    bad_output = output.parent / "out-single-with-fold"
+    with pytest.raises(ValueError, match="non-turn-resume"):
+        export(runs, selection, bad_output, observed_at="2026-12-01T00:00:00+00:00")
+    assert not bad_output.exists()
