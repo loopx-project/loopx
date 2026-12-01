@@ -298,6 +298,13 @@ export class LarkChannel {
     if (!record || record.disposition.outcome === 'filtered') throw new HttpError(404, 'signal not found');
     return record;
   }
+  /** Owner readback checks only the original evidence; it never offers a signal to a receiver. */
+  reconcileSignal(key: string): SignalRecord {
+    const record = this.signal(key);
+    if (record.disposition.outcome === 'unconfirmed') this.recoverRouterDelivery(record);
+    return this.signal(key);
+  }
+
   private meetingReference(record: SignalRecord): MeetingReference | null {
     const reference = object(record.payload).meeting as MeetingReference | undefined;
     if (!reference || !['ended', 'note-generated', 'minutes-generated'].includes(reference.event)) return null;
@@ -522,7 +529,7 @@ export class LarkChannel {
         const record = this.store.getSignal(item.key)!;
         if (item.lines.length) {
           if (!this.recoverRouterDelivery(record, true))
-            this.store.updateSignalDisposition(item.key, { ...record.disposition, outcome: 'unconfirmed', reason: 'router-receipt-missing', pending: false });
+            this.saveRouterDisposition(record, { ...record.disposition, outcome: 'unconfirmed', reason: 'router-receipt-missing', pending: false });
         } else this.store.updateSignalDisposition(item.key, { ...record.disposition, pending: false });
       }
       return accepted;
@@ -546,6 +553,11 @@ export class LarkChannel {
     }
   }
 
+  private saveRouterDisposition(record: SignalRecord, disposition: SignalDisposition): void {
+    this.store.updateSignalDisposition(record.key, disposition, this.now().toISOString());
+    if ((record.disposition.outcome === 'unconfirmed') !== (disposition.outcome === 'unconfirmed')) this.personal.manager.broadcastTodo();
+  }
+
   /** A queued receipt is recoverable from the archive until the receiving turn actually starts. */
   private recoverRouterDelivery(record: SignalRecord, justRouted = false): boolean {
     let receipt = this.store.routerSignals.read(record.key);
@@ -553,7 +565,7 @@ export class LarkChannel {
     const intake = this.store.routerSignals.intake(record.key);
     const signal = record.payload as LarkSignal;
     if ((!receipt || receipt.state === 'queued') && intake && !this.routerSourceIsCurrent(record, intake.scope)) {
-      this.store.updateSignalDisposition(record.key, { ...prior, outcome: 'unconfirmed', reason: 'router-scope-changed', pending: false });
+      this.saveRouterDisposition(record, { ...prior, outcome: 'unconfirmed', reason: 'router-scope-changed', pending: false });
       return true;
     }
     let disposition: SignalDisposition;
@@ -567,7 +579,7 @@ export class LarkChannel {
       if (!receipt) {
         const directory = this.personal.directory();
         if (intake && !intake.turnId && !ids.length && directory && !routerAttemptExists(directory, record.key)) return false;
-        this.store.updateSignalDisposition(record.key, { ...prior, outcome: 'unconfirmed', threadId: router ?? undefined,
+        this.saveRouterDisposition(record, { ...prior, outcome: 'unconfirmed', threadId: router ?? undefined,
           reason: ids.length ? 'original-proposal-found' : 'router-receipt-missing', matterIds: ids, pending: false });
         return true;
       }
@@ -597,7 +609,7 @@ export class LarkChannel {
       disposition = { ...prior, outcome: delivered ? 'delivered' : 'router', reason: undefined,
         ...(delivered ? {} : { threadId: receipt.threadId }), pending: false };
     }
-    this.store.updateSignalDisposition(record.key, disposition, this.now().toISOString());
+    this.saveRouterDisposition(record, disposition);
     return true;
   }
 
@@ -719,7 +731,7 @@ export class LarkChannel {
           const record = this.store.getSignal(key);
           if (record && !record.disposition.pending && record.disposition.outcome !== 'unconfirmed') continue;
           if (seen.has(key) && !record) {
-            this.store.insertSignal(key, signal, { outcome: 'unconfirmed', reason: 'legacy-seen' }, at.toISOString());
+            if (this.store.insertSignal(key, signal, { outcome: 'unconfirmed', reason: 'legacy-seen' }, at.toISOString())) this.personal.manager.broadcastTodo();
             continue;
           }
           if (!unique.has(key) || filterReason(unique.get(key)!, settings, this.identity, false)) unique.set(key, signal);

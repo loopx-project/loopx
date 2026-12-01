@@ -501,6 +501,7 @@ export class Store {
         disposition TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS signals_at ON signals(at);
+      CREATE INDEX IF NOT EXISTS signals_unconfirmed_at_key ON signals(at, key) WHERE json_extract(disposition, '$.outcome') = 'unconfirmed';
       CREATE INDEX IF NOT EXISTS signals_meeting ON signals(json_extract(payload, '$.meeting.meetingId'));
       CREATE TABLE IF NOT EXISTS signal_materials (
         signal_key TEXT PRIMARY KEY REFERENCES signals(key) ON DELETE CASCADE,
@@ -1335,14 +1336,21 @@ export class Store {
       .run(JSON.stringify({ ...disposition, ...(matterIds.length ? { matterIds } : {}) }), at, key);
   }
 
-  listSignals(options: { matterId?: string; pending?: boolean; unconfirmed?: boolean; limit?: number; materialScope?: string } = {}): SignalRecord[] {
+  unconfirmedSignalCount(): number {
+    const row = this.db.prepare("SELECT count(*) AS count FROM signals WHERE json_extract(disposition, '$.outcome') = 'unconfirmed'").get();
+    return Number(row!.count);
+  }
+
+  listSignals(options: { matterId?: string; pending?: boolean; unconfirmed?: boolean; after?: { at: string; key: string }; limit?: number; materialScope?: string } = {}): SignalRecord[] {
+    const after = options.unconfirmed ? options.after : undefined;
     return (this.db.prepare(`SELECT s.*, m.material FROM signals s LEFT JOIN signal_materials m
       ON m.signal_key = s.key AND m.scope = ? WHERE
       (? IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = ?))
       AND (? = 0 OR json_extract(s.disposition, '$.pending') = 1)
-      AND (? = 0 OR json_extract(s.disposition, '$.outcome') = 'unconfirmed')
+      ${options.unconfirmed ? "AND json_extract(s.disposition, '$.outcome') = 'unconfirmed'" : ''}
+      ${after ? 'AND (s.at, s.key) > (?, ?)' : ''}
       ORDER BY s.at ${options.unconfirmed ? 'ASC' : 'DESC'}, s.key LIMIT ?`).all(options.materialScope ?? null, options.matterId ?? null, options.matterId ?? null,
-        options.pending ? 1 : 0, options.unconfirmed ? 1 : 0, Math.max(1, Math.min(options.limit ?? 100, 1000))) as SignalRow[]).map(toSignal);
+        options.pending ? 1 : 0, ...(after ? [after.at, after.key] : []), Math.max(1, Math.min(options.limit ?? 100, 1000))) as SignalRow[]).map(toSignal);
   }
 
   /** Explicit meeting identity, not a title, document token, meeting number or delivery ID. */

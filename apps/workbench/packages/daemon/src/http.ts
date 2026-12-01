@@ -423,13 +423,31 @@ export function createHttpServer(deps: HttpDeps): Server {
       const matterId = url.searchParams.get('matterId') ?? undefined;
       const outcome = url.searchParams.get('outcome');
       if (outcome !== null && outcome !== 'unconfirmed') throw new HttpError(400, 'unsupported signal outcome filter');
-      const rows = manager.personal.store.listSignals({ matterId, unconfirmed: outcome === 'unconfirmed', limit: 50, materialScope: manager.lark.materialScope() });
-      return sendJson(res, 200, { signals: rows.map(({ payload, disposition, ...rest }) => {
+      const review = outcome === 'unconfirmed';
+      if (url.searchParams.get('view') === 'count') {
+        if (!review || matterId) throw new HttpError(400, 'the review count is global');
+        return sendJson(res, 200, { count: manager.personal.store.unconfirmedSignalCount() });
+      }
+      const at = url.searchParams.get('afterAt'), key = url.searchParams.get('afterKey');
+      if ((at !== null || key !== null) && (!review || !at || at.length > 64 || !Number.isFinite(Date.parse(at)) || !key || key.length > 240)) {
+        throw new HttpError(400, 'invalid signal review cursor');
+      }
+      const rows = manager.personal.store.listSignals({ matterId, unconfirmed: review, after: at && key ? { at, key } : undefined,
+        limit: review ? 51 : 50, materialScope: manager.lark.materialScope() });
+      const last = rows[49];
+      const nextCursor = rows.length > 50 ? { at: last.at, key: last.key } : null;
+      return sendJson(res, 200, { ...(review ? { nextCursor } : {}), signals: rows.slice(0, 50).map(({ payload, disposition, ...rest }) => {
         const signal = payload as { summary?: unknown; source?: unknown; meeting?: unknown };
         return { ...rest, ...(disposition.outcome === 'unconfirmed' ? {
           review: { owner: 'me', route: 'personal-router', since: rest.at, ageMs: Math.max(0, Date.now() - Date.parse(rest.at)) },
         } : {}), summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
       }) });
+    }
+    if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'reconcile' && parts.length === 5 && method === 'POST') {
+      let key: string;
+      try { key = decodeURIComponent(parts[3]); } catch { throw new HttpError(400, 'invalid signal key'); }
+      const record = manager.lark.reconcileSignal(key);
+      return sendJson(res, 200, { key: record.key, disposition: record.disposition });
     }
     if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'material' && parts.length === 5 && method === 'GET') {
       let key: string;
