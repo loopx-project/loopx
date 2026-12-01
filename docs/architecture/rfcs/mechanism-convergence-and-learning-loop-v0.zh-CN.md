@@ -463,6 +463,33 @@ M1 报告在源码 `affb2967c1` 上用 Ark 的 `deepseek-v4-1-flash-260910` 跑�
 中断恢复、一次结算和完整成本。
 [M1 题面与评分器](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179)。
 
+### C1 DSH 跨进程会话续接
+
+SQLite 演练用两个独立的 `loopx turn run-once --host dsh` 进程执行同一个普通 Todo。
+首轮结算后通过权威 Todo 写入修改产物必填值。使用已发布的 SDK 和 runtime `0.1.5rc1`，
+第二轮 `resume` 沿用原生会话 ID，运行时以会话已存在拒绝启动，新增模型请求和扣额均为零。
+`fresh` 对照使用两个独立会话，两轮各结算一次。
+[LoopX 源码](https://github.com/loopx-project/loopx/tree/2d47ab9efad0654dc37dbb4994663bb08637b3df)。
+
+仅换用 `0.2.2rc2`，现行适配器仍失败。演练在发出第二轮 prompt 前调用 SDK 的公开
+`resume_session`，固定响应的本地模型端收到首轮回复和新约束，两轮各结算一次。
+原捕获、日志和产物逐字节保持，重放没有再次启动 Host 或扣额。移走原生会话历史后，
+显式恢复在新增模型请求、替代会话和扣额之前拒绝。旧版演练走 Chat Completions，
+新版走 Messages。
+[已发布 SDK 文档](https://pypi.org/project/deepseek-harness-sdk/0.2.2rc2/)。
+
+用打包的 `0.2.2rc2` runtime 恢复 `0.1.5rc1` 会话时，原生持久化 worker 无法加载，恢复失败。
+原 v3 历史保留，新增模型调用和扣额均为零。同一个 SDK 在 macOS arm64 上以 Node 26.0.0
+运行官方 npm `0.2.2-rc.2` runtime，通过 `--dsh-runtime-bin` 选择该 runtime 后显式恢复旧会话。
+File 和 SQLite 都逐字节保留了原 v3 文件，为同一会话发布 v4，并在第二个请求传入首轮回复和新约束。
+两个原 Turn 各结算一次，重放没有再次启动 Host 或扣额。SQLite 负例移走 v3 后，第二个模型请求、
+v4 发布和第二次扣额均未发生。
+[DSH runtime 发行版本](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.2)。
+
+内置宿主接入须沿用现有 Host Session 契约，将恢复绑定到原 Goal、Agent、Todo 和执行配置，
+并验证打包 runtime 的迁移。当前发布的内置适配器仍固定 `0.1.5rc1`。实际模型配置下的普通准入、
+恢复、同输入验收成果和完整成本仍待对照。
+
 [公开 Runtime 版本往返](controller-executor-unified-contract-v0.zh-CN.md#runtime-release-roundtrip)
 在 File 和 SQLite 上验证了跨版本 CLI 读回与本地切换。
 
