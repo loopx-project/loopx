@@ -556,6 +556,37 @@ ordinary admission, changed constraints in the same session, interrupted
 recovery, once-only settlement, and complete costs on the declared profile.
 [M1 prompt and evaluator](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179).
 
+### C1 DSH session restoration across processes
+
+A SQLite check ran the same ordinary Todo in two independent `loopx turn
+run-once --host dsh` processes. The canonical Todo update changed the required
+artifact value after the first settlement. With the released SDK and runtime
+`0.1.5rc1`, the second `resume` Turn reused the native session ID and the
+runtime refused it as already existing, before a model request or debit. The
+`fresh` control used separate session IDs and settled both Turns once.
+[LoopX source](https://github.com/loopx-project/loopx/tree/2d47ab9efad0654dc37dbb4994663bb08637b3df).
+
+The plain adapter also failed on `0.2.2rc2`. When the test called the SDK's
+public `resume_session` before sending the second prompt, the fixed local
+provider received both the original response and the revised requirement.
+Both Turns settled once. The original capture, journal and artifact remained
+byte-identical, and replay added no Host call or debit. Removing the native
+session history caused explicit restoration to refuse before another model
+request, replacement session or debit. The older run used Chat Completions and
+the newer run used Messages.
+[Released SDK documentation](https://pypi.org/project/deepseek-harness-sdk/0.2.2rc2/).
+
+Restoring a `0.1.5rc1` session with the bundled `0.2.2rc2` runtime failed when
+the native persistence worker could not load. The original v3 history survived
+without additional model calls or debits. Existing history therefore requires
+its own migration qualification before built-in adoption.
+
+Built-in adoption requires binding restoration to the original Goal, Agent,
+Todo and execution profile through the existing Host Session contract. The
+shipped built-in adapter still pins `0.1.5rc1`. Ordinary DeepSeek admission,
+recovery and matching of accepted outcomes and complete costs remain open on
+the real model profile.
+
 The [published Runtime round trip](controller-executor-unified-contract-v0.md#runtime-release-roundtrip)
 qualifies cross-version CLI readback and local activation on File and SQLite.
 
