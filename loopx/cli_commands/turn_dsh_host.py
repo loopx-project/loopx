@@ -28,6 +28,7 @@ def build_dsh_host_runner(
     *,
     workspace: Path,
     environ: Mapping[str, str],
+    runtime_root: Path,
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
     # The Turn planner and this host launch receive the same already-resolved
@@ -41,6 +42,8 @@ def build_dsh_host_runner(
     config = DshHostConfig(
         workspace=workspace,
         env=credential,
+        decision_capture_dir=(runtime_root / "goals" / args.goal_id / "turns" / "decisions"
+                              if getattr(args, "dsh_context_pages", False) else None),
         **{
             key: value
             for key, value in {

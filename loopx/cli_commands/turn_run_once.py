@@ -835,7 +835,7 @@ def execute_turn_run_once(
                 session_binding_resolver = resolve_dsh_operation_session
             else:
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
-                    args, workspace=project, environ=operator_environ,
+                    args, workspace=project, environ=operator_environ, runtime_root=runtime_root,
                 )
 
         request_locator = payload.get("delegation_operation_locator")

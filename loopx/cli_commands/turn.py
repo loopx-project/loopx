@@ -245,6 +245,10 @@ def _handle_turn_command_scoped(
         if getattr(args, "codex_operation_tools", False) and args.host != "codex-cli":
             raise ValueError("--codex-operation-tools requires the codex-cli host")
         dsh_operation_module = getattr(args, "dsh_operation_module", None)
+        if getattr(args, "dsh_context_pages", False) and (
+            args.host != "dsh" or dsh_operation_module or getattr(args, "dsh_runner", None)
+        ):
+            raise ValueError("--dsh-context-pages requires the ordinary DSH SDK host")
         if dsh_operation_module and (
             args.host != "dsh" or getattr(args, "dsh_runner", None)
         ):
