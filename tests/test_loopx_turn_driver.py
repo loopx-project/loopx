@@ -3349,6 +3349,129 @@ def run_dsh_turn(**kwargs):
     assert state_path.read_text(encoding="utf-8") == before_state
 
 
+@pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
+@pytest.mark.parametrize("mode", ["off", "active", "epoch", "missing", "changed", "wrong_turn"])
+def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypatch, capsys, mode):
+    from hashlib import sha256
+    from loopx.cli_commands import turn_dsh_host
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.hosts.dsh import turn_host_adapter
+
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-dsh-context-pages")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    state = project / ".codex/goals/loopx-turn-fixture/ACTIVE_GOAL_STATE.md"
+    witness = "原始观察🙂" * 200
+    state.write_text(state.read_text(encoding="utf-8") + "\n## Goal Notes\n" + witness + "\n",
+                     encoding="utf-8")
+    original_host = turn_dsh_host.run_dsh_host
+    checked = {}
+
+    def intercept(request, *, config, prepare_session=None, before_prompt=None):
+        capture = request["detail_ref"]["captured_decision"]
+        source = Path(capture["path"])
+        checked["original"] = source.read_bytes()
+        if mode == "wrong_turn":
+            request = {**request, "detail_ref": {**request["detail_ref"],
+                "captured_decision": {**capture, "turn_key": "sha256:" + "0" * 64}}}
+        elif mode == "missing":
+            source.unlink()
+        elif mode == "changed":
+            source.write_bytes(checked["original"] + b" ")
+        try:
+            return original_host(
+                request, config=config, prepare_session=prepare_session, before_prompt=before_prompt,
+            )
+        finally:
+            if mode in {"missing", "changed"}:
+                source.write_bytes(checked["original"])
+                source.chmod(0o600)
+
+    def runner(*, prompt, before_prompt, **_options):
+        before_prompt()
+        model_input, _ = json.JSONDecoder().raw_decode(prompt.split("\nTurn request:\n", 1)[1])
+        detail = model_input["detail_ref"]
+        assert model_input["task_context"]["selected_todo"]["todo_id"] == "todo_fixture0001"
+        assert "full_decision" in detail
+        if mode in {"active", "epoch"}:
+            reference = detail["dsh_read"]
+            path = checked["pages"] = Path(reference["file_path"])
+            assert path.stat().st_mode & 0o077 == 0
+            lines = path.read_text(encoding="utf-8").split("\n")
+            for name in ("initial", "original"):
+                bounds = reference[name]
+                start = bounds["offset"] - 1
+                raw = bytearray()
+                for line in lines[start:start + bounds["line_count"]]:
+                    assert len(line.encode("utf-8")) < 1800
+                    page = json.loads(line.removesuffix(","))
+                    assert page["offset"] == len(raw)
+                    raw.extend(page["content"].encode("utf-8"))
+                assert sha256(raw).hexdigest() == bounds["sha256"]
+                if name == "initial":
+                    entries = {entry["pointer"]: entry["value"] for entry in json.loads(raw)["selections"]}
+                    assert entries["/goal_id"] == "loopx-turn-fixture"
+                else:
+                    assert raw == checked["original"]
+                    assert witness.encode("utf-8") in raw
+        else:
+            assert "dsh_read" not in detail
+        return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
+                           "next_action": "End this isolated read test."})
+
+    monkeypatch.setattr(turn_dsh_host, "run_dsh_host", intercept)
+    monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", runner)
+    args = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+            "--host", "dsh", "--project", str(project), "--turn-instance-id", "fixture-read-pages",
+            "--iteration-context", "fresh", "--no-global-sync", "--execute"]
+    if mode != "off":
+        args.append("--dsh-context-pages")
+    if mode == "epoch":
+        raw = json.dumps({"summary": "ok", "history": ["long history row " * 5] * 120})
+        baseline = tmp_path / "previous-context.json"
+        baseline.write_text(raw, encoding="utf-8")
+        digest = sha256(raw.encode("utf-8")).hexdigest()
+        selected = '{"summary":"ok"}'
+        page = tmp_path / "prefetch-page.json"
+        page.write_text(json.dumps({
+            "ok": True,
+            "schema_version": "context_capture_selection_page_v1",
+            "sha256": digest,
+            "offset": 0,
+            "next_offset": None,
+            "total_bytes": len(selected),
+            "eof": True,
+            "content": selected,
+        }), encoding="utf-8")
+        args += ["--epoch-prefetch-json", json.dumps({
+            "enabled": True,
+            "context_epoch": "fixture-with-dsh-pages",
+            "prefetch_command": ["cat", str(page)],
+            "source_ref": {"path": str(baseline), "sha256": digest},
+            "baseline_bytes": len(raw.encode("utf-8")),
+            "timeout_ms": 2000,
+            "max_output_bytes": 4096,
+        })]
+    code = cli_main(args)
+    result = json.loads(capsys.readouterr().out)
+    if mode == "wrong_turn":
+        assert code == 1 and result["host_failure"]["kind"] == "contract_rejected"
+        assert result["effects"]["quota_spent"] is False
+        return
+    assert code == 0 and result["status"] == "stopped", json.dumps(result, ensure_ascii=False)
+    assert result["effects"]["quota_spent"] is False
+    if mode in {"active", "epoch"}:
+        assert not checked["pages"].exists()
+    if mode == "epoch":
+        epoch = result["epoch_prefetch"]
+        assert epoch["operator"] == "KeepRaw"
+        assert epoch["fallback_reason"] == "host_input_unmeasurable"
+        assert "rendered_prompt_delivered_bytes" not in epoch
+        assert "rendered_prompt_delivered_tokens" not in epoch
+
+
 @pytest.mark.parametrize("malformed_packet", [False, True], ids=["material-replan", "invalid-json-array"])
 def test_turn_run_once_cli_dsh_preserves_material_path_delta(
     tmp_path: Path, malformed_packet: bool,
