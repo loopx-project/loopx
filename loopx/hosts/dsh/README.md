@@ -79,8 +79,7 @@ Against the current SDK config surface the home maps to `dsh_home`, the runtime
 binary maps to `dsh_bin`, and a cordis file rides as one `patches` entry.
 Home precedence is explicit CLI value, then `DSH_HOME`, then
 `<workspace>/.local/.dsh-sessions`; LoopX creates the selected local directory
-before SDK launch. Session persistence still belongs to the selected dsh
-composition, so this mode does not promise cross-turn dsh session continuity.
+before SDK launch. Session persistence belongs to the selected dsh composition.
 The generic-cli subprocess preserves its legacy contract: an exception-free
 terminal SDK error produces a typed `wait` result, while the in-process host
 turns the same outcome into a retry-aware host failure. Hermetic verification:
@@ -153,10 +152,11 @@ its own work. A valid final response with no typed JSON candidate becomes a
 conservative `wait`; an invalid runner/result shape is a typed
 `contract_rejected` host failure. Neither path may spend quota.
 
-The adapter derives a stable owner-local session id, but LoopX does not yet
-project or validate a DSH Host Session Binding. The built-in surface therefore
-does not claim managed supervisor recovery, outer wake/timer ownership, or a
-cross-process resume guarantee.
+The built-in host records and restores a session created with the bundled
+`0.2.2rc2` SDK and runtime through the existing Host Session store. It checks
+the original identity and profile before sending input. See the
+[connector guide](../../../docs/integrations/deepseek-harness-connector.md#run-one-governed-turn-in-process---host-dsh)
+for the supported route and failure behavior.
 
 See `docs/integrations/deepseek-harness-connector.md` for the full connector
 walkthrough, `tests/test_dsh_goal_mode.py` for the adapter contract, and

@@ -166,10 +166,23 @@ loopx turn run-once \
 Unlike the subprocess mode, provider failures reach the Turn journal as typed
 `loopx_turn_host_failure_v0` kinds (including the SDK's exception-free
 `RunResult.finish_reason == "error"` terminal report), so bounded same-Turn
-retry stays available. This mode does not promise cross-turn dsh session
-continuity or an outer wake/timer. See the adapter README for the home and
+retry stays available. See the adapter README for the home and
 classification precedence, plus the hermetic verification smoke
 (`examples/loopx-turn-dsh-builtin-host-e2e-smoke.py`).
+
+With the bundled `0.2.2rc2` SDK and runtime, an ordinary built-in `resume`
+Turn records the confirmed native session in the existing Host Session store.
+Later processes restore that session when the Goal, Agent, Todo, and launch
+profile match. The profile binds the provider, endpoint, model, effort, output
+limit, physical workspace, Harness home, SDK/runtime versions and explicit
+Cordis patch. The binding stores a digest and the opaque session ID. A changed
+profile or unavailable native history refuses input. `fresh` opens a separate
+Turn-scoped session. The published optional dependency still selects `0.1.5rc1`.
+
+内置宿主使用同版 `0.2.2rc2` SDK 和打包 runtime 时，普通 `resume` Turn 将已确认的原生会话
+登记到现有 Host Session 记录。后续进程按原 Goal、Agent、Todo 和启动配置恢复会话。记录保存
+会话 ID 和配置摘要。配置变化或原生历史不可用时拒绝提交输入。`fresh` 使用独立的 Turn 会话。
+当前可选安装仍固定 `0.1.5rc1`。
 
 ## Host Selection And Managed Executor Readback
 
@@ -287,9 +300,8 @@ fact. `plan` reports the same verdict without refusing.
   completion. An independent validator is required before LoopX writeback.
 - The dsh Python SDK is an optional dependency. Core LoopX remains runtime
   dependency-free.
-- The adapter derives an owner-local session id, but LoopX does not project or
-  validate a DSH Host Session Binding. This surface therefore does not claim a
-  managed supervisor or cross-process resume guarantee.
+- Turn admission and settlement remain independent of the DSH Host Session
+  record. The runtime owns native session retention and recovery.
 
 ## Hermetic Validation
 

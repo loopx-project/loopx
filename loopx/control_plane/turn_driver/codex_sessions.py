@@ -180,6 +180,7 @@ def codex_cli_session_binding(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     session_scope: str = "todo",
     host: str = "codex-cli",
+    require_session_profile: bool = False,
 ) -> dict[str, str] | None:
     """Read the original native session from one complete source.
 
@@ -206,6 +207,7 @@ def codex_cli_session_binding(
         session_scope=session_scope,
         goal_admission=goal_admission,
         host=host,
+        require_session_profile=require_session_profile,
     )
     if session is None:
         return None
@@ -509,6 +511,7 @@ def select_codex_cli_session(
     session_scope: str = "todo",
     host: str = "codex-cli",
     goal_admission: FirstPartyHostGoalAdmission | None = None,
+    require_session_profile: bool = False,
 ) -> dict[str, Any] | None:
     """Select through the existing Goal lifetime fence, then validate identity.
 
@@ -519,11 +522,16 @@ def select_codex_cli_session(
     _host_session_schema(host)
 
     def read() -> dict[str, Any] | None:
-        return _read_codex_cli_session_document(
+        value = _read_codex_cli_session_document(
             runtime_root,
             lineage=lineage,
             session_scope=session_scope,
         )
+        if require_session_profile and value is not None and (
+            value.get("host", "codex-cli") != host or not value.get("session_profile_digest")
+        ):
+            return None
+        return value
 
     value = (
         goal_admission.select_state(

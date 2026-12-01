@@ -1890,6 +1890,36 @@ def _write_live_fixture(
     return project, runtime, registry
 
 
+def test_dsh_plan_resumes_only_profile_bound_sessions(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
+
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    monkeypatch.chdir(project)
+    lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": "todo_fixture0001"}
+    argv = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", lineage["goal_id"], "--agent-id", lineage["agent_id"],
+        "--host", "dsh", "--execution-mode", "isolated-headless", "--include-transaction-detail",
+    ]
+
+    def session_action(*context_flags):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert cli_main([*argv, *context_flags]) == 0
+        plan = json.loads(output.getvalue())
+        assert plan["effects"]["host_invoked"] is False
+        return plan["session"]["action"]
+
+    assert session_action() == "start_new"
+    _store_codex_cli_session(runtime, lineage=lineage, host="dsh", session_id="operation-session",
+                             operation_profile_digest="a" * 64)
+    assert session_action() == "start_new"
+    _store_codex_cli_session(runtime, lineage=lineage, host="dsh", session_id="ordinary-session",
+                             session_profile_digest="b" * 64)
+    assert session_action() == "resume"
+    assert session_action("--iteration-context", "fresh") == "start_new"
+
+
 def _link_fixture_goal_source(tmp_path: Path, source_registry: Path) -> tuple[Path, Path]:
     shared_runtime = tmp_path / "shared"
     shared_runtime.mkdir()

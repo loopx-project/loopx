@@ -2,13 +2,24 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
+import hashlib
+from importlib.metadata import PackageNotFoundError, version
+import json
+import os
 from pathlib import Path
 from typing import Any
 
-from ..hosts.dsh.turn_host_adapter import DshHostConfig, run_dsh_host
+from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ..control_plane.turn_driver.codex_sessions import (
+    _lineage,
+    _session_path,
+    _store_codex_cli_session,
+    select_codex_cli_session,
+)
 from ..control_plane.turn_driver.execution_profile import managed_execution_profile
 from ..control_plane.turn_driver.host_binding import dsh_output_token_budget
+from ..control_plane.turn_driver.host_failure import BuiltInHostError
 from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
 from ..control_plane.operator_credential import (
     OPERATOR_CREDENTIAL_ENV_VARS,
@@ -23,11 +34,92 @@ from ..control_plane.operator_provider import (
 DshHostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 
 
+def _dsh_session_profile(arguments: Mapping[str, Any]) -> str | None:
+    if arguments.get("runtime_bin") is not None:
+        return None
+    distributions = ("deepseek-harness-sdk", "deepseek-harness-runtime-bin")
+    try:
+        versions = {name: version(name) for name in distributions}
+    except PackageNotFoundError:
+        return None
+    if set(versions.values()) != {"0.2.2rc2"}:
+        return None
+
+    cordis = arguments.get("cordis")
+    patch = Path(cordis).expanduser().resolve() if cordis is not None else None
+    profile = {
+        **{key: arguments[key] for key in ("provider", "model", "reasoning_effort", "max_tokens")},
+        "workspace": str(arguments["workspace"]),
+        "dsh_home": str(arguments["session_root"]),
+        # Bind the resolved endpoint without retaining its URL or authentication.
+        "endpoint": arguments["env"].get(OPERATOR_ENDPOINT_ENV_VAR, os.environ.get(OPERATOR_ENDPOINT_ENV_VAR)),
+        "cordis": str(patch) if patch is not None else None,
+        "cordis_digest": hashlib.sha256(patch.read_bytes()).hexdigest() if patch is not None else None,
+        "versions": versions,
+    }
+    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+
+
+def _prepare_dsh_session(
+    runtime_root: Path,
+    goal_admission: FirstPartyHostGoalAdmission | None,
+    request: Mapping[str, Any],
+    identity: Mapping[str, Any],
+    arguments: Mapping[str, Any],
+) -> DshSession | None:
+    plan = request.get("session") or {}
+    action = plan.get("action")
+    context = plan.get("context_policy") or {}
+    if ("work_contract" not in request or not identity.get("todo_id")
+            or context.get("mode") != "resume" or action not in {"start_new", "resume"}):
+        return None
+
+    profile_digest = _dsh_session_profile(arguments)
+    if action == "start_new" and profile_digest is None:
+        return None
+    lineage = _lineage(request, checked_lineage={key: identity[key] for key in ("goal_id", "agent_id", "todo_id")})
+    native_id = arguments["session_id"]
+    if action == "resume":
+        original = select_codex_cli_session(
+            runtime_root, lineage=lineage, host="dsh", goal_admission=goal_admission,
+            require_session_profile=True,
+        )
+        if original is None:
+            if profile_digest is None:
+                return None
+            raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
+        if (original["session_profile_digest"] != profile_digest
+                or original.get("session_id") != native_id or original.get("goal_ref") != request.get("goal_ref")):
+            raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
+        return DshSession(resume_existing=True)
+
+    binding_path = _session_path(runtime_root, lineage)
+    if binding_path.exists() or binding_path.is_symlink():
+        raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
+
+    def store_created() -> None:
+        def store() -> None:
+            _store_codex_cli_session(
+                runtime_root, lineage=lineage, host="dsh", session_id=native_id,
+                goal_ref=request.get("goal_ref"), session_profile_digest=profile_digest,
+                require_absent=True,
+            )
+
+        if goal_admission is None:
+            store()
+        else:
+            goal_admission.accept_result(store)
+
+    return DshSession(store_created=store_created)
+
+
 def build_dsh_host_runner(
     args: argparse.Namespace,
     *,
     workspace: Path,
     environ: Mapping[str, str],
+    runtime_root: Path | None = None,
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
     # The Turn planner and this host launch receive the same already-resolved
@@ -59,7 +151,15 @@ def build_dsh_host_runner(
     )
 
     def run(request: Mapping[str, Any]) -> dict[str, Any]:
-        return run_dsh_host(request, config=config)
+        if runtime_root is None or config.dsh_runner is not None:
+            return run_dsh_host(request, config=config)
+        return run_dsh_host(
+            request,
+            config=config,
+            prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
+                runtime_root, goal_admission, req, identity, arguments,
+            ),
+        )
 
     return run
 
