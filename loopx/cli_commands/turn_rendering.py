@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import shlex
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from ..control_plane.effect_runtime import EffectRuntimeRemoteError
+from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.turn_driver import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     TurnRecoveryBlockedError,
@@ -65,6 +67,7 @@ def build_turn_error_payload(
     planned: dict[str, Any], exc: Exception, *, turn_command: str,
     execution_started: bool = False,
     journal_readback: Mapping[str, Any] | None = None,
+    prior_recovery: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Preserve the failed Turn's identity and effect readback at the CLI edge."""
 
@@ -72,6 +75,27 @@ def build_turn_error_payload(
     transaction = transaction if isinstance(transaction, Mapping) else {}
     turn_key = str(transaction.get("turn_key") or "")
     run_once = turn_command == "run-once"
+    if run_once and prior_recovery is None:
+        route = planned.get("route")
+        source = planned.get("work_contract")
+        if (isinstance(route, Mapping) and route.get("would_invoke_host") is False
+                and route.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
+                and isinstance(source, Mapping)):
+            recovery = source.get("unsettled_host_turn_recovery")
+            if isinstance(recovery, Mapping):
+                prior_recovery = recovery
+                execution_started = False
+    resume: dict[str, object] = {}
+    if run_once and prior_recovery is not None:
+        resume["unsettled_host_turn_recovery"] = dict(prior_recovery)
+        prior_instance = prior_recovery.get("prior_turn_instance_id")
+        if isinstance(prior_instance, str) and prior_instance:
+            resume["resume_turn_instance_id"] = prior_instance
+    elif run_once and turn_key:
+        resume = {
+            "resume_turn_key": turn_key,
+            "journal_ref": f"turn:{turn_key.removeprefix('sha256:')[:16]}",
+        }
     error_code = getattr(exc, "code", None)
     if not isinstance(error_code, str) and isinstance(exc, EffectRuntimeRemoteError):
         error_code = exc.diagnostic_code
@@ -107,10 +131,7 @@ def build_turn_error_payload(
                 "recorded_effects", "recovery_decision",
             )} if journal_readback is not None else {}),
         }} if execution_started else {}),
-        **({
-            "resume_turn_key": turn_key,
-            "journal_ref": f"turn:{turn_key.removeprefix('sha256:')[:16]}",
-        } if run_once and turn_key else {}),
+        **resume,
         **({"recovery_decision": exc.decision}
            if isinstance(exc, TurnRecoveryBlockedError) else {}),
     }
@@ -222,6 +243,7 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
         payload.get("journal_observation")
         if isinstance(payload.get("journal_observation"), dict) else {}
     )
+    prior_instance = payload.get("resume_turn_instance_id")
     return "\n".join(
         [
             "# LoopX Turn Run Once",
@@ -262,6 +284,8 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
             f"- quota_spent: {effects.get('quota_spent')}",
             *_turn_start_observation_lines(payload),
             *([f"- error: {payload['error']}"] if payload.get("error") else []),
+            *([f"- resume original Turn with `--resume-turn-instance-id {shlex.quote(prior_instance)}`"]
+              if isinstance(prior_instance, str) and prior_instance else []),
             *(
                 [
                     f"- reason: {payload['error_code']}",

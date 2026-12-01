@@ -68,8 +68,8 @@ def _session_path(
     *,
     ordinary_dsh: bool = False,
 ) -> Path:
-    if ordinary_dsh and session_scope != "todo":
-        raise ValueError("ordinary DSH session binding requires Todo scope")
+    if ordinary_dsh and session_scope not in {"todo", "agent"}:
+        raise ValueError("ordinary DSH session binding requires Todo or Agent scope")
     fields = session_identity_fields(session_scope)
     identity = (
         dict(lineage)

@@ -96,10 +96,12 @@ def active_state_todo_fields(
     # not an empty Todo collection, and an unavailable provider must fail closed.
     if runtime_root is None or not goal_id:
         raise ValueError("canonical Todo status requires a runtime root and Goal identity")
+    resume_rollout_events = TodoResumeRolloutEvents(
+        rollout_events or [], runtime_root=runtime_root, goal_id=goal_id,
+    )
     canonical = (todo_snapshot.read(runtime_root=runtime_root, goal_id=goal_id) if todo_snapshot is not None else
         read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id,
-            include_summary=True, rollout_events=TodoResumeRolloutEvents(
-                rollout_events or [], runtime_root=runtime_root, goal_id=goal_id)))
+            include_summary=True, rollout_events=resume_rollout_events))
     state_path = resolve_goal_local_path(goal.get("state_file"), goal, fallback_base=Path.cwd())
     try:
         state_text = state_path.read_text(encoding="utf-8") if state_path is not None else ""
@@ -108,8 +110,18 @@ def active_state_todo_fields(
     except UnicodeError:
         state_text = ""
     next_action_entries = active_state_next_action_entries(state_text, limit=3)
+    from ..turn_driver.replan_successor_publication import (
+        project_settled_unpublished_replan_todo_fields,
+    )
     from .goal_todo_projection import observe_todo_acceptance
-    fields = observe_todo_acceptance(canonical["_todo_fields"], canonical,
+    base_fields = project_settled_unpublished_replan_todo_fields(
+        canonical=canonical,
+        runtime_root=runtime_root,
+        registry_path=source_registry or registry_path,
+        goal_id=goal_id,
+        rollout_events=resume_rollout_events,
+    )
+    fields = observe_todo_acceptance(base_fields, canonical,
         registry_path=source_registry, goal_id=goal_id)
     # Execution guidance must use the same canonical policy as the Todo read,
     # never the historical Markdown frontmatter or a registry default.
