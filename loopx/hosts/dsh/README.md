@@ -90,6 +90,32 @@ adapter rejects contradictory or malformed runner outcomes as
 `contract_rejected`. Result parsing and shaping failures use the same typed
 contract failure instead of collapsing into `unknown`.
 
+### Read the original Turn through DSH / 通过 DSH 读取原始 Turn
+
+Add `--dsh-context-pages` to an ordinary `loopx turn run-once --host dsh`
+invocation to read saved context with DSH's native `read` tool. The host supplies
+the shared first-read selection and the full original in a private, line-addressed
+view. Read the range needed for the current task. The view is available for the
+attempt and carries the original Turn identity. Explicit recovery of the original
+Turn or a later opted-in attempt reclaims abandoned page directories in bounded
+batches while other attached attempts retain their pages. Cleanup is limited to
+these temporary copies. A missing or unverifiable view leaves the checked
+inline task and existing recovery reference available. Omit
+the flag to return to the existing reader. The original contract governs Turn
+and tool authority.
+
+With native pages enabled, EpochReset selects KeepRaw because the admitted
+attempt creates its page reference after the preflight measurement.
+
+在普通的 `loopx turn run-once --host dsh` 调用中加入
+`--dsh-context-pages`，可通过 DSH 的原生 `read` 逐行读取共享的首读选段
+和完整的原始观察，按当前任务选择所需段落。分页文件为本次执行临时生成，
+引用绑定原 Turn。显式恢复原 Turn 或后续启用分页时，会分批回收已中断尝试的分页
+目录，保留仍在运行的尝试所用分页。清理范围仅限临时副本。分页不可用时，仍可使用
+已校验的内联任务和原有恢复引用。
+省略开关即可恢复原读取方式。读取只提供证据，执行权限仍由原契约约束。
+原生分页在预检计量之后才创建引用。同时启用 EpochReset 时会选择 KeepRaw。
+
 ### Output budget semantics / 输出预算语义
 
 LoopX defaults `--dsh-max-tokens` and managed Chat segments to `16384`. DeepSeek Harness 0.1.5rc1 applies

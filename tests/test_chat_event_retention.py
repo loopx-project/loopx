@@ -7,7 +7,9 @@ import inspect
 import json
 import os
 from pathlib import Path
+import threading
 import time
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -799,3 +801,119 @@ def test_compaction_marker_does_not_make_legacy_terminal_turns_unreadable(
         store._event_revision(event_path) or ()
     )
     assert [row["event_id"] for row in store.events_after("session", "turn", None)] == ["2"]
+
+
+@pytest.mark.parametrize("kind", ["turn.completed", "turn.interrupted", "turn.failed"])
+def test_compaction_retains_only_verified_step_outcomes_on_original_terminal(tmp_path: Path, kind: str) -> None:
+    _write_completed_turn(tmp_path, with_events=False)
+    store = ChatSessionStore(tmp_path, compact_on_init=False)
+    session, turn = "session", "turn"
+
+    def phase(step: dict) -> dict:
+        return store.append_event(session, turn, kind="agent.phase", payload={"label": "temporary label", "step": step})
+
+    running = phase({"id": "command-1", "kind": "command", "state": "running", "title": "temporary title"})
+    phase({"id": "command-1", "kind": "command", "state": "failed", "exit_code": 7, "detail": "temporary detail"})
+    phase({"id": "no-outcome", "kind": "tool", "state": "running"})
+    phase({"id": "bad", "kind": "tool", "state": []})
+    phase({"id": "/private/invalid", "kind": "tool", "state": "completed"})
+    phase({"id": "search-1", "kind": "search", "state": "completed", "exit_code": True})
+    terminal = store.append_event(session, turn, kind=kind, payload={"original": "terminal"})
+    assert store.compact_completed_events(older_than_hours=0) == 1
+
+    reopened = ChatSessionStore(tmp_path, compact_on_init=False)
+    replay = reopened.events_after(session, turn, running["event_id"], terminal_kind=kind)
+    assert replay == [{**terminal, "step_outcomes": [
+        {"id": "command-1", "kind": "command", "state": "failed", "exit_code": 7},
+        {"id": "search-1", "kind": "search", "state": "completed"},
+    ]}]
+    assert "temporary" not in reopened._event_path(session, turn).read_text(encoding="utf-8")
+    assert reopened.events_after(session, turn, terminal["event_id"], terminal_kind=kind) == []
+    assert reopened.events_after(session, turn, "999") == []
+    assert reopened.events_after(session, turn, "999", terminal_kind=kind) == [{**replay[0], "replay_after": "999"}]
+    assert reopened.events_after(session, "other-turn", "999", terminal_kind=kind) == []
+    assert reopened.compact_completed_events(older_than_hours=0) == 0
+    late = reopened.append_event(session, turn, kind="agent.phase", payload={"label": "late progress"})
+    assert reopened.events_after(session, turn, terminal["event_id"], terminal_kind=kind) == [late]
+    assert reopened.events_after(session, turn, late["event_id"], terminal_kind=kind) == []
+    assert reopened.events_after(session, turn, late["event_id"], terminal_kind=kind, awaiting_terminal=True) == [
+        {**replay[0], "replay_after": late["event_id"]},
+    ]
+    other_kind = "turn.interrupted" if kind == "turn.completed" else "turn.completed"
+    assert reopened.events_after(session, turn, late["event_id"], terminal_kind=other_kind, awaiting_terminal=True) == []
+    assert reopened.events_after(session, turn, late["event_id"], awaiting_terminal=True) == []
+    assert reopened.events_after(session, turn, "999", terminal_kind=kind) == [{**replay[0], "replay_after": "999"}]
+    assert reopened.events_after(session, turn, "999", terminal_kind="turn.unverified") == []
+
+
+
+def test_compacted_step_checkpoint_is_bounded_and_keeps_latest_terminal_observations(tmp_path: Path) -> None:
+    _write_completed_turn(tmp_path, with_events=False)
+    store = ChatSessionStore(tmp_path, compact_on_init=False)
+    for index in range(82):
+        store.append_event("session", "turn", kind="agent.phase", buffered=True, payload={
+            "step": {"id": str(index), "kind": "tool", "state": "completed"},
+        })
+    store.append_event("session", "turn", kind="turn.completed", payload={})
+    assert store.compact_completed_events(older_than_hours=0) == 1
+    (terminal,) = store.events_after("session", "turn", None)
+    assert [step["id"] for step in terminal["step_outcomes"]] == [str(i) for i in range(2, 82)]
+
+
+def test_http_pending_reader_recovers_terminal_despite_later_diagnostics(tmp_path: Path) -> None:
+    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    _write_completed_turn(tmp_path, with_events=False)
+    store = ChatSessionStore(tmp_path, compact_on_init=False)
+    session, turn = "session", "turn"
+    for _ in range(6):
+        store.append_event(session, turn, kind="answer.delta", payload={"text": "draft"})
+    store.append_event(session, turn, kind="agent.phase", payload={
+        "step": {"id": "check", "kind": "command", "state": "failed", "exit_code": 7},
+    })
+    terminal = store.append_event(session, turn, kind="turn.completed", payload={"response": {"message": "original answer"}})
+    assert terminal["event_id"] == "8"
+    assert store.compact_completed_events(older_than_hours=0) == 1
+
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
+    server.runtime_root, server.registry_path = tmp_path, None
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    url = f"http://127.0.0.1:{server.server_port}/api/chat/sessions/{session}/turns/{turn}/events"
+
+    def read(query: str, header_cursor: str | None = None) -> list[dict]:
+        request = Request(url + query, headers={"Last-Event-ID": header_cursor} if header_cursor else {})
+        with urlopen(request, timeout=5) as response:
+            events = []
+            for line in response:
+                if line.startswith(b"data: "):
+                    events.append(json.loads(line[6:]))
+                    assert len(events) <= 3, "the stream repeated a saved event"
+            return events
+
+    try:
+        first = store.append_event(session, turn, kind="agent.phase", payload={"label": "first diagnostic"})
+        assert first["event_id"] == "9"
+        for cursor in ("8", "9", "10"):
+            recovered, = read(f"?after={cursor}&recover=terminal")
+            assert (recovered["kind"], recovered["event_id"], recovered["replay_after"]) == ("turn.completed", "8", cursor)
+            assert recovered["payload"] == terminal["payload"]
+            assert recovered["step_outcomes"] == [{"id": "check", "kind": "command", "state": "failed", "exit_code": 7}]
+        assert read("?after=9") == []
+        second = store.append_event(session, turn, kind="agent.phase", payload={"label": "second diagnostic"})
+        assert second["event_id"] == "10"
+        recovered, = read("?after=7&recover=terminal", header_cursor="9")
+        assert recovered["event_id"] == "8" and recovered["replay_after"] == "9"
+        assert [e["event_id"] for e in read("?after=9")] == ["10"]
+        assert read("?after=10") == []
+        fresh, = read("?after=7&recover=terminal")
+        assert fresh["event_id"] == "8" and "replay_after" not in fresh
+        assert [e["event_id"] for e in read("?after=0")] == ["8", "9", "10"]
+    finally:
+        server.shutdown()
+        serving.join(timeout=5)
+        server.server_close()
+        runtime.close()

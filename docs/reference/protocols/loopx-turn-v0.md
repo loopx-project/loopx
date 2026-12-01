@@ -667,11 +667,17 @@ Terminal journal replays also carry `recorded_effects` from the typed inspection
 Steward advancement retry requires explicit zero-effect facts and rejects
 contradictory durable evidence.
 
+When a prior unsettled Turn blocks `run-once`, `resume_turn_instance_id` names
+the original Turn with a verified dispatch journal. Receipt-only recovery keeps
+the owning guard or typed closeout instructions in `next_cli_actions`.
+
 中文：`recorded_effects` 是原 Turn 的持久观察，不是本次检查或恢复又发生了副作用。
 `null` 表示未知：已登记 Host attempt 不等于模型已启动，`prepared` 不等于写回或扣额
 已提交。异常返回保留原错误/恢复身份，以同一 TS owner 的只读 `journal_observation`
 区分本次调用与原 Turn；读回失败不猜测“没有执行”。按原恢复判定和 provider 回执
 继续，不能因 CLI 报错新建任务重跑模型，也不放松验收、租约或扣额门禁。
+原 Turn 未结算而阻止 `run-once` 时，`resume_turn_instance_id` 指向已核实派发日志
+的原 Turn。只有准入回执的恢复沿 `next_cli_actions` 提供的原准入或类型化收口指引继续。
 检查与写入共用原 TS prepared-intent 合同，校验步骤、形状、状态、effect 身份和
 阶段绑定。未知或畸形 intent 阻断原恢复判定，不能建议重调 Host；保留合法身份与
 阶段已经证明的执行事实，其余返回未知而非 `false`。不放松原 writer 的空 map

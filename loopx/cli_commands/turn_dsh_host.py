@@ -136,7 +136,7 @@ def build_dsh_host_runner(
     *,
     workspace: Path,
     environ: Mapping[str, str],
-    runtime_root: Path | None = None,
+    runtime_root: Path,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     before_prompt: Callable[[], None] | None = None,
 ) -> DshHostRunner:
@@ -152,6 +152,8 @@ def build_dsh_host_runner(
     config = DshHostConfig(
         workspace=workspace,
         env=credential,
+        decision_capture_dir=(runtime_root / "goals" / args.goal_id / "turns" / "decisions"
+                              if getattr(args, "dsh_context_pages", False) else None),
         **{
             key: value
             for key, value in {
@@ -170,7 +172,7 @@ def build_dsh_host_runner(
     )
 
     def run(request: Mapping[str, Any]) -> dict[str, Any]:
-        if runtime_root is None or config.dsh_runner is not None:
+        if config.dsh_runner is not None:
             return run_dsh_host(request, config=config)
         return run_dsh_host(
             request,
