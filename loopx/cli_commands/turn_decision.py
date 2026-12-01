@@ -195,6 +195,7 @@ def _build_turn_decision(
             receipt_bound_todo_id=receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
             turn_instance_id=bound_turn,
+            inspect_bound_todo_as_prior=receipt_bound_todo_id is not None,
             turn_start_hook_dispatch=dict(turn_start_hook_dispatch or {}),
             turn_context_projector=turn_context_projector,
             workspace_path=workspace_path,
