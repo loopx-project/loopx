@@ -10,9 +10,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 
+@effect_runtime_request_scope()
 def execute_reviewed_coordination_promotion(
     *,
     reviewed_plan: Mapping[str, Any],

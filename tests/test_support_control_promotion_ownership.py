@@ -15,8 +15,12 @@ import argparse
 import re
 from pathlib import Path
 
+import pytest
+
 from loopx.cli_commands import support_control
 from loopx.cli_commands import support_control_promotion as promotion_module
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.coordination import promotion_review
 
 COMMANDS_DIR = Path(promotion_module.__file__).resolve().parent
 ADD_PARSER_RE = re.compile(
@@ -68,3 +72,29 @@ def test_dispatch_ignores_other_commands() -> None:
         )
         is None
     )
+
+
+def test_execute_reviewed_coordination_promotion_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object], **_kwargs: object) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {"ok": True}
+
+    monkeypatch.setattr(promotion_review, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    result = promotion_review.execute_reviewed_coordination_promotion(
+        reviewed_plan={"plan_id": "p1"},
+        runtime_root=tmp_path,
+        goal_id="goal-1",
+        action="promote",
+        execute=False,
+    )
+
+    assert result == {"ok": True}
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -4,6 +4,7 @@ Only the model transport is synthetic. Source/Chat roots, File/SQLite state,
 binding/source admission, request/revision/result stores and HTTP are real.
 """
 import json
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -16,6 +17,9 @@ from test_collaboration_goal_instance import _create_source_registry, _brief, IN
 from canonical_authority_fixture import isolate_sqlite_runtime, initialize_canonical_source_fixture
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings, OriginalConversationRequests
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.collaboration import peer_context_observation
+from loopx.control_plane.collaboration.goal_instance_scope import CollaborationGoalScope
 from loopx.control_plane.collaboration.peers import request as peer_request, read_inbox, consume_return
 
 ordinary = ordinary_fixtures.ordinary
@@ -596,3 +600,42 @@ def test_original_return_route_is_checked_before_model_input_and_requester_read(
     _write(path, {**original, "source_id": "peer:another-source"})
     with pytest.raises(ValueError, match="return route identity"):
         read_inbox(f["root"], f["registry"], "delivery", "builder", caller_goal_ref=f["ref"])
+
+
+def test_require_parent_context_access_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {"ok": True}
+
+    monkeypatch.setattr(
+        peer_context_observation,
+        "conversation_scope",
+        lambda *_args, **_kwargs: {"private_conversation": True},
+    )
+    monkeypatch.setattr(peer_context_observation, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    scope = CollaborationGoalScope(
+        registry_path=tmp_path / "registry.json",
+        goal_id="goal-1",
+        goal={"id": "goal-1"},
+        profile_id=None,
+        caller_goal_ref=None,
+        current_goal_ref=None,
+    )
+    result = peer_context_observation.require_parent_context_access(
+        tmp_path,
+        tmp_path / "registry.json",
+        {"request_id": "req-1", "agent_id": "agent-a", "source_id": "local:1"},
+        "agent-b",
+        scope=scope,
+    )
+
+    assert result == {"local_source": True, "source_id": "local:1"}
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
