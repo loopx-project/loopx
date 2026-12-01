@@ -1040,6 +1040,26 @@ independent store intact. Reverting both stores can erase the evidence of a
 remote write. Keep prior-version senders stopped during a rollback. Verification
 of a full-state backup creates an inert inspection copy.
 
+### Take over a return before its first provider write
+
+An enrolled ordinary Lark return can use a sender that checkpoints before its
+first possible provider effect. Core records that protocol with the exact
+admission in the detached recovery record. The sender checkpoints before a
+single provider call or before the part-delivery flow can send a part or a
+stall notice.
+
+When a worker exits during admission or preview, a qualified worker can take
+over at the 60-second deadline. Core rechecks the original result and grant,
+verifies the untouched admission in the retained record, and issues a new
+token and revision. Delayed callbacks using the original generation are
+rejected. A worker without that protocol leaves the reservation available for
+a qualified worker.
+
+Admissions without a recorded protocol and dispatched attempts without a
+locator stay unverified. A saved locator follows the existing readback path.
+This recovery covers the ordinary external route. Steward-bound providers and
+attachment uploads have separate delivery paths.
+
 ### Find returns that still need reconciliation
 
 From the local owner CLI, run the following with the registered receiving Goal

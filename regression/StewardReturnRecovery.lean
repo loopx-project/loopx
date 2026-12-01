@@ -42,4 +42,30 @@ example : afterRestore (some .refused) true true = .send := rfl
 example : afterRestore (some .locator) true true = .verify := rfl
 example : afterRestore (some .unknown) true true = .hold := rfl
 
+/- Cooperative senders must win the checkpoint before any first external write.
+   An unknown protocol or a started dispatch without a locator cannot be reused. -/
+structure Admission where
+  generation : Nat
+  deadline : Nat
+  promised : Bool
+  started : Bool
+
+def takeover (s : Admission) (now : Nat) (witness authorized successor : Bool) : Option Nat :=
+  if witness && authorized && successor && s.promised && !s.started && decide (s.deadline ≤ now)
+  then some (s.generation + 1) else none
+
+theorem takeover_requires_untouched (s : Admission) (t g : Nat) (w a c : Bool)
+    (ok : takeover s t w a c = some g) :
+    s.started = false ∧ s.promised = true ∧ s.deadline ≤ t ∧ g ≠ s.generation := by
+  unfold takeover at ok
+  split at ok
+  · rename_i h
+    simp at h ok
+    obtain ⟨⟨⟨⟨⟨_, _⟩, _⟩, promised⟩, untouched⟩, expired⟩ := h
+    exact ⟨untouched, promised, expired, by omega⟩
+  · contradiction
+
+theorem can_take_over_at_deadline (n t : Nat) :
+    takeover ⟨n,t,true,false⟩ t true true true = some (n + 1) := by simp [takeover]
+
 end StewardReturnRecovery

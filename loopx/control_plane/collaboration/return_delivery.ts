@@ -138,6 +138,7 @@ export function classifyManagerReturnVerification(value: unknown): JsonObject {
 
 export const RETURN_DELIVERY_TRANSACTION = "manager_return_delivery_transaction_v0";
 const RESULT_KEY = /^(decision|conclusion|conclusion-[0-9]{8}|decision-[0-9]{8})$/;
+const CHECKPOINT_BEFORE_EFFECT = "checkpoint_before_effect_v1";
 const TERMINAL = new Set(["delivered", "superseded", "explicit_unverified"]);
 
 interface ReturnCommand {
@@ -517,6 +518,15 @@ async function reconcilePrivateReturn(command: ReturnCommand, state: JsonObject)
   }
 }
 
+function expiredBeforeDispatch(command: ReturnCommand, admission: JsonObject | null): boolean {
+  if (!command.witness || admission?.dispatch_protocol !== CHECKPOINT_BEFORE_EFFECT ||
+      admission.dispatch_started !== false || typeof admission.token !== "string" || !/^[a-f0-9]{32}$/.test(admission.token) ||
+      !["queued", "retry_pending"].includes(String(admission.prior_status))) return false;
+  const start = typeof admission.admitted_at === "string" ? parseTodoTimestampMicros(admission.admitted_at) : null;
+  const end = typeof admission.expires_at === "string" ? parseTodoTimestampMicros(admission.expires_at) : null;
+  return start !== null && end !== null && start < end && command.nowMicros >= end;
+}
+
 async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise<JsonObject> {
   if (command.facts.error) return sourceFailure(command, state);
   let source: Awaited<ReturnType<typeof inspectReturnPublication>>;
@@ -541,12 +551,18 @@ async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise
     : await readReturnRecord(join(command.folder, "replies", String(reply.request_id), `${reply.previous_result_key}.delivery.json`));
   if (!collaborationResultDeliveryReady({ result: reply, previous_delivery: previous }).ready) return returnResponse();
   const sourceChatReturn = sourceChatReturnKind(command, state, reply);
+  const session = requireJsonObject(command.facts.session, "session");
   const admission = state.admission == null ? null : requireJsonObject(state.admission, "return admission");
-  if (command.exact) {
-    if (state.status === "admitted" && state.attempt == null && !sourceChatReturn) {
-      await writeDeliveryState(command, state, { status: "explicit_unverified", error: "provider_delivery_unverified", goal_ref: reply.goal_ref });
+  const checkpointed = command.exact && command.witness !== undefined && !sourceChatReturn &&
+    session.steward_context == null && !reply.attachments && String(reply.source_id).startsWith("lark:") &&
+    String(session.channel_id).startsWith("manager.external.") && command.request.dispatch_protocol === CHECKPOINT_BEFORE_EFFECT;
+  if (command.exact && state.status === "admitted" && state.attempt == null && !sourceChatReturn) {
+    // Only the previous writer can promise a fence before its first possible external effect.
+    if (!expiredBeforeDispatch(command, admission)) {
+      await writeDeliveryState(command, state, {status: "explicit_unverified", error: "provider_delivery_unverified", goal_ref: reply.goal_ref});
       return returnResponse();
     }
+    if (!checkpointed) return returnResponse({source_unavailable: true});
   }
   if (inspected.interim_superseded) {
     await writeDeliveryState(command, state, { status: "superseded", reason: "conclusion_ready",
@@ -554,15 +570,18 @@ async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise
     return returnResponse();
   }
   const priorStatus = (command.exact ? admission?.prior_status : null) ?? state.status ?? "queued";
+  const fencedSend = checkpointed && state.attempt == null && (priorStatus === "queued" || priorStatus === "retry_pending");
   if (command.exact) {
     const admitted: JsonObject = { ...state, status: "admitted", goal_ref: reply.goal_ref,
-      admission: { token: randomUUID().replaceAll("-", ""), dispatch_started: false, prior_status: priorStatus, admitted_at: command.now,
+      admission: { token: randomUUID().replaceAll("-", ""), ...(fencedSend ? {dispatch_protocol: CHECKPOINT_BEFORE_EFFECT} : {}),
+        dispatch_started: false, prior_status: priorStatus, admitted_at: command.now,
         expires_at: shiftedClock(command.now, 60) } };
     delete admitted.retry_at;
     state = await writeDeliveryState(command, state, admitted);
   }
   const verify = priorStatus === "verification_required" || command.exact && state.attempt != null;
   return returnResponse({ action: sourceChatReturn ? "private" : verify ? "verify" : "send",
+    ...(fencedSend ? {dispatch_protocol: CHECKPOINT_BEFORE_EFFECT} : {}),
     text: returnTranscriptText(reply, command.exact), message_id: returnMessageId(String(command.request.request_id), command.key),
     ...((priorStatus === "queued" || priorStatus === "retry_pending") && !command.exact && !sourceChatReturn && state.attempt == null
       ? { check_original_dispatch: true } : {}),

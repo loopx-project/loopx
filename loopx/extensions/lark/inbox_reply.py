@@ -751,6 +751,9 @@ def _deliver_lark_inbox_outbound(
                         receipt=receipt, placement=placement, format_preflight_passed=True,
                         provider_preview_performed=True, provider_preview_verified=True),
                         "content_format": "markdown", "delivery_part_count": len(parts)}
+                # The batch can publish a part or a stall notice before it returns a locator.
+                if before_provider_send is not None:
+                    before_provider_send()
                 return deliver_post_parts(receipt=receipt,
                     intent_digest=_intent_digest(profile, chat_id, receipt),
                     template=call["body"], reply_text=reply_text, arguments={

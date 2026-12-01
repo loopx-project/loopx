@@ -114,6 +114,13 @@ class ChatConversationTransports:
         provider = getattr(transport, "return_dispatch_provider", None)
         return provider(route, session) if callable(provider) else None
 
+    def checkpointed_return_sender(self, route: dict[str, Any], session: dict[str, Any]) -> Callable[..., Any] | None:
+        # Ordinary returns use the default route. Steward bindings select their own provider at send time.
+        if session.get("steward_context") is not None:
+            return None
+        select = getattr(self.default_return, "checkpointed_return_sender", None)
+        return select(route, session) if callable(select) else None
+
     def send_with_attempt(self, route: dict[str, Any], session: dict[str, Any], turn: dict[str, Any],
                           text: str, record_attempt: Callable[[Mapping[str, str | None]], None]) -> dict[str, Any]:
         transport = self._return_transport(route, session)

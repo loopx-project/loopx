@@ -1,4 +1,5 @@
 // This isolated worker exits at a specified durable boundary. Its parent owns both test stores.
+import {once} from "node:events";
 import {readFileSync} from "node:fs";
 import {appendFile} from "node:fs/promises";
 import assert from "node:assert/strict";
@@ -11,6 +12,21 @@ function exitAt(boundary: string): void {
 exitAt("before-prepare");
 const plan = await transactManagerReturnDelivery({...command, phase: "prepare"});
 assert.equal(plan.action, "send");
+if (stop === "pause-before-dispatch") {
+  assert.ok(process.send);
+  const resume = once(process, "message");
+  process.send(plan);
+  await resume;
+  try {
+    await transactManagerReturnDelivery({...command, ...plan, phase: "dispatch"});
+  } catch (error) {
+    // Leave a distinct exit code for a generation rejection. Clock or infrastructure errors are not evidence.
+    if (error instanceof Error && error.message === "return delivery state changed") process.exit(84);
+    throw error;
+  }
+  await appendFile(receiver, "stale effect\n");
+  process.exit(0);
+}
 const dispatched = await transactManagerReturnDelivery({...command, ...plan, phase: "dispatch"});
 exitAt("after-dispatch");
 await appendFile(receiver, attempt.message_ref + "\n");

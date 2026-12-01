@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -19,10 +20,10 @@ const attempt = { schema_version: "manager_return_delivery_attempt_v0", provider
   message_ref: "om_result", intent_digest: "sha256:" + "c".repeat(64),
   provider_receipt: "sha256:" + "d".repeat(64) };
 
-async function fixture(exact: boolean, external = false) {
+async function fixture(exact: boolean, external = false, sourceId = "source:original") {
   const root = await mkdtemp(join(tmpdir(), "loopx-return-transaction-"));
   const folder = join(root, ".local", "manager-context");
-  const entry: JsonObject = { request_id: id, goal_id: "research", agent_id: "worker", source_id: "source:original",
+  const entry: JsonObject = { request_id: id, goal_id: "research", agent_id: "worker", source_id: sourceId,
     ...(exact ? { goal_ref: ref } : {}) };
   const route = { ...entry, session_id: "session", client_turn_id: "original", channel_id: external ? "manager.external.fixture" : "manager" };
   const reply = { ...entry, decision: "adopt", phase: "conclusion", text: "Independent findings." };
@@ -684,5 +685,51 @@ test("a restored admission cannot reuse its token after the surviving checkpoint
   } finally {
     await f.close();
     await rm(witnessDirectory, {recursive: true, force: true});
+  }
+});
+
+test("the expired untouched owner cannot dispatch after another process receives a fresh token", {timeout: 20000}, async () => {
+  const f = await fixture(true, true, "lark:om_original");
+  const directory = await mkdtemp(join(tmpdir(), "loopx-process-takeover-proof-"));
+  const args = {witness_directory: directory, dispatch_protocol: "checkpoint_before_effect_v1"};
+  const receiver = join(directory, "receiver.jsonl");
+  const worker = fileURLToPath(new URL("./manager_return_crash_worker.ts", import.meta.url));
+  const child = spawn(process.execPath, ["--no-warnings", "--experimental-strip-types", worker], {stdio:["pipe","pipe","pipe","ipc"]});
+  const exited = once(child, "exit");
+  try {
+    const replyPath = join(f.folder, "replies", id, "conclusion.json");
+    const result = JSON.parse(await readFile(replyPath, "utf8"));
+    const enrolled = await enrollReturnWitness({...f.command, ...args, result, route:f.facts.route});
+    await f.put(replyPath, {...result, return_witness_id:enrolled.id});
+    await writeFile(receiver, "");
+    const ready = Promise.race([once(child, "message"), exited.then(() => { throw Error("worker exited before admission"); })]);
+    child.stdin.end(JSON.stringify({command:{...f.command, ...args}, receiver, attempt, stop:"pause-before-dispatch"}));
+    const [old] = await ready as [JsonObject];
+    assert.equal(old.dispatch_protocol, args.dispatch_protocol);
+    const original = await readFile(f.statePath);
+    const atDeadline = {...args, now:"2026-01-02T03:05:05.123456Z"};
+    assert.equal((await f.run("prepare", {...args, now:"2026-01-02T03:05:05.123455Z"})).action, "skip");
+    assert.equal((await f.run("prepare", {...atDeadline, facts:{...f.facts, grant:{source_id:"revoked", targets:[]}}})).action, "skip");
+    assert.deepEqual(await readFile(f.statePath), original);
+    const next = await f.run("prepare", atDeadline);
+    assert.equal(next.action, "send");
+    assert.notEqual(next.token, old.token);
+    const nextState = await readFile(f.statePath);
+    child.send("resume");
+    assert.equal((await exited)[0], 84);
+    await assert.rejects(f.run("attempt", {...args, ...old, attempt}), /state changed/);
+    await assert.rejects(f.run("settle", {...args, ...old, outcome:{kind:"error"}}), /state changed/);
+    assert.deepEqual(await readFile(f.statePath), nextState);
+    assert.equal(await readFile(receiver, "utf8"), "");
+    const started = await f.run("dispatch", {...atDeadline, ...next});
+    await appendFile(receiver, "original effect\n");
+    const saved = await f.run("attempt", {...atDeadline, ...started, attempt});
+    await f.run("settle", {...atDeadline, ...saved, outcome:{kind:"sent", external_write_performed:true, reply_verified:true,
+      idempotency_key:attempt.provider_receipt}});
+    assert.equal((await f.state()).status, "delivered");
+    assert.equal(await readFile(receiver, "utf8"), "original effect\n");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) { child.kill(); await exited; }
+    await f.close(); await rm(directory, {recursive:true, force:true});
   }
 });
