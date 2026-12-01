@@ -13,6 +13,7 @@ from typing import Any, ClassVar, Self
 
 from ..chat_action_store import ActionConflictError, ChatActionStore
 from ..chat_actions import ChatActionService
+from ..control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from ..control_plane.effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
@@ -420,7 +421,10 @@ def _prepare_goal_channel_operation(
 
     def preview(store_root: Path) -> dict[str, Any]:
         return ChatActionService(
-            store=ChatActionStore(store_root),
+            store=ChatActionStore(
+                store_root,
+                operation_delivery_journal=OperationDeliveryJournal(runtime_root) if execute else None,
+            ),
             registry_path=registry_path,
         ).preview(
             {

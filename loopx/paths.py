@@ -23,6 +23,12 @@ SHELL_DEFAULT_GLOBAL_REGISTRY = '"$HOME/.loopx/registry.global.json"'
 SHELL_LEGACY_GLOBAL_REGISTRY = '"$HOME/.codex/loopx/registry.global.json"'
 
 
+def operation_delivery_journal_root(runtime_root: Path) -> Path:
+    """Locate the dispatch journal that must survive recovery of a runtime."""
+    runtime = runtime_root.expanduser().resolve()
+    return runtime.parent / f".{runtime.name}-operation-delivery"
+
+
 class RuntimeRouteStatus(StrEnum):
     """Local filesystem discovery vocabulary; never persisted Goal authority."""
     FRESH = "fresh"

@@ -10,9 +10,12 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Protocol, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard
 
 from ...public_safe_text import OPAQUE_ID_PATTERN as _OPAQUE_ID
+
+if TYPE_CHECKING:
+    from .operation_delivery_journal import OperationDeliveryJournal
 
 JsonPrimitive: TypeAlias = None | bool | int | float | str
 JsonValue: TypeAlias = JsonPrimitive | list["JsonValue"] | dict[str, "JsonValue"]
@@ -82,6 +85,7 @@ class ActionStoreBackend(Protocol):
     """Minimal storage contract satisfied by ChatActionStore."""
 
     path: Path
+    operation_delivery_journal: OperationDeliveryJournal | None
 
     def _read(self) -> JsonDict: ...
 

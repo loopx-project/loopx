@@ -30,6 +30,7 @@ from .card_callback import (
     read_callback_card_content,
     update_callback_card,
 )
+from ...control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .goal_channel_contracts import operation_packet
 from .goal_channel_delivery_contract import (
     goal_channel_binding_digest,
@@ -503,7 +504,8 @@ def deliver_goal_channel_operation_card(
         Callable[[Mapping[str, Any], Path], Mapping[str, Any]] | None
     ) = None,
 ) -> dict[str, Any]:
-    store = ChatActionStore(action_store_root)
+    delivery_journal = OperationDeliveryJournal(runtime_root)
+    store = ChatActionStore(action_store_root, operation_delivery_journal=delivery_journal)
     proposal = store.load(proposal_id)
     if proposal is None:
         raise ValueError("typed operation proposal was not found")
@@ -535,7 +537,7 @@ def deliver_goal_channel_operation_card(
         "card_digest": card_digest,
     }
     prior_delivery = operation.get("delivery")
-    delivery_evidence = prior_delivery if prior_delivery is not None else operation.get("delivery_dispatch")
+    delivery_evidence = prior_delivery if prior_delivery is not None else store.operation_delivery_dispatch(proposal)
     prior_message_id = None
     if delivery_evidence is not None:
         prior_message_id = delivery_evidence.get("message_id") if isinstance(delivery_evidence, Mapping) else None
@@ -579,9 +581,12 @@ def deliver_goal_channel_operation_card(
             agent_id=agent_id,
         )
 
+    attempt_id: str | None = None
+
     def reserve_dispatch() -> None:
+        nonlocal attempt_id
         try:
-            store.start_operation_delivery(proposal_id, confirmation_digest=key, binding=delivery_binding)
+            attempt_id = store.start_operation_delivery(proposal_id, confirmation_digest=key, binding=delivery_binding)
         except ActionConflictError as exc:
             raise GoalChannelDeliveryStageError(
                 "Goal Channel operation delivery requires reconciliation before sending",
@@ -611,11 +616,24 @@ def deliver_goal_channel_operation_card(
     build_goal_channel_operation_card(
         proposal, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000)
     )
-    sent = dict(session.send(card, key, route, receipt_message_id=prior_message_id))
+    try:
+        sent = dict(session.send(card, key, route, receipt_message_id=prior_message_id))
+    except GoalChannelDeliveryStageError as exc:
+        if attempt_id is not None and exc.no_write_evidence is not None:
+            try:
+                delivery_journal.record_rejection(proposal, attempt_id, exc.no_write_evidence)
+            except (ActionConflictError, OSError, ValueError) as record_error:
+                raise GoalChannelDeliveryStageError(
+                    "Goal Channel could not preserve the send rejection",
+                    blocker="delivery_receipt_write_failed",
+                    failure_stage="record_delivery_rejection",
+                    external_write_performed=None,
+                ) from record_error
+        raise
     message_id = str(sent.get("message_id") or "")
     if sent.get("external_write_performed") is True:
         try:
-            store.record_operation_delivery_locator(proposal_id, message_id=message_id)
+            delivery_journal.record_locator(proposal, message_id, attempt_id=attempt_id)
         except (ActionConflictError, KeyError, OSError, ValueError) as exc:
             raise GoalChannelDeliveryStageError(
                 "Goal Channel accepted the operation card but its locator could not be saved",

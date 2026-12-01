@@ -29,6 +29,7 @@ from loopx.cli_commands.goal_channel_operation import (
     run_goal_channel_operation,
 )
 from loopx.control_plane.collaboration.operation_handoff import agent_operation_action
+from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from loopx.control_plane.collaboration.inbox import pending
 from loopx.extensions.lark.goal_channel_contracts import (
     GOAL_CHANNEL_BINDING_SCHEMA_VERSION,
@@ -784,7 +785,9 @@ def _fixture(
             },
         },
     )
-    store = ChatActionStore(runtime_root / "chat" / "actions")
+    store = ChatActionStore(
+        runtime_root / "chat" / "actions", operation_delivery_journal=OperationDeliveryJournal(runtime_root),
+    )
     return store, registry_path, runtime_root, binding_path, target_path
 
 
@@ -2443,16 +2446,20 @@ def test_delivery_projects_typed_stage_blockers(tmp_path: Path) -> None:
     assert blocked.external_write_performed is False
     assert not any("+messages-send" in call for call in dedupe_calls)
 
-    blocked, send_calls = _failed_delivery("send", ("+messages-send",))
+    rejected = {"ok": False, "identity": "bot", "error": {"type": "api", "code": 230002}}
+    blocked, send_calls = _failed_delivery(
+        "send", ("+messages-send",), outcome={"returncode": 1, "stdout": "", "stderr": json.dumps(rejected)},
+    )
     assert blocked.blocker == "provider_send_rejected"
     assert blocked.failure_stage == "send_operation_card"
     assert blocked.external_write_performed is False
 
-    # A provider answer is the only thing that can be projected as a verdict.
-    # Without one the card may already be live, so the send stage must report an
-    # unknown outcome rather than a clean no-write.
+    # Missing or untyped diagnostics carry no authoritative provider outcome.
+    still_sending = {"ok": False, "identity": "bot", "error": {"type": "api", "code": 230049}}
     for case, outcome, raises in (
         ("send-no-body", {"returncode": 1, "stdout": "", "stderr": ""}, None),
+        ("send-untyped-error", {"returncode": 1, "stdout": "", "stderr": "provider rejected"}, None),
+        ("send-still-pending", {"returncode": 1, "stdout": "", "stderr": json.dumps(still_sending)}, None),
         (
             "send-timeout",
             None,
@@ -2472,7 +2479,7 @@ def test_delivery_projects_typed_stage_blockers(tmp_path: Path) -> None:
     blocked, send_calls = _failed_delivery(
         "send-unavailable",
         ("+messages-send",),
-        raises=FileNotFoundError("lark-cli"),
+        outcome={"returncode": 1, "stdout": "", "stderr": "", "spawn_failed": True},
     )
     assert blocked.blocker == "provider_unavailable", blocked
     assert blocked.failure_stage == "send_operation_card", blocked
@@ -2660,11 +2667,9 @@ def test_operation_delivery_recovers_dispatch_when_history_is_temporarily_empty(
 
 def test_legacy_operation_delivery_waits_for_original_receiver_evidence(tmp_path: Path) -> None:
     store, registry, runtime, binding, target = _fixture(tmp_path)
-    proposal = _prepare(store, registry)
+    proposal = _prepare(ChatActionStore(store.root), registry)
     proposal_id = proposal["proposal_id"]
     saved_actions = json.loads(store.path.read_text())
-    saved_actions["proposals"][proposal_id]["operation"].pop("delivery_dispatch", None)
-    store.path.write_text(json.dumps(saved_actions))
     calls: list[list[str]] = []
     receiver_cards: dict[str, dict[str, Any]] = {}
     runner = _runner(calls, receiver_cards)
@@ -2693,6 +2698,123 @@ def test_legacy_operation_delivery_waits_for_original_receiver_evidence(tmp_path
     assert recovered["readback_verified"] is True
     assert store.load(proposal_id)["operation"]["delivery"]["message_id"] == original_message_id
     assert not any("+messages-send" in args for args in calls)
+
+
+@pytest.mark.parametrize("prior_effect", ["unstarted", "delivered", "unknown"])
+def test_operation_delivery_reconciles_after_restoring_the_action_store(
+    tmp_path: Path, prior_effect: str,
+) -> None:
+    store, registry, runtime, binding, target = _fixture(tmp_path)
+    proposal_id = _prepare(store, registry)["proposal_id"]
+    snapshot = store.path.read_bytes()
+    receiver_cards: dict[str, dict[str, Any]] = {}
+    calls: list[list[str]] = []
+    base_runner = _runner(calls, receiver_cards)
+    drop_response = prior_effect == "unknown"
+    history_visible = False
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        response = base_runner(args, cwd, timeout)
+        if "+messages-send" in args and drop_response:
+            raise subprocess.TimeoutExpired(cmd="lark-cli", timeout=30)
+        if "+chat-messages-list" in args and not history_visible:
+            payload = json.loads(response["stdout"])
+            payload["messages"] = []
+            response["stdout"] = json.dumps(payload)
+        return response
+
+    def deliver() -> dict[str, Any]:
+        return deliver_goal_channel_operation_card(
+            proposal_id=proposal_id, action_store_root=store.root, runtime_root=runtime,
+            binding_path=binding, target_path=target, execute=True, runner=runner,
+            executor_binding_resolver=lambda _parameters, _runtime: {"revision": "simulator-v0"},
+        )
+
+    if prior_effect == "delivered":
+        assert deliver()["readback_verified"] is True
+    if prior_effect == "unknown":
+        with pytest.raises(GoalChannelDeliveryStageError) as interrupted:
+            deliver()
+        assert interrupted.value.blocker == "delivery_outcome_unknown"
+        drop_response = False
+    before_restore = list(receiver_cards)
+    store.path.write_bytes(snapshot)
+    assert store.load(proposal_id)["operation"]["delivery"] is None
+
+    if prior_effect == "unknown":
+        with pytest.raises(GoalChannelDeliveryStageError) as held:
+            deliver()
+        assert held.value.blocker == "delivery_outcome_unknown"
+        assert store.load(proposal_id)["operation"]["delivery"] is None
+        history_visible = True
+        assert deliver()["external_write_performed"] is False
+        history_visible = False
+        store.path.write_bytes(snapshot)
+        assert deliver()["readback_verified"] is True
+    else:
+        recovered = deliver()
+        assert recovered["readback_verified"] is True
+        assert recovered["external_write_performed"] is (prior_effect == "unstarted")
+    if prior_effect != "unstarted":
+        assert list(receiver_cards) == before_restore
+    assert len(receiver_cards) == 1
+    assert sum("+messages-send" in args for args in calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["cli-not-started", "lark-rejected"])
+def test_operation_delivery_retries_confirmed_no_write_after_restoring_actions(
+    tmp_path: Path, failure: str,
+) -> None:
+    from loopx.extensions.lark.cli_transport import default_subprocess_runner
+    from loopx.extensions.lark.goal_channel_transport import call
+
+    store, registry, runtime, binding, target = _fixture(tmp_path)
+    proposal = _prepare(store, registry)
+    proposal_id = proposal["proposal_id"]
+    snapshot = store.path.read_bytes()
+    receiver_cards: dict[str, dict[str, Any]] = {}
+    calls: list[list[str]] = []
+    base_runner = _runner(calls, receiver_cards)
+    first_send = True
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        nonlocal first_send
+        if "+messages-send" in args and first_send:
+            first_send = False
+            if failure == "cli-not-started":
+                return dict(call(default_subprocess_runner, [str(tmp_path / "missing-lark-cli")]))
+            rejected = {"ok": False, "identity": "bot", "error": {"type": "api", "code": 230002}}
+            return {"returncode": 1, "stdout": "", "stderr": json.dumps(rejected)}
+        return base_runner(args, cwd, timeout)
+
+    def deliver() -> dict[str, Any]:
+        return deliver_goal_channel_operation_card(
+            proposal_id=proposal_id, action_store_root=store.root, runtime_root=runtime,
+            binding_path=binding, target_path=target, execute=True, runner=runner,
+            executor_binding_resolver=lambda _parameters, _runtime: {"revision": "simulator-v0"},
+        )
+
+    with pytest.raises(GoalChannelDeliveryStageError) as rejected:
+        deliver()
+    assert rejected.value.blocker == ("provider_unavailable" if failure == "cli-not-started" else "provider_send_rejected")
+    assert rejected.value.external_write_performed is False
+    assert not receiver_cards
+    store.path.write_bytes(snapshot)
+    assert deliver()["readback_verified"] is True
+    (message_id,) = receiver_cards
+    journal = store.operation_delivery_journal
+    assert journal is not None
+    (record_path,) = journal.root.glob("*.json")
+    record = json.loads(record_path.read_text())
+    (first_attempt,) = record["previous_attempts"]
+    assert first_attempt["no_write"]["evidence"] == (
+        "lark-cli-not-started" if failure == "cli-not-started" else "lark-message-create-230002"
+    )
+    assert record["dispatch"]["message_id"] == message_id
+    with pytest.raises(ActionConflictError):
+        journal.record_locator(proposal, "om_stale_attempt_fixture", attempt_id=first_attempt["attempt_id"])
+    assert json.loads(record_path.read_text()) == record
+    assert sum("+messages-send" in args for args in calls) == 1
 
 
 def test_receipt_treats_post_send_failure_as_unknown_write(
