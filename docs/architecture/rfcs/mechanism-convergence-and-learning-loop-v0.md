@@ -492,6 +492,23 @@ unchanged. The next guard kept the future monitor quiet. This observation
 covers the direct replan path in File. Paired costs and DeepSeek qualification
 remain open. [Staged route and readback evidence](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7301065257).
 
+### C1 read-only DeepSeek observation
+
+The M1 trial reports one read-only pair at source `affb2967c1` using
+`deepseek-v4-1-flash-260910` through Ark. With scoped delivery off and on,
+both arms passed 12/12 checks. Input tokens fell from 41,679 to 20,223
+(uncached input from 20,943 to 6,783). Output tokens rose from 279 to 705,
+model requests from two to three, and runner time from 2.859 to 6.030 seconds.
+[Reported results](https://github.com/loopx-project/loopx/pull/9508).
+
+The runner gives the model a packet prepared by the CLI and names the runnable
+and blocked Todo IDs in the prompt. The grader combines separate deterministic
+CLI checks with a read-only model verdict and can pass without a model call to
+the capture reader. The original-quota and Complete Turn comparison still needs
+ordinary admission, changed constraints in the same session, interrupted
+recovery, once-only settlement, and complete costs on the declared profile.
+[M1 prompt and evaluator](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179).
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
