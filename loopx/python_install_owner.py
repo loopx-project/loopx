@@ -277,14 +277,32 @@ _CORE_DEPENDENCY_CONSTRAINT = re.compile(
 
 
 def core_upgrade_requires_matched_release() -> bool:
-    """Preserve installed version constraints when the next Core version is unknown."""
-    # Installed metadata does not record selected extras. Include conditional
-    # constraints so a package with an active optional dependency stays usable.
+    """Preserve installed Core constraints that can apply to this environment."""
     return any(
-        _CORE_DEPENDENCY_CONSTRAINT.match(requirement)
+        _CORE_DEPENDENCY_CONSTRAINT.match(requirement) and _core_constraint_applies(requirement, installed)
         for installed in distributions()
         for requirement in installed.requires or ()
     )
+
+
+def _core_constraint_applies(requirement: str, installed: Distribution) -> bool:
+    if ";" not in requirement:
+        return True
+    try:
+        from packaging.requirements import Requirement
+
+        marker = Requirement(requirement).marker
+        if marker is None:
+            return True
+        provided_extras = installed.metadata.get_all("Provides-Extra")
+        if not provided_extras:
+            # Legacy metadata can reference an extra without declaring it.
+            return marker.evaluate(context="requirement")
+        # Installed metadata records possible extras, not the selected ones.
+        return any(marker.evaluate(environment={"extra": extra}) for extra in ("", *provided_extras))
+    except (KeyError, ModuleNotFoundError, ValueError):
+        # An unreadable condition cannot justify a standalone Core upgrade.
+        return True
 
 
 @dataclass(frozen=True)

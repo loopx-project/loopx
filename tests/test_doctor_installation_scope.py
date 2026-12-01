@@ -5,6 +5,7 @@ from importlib.metadata import PathDistribution, distributions
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -639,17 +640,26 @@ def test_runtime_distribution_only_defers_for_matching_meta(
 
 
 @pytest.mark.parametrize(
-    ("requirement", "constrained"),
+    ("requirement", "provided_extra", "constrained"),
     [
-        (None, False),
-        ("loopx-core", False),
-        ("loopx-core-tools==2.4.1", False),
-        ("loopx-core==2.4.1", True),
-        ('LoopX_Core [standard] (== 2.4.1); extra == "installed-suite"', True),
+        (None, None, False),
+        ("loopx-core", None, False),
+        ("loopx-core-tools==2.4.1", None, False),
+        ("loopx-core==2.4.1", None, True),
+        ('LoopX_Core [standard] (== 2.4.1); extra == "installed-suite"', None, True),
+        (f'loopx-core==2.4.1; sys_platform != "{sys.platform}"', None, False),
+        (f'loopx-core==2.4.1; sys_platform == "{sys.platform}"', None, True),
+        (f'loopx-core==2.4.1; sys_platform != "{sys.platform}" or python_version >= "3.11"', None, True),
+        (f'loopx-core==2.4.1; sys_platform != "{sys.platform}" and extra == "suite"', "suite", False),
+        (f'loopx-core==2.4.1; sys_platform == "{sys.platform}" and extra == "preview-suite"', "Preview_Suite", True),
     ],
 )
 def test_core_install_detects_reverse_dependency_from_installed_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str | None, constrained: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requirement: str | None,
+    provided_extra: str | None,
+    constrained: bool,
 ) -> None:
     core = tmp_path / "loopx_core-2.4.1.dist-info"
     core.mkdir()
@@ -658,8 +668,11 @@ def test_core_install_detects_reverse_dependency_from_installed_metadata(
     if requirement is not None:
         peer = tmp_path / "loopx_workspace-2.4.1.dist-info"
         peer.mkdir()
+        optional_feature = f"Provides-Extra: {provided_extra}\n" if provided_extra else ""
         (peer / "METADATA").write_text(
-            f"Name: loopx-workspace\nVersion: 2.4.1\nRequires-Dist: {requirement}\n", encoding="utf-8",
+            "Metadata-Version: 2.1\nName: loopx-workspace\nVersion: 2.4.1\n"
+            f"{optional_feature}Requires-Dist: {requirement}\n",
+            encoding="utf-8",
         )
     monkeypatch.setattr(doctor, "_python_distribution_owning_module", lambda _: PathDistribution(core))
     monkeypatch.setattr(python_install_owner, "distributions", lambda: distributions(path=[str(tmp_path)]))
