@@ -581,3 +581,68 @@ test('inline handoff composer supports pasting and picking images, blocks text-o
   assert.equal(start?.data?.images?.length, 1);
   assert.match(String(start?.data?.text ?? ''), /<loochat-fork-anchor>/);
 });
+
+test('inline handoff composer discards delayed model refresh from the previous agent after switching agents', async () => {
+  const root = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '切换竞态主线' }) })).json();
+  await api(daemon, `/api/threads/${root.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '验证切 Agent 时延迟模型刷新' }) });
+  await waitTurnDone(root.id, 1);
+
+  await openUi(page, daemon);
+  await page.locator('.sidebar-inner').getByText('切换竞态主线').first().click();
+  await page.getByText('hi there 验证切 Agent 时延迟模型刷新').waitFor({ timeout: 10_000 });
+
+  await page.locator('.topbar-more').click();
+  await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+  const box = page.locator('.handoff-composer');
+  await box.waitFor();
+
+  // Hold the real pi refresh response so it resolves AFTER switching to Antigravity (agy).
+  let releasePiRefresh = null;
+  let piRefreshCaptured = null;
+  const piCaptured = new Promise((resolve) => { piRefreshCaptured = resolve; });
+  const piGate = new Promise((resolve) => { releasePiRefresh = resolve; });
+
+  const routePattern = '**/api/agents/pi/models?refresh=1';
+  await page.route(routePattern, async (route) => {
+    const response = await route.fetch();
+    const body = await response.body();
+    piRefreshCaptured?.();
+    await piGate;
+    await route.fulfill({ response, body });
+  });
+
+  try {
+    // Open pi's model picker to trigger the delayed refresh, then close it and switch to Antigravity.
+    await box.locator('.model-control-trigger').click();
+    await piCaptured;
+    await page.keyboard.press('Escape');
+
+    await box.locator('.composer-context .agent-btn').click();
+    await page.locator('.pop-panel .pop-item', { hasText: /Antigravity|agy/i }).first().click();
+
+    // Wait for Antigravity's own catalog ("Fast") to load and appear on the picker trigger.
+    await box.locator('.model-control-trigger', { hasText: /Fast/ }).waitFor({ timeout: 10_000 });
+
+    // Release the stale pi refresh response and verify Antigravity's model stays intact.
+    releasePiRefresh?.();
+    await page.waitForTimeout(300);
+
+    const agentLabel = (await box.locator('.composer-context .agent-btn').innerText()).trim();
+    assert.match(agentLabel, /Antigravity|agy/i);
+    const triggerText = (await box.locator('.model-control-trigger').innerText()).trim();
+    assert.match(triggerText, /Fast/, `expected Antigravity model Fast to stay selected, got "${triggerText}"`);
+    assert.doesNotMatch(triggerText, /Think/, `stale pi model Think must not overwrite Antigravity, got "${triggerText}"`);
+
+    // Open the picker once more (with fresh agy catalog) and verify pi's Think is absent while Fast is present.
+    await box.locator('.model-control-trigger').click();
+    if (await page.locator('.pop-panel .effort-model').count()) await page.locator('.pop-panel .effort-model').click();
+    await page.getByRole('menuitemradio', { name: /^Fast\b/ }).waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByRole('menuitemradio', { name: /^Think\b/ }).count(), 0);
+    await page.keyboard.press('Escape');
+    await box.getByRole('button', { name: '取消' }).click();
+    await box.waitFor({ state: 'detached', timeout: 5_000 });
+  } finally {
+    releasePiRefresh?.();
+    await page.unroute(routePattern);
+  }
+});

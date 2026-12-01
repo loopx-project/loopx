@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentInfo, Api, ModelOption, OutgoingImage, Thread } from '../api';
 import type { ReferenceAction } from '../context-references';
 import type { ReferenceSource } from './ContextReferences';
@@ -7,6 +7,7 @@ import { Composer, type DraftNote } from './Composer';
 import { AgentPicker, ModelPicker, WorkspacePicker, effortsForModel, imagesBlocked, imagesNote, speedsForModel, type DiscoveredAccount } from './Pickers';
 import { AgentMark, IconClose, IconFork, IconHandover } from './icons';
 import { t } from '../i18n';
+import { createModelCatalogLoader, type ModelCatalogLoader } from '../handoff-models';
 import './fork-subchat.css';
 
 export interface HandoffChoice {
@@ -99,8 +100,30 @@ export function HandoffComposer({
   const [speed, setSpeed] = useState<string | null>(thread.speed ?? null);
   const [worktree, setWorktree] = useState(false);
 
+  const apiRef = useRef(api);
+  apiRef.current = api;
+
+  const loaderRef = useRef<ModelCatalogLoader | null>(null);
+  if (!loaderRef.current) {
+    loaderRef.current = createModelCatalogLoader({
+      initialAgent: thread.agent,
+      fetchModels: (targetAgent, refresh) => apiRef.current.models(targetAgent, refresh),
+      onCommit: (_targetAgent, list) => {
+        setModels(list);
+        setModel((cur) => (cur && list.some((m) => m.id === cur || m.efforts?.some((e) => `${m.id}-${e}` === cur)) ? cur : null));
+      },
+    });
+  }
+
+  useEffect(() => {
+    const loader = loaderRef.current!;
+    loader.mount();
+    return () => loader.dispose();
+  }, []);
+
   // Sync if target changes while mounted (e.g. re-opening on another thread).
   useEffect(() => {
+    loaderRef.current?.setActiveAgent(thread.agent);
     setAgent(thread.agent);
     setModels(modelsByAgent?.[thread.agent] ?? []);
     setModel(thread.model ?? null);
@@ -115,29 +138,17 @@ export function HandoffComposer({
   const hasModelCatalog = activeCaps?.modelCatalog !== false;
 
   const fetchModels = (targetAgent: string, refresh = false) => {
-    if (!targetAgent) return;
-    void api
-      .models(targetAgent, refresh)
-      .then((list) => {
-        setModels(list);
-      })
-      .catch(() => undefined);
+    if (!targetAgent || !hasModelCatalog) return;
+    void loaderRef.current?.load(targetAgent, refresh);
   };
 
   useEffect(() => {
-    let alive = true;
+    const loader = loaderRef.current!;
+    loader.setActiveAgent(agent);
     const cached = modelsByAgent?.[agent];
     setModels(cached ?? []);
-    if (!agent || !hasModelCatalog) return () => { alive = false; };
-    void api
-      .models(agent)
-      .then((list) => {
-        if (!alive) return;
-        setModels(list);
-        setModel((cur) => (cur && list.some((m) => m.id === cur || m.efforts?.some((e) => `${m.id}-${e}` === cur)) ? cur : null));
-      })
-      .catch(() => undefined);
-    return () => { alive = false; };
+    if (!agent || !hasModelCatalog) return;
+    void loader.load(agent, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, agent, hasModelCatalog]);
 
@@ -154,6 +165,7 @@ export function HandoffComposer({
   }, [onCancel]);
 
   const pickAgent = (next: string) => {
+    loaderRef.current?.setActiveAgent(next);
     setAgent(next);
     if (next === thread.agent) {
       setModel(thread.model ?? null);
