@@ -176,6 +176,32 @@ def test_real_claude_stdio_mcp_binding_and_identity_gate(tmp_path):
                 assert contract["mcp_channel"]["vision_authoring"]["fields"]["vision_patch"]["acceptance_summary"] == 420
                 rejected = await session.call_tool("claim_task", {"todo_id": "todo_reducer", "agent_id": "other-agent"})
                 assert json.loads(rejected.content[0].text)["ok"] is False
+
+                entry = REPO / "loopx/claude_goal_mode/scripts/goalmode_cmd.py"
+                nested = project / "nested"
+                nested.mkdir()
+                subprocess.run(
+                    [sys.executable, str(entry), "off"],
+                    check=True, cwd=nested, env=params.env, capture_output=True, timeout=30,
+                )
+                assert not (project / ".claude" / "loop.md").exists()
+                for tool, arguments in (
+                    ("host_prompt", {}),
+                    ("should_run", {}),
+                    ("claim_task", {"todo_id": "todo_reducer", "agent_id": runner.shared.AGENT}),
+                ):
+                    stopped = await session.call_tool(tool, arguments)
+                    assert json.loads(stopped.content[0].text)["ok"] is False
+
+                subprocess.run(
+                    [sys.executable, str(entry), "on"],
+                    check=True, cwd=nested, env=params.env, capture_output=True, timeout=30,
+                )
+                resumed = await session.call_tool("should_run", {})
+                resumed_guard = json.loads(resumed.content[0].text)
+                assert resumed_guard["ok"] is True
+                assert resumed_guard["goal_id"] == runner.shared.GOAL
+                assert resumed_guard["selected_todo"]["todo_id"] == "todo_reducer"
     asyncio.run(exercise())
     assert state.read_bytes() == before
 

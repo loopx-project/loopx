@@ -126,8 +126,15 @@ server load.
 /loopx <task>     # set up a goal for this project + write .claude/loop.md
 /loop             # native runtime drives the loop  (or `/loop 10m` for a fixed cadence)
 /loopx status     # goal objective, state, and todos
-/loopx off        # remove .claude/loop.md (native /loop then has nothing to run)
+/loopx off        # disarm LoopX Goal mode for this project
 ```
+
+The Claude MCP adapter reads the project's armed state on every call. After
+`/loopx off`, a pending Claude wakeup cannot start LoopX work through that
+adapter. The Goal and its Todos remain available via `/loopx status`. Use
+`/loopx on` to re-arm the project. Claude owns the native timer. Press Esc
+while a self-paced loop waits, or ask Claude to cancel a fixed-interval job.
+See [Claude Code's scheduling controls](https://code.claude.com/docs/en/scheduled-tasks#stop-a-loop).
 
 ## Uninstall
 
