@@ -54,7 +54,7 @@ from tests.control_plane.canonical_authority_fixture import (
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
 _ORIGINAL_SUBPROCESS_RUN = subprocess.run
-_IN_SETTLEMENT_CLI_MODULE = False
+_INPROCESS_CLI_ENABLED = False
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL_ID = "settlement-cli-fixture"
@@ -73,24 +73,24 @@ SELECTED_REPLAN_TODO_ID = "todo_chain_000000000000"
 @pytest.fixture(scope="module", autouse=True)
 def _module_sqlite_runtime(tmp_path_factory):
     """Share one disposable SQLite-enabled Effect runtime across this module."""
-    global _IN_SETTLEMENT_CLI_MODULE
+    global _INPROCESS_CLI_ENABLED
     sqlite_runtime_tmp = tmp_path_factory.mktemp("quota-settlement-sqlite-runtime")
     mp = pytest.MonkeyPatch()
     isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
     mp.setenv("LOOPX_USAGE_PING", "0")
-    previous_flag = _IN_SETTLEMENT_CLI_MODULE
-    _IN_SETTLEMENT_CLI_MODULE = True
+    previous_flag = _INPROCESS_CLI_ENABLED
+    _INPROCESS_CLI_ENABLED = True
     try:
         yield sqlite_runtime_tmp
     finally:
-        _IN_SETTLEMENT_CLI_MODULE = previous_flag
+        _INPROCESS_CLI_ENABLED = previous_flag
         captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
         mp.undo()
         stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
 
 
 def _can_run_cli_inprocess(argv: list[str]) -> bool:
-    if not _IN_SETTLEMENT_CLI_MODULE:
+    if not _INPROCESS_CLI_ENABLED:
         return False
     if threading.current_thread() is not threading.main_thread():
         return False
