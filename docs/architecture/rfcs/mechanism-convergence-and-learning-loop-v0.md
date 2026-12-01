@@ -726,8 +726,7 @@ route and reject terminal closeout without the original completion validation.
 Readers preserve the original settlement identity and perform no debit. The
 unchanged runtime at the pinned base and author/composition sources supports
 this path; the obsolete test consumer failed before its reader migration.
-This scripted exercise qualifies the local caller path. Model adoption on that
-staged path, calibration, matched-budget and cross-task benefit remain open.
+This scripted exercise qualifies the local caller path.
 
 **Native feedback on one installed Todo (2026-11-30).** Two native Codex CLI
 0.172.0 Turns with GPT-6.2-Sol ran on SQLite at the [recorded source revision](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b).
@@ -741,9 +740,25 @@ native counters.
 Offline checks with the original validator reject an unrelated reference and
 modified output. The validator also accepts a contradictory plan carrying the
 genuine reference. The ordered native tool record establishes the observed
-method use, and the validator establishes the artifact result. Actual adoption
-of the captured reader, the current integrated route, matched outcome gains
-and comparable complete costs remain open.
+method use, and the validator establishes the artifact result.
+
+**Captured feedback in the native Codex App route.** The route-comparison fixture
+started from one settled result in isolated SQLite with a hard lease. Two native
+Turns used Codex App server 0.172.0 and GPT-5.6-Sol at medium effort, with 180
+seconds per Turn. The first Host followed the selected Turn's captured review,
+Explore and writeback commands. It saved a decision naming the original finding
+and revision before settling the review with one debit. The next Host read the
+new Turn capture and ran the recorded comparison on the same Todo. The original
+captures and released result were preserved. Independent enumeration checked all
+three allowed routes and accepted cost one. It also verified that the proposed
+route matched the executed candidate.
+
+The two native Turns took 153.904 and 50.350 seconds. The fixture stopped at
+independent artifact acceptance for the second Turn, before its terminal
+writeback. The single example establishes captured-reader use and subsequent
+work on this route. Comparable complete costs, matched benefit, forecast
+calibration and transfer remain open.
+[LoopX source revision](https://github.com/loopx-project/loopx/commit/27ff8373a06a6ecc07c25a5070025d2df7528205)
 
 Direct `run-once` recovery now carries that committed replay through both the
 ordinary writeback callback and its resolver. A verified original receipt repair
