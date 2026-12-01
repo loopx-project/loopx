@@ -13,6 +13,7 @@ from loopx.control_plane.quota.execution_preparation import (
 from loopx.rollout_event_log import (
     append_rollout_event,
     build_rollout_event,
+    load_rollout_events,
     rollout_event_log_path,
 )
 from tests.control_plane.test_execution_loss_closeout_cli import (
@@ -154,9 +155,9 @@ def test_completed_todo_under_reclaimed_lease_requires_guard_takeover_then_settl
 def test_completed_lease_takeover_ignores_foreign_goal_instance_accounting(
     tmp_path, monkeypatch, capsys, provider,
 ):
-    """Historical accounting events from another Goal instance or another
-    settlement identity must not suppress completed_lease_takeover for the
-    current Turn."""
+    """Historical accounting events from another Goal instance (including the
+    same Todo's writeback and spend) or another settlement identity must not
+    suppress completed_lease_takeover or legacy writeback/spend receipts."""
     context = _fixture(tmp_path, monkeypatch, capsys, provider, source_profile=False)
     cli = context["cli"]
     code, completed = cli(
@@ -176,9 +177,9 @@ def test_completed_lease_takeover_ignores_foreign_goal_instance_accounting(
         "goal_instance_id": "ginst_11111111111111111111111111111111",
     }
 
-    # Record historical accounting events from another Goal instance (same
-    # textual goal_id, agent_id, and turn_instance_id, including an exact-match
-    # settlement_effect_id) plus a same-instance event for another Todo/effect.
+    # Record historical accounting events from another Goal instance — both
+    # another Todo and the exact same Todo's refresh_state / quota_spend /
+    # todo_supersede — plus a same-instance event for another Todo/effect.
     append_rollout_event(
         log_path,
         build_rollout_event(
@@ -190,6 +191,34 @@ def test_completed_lease_takeover_ignores_foreign_goal_instance_accounting(
             run_id=TURN,
             status="applied",
             summary="historical writeback from another Goal instance",
+            details={"settlement_effect_id": effect_id},
+        ),
+    )
+    foreign_same_todo_refresh = append_rollout_event(
+        log_path,
+        build_rollout_event(
+            goal_id=context["goal_id"],
+            goal_ref=foreign_goal_ref,
+            event_kind="refresh_state",
+            agent_id=OWNER,
+            todo_id=context["todo"],
+            run_id=TURN,
+            status="applied",
+            summary="historical same-Todo writeback from another Goal instance",
+            details={"settlement_effect_id": effect_id},
+        ),
+    )
+    foreign_same_todo_spend = append_rollout_event(
+        log_path,
+        build_rollout_event(
+            goal_id=context["goal_id"],
+            goal_ref=foreign_goal_ref,
+            event_kind="quota_spend",
+            agent_id=OWNER,
+            todo_id=context["todo"],
+            run_id=TURN,
+            status="spent",
+            summary="historical same-Todo spend from another Goal instance",
             details={"settlement_effect_id": effect_id},
         ),
     )
@@ -225,6 +254,7 @@ def test_completed_lease_takeover_ignores_foreign_goal_instance_accounting(
     assert cold_before_guard is not None
     assert cold_before_guard.replay_phase == "settlement_pending"
     assert cold_before_guard.writeback_event is None
+    assert cold_before_guard.spend_event is None
 
     before_takeover_lines = _receipt_lines(context)
     code, decision = cli(*_guard_args(context))
@@ -260,9 +290,20 @@ def test_completed_lease_takeover_ignores_foreign_goal_instance_accounting(
     assert settled["settlement_identity"] == plan["identity"]
     assert _spend_run_count(context["runtime"]) == 1
 
+    settled_readback = _readback(context)
+    assert settled_readback is not None and settled_readback.replay_phase == "settled"
+    assert settled_readback.writeback_event is not None
+    assert settled_readback.writeback_event["event_id"] != foreign_same_todo_refresh["event_id"]
+    assert "goal_ref" not in settled_readback.writeback_event
+    assert settled_readback.spend_event is not None
+    assert settled_readback.spend_event["event_id"] != foreign_same_todo_spend["event_id"]
+    assert "goal_ref" not in settled_readback.spend_event
+    events_after_settle = load_rollout_events(log_path)
+
     code, replay = cli(*args)
     assert code == 0 and replay["idempotent_replay"], replay
     assert _spend_run_count(context["runtime"]) == 1
+    assert len(load_rollout_events(log_path)) == len(events_after_settle)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
