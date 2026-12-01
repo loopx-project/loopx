@@ -183,7 +183,7 @@ type OpenWorkLedgerItem = {
 - **不按时间窗截断未结事项：** 账本绝不因“超过 3 天/7 天”丢掉未结工作。旧会话只读取轻量轮廓（`title`、`cwd`、最后一次用户提问、最后一轮 `[进度]`/结果摘要），无法判定的标 `unknown` 并给出核验提示。
 - **语义词汇登记：** `phase`、`validation` 与 `replanSignal` 为 Workbench/管家侧投影闭集，映射自 Core `completion_validation` 与 Todo 状态，不侵入 Core 线协议；实现前按 [语义词汇 diff advisory](../../../CONTRIBUTING.md#check-new-semantic-vocabulary-while-developing) 登记。
 - **直接复用主干 `turn_context_cache.py` 并叠加 Workbench 修订号：** Core Goal 部分原样复用 `#9320` 已交付的 `turn_context_cache.py`（受 `LOOPX_MANAGER_CONTEXT_CACHE`、权威存储摘要与 SSH/远端证据守卫保护），与 Workbench 内存中的 `(threads_revision, local_sessions_index_revision)` 合成，使未变更热读在 `< 100 ms` 返回且不触碰 Core 缓存失效规则。
-- **可重建的中英 2/3-gram 文件排除索引 + SQLite FTS：** 针对 SQLite FTS 分词无法覆盖英文词中子串（如搜 `uild` 命中 `build`）及 1–2 个汉字精确子串检索的问题，`steward_sessions_find` 在 SQLite FTS 之上配套纯本地 `.search/` 分段排除缓存：对 NFC 归一化小写字符流，**宽字符（中日韩/Emoji）提 2-gram、窄字符（ASCII）提 3-gram、中英交界提跨界 2-gram**（单汉字走有序键前缀范围扫描）。查询时先核对 `stat(path, mtime_ns, size)`，索引**只负责排除绝不可能命中的会话文件**，剩余候选再走精确匹配——因此索引落后、损坏或直接 `rm -rf .search` 都零丢召回、零数据库 WAL 写放大，后台自动增量重建。
+- **可重建的中英 2/3-gram 文件排除索引与 SQLite FTS。** `steward_sessions_find` 用本地 `.search/` 缓存配合 FTS 排序，支持英文词中子串和短 CJK 查询。文本经 NFC 归一化并转为小写，宽字符提 2-gram，窄字符段提 3-gram，两者交界提跨界 2-gram。单字 CJK 查询可用有序键前缀范围扫描。索引只有同时满足三个条件才可排除某个来源。索引段绑定精确匹配将读取的同一内容版本，清单和倒排记录来自同一完整生成批次，且索引能表达本次查询。`stat(path, mtime_ns, size)` 只作为新鲜度线索。内容版本、生成批次或查询覆盖无法确认时，包括索引缺失或重建中断，直接扫描获授权的原文。剩余候选经原文精确匹配。索引在后台重建，不增加 SQLite WAL 写入。
 
 **管家会话工具与调用方凭证 socket 鉴权：**
 Workbench 本地 socket 上的全部 `steward_*` 与 `session_handoff` 接口强制校验宿主签发的督办角色凭证与进程归属（仅限已验证管家会话及获授权限范围内的 L3 `Task Leader`）；L4 worker 进程或任意非督办本地子进程调用一律 fail-closed 返回 `403 unauthorized_caller_role`。
@@ -238,7 +238,7 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 **规则优先、小模型殿后的分拣与原文精确子串核验：**
 - `408/429/503` 瞬时错误（归 `AutoRetry`）、套餐耗尽切号、运行超时计时与带结构化 `[进度]` / `completion_validation` 标记的轮次，`100%` 由确定性代码直接分流，**零模型调用**。
 - 仅当受督办会话停在无结构化标记的自由文本末尾（`trailing_question` 候选）时，才调用一次已配置轻量模型做结构化分拣（区分 `completed_claim | ordinary_question | human_decision | idle_unfinished` 并可提取 2–4 个点选按钮）。
-- **原文精确子串防幻觉校验（失败 fail-open）：** 渲染点选卡前，宿主代码强制校验模型提取出的 `question_quote` **必须是 Agent 最后一条回复正文的逐字精确子串**。一旦轻量模型报错、超时或未通过精确子串核验，立即丢弃合成选项并 **fail-open** 直接附上 Agent 末尾原文片段，确保 `0` 漏报、`0` 编造提问。
+- **核对点选卡中的问题与选项。** 原生 `question` 卡使用宿主当前的结构化问题和稳定选项 ID。自由文本的 `question_quote` 必须是 Agent 最后一条回复的逐字子串，每个展示选项都须对应这段引用中明确给出的一个选项。任一选项无法唯一核实，或分拣报错、超时，均移除全部生成按钮，展示原文片段并保留人工回复入口。自动回复前沿用已有动作授权和当前轮次复核。
 
 **`SupervisionGrant` 可表达动作枚举 vs. 保守 S3 首版默认授权：**
 - 设置提供独立开关 `ledger.capture`（默认 `true`）、`supervision.enabled`（默认 `false`）、`steward.topic_lanes`（owner 私聊默认 `true`）与 `steward.auto_thread_on_busy`（默认 `false`），仅允许用户在前端设置中修改。
@@ -276,7 +276,7 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
   具体执行会话  ◀── L3 受控 Task Leader（<=8 个 L4 worker）+ 升级/挂接的 Workbench 与本机会话
 ```
 
-1. **零仪式感升级与挂接（`会话 -> Goal`）：** 用户对任意会话说“归到 X 目标”或“升级成长期目标持续跑”时，调用 Core 既有 `goal.create`（`open_session=false`）或 `external_conversations` / `adapters/loopx/binding.ts` 绑定事务，保留原线程 ID、历史与 worktree，将督办权威移交 Core Todo 与 `completion_validation`。未升级会话对 Core 零写入。
+1. **零仪式感升级与单权威移交（`会话 -> Goal`）：** 用户对任意会话说“归到 X 目标”或“升级成长期目标持续跑”时，先落盘带稳定操作 ID（`proposalId` / 挂接请求 ID）的移交意图回执，并在 Workbench 督办动作所有者处封锁原 `SupervisionGrant`（排空在途督办动作并拒绝未发出的旧重试），再调用 Core 既有 `goal.create`（`open_session=false`）或 `external_conversations` / `adapters/loopx/binding.ts` 绑定事务，保留原线程 ID、历史与 worktree，将续跑权威移交 Core Todo 与 `completion_validation`。**Core 获准续跑前**，旧督办须已完成排空或在其动作所有者处封锁；若旧动作已提交但结果未确认，或 Core 已提交而 Host 未收到确认即重启，恢复时须按原操作 ID 回读 Core 提交结果与旧动作回执，幂等补齐本地绑定并在对账完成前暂缓新执行，确保同一会话只挂接一次且同一时刻只有一处续跑。未升级会话对 Core 零写入。
 2. **遇阻升级 `Vision/Replan`，替代盲目重试：** 已挂接 Goal 的会话或 Todo 触发 `replan_needed`（同一 Todo 证据连续打回 `≥ 2` 次、实测反例推翻 `Vision`/标尺、或依赖阻塞超预算）时，`steward.background` 立即停止会话级重试并把结构化证据提交给 Core `Vision/Replan`；涉及修改共享验收标准、预算或目标范围时推送清晰的换路线拍板卡。
 3. **跨天心跳续跑与 `quota/stride` 预算节奏：** 并入活跃 Goal 后，即便所有交互终端关闭，Core heartbeat/scheduler 与 `automatic_resume` 仍在 `quota` 与 `Stride/Yardstick` 包络内跨天唤醒就绪 Todo。
 4. **进度问答补齐 Goal 轨迹线：** 汇总进度时按 Goal 聚合报告*距最终验收差距、本窗口实证增量、配额消耗/剩余及维持原路线或重规划判断*，其后列出独立受督办/观察态会话及未结 `concern` 叮嘱。
@@ -326,12 +326,12 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 | 主张 | 测试或证据 | 要求结果 | 边界与排除项 |
 | --- | --- | --- | --- |
 | **A1 · 统一账本、S1 只读定位 `@会话` 与缓存合成**（`GQ09/GQ10`） | 覆盖活跃/停止 Goal、Workbench 线程、自开 CLI 会话、超 30 天未结会话、交接链与离线源的真值集测试 + S1 输入框 `@会话` 行为检查 | 未结项召回率、阶段正确率、链接有效率均为 `100%`；多页总数一致；`turn_context_cache.py` + Workbench 修订号未变时热读 `< 100 ms`；S1 中 `@会话` 仅定位并打开目标会话（或既有已绑定 Goal 入口），对未绑定会话 `0` 导入、`0` 发消息 | 不证明真实模型措辞质量 |
-| **A2 · 中英子串找会话命中率与 `.search/` 排除等价性**（`GQ02`） | `≥ 50` 条找会话回放（含 `≥ 20` 条自开会话、1–2 个汉字词项与英文词中子串）+ `rm -rf .search` / `mtime` 过期注入 | 总体与自开子集首选命中率均 `≥ 90%`（附 Wilson 95% 区间）；索引正常、删除、过期三种状态下与原始全扫召回率 `100%` 一致 | 单机索引范围，不含未挂载远端磁盘 |
+| **A2 · 中英子串找会话命中率与 `.search/` 排除等价性**（`GQ02`） | 回放 `≥ 50` 次查询，覆盖 `≥ 20` 条自开会话，含 1–2 字 CJK 和英文词中子串。删除索引、注入过期时间戳、在两次文件写入之间中断重建，并改写轨迹引入新命中，同时保持路径、字节数和 `mtime_ns` 不变。包含索引无法表达的查询。 | 总体与自开子集首选命中率均 `≥ 90%`（附 Wilson 95% 区间）。召回与原文全扫 `100%` 一致，每个不确定来源中的实际命中均能找回。 | 单机索引范围，不含未挂载远端磁盘 |
 | **A3 · 显式话题分道、`lobby` 确定性路由、效果封锁软抢占、同目录 FIFO 写锁与锚点重置**（`GQ03/GQ08`） | 并发集成测试：跑 `session_handoff` 任务（含两个指向同一非 worktree 目录的可写任务、worker 进程调 `steward_*` socket）+ 连续 200 轮模拟 `steward.background` + 飞书显式 `root_id` 话题提问 + `lobby` 忙碌时顶层新消息 + `steering: False` 宿主“查账本后、interrupt 前首次写入”交错竞态用例 | 显式 `root_id` 话题零队头锁等待并发作答；忙碌时顶层消息确定性留在 `lobby` 并合并同车道追发；扫描后 interrupt 前出现首次写入的交错用例由原子效果封锁拒绝旧写入或安全转入排队，重复效果执行数为 `0`；同目录非 worktree 可写任务严格串行（并发重叠 `0`）；worker 调督办 socket 返回 `403`；S2 `@会话 <消息>` 强制校验 `workdir` 与 `expected_last_turn_id` 并原车道回传；第 200 轮 `steward.background` 非缓存输入漂移 `< 10%` | 上游供应商网络首包时延仍受宿主约束 |
-| **A4 · 保守首版授权、`question`-only 红线、原文子串核验与六类边界**（`GQ07/GQ08`） | 真实 daemon + 故障注入：`429`、配额耗尽、缺路径、`20` 个原生 `permission`/`plan`/`secret_run` 确认框、`20` 条末尾自由文本追问（含注入非原文子串的幻觉分拣输出）、全部六类边界、用户先手回复，以及仅获续接授权（`["continue", "retry"]`，不含 `switch_model`/`split`/`answer_choice`）的反例组 | `0 / 20` 权限/计划/密钥确认框被自动批准；仅获续接授权组中模型切换、拆分与代答全部保持待决（越权执行数 `0`）；渲染出的点选卡 `100%` 命中 Agent 原文精确子串，幻觉分拣全部 fail-open 回退原文片段（漏单数 `0`）；可恢复故障自处理 `≤ 1` 次；用户先手使待发动作返回 `409` | 受控注入不替代跨周真实使用 |
+| **A4 · 保守首版授权、`question`-only 红线、点选卡核验与六类边界**（`GQ07/GQ08`） | 在 daemon 注入 `429`、配额耗尽、缺路径、`20` 个原生 `permission`/`plan`/`secret_run` 确认框、`20` 条自由文本追问、六类边界、用户先手回复和仅获续接授权的 `["continue", "retry"]`。覆盖带稳定选项 ID 的原生问题。包含错引原文，以及正确引用“导出 CSV 还是 JSON？”但编造 XML 按钮的反例。 | 受保护弹窗自动批准数为 `0 / 20`。续接授权下，`switch_model`、`split` 和 `answer_choice` 均保持待决。所有展示选项都来自当前结构化问题或已核验引用中的明确选项。两个反例均展示原文和人工回复入口，生成按钮数为 `0`。可恢复故障处理 `≤ 1` 次。用户先手使待发动作返回 `409`。 | 受控注入仅验证此处行为 |
 | **A5 · 完成证据门禁**（`GQ07`） | 六类缺证据样本（仅写“测试通过”、缺产物、旧提交证据、实际入口失败、部分完成、串用他处回执）+ 完整证据样本 | `6 / 6` 缺证据样本全部标 `missing/failed` 打回工作会话、不推待验收；齐全样本进入 `review` | 督办会话本身不重跑小时级长测试 |
 | **A6 · 15 秒合并推送、60 秒兜底与 `concern -> concern_report` 闭环**（`GQ09`） | 虚拟时钟多任务并发触发、前台注册 `concern` + 目标结项、L2 协调者常规进展静默压测、60s 督办超时与窗口内重启测试 | 15s 内拍板与 `concern_report` 合成 `1` 条推送；未结 `concern` 仅在收到 `concern_report` 回执后关闭且跨重启不丢；L2 常规进展唤醒管家次数为 `0`；60s 超时仅兜底人工拍板与已触发叮嘱（重复推送 `0`） | 飞书真机移动端推送时延另行实测 |
-| **A7 · 升级 Goal 与 `Vision/Replan` 重规划** | 把运行中的 Workbench 会话升级为 Core Goal，连续注入 `2` 次证据打回与指标反转，随后关闭所有交互会话等待心跳 | 会话无损绑定 Goal 且历史保留；第二次打回停止盲目重试并触发 `Vision/Replan` 生成换路线拍板卡；后续就绪 Todo 在 `quota` 内由心跳正常唤醒 | 单 Goal 集成不替代多任务对照实验 |
+| **A7 · 升级 Goal 单权威交接与 `Vision/Replan` 重规划** | 已有待发 Workbench 督办重试时，把运行中的会话挂入 Core Goal，并注入“Core 已提交但 Host 未收到确认即重启”的交错故障；重启后同时恢复旧待发督办动作并重试同一挂接。交接完成后再连续注入 `2` 次证据打回与指标反转，随后关闭所有交互会话等待心跳 | 旧待发督办动作在动作所有者处被拒绝，或对已提交结果沿原回执完成对账，结果未确认前暂缓新的 Core 续跑；重试挂接沿原操作回执只挂接一次且无损保留历史，最终只有 Core 一处续跑（`0` 次双跑）；第二次打回停止盲目重试并触发 `Vision/Replan` 生成换路线拍板卡；后续就绪 Todo 在 `quota` 内由心跳正常唤醒 | 单 Goal 集成不替代多任务对照实验 |
 | **A8 · 逐开关相对 `49881d5a3` 的关闭态严格等价** | 分别关闭 `supervision.enabled`、`steward.topic_lanes`、`session_handoff` 与 `ledger.capture`，跑 `context_handoff`、`continuous_monitor`、`turn_context_cache.py`、`steward_triage`、统一看板、Agents 页与 `AutoRetry` 回归集 | 关闭 `steward.topic_lanes` 时 `steward.background.<binding_id>` Goal 监控隔离继续生效；关闭 `ledger.capture` 时 `LOOPX_MANAGER_CONTEXT_CACHE` 继续生效；相对 `49881d5a3` 零行为与协议回归 | — |
 | **A9 · 一周真实日常使用** | 开启前完整 7 天基线 vs. 开启后完整 7 天日常实测 | 每活跃日手动打开非管家会话次数下降 `≥ 30%`，同时 A1–A4 不退步；完整披露任务量与活跃天数 | 单人前后对比属使用信号，非随机对照因果证明 |
 | **A10 · 长程完整成本与成果对照** | 按[测量模型](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#6-测量模型)在配对任务集上对比“仅单任务重试”与“升级 Goal + `Vision/Replan`” | 报告独立验收成果、完整 token/工具/督办控制税开销、人工介入次数及不确定性；如实保留负向或持平结果 | 默认开启推广需维护者另行审批 |
@@ -339,8 +339,8 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 ## 10. 运行契约
 
 - **巡检与锚点重置开销上限：** 受督办集合为空或状态未变时，30 秒循环只做内存/索引级修订号核对，零子进程、零模型调用；`steward.background` 唤醒时通过首轮锚点重置 + 裁剪工具集保证单轮输入开销恒定有界，不随运行天数增长。
-- **热缓存与 `.search/` 安全：** Core 写入沿用 `turn_context_cache.py` 既有签名机制精准失效；`.search/` 每次查询校验 `stat(path, mtime_ns, size)`，不匹配或重建期间自动回退直接扫描。
-- **崩溃与重启恢复：** 信号游标、15 秒收集窗口、单阻塞恢复计数、同目录 FIFO 写队列、`ConcernRecord`、`session_handoff` 回执与 `steward.background` 锚点元数据全部落盘；重启后先对账在途轮次与效果栅栏再发新动作。
+- **热缓存与 `.search/` 安全。** Core 写入沿用 `turn_context_cache.py` 既有签名机制。Workbench 检索遵循 §5.2。对于无法证实索引覆盖当前内容版本和本次查询的获授权来源，直接扫描原文。
+- **崩溃与重启恢复：** 信号游标、15 秒收集窗口、单阻塞恢复计数、同目录 FIFO 写队列、`ConcernRecord`、`session_handoff` 回执、`会话 -> Goal` 移交意图回执与 `steward.background` 锚点元数据全部落盘；重启后先对账在途轮次、效果栅栏与未确认的 Goal 移交回执再发新动作。
 - **类型化故障可观测：** 本机会话扫描关闭（`LOOCHAT_LOCAL_SCAN=off`）、socket `403 unauthorized_caller_role` 拦截、`max_concurrent_steward_lanes` 满载或授权撤销时，CLI 与前端 `StewardOverview` 均展示明确错误码与修复指引。
 
 ## 11. 规范交付计划
@@ -351,8 +351,8 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 | --- | --- | --- | --- | --- |
 | **S1 · 只读统一账本、2/3-gram + FTS 找会话与只读定位 `@会话`** | Workbench 暴露带调用方凭证鉴权的只读 `steward_ledger_read` / `steward_sessions_find`（SQLite FTS + 可重建 2/3-gram `.search/` 排除索引）/ `steward_session_read`；管家宿主接入并将 `#9320` 已交付的 `turn_context_cache.py` 与 Workbench 修订号合成；前端状态胶囊、仅定位/打开原会话（及既有已绑定 Goal 入口）的 `@会话` 导航与基础度量埋点 | RFC 合入且完成投影词汇登记 | A1、A2、A8 | 设 `ledger.capture=false`，退回纯 Core 读取，同时完整保留主干 `LOOPX_MANAGER_CONTEXT_CACHE` |
 | **S2 · 带栅栏 `session_handoff`、显式飞书话题车道与锚点重置后台路由** | `session_handoff`（`spawn` 与带 `expected_last_turn_id` 栅栏的 `continue`），含 `workdir` 白名单、非 worktree 同目录 FIFO 写互斥锁、督办提示词动态注入，以及 S2 `@会话 <消息>` 受控直发与原车道回传；飞书显式 `root_id` 话题车道（顶层消息确定性留 `lobby`，`steward.auto_thread_on_busy=false`）；同车道合并与原子效果封锁式软抢占；`steward.background.<binding_id>`（`#9320`）首轮锚点重置与督办工具裁剪；L2 静音汇报与 L3 `Task Leader`（`≤ 8` 子 worker）约束 | S1 已合入 | A3、A8 | 关闭 `steward.topic_lanes` 与 `session_handoff`，子车道排空回 `lobby`，同时主干 `steward.background.<binding_id>` Goal 监控隔离继续生效 |
-| **S3 · 规则优先巡检、`question`-only 护栏、原文子串校验分拣与 `concern` 闭环** | 30 秒/事件驱动 Workbench 巡检接入 `steward.background.<binding_id>`、保守首版 `SupervisionGrant`（默认 `["continue", "retry", "answer_choice"]`）、派活三档与 `机器 × 仓库 × 模式` 策略、权限/计划框 `0/N` 自动批准硬拦截、原文子串核验选项分拣（失败 fail-open）、完成证据门禁、`concern -> concern_report` 叮嘱闭环及 15 秒合并拍板推送 | S2 已合入 | A4、A5、A6、A8，随后跑 A9 | 设 `supervision.enabled=false`，停止会话自动督办，保留 Core Goal 后台监控及全部未决拍板卡/叮嘱 |
-| **S4 · 渐进升级 Goal 与长程 `Vision/Replan` 桥接** | 零仪式感 `会话 -> Goal` 升级/挂接（`open_session=false` + `adapters/loopx/binding.ts`）、`replan_needed`（打回 `≥ 2` 次/标尺反转/依赖长阻塞）升级 Core `Vision/Replan`、跨天心跳与 `quota/stride` 回读及 Goal 轨迹汇报 | S3 已合入 | A7、A8、A10 | 关闭 `replan_needed` 自动升级开关，已升级 Goal 继续按标准 Core Goal 规则运行 |
+| **S3 · 规则优先巡检、`question`-only 护栏、原文子串校验分拣与 `concern` 闭环** | 30 秒/事件驱动 Workbench 巡检接入 `steward.background.<binding_id>`、保守首版 `SupervisionGrant`（默认 `["continue", "retry", "answer_choice"]`）、派活三档与 `机器 × 仓库 × 模式` 策略、权限/计划框 `0/N` 自动批准硬拦截、核验结构化问题或原文选项的分拣（§5.4）、完成证据门禁、`concern -> concern_report` 叮嘱闭环及 15 秒合并拍板推送 | S2 已合入 | A4、A5、A6、A8，随后跑 A9 | 设 `supervision.enabled=false`，停止会话自动督办，保留 Core Goal 后台监控及全部未决拍板卡/叮嘱 |
+| **S4 · 渐进升级 Goal 与长程 `Vision/Replan` 桥接** | 零仪式感 `会话 -> Goal` 升级/挂接（`open_session=false` + `adapters/loopx/binding.ts`，含旧督办排空/封锁与重启原回执单权威对账）、`replan_needed`（打回 `≥ 2` 次/标尺反转/依赖长阻塞）升级 Core `Vision/Replan`、跨天心跳与 `quota/stride` 回读及 Goal 轨迹汇报 | S3 已合入 | A7、A8、A10 | 关闭 `replan_needed` 自动升级开关，已升级 Goal 继续按标准 Core Goal 规则运行 |
 
 ## 12. 待决事项
 
@@ -401,5 +401,5 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 ## 附录 E：事故与评审教训
 
 1. **单漏斗前台争锁与软抢占写竞态（TOCTOU）：** 不同飞书话题共用单条前台锁会造成跨话题阻塞，而在 `steering: False` 宿主上仅靠步骤账本历史判断“尚未写入”会漏掉中断送达前的首次写入窗口。*由此沉淀的设计规则：* §5.3 显式 `root_id` 话题分道 + 顶层消息确定性留 `lobby` + 抢占前原子关闭旧 Turn 效果准入并读回零已提交效果（由 A3 交错用例验证）。
-2. **多 Agent 自治督办的五类高频工程踩坑：** 真实督办运行中最易出现五类事故：督办模型顺手替用户点过权限/计划框、总结提问时编造 Agent 没问过的选项、两个可写任务同时改同一个非 worktree 目录互相覆盖、worker 子进程反向调督办工具越权自派活、后台督办会话跑百轮后上下文滚雪球爆掉 token。*由此沉淀的设计规则：* §5.2 调用方凭证 socket 鉴权 + 2/3-gram 排除索引，§5.3 同目录 FIFO 写互斥锁 + 首轮锚点重置与工具裁剪 + 动态提示词注入，以及 §5.4 仅答 `kind: "question"` 硬红线 + 原文精确子串核验（失败 fail-open）+ `concern -> concern_report` 闭环。
+2. **多 Agent 自治督办的五类高频工程踩坑：** 真实督办运行中最易出现五类事故：督办模型顺手替用户点过权限/计划框、总结提问时编造 Agent 没问过的选项、两个可写任务同时改同一个非 worktree 目录互相覆盖、worker 子进程反向调督办工具越权自派活、后台督办会话跑百轮后上下文滚雪球爆掉 token。*由此沉淀的设计规则：* §5.2 调用方凭证 socket 鉴权 + 2/3-gram 排除索引，§5.3 同目录 FIFO 写互斥锁 + 首轮锚点重置与工具裁剪 + 动态提示词注入，以及 §5.4 仅答 `kind: "question"` 硬红线 + 问题及选项来源核验 + `concern -> concern_report` 闭环。
 3. **新特性回滚不得破坏主干既有隔离：** 把 `#9320` 已合入主干的 `steward.background` Goal 监控隔离或 `turn_context_cache.py` 绑到新开关上，会导致回滚新切片时把主干退回旧争锁状态。*由此沉淀的设计规则：* §4.1/§8/A8 严格区分主干已有基线与新增开关，保证逐开关回滚零退步。
