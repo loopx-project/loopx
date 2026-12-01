@@ -922,9 +922,14 @@ def execute_turn_run_once(
             )
 
         execution_started = bool(args.execute)
-        unmeasurable_operation_host = (
+        unmeasurable_host_input = (
             (args.host == "codex-cli" and bool(getattr(args, "codex_operation_tools", False)))
-            or (args.host == "dsh" and bool(getattr(args, "dsh_operation_module", None)))
+            # The private page path is assigned after start admission. Until
+            # then the prepared renderer cannot measure the delivered prompt.
+            or (args.host == "dsh" and (
+                bool(getattr(args, "dsh_operation_module", None))
+                or bool(getattr(args, "dsh_context_pages", False))
+            ))
         )
         result = run_loopx_turn_once(
             payload,
@@ -967,7 +972,7 @@ def execute_turn_run_once(
             ) if raw_argv is not None and goal_admission is not None else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=quiet_turn_option,
-            **({"host_input_renderer": None} if unmeasurable_operation_host else {}),
+            **({"host_input_renderer": None} if unmeasurable_host_input else {}),
         )
         if args.execute:
             result.update(drain_committed_turn_post_writeback_hooks(

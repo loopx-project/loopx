@@ -305,6 +305,7 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
         args,
         workspace=tmp_path,
         environ=resolved,
+        runtime_root=tmp_path,
     )
 
     assert runner({}) == {"ok": True}

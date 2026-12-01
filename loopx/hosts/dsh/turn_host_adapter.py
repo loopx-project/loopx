@@ -429,6 +429,7 @@ class DshHostConfig:
     # Only the resolved operator provider pair belongs in the child runtime;
     # the caller deliberately excludes unrelated service environment values.
     env: Mapping[str, str] | None = None
+    decision_capture_dir: Path | None = None
 
     def resolved_profile(self) -> dict[str, Any]:
         """Return the profile fields this attempt would use, with their source."""
@@ -512,6 +513,7 @@ def _execute_turn_host_request(
     terminal_errors_as_host_failure: bool,
     prepare_session: DshSessionPreparer | None = None,
     warn: Callable[[str], None] | None = None,
+    detail_read_instruction: str | None = None,
 ) -> dict[str, Any]:
     workspace = config.workspace.expanduser().resolve()
     dsh_home = resolve_dsh_home(workspace, config.dsh_home)
@@ -535,7 +537,7 @@ def _execute_turn_host_request(
         )
 
     try:
-        prompt = render_prompt(authority)
+        prompt = render_prompt(authority, detail_read_instruction=detail_read_instruction)
         runner = (
             load_dsh_runner(config.dsh_runner.expanduser().resolve())
             if config.dsh_runner is not None
@@ -673,6 +675,19 @@ def run_dsh_host(
             "dsh_turn_authority_rejected",
             failure_kind="contract_rejected",
         ) from exc
+    if config.decision_capture_dir is not None:
+        from .context_pages import DSH_CAPTURE_READ_INSTRUCTION, dsh_context_pages
+
+        with dsh_context_pages(request, capture_dir=config.decision_capture_dir) as native_read:
+            if native_read is not None:
+                model_input = authority["_model_input"]
+                detail = {**model_input["detail_ref"], "dsh_read": native_read}
+                projected = {**authority, "_model_input": {**model_input, "detail_ref": detail}}
+                return _execute_turn_host_request(
+                    request, projected, config=config, terminal_errors_as_host_failure=True,
+                    prepare_session=prepare_session,
+                    detail_read_instruction=DSH_CAPTURE_READ_INSTRUCTION,
+                )
     return _execute_turn_host_request(
         request,
         authority,
