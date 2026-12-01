@@ -369,15 +369,17 @@ createInterface({ input: process.stdin }).on('line', async line => {
         break;
       }
       const fixtureApproval = text.startsWith('Review fixture metadata');
+      const partialApproval = text === 'Review fixture metadata (partial)';
       if (fixtureApproval || text.includes('run a command')) {
         const id = ++approvalId;
         const toolCall = fixtureApproval
           ? { toolCallId: `fixture-read-${id}`, title: 'Review fixture metadata', kind: 'read', rawInput: { item: 'fixture' } }
           : { toolCallId: `approval-command-${id}`, title: 'Run command' };
-        if (fixtureApproval) update({ sessionUpdate: 'tool_call', ...toolCall, status: 'pending' });
+        if (fixtureApproval) update({ sessionUpdate: 'tool_call', ...toolCall,
+          title: partialApproval ? 'Inspect fixture metadata' : toolCall.title, status: 'pending' });
         const answer = new Promise(resolve => approvals.set(id, resolve));
         out({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { sessionId: conversation,
-          toolCall,
+          toolCall: partialApproval ? { toolCallId: toolCall.toolCallId, title: toolCall.title } : toolCall,
           options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'reject', kind: 'reject_once', name: 'Reject' }] } });
         const marker = join(process.cwd(), 'fixture-approval-step');
         const timer = fixtureApproval ? setInterval(() => {
@@ -387,8 +389,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
           if (action === 'complete') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, status: 'completed' });
           else if (action === 'withdraw') out({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } });
           else if (action === 'progress') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, content: [] });
+          else if (action === 'partial-progress') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId,
+            kind: toolCall.kind, rawInput: toolCall.rawInput, status: 'in_progress' });
           else if (action === 'other-tool') update({ sessionUpdate: 'tool_call_update', toolCallId: `other-fixture-${id}`, status: 'completed' });
-          else if (action === 'revise') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, rawInput: { item: 'revised fixture' } });
+          else if (action === 'revise' || action === 'partial-revise') update({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, rawInput: { item: 'revised fixture' } });
         }, 10) : undefined;
         let res;
         try { res = await answer; } finally { clearInterval(timer); }

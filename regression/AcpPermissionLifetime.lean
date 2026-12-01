@@ -23,4 +23,18 @@ theorem superseded (old fresh : Request) (h : fresh ≠ old) (options : List Nat
 theorem current_offered (r : Request) (options : List Nat) (choice : Nat) (h : choice ∈ options) :
     reply (some r) r options choice = some choice := by simp [reply, h]
 
+def permissionField (requested known : Option Nat) : Option Nat :=
+  requested.orElse fun _ => known
+
+theorem missing_field_uses_known_input (known : Nat) :
+    permissionField none (some known) = some known := rfl
+
+theorem explicit_field_overrides_known_input (requested known : Nat) :
+    permissionField (some requested) (some known) = some requested := rfl
+
+theorem changed_input_differs_from_partial_snapshot (known revised : Nat) (h : revised ≠ known) :
+    some revised ≠ permissionField none (some known) := by
+  change some revised ≠ some known
+  simpa using h
+
 end AcpPermissionLifetime

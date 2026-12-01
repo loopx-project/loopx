@@ -10,8 +10,8 @@ import type { ApprovalDecision, ApprovalRequest } from '../src/adapters/types.js
 const fixture = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
 const input = { text: 'Review fixture metadata', images: [] };
 const cases = [
-  ['current', 'selected'], ['progress', 'selected'], ['other-tool', 'selected'],
-  ['complete', 'cancelled'], ['withdraw', 'cancelled'], ['revise', 'cancelled'],
+  ['current', 'selected'], ['progress', 'selected'], ['partial-progress', 'selected'], ['other-tool', 'selected'],
+  ['complete', 'cancelled'], ['withdraw', 'cancelled'], ['revise', 'cancelled'], ['partial-revise', 'cancelled'],
   ['turn', 'cancelled'], ['policy', 'cancelled'],
 ] as const;
 
@@ -25,8 +25,9 @@ for (const [event, expected] of cases) {
     const decision = Promise.withResolvers<ApprovalDecision>();
     const progress = Promise.withResolvers<void>();
     let requests = 0;
+    const firstInput = event.startsWith('partial-') ? { ...input, text: `${input.text} (partial)` } : input;
     try {
-      const first = session.prompt(input, {
+      const first = session.prompt(firstInput, {
         emit(update) { if (update.type === 'tool.update' || update.type === 'tool.end') progress.resolve(); },
         requestApproval(request) { requests++; opened.resolve(request); return decision.promise; },
       });
@@ -39,9 +40,10 @@ for (const [event, expected] of cases) {
         writeFileSync(`${marker}.tmp`, event);
         renameSync(`${marker}.tmp`, marker);
       }
+      let abortedBeforeChoosing: boolean | undefined;
       if (expected === 'selected') {
         if (event !== 'current') await progress.promise;
-        assert.equal(approval.signal?.aborted, false);
+        abortedBeforeChoosing = approval.signal?.aborted;
         decision.resolve({ optionId: 'allow' });
       }
       assert.equal((await first).stopReason, 'end_turn');
@@ -56,12 +58,13 @@ for (const [event, expected] of cases) {
       assert.equal(next.stopReason, 'end_turn');
       assert.equal(requests, 2);
       const log = join(cwd, 'fixture-approval-replies.jsonl');
+      const evidence = process.env.LOOCHAT_ACP_LIFECYCLE_EVIDENCE;
+      if (evidence) copyFileSync(log, join(evidence, `${event}.jsonl`));
       const records = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
       assert.equal(new Set(records.map(record => record.id)).size, 2);
       const accepted = { outcome: 'selected', optionId: 'allow' };
       assert.deepEqual(records.map(record => record.outcome), [expected === 'selected' ? accepted : { outcome: 'cancelled' }, accepted]);
-      const evidence = process.env.LOOCHAT_ACP_LIFECYCLE_EVIDENCE;
-      if (evidence) copyFileSync(log, join(evidence, `${event}.jsonl`));
+      if (expected === 'selected') assert.equal(abortedBeforeChoosing, false);
     } finally {
       decision.resolve({ cancelled: true });
       await session.close();

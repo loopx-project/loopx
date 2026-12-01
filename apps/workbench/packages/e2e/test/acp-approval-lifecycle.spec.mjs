@@ -16,11 +16,12 @@ before(async () => {
 
 after(async () => { await browser?.close(); await daemon?.stop(); });
 
-async function start(threadId) {
+async function start(threadId, text = 'Review fixture metadata') {
   const turn = await api(daemon, `/api/threads/${threadId}/turns`, {
-    method: 'POST', body: JSON.stringify({ text: 'Review fixture metadata' }),
+    method: 'POST', body: JSON.stringify({ text }),
   });
   assert.equal(turn.status, 202);
+  return turn.json();
 }
 
 for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark']) {
@@ -55,11 +56,21 @@ for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark'])
       await page.getByText('审批已取消 · Review fixture metadata', { exact: true }).waitFor();
       if (shots) await page.screenshot({ path: join(shots, `acp-ended-${variant}.png`), animations: 'disabled' });
 
-      await start(thread.id);
-      await approval.getByRole('button', { name: '允许这一次', exact: true }).click();
+      const { turnId } = await start(thread.id, 'Review fixture metadata (partial)');
+      const allow = approval.getByRole('button', { name: '允许这一次', exact: true });
+      await allow.waitFor();
+      writeFileSync(`${marker}.tmp`, 'partial-progress');
+      renameSync(`${marker}.tmp`, marker);
+      const eventsPath = `/api/threads/${thread.id}/events`;
+      await page.waitForFunction(async ({ eventsPath, token, turnId }) => {
+        const response = await fetch(eventsPath, { headers: { Authorization: `Bearer ${token}` } });
+        return response.ok && (await response.json()).some(event => event.type === 'tool.update' && event.turnId === turnId);
+      }, { eventsPath, token: daemon.token, turnId }, { polling: 100, timeout: 10_000 });
+      if (shots) await page.screenshot({ path: join(shots, `acp-partial-progress-${variant}.png`), animations: 'disabled' });
+      await allow.click();
       await approval.waitFor({ state: 'detached' });
       await stop.waitFor({ state: 'hidden' });
-      const events = await (await api(daemon, `/api/threads/${thread.id}/events`)).json();
+      const events = await (await api(daemon, eventsPath)).json();
       const opened = events.filter(event => event.type === 'approval.request');
       const settled = events.filter(event => event.type === 'approval.resolved');
       assert.equal(opened.length, 2);

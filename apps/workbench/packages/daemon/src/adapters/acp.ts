@@ -535,9 +535,7 @@ export class AcpSession implements AgentSession {
     const options = new Set(params.options.map((o: PermissionOption) => o.optionId));
     if (options.size !== params.options.length) return cancelled;
     const tool = { ...params.toolCall };
-    if (tool.title == null && tool.rawInput == null) {
-      for (const [field, value] of Object.entries(this.toolCalls.get(id) ?? {})) tool[field] ??= value;
-    }
+    for (const [field, value] of Object.entries(this.toolCalls.get(id) ?? {})) tool[field] ??= value;
     const current = { stop: new AbortController(), tool, rpcId };
     turn.calls.set(id, current);
     const signal = AbortSignal.any([turn.lifetime.signal, current.stop.signal]);
