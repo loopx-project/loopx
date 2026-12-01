@@ -116,7 +116,7 @@ def execute_turn_run_once(
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
-    prior_launch_recovery: Mapping[str, Any] | None = None
+    prior_launch_decision: Mapping[str, Any] | None = None
     try:
         if args.execute and goal_admission is None:
             # Cached-result recovery still requires the current Goal lifetime.
@@ -760,7 +760,7 @@ def execute_turn_run_once(
         )
 
         def current_launch_decision(current_registry: Path) -> Mapping[str, Any]:
-            nonlocal prior_launch_recovery
+            nonlocal prior_launch_decision
             # Native and stdio transports recheck the original work at launch.
             # A global route checks its source even if the mirror is unchanged.
             launch = current_turn_host_launch_decision(
@@ -778,7 +778,7 @@ def execute_turn_run_once(
                 recovery = current.get("unsettled_host_turn_recovery")
                 if (current.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
                         and isinstance(recovery, Mapping)):
-                    prior_launch_recovery = recovery
+                    prior_launch_decision = current
             return launch
 
         def bind_heartbeat_settlement_receipt(*, host_dispatch_turn_key: str | None = None) -> None:
@@ -1011,11 +1011,11 @@ def execute_turn_run_once(
         return result
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
         if (isinstance(exc, FirstPartyHostRuntimeRejected) and exc.code == "goal_launch_not_allowed"
-                and prior_launch_recovery is not None):
+                and prior_launch_decision is not None):
             # The launch check runs before cadence reservation, journal
             # publication, and submission. The prior Turn carries the debt.
             return build_turn_error_payload(
-                payload, exc, turn_command="run-once", prior_recovery=prior_launch_recovery,
+                payload, exc, turn_command="run-once", prior_decision=prior_launch_decision,
             )
         from ..usage_ping import capture_failure
 

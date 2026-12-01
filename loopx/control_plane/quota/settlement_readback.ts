@@ -75,7 +75,7 @@ import {
 
 import {
   candidateReadbackBinding,
-  missingCloseoutReceipts,
+  assessCloseoutReceipts,
   selectCloseoutCandidates,
   type PriorHostTurnCloseoutCandidate,
 } from "./prior_turn_closeout.ts";
@@ -1233,7 +1233,7 @@ function owedPriorTurnFromSnapshot(
       }, request.owner)
       : null;
     const missingReceipts = monitorPoll === null
-      ? missingCloseoutReceipts(readQuotaSettlementFromRequest(
+      ? assessCloseoutReceipts(readQuotaSettlementFromRequest(
         {
           ...request,
           agent_id: agentId,
@@ -1247,7 +1247,7 @@ function owedPriorTurnFromSnapshot(
         },
         snapshot,
         false,
-      ), check, closeoutScope)
+      ), check, closeoutScope)?.missingReceipts
       : null;
     if (missingReceipts != null) {
       return { ...selected, missing_receipts: missingReceipts };
