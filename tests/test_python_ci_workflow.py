@@ -660,6 +660,36 @@ def test_every_shard_must_fetch_the_shared_snapshot() -> None:
     assert "printf '{}\\n' > .test_durations" in pin["run"]
 
 
+def test_a_shard_records_the_snapshot_identity_it_split_from() -> None:
+    """Every shard must prove it split from the same map as the other five.
+
+    A download succeeding is not the same claim: the check has to fail on a
+    missing, empty, malformed or non-object snapshot, and it has to publish the
+    digest so two shards can be compared after the fact.
+    """
+    shard_job = yaml.safe_load(WORKFLOW)["jobs"]["test-shard"]
+    verify = next(
+        step for step in shard_job["steps"]
+        if step.get("name") == "Verify the shared snapshot identity"
+    )
+    run = verify["run"]
+    assert "hashlib.sha256" in run
+    assert "GITHUB_STEP_SUMMARY" in run
+    assert "continue-on-error" not in verify
+    for guard in (
+        "shared duration snapshot is missing or empty",
+        "shared duration snapshot is not valid JSON",
+        "shared duration snapshot must be a JSON object",
+    ):
+        assert guard in run, f"identity check lost its {guard!r} guard"
+    # It has to sit between the download and the run, or the shard would split
+    # before the identity was ever checked.
+    names = [step.get("name") for step in shard_job["steps"]]
+    assert names.index("Take the shared duration snapshot") < names.index(
+        "Verify the shared snapshot identity"
+    ) < names.index("Run test shard")
+
+
 def test_backend_and_mixed_prs_require_the_browser_qualified_artifact() -> None:
     producer = WORKFLOW.split("  chat-bundle:\n", 1)[1].split("  chat-bundle-browser:\n", 1)[0]
     assert "needs.changes.outputs.core_tests == 'true'" in producer
