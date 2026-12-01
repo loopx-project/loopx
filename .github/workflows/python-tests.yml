@@ -689,6 +689,7 @@ jobs:
         # and the dynamic job-budget deadline diagnose slow/blocked cases and
         # preserve the upload reserve even when setup steps overrun.
         # Upload the raw coverage partition and render reports after combining all shards.
+        # Anchor coverage to this checkout before relative paths are recorded.
         run: >-
           python -m scripts.ci.shard_budget
           --job-budget-seconds 3600
@@ -704,7 +705,7 @@ jobs:
           --splitting-algorithm least_duration
           --durations=25 --durations-min=1
           --junitxml=junit.xml
-          --cov=loopx
+          --cov="$PWD/loopx"
           --cov-report=
       - name: Upload full-shard outcomes for selection audit
         if: ${{ !cancelled() }}
@@ -764,11 +765,8 @@ jobs:
             shards+=("$path")
           done
           python -m coverage combine "${shards[@]}"
-          # Subprocesses can measure fixture packages in other checkouts.
-          # Both reports cover the product source in this checkout.
-          coverage_sources='loopx/*'
-          python -m coverage report --include="$coverage_sources" --fail-under=19.6
-          python -m coverage xml --include="$coverage_sources" -o coverage.xml
+          python -m coverage report --fail-under=19.6
+          python -m coverage xml -o coverage.xml
       - uses: actions/upload-artifact@v7
         with:
           name: python-coverage-xml

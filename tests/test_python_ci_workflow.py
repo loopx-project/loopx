@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from coverage import CoverageData
 
 WORKFLOW_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (WORKFLOW_ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
@@ -409,7 +410,7 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
 ) -> None:
     # Real pytest-split + xdist + coverage, in six distinct checkout roots.
     # Each shard alone misses a function; their union must cover the whole file.
-    # The aggregate checkout reports only its own source.
+    # Each shard measures its own checkout, including when a test runs another.
     shard_step = WORKFLOW.split("name: Run test shard", 1)[1]
     template = shard_step.split("run: >-", 1)[1].split("      - name:", 1)[0]
     env = {
@@ -418,10 +419,15 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
         and key not in ("LOOPX_SHARD_JOB_START_EPOCH", "GITHUB_ACTIONS")
     }
     env["PYTHONPATH"] = str(WORKFLOW_ROOT)
+    coverage_config = '[tool.coverage.run]\nsource = ["loopx"]\nrelative_files = true\n'
     foreign_checkout = tmp_path / "foreign-checkout"
     foreign_package = foreign_checkout / "loopx"
     foreign_package.mkdir(parents=True)
     (foreign_package / "__init__.py").touch()
+    (foreign_checkout / "pyproject.toml").write_text(coverage_config, encoding="utf-8")
+    (foreign_package / "ci_subject.py").write_text(
+        "def first():\n    return 10\n\ndef second():\n    return 20\n", encoding="utf-8",
+    )
     (foreign_package / "foreign_only.py").write_text("value = 3\n", encoding="utf-8")
     seen: list[set[str]] = []
     for shard in (1, 2, 3, 4, 5, 6):
@@ -439,7 +445,9 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
             "@pytest.fixture(autouse=True)\n"
             "def slow_setup(): time.sleep(0.03)\n"
             "def test_first_one():\n"
-            "    subprocess.run([sys.executable, '-c', 'from loopx.foreign_only import value; assert value == 3'],\n"
+            "    subprocess.run([sys.executable, '-c',\n"
+            "                    'from loopx.ci_subject import second; from loopx.foreign_only import value; '\n"
+            "                    'assert (second(), value) == (20, 3)'],\n"
             f"                   cwd={str(foreign_checkout)!r}, check=True)\n"
             "    assert first() == 1\n"
             "def test_first_two():\n    assert first() == 1\n"
@@ -450,10 +458,10 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
             encoding="utf-8",
         )
         (root / "pyproject.toml").write_text(
-            '[tool.coverage.run]\nsource = ["loopx"]\nrelative_files = true\n',
-            encoding="utf-8",
+            coverage_config, encoding="utf-8",
         )
-        args = shlex.split(template.replace("${{ matrix.shard }}", str(shard)))
+        run = template.replace("${{ matrix.shard }}", str(shard)).replace("$PWD", str(root))
+        args = shlex.split(run)
         assert args[args.index("--ci-stall-after") + 1] == "120"
         # Exercise the same diagnostic on a bounded real fixture. Dumping a
         # stack must still permit complete collection, success and coverage.
@@ -469,6 +477,11 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
         assert diag["execution_complete"] is True and diag["deadline_exceeded"] is False
         cases = ET.parse(root / "results.xml").findall(".//testcase")
         seen.append({name for case in cases if (name := case.attrib.get("name"))})
+        if "test_first_one" in seen[-1]:
+            data = CoverageData(basename=str(root / ".coverage"))
+            data.read()
+            assert set(data.measured_files()) == {"loopx/__init__.py", "loopx/ci_subject.py"}
+            assert sorted(data.lines("loopx/ci_subject.py") or []) == [1, 2, 4]
         partial = subprocess.run(
             [sys.executable, "-m", "coverage", "report", "--fail-under=100"],
             cwd=root, env=env, capture_output=True, check=False,
@@ -508,7 +521,7 @@ def test_six_shards_execute_each_test_once_and_merge_portable_coverage(
     assert ET.parse(root / "coverage.xml").getroot().attrib["line-rate"] == "1"
     (root / "loopx" / "ci_subject.py").rename(root / "missing-checkout-source.py")
     missing_source = subprocess.run(
-        [sys.executable, "-m", "coverage", "report", "--include=loopx/*"],
+        [sys.executable, "-m", "coverage", "report"],
         cwd=root, env=env, capture_output=True, text=True, check=False,
     )
     assert missing_source.returncode == 1
@@ -531,7 +544,7 @@ def test_shard_names_failed_cases_before_the_remaining_tests_finish(tmp_path: Pa
     template = step.split("run: >-", 1)[1].split("      - name:", 1)[0]
     args = shlex.split(template.replace("${{ matrix.shard }}", "1"))
     args[0] = sys.executable
-    args[args.index("--cov=loopx")] = "--cov=ci_subject"
+    args[args.index("--cov=$PWD/loopx")] = "--cov=ci_subject"
     (tmp_path / "ci_subject.py").write_text("def value(case):\n    return case\n")
     (tmp_path / "test_subject.py").write_text(
         "from pathlib import Path\nimport time\nimport pytest\n"
@@ -604,7 +617,7 @@ def test_python_shards_preserve_two_workers_and_deadline_diagnostics() -> None:
     group_idx = pytest_args.index("--group")
     assert pytest_args[group_idx + 1 : group_idx + 4] == ["${{", "matrix.shard", "}}"]
     assert "--junitxml=junit.xml" in pytest_args
-    assert {"--cov=loopx", "--cov-report="} <= set(pytest_args)
+    assert {"--cov=$PWD/loopx", "--cov-report="} <= set(pytest_args)
     junit_upload = steps["Upload full-shard outcomes for selection audit"]
     assert junit_upload["if"] == "${{ !cancelled() }}"
     assert junit_upload["with"]["path"] == "junit.xml"
