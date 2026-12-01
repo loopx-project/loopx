@@ -448,3 +448,34 @@ test("terminal attention page reports unreadable sent requests even without a co
   assert.equal(attention.unavailable_count, 1);
   assert.deepEqual(sourceBytes(operations), before);
 });
+
+test("reconciliation ages use the first open instant and preserve a backward or missing clock", async t => {
+  const f = fixture(t);
+  const row = f.publish(1);
+  const folder = join(f.base, "replies", row.request_id);
+  mkdirSync(folder, {recursive: true});
+  writeFileSync(join(folder, "conclusion.json"), JSON.stringify({...row, phase: "conclusion"}));
+  const path = join(folder, "conclusion.delivery.json");
+  const start = "2026-10-19T00:00:00.000001Z";
+  writeFileSync(path, JSON.stringify({status: "explicit_unverified", unverified_since: start}));
+  for (const [clock, age, due] of [
+    ["00:00:00.000000", null, null], ["00:01:00.000000", 59, false], ["00:01:00.000001", 60, true],
+  ] as const) {
+    const report = await f.call("reconciliation", {offset: 0, limit: 1, escalate_after_seconds: 60,
+      observed_at: "2026-10-19T" + clock + "Z"});
+    const [item] = report.rows as JsonObject[];
+    assert.equal(item.age_seconds, age);
+    assert.equal(item.escalation_due, due);
+    assert.equal(item.unverified_since, start);
+  }
+  for (const corrupt of [{}, {status: {nested: "unsafe"}}, {status: "delivered", goal_ref: {goal_id: "other"}},
+    {status: "verification_required", attempt: {message_ref: "untrusted"}}]) {
+    writeFileSync(path, JSON.stringify(corrupt));
+    const report = await f.call("reconciliation", {offset: 0, limit: 1});
+    const [item] = report.rows as JsonObject[];
+    assert.equal(item.mode, "manual");
+    assert.equal(item.reason, "delivery_state_unreadable");
+    assert.equal(item.age_seconds, null);
+    assert.equal(item.attempt_evidence, null);
+  }
+});

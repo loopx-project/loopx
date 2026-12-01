@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -443,6 +444,19 @@ def _observe_receipt(path: Path) -> dict:
         return {"state": "unavailable"}
 
 
+def return_witness_directory(root: Path) -> str:
+    configured = os.environ.get("LOOPX_RETURN_WITNESS_DIR")
+    state_home = os.environ.get("XDG_STATE_HOME") or (os.environ.get("LOCALAPPDATA") if os.name == "nt" else None)
+    default_state = Path(state_home) if state_home else Path.home() / ".local" / "state"
+    directory = Path(configured) if configured else default_state / "loopx" / "return-witnesses"
+    if not directory.is_absolute():
+        raise ValueError("return witness directory must be absolute")
+    resolved = directory.resolve()
+    if resolved.is_relative_to(Path(root).resolve()):
+        raise ValueError("return witness directory must be outside the runtime backup")
+    return str(resolved)
+
+
 def record_result(
     root,
     row,
@@ -467,7 +481,11 @@ def record_result(
             record=row,
             route=route,
         )
-    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ..effect_runtime import (
+        EffectRuntimeIOError,
+        EffectRuntimeRejected,
+        effect_runtime_result,
+    )
 
     folder = _root(root) / "replies" / request_id
     with _request_lock(root, request_id, scope, folder / "report.lock", force_exact="recipient" in row):
@@ -489,7 +507,18 @@ def record_result(
             raise ValueError(str(exc)) from exc
         path = folder / (plan["result_key"] + ".json")
         if not plan["replay"]:
-            _write(path, plan["value"] | {"created_at": _now()})
+            result = plan["value"] | {"created_at": _now()}
+            if (route and not attachments and str(route.get("source_id", "")).startswith("lark:")
+                    and str(route.get("channel_id", "")).startswith("manager.external.")):
+                try:
+                    witness = effect_runtime_result("manager.return_delivery.enroll", {
+                        "runtime_root": str(Path(root).resolve()), "witness_directory": return_witness_directory(root),
+                        "request_id": request_id, "result_key": plan["result_key"], "result": result, "route": route,
+                    }, retry_safe=False)
+                except (EffectRuntimeRejected, EffectRuntimeIOError) as exc:
+                    raise ValueError("return recovery record unavailable or conflicting") from exc
+                result["return_witness_id"] = witness["id"]
+            _write(path, result)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
         **({"result_key": plan["result_key"]} if update_id is not None or "request_revision" in plan else {}),
@@ -543,7 +572,7 @@ def _result_observation(key, value):
         "value": {field: value[field] for field in (
             "request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
             "decision", "result_key", "previous_result_key", "update_id", "attachments",
-            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version",
+            "request_revision", "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id",
         ) if field in value},
         "text_chars": len(text),
         "text_sha256": hashlib.sha256(text.encode()).hexdigest(),

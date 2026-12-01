@@ -1,6 +1,7 @@
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
+  jsonObject,
   requireBoolean,
   requireJsonObject,
   requireNonEmptyString,
@@ -8,8 +9,7 @@ import {
 } from "../runtime_decode.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { open, readdir } from "node:fs/promises";
+import { access, readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, toNamespacedPath } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
@@ -19,6 +19,8 @@ import { resolveConversationScope } from "./conversation_scope.ts";
 import { planCollaborationResult, collaborationResultDeliveryReady, returnMessageId, returnTranscriptText } from "./result_publication.ts";
 import {confirmedTerminalReturn, observeTerminalReturn, terminalReturnIdentityConflict,
   TERMINAL_RETURN_READBACK_SUFFIX} from "./terminal_return_readback.ts";
+
+import {publicationDigest, readReturnRecord, readReturnWitness, returnWitnessPath, saveReturnWitness, WITNESS_UNAVAILABLE} from "./return_recovery.ts";
 
 export const MANAGER_RETURN_DELIVERY_ATTEMPT_SCHEMA =
   "manager_return_delivery_attempt_v0";
@@ -147,6 +149,7 @@ interface ReturnCommand {
   nowMicros: bigint;
   exact: boolean;
   facts: JsonObject;
+  witness?: {path: string; record: JsonObject};
 }
 
 function returnAddress(value: unknown): {request_id: string; result_key: string} {
@@ -178,31 +181,6 @@ function returnCommand(value: unknown): ReturnCommand {
     path: join(folder, "replies", id, `${key}.delivery.json`),
     exact: requireBoolean(request.exact, "exact"),
     facts: requireJsonObject(request.facts, "return source facts") };
-}
-
-async function readReturnRecord(path: string, absent: JsonObject | null = null): Promise<JsonObject | null> {
-  try {
-    const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    try {
-      const metadata = await file.stat();
-      if (!metadata.isFile() || metadata.size > 128000) {
-        throw new EffectRuntimeRequestError("manager context record too large or not regular");
-      }
-      const bytes = Buffer.alloc(Math.min(metadata.size + 1, 128001));
-      let length = 0;
-      while (length < bytes.length) {
-        const read = await file.read(bytes, length, bytes.length - length, null);
-        if (!read.bytesRead) break;
-        length += read.bytesRead;
-      }
-      if (length > 128000) throw new EffectRuntimeRequestError("manager context record too large");
-      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length));
-      return requireJsonObject(JSON.parse(text), "manager context record");
-    } finally { await file.close(); }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return absent;
-    throw error;
-  }
 }
 
 function returnResponse(fields: JsonObject = {}): JsonObject {
@@ -306,7 +284,9 @@ async function scanReturns(request: JsonObject): Promise<JsonObject> {
     const command = returnCommand({...request, ...address, phase: "prepare", facts: {}});
     try {
       const state = deliveryState(await readReturnRecord(command.path, {}));
-      if (privateReadbackCandidate(command, state)) {
+      if (state.error === WITNESS_UNAVAILABLE && state.retry_at != null) {
+        if (command.nowMicros >= returnClockMicros(state.retry_at)) candidates.push(address);
+      } else if (privateReadbackCandidate(command, state)) {
         if (await scanPrivateReadback(command, state)) candidates.push(address);
       } else if (TERMINAL.has(String(state.status))) terminalCandidates.push(address);
       else if (pendingDelivery(command, state) && await scanPredecessorReady(command)) candidates.push(address);
@@ -338,8 +318,32 @@ function deliveryRevision(state: JsonObject): string {
   return createHash("sha256").update(JSON.stringify(state)).digest("hex");
 }
 
-async function writeDeliveryState(command: ReturnCommand, state: JsonObject): Promise<void> {
+export function returnReconciliationMode(state: JsonObject): "manual" | "automatic_check" | null {
+  if (state.status === "explicit_unverified") return "manual";
+  if (state.status === "verification_required" ||
+      state.status === "retry_pending" && state.attempt != null ||
+      state.status === "admitted" && (state.attempt != null || jsonObject(state.admission)?.dispatch_started === true)) {
+    return "automatic_check";
+  }
+  return null;
+}
+
+async function writeDeliveryState(command: ReturnCommand, previous: JsonObject, next: JsonObject): Promise<JsonObject> {
+  const state = {...next};
+  if (returnReconciliationMode(state)) {
+    // A historical open case without a recorded start keeps its unknown age.
+    const legacyAdmission = previous.status === "admitted" && jsonObject(previous.admission)?.dispatch_started == null;
+    state.unverified_since = returnReconciliationMode(previous) || legacyAdmission
+      ? previous.unverified_since ?? null : command.now;
+  } else delete state.unverified_since;
+  if (command.witness) {
+    const revision = Number(previous.return_witness_revision ?? 0) + 1;
+    if (!Number.isSafeInteger(revision)) throw new EffectRuntimeRequestError("return witness revision exhausted");
+    state.return_witness_revision = revision;
+    await saveReturnWitness(command.witness.path, command.witness.record, state);
+  }
   await atomicWriteJson(command.path, state);
+  return state;
 }
 
 function admitReturnLifetime(command: ReturnCommand, operation: string): void {
@@ -377,6 +381,10 @@ async function inspectReturnPublication(command: ReturnCommand): Promise<{ reply
       || ["request_id", "goal_id", "agent_id", "source_id", "goal_ref"].some(key =>
         entry[key] !== undefined && !isDeepStrictEqual(entry[key], route[key]))) {
     throw new EffectRuntimeRequestError("return route identity changed");
+  }
+  if (command.witness && (reply.return_witness_id !== command.witness.record.id ||
+      publicationDigest(reply, route) !== command.witness.record.publication_digest)) {
+    throw new EffectRuntimeRequestError("return publication changed after recovery");
   }
   const keys = reply.update_id !== undefined || reply.phase === "decision"
     ? (await readdir(directory)).filter(name => name.endsWith(".json") && RESULT_KEY.test(name.slice(0, -5)))
@@ -416,7 +424,11 @@ function attemptLocator(attempt: unknown): string | null {
 }
 
 function awaitingProviderLocator(state: JsonObject): boolean {
-  return state.status === "verification_required" && state.attempt == null && state.error === "provider_locator_unavailable";
+  if (state.attempt != null) return false;
+  if (state.status === "admitted") {
+    return (state.admission as JsonObject | undefined)?.dispatch_started === true;
+  }
+  return state.status === "verification_required" && state.error === "provider_locator_unavailable";
 }
 
 async function sourceFailure(command: ReturnCommand, state: JsonObject, blocker: unknown = command.facts.error): Promise<JsonObject> {
@@ -424,15 +436,15 @@ async function sourceFailure(command: ReturnCommand, state: JsonObject, blocker:
   const decision = classifyManagerReturnVerification({ verification_performed: false,
     reply_verified: false, blocker });
   if (awaitingProviderLocator(state)) {
-    await writeDeliveryState(command, { status: "explicit_unverified", error: "provider_locator_unavailable" });
+    await writeDeliveryState(command, state, { status: "explicit_unverified", error: "provider_locator_unavailable" });
     return returnResponse({ processed: 1 });
   }
   if (state.status === "verification_required" && state.attempt != null) {
     if (decision.status === "explicit_unverified" || attemptLocator(state.attempt) === null) {
-      await writeDeliveryState(command, { ...state, status: "explicit_unverified",
+      await writeDeliveryState(command, state, { ...state, status: "explicit_unverified",
         error: decision.status === "explicit_unverified" ? decision.error : "provider_locator_unavailable" });
     }
-  } else await writeDeliveryState(command, retryState({ attempts: state.attempts ?? 0 }, command,
+  } else await writeDeliveryState(command, state, retryState({ attempts: state.attempts ?? 0 }, command,
     decision.status === "explicit_unverified" ? decision.error : "original_route_or_return_delivery_unavailable"));
   return returnResponse({ processed: 1 });
 }
@@ -532,28 +544,29 @@ async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise
   const admission = state.admission == null ? null : requireJsonObject(state.admission, "return admission");
   if (command.exact) {
     if (state.status === "admitted" && state.attempt == null && !sourceChatReturn) {
-      await writeDeliveryState(command, { status: "explicit_unverified", error: "provider_delivery_unverified", goal_ref: reply.goal_ref });
+      await writeDeliveryState(command, state, { status: "explicit_unverified", error: "provider_delivery_unverified", goal_ref: reply.goal_ref });
       return returnResponse();
     }
   }
   if (inspected.interim_superseded) {
-    await writeDeliveryState(command, { status: "superseded", reason: "conclusion_ready",
+    await writeDeliveryState(command, state, { status: "superseded", reason: "conclusion_ready",
       ...(command.exact ? { goal_ref: reply.goal_ref } : {}) });
     return returnResponse();
   }
   const priorStatus = (command.exact ? admission?.prior_status : null) ?? state.status ?? "queued";
   if (command.exact) {
-    state = { ...state, status: "admitted", goal_ref: reply.goal_ref,
-      admission: { token: randomUUID().replaceAll("-", ""), prior_status: priorStatus, admitted_at: command.now,
+    const admitted: JsonObject = { ...state, status: "admitted", goal_ref: reply.goal_ref,
+      admission: { token: randomUUID().replaceAll("-", ""), dispatch_started: false, prior_status: priorStatus, admitted_at: command.now,
         expires_at: shiftedClock(command.now, 60) } };
-    delete state.retry_at;
-    await writeDeliveryState(command, state);
+    delete admitted.retry_at;
+    state = await writeDeliveryState(command, state, admitted);
   }
   const verify = priorStatus === "verification_required" || command.exact && state.attempt != null;
   return returnResponse({ action: sourceChatReturn ? "private" : verify ? "verify" : "send",
     text: returnTranscriptText(reply, command.exact), message_id: returnMessageId(String(command.request.request_id), command.key),
     ...((priorStatus === "queued" || priorStatus === "retry_pending") && !command.exact && !sourceChatReturn && state.attempt == null
       ? { check_original_dispatch: true } : {}),
+    ...(reply.provider_delivery_id !== undefined ? {provider_delivery_id: reply.provider_delivery_id} : {}),
     attempt: verify ? savedAttempt(state.attempt) : null, attachments: reply.attachments ?? [],
     revision: deliveryRevision(state), token: (state.admission as JsonObject | undefined)?.token ?? null });
 }
@@ -615,6 +628,48 @@ function deliveryOutcome(command: ReturnCommand, state: JsonObject): JsonObject 
         ? checked.error : "original_route_or_return_delivery_unavailable");
 }
 
+async function checkpointExternalDispatch(
+  command: ReturnCommand, state: JsonObject, source: Awaited<ReturnType<typeof inspectReturnPublication>>,
+): Promise<JsonObject> {
+  if (state.attempt != null || source.inspected.interim_superseded
+      || requireJsonObject(command.facts.route, "route").kind === "peer"
+      || returnAuthorityBlocker(command)
+      || sourceChatReturnKind(command, state, source.reply)) {
+    throw new EffectRuntimeRequestError("external return dispatch is unavailable");
+  }
+  const replay = command.request.replay === undefined ? false : requireBoolean(command.request.replay, "return dispatch replay");
+  if (command.exact) {
+    const admission = requireJsonObject(state.admission, "external return admission");
+    if (state.status !== "admitted" || !command.request.token
+        || command.nowMicros < returnClockMicros(admission.admitted_at)
+        || command.nowMicros >= returnClockMicros(admission.expires_at)) {
+      throw new EffectRuntimeRequestError("external return dispatch outside admission window");
+    }
+    if (replay !== (admission.dispatch_started === true)) {
+      throw new EffectRuntimeRequestError("external return dispatch checkpoint mismatch");
+    }
+    if (!replay) {
+      state = await writeDeliveryState(command, state, {...state, admission: {...admission, dispatch_started: true}});
+    }
+    return returnResponse({revision: deliveryRevision(state), token: admission.token});
+  }
+  const provider = command.request.dispatch_provider === undefined ? null
+    : matchingString(command.request.dispatch_provider, "dispatch_provider", PROVIDER);
+  // A legacy transcript without the matching provider marker may already have sent.
+  const permission = provider === null ? {} : {dispatch_allowed: command.request.original_dispatch_provider === provider};
+  if (replay && awaitingProviderLocator(state)) {
+    return returnResponse({revision: deliveryRevision(state), token: null, ...permission});
+  }
+  const available = state.status == null || state.status === "queued" || state.status === "retry_pending";
+  if (replay || !available || !pendingDelivery(command, state)) {
+    throw new EffectRuntimeRequestError("external return dispatch is unavailable");
+  }
+  // A restarted worker must not POST again without a provider locator.
+  const started = { status: "verification_required", error: "provider_locator_unavailable", attempts: state.attempts ?? 0 };
+  const saved = await writeDeliveryState(command, state, started);
+  return returnResponse({ revision: deliveryRevision(saved), token: null, ...permission });
+}
+
 async function finishReturn(command: ReturnCommand, state: JsonObject): Promise<JsonObject> {
   if (command.request.revision !== deliveryRevision(state)) throw new EffectRuntimeRequestError("return delivery state changed");
   const source = await inspectReturnPublication(command);
@@ -624,24 +679,7 @@ async function finishReturn(command: ReturnCommand, state: JsonObject): Promise<
       throw new EffectRuntimeRequestError("exact return delivery admission changed");
     }
   }
-  if (command.request.phase === "dispatch") {
-    const available = state.status == null || state.status === "queued" || state.status === "retry_pending";
-    if (command.exact || !available || !pendingDelivery(command, state) || state.attempt != null
-        || source.inspected.interim_superseded || requireJsonObject(command.facts.route, "route").kind === "peer"
-        || returnAuthorityBlocker(command)
-        || sourceChatReturnKind(command, state, source.reply)) {
-      throw new EffectRuntimeRequestError("external return dispatch is unavailable");
-    }
-    // Both possible old histories retain the same verify-only checkpoint.
-    // Only a transcript created for this provider's fenced sender permits a
-    // fresh POST. Absence of the optional request field is the old caller ABI.
-    const provider = command.request.dispatch_provider === undefined ? null
-      : matchingString(command.request.dispatch_provider, "dispatch_provider", PROVIDER);
-    const started = { status: "verification_required", error: "provider_locator_unavailable", attempts: state.attempts ?? 0 };
-    await writeDeliveryState(command, started);
-    return returnResponse({ revision: deliveryRevision(started), token: null,
-      ...(provider === null ? {} : { dispatch_allowed: command.request.original_dispatch_provider === provider }) });
-  }
+  if (command.request.phase === "dispatch") return checkpointExternalDispatch(command, state, source);
   if (command.request.phase === "attempt") {
     const attempt = normalizeManagerReturnDeliveryAttempt(command.request.attempt);
     if (state.attempt != null && !isDeepStrictEqual(normalizeManagerReturnDeliveryAttempt(state.attempt), attempt)) {
@@ -649,8 +687,8 @@ async function finishReturn(command: ReturnCommand, state: JsonObject): Promise<
     }
     const checkpoint = command.exact ? { ...state, attempt }
       : { status: "verification_required", error: "provider_delivery_unverified", attempt };
-    await writeDeliveryState(command, checkpoint);
-    return returnResponse({ revision: deliveryRevision(checkpoint), token: command.request.token });
+    const saved = await writeDeliveryState(command, state, checkpoint);
+    return returnResponse({ revision: deliveryRevision(saved), token: command.request.token });
   }
   if (command.request.phase !== "settle") throw new EffectRuntimeRequestError("unsupported return delivery phase");
   const outcome = requireJsonObject(command.request.outcome, "return outcome");
@@ -668,13 +706,94 @@ async function finishReturn(command: ReturnCommand, state: JsonObject): Promise<
       settled.delivered_at = proof.delivered_at;
     }
   }
-  if (settled.status === "explicit_unverified" && state.attempt != null) settled.attempt = state.attempt;
+  if (state.attempt != null && (settled.status === "explicit_unverified" || command.witness && settled.status === "delivered")) {
+    settled.attempt = state.attempt;
+  }
   if (command.exact) settled.goal_ref = requireJsonObject(command.facts.entry, "request").goal_ref;
   if (source.reply.result_key !== undefined) settled.result_key = source.reply.result_key;
-  if (!isDeepStrictEqual(settled, state)) await writeDeliveryState(command, settled);
+  if (!isDeepStrictEqual(settled, state)) await writeDeliveryState(command, state, settled);
   return returnResponse({ processed: command.exact || settled.status === "delivered"
     || ["error", "conflict", "sender_unavailable"].includes(String(outcome.kind)) ? 1 : 0,
     observe_verified: command.exact && settled.status === "delivered" && settled.reply_verified === true });
+}
+
+async function actOnReturn(command: ReturnCommand, state: JsonObject): Promise<JsonObject> {
+  if (command.request.phase === "prepare") {
+    try {
+      if (!pendingDelivery(command, state)) return reconcilePrivateReturn(command, state);
+    } catch (error) { if (!unavailableRecord(error)) throw error; return returnResponse(); }
+  }
+  if (!deliveryProfileMatches(command, state)) {
+    throw new EffectRuntimeRequestError("saved return requires the exact delivery profile");
+  }
+  if (command.request.phase === "settle" && command.request.private_readback !== undefined) {
+    return reconcilePrivateReturn(command, state);
+  }
+  if (TERMINAL.has(String(state.status))) {
+    if (command.request.phase === "dispatch") throw new EffectRuntimeRequestError("external return dispatch already closed");
+    return returnResponse();
+  }
+  return command.request.phase === "prepare" ? prepareReturn(command, state) : finishReturn(command, state);
+}
+
+async function holdRecovery(command: ReturnCommand, local: JsonObject, recheck = true): Promise<JsonObject> {
+  if (command.request.phase !== "prepare") throw new EffectRuntimeRequestError(WITNESS_UNAVAILABLE);
+  if (local.error === WITNESS_UNAVAILABLE && (!recheck ||
+      local.retry_at != null && command.nowMicros < returnClockMicros(local.retry_at))) return returnResponse();
+  const prior = jsonObject(local.recovery_prior_state) ?? local;
+  await atomicWriteJson(command.path, {status: "explicit_unverified", error: WITNESS_UNAVAILABLE,
+    ...(prior.goal_ref == null ? {} : {goal_ref: prior.goal_ref}),
+    ...(recheck ? {retry_at: shiftedClock(command.now, 300)} : {}),
+    unverified_since: prior.unverified_since ?? null, recovery_prior_state: prior});
+  return returnResponse();
+}
+
+async function recoverAndAct(command: ReturnCommand, local: JsonObject, reply: JsonObject): Promise<JsonObject> {
+  if (!deliveryProfileMatches(command, local) || command.exact !== (reply.goal_ref != null)) return returnResponse();
+  if (command.facts.error || !command.facts.route) return returnResponse({source_unavailable: true});
+  let path: string;
+  try {
+    path = await returnWitnessPath(command.request);
+    await access(path);  // Reading a missing recovery volume must not initialize it.
+  } catch (error) {
+    if (!unavailableRecord(error)) throw error;
+    return holdRecovery(command, local);
+  }
+  let locked = false;
+  return withFileMutationLock(path, async () => {
+    locked = true;
+    let witness: JsonObject, state: JsonObject;
+    try {
+      witness = requireJsonObject(await readReturnWitness(path, publicationDigest(reply, requireJsonObject(command.facts.route, "route"))), "return witness");
+      if (reply.return_witness_id !== witness.id) return holdRecovery(command, local);
+      state = deliveryState(witness.state);
+      const prior = jsonObject(local.recovery_prior_state) ?? local;
+      const seen = prior.return_witness_revision ?? 0, saved = state.return_witness_revision ?? 0;
+      if (typeof seen !== "number" || typeof saved !== "number" || !Number.isSafeInteger(seen) ||
+          !Number.isSafeInteger(saved) || seen < 0 || saved < seen || (saved === seen && !isDeepStrictEqual(prior, state))) {
+        return holdRecovery(command, local);
+      }
+    } catch (error) {
+      if (unavailableRecord(error)) return holdRecovery(command, local);
+      throw error;
+    }
+    command.witness = {path, record: witness};
+    if (!isDeepStrictEqual(state, local)) {
+      await inspectReturnPublication(command);
+      if (returnAuthorityBlocker(command)) return holdRecovery(command, local);
+      admitReturnLifetime(command, "original_return_settle");
+      if (state.status === "delivered") {
+        const proof = savedAttempt(state.attempt);
+        if (!proof?.message_ref || state.reply_verified !== true || state.provider_receipt !== proof.provider_receipt ||
+            state.message_id !== returnMessageId(String(command.request.request_id), command.key)) return holdRecovery(command, local);
+      }
+      if (Object.keys(state).length) await atomicWriteJson(command.path, state);
+    }
+    return actOnReturn(command, state);
+  }).catch(error => {
+    if (locked || !unavailableRecord(error)) throw error;
+    return holdRecovery(command, local);
+  });
 }
 
 /** One locked owner for admission, provider-attempt checkpoints and delivery receipts. */
@@ -683,24 +802,24 @@ export async function transactManagerReturnDelivery(value: unknown): Promise<Jso
   if (request.phase === "scan") return scanReturns(request);
   const command = returnCommand(value);
   return withFileMutationLock(command.path, async () => {
-    let state: JsonObject;
+    let local: JsonObject, reply: JsonObject | null;
     try {
-      state = deliveryState(await readReturnRecord(command.path, {}));
-      if (command.request.phase === "prepare" && !pendingDelivery(command, state)) {
-        return reconcilePrivateReturn(command, state);
-      }
-    }
-    catch (error) {
-      if (command.request.phase === "prepare" && unavailableRecord(error)) return returnResponse();
+      local = deliveryState(await readReturnRecord(command.path, {}));
+      reply = await readReturnRecord(join(command.folder, "replies", String(request.request_id), command.key + ".json"));
+    } catch (error) {
+      if (request.phase === "prepare" && unavailableRecord(error)) return returnResponse();
       throw error;
     }
-    if (!deliveryProfileMatches(command, state)) {
-      throw new EffectRuntimeRequestError("saved return requires the exact delivery profile");
+    if (!reply || reply.return_witness_id === undefined) {
+      const route = jsonObject(command.facts.route);
+      const legacyLark = reply && String(reply.source_id).startsWith("lark:") && !reply.attachments &&
+        String(route?.channel_id).startsWith("manager.external.");
+      if (legacyLark && local.attempt == null && !TERMINAL.has(String(local.status)) &&
+          local.status !== "verification_required" && command.exact === (reply?.goal_ref != null)) {
+        return holdRecovery(command, local, false);
+      }
+      return actOnReturn(command, local);
     }
-    if (command.request.phase === "settle" && command.request.private_readback !== undefined) {
-      return reconcilePrivateReturn(command, state);
-    }
-    if (TERMINAL.has(String(state.status))) return returnResponse();
-    return command.request.phase === "prepare" ? prepareReturn(command, state) : finishReturn(command, state);
+    return recoverAndAct(command, local, reply);
   });
 }

@@ -1005,6 +1005,70 @@ Replies are immutable and additive, separate from private decision reasons and
 Core progress. Query `manager-inbox status` or `loopx_manager_read view=handoffs`
 for delivery diagnostics. These queries are not required from the user.
 
+### Restore a Steward return after a runtime rollback
+
+For an ordinary Lark Steward return with a captured Lark source and no attached
+files, publishing a new result first opens a private recovery record. Each
+delivery transition commits there before updating the runtime's Inbox receipt.
+The record binds the request and result key to the original publication and
+route. It retains the verified provider receipt and locator when available.
+Replaying the publication reuses the existing record.
+
+The local service uses `$XDG_STATE_HOME/loopx/return-witnesses`. The fallback
+is `%LOCALAPPDATA%/loopx/return-witnesses` on Windows and
+`~/.local/state/loopx/return-witnesses` elsewhere. Set `LOOPX_RETURN_WITNESS_DIR`
+to an absolute private directory on storage retained across restoration of the
+runtime. The publishing and sending processes must resolve the same store.
+Access to the private records includes access to provider locators. Keep the
+store through the lifetime of all restorable runtime backups and pending
+returns. Removing an enrolled record leaves the return pending reconciliation.
+
+After restoring a runtime, the return pump checks the current authority and
+original publication before repairing the Inbox receipt. A verified receipt
+can restore the recorded delivery. A saved locator can be read back. A
+confirmed zero-effect refusal can proceed through normal admission with the
+original key. Ambiguous writes, conflicting revisions and missing evidence
+remain visible through the reconciliation query. An enrolled return whose
+recovery store was unavailable becomes eligible for another check after five
+minutes. Historical queued Lark results without enrollment or a provider locator
+require operator review.
+Historical verified deliveries and recoverable locators retain their existing
+read paths.
+
+The single-text recovery tests exercise a restart on one host with the
+independent store intact. Reverting both stores can erase the evidence of a
+remote write. Keep prior-version senders stopped during a rollback. Verification
+of a full-state backup creates an inert inspection copy.
+
+### Find returns that still need reconciliation
+
+From the local owner CLI, run the following with the registered receiving Goal
+and Agent. Use the escalation age agreed for that route. Omitting it leaves
+the escalation decision unknown.
+
+```sh
+loopx manager-inbox reconciliation --goal-id research --agent-id worker --escalate-after-seconds 3600
+```
+
+The report counts unresolved return effects across the current receiver's
+Inbox before paging. Each row identifies a request and result key. A row
+marked `automatic_check` is still eligible for the delivery pump to inspect.
+A row marked `manual` needs operator review. For a valid provider attempt
+the report includes the intent and receipt digests and whether a locator
+exists. The provider locator and message body stay in private storage.
+
+`unverified_since` records the first possible dispatch or observed uncertainty
+in the current unresolved episode. Historical cases can have an unknown start.
+`age_seconds` is also unknown if the observation clock predates the start.
+`oldest_known_age_seconds` covers dated cases. Check `unknown_age_count` and
+`unreadable_requests` alongside it. The threshold marks cases due for
+escalation in this report. Reading it has no delivery or notification effects.
+
+Use `--offset` with `next_offset` to continue, or `--request-id` for one
+request. Each invocation observes current local receipts. A changing inbox
+can change page membership. Independent receiver records are needed to
+establish what the provider actually delivered.
+
 ## Semantic delegation and peer review
 
 Shared request/decision/result storage now lives in the

@@ -1880,6 +1880,10 @@ def test_legacy_verification_required_without_locator_is_never_resent(flow):
     rid = receipt["request_id"]
     acknowledge(root, "research", "worker", rid, "adopt", "Checked")
     report(root, "research", "worker", rid, "conclusion", "Legacy ambiguous result.")
+    result_path = _root(root) / "replies" / rid / "conclusion.json"
+    historical = json.loads(result_path.read_text())
+    historical.pop("return_witness_id", None)
+    _write(result_path, historical)
     _write(
         _root(root) / "replies" / rid / "conclusion.delivery.json",
         {"status": "verification_required", "error": "provider_delivery_unverified"},

@@ -386,14 +386,18 @@ def _source_thread_readback_matches(
     parent_id = str(message.get("parent_id") or "").strip()
     root_id = str(message.get("root_id") or "").strip()
     thread_id = str(message.get("thread_id") or "").strip()
-    if parent_id or root_id:
-        if expected_thread_id and thread_id and thread_id != expected_thread_id:
-            return False
-        return bool(parent_id) and root_id == expected_root
+    if message.get("message_id") in (source_message_id, expected_root):
+        return False
+    if root_id and root_id != expected_root:
+        return False
+    if expected_thread_id and thread_id and thread_id != expected_thread_id:
+        return False
+    if parent_id:
+        return parent_id == source_message_id
     # Real `lark-cli im +messages-mget` omits `parent_id` and `root_id`,
     # returning `thread_id`, `thread_message_position`, and `thread_replies`.
     if not thread_id:
-        return False
+        return None
     msg_id = str(message.get("message_id") or "").strip()
     raw_pos = message.get("thread_message_position")
     position = "" if raw_pos is None else str(raw_pos).strip()
@@ -451,6 +455,8 @@ def _verify_explicit_placement_readback(
 ) -> bool | None:
     if reply_placement is None:
         return True
+    if not message.get("chat_id"):
+        return None
     if reply_placement == "chat_root":
         return _private_root_readback_matches(message, chat_id)
     if reply_placement == "source_thread":
@@ -482,6 +488,12 @@ def _explicit_placement_readback_matches(
             source_event=source_event,
         )
     )
+
+
+def _default_reply_placement(policy: object, source_event: Mapping[str, Any] | None) -> str:
+    if source_event is None or (policy == "source_context" and not (source_event.get("parent_id") or source_event.get("root_id"))):
+        return "chat_root"
+    return "source_thread"
 
 
 def _deliver_lark_inbox_outbound(
@@ -567,20 +579,7 @@ def _deliver_lark_inbox_outbound(
 
     profile = str(reply_config["sender_profile"])
     chat_id = str(reply_config["chat_id"])
-    source_is_threaded = bool(
-        source_event and (source_event.get("parent_id") or source_event.get("root_id"))
-    )
-    placement = (
-        "source_thread"
-        if reply_placement == "source_thread"
-        else "chat_root"
-        if reply_placement == "chat_root" or source_event is None
-        or (
-            reply_config["placement_policy"] == "source_context"
-            and not source_is_threaded
-        )
-        else "source_thread"
-    )
+    placement = reply_placement or _default_reply_placement(reply_config["placement_policy"], source_event)
     if delivery_id is not None and (not isinstance(delivery_id, str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", delivery_id)):
         raise ValueError("invalid native delivery identity")
@@ -812,6 +811,8 @@ def _deliver_lark_inbox_outbound(
         # CLI timeout before the provider's one-hour deduplication limit.
         try:
             authorized = all(verify_source()) and scoped_hook(intent_digest).get("continue_delivery") is True
+            if authorized and before_provider_send is not None:
+                before_provider_send()
         except (OSError, ValueError, KeyError, RuntimeError):
             authorized = False
         elapsed = (time() - started[0], monotonic() - started[1])

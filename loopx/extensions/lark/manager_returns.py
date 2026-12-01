@@ -20,7 +20,8 @@ from .goal_channel_transport import json_payload
 from .goal_topic_runtime import _inbox_config
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN
 from .inbox_reply import (
-    CommandRunner, _bot_identity_verified, _call, _default_runner, _message, _verified_reply_result,
+    CommandRunner, _bot_identity_verified, _call, _captured_source_event, _default_reply_placement,
+    _default_runner, _message, _verified_reply_result,
     reply_lark_event_inbox, verify_lark_inbox_reply,
 )
 from .manager_routing import authorized_manager_goal_ids
@@ -288,7 +289,7 @@ def _return_inbox(
     root: Path, registry: Path, snapshot_provider: SnapshotProvider, route: PayloadView,
     session: PayloadView, turn: PayloadView, cancelled: Callable[[], bool],
     private_transport: _PrivateTransport | None,
-) -> tuple[Path, Path, Callable[[], bool] | None, object, str]:
+) -> tuple[Path, Path, Callable[[], bool] | None, object, str, str]:
     project, source_verifier, destination = root, cast("Callable[[], bool] | None", None), cast(object, None)
     if isinstance(session.get("steward_context"), dict):
         transport = _private_return_authority(root, registry, route, session, turn, cancelled, private_transport)
@@ -301,10 +302,7 @@ def _return_inbox(
         except (KeyError, ValueError, OSError) as exc:
             raise _blocked("original_route_unavailable", "original private source unavailable") from exc
 
-        def verify_source() -> bool:
-            return bool(transport._source_verified(record))
-
-        source_verifier = verify_source
+        source_verifier = partial(transport._source_verified, record)
         destination = {**{key: record[key] for key in ("profile", "binding_id", "source", "event")},
                        **({"auto_topic_lane": True} if record.get("auto_topic_lane") is True else {})}
         message_id = _str_field(_mapping(record["event"]), "message_id")
@@ -315,7 +313,11 @@ def _return_inbox(
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
     if message_id not in _load_processed(cast(Path, config["inbox_path"]) / "processed.json"):
         raise _blocked("initial_delivery_receipt_unavailable", "initial reply has not been acknowledged")
-    return project, config_path, source_verifier, destination, message_id
+    placement = (
+        "source_thread" if isinstance(destination, Mapping) and destination.get("auto_topic_lane") is True
+        else _default_reply_placement(config["reply"]["placement_policy"], _captured_source_event(config, message_id))
+    )
+    return project, config_path, source_verifier, destination, message_id, placement
 
 
 def _run_inbox_return(
@@ -336,21 +338,19 @@ def _run_inbox_return(
         )
         return result if verify_only else {**result, "verification": result, "external_write_performed": False}
 
-    def resolve() -> tuple[Path, Path, Callable[[], bool] | None, object, str]:
-        return _return_inbox(root, registry, snapshot_provider, route, session, turn, cancelled, private_transport)
+    resolve = partial(_return_inbox, root, registry, snapshot_provider, route, session, turn, cancelled, private_transport)
 
-    project, config_path, source_verifier, destination, message_id = resolve()
+    project, config_path, source_verifier, destination, message_id, reply_placement = resolve()
     if runner is None and isinstance(steward_context, dict) and private_transport is not None:
         runner = private_transport._reply_runner
 
     def before_send(_intent: str) -> dict[str, bool]:
         current = resolve()
-        return {"continue_delivery": current[:2] == (project, config_path) and current[3:] == (destination, message_id)}
+        return {"continue_delivery": current[:2] == (project, config_path) and current[3:] == (destination, message_id, reply_placement)}
 
     raw_attachments = route.get("result_attachments")
     attachments = [item for item in raw_attachments if isinstance(item, Mapping)] if isinstance(raw_attachments, (list, tuple)) else []
     keys: tuple[str, ...] = ()
-    sender_profile = ""
     if attachments:
         conflict: Payload = {"reply_verified": False, "verification_performed": True, "blocker": "provider_delivery_intent_conflict"}
         if not isinstance(steward_context, dict) or private_transport is None:
@@ -388,13 +388,13 @@ def _run_inbox_return(
             delivery_attempt_recorder(value)
 
     attachment_names = tuple(_str_field(attachment, "name") for attachment in attachments)
-    reply_placement = "source_thread" if isinstance(destination, Mapping) and destination.get("auto_topic_lane") is True else None
+    delivery_id = cast(str | None, route.get("provider_delivery_id"))
     if attempt is not None:
         result = verify_lark_inbox_reply(
             project=project, config_path=config_path, message_id=message_id, text=text, attempt=attempt,
             runner=runner or _default_runner, source_membership_verifier=source_verifier, attachment_keys=keys,
             attachment_names=attachment_names, finalize_reactions=not attachments, resume_parts=True,
-            before_send=before_send, reply_placement=reply_placement)
+            before_send=before_send, reply_placement=reply_placement, delivery_id=delivery_id)
     else:
         before_dispatch = (partial(dispatch, "lark") if callable(dispatch := getattr(delivery_attempt_recorder, "before_provider_dispatch", None))
                            else getattr(delivery_attempt_recorder, "before_provider_send", None))
@@ -405,7 +405,7 @@ def _run_inbox_return(
             source_membership_verifier=source_verifier, recover_ambiguous_send=True,
             before_provider_send=before_dispatch,
             short_message_limit=None, attachment_keys=keys, attachment_names=attachment_names,
-            finalize_reactions=not attachments, reply_placement=reply_placement)
+            finalize_reactions=not attachments, reply_placement=reply_placement, delivery_id=delivery_id)
     if attachments and result.get("reply_verified") is True:
         # Recorder persists exact message locator before this read; recovery only reads it, never resends.
         file_text, file_attempt = cast(Callable[..., tuple[str, dict[str, str | None]]], attachment_reply)(

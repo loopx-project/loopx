@@ -195,6 +195,7 @@ def register_manager_inbox(subparsers, add_format):
             "link",
             "report",
             "status",
+            "reconciliation",
             "control",
             "configure-read-scope",
             "configure-delivery-scope",
@@ -264,6 +265,7 @@ def register_manager_inbox(subparsers, add_format):
                         help="For acknowledge-return: whether this Turn used, deferred, or rejected the peer result.")
     parser.add_argument("--related-todo-id", action="append", default=[])
     parser.add_argument("--evidence-id", action="append", default=[])
+    parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=8)
     parser.add_argument("--cursor", help="For read: continue with the previous request or native child result cursor.")
@@ -281,6 +283,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         remainder = getattr(args, "remaining_work", None)
         resume = getattr(args, "resume_when", None)
         attention_only = getattr(args, "attention_only", False)
+        if getattr(args, "escalate_after_seconds", None) is not None and args.manager_inbox_action != "reconciliation":
+            raise ValueError("--escalate-after-seconds requires reconciliation")
         if attention_only and (args.manager_inbox_action != "read" or getattr(args, "request_id", None) is not None):
             raise ValueError("--attention-only requires read without --request-id")
         if remainder is not None or resume is not None:
@@ -541,6 +545,18 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 args.related_todo_id,
                 args.evidence_id,
             )
+        elif args.manager_inbox_action == "reconciliation":
+            from ..control_plane.collaboration.goal_instance_scope import (
+                collaboration_goal_scope,
+            )
+            from ..control_plane.collaboration.inbox import read_inbox_transaction
+
+            with collaboration_goal_scope(registry_path, goal_id=args.goal_id, agents=(args.agent_id,)) as scope:
+                result = read_inbox_transaction(runtime_root, {
+                    "operation": "reconciliation", "goal_id": args.goal_id, "agent_id": args.agent_id,
+                    "request_id": args.request_id, "offset": args.offset, "limit": args.limit,
+                    "escalate_after_seconds": args.escalate_after_seconds,
+                }, scope=scope)
         elif args.manager_inbox_action == "status":
             from ..capabilities.manager_context.tracking import query
 

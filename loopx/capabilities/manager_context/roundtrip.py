@@ -44,6 +44,7 @@ from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtim
 
 from ...control_plane.collaboration.inbox import (
     _request_lock,
+    return_witness_directory,
     iter_result_paths,
     DELIVERY_STATUSES as DELIVERY_STATUSES,
     DELIVERY_ERRORS as DELIVERY_ERRORS,
@@ -682,11 +683,17 @@ def _return_transaction(host, path, phase, request):
     }.items():
         if isinstance(observed.get(field), dict):
             observed[field] = {key: observed[field][key] for key in keys if key in observed[field]}
+    witness = {}
+    if str(observed.get("entry", {}).get("source_id", "")).startswith("lark:"):
+        try:
+            witness["witness_directory"] = return_witness_directory(root)
+        except (OSError, ValueError, RuntimeError):
+            pass  # The typed owner holds an enrolled return when its evidence is unavailable.
     result = effect_runtime_result("manager.return_delivery.transact", {
         "schema_version": RETURN_DELIVERY_TRANSACTION,
         "runtime_root": str(root), "request_id": path.parent.name,
         "result_key": path.stem, "phase": phase, "now": host["clock"]().isoformat(),
-        "exact": exact, "facts": observed, **payload,
+        "exact": exact, "facts": observed, **witness, **payload,
     }, retry_safe=False)
     if (not isinstance(result, dict) or result.get("schema_version") != RETURN_DELIVERY_TRANSACTION
             or result.get("action") not in {"skip", "private", "verify", "send", "reconcile_private"}
@@ -699,7 +706,8 @@ def _return_provider(plan, source, sender, record_attempt):
     route, session, turn = (source[key] for key in ("route", "session", "turn"))
     # The typed transaction owns the canonical result identity. Transports may
     # verify a mirror of this message, never guess its identity from its body.
-    route = {**route, "return_message_id": plan["message_id"]}
+    route = {**route, "return_message_id": plan["message_id"],
+             "provider_delivery_id": plan.get("provider_delivery_id")}
     attachments = plan.get("attachments") or []
     if attachments:
         if getattr(sender, "supports_result_files", False) is not True:
@@ -748,6 +756,7 @@ class _ReturnAttemptRecorder:
         self.transact = transact
         self.checkpoint = checkpoint
         self.exact = exact
+        self.dispatch_started = False
 
     def _save(self, phase, **payload):
         result = self.transact(phase, **payload)
@@ -755,16 +764,20 @@ class _ReturnAttemptRecorder:
         return result
 
     def before_provider_send(self):
-        # Exact returns already persisted their sending admission at prepare.
-        if not self.exact:
-            self._save("dispatch")
+        self.before_provider_dispatch(None)
 
     def before_provider_dispatch(self, provider):
-        if not self.exact:
-            result = self._save("dispatch", dispatch_provider=provider,
-                                original_dispatch_provider=self.original_provider)
-            if result.get("dispatch_allowed") is not True:
-                raise _PriorDispatchUnknown
+        check_transcript = provider is not None and not self.exact
+        dispatch: dict[str, object] = {"replay": self.dispatch_started}
+        if check_transcript:
+            dispatch.update(
+                dispatch_provider=provider,
+                original_dispatch_provider=self.original_provider,
+            )
+        result = self._save("dispatch", **dispatch)
+        self.dispatch_started = True
+        if check_transcript and result.get("dispatch_allowed") is not True:
+            raise _PriorDispatchUnknown
 
     def __call__(self, attempt):
         self._save("attempt", attempt=dict(attempt))
