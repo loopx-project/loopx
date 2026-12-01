@@ -86,6 +86,7 @@ export function selectCloseoutCandidates(
 ): { candidates: CloseoutCandidateCheck[]; turnsValidated: number } {
   const perTurn = new Map<string, { fact: HeartbeatReceiptFact; value: JsonObject }[]>();
   const firstRecorded = new Map<string, number>();
+  let currentHasSettlementBinding = false;
   for (const event of receipts) {
     const fact = heartbeatReceiptFactFromEvent(event);
     const turnInstanceId = fact.run_id;
@@ -93,7 +94,10 @@ export function selectCloseoutCandidates(
     if (!firstRecorded.has(turnInstanceId)) {
       firstRecorded.set(turnInstanceId, firstRecorded.size);
     }
-    if (turnInstanceId === excludeTurnInstanceId) continue;
+    if (turnInstanceId === excludeTurnInstanceId) {
+      currentHasSettlementBinding ||= heartbeatReceiptBinding(goalId, agentId, fact) !== null;
+      continue;
+    }
     const entry = { fact, value: event };
     const existing = perTurn.get(turnInstanceId);
     if (existing) {
@@ -119,7 +123,6 @@ export function selectCloseoutCandidates(
     if (effective === null) continue;
     // Validate identities even outside the causal candidate set: filtering
     // must not conceal a conflicting persisted settlement binding.
-    if (currentPosition !== undefined && firstRecorded.get(turnInstanceId)! >= currentPosition) continue;
     const fact = heartbeatReceiptFactFromEvent(effective);
     const binding = heartbeatReceiptBinding(goalId, agentId, fact);
     if (binding === null) continue;
@@ -141,6 +144,10 @@ export function selectCloseoutCandidates(
         dispatchJournal = { turnKey: key, goalRef: entry.value.goal_ref };
       }
     }
+    // An identity-less observation has no prepared execution to replay. A
+    // later direct dispatch can still require closeout before its new work.
+    if (currentPosition !== undefined && firstRecorded.get(turnInstanceId)! >= currentPosition &&
+        (currentHasSettlementBinding || dispatchJournal === undefined)) continue;
     if (!fact.closeout_required && !admittedReplan && dispatchJournal === undefined) continue;
     candidates.push({candidate: candidate(
       binding, turnInstanceId, fact, admittedReplan, admittedTodoReplan,

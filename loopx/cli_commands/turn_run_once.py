@@ -789,6 +789,7 @@ def execute_turn_run_once(
                 scheduler_execution_context=payload.get("scheduler_execution_context") or {},
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
+                fresh_dispatch=builtin_dsh_todo,
             )
 
         def bind_heartbeat_settlement_receipt(*, host_dispatch_turn_key: str | None = None) -> None:

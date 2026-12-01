@@ -1944,7 +1944,7 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("outcome", ["unknown-outcome", "typed-stop", "stale-plan"])
+@pytest.mark.parametrize("outcome", ["unknown-outcome", "typed-stop", "stale-plan", "earlier-observation"])
 def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider, outcome):
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     monkeypatch.chdir(project)
@@ -1995,7 +1995,16 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
             pytest.fail(str(observe(*execute, "--turn-instance-id", "original-dsh-turn")))
 
     fresh = ["--turn-instance-id", "fresh-dsh-turn"]
-    if outcome == "stale-plan":
+    if outcome == "earlier-observation":
+        from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+
+        goal = "loopx-turn-fixture"
+        append_rollout_event(rollout_event_log_path(runtime, goal), build_rollout_event(
+            goal_id=goal, agent_id="codex-fixture", event_kind="quota_should_run",
+            run_id="fresh-dsh-turn", status="observed", summary="Earlier decision observation",
+            details={"turn_instance_id": "fresh-dsh-turn"},
+        ))
+    if outcome in ("stale-plan", "earlier-observation"):
         execute_plan = turn_run_once_command.run_loopx_turn_once
 
         def execute_after_prior_dispatch(plan, **kwargs):
@@ -2005,7 +2014,10 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
             return execute_plan(plan, **kwargs)
 
         monkeypatch.setattr(turn_run_once_command, "run_loopx_turn_once", execute_after_prior_dispatch)
-        stale = observe(*execute, *fresh)
+        try:
+            stale = observe(*execute, *fresh)
+        except KeyboardInterrupt:
+            pytest.fail(f"Stale plan submitted a second prompt, with {len(submissions)} total submissions")
         assert stale.get("error_code") == "goal_launch_not_allowed", stale
         assert stale["effects"]["host_invoked"] is not True and len(submissions) == 1
     elif interrupted:
