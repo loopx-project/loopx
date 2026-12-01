@@ -413,3 +413,47 @@ def test_deep_readiness_connection_denial_keeps_host_recovery(
     assert result["runtime_lifecycle"]["diagnostic_code"] == "runtime_host_permission_denied"
     assert "host-approved" in result["recommended_action"]
     assert "reinstall" not in result["recommended_action"]
+
+
+def test_handle_agent_capabilities_enters_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    runtime = tmp_path / "runtime"
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps({
+            "common_runtime_root": str(runtime),
+            "goals": [{
+                "id": "goal-a",
+                "repo": str(tmp_path),
+                "coordination": {"registered_agents": ["agent-a"]},
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    code = main([
+        "--registry", str(registry), "--format", "json", "agent-capabilities",
+        "--goal-id", "goal-a", "--agent-id", "agent-a",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0, payload
+    assert payload["ok"] is True
+    assert [m for m, _ in seen] == [
+        "agent.capability_memory",
+        "agent.capability_gate.evaluate",
+    ]
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

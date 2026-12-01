@@ -613,3 +613,64 @@ def test_closed_current_vision_hook_recovers_original_source_after_later_todo(
     ]
     assert sum(row.get("classification") == "fixture_current_vision_closed" for row in rows) == 1
     assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
+
+
+def test_drain_committed_turn_post_writeback_hooks_enters_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota.settlement import SettlementIdentity
+
+    monkeypatch.setattr(
+        turn_post_writeback,
+        "periodic_report_post_writeback_hooks_for_goal",
+        lambda **_kwargs: (
+            SimpleNamespace(hook_id="periodic_report.post_writeback", capability_id="periodic_report"),
+        ),
+    )
+    monkeypatch.setattr(
+        turn_post_writeback,
+        "read_heartbeat_settlement",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            writeback_run={
+                "generated_at": "2026-12-01T00:00:00Z",
+                "todo_source": {"source_authority": "sqlite_v0", "store_identity": "fixture"},
+            }
+        ),
+    )
+    monkeypatch.setattr(turn_post_writeback, "read_report_source_history", lambda **_kwargs: [])
+
+    identity = SettlementIdentity(
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id="todo_1",
+        turn_instance_id="turn-1",
+    )
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    out = turn_post_writeback.drain_committed_turn_post_writeback_hooks(
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path / "runtime",
+        identity=identity,
+        goal_ref=None,
+        available_capabilities=None,
+    )
+
+    assert "post_writeback_hooks" in out
+    assert [m for m, _ in seen] == [
+        "coordination.local_authority.todo_source",
+        "coordination.local_authority.todo_source",
+    ]
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
 
 
@@ -49,6 +49,7 @@ def managed_cadence_start(
 
     admitted_request: dict[str, Any] = {}
 
+    @effect_runtime_request_scope()
     def admit(identity: Mapping[str, Any]) -> dict[str, Any]:
         now_ms = time.time_ns() // 1_000_000
         start_request_id = f"{request_id or identity['turn_key']}:{identity['attempt']}"
@@ -92,6 +93,7 @@ def managed_cadence_start(
             )
         }
 
+    @effect_runtime_request_scope()
     def confirm() -> None:
         request_id = admitted_request.get("request_id")
         if admitted_request.get("reserved") is not True or not isinstance(request_id, str):

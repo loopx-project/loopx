@@ -424,3 +424,57 @@ def test_run_once_refuses_typed_when_the_builtin_claim_is_not_consumed(
         assert "- host_invoked: False" in rendered
         assert "- quota_spent: False" in rendered
     assert not marker.exists(), "the Host must not be invoked on a refused preparation"
+
+
+def test_managed_cadence_start_enters_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.cli_commands.turn_cadence import managed_cadence_start
+    from loopx.control_plane import effect_runtime
+
+    runtime = tmp_path / "cadence-scope-runtime"
+    effect_runtime.effect_runtime_result("quota.automation_cadence.manage", {
+        "runtime_root": str(runtime), "goal_id": GOAL, "agent_id": AGENT,
+        "operation": "configure", "min_interval_minutes": 1440, "expected_revision": 0,
+        "owner_reference": "fixture-owner", "execute": True,
+    })
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    old = managed_cadence_start(
+        runtime_root=runtime, goal_id=GOAL, agent_id=AGENT,
+        automation_id=None, manual_reason=None,
+    )
+    attempt = {"turn_key": "sha256:" + "b" * 64, "attempt": 1}
+    first = old.admit(attempt)
+    assert first["admitted"] is True and first["reserved"] is True
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    migrated = managed_cadence_start(
+        runtime_root=runtime, goal_id=GOAL, agent_id=AGENT,
+        automation_id=None, manual_reason=None, request_id=f"{GOAL}:{AGENT}:{TODO}:scope-turn",
+    )
+    recovered = migrated.admit(attempt)
+    assert recovered["admitted"] is True and recovered["resumed"] is True
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 3
+    assert id(seen[1][1]) == id(seen[2][1])
+    assert id(seen[0][1]) != id(seen[1][1])
+
+    migrated.confirm()
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [m for m, _ in seen] == [
+        "quota.automation_cadence.admit",
+        "quota.automation_cadence.admit",
+        "quota.automation_cadence.admit",
+        "quota.automation_cadence.confirm_start",
+    ]
+    assert all(scope is not None for _, scope in seen)
