@@ -638,8 +638,8 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 尝试标识。采纳会话或判定重试资格均要求标识匹配。标识缺失或不符时，原尝试保持待确认。
 受保护的重规划使用同一观测更新 worker 状态和状态读回。存在待完成的恢复交接时，
 成功回执也须确认原始摘要。进程退出 0 但尝试或交接未经确认时，原重规划结果保持未知，
-重启后仍暂停唤醒。回执确认所需的 runtime 不可用时，worker 保留原 Host 尝试为待确认，
-并发布原重规划的未知结果供恢复。ACK 和扣额仍归原结算。
+重启后仍暂停唤醒。runtime 启动失败、返回类型化请求错误或未提供可用观测时，worker
+保留原 Host 尝试为待确认，并发布原重规划的未知结果供恢复。ACK 和扣额仍归原结算。
 [Worker 与状态读回回归](../../../tests/control_plane/test_external_worker_replan_cli.py)
 [原 worker 检查](../../../tests/test_external_scheduler_worker.py)、
 [边界检查](../../../tests/control_plane/test_host_failure_policy_transport.py)及

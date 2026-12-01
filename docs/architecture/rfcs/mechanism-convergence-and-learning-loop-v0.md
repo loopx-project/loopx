@@ -800,8 +800,9 @@ The guarded replan uses this same observation for worker state and status
 readback. A successful receipt also confirms the original digest when a
 recovery handoff is pending. A zero exit with an unconfirmed attempt or handoff
 keeps the original replan outcome unknown and holds the wake across restart.
-If the runtime cannot confirm a returned receipt, the worker keeps the original
-Host attempt pending and publishes the unknown replan outcome for recovery.
+If the runtime fails to start, reports a typed request error, or returns no
+usable observation, the worker keeps the original Host attempt pending and
+publishes the unknown replan outcome for recovery.
 Original settlement still owns acknowledgement and spend.
 [Worker and status readback regression](../../../tests/control_plane/test_external_worker_replan_cli.py)
 The [original worker](../../../tests/test_external_scheduler_worker.py),

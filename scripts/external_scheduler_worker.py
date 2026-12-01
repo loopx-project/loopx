@@ -650,7 +650,7 @@ def _host_attempt(state: dict[str, Any], scope: str) -> dict[str, Any]:
 def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: float, *,
                  handoff_sha256: str | None = None) -> dict[str, Any] | None:
     """Decode native IO for the typed owner to qualify against the original attempt."""
-    from loopx.control_plane.effect_runtime import effect_runtime_result
+    from loopx.control_plane.effect_runtime import EffectRuntimeInternalError, effect_runtime_result
     from loopx.control_plane.turn_driver.codex_sessions import _valid_session_id
     from loopx.control_plane.turn_driver.host_failure import (
         normalize_host_failure_record,
@@ -693,7 +693,9 @@ def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: floa
         "attempt_text": format(Decimal(int(count)), "f") if isinstance(count, int) and not isinstance(count, bool) else None,
     })
     if not isinstance(observed, dict) or "failure" not in observed:
-        raise RuntimeError("Native Host observation is unavailable")
+        raise EffectRuntimeInternalError(
+            "Native Host observation is unavailable", diagnostic_code="invalid_host_observation_result",
+        )
     failure = observed["failure"]
     if failure is None:
         return None
@@ -998,14 +1000,14 @@ def _run_worker_locked(
                     failure = None
                     observation_unavailable = False
                     if host_guard and not expected_stop:
-                        from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
+                        from loopx.control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
 
                         try:
                             failure = _host_result(
                                 wake_result, state["host_attempt"], clock(),
                                 handoff_sha256=handoff["sha256"] if handoff is not None else None,
                             )
-                        except EffectRuntimeStartupError:
+                        except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
                             observation_unavailable = True
                     wake_failed = (wake_failure_kind is not None or wake_rc != 0
                                    or failure is not None or observation_unavailable)

@@ -28,8 +28,9 @@ the failure record. A matching attempt ID is required to adopt a session or
 qualify a retry. An absent or mismatched ID leaves the original attempt pending.
 When recovery includes a handoff, a successful receipt also echoes the original
 `recovery_handoff_sha256`. Missing or mismatched confirmation holds the original attempt.
-If the runtime is unavailable while confirming a return, the worker holds the
-original attempt and reports the replan outcome as unknown for original recovery.
+If the runtime fails to start, reports a typed request error, or returns no
+usable observation, the worker holds the original attempt and reports the
+replan outcome as unknown for recovery.
 Invalid or truncated output, process timeout, a changed session and unrecognized
 failures also remain unknown.
 
