@@ -44,16 +44,16 @@ def _validate_turn_validator(runner, profile):
 
 def _validate_semantic_unit_fold(runner, profile):
     key = "semantic_unit_fold_sha256"
+    has_runner = key in runner
+    has_profile = key in profile
+    if not has_runner and not has_profile:
+        return
     if runner.get("worker") != "turn-resume":
-        if key in runner or key in profile:
-            raise ValueError("Unexpected semantic_unit_fold_sha256 on non-turn-resume worker")
-        return
-    runner_digest = runner.get(key)
-    profile_digest = profile.get(key)
-    if runner_digest is None and profile_digest is None:
-        return
-    if runner_digest is None or profile_digest is None:
+        raise ValueError("Unexpected semantic_unit_fold_sha256 on non-turn-resume worker")
+    if not has_runner or not has_profile:
         raise ValueError("Semantic unit fold digest missing on one side")
+    runner_digest = runner[key]
+    profile_digest = profile[key]
     for digest_value in (runner_digest, profile_digest):
         if not isinstance(digest_value, str) or not re.fullmatch("[0-9a-f]{64}", digest_value):
             raise ValueError("Invalid semantic_unit_fold_sha256 digest")
@@ -383,7 +383,7 @@ def export(runs_root: Path, selection: list, output: Path, *, observed_at: str):
         if "stride_strategy" in receipt:
             config["runner"]["stride_strategy"] = receipt["stride_strategy"]
             config["worker_profile"]["stride_strategy"] = profile["stride_strategy"]
-        if receipt.get("semantic_unit_fold_sha256") is not None:
+        if "semantic_unit_fold_sha256" in receipt:
             config["runner"]["semantic_unit_fold_sha256"] = receipt["semantic_unit_fold_sha256"]
             config["worker_profile"]["semantic_unit_fold_sha256"] = profile["semantic_unit_fold_sha256"]
         row["status"], row["observed_at"] = "completed", observed_at
