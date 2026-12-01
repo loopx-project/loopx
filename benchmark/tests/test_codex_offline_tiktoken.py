@@ -661,6 +661,277 @@ def test_harbor_unix_archive_avoids_non_directory_and_broken_symlink_collisions(
         assert res["downloads_after_1"] == 0
 
 
+def test_nonroot_worker_permission_ordering_and_chmod_before_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (
+        _portable_python_has_tiktoken,
+        _resolve_tiktoken_cache_dir,
+        stage_portable_python,
+        _verify_portable_python_tokenizer,
+    ) = _import_codex_offline()
+    from harbor.environments.base import ExecResult
+    from benchmark.runtime.harbor import BenchmarkCodex, _PYTHON
+
+    real_bpe = _require_real_o200k_base_file()
+    for key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
+
+    ext_dir = tmp_path / "ext-0600"
+    ext_dir.mkdir()
+    bpe_0600 = ext_dir / real_bpe.name
+    shutil.copy2(real_bpe, bpe_0600)
+    bpe_0600.chmod(0o600)
+
+    class _StrictNonRootEnv:
+        def __init__(self, remote_root: Path, *, fail_chmod: bool = False) -> None:
+            self.inner = _make_harbor_unix_tar_env(remote_root)
+            self.remote_root = remote_root
+            self.fail_chmod = fail_chmod
+            self.root_owned_paths: set[Path] = set()
+            self.root_exec_calls: list[str] = []
+            self.worker_exec_calls: list[str] = []
+
+        async def upload_dir(self, source_dir: Path, target_dir: str) -> None:
+            await self.inner.upload_dir(source_dir, target_dir)
+            base = self.inner._map_remote(target_dir)
+            for item in [base, *base.rglob("*")]:
+                if not item.is_symlink():
+                    self.root_owned_paths.add(item)
+
+        async def upload_file(self, source_path: Path, target_path: str) -> None:
+            await self.inner.upload_file(source_path, target_path)
+            dst = self.inner._map_remote(target_path)
+            self.root_owned_paths.add(dst)
+
+        async def exec(self, command: str, user: str | int | None = None, **_kwargs: object) -> ExecResult:
+            if user == "root":
+                self.root_exec_calls.append(command)
+                if "chmod" in command:
+                    if self.fail_chmod:
+                        return ExecResult(stdout="", stderr="chmod failed", return_code=1)
+                    res = await self.inner.exec(command)
+                    if res.return_code == 0:
+                        # chmod -R a+rX makes staged tree readable by non-root worker.
+                        self.root_owned_paths.clear()
+                    return res
+                res = await self.inner.exec(command)
+                if res.return_code == 0 and command.startswith("mkdir -p "):
+                    target_path = self.inner._map_remote(_PYTHON)
+                    for item in target_path.rglob("*"):
+                        if not item.is_symlink():
+                            self.root_owned_paths.add(item)
+                return res
+
+            self.worker_exec_calls.append(command)
+            # Non-root worker cannot read root-owned 0600 files or mkdir under root 0755 dirs.
+            if command.startswith("mkdir -p "):
+                return ExecResult(stdout="", stderr="Permission denied", return_code=1)
+            for restricted in self.root_owned_paths:
+                if restricted.is_file() and (restricted.stat().st_mode & 0o004) == 0:
+                    return ExecResult(stdout="", stderr="Permission denied (0600)", return_code=1)
+            return await self.inner.exec(command)
+
+    # 1) Non-root with root:root 0755 share + 0600 external BPE (tiktoken-cache is external symlink).
+    py_share = _make_fake_portable_python(tmp_path / "py-share-0755", with_tiktoken=True)
+    (py_share / "tiktoken-cache").symlink_to(ext_dir)
+    (py_share / "share").mkdir(mode=0o755)
+    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_share))
+    monkeypatch.setenv("LOOPX_TIKTOKEN_CACHE_DIR", str(ext_dir))
+
+    env_ok = _StrictNonRootEnv(tmp_path / "remote-nonroot-share")
+    staged_dir = asyncio.run(stage_portable_python(env_ok, _PYTHON, include_tiktoken_cache=True))
+    assert staged_dir == f"{_PYTHON}/share/tiktoken-cache"
+    assert any(cmd.startswith("mkdir -p ") for cmd in env_ok.root_exec_calls)
+    assert any("chmod -R a+rX" in cmd for cmd in env_ok.root_exec_calls)
+    assert any("test -r" in cmd for cmd in env_ok.worker_exec_calls)
+
+    # 2) Non-root with occupied tiktoken-cache & share -> .loopx-tiktoken-cache + 0600 external BPE.
+    py_alt = _make_fake_portable_python(tmp_path / "py-alt-0600", with_tiktoken=True)
+    (py_alt / "tiktoken-cache").write_text("file-slot", encoding="utf-8")
+    (py_alt / "share").write_text("file-slot", encoding="utf-8")
+    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_alt))
+    env_alt = _StrictNonRootEnv(tmp_path / "remote-nonroot-alt")
+    staged_alt = asyncio.run(stage_portable_python(env_alt, _PYTHON, include_tiktoken_cache=True))
+    assert staged_alt == f"{_PYTHON}/.loopx-tiktoken-cache"
+
+    # 3) If chmod fails, worker cannot read 0600 file -> returns None and omits TIKTOKEN_CACHE_DIR.
+    env_fail = _StrictNonRootEnv(tmp_path / "remote-nonroot-fail", fail_chmod=True)
+    assert asyncio.run(stage_portable_python(env_fail, _PYTHON, include_tiktoken_cache=True)) is None
+
+    shutil.rmtree(ext_dir)
+    agent = BenchmarkCodex(logs_dir=tmp_path / "logs", model_name="fixture")
+    agent._tiktoken_cache_dir = staged_alt
+    assert agent._worker_env(cwd="/app")["TIKTOKEN_CACHE_DIR"] == staged_alt
+    res = _run_isolated_offline_counter(
+        env_updates={"TIKTOKEN_CACHE_DIR": str(tmp_path / "remote-nonroot-alt" / staged_alt.lstrip("/"))},
+        sys_prefix=tmp_path / "empty-prefix",
+    )
+    assert res["count1"] == 4
+    assert res["downloads_after_1"] == 0
+
+
+def test_real_docker_nonroot_and_root_unixops_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    docker_image = os.environ.get("LOOPX_TEST_DOCKER_NONROOT_IMAGE")
+    if not docker_image or shutil.which("docker") is None:
+        pytest.skip("Set LOOPX_TEST_DOCKER_NONROOT_IMAGE with docker CLI to run container test")
+
+    (
+        _portable_python_has_tiktoken,
+        _resolve_tiktoken_cache_dir,
+        stage_portable_python,
+        _verify_portable_python_tokenizer,
+    ) = _import_codex_offline()
+    import logging
+    from types import SimpleNamespace
+    from harbor.environments.base import ExecResult
+    from harbor.environments.docker.docker_unix import UnixOps
+    from benchmark.runtime.harbor import BenchmarkCodex, _PYTHON
+
+    real_bpe = _require_real_o200k_base_file()
+    for key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
+
+    ext_dir = tmp_path / "ext-docker-0600"
+    ext_dir.mkdir()
+    bpe_0600 = ext_dir / real_bpe.name
+    shutil.copy2(real_bpe, bpe_0600)
+    bpe_0600.chmod(0o600)
+
+    cid = subprocess.check_output(
+        ["docker", "run", "-d", "--network", "none", "--entrypoint", "sleep", docker_image, "180"],
+        text=True,
+    ).strip()
+
+    class _LiveDockerContainerEnv:
+        def __init__(self, container_id: str) -> None:
+            self.cid = container_id
+            self.ops = UnixOps(SimpleNamespace(logger=logging.getLogger("test_docker_unix")))
+
+        async def upload_dir(self, source_dir: Path, target_dir: str) -> None:
+            subprocess.run(
+                ["docker", "exec", "-u", "root", self.cid, "mkdir", "-p", target_dir],
+                check=True,
+            )
+            tar_bytes = self.ops._tar_dir_contents(source_dir)
+            subprocess.run(
+                ["docker", "exec", "-i", "-u", "root", self.cid, "tar", "-xf", "-", "-C", target_dir],
+                input=tar_bytes,
+                check=True,
+            )
+
+        async def upload_file(self, source_path: Path, target_path: str) -> None:
+            is_dir = (
+                subprocess.run(
+                    ["docker", "exec", "-u", "root", self.cid, "test", "-d", target_path],
+                    check=False,
+                ).returncode
+                == 0
+            )
+            target_dir, target_name = self.ops._container_file_target(
+                source_path, target_path, target_is_dir=is_dir
+            )
+            subprocess.run(
+                ["docker", "exec", "-u", "root", self.cid, "mkdir", "-p", target_dir],
+                check=True,
+            )
+            tar_bytes = self.ops._tar_file(source_path, target_name)
+            subprocess.run(
+                ["docker", "exec", "-i", "-u", "root", self.cid, "tar", "-xf", "-", "-C", target_dir],
+                input=tar_bytes,
+                check=True,
+            )
+
+        async def exec(
+            self,
+            command: str,
+            user: str | int | None = None,
+            env: dict[str, str] | None = None,
+            **_kwargs: object,
+        ) -> ExecResult:
+            args = ["docker", "exec"]
+            if user is not None:
+                args.extend(["-u", str(user)])
+            for k, v in (env or {}).items():
+                args.extend(["-e", f"{k}={v}"])
+            args.extend([self.cid, "bash", "-lc", command])
+            proc = subprocess.run(args, capture_output=True, text=True)
+            return ExecResult(
+                stdout=proc.stdout, stderr=proc.stderr, return_code=proc.returncode
+            )
+
+    try:
+        docker_env = _LiveDockerContainerEnv(cid)
+        subprocess.run(
+            ["docker", "exec", "-u", "root", cid, "mkdir", "-p", _PYTHON],
+            check=True,
+        )
+        py_share = _make_fake_portable_python(tmp_path / "docker-py-share", with_tiktoken=True)
+        (py_share / "tiktoken-cache").symlink_to(ext_dir)
+        (py_share / "share").mkdir(mode=0o755)
+        monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_share))
+        monkeypatch.setenv("LOOPX_TIKTOKEN_CACHE_DIR", str(ext_dir))
+
+        staged_share = asyncio.run(
+            stage_portable_python(docker_env, _PYTHON, include_tiktoken_cache=True)
+        )
+        assert staged_share == f"{_PYTHON}/share/tiktoken-cache"
+
+        py_alt = _make_fake_portable_python(tmp_path / "docker-py-alt", with_tiktoken=True)
+        (py_alt / "tiktoken-cache").write_text("file-slot", encoding="utf-8")
+        (py_alt / "share").write_text("file-slot", encoding="utf-8")
+        monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_alt))
+        alt_python = "/tmp/edgebench-alt/python"
+        subprocess.run(
+            ["docker", "exec", "-u", "root", cid, "mkdir", "-p", alt_python],
+            check=True,
+        )
+        staged_alt = asyncio.run(
+            stage_portable_python(docker_env, alt_python, include_tiktoken_cache=True)
+        )
+        assert staged_alt == f"{alt_python}/.loopx-tiktoken-cache"
+
+        import shlex
+
+        agent = BenchmarkCodex(logs_dir=tmp_path / "logs", model_name="fixture")
+        for sdir in (staged_share, staged_alt):
+            agent._tiktoken_cache_dir = sdir
+            worker_env = agent._worker_env(cwd="/app")
+            assert worker_env["TIKTOKEN_CACHE_DIR"] == sdir
+            verify_script = (
+                "import hashlib, os; import tiktoken, tiktoken.load\n"
+                "downloads = 0\n"
+                "def _blk(url):\n"
+                "    global downloads\n"
+                "    downloads += 1\n"
+                "    raise RuntimeError(url)\n"
+                "tiktoken.load.read_file = _blk\n"
+                f"data = open(os.path.join({sdir!r}, {real_bpe.name!r}), 'rb').read()\n"
+                f"assert hashlib.sha256(data).hexdigest() == {_O200K_SHA256!r}\n"
+                "enc = tiktoken.get_encoding('o200k_base')\n"
+                "assert len(enc.encode_ordinary('hello offline fold world')) == 4\n"
+                "assert downloads == 0\n"
+                "print('OK uid=', os.getuid())\n"
+            )
+            # Non-root container default user (no -u root)
+            nonroot_res = asyncio.run(
+                docker_env.exec(f"python3 -c {shlex.quote(verify_script)}", env={"TIKTOKEN_CACHE_DIR": sdir})
+            )
+            assert nonroot_res.return_code == 0, nonroot_res
+            assert "OK uid=" in (nonroot_res.stdout or "")
+            assert "OK uid= 0" not in (nonroot_res.stdout or "")
+            # Root user
+            root_res = asyncio.run(
+                docker_env.exec(f"python3 -c {shlex.quote(verify_script)}", user="root", env={"TIKTOKEN_CACHE_DIR": sdir})
+            )
+            assert root_res.return_code == 0, root_res
+            assert "OK uid= 0" in (root_res.stdout or "")
+    finally:
+        subprocess.run(["docker", "rm", "-f", cid], check=False)
+
+
 def test_epoch_prefetch_count_verifiable_tokens_configured_counter() -> None:
     tokens, meta = count_verifiable_tokens(
         "hello offline fold world",

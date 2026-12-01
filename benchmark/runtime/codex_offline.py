@@ -121,22 +121,25 @@ def _is_clean_target_rel(source: Path, rel: Path, target_name: str) -> bool:
     return not target.is_symlink() and not target.exists()
 
 
-def _select_clean_cache_rel(source: Path, target_name: str) -> Path:
-    """Choose a non-symlink, non-file-occupied relative dir under `source`."""
+def _clean_cache_candidates(source: Path, target_name: str):
+    """Yield non-symlink, non-file-occupied relative dirs under `source` in priority order."""
     candidates = [
         Path("tiktoken-cache"),
         Path("share") / "tiktoken-cache",
         Path(".loopx-tiktoken-cache"),
+        *(Path(f".loopx-tiktoken-cache-{idx}") for idx in range(1, 32)),
     ]
     for candidate in candidates:
         if _is_clean_target_rel(source, candidate, target_name):
-            return candidate
-    idx = 1
-    while True:
-        candidate = Path(f".loopx-tiktoken-cache-{idx}")
-        if _is_clean_target_rel(source, candidate, target_name):
-            return candidate
-        idx += 1
+            yield candidate
+
+
+async def _exec_as_installer(environment: BaseEnvironment, command: str):
+    """Run an installer-level command with `user='root'` when supported by the environment."""
+    try:
+        return await environment.exec(command, user="root")
+    except TypeError:
+        return await environment.exec(command)
 
 
 async def stage_portable_python(
@@ -149,10 +152,10 @@ async def stage_portable_python(
     """Stage the configured runner interpreter without using the task PATH.
 
     When `include_tiktoken_cache` is True, verifies `tiktoken` availability plus a
-    hash-verified BPE cache for `encoding_name`. If the uploaded archive contains a
-    self-contained (non-symlink) bundled cache, uses that location; otherwise uploads
-    the dereferenced BPE file to a clean conflict-free directory and verifies worker
-    readability before returning the remote cache path (or None if unavailable).
+    hash-verified BPE cache for `encoding_name`, transfers a dereferenced regular file
+    into a conflict-free directory when the archive is not already self-contained,
+    normalizes `a+rX` permissions as the installer before checking readability as the
+    default worker user, and returns the verified remote cache path (or None).
     """
     source = Path(os.environ["LOOPX_PORTABLE_PYTHON"]).resolve()
     await environment.upload_dir(source, destination)
@@ -174,16 +177,33 @@ async def stage_portable_python(
         resolved_source_file = (cache_dir / target_name).resolve()
         if resolved_source_file.is_symlink() or not resolved_source_file.is_file():
             return None
-        clean_rel = _select_clean_cache_rel(source, target_name)
-        remote_cache_dir = f"{destination}/{clean_rel.as_posix()}"
-        mkdir_res = await environment.exec(f"mkdir -p {shlex.quote(remote_cache_dir)}")
-        if getattr(mkdir_res, "return_code", 0) != 0:
+        for clean_rel in _clean_cache_candidates(source, target_name):
+            candidate_dir = f"{destination}/{clean_rel.as_posix()}"
+            mkdir_res = await _exec_as_installer(
+                environment, f"mkdir -p {shlex.quote(candidate_dir)}"
+            )
+            if getattr(mkdir_res, "return_code", 0) == 0:
+                remote_cache_dir = candidate_dir
+                break
+        if remote_cache_dir is None:
             return None
         await environment.upload_file(resolved_source_file, f"{remote_cache_dir}/{target_name}")
 
     remote_target = f"{remote_cache_dir}/{target_name}"
+    chmod_res = await _exec_as_installer(
+        environment,
+        f"chmod -R a+rX {shlex.quote(destination)} && chmod a+r {shlex.quote(remote_target)}",
+    )
+    if getattr(chmod_res, "return_code", 0) != 0:
+        return None
+
     check_res = await environment.exec(
-        f"test -f {shlex.quote(remote_target)} && test -r {shlex.quote(remote_target)}"
+        f"test -d {shlex.quote(remote_cache_dir)} "
+        f"&& test -x {shlex.quote(remote_cache_dir)} "
+        f"&& test -f {shlex.quote(remote_target)} "
+        f"&& test -r {shlex.quote(remote_target)} "
+        f"&& test -s {shlex.quote(remote_target)} "
+        f"&& cat {shlex.quote(remote_target)} >/dev/null"
     )
     if getattr(check_res, "return_code", 0) != 0:
         return None
