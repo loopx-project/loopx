@@ -145,6 +145,7 @@ export function personalFixture(text) {
           count++;
         } finally { unlinkSync(file); }
       }
+      if (process.env.FAKE_PI_HOLD_AFTER_PROPOSAL === '1') return '__hold__';
       return `发现 ${count} 件与你有关的事，已放进新发现，等你决定。`;
     }
     if (command === 'router-fixture-long') return '鱼'.repeat(350);

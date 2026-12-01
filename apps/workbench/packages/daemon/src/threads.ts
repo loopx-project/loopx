@@ -3947,7 +3947,6 @@ export class ThreadManager {
   }
 
   private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): void {
-    if (turnId && type === 'turn.error') this.store.routerSignals.markInterrupted(threadId, turnId);
     if (turnId && (type === 'turn.done' || type === 'turn.error')) this.approvalTurns.delete(turnId);
     if (type === 'turn.done' && turnId && this.quietTurns.has(turnId) && data.stopReason !== 'cancelled') data = { ...data, quiet: true };
     if (type === 'turn.started') {

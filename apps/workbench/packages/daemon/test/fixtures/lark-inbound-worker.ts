@@ -4,13 +4,14 @@ import { join, resolve } from 'node:path';
 import { AttachmentStore } from '../../src/attachments.js';
 import { PiRpcAdapter } from '../../src/adapters/pi.js';
 import { LarkChannel, messageCandidates } from '../../src/channels/lark.js';
-import { listenPrivate } from '../../src/http.js';
+import { createHttpServer, listenPrivate } from '../../src/http.js';
 import { personalServer } from '../../src/personal.js';
 import { Store } from '../../src/store.js';
 import { ThreadManager } from '../../src/threads.js';
 
 const [dir, phase] = process.argv.slice(2);
 if (phase === 'host-interrupted') process.env.FAKE_PI_HOLD_INBOUND = '1';
+if (phase === 'shutdown-after-proposal') process.env.FAKE_PI_HOLD_AFTER_PROPOSAL = '1';
 if (phase === 'repeat' || phase === 'changed-intent') process.env.FAKE_PI_REPEAT_PROPOSAL = phase;
 const cwd = join(dir, 'personal');
 mkdirSync(cwd, { recursive: true });
@@ -26,6 +27,18 @@ const channel = new LarkChannel(store, manager.personal, { executable: resolve('
 if (!channel.settings().enabled) channel.save({ enabled: true, people: [{ id: 'ou_fixture_owner', name: 'Fixture' }] });
 Object.assign(manager, { lark: channel });
 manager.recoverInterrupted();
+
+if (phase === 'shutdown-before-prompt') {
+  // Hold session startup until the real shutdown has cancelled the durable Turn.
+  let releaseStartup!: () => void;
+  const startup = new Promise<void>(resolve => { releaseStartup = resolve; });
+  const start = pi.start.bind(pi);
+  pi.start = async options => { await startup; return start(options); };
+  const cancel = manager.cancelTurn.bind(manager);
+  manager.cancelTurn = async (...args) => {
+    try { return await cancel(...args); } finally { releaseStartup(); }
+  };
+}
 
 const waitFor = async (matches: () => boolean) => {
   const end = Date.now() + 30000;
@@ -86,7 +99,24 @@ if (handover) {
 if (phase === 'queue' || phase === 'withdraw') {
   await manager.personal.router.say({ text: 'router-fixture-slow' });
 }
-if (phase === 'initialize') {
+if (phase === 'review-after-restart') {
+  const server = createHttpServer({ manager, token: 'fixture-owner', webDir: null, version: 'fixture' });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('expected a TCP address');
+    const read = async (path: string, method = 'GET') => {
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/personal/signals${path}`, {
+        method, headers: { Authorization: 'Bearer fixture-owner' },
+      });
+      if (!response.ok) throw new Error('review request returned ' + response.status);
+      return response.json();
+    };
+    const listed = await read('?outcome=unconfirmed');
+    const checked = await read('/' + encodeURIComponent('lark-message:om_fixture_a') + '/reconcile', 'POST');
+    writeFileSync(join(dir, 'review.json'), JSON.stringify({ listed, checked }));
+  } finally { await new Promise<void>(done => server.close(() => done())); }
+} else if (phase === 'initialize') {
   await manager.personal.router.say({ text: 'router-fixture-hello' });
   await waitFor(() => manager.personal.router.status().status === 'idle');
 } else {
@@ -133,7 +163,9 @@ if (phase === 'initialize') {
     for (const item of manager.threadView(thread).queued) manager.removeQueued(thread, item.id);
     await manager.cancelTurn(thread);
   }
-  if (thread) await waitFor(() => !manager.activeTurnId(thread));
+  if (phase === 'shutdown-after-proposal') {
+    await waitFor(() => store.listTodos().some(todo => todo.source?.ref === 'om_fixture_a'));
+  } else if (thread && phase !== 'shutdown-before-prompt') await waitFor(() => !manager.activeTurnId(thread));
 }
 if (phase === 'race-1') writeFileSync(join(dir, 'first-committed'), 'done');
 await channel.dispose();

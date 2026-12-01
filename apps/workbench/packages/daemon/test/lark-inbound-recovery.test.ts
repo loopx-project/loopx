@@ -207,3 +207,46 @@ for (const phase of ['auto-handover', 'handover-restart', 'manual-rebind', 'rebi
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 }
+
+for (const scenario of ['shutdown-before-prompt', 'shutdown-after-proposal', 'legacy-shutdown']) {
+  test('Router source survives graceful shutdown: ' + scenario, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'inbound-shutdown-'));
+    try {
+      feed(dir, A);
+      const hasProposal = scenario === 'shutdown-after-proposal';
+      await run(dir, hasProposal ? scenario : 'shutdown-before-prompt');
+      const stopped = observe(dir);
+      assert.deepEqual(stopped.host.flat(), hasProposal ? [A] : []);
+      assert.equal(stopped.todos.length, hasProposal ? 1 : 0);
+      assert.equal(stopped.turns.length, 1);
+      const { threadId, turnId } = stopped.turns[0];
+      const db = new DatabaseSync(join(dir, 'hub.db'));
+      try {
+        assert.equal(db.prepare("SELECT json_extract(data,'$.stopReason') AS reason FROM events WHERE thread_id=? AND turn_id=? AND type='turn.done'")
+          .get(threadId, turnId)?.reason, 'cancelled');
+        if (scenario === 'legacy-shutdown') {
+          // Reopen the same cancelled Turn with the older archive projection and database version.
+          db.exec("UPDATE signals SET disposition=json_set(disposition,'$.outcome','router','$.pending',json('false'))");
+          db.exec("DELETE FROM hub_settings WHERE key='migration.routerInterruptedDeliveries'");
+        } else {
+          assert.equal(stopped.signals[0].outcome, hasProposal ? 'router' : 'unconfirmed');
+        }
+      } finally { db.close(); }
+      await run(dir, 'review-after-restart');
+      const { listed, checked } = JSON.parse(readFileSync(join(dir, 'review.json'), 'utf8'));
+      assert.deepEqual(listed.signals.map((signal: { key: string }) => signal.key), hasProposal ? [] : ['lark-message:' + A]);
+      assert.equal(checked.disposition.outcome, hasProposal ? 'router' : 'unconfirmed');
+      if (!hasProposal) assert.equal(checked.disposition.reason, 'router-turn-interrupted');
+      await run(dir, 'live');
+      const replay = observe(dir);
+      assert.deepEqual(replay.host, stopped.host);
+      assert.deepEqual(replay.todos, stopped.todos);
+      assert.deepEqual(replay.turns, stopped.turns);
+      assert.equal(replay.signals[0].outcome, checked.disposition.outcome);
+      if (evidence) {
+        mkdirSync(evidence, { recursive: true });
+        writeFileSync(join(evidence, scenario + '.json'), JSON.stringify({ stopped, listed, checked, replay }, null, 2));
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}

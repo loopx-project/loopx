@@ -7,6 +7,10 @@ import type { DatabaseSync } from 'node:sqlite';
 export const routerSignalKeys = Symbol('Router signal keys');
 
 type DeliveryState = 'queued' | 'started' | 'withdrawn';
+const interruptedTurn = "(type='turn.error' OR (type='turn.done' AND json_extract(data,'$.stopReason')='cancelled'))";
+const unsettledReceipt = "state='started' AND todo_id IS NULL AND todo_withdrawn=0";
+const routedSignal = "json_extract(disposition,'$.outcome') IN ('router','delivered')";
+const holdSignal = "'$.outcome','unconfirmed','$.reason','router-turn-interrupted','$.pending',json('false')";
 
 interface RouterIntake {
   scope: string;
@@ -139,15 +143,21 @@ export class RouterSignalReceipts {
   }
 
   interrupted(receipt: RouterReceipt): boolean {
-    return !!this.db.prepare("SELECT 1 FROM events WHERE thread_id=? AND turn_id=? AND type='turn.error' LIMIT 1")
+    return !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id=? AND turn_id=? AND ${interruptedTurn} LIMIT 1`)
       .get(receipt.threadId, receipt.turnId);
   }
 
   markInterrupted(threadId: string, turnId: string): void {
-    this.db.prepare(`UPDATE signals SET disposition=json_set(disposition,'$.outcome','unconfirmed',
-      '$.reason','router-turn-interrupted','$.pending',json('false'),'$.threadId',?) WHERE key IN (
-        SELECT signal_key FROM router_signal_receipts WHERE thread_id=? AND turn_id=? AND state='started' AND todo_id IS NULL
-      )`).run(threadId, threadId, turnId);
+    this.db.prepare(`UPDATE signals SET disposition=json_set(disposition,${holdSignal},'$.threadId',?)
+      WHERE key IN (SELECT signal_key FROM router_signal_receipts WHERE thread_id=? AND turn_id=? AND ${unsettledReceipt})
+      AND ${routedSignal}`).run(threadId, threadId, turnId);
+  }
+
+  /** Repair archives written before cancelled terminal events updated their Router disposition. */
+  recoverInterrupted(): void {
+    this.db.exec(`UPDATE signals AS s SET disposition=json_set(s.disposition,${holdSignal},'$.threadId',r.thread_id)
+      FROM router_signal_receipts AS r WHERE s.key=r.signal_key AND ${unsettledReceipt} AND ${routedSignal}
+      AND EXISTS (SELECT 1 FROM events WHERE thread_id=r.thread_id AND turn_id=r.turn_id AND ${interruptedTurn})`);
   }
 
   /** A partially restored receipt index can be repaired only from the original structured turn. */

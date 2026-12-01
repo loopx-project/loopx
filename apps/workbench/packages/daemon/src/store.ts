@@ -657,6 +657,10 @@ export class Store {
     if (!runColumns.some(c => c.name === 'note_before_hash')) this.db.exec('ALTER TABLE schedule_runs ADD COLUMN note_before_hash TEXT');
     if (!(this.db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>).some(column => column.name === 'router_intake'))
       this.db.exec('ALTER TABLE signals ADD COLUMN router_intake TEXT');
+    if (!this.hubSetting('migration.routerInterruptedDeliveries', false)) this.transaction(() => {
+      this.routerSignals.recoverInterrupted();
+      this.saveHubSetting('migration.routerInterruptedDeliveries', true);
+    });
     const todoColumns = new Set((this.db.prepare('PRAGMA table_info(todos)').all() as Array<{ name: string }>).map(c => c.name));
     for (const [column, definition] of Object.entries({ owner: "TEXT NOT NULL DEFAULT 'me'", state: "TEXT NOT NULL DEFAULT 'open'", lane: 'TEXT', importance: 'TEXT', urgent_until: 'TEXT', source: 'TEXT', subscriptions: "TEXT NOT NULL DEFAULT '[]'", waiting_on: 'TEXT', horizon: 'TEXT', due_at: 'TEXT', follow_up_at: 'TEXT', follow_up_no_progress: 'INTEGER NOT NULL DEFAULT 0', follow_up_paused: 'INTEGER NOT NULL DEFAULT 0', rev: 'INTEGER NOT NULL DEFAULT 1', proposed: 'INTEGER NOT NULL DEFAULT 0', has_note: 'INTEGER NOT NULL DEFAULT 0', note_preview: 'TEXT', note_updated_at: 'TEXT', updated_at: 'TEXT' })) {
       if (!todoColumns.has(column)) this.db.exec(`ALTER TABLE todos ADD COLUMN ${column} ${definition}`);
@@ -1683,6 +1687,9 @@ export class Store {
       this.db
         .prepare('INSERT INTO events (thread_id, seq, turn_id, type, ts, data) VALUES (?, ?, ?, ?, ?, ?)')
         .run(threadId, seq, turnId, type, ts, JSON.stringify(data));
+      if (turnId && (type === 'turn.error' || (type === 'turn.done' && data.stopReason === 'cancelled'))) {
+        this.routerSignals.markInterrupted(threadId, turnId);
+      }
       this.db.prepare('INSERT INTO event_sequences VALUES (?, ?) ON CONFLICT(thread_id) DO UPDATE SET last_seq=excluded.last_seq').run(threadId, seq);
       if (turnId && type === 'turn.started') {
         this.turnStarts.set(turnId, seq);

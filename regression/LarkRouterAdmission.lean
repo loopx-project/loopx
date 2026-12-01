@@ -29,6 +29,18 @@ theorem rollback_with_witness (n : Nat) (restored : Receipt) :
 
 theorem recover_queue (n : Nat) : start ⟨.queued, false, n⟩ = ⟨.started, true, n+1⟩ := rfl
 
+inductive TurnEnd where
+  | completed | cancelled | failed
+  deriving DecidableEq
+
+def awaitingReview (ending : TurnEnd) (proposal : Option Nat) : Bool :=
+  ending != .completed && proposal.isNone
+
+theorem cancelled_without_proposal : awaitingReview .cancelled none = true := rfl
+
+theorem cancelled_with_proposal (todoId : Nat) :
+    awaitingReview .cancelled (some todoId) = false := rfl
+
 structure Binding where
   router : Nat
   receiver : Nat
