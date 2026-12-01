@@ -37,8 +37,9 @@ _RECOVERY_OUTPUT_BYTES = 22_000
 _MAX_REAP_ENTRIES = 48
 
 DSH_CAPTURE_RECOVERY_INSTRUCTION = (
-    "For specific missing facts, run detail_ref.full_decision with --select '<pointer>' "
-    "(repeat as needed), or use --list on a known parent to find fields. "
+    "For specific missing facts, run detail_ref.full_decision with --select '<pointer>' once "
+    "per known field in the same command. For unknown pointers, use --list on the nearest known parent. "
+    "If a pointer is rejected, follow recovery_command for the same capture and correct the selection. "
     "Use this same verified reader if DSH pages are missing or clipped. "
     "Follow next_command until the needed selection is complete. "
     "Check Goal/Agent/Turn and source_decision_hash against detail_ref.captured_decision. "
