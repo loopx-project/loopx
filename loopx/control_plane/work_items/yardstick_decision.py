@@ -5,7 +5,12 @@ from functools import lru_cache
 import json
 from typing import Any, cast
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_projection_result,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..runtime.public_safety import validate_public_safe_value
 
 
@@ -20,7 +25,8 @@ def _capture(encoded: str) -> str:
 def normalize_work_yardstick_capture(capture: Any, *, goal_id: str, agent_id: str, evidence_refs: Any) -> dict[str, Any]:
     params = dict(capture=capture, goal_id=goal_id, agent_id=agent_id, evidence_refs=evidence_refs)
     validate_public_safe_value(params, path="work_yardstick")
-    normalized = json.loads(_capture(json.dumps(params, sort_keys=True, allow_nan=False)))
+    with effect_runtime_request_scope():
+        normalized = json.loads(_capture(json.dumps(params, sort_keys=True, allow_nan=False)))
     return cast(dict[str, Any], normalized)
 
 
@@ -36,7 +42,8 @@ def project_work_yardstick_presentations(
         return rows
     params = {"captures": requests, **({"history_sources": history_sources} if history_sources else {})}
     validate_public_safe_value(params, path="work_yardsticks")
-    result = effect_runtime_projection_result("work_item.yardstick.presentation", params)
+    with effect_runtime_request_scope():
+        result = effect_runtime_projection_result("work_item.yardstick.presentation", params)
     projected = iter(result["captures"])
     comparisons = result.get("comparisons", {})
     return [
