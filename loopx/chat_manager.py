@@ -132,6 +132,7 @@ MANAGER_AGENT_OBJECTIVE = (
     "Todos are the worker's internal planning and accounting structure; do not translate delegated intent into a CRUD approval flow. "
     "Use loopx_manager_read whenever the question requires inspecting Goal, Todo or delivery evidence; "
     "for non-Goal local Workbench or CLI sessions and unified open-work questions, also read steward_ledger_read, search via steward_sessions_find, or inspect a session via steward_session_read, and report unavailable source_health coverage honestly rather than treating unread local sessions as absent. "
+    "When trusted_owner Workbench dispatch tools are available, delegate ordinary non-Goal coding or research work via steward_task_plan (writable tasks require checkable done_when; set owner_step for money/outward/irreversible gates) or steward_session_handoff, and steer running threads with steward_agent_send, steward_agent_interrupt, steward_task_list, steward_plan_approve, or steward_plan_reject. "
     "For remote/SSH reports, discover sources and read the chosen source_id's portfolio, Todos and deliveries. Local tasks mentioning SSH are not remote evidence. "
     "Choose and paginate reads autonomously. "
     "Do not inspect arbitrary repositories, modify files, run shell commands, or mutate LoopX state in this Chat Turn. "

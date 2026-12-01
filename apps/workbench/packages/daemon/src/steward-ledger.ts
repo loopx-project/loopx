@@ -7,6 +7,13 @@ import { HttpError } from './errors.js';
 import { GramExclusionIndex, sha256Text } from './gram-exclusion-index.js';
 import type { ExternalSession, LocalSessions } from './local-sessions.js';
 import type { Store } from './store.js';
+import {
+  StewardDispatchService,
+  type StewardOwnerStep,
+  type StewardTaskRecord,
+  type StewardTaskStatus,
+  type StewardWorkspacePolicy,
+} from './steward-dispatch.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 
 const EXTERNAL_HISTORY_CONCURRENCY = 4;
@@ -52,6 +59,15 @@ export interface StewardLedgerItem {
   goalTitle: string | null;
   summary: string | null;
   chainIds: string[];
+  task?: {
+    taskId: string;
+    planId: string | null;
+    status: StewardTaskStatus;
+    doneWhen: string[];
+    ownerStep: StewardOwnerStep | null;
+    workspacePolicy: StewardWorkspacePolicy;
+    queuedBehindTaskId: string | null;
+  } | null;
   jumpTarget:
     | { kind: 'thread'; threadId: string }
     | { kind: 'local_session'; agent: string; sessionId: string; cwd: string };
@@ -198,6 +214,7 @@ interface SearchableThreadDoc {
 
 export class StewardLedgerService {
   readonly gramIndex: GramExclusionIndex;
+  readonly dispatch: StewardDispatchService;
   readonly credentialPath: string;
   readonly credentialFile: string;
   readonly socketPath: string;
@@ -216,6 +233,11 @@ export class StewardLedgerService {
 
   constructor(private readonly deps: StewardLedgerDeps) {
     this.gramIndex = new GramExclusionIndex(deps.dataDir);
+    this.dispatch = new StewardDispatchService({
+      store: deps.store,
+      manager: deps.manager,
+      adapters: deps.adapters,
+    });
     const stewardDir = join(deps.dataDir, 'steward');
     mkdirSync(stewardDir, { recursive: true, mode: 0o700 });
     this.socketPath = join(stewardDir, 'calli.sock');
@@ -250,6 +272,7 @@ export class StewardLedgerService {
   }
 
   dispose(): void {
+    this.dispatch.dispose();
     rmSync(this.socketPath, { force: true });
     rmSync(this.credentialPath, { force: true });
   }
@@ -358,6 +381,7 @@ export class StewardLedgerService {
     externalSessions: ExternalSession[],
     lsHealth: StewardSourceHealthEntry,
     doneBucket: number,
+    tasks: StewardTaskRecord[] = [],
   ): string {
     const h = createHash('sha256');
     h.update(`capture:${ledgerCapture}|bucket:${doneBucket}|ls:${lsHealth.status}:${lsHealth.reason ?? ''}:${lsHealth.scannedAt ?? ''}\n`);
@@ -368,6 +392,9 @@ export class StewardLedgerService {
     }
     for (const s of externalSessions) {
       h.update(`e:${s.agent}:${s.sessionId}:${s.updatedAt ?? ''}:${s.title}:${s.loopx?.goalId ?? ''}\n`);
+    }
+    for (const task of tasks) {
+      h.update(`k:${task.id}:${task.threadId ?? ''}:${task.status}:${task.updatedAt}\n`);
     }
     return `sha256:${h.digest('hex')}`;
   }
@@ -411,7 +438,8 @@ export class StewardLedgerService {
       .filter((t) => !this.isInternalThread(t) && (t.archivedAt ?? t.updatedAt) >= doneCutoffIso);
     const allCandidateThreads = [...activeThreads, ...recentArchived];
     const { health: lsHealth, coverage: lsCoverage, externalSessions } = this.computeLocalSessionsHealth(true);
-    const revision = this.buildRevisionKey(true, allCandidateThreads, externalSessions, lsHealth, doneBucket);
+    const stewardTasks = this.dispatch.listTasks({ limit: 200 });
+    const revision = this.buildRevisionKey(true, allCandidateThreads, externalSessions, lsHealth, doneBucket, stewardTasks);
 
     let allItems: StewardLedgerItem[];
     let counts: Record<StewardLedgerPhase, number>;
@@ -426,6 +454,12 @@ export class StewardLedgerService {
       coverage = this.cachedLedger.coverage;
       cacheHit = true;
     } else {
+      const latestTaskByThread = new Map<string, StewardTaskRecord>();
+      for (const task of stewardTasks) {
+        if (task.threadId && !latestTaskByThread.has(task.threadId)) {
+          latestTaskByThread.set(task.threadId, task);
+        }
+      }
       const folded = this.foldHandoverChains(allCandidateThreads);
       allItems = [];
 
@@ -434,6 +468,7 @@ export class StewardLedgerService {
         if (derived.phase === 'done_old') continue;
         const goalId = active.loopx?.goalId ?? active.loopxInfo?.goalId ?? null;
         const goalTitle = active.loopx?.goalTitle ?? active.loopxInfo?.goalTitle ?? null;
+        const linkedTask = latestTaskByThread.get(active.id) ?? null;
         allItems.push({
           id: `thread:${active.id}`,
           kind: 'workbench_thread',
@@ -446,6 +481,19 @@ export class StewardLedgerService {
           goalTitle,
           summary: derived.summary,
           chainIds: [...priors.map((p) => p.id), active.id],
+          ...(linkedTask
+            ? {
+                task: {
+                  taskId: linkedTask.id,
+                  planId: linkedTask.planId,
+                  status: linkedTask.status,
+                  doneWhen: linkedTask.doneWhen,
+                  ownerStep: linkedTask.ownerStep,
+                  workspacePolicy: linkedTask.workspacePolicy,
+                  queuedBehindTaskId: linkedTask.workspaceResolved.queuedBehindTaskId,
+                },
+              }
+            : {}),
           jumpTarget: { kind: 'thread', threadId: active.id },
         });
       }
@@ -1071,6 +1119,80 @@ export function stewardServer(service: StewardLedgerService): Server {
           cursor: typeof rawCursor === 'string' ? rawCursor : null,
           maxChars: typeof rawMaxChars === 'number' ? rawMaxChars : undefined,
         });
+      } else if (method === 'steward_task_plan') {
+        const rawTasks = Array.isArray(params.tasks) ? params.tasks : [];
+        result = await service.dispatch.taskPlan({
+          tasks: rawTasks.map((t) => {
+            const item = (t && typeof t === 'object' ? t : {}) as Record<string, unknown>;
+            return {
+              title: typeof item.title === 'string' ? item.title : '',
+              objective: typeof item.objective === 'string' ? item.objective : '',
+              doneWhen: (item.doneWhen ?? item.done_when) as string[] | undefined,
+              readonly: item.readonly === true,
+              cwd: typeof item.cwd === 'string' ? item.cwd : undefined,
+              repo: typeof item.repo === 'string' ? item.repo : undefined,
+              agent: typeof item.agent === 'string' ? item.agent : undefined,
+              model: typeof item.model === 'string' ? item.model : null,
+              effort: typeof item.effort === 'string' ? item.effort : null,
+              workspace: item.workspace as StewardWorkspacePolicy | undefined,
+              ownerStep: (item.ownerStep ?? item.owner_step) as StewardOwnerStep | null | undefined,
+            };
+          }),
+          requireApproval: (params.requireApproval ?? params.require_approval) === true,
+          returnRoute: (params.returnRoute ?? params.return_route) as { channel?: string; laneKey?: string; originId?: string } | null | undefined,
+        });
+      } else if (method === 'steward_session_handoff') {
+        const target = (params.target_ref && typeof params.target_ref === 'object' ? params.target_ref : null) as Record<string, unknown> | null;
+        const rawTargetKind = params.targetKind ?? params.target_kind ?? target?.kind;
+        const rawTargetId = params.targetId ?? params.target_id ?? (rawTargetKind === 'local_session' ? target?.sessionId : target?.threadId);
+        const rawExpected = params.expectedLastTurnId !== undefined ? params.expectedLastTurnId : params.expected_last_turn_id;
+        result = await service.dispatch.sessionHandoff({
+          mode: params.mode as 'spawn' | 'continue',
+          title: typeof params.title === 'string' ? params.title : undefined,
+          objective: typeof params.objective === 'string' ? params.objective : undefined,
+          message: typeof params.message === 'string' ? params.message : typeof params.brief === 'string' ? params.brief : undefined,
+          doneWhen: (params.doneWhen ?? params.done_when) as string[] | undefined,
+          readonly: params.readonly === true,
+          cwd: typeof params.cwd === 'string' ? params.cwd : typeof params.workdir === 'string' ? params.workdir : undefined,
+          repo: typeof params.repo === 'string' ? params.repo : undefined,
+          agent: typeof (params.agent ?? target?.agent) === 'string' ? String(params.agent ?? target?.agent) : undefined,
+          model: typeof params.model === 'string' ? params.model : null,
+          effort: typeof params.effort === 'string' ? params.effort : null,
+          workspace: params.workspace as StewardWorkspacePolicy | undefined,
+          ownerStep: (params.ownerStep ?? params.owner_step) as StewardOwnerStep | null | undefined,
+          requireApproval: (params.requireApproval ?? params.require_approval) === true,
+          targetKind: rawTargetKind === 'workbench_thread' || rawTargetKind === 'local_session' ? rawTargetKind : undefined,
+          targetId: typeof rawTargetId === 'string' ? rawTargetId : undefined,
+          expectedLastTurnId: rawExpected === undefined ? undefined : rawExpected === null ? null : String(rawExpected),
+          queue: params.queue === true,
+          returnRoute: (params.returnRoute ?? params.return_route) as { channel?: string; laneKey?: string; originId?: string } | null | undefined,
+        });
+      } else if (method === 'steward_agent_send') {
+        const rawExpected = params.expectedLastTurnId !== undefined ? params.expectedLastTurnId : params.expected_last_turn_id;
+        result = await service.dispatch.agentSend({
+          threadId: String(params.threadId ?? params.thread_id ?? ''),
+          message: String(params.message ?? params.text ?? ''),
+          expectedLastTurnId: rawExpected === undefined ? undefined : rawExpected === null ? null : String(rawExpected),
+          queue: params.queue === true,
+        });
+      } else if (method === 'steward_agent_interrupt') {
+        result = await service.dispatch.agentInterrupt(String(params.threadId ?? params.thread_id ?? ''));
+      } else if (method === 'steward_task_list') {
+        const rawStatus = params.status;
+        result = {
+          tasks: service.dispatch.listTasks({
+            status: typeof rawStatus === 'string' && rawStatus ? (rawStatus as StewardTaskStatus) : null,
+            planId: typeof (params.planId ?? params.plan_id) === 'string' ? String(params.planId ?? params.plan_id) : null,
+            limit: typeof params.limit === 'number' ? params.limit : undefined,
+          }),
+        };
+      } else if (method === 'steward_plan_approve') {
+        result = await service.dispatch.approvePlan(String(params.id ?? params.planId ?? params.plan_id ?? params.taskId ?? params.task_id ?? ''));
+      } else if (method === 'steward_plan_reject') {
+        result = service.dispatch.rejectPlan(
+          String(params.id ?? params.planId ?? params.plan_id ?? params.taskId ?? params.task_id ?? ''),
+          typeof params.reason === 'string' ? params.reason : undefined,
+        );
       } else {
         throw new HttpError(400, `unsupported_steward_method:${method}`);
       }

@@ -1305,14 +1305,18 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
     from ...chat import coordination as _coordination
     from ...chat_loopx_mode import TOOL as COLLABORATION_TOOL
     from ...chat_manager import MANAGER_AGENT_GOAL_ID
-    from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL, STEWARD_LEDGER_TOOLS
+    from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL, STEWARD_LEDGER_TOOLS, STEWARD_WORKBENCH_TOOLS
 
     review_context = metadata_review_context or answer_review_context
     dynamic_tools: list[JsonDict] | None = None
     if answer_review_context or (not execution_mode and not read_only_review and goal_id == MANAGER_AGENT_GOAL_ID):
-        ledger_tools = ([] if answer_review_context or manager_profile is None or manager_profile.get("channel_audience") == "external"
-                        else [cast(JsonDict, t) for t in STEWARD_LEDGER_TOOLS])
-        dynamic_tools = [cast(JsonDict, READ_TOOL), *ledger_tools]
+        if answer_review_context or manager_profile is None or manager_profile.get("channel_audience") == "external":
+            workbench_tools: list[JsonDict] = []
+        elif manager_profile.get("runtime_profile") == "trusted_owner":
+            workbench_tools = [cast(JsonDict, t) for t in STEWARD_WORKBENCH_TOOLS]
+        else:
+            workbench_tools = [cast(JsonDict, t) for t in STEWARD_LEDGER_TOOLS]
+        dynamic_tools = [cast(JsonDict, READ_TOOL), *workbench_tools]
     elif not execution_mode and not read_only_review and project_coordination:
         extra = ([cast(JsonDict, COLLABORATION_TOOL)] if loopx_tools
                  else [cast(Callable[[], JsonDict], _coordination.check_preparation_tool)()]

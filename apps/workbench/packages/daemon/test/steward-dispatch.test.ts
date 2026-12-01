@@ -1,0 +1,559 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { AttachmentStore } from '../src/attachments.js';
+import { Workdirs } from '../src/workdirs.js';
+import { LocalSessions } from '../src/local-sessions.js';
+import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
+import { createHttpServer, listenPrivate } from '../src/http.js';
+import { initRepository } from '../src/worktrees.js';
+import {
+  type AgentAdapter,
+  type AgentSession,
+  type AgentSessionSummary,
+  type HistoryTurn,
+  type ModelOption,
+  type SlashCommand,
+  type StartSessionOptions,
+  type TurnHooks,
+  type TurnInput,
+  type TurnResult,
+} from '../src/adapters/types.js';
+
+interface ActiveTurnControl {
+  cwd: string;
+  prompt: string;
+  finish: (reply?: string) => void;
+  fail: (message: string) => void;
+}
+
+class ControllableAdapter implements AgentAdapter {
+  readonly id = 'codex';
+  readonly label = 'Codex';
+  readonly capabilities = {
+    resume: true,
+    approvals: true,
+    permissionModes: ['ask', 'auto_edit', 'full_access'] as const,
+    effortLevels: [] as const,
+    images: false,
+    deleteSession: false,
+    history: true,
+    quota: false,
+    fork: false,
+    forkAt: false,
+    multiAccount: false,
+    forkInto: false,
+  };
+
+  readonly starts: Array<{ cwd: string; permissionMode: string; resumeSessionId?: string }> = [];
+  readonly prompts: Array<{ cwd: string; text: string }> = [];
+  readonly activeByCwd = new Map<string, number>();
+  maxConcurrentByCwd = new Map<string, number>();
+  private readonly pendingTurns: ActiveTurnControl[] = [];
+
+  constructor(
+    private readonly externalSessions: AgentSessionSummary[] = [],
+    private readonly externalHistories: Record<string, HistoryTurn[]> = {},
+    private readonly autoFinish = false,
+  ) {}
+
+  async available(): Promise<boolean> {
+    return true;
+  }
+  async models(): Promise<ModelOption[]> {
+    return [];
+  }
+  async commands(): Promise<SlashCommand[]> {
+    return [];
+  }
+  resumeCommand(agentSessionId: string): string {
+    return `codex resume ${agentSessionId}`;
+  }
+  sessionOrigin(): 'cli' {
+    return 'cli';
+  }
+  async listSessions(): Promise<AgentSessionSummary[]> {
+    return this.externalSessions;
+  }
+  async loadHistory(sessionId: string): Promise<HistoryTurn[]> {
+    return this.externalHistories[sessionId] ?? [];
+  }
+
+  async start(opts: StartSessionOptions): Promise<AgentSession> {
+    this.starts.push({ cwd: opts.cwd, permissionMode: opts.permissionMode, resumeSessionId: opts.resumeSessionId });
+    const agentSessionId = opts.resumeSessionId ?? `sess-${this.starts.length}`;
+    let closed = false;
+    let currentCancel: (() => void) | null = null;
+
+    return {
+      agentSessionId,
+      prompt: async (input: TurnInput, hooks: TurnHooks): Promise<TurnResult> => {
+        if (closed) throw new Error('session closed');
+        this.prompts.push({ cwd: opts.cwd, text: input.text });
+        const cur = (this.activeByCwd.get(opts.cwd) ?? 0) + 1;
+        this.activeByCwd.set(opts.cwd, cur);
+        this.maxConcurrentByCwd.set(opts.cwd, Math.max(this.maxConcurrentByCwd.get(opts.cwd) ?? 0, cur));
+
+        const release = () => {
+          this.activeByCwd.set(opts.cwd, Math.max(0, (this.activeByCwd.get(opts.cwd) ?? 1) - 1));
+          currentCancel = null;
+        };
+
+        if (this.autoFinish) {
+          hooks.emit({ type: 'message.delta', data: { text: `done:${input.text.slice(0, 32)}` } });
+          release();
+          return { stopReason: 'end_turn' };
+        }
+
+        return await new Promise<TurnResult>((resolvePromise) => {
+          let settled = false;
+          const control: ActiveTurnControl = {
+            cwd: opts.cwd,
+            prompt: input.text,
+            finish: (reply = 'ok') => {
+              if (settled) return;
+              settled = true;
+              dropControl();
+              hooks.emit({ type: 'message.delta', data: { text: reply } });
+              release();
+              resolvePromise({ stopReason: 'end_turn' });
+            },
+            fail: (message: string) => {
+              if (settled) return;
+              settled = true;
+              dropControl();
+              release();
+              resolvePromise({ stopReason: 'error', error: message });
+            },
+          };
+          const dropControl = () => {
+            const idx = this.pendingTurns.indexOf(control);
+            if (idx >= 0) this.pendingTurns.splice(idx, 1);
+          };
+          currentCancel = () => {
+            if (settled) return;
+            settled = true;
+            dropControl();
+            release();
+            resolvePromise({ stopReason: 'cancelled' });
+          };
+          this.pendingTurns.push(control);
+        });
+      },
+      cancel: async () => {
+        currentCancel?.();
+      },
+      close: async () => {
+        closed = true;
+        currentCancel?.();
+      },
+    };
+  }
+
+  popTurn(): ActiveTurnControl | undefined {
+    return this.pendingTurns.shift();
+  }
+
+  pendingCount(): number {
+    return this.pendingTurns.length;
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error('timed out waiting for condition');
+}
+
+function callUnixSocket(
+  socketPath: string,
+  body: unknown,
+  token?: string,
+): Promise<{ status: number; json: Record<string, any> }> {
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        path: '/rpc',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c as Buffer));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : {} });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+async function createDispatchHarness(opts: { autoFinish?: boolean } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-dispatch-'));
+  const gitRepo = join(dir, 'repo-git');
+  const plainDir = join(dir, 'plain-folder');
+  const outsideDir = join(dir, 'outside-secret');
+  mkdirSync(gitRepo, { recursive: true });
+  mkdirSync(plainDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  await initRepository(gitRepo);
+  writeFileSync(join(gitRepo, 'AGENTS.md'), '# Original Repo Rules\n');
+
+  const now = new Date().toISOString();
+  const extSessions: AgentSessionSummary[] = [
+    { id: 'ext-inside', cwd: plainDir, title: 'Inside CLI task', updatedAt: now },
+    { id: 'ext-outside', cwd: outsideDir, title: 'Outside secret task', updatedAt: now },
+  ];
+  const extHistories: Record<string, HistoryTurn[]> = {
+    'ext-inside': [{ text: 'original cli prompt', images: [], events: [{ type: 'message.delta', data: { text: 'cli reply' } }] }],
+    'ext-outside': [{ text: 'secret', images: [], events: [] }],
+  };
+
+  const adapter = new ControllableAdapter(extSessions, extHistories, opts.autoFinish === true);
+  const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
+  const store = new Store(join(dir, 'data'));
+  const attachments = new AttachmentStore(join(dir, 'data'));
+  const workdirs = new Workdirs([gitRepo, plainDir]);
+  const manager = new ThreadManager(store, adapters, workdirs, attachments);
+  const localSessions = new LocalSessions(
+    {
+      adapters,
+      workdirs: () => manager.allowedWorkdirs,
+      hidden: () => [],
+      importedSessions: () => store.agentSessionOwners(),
+      instances: () => [{ id: 'codex', hidden: false, store: 'codex:default' }],
+      listAll: () => true,
+    },
+    { enabled: true },
+  );
+  await localSessions.scan();
+
+  const ledger = new StewardLedgerService({
+    store,
+    manager,
+    localSessions,
+    adapters,
+    dataDir: join(dir, 'data'),
+  });
+  const sockServer = stewardServer(ledger);
+  await listenPrivate(sockServer, ledger.socketPath);
+
+  const httpServer = createHttpServer({
+    manager,
+    trusted: true,
+    version: '0.1.0',
+    localSessions,
+    stewardLedger: ledger,
+  });
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+  const port = (httpServer.address() as AddressInfo).port;
+  const cred = JSON.parse(readFileSync(ledger.credentialPath, 'utf8')) as { token: string; socketPath: string };
+
+  const cleanup = async () => {
+    await manager.shutdown();
+    await new Promise<void>((r) => sockServer.close(() => r()));
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    ledger.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  return { dir, gitRepo, plainDir, outsideDir, adapter, store, manager, ledger, cred, port, cleanup };
+}
+
+test('task_plan auto-resolves repo & agent, creates isolated git worktree, injects done_when, and validates writable criteria', async () => {
+  const h = await createDispatchHarness({ autoFinish: true });
+  try {
+    // 1. Writable task without done_when is rejected fail-closed.
+    await assert.rejects(
+      () =>
+        h.ledger.dispatch.taskPlan({
+          tasks: [{ title: 'Missing criteria', objective: 'Fix bug', repo: 'repo-git', readonly: false }],
+        }),
+      /done_when_required_for_writable_task/,
+    );
+
+    // 2. Read-only task needs no done_when and uses workspacePolicy='none' without worktree.
+    const roPlan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Inspect architecture', objective: 'Summarize modules', repo: 'repo-git', readonly: true }],
+    });
+    assert.equal(roPlan.status, 'started');
+    assert.equal(roPlan.requiresApproval, false);
+    assert.equal(roPlan.tasks[0]!.workspacePolicy, 'none');
+    assert.equal(roPlan.tasks[0]!.workspaceResolved.worktree, null);
+    assert.equal(roPlan.tasks[0]!.resolvedCwd, h.gitRepo);
+    assert.ok(h.adapter.prompts[0]!.text.includes('[Read-only task]'));
+
+    // 3. Writable task with done_when starts directly in a fresh git worktree and leaves AGENTS.md untouched.
+    const editPlan = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Fix auth bug',
+          objective: 'Repair token refresh race',
+          repo: 'repo-git',
+          doneWhen: ['Unit tests pass', 'No regression in login flow'],
+        },
+      ],
+    });
+    assert.equal(editPlan.status, 'started');
+    assert.equal(editPlan.requiresApproval, false);
+    const task = editPlan.tasks[0]!;
+    assert.ok(task.threadId);
+    assert.equal(task.workspacePolicy, 'new');
+    assert.ok(task.workspaceResolved.worktree);
+    assert.notEqual(task.resolvedCwd, h.gitRepo);
+    assert.ok(existsSync(task.resolvedCwd));
+    assert.equal(readFileSync(join(h.gitRepo, 'AGENTS.md'), 'utf8'), '# Original Repo Rules\n');
+    assert.ok(h.adapter.prompts[1]!.text.includes('1. Unit tests pass'));
+    assert.ok(h.adapter.prompts[1]!.text.includes('2. No regression in login flow'));
+
+    // Unified ledger surfaces the linked task metadata & done_when.
+    const snap = h.ledger.ledgerRead();
+    const item = snap.items.find((it) => it.id === `thread:${task.threadId}`);
+    assert.ok(item?.task);
+    assert.equal(item.task.taskId, task.id);
+    assert.deepEqual(item.task.doneWhen, ['Unit tests pass', 'No regression in login flow']);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('non-worktree same-directory writable tasks serialize strictly via durable FIFO write mutex and wake on finish or interrupt', async () => {
+  const h = await createDispatchHarness({ autoFinish: false });
+  try {
+    // Dispatch two concurrent writable tasks to the same non-git directory.
+    const [p1, p2] = await Promise.all([
+      h.ledger.dispatch.taskPlan({
+        tasks: [{ title: 'Write 1', objective: 'Step 1', cwd: h.plainDir, doneWhen: ['artifact 1'] }],
+      }),
+      h.ledger.dispatch.taskPlan({
+        tasks: [{ title: 'Write 2', objective: 'Step 2', cwd: h.plainDir, doneWhen: ['artifact 2'] }],
+      }),
+    ]);
+
+    const t1 = p1.tasks[0]!;
+    const t2 = p2.tasks[0]!;
+    const runningTask = t1.status === 'running' ? t1 : t2;
+    const queuedTask = t1.status === 'running' ? t2 : t1;
+
+    assert.equal(runningTask.status, 'running');
+    assert.equal(queuedTask.status, 'queued_workspace');
+    assert.equal(queuedTask.workspaceResolved.queued, true);
+    assert.equal(queuedTask.workspaceResolved.queuedBehindTaskId, runningTask.id);
+    assert.equal(queuedTask.workspaceResolved.queuePosition, 1);
+
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    // Strict concurrency=1 (zero overlap) on the same non-worktree directory.
+    assert.equal(h.adapter.maxConcurrentByCwd.get(h.plainDir), 1);
+
+    // Enqueue a third writer to verify strict FIFO order and interrupt-triggered dequeue.
+    const p3 = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Write 3', objective: 'Step 3', cwd: h.plainDir, doneWhen: ['artifact 3'] }],
+    });
+    const thirdTask = p3.tasks[0]!;
+    assert.equal(thirdTask.status, 'queued_workspace');
+    assert.equal(thirdTask.workspaceResolved.queuePosition, 2);
+
+    // Finish task 1 -> task 2 wakes automatically in FIFO order.
+    h.adapter.popTurn()!.finish('step 1 done');
+    await waitFor(() => h.ledger.dispatch.getTask(queuedTask.id)?.status === 'running');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    assert.equal(h.ledger.dispatch.getTask(runningTask.id)?.status, 'idle');
+    assert.equal(h.ledger.dispatch.getTask(thirdTask.id)?.status, 'queued_workspace');
+    assert.equal(h.adapter.maxConcurrentByCwd.get(h.plainDir), 1);
+
+    // Interrupt task 2 -> immediately wakes task 3!
+    const liveSecond = h.ledger.dispatch.getTask(queuedTask.id)!;
+    const interruptRes = await h.ledger.dispatch.agentInterrupt(liveSecond.threadId!);
+    assert.equal(interruptRes.wasRunning, true);
+    assert.equal(interruptRes.dequeuedTaskId, thirdTask.id);
+    await waitFor(() => h.ledger.dispatch.getTask(thirdTask.id)?.status === 'running');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    assert.equal(h.adapter.maxConcurrentByCwd.get(h.plainDir), 1);
+
+    h.adapter.popTurn()!.finish('step 3 done');
+    await waitFor(() => h.ledger.dispatch.getTask(thirdTask.id)?.status === 'idle');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('owner_step red-line gates (money/outward/irreversible) hold plan until explicit approve or reject', async () => {
+  const h = await createDispatchHarness({ autoFinish: true });
+  try {
+    const gated = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Send release announcement',
+          objective: 'Post release note to external channel',
+          cwd: h.plainDir,
+          doneWhen: ['message delivered'],
+          ownerStep: 'outward',
+        },
+        {
+          title: 'Clean old prod data',
+          objective: 'Drop legacy archive',
+          cwd: h.plainDir,
+          doneWhen: ['verified backup'],
+          ownerStep: 'irreversible',
+        },
+      ],
+    });
+    assert.equal(gated.status, 'awaiting_approval');
+    assert.equal(gated.requiresApproval, true);
+    assert.deepEqual(gated.blockedByOwnerSteps.sort(), ['irreversible', 'outward']);
+    assert.equal(h.adapter.starts.length, 0);
+    assert.equal(gated.tasks.every((t) => t.threadId === null && t.status === 'awaiting_approval'), true);
+
+    // Reject a separate money-gated plan -> zero threads ever started.
+    const moneyPlan = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Purchase GPU credits',
+          objective: 'Buy $50 compute pack',
+          cwd: h.plainDir,
+          doneWhen: ['receipt saved'],
+          ownerStep: 'money',
+        },
+      ],
+    });
+    const rej = h.ledger.dispatch.rejectPlan(moneyPlan.planId, 'budget_declined');
+    assert.equal(rej.cancelledCount, 1);
+    assert.equal(h.ledger.dispatch.getTask(moneyPlan.tasks[0]!.id)?.status, 'cancelled');
+    assert.equal(h.adapter.starts.length, 0);
+
+    // Approve gated plan -> dispatches tasks cleanly.
+    const approved = await h.ledger.dispatch.approvePlan(gated.planId);
+    assert.equal(approved.tasks.length, 2);
+    assert.ok(approved.tasks.some((t) => t.status === 'running' || t.status === 'idle'));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('session_handoff continue enforces workdir allowlist, 409 user_intervened fence, and safe external import', async () => {
+  const h = await createDispatchHarness({ autoFinish: true });
+  try {
+    // 1. Outside-workdir external session is refused without widening workdirs.
+    const rootsBefore = [...h.manager.allowedWorkdirs];
+    await assert.rejects(
+      () =>
+        h.ledger.dispatch.sessionHandoff({
+          mode: 'continue',
+          targetKind: 'local_session',
+          targetId: 'ext-outside',
+          agent: 'codex',
+          message: 'continue secret work',
+        }),
+      /outside the allowed workdirs|not found/i,
+    );
+    assert.deepEqual(h.manager.allowedWorkdirs, rootsBefore);
+
+    // 2. Allowed external session imports cleanly once and sends message.
+    const imported = await h.ledger.dispatch.sessionHandoff({
+      mode: 'continue',
+      targetKind: 'local_session',
+      targetId: 'ext-inside',
+      agent: 'codex',
+      message: 'please run tests',
+    });
+    assert.equal(imported.imported, true);
+    assert.ok(imported.threadId);
+    await waitFor(() => h.store.getThread(imported.threadId!)?.status === 'idle');
+
+    // 3. Stale expectedLastTurnId triggers 409 user_intervened on both handoff & agentSend.
+    const latestTurnId = h.store.listTurns(imported.threadId!).at(-1)?.turnId ?? null;
+    assert.ok(latestTurnId);
+
+    await assert.rejects(
+      () =>
+        h.ledger.dispatch.agentSend({
+          threadId: imported.threadId!,
+          message: 'stale follow-up',
+          expectedLastTurnId: 'stale-turn-id',
+        }),
+      (err: unknown) => err instanceof Error && err.message === 'user_intervened',
+    );
+
+    // Matching expectedLastTurnId succeeds!
+    const sent = await h.ledger.dispatch.agentSend({
+      threadId: imported.threadId!,
+      message: 'fresh follow-up',
+      expectedLastTurnId: latestTurnId,
+    });
+    assert.equal(sent.previousLastTurnId, latestTurnId);
+    assert.ok(sent.turnId);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('supervisor Unix socket enforces 403 ACL and HTTP endpoints expose Steward task dispatch & approval', async () => {
+  const h = await createDispatchHarness({ autoFinish: true });
+  try {
+    // Worker/forged bearer token gets 403 unauthorized_caller_role on dispatch RPCs.
+    const denied = await callUnixSocket(
+      h.cred.socketPath,
+      {
+        method: 'steward_task_plan',
+        params: { tasks: [{ title: 'Rogue', objective: 'Hack', cwd: h.plainDir, readonly: true }] },
+      },
+      'forged-worker-token',
+    );
+    assert.equal(denied.status, 403);
+    assert.equal(denied.json.error, 'unauthorized_caller_role');
+
+    // Valid supervisor token dispatches over Unix socket cleanly.
+    const allowed = await callUnixSocket(
+      h.cred.socketPath,
+      {
+        method: 'steward_task_plan',
+        params: { tasks: [{ title: 'Socket research', objective: 'Check docs', cwd: h.plainDir, readonly: true }] },
+      },
+      h.cred.token,
+    );
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.json.ok, true);
+    assert.equal(allowed.json.result.status, 'started');
+
+    // HTTP endpoint lists tasks and supports approve flow.
+    const httpPlan = await fetch(`http://127.0.0.1:${h.port}/api/steward/tasks/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tasks: [{ title: 'HTTP outward', objective: 'Notify', cwd: h.plainDir, doneWhen: ['sent'], ownerStep: 'outward' }],
+      }),
+    }).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(httpPlan.status, 'awaiting_approval');
+
+    const httpTasks = await fetch(`http://127.0.0.1:${h.port}/api/steward/tasks?status=awaiting_approval`).then(
+      (r) => r.json() as Promise<{ tasks: Array<{ id: string }> }>,
+    );
+    assert.equal(httpTasks.tasks.length, 1);
+
+    const httpApproved = await fetch(`http://127.0.0.1:${h.port}/api/steward/plans/${encodeURIComponent(httpPlan.planId)}/approve`, {
+      method: 'POST',
+    }).then((r) => r.json() as Promise<{ tasks: Array<{ threadId: string }> }>);
+    assert.ok(httpApproved.tasks[0]?.threadId);
+  } finally {
+    await h.cleanup();
+  }
+});

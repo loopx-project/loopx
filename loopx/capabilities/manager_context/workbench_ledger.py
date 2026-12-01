@@ -73,12 +73,22 @@ def resolve_workbench_steward_credential_path(
     return None
 
 
-def _unavailable_response(view: str, reason: str, detail: str) -> dict[str, Any]:
+def _unavailable_response(view: str, reason: str, detail: str, *, is_action: bool = False) -> dict[str, Any]:
+    if is_action:
+        return {
+            "ok": False,
+            "view": view,
+            "available": False,
+            "error": reason,
+            "detail": detail,
+        }
     empty_collection: dict[str, Any]
     if view == "sessions_find":
         empty_collection = {"hits": [], "index_status": "rebuilding"}
     elif view == "session_read":
         empty_collection = {"chunks": [], "next_cursor": None}
+    elif view == "task_list":
+        empty_collection = {"tasks": []}
     else:
         empty_collection = {"items": [], "next_cursor": None}
     return {
@@ -110,17 +120,19 @@ def call_workbench_steward_rpc(
     params: Mapping[str, Any],
     *,
     view_name: str,
+    is_action: bool = False,
     environ: Mapping[str, str] | None = None,
     runtime_root: Path | None = None,
     timeout: float = DEFAULT_SOCKET_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Invoke a read-only Steward S1 RPC over Workbench's authenticated Unix socket."""
+    """Invoke an authenticated Steward RPC over Workbench's local Unix socket."""
     cred_path = resolve_workbench_steward_credential_path(environ, runtime_root=runtime_root)
     if cred_path is None or not cred_path.is_file():
         return _unavailable_response(
             view_name,
             "workbench_steward_socket_unconfigured",
             "Workbench daemon is not running or has not published steward/credential.json.",
+            is_action=is_action,
         )
 
     try:
@@ -134,6 +146,7 @@ def call_workbench_steward_rpc(
             view_name,
             "workbench_steward_credential_unreadable",
             "Could not parse Workbench steward credential metadata.",
+            is_action=is_action,
         )
 
     if not Path(socket_path).exists():
@@ -141,6 +154,7 @@ def call_workbench_steward_rpc(
             view_name,
             "workbench_steward_socket_missing",
             "Workbench steward socket does not exist; daemon may be stopped.",
+            is_action=is_action,
         )
 
     body = json.dumps({"method": method, "params": dict(params)}, ensure_ascii=False).encode("utf-8")
@@ -164,6 +178,7 @@ def call_workbench_steward_rpc(
             view_name,
             "workbench_steward_transport_error",
             f"Workbench steward socket call failed: {type(exc).__name__}",
+            is_action=is_action,
         )
     finally:
         conn.close()
@@ -179,6 +194,13 @@ def call_workbench_steward_rpc(
             "ok": False,
             "view": view_name,
             "error": str(parsed.get("error") or "session_not_found"),
+        }
+    if resp.status == 409:
+        return {
+            "ok": False,
+            "view": view_name,
+            "status_code": 409,
+            "error": str(parsed.get("error") or "user_intervened"),
         }
     if resp.status != 200 or not isinstance(parsed, dict) or parsed.get("ok") is not True:
         return {
