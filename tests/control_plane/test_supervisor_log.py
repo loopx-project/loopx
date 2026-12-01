@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from loopx.control_plane import effect_runtime
 from loopx.control_plane.agents import supervisor_event_log as log
 from loopx.control_plane.agents.supervisor_events import record_supervisor_proposal, record_supervisor_receipt
 
@@ -83,3 +84,32 @@ def test_unicode_separators_inside_json_are_not_record_boundaries(tmp_path, sepa
     before = path.read_bytes()
     assert log.SupervisorEventStore(path).load() == [event]
     assert path.read_bytes() == before
+
+
+def test_record_locked_enters_effect_runtime_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {"status": "planned", "append_sequence": 1}
+
+    monkeypatch.setattr(log, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    event = log.make_supervisor_event(
+        event_id="ev-scope",
+        goal_id=GOAL,
+        event_type=log.SUPERVISOR_PROPOSED,
+        refs={},
+        payload={},
+    )
+    record, changed = log.SupervisorEventStore(tmp_path / "events.jsonl").record_locked(
+        event,
+        execute=False,
+        events=[],
+    )
+
+    assert changed is False
+    assert record["append_sequence"] == 1
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

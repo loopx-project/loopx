@@ -31,7 +31,7 @@ from ...thread_agent_binding import (
     resolve_registry_thread_agent_binding,
     summarize_agent_binding_routes,
 )
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..projects.registry_codec import decode_registry_snapshot
 
 
@@ -115,6 +115,7 @@ def _observe_bindings(
     return facts, activity
 
 
+@effect_runtime_request_scope()
 def resolve_peer_host_route(
     registry_path: Path,
     *,
