@@ -19,6 +19,14 @@ import {
   type StewardConcernStatus,
   type StewardFollowupStatus,
 } from './steward-inbox.js';
+import {
+  StewardSupervisionService,
+  type StewardMemoryVerification,
+  type StewardProjectMemoryKind,
+  type StewardReviewFinding,
+  type StewardSupervisionOptions,
+  type WorkerCloseoutArtifact,
+} from './steward-supervision.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 
 const EXTERNAL_HISTORY_CONCURRENCY = 4;
@@ -145,6 +153,7 @@ export interface StewardLedgerDeps {
   localSessions?: LocalSessions;
   adapters?: Map<string, AgentAdapter>;
   dataDir: string;
+  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
 }
 
 const PHASE_PRIORITY: Record<StewardLedgerPhase, number> = {
@@ -220,6 +229,7 @@ interface SearchableThreadDoc {
 export class StewardLedgerService {
   readonly gramIndex: GramExclusionIndex;
   readonly dispatch: StewardDispatchService;
+  readonly supervision: StewardSupervisionService;
   readonly inbox: StewardInboxService;
   readonly credentialPath: string;
   readonly credentialFile: string;
@@ -244,10 +254,19 @@ export class StewardLedgerService {
       manager: deps.manager,
       adapters: deps.adapters,
     });
+    this.supervision = new StewardSupervisionService({
+      store: deps.store,
+      manager: deps.manager,
+      dispatch: this.dispatch,
+      dataDir: deps.dataDir,
+      ...deps.supervision,
+    });
+    this.dispatch.setProjectMemoryProvider((projectRoot) => this.supervision.memory.formatPromptContext(projectRoot));
     this.inbox = new StewardInboxService({
       store: deps.store,
       manager: deps.manager,
       dispatch: this.dispatch,
+      supervision: this.supervision,
     });
     const stewardDir = join(deps.dataDir, 'steward');
     mkdirSync(stewardDir, { recursive: true, mode: 0o700 });
@@ -283,6 +302,7 @@ export class StewardLedgerService {
   }
 
   dispose(): void {
+    this.supervision.dispose();
     this.inbox.dispose();
     this.dispatch.dispose();
     rmSync(this.socketPath, { force: true });
@@ -1148,6 +1168,7 @@ export function stewardServer(service: StewardLedgerService): Server {
               effort: typeof item.effort === 'string' ? item.effort : null,
               workspace: item.workspace as StewardWorkspacePolicy | undefined,
               ownerStep: (item.ownerStep ?? item.owner_step) as StewardOwnerStep | null | undefined,
+              skipProjectMemory: (item.skipProjectMemory ?? item.skip_project_memory) === true,
             };
           }),
           requireApproval: (params.requireApproval ?? params.require_approval) === true,
@@ -1252,6 +1273,65 @@ export function stewardServer(service: StewardLedgerService): Server {
         result = service.inbox.cancelFollowup(String(params.id ?? params.followupId ?? params.followup_id ?? ''));
       } else if (method === 'steward_surface') {
         result = service.inbox.surface();
+      } else if (method === 'steward_supervision_status') {
+        result = service.supervision.status();
+      } else if (method === 'steward_supervision_tick') {
+        result = await service.supervision.tick();
+      } else if (method === 'steward_task_review') {
+        const rawVerdict = params.verdict;
+        const verdict = rawVerdict === 'accepted' || rawVerdict === 'rework' ? rawVerdict : undefined;
+        result = await service.supervision.reviewTask(
+          String(params.taskId ?? params.task_id ?? params.id ?? ''),
+          {
+            verdict,
+            summary: typeof params.summary === 'string' ? params.summary : undefined,
+            findings: Array.isArray(params.findings) ? (params.findings as StewardReviewFinding[]) : undefined,
+            forceEscalate: (params.forceEscalate ?? params.force_escalate) === true,
+            recordMemory: (params.recordMemory ?? params.record_memory) !== false,
+          },
+        );
+      } else if (method === 'steward_task_reviews_list') {
+        result = {
+          reviews: service.supervision.listTaskReviews(
+            typeof (params.taskId ?? params.task_id) === 'string' ? String(params.taskId ?? params.task_id) : null,
+            typeof params.limit === 'number' ? params.limit : undefined,
+          ),
+        };
+      } else if (method === 'steward_memory_record') {
+        const rawKind = String(params.kind ?? 'outcome');
+        if (rawKind !== 'outcome' && rawKind !== 'decision' && rawKind !== 'pitfall') {
+          throw new HttpError(400, `invalid_memory_kind:${rawKind}`);
+        }
+        const rawVerification = String(params.verification ?? 'steward_accepted');
+        const verification: StewardMemoryVerification =
+          rawVerification === 'agent_reported' ? 'agent_reported' : 'steward_accepted';
+        const projectRoot = String(params.projectRoot ?? params.project_root ?? params.cwd ?? '').trim();
+        if (!projectRoot) throw new HttpError(400, 'memory_project_root_required');
+        result = service.supervision.memory.record({
+          projectRoot,
+          taskId: typeof (params.taskId ?? params.task_id) === 'string' ? String(params.taskId ?? params.task_id) : null,
+          threadId: typeof (params.threadId ?? params.thread_id) === 'string' ? String(params.threadId ?? params.thread_id) : null,
+          turnId: typeof (params.turnId ?? params.turn_id) === 'string' ? String(params.turnId ?? params.turn_id) : null,
+          kind: rawKind as StewardProjectMemoryKind,
+          summary: String(params.summary ?? ''),
+          detail: typeof params.detail === 'string' ? params.detail : null,
+          artifacts: Array.isArray(params.artifacts) ? (params.artifacts as WorkerCloseoutArtifact[]) : undefined,
+          verification,
+        });
+      } else if (method === 'steward_memory_list') {
+        const rawKind = params.kind;
+        const kind =
+          rawKind === 'outcome' || rawKind === 'decision' || rawKind === 'pitfall' ? rawKind : null;
+        result = {
+          entries: service.supervision.memory.list({
+            projectRoot:
+              typeof (params.projectRoot ?? params.project_root ?? params.cwd) === 'string'
+                ? String(params.projectRoot ?? params.project_root ?? params.cwd)
+                : null,
+            kind,
+            limit: typeof params.limit === 'number' ? params.limit : undefined,
+          }),
+        };
       } else {
         throw new HttpError(400, `unsupported_steward_method:${method}`);
       }

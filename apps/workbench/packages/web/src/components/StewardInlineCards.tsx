@@ -65,6 +65,19 @@ function ownerStepLabel(step: StewardOwnerStep): string {
   }
 }
 
+function cardSummaryTitle(card: StewardInlineCard): string {
+  switch (card.kind) {
+    case 'followup_due':
+      return card.prompt;
+    case 'free_text_question':
+      return card.question;
+    case 'supervision_alert':
+      return card.summary;
+    default:
+      return card.title;
+  }
+}
+
 export function StewardInlineCards({
   cards,
   api,
@@ -271,30 +284,189 @@ export function StewardInlineCards({
           );
         }
 
+        if (card.kind === 'followup_due') {
+          return (
+            <section key={card.id} className="steward-card is-followup" data-card-kind="followup_due">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">{t('loopx.stewardCard.followupDue')}</span>
+              </div>
+              <div className="steward-card-title">{card.prompt}</div>
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                <button
+                  type="button"
+                  className="steward-card-btn is-primary"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardAckFollowup(card.followupId, card.dueAt))}
+                >
+                  {t('loopx.stewardCard.ack')}
+                </button>
+                <button
+                  type="button"
+                  className="steward-card-btn"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardCancelFollowup(card.followupId))}
+                >
+                  {t('loopx.stewardCard.cancel')}
+                </button>
+              </div>
+            </section>
+          );
+        }
+
+        if (card.kind === 'free_text_question') {
+          const draftKey = `ftq:${card.threadId}`;
+          return (
+            <section key={card.id} className="steward-card is-question" data-card-kind="free_text_question">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">{t('loopx.stewardCard.verifiedQuestion')}</span>
+                <span className="steward-card-source">{card.threadTitle}</span>
+              </div>
+              <div className="steward-card-title">{card.question}</div>
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                {card.options.map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    className="steward-card-btn"
+                    disabled={disabled}
+                    onClick={() => void runAction(card.id, () => api.stewardAnswerFreeTextQuestion(card.threadId, opt))}
+                  >
+                    {opt}
+                  </button>
+                ))}
+                <form
+                  className="steward-card-inline-reply"
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    const val = (freeTextMap[draftKey] ?? '').trim();
+                    if (!val) return;
+                    void runAction(card.id, async () => {
+                      await api.stewardAnswerFreeTextQuestion(card.threadId, val);
+                      setFreeTextMap((prev) => ({ ...prev, [draftKey]: '' }));
+                    });
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={freeTextMap[draftKey] ?? ''}
+                    onChange={(ev) => setFreeTextMap((prev) => ({ ...prev, [draftKey]: ev.target.value }))}
+                    placeholder={t('loopx.stewardAskInput')}
+                    disabled={disabled}
+                  />
+                  <button type="submit" className="steward-card-btn is-primary" disabled={disabled}>
+                    {t('loopx.stewardCard.reply')}
+                  </button>
+                </form>
+                <button
+                  type="button"
+                  className="steward-card-btn"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardDismissFreeTextQuestion(card.threadId))}
+                >
+                  {t('loopx.stewardCard.dismiss')}
+                </button>
+                {onOpenThread && (
+                  <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.threadId)}>
+                    {t('loopx.stewardCard.openSession')}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        }
+
+        if (card.kind === 'supervision_alert') {
+          return (
+            <section key={card.id} className="steward-card is-plan" data-card-kind="supervision_alert">
+              <div className="steward-card-head">
+                <span className="steward-card-badge is-warn">
+                  {card.alertKind === 'no_progress'
+                    ? t('loopx.stewardCard.noProgress')
+                    : t('loopx.stewardCard.supervisionAlert')}
+                </span>
+                <span className="steward-card-source">{card.threadTitle}</span>
+              </div>
+              <div className="steward-card-title">{card.summary}</div>
+              {card.detail && <p className="steward-card-meta">{card.detail}</p>}
+              {err && <p className="steward-card-err" role="alert">{err}</p>}
+              <div className="steward-card-actions">
+                {card.alertKind === 'no_progress' && (
+                  <button
+                    type="button"
+                    className="steward-card-btn is-primary"
+                    disabled={disabled}
+                    onClick={() =>
+                      void runAction(card.id, async () => {
+                        await api.stewardInterruptAgent(card.threadId);
+                        await api.stewardDismissAlert(card.threadId);
+                      })
+                    }
+                  >
+                    {t('loopx.stewardCard.stop')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="steward-card-btn"
+                  disabled={disabled}
+                  onClick={() => void runAction(card.id, () => api.stewardDismissAlert(card.threadId))}
+                >
+                  {t('loopx.stewardCard.dismiss')}
+                </button>
+                {onOpenThread && (
+                  <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.threadId)}>
+                    {t('loopx.stewardCard.openSession')}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        }
+
         return (
-          <section key={card.id} className="steward-card is-followup" data-card-kind="followup_due">
+          <section key={card.id} className="steward-card is-plan" data-card-kind="review_escalated">
             <div className="steward-card-head">
-              <span className="steward-card-badge is-warn">{t('loopx.stewardCard.followupDue')}</span>
+              <span className="steward-card-badge is-warn">{t('loopx.stewardCard.reviewEscalated')}</span>
+              <span className="steward-card-chip">
+                {card.reworkCount}/{card.maxReworkRounds}
+              </span>
             </div>
-            <div className="steward-card-title">{card.prompt}</div>
+            <div className="steward-card-title">{card.title}</div>
+            <p className="steward-card-body">{card.summary}</p>
+            {card.findings.length > 0 && (
+              <ul className="steward-card-list">
+                {card.findings.map((f, idx) => (
+                  <li key={`${card.taskId}-f-${idx}`}>
+                    <strong>{f.criterion}</strong> — {f.detail}
+                  </li>
+                ))}
+              </ul>
+            )}
             {err && <p className="steward-card-err" role="alert">{err}</p>}
             <div className="steward-card-actions">
               <button
                 type="button"
                 className="steward-card-btn is-primary"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardAckFollowup(card.followupId, card.dueAt))}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'accept' }))}
               >
-                {t('loopx.stewardCard.ack')}
+                {t('loopx.stewardCard.acceptReview')}
               </button>
               <button
                 type="button"
                 className="steward-card-btn"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardCancelFollowup(card.followupId))}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'rework' }))}
               >
-                {t('loopx.stewardCard.cancel')}
+                {t('loopx.stewardCard.reworkAgain')}
               </button>
+              {card.threadId && onOpenThread && (
+                <button type="button" className="steward-card-link" onClick={() => onOpenThread(card.threadId!)}>
+                  {t('loopx.stewardCard.openSession')}
+                </button>
+              )}
             </div>
           </section>
         );
@@ -361,7 +533,7 @@ export function StewardStatusDock({
               <li key={card.id} className="steward-tray-item">
                 <div className="steward-tray-row is-static">
                   <span className="steward-tray-title">
-                    {'title' in card ? card.title : card.prompt}
+                    {cardSummaryTitle(card)}
                   </span>
                   <span className="steward-tray-sub">{card.kind}</span>
                 </div>
@@ -414,7 +586,7 @@ export function StewardStatusDock({
         <section className="steward-tray">
           <ul className="steward-tray-list">
             {reviewingItems.map((item) => (
-              <li key={item.id} className="steward-tray-item">
+              <li key={item.id} className="steward-tray-item steward-tray-with-action">
                 <button
                   type="button"
                   className="steward-tray-row"
@@ -426,6 +598,15 @@ export function StewardStatusDock({
                   <span className="steward-tray-title">{item.title}</span>
                   {item.summary && <span className="steward-tray-sub">{item.summary}</span>}
                 </button>
+                {item.taskId && api?.stewardReviewTask && (
+                  <button
+                    type="button"
+                    className="steward-tray-stop"
+                    onClick={() => void api.stewardReviewTask(item.taskId!).then(onChanged)}
+                  >
+                    {t('loopx.stewardCard.reviewNow')}
+                  </button>
+                )}
               </li>
             ))}
           </ul>

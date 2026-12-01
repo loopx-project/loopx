@@ -1108,6 +1108,115 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, deps.stewardLedger.inbox.cancelFollowup(followupId));
     }
 
+    if (method === 'GET' && path === '/api/steward/supervision') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, deps.stewardLedger.supervision.status());
+    }
+
+    if (method === 'POST' && path === '/api/steward/supervision/tick') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      return sendJson(res, 200, await deps.stewardLedger.supervision.tick());
+    }
+
+    const stewardQuestionMatch = /^\/api\/steward\/supervision\/questions\/([^/]+)\/(answer|dismiss)$/.exec(path);
+    if (method === 'POST' && stewardQuestionMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const threadId = decodeURIComponent(stewardQuestionMatch[1]!);
+      if (stewardQuestionMatch[2] === 'dismiss') {
+        return sendJson(res, 200, deps.stewardLedger.supervision.dismissFreeTextQuestion(threadId));
+      }
+      const body = await readJson(req);
+      return sendJson(
+        res,
+        200,
+        await deps.stewardLedger.supervision.answerFreeTextQuestion(
+          threadId,
+          typeof body.answer === 'string' ? body.answer : '',
+        ),
+      );
+    }
+
+    const stewardAlertMatch = /^\/api\/steward\/supervision\/alerts\/([^/]+)\/dismiss$/.exec(path);
+    if (method === 'POST' && stewardAlertMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
+      const threadId = decodeURIComponent(stewardAlertMatch[1]!);
+      return sendJson(res, 200, deps.stewardLedger.supervision.dismissAlert(threadId));
+    }
+
+    const stewardTaskReviewMatch = /^\/api\/steward\/tasks\/([^/]+)\/(review|reviews)$/.exec(path);
+    if (stewardTaskReviewMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward review unavailable');
+      const taskId = decodeURIComponent(stewardTaskReviewMatch[1]!);
+      if (method === 'GET' && stewardTaskReviewMatch[2] === 'reviews') {
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : undefined;
+        return sendJson(res, 200, { reviews: deps.stewardLedger.supervision.listTaskReviews(taskId, limit) });
+      }
+      if (method === 'POST' && stewardTaskReviewMatch[2] === 'review') {
+        const body = await readJson(req);
+        if (body.action === 'accept' || body.action === 'rework') {
+          return sendJson(
+            res,
+            200,
+            await deps.stewardLedger.supervision.resolveEscalatedReview(
+              taskId,
+              body.action,
+              typeof body.feedback === 'string' ? body.feedback : undefined,
+            ),
+          );
+        }
+        return sendJson(
+          res,
+          200,
+          await deps.stewardLedger.supervision.reviewTask(taskId, {
+            verdict: body.verdict === 'accepted' || body.verdict === 'rework' ? body.verdict : undefined,
+            summary: typeof body.summary === 'string' ? body.summary : undefined,
+            findings: Array.isArray(body.findings) ? body.findings : undefined,
+            forceEscalate: body.forceEscalate === true,
+            recordMemory: body.recordMemory !== false,
+          }),
+        );
+      }
+    }
+
+    if (path === '/api/steward/memory') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward memory unavailable');
+      if (method === 'GET') {
+        const projectRoot = url.searchParams.get('projectRoot') ?? url.searchParams.get('cwd');
+        const rawKind = url.searchParams.get('kind');
+        const kind = rawKind === 'outcome' || rawKind === 'decision' || rawKind === 'pitfall' ? rawKind : null;
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit ? Number(rawLimit) : undefined;
+        return sendJson(res, 200, {
+          entries: deps.stewardLedger.supervision.memory.list({ projectRoot, kind, limit }),
+        });
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        const rawKind = typeof body.kind === 'string' ? body.kind : 'outcome';
+        if (rawKind !== 'outcome' && rawKind !== 'decision' && rawKind !== 'pitfall') {
+          throw new HttpError(400, `invalid_memory_kind:${rawKind}`);
+        }
+        const projectRoot = typeof body.projectRoot === 'string' ? body.projectRoot : typeof body.cwd === 'string' ? body.cwd : '';
+        if (!projectRoot.trim()) throw new HttpError(400, 'memory_project_root_required');
+        return sendJson(
+          res,
+          201,
+          deps.stewardLedger.supervision.memory.record({
+            projectRoot,
+            taskId: typeof body.taskId === 'string' ? body.taskId : null,
+            threadId: typeof body.threadId === 'string' ? body.threadId : null,
+            turnId: typeof body.turnId === 'string' ? body.turnId : null,
+            kind: rawKind,
+            summary: typeof body.summary === 'string' ? body.summary : '',
+            detail: typeof body.detail === 'string' ? body.detail : null,
+            artifacts: Array.isArray(body.artifacts) ? body.artifacts : undefined,
+            verification: body.verification === 'agent_reported' ? 'agent_reported' : 'steward_accepted',
+          }),
+        );
+      }
+    }
+
     // GET /api/machine-usage?hours=1|24|168&model=&launcher=: this machine's tokens by minute,
     // model and launcher, read off the agents' own transcripts.
     if (method === 'GET' && path === '/api/machine-usage') {

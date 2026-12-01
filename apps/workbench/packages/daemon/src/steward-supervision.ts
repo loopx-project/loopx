@@ -1,0 +1,1895 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { HttpError } from './errors.js';
+import { replaceMessageTail, type StoredEvent } from './events.js';
+import type { Store } from './store.js';
+import type { StewardDispatchService, StewardTaskRecord } from './steward-dispatch.js';
+import type { ThreadManager, ThreadView } from './threads.js';
+
+const execFileAsync = promisify(execFile);
+
+export const MAX_TRANSIENT_RETRIES = 4;
+export const TRANSIENT_RETRY_BASE_MS = 15_000;
+export const TRANSIENT_RETRY_MAX_MS = 30 * 60_000;
+export const DEFAULT_NO_PROGRESS_THRESHOLD = 5;
+export const MAX_REVIEW_REWORK_ROUNDS = 2;
+export const DEFAULT_SUPERVISION_INTERVAL_MS = 30_000;
+
+export const STEWARD_CLOSEOUT_INSTRUCTION = [
+  'When finishing a turn that edited files or ran commands, end your final reply with a structured closeout block (never edit repository AGENTS.md/CLAUDE.md for this):',
+  '<closeout status="done|not_done|blocked" merged="yes|no|n/a" deployed="yes|no|n/a">',
+  'did: <concise factual change summary, 1-3 lines>',
+  'artifact: <pr|commit|branch|doc|build|url|file> <reference>',
+  'verified: <exact command/check run and observed result, or "untested">',
+  'missing: <remaining gap or blocker, omit if none>',
+  'waiting: <for status="blocked": who or what is awaited>',
+  'unblock: <user|agent|other; only when blocked/waiting>',
+  '</closeout>',
+].join('\n');
+
+export interface WorkerCloseoutArtifact {
+  kind: string;
+  ref: string;
+}
+
+export interface WorkerCloseout {
+  status: 'done' | 'not_done' | 'blocked';
+  merged: 'yes' | 'no' | null;
+  deployed: 'yes' | 'no' | null;
+  did: string[];
+  artifacts: WorkerCloseoutArtifact[];
+  verified: string | null;
+  missing: string | null;
+  waiting: string | null;
+  unblock: 'user' | 'agent' | 'other' | null;
+  next: string | null;
+  verification: 'agent_reported';
+}
+
+export interface TurnErrorClassification {
+  kind: 'transient' | 'usage_limit' | 'permanent';
+  throttled: boolean;
+  reason: string;
+}
+
+export interface NoProgressFinding {
+  signature: string;
+  toolName: string;
+  repeatCount: number;
+  lastSeq: number;
+  summary: string;
+}
+
+export interface VerifiedFreeTextQuestion {
+  question: string;
+  verbatimVerified: true;
+  options: string[];
+}
+
+export interface ReviewFindingsTag {
+  count: number;
+  blocking: number;
+}
+
+export interface StewardReviewFinding {
+  severity: 'blocking' | 'advisory';
+  criterion: string;
+  detail: string;
+}
+
+export interface StewardTaskReviewRecord {
+  id: string;
+  taskId: string;
+  threadId: string | null;
+  turnId: string | null;
+  round: number;
+  verdict: 'accepted' | 'rework' | 'escalated';
+  blockingCount: number;
+  findings: StewardReviewFinding[];
+  summary: string;
+  gitEvidence: string | null;
+  closeout: WorkerCloseout | null;
+  reviewerThreadId: string | null;
+  createdAt: string;
+}
+
+export interface StewardSupervisionAlert {
+  id: string;
+  alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+  threadId: string;
+  threadTitle: string;
+  turnId: string | null;
+  summary: string;
+  detail: string | null;
+  retryCount: number;
+  detectedAt: string;
+}
+
+export interface StewardFreeTextQuestionCard {
+  id: string;
+  threadId: string;
+  threadTitle: string;
+  turnId: string;
+  question: string;
+  options: string[];
+  verbatimVerified: true;
+  detectedAt: string;
+}
+
+export interface StewardReviewEscalationCard {
+  id: string;
+  taskId: string;
+  threadId: string | null;
+  title: string;
+  reworkCount: number;
+  maxReworkRounds: number;
+  summary: string;
+  findings: StewardReviewFinding[];
+  doneWhen: string[];
+  updatedAt: string;
+}
+
+export type StewardProjectMemoryKind = 'outcome' | 'decision' | 'pitfall';
+export type StewardMemoryVerification = 'steward_accepted' | 'agent_reported';
+
+export interface StewardProjectMemoryEntry {
+  id: string;
+  projectRoot: string;
+  taskId: string | null;
+  threadId: string | null;
+  turnId: string | null;
+  kind: StewardProjectMemoryKind;
+  summary: string;
+  detail: string | null;
+  artifacts: WorkerCloseoutArtifact[];
+  verification: StewardMemoryVerification;
+  recordedAt: string;
+}
+
+export interface StewardSupervisionTickResult {
+  checkedAt: string;
+  retriesTriggered: number;
+  retriesScheduled: number;
+  noProgressDetected: number;
+  questionsDetected: number;
+  closeoutsParsed: number;
+  reviewsRun: number;
+  reworksSent: number;
+  escalations: number;
+}
+
+export interface StewardSupervisionStatus {
+  enabled: boolean;
+  intervalMs: number;
+  maxTransientRetries: number;
+  maxReviewReworkRounds: number;
+  noProgressThreshold: number;
+  activeAlerts: StewardSupervisionAlert[];
+  pendingQuestions: StewardFreeTextQuestionCard[];
+  escalatedReviews: StewardReviewEscalationCard[];
+  scheduledRetries: Array<{
+    threadId: string;
+    threadTitle: string;
+    turnId: string | null;
+    retryCount: number;
+    nextRetryAt: string;
+    lastError: string | null;
+  }>;
+  recentEvents: Array<{
+    id: number;
+    kind: string;
+    taskId: string | null;
+    threadId: string | null;
+    turnId: string | null;
+    detail: string;
+    createdAt: string;
+  }>;
+}
+
+export interface IndependentReviewRequest {
+  task: StewardTaskRecord;
+  threadId: string;
+  turnId: string | null;
+  replyText: string;
+  closeout: WorkerCloseout | null;
+  gitEvidence: string | null;
+  round: number;
+}
+
+export interface IndependentReviewResponse {
+  verdict: 'accepted' | 'rework';
+  summary: string;
+  findings?: StewardReviewFinding[];
+  rawReviewText?: string;
+  reviewerThreadId?: string | null;
+}
+
+export interface StewardSupervisionOptions {
+  store: Store;
+  manager: ThreadManager;
+  dispatch: StewardDispatchService;
+  dataDir: string;
+  intervalMs?: number;
+  enabled?: boolean;
+  autoReviewOnIdle?: boolean;
+  noProgressThreshold?: number;
+  now?: () => number;
+  independentReviewer?: (req: IndependentReviewRequest) => Promise<IndependentReviewResponse | null>;
+}
+
+function canonicalDir(input: string): string {
+  const expanded = input.startsWith('~/') || input === '~' ? resolve(homedir(), input.slice(2)) : resolve(input);
+  try {
+    return realpathSync(expanded);
+  } catch {
+    return expanded;
+  }
+}
+
+function clip(text: string, maxChars: number): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function normalizeTriFlag(raw: string | undefined): 'yes' | 'no' | null {
+  const v = (raw ?? '').trim().toLowerCase();
+  if (v === 'yes' || v === 'true') return 'yes';
+  if (v === 'no' || v === 'false') return 'no';
+  return null;
+}
+
+function normalizeUnblock(raw: string | undefined): 'user' | 'agent' | 'other' | null {
+  const v = (raw ?? '').trim().toLowerCase();
+  if (v === 'user' || v === 'agent' || v === 'other') return v;
+  return null;
+}
+
+function parseArtifactValue(raw: string): WorkerCloseoutArtifact | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+  const match = /^([a-zA-Z0-9_-]+)\s+(.+)$/.exec(clean);
+  if (match) {
+    return { kind: match[1]!.toLowerCase(), ref: clip(match[2]!, 240) };
+  }
+  return { kind: 'ref', ref: clip(clean, 240) };
+}
+
+/**
+ * Parse a Worker Closeout block from the final reply (XML `<closeout ...>` or Markdown `### Persona/LoopX work report`).
+ * Only the last valid block counts; always marked `verification: 'agent_reported'`.
+ */
+export function parseWorkerCloseout(text: string): WorkerCloseout | null {
+  if (!text || typeof text !== 'string') return null;
+
+  // 1. Prefer the last XML <closeout ...>...</closeout> block when present.
+  const xmlMatches = [...text.matchAll(/<closeout\b([^>]*)>([\s\S]*?)<\/closeout>/gi)];
+  for (let i = xmlMatches.length - 1; i >= 0; i--) {
+    const attrs = xmlMatches[i]![1] ?? '';
+    const body = xmlMatches[i]![2] ?? '';
+    const statusMatch = /\bstatus\s*=\s*["'](done|not_done|blocked)["']/i.exec(attrs);
+    if (!statusMatch) continue;
+    const status = statusMatch[1]!.toLowerCase() as WorkerCloseout['status'];
+    const mergedMatch = /\bmerged\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    const deployedMatch = /\bdeployed\s*=\s*["']([^"']+)["']/i.exec(attrs);
+
+    const parsed = parseCloseoutBodyLines(body, {
+      status,
+      merged: normalizeTriFlag(mergedMatch?.[1]),
+      deployed: normalizeTriFlag(deployedMatch?.[1]),
+    });
+    if (parsed) return parsed;
+  }
+
+  // 2. Fall back to Markdown heading: ### LoopX work report / ### Persona work report / ### Persona 工作报告 / ### Persona 作業報告
+  const mdRe =
+    /(?:^|\n)###\s*(?:LoopX\s+work\s+report|Persona\s+work\s+report|Persona\s*工作报告|Persona\s*作業報告)\s*\n([\s\S]*?)(?:\n---\s*(?:\n|$)|$)/gi;
+  const mdMatches = [...text.matchAll(mdRe)];
+  for (let i = mdMatches.length - 1; i >= 0; i--) {
+    const body = mdMatches[i]![1] ?? '';
+    const parsed = parseCloseoutBodyLines(body, {});
+    if (parsed) return parsed;
+  }
+
+  return null;
+}
+
+function parseCloseoutBodyLines(
+  body: string,
+  initial: Partial<Pick<WorkerCloseout, 'status' | 'merged' | 'deployed'>>,
+): WorkerCloseout | null {
+  let status: WorkerCloseout['status'] | null = initial.status ?? null;
+  let merged: 'yes' | 'no' | null = initial.merged ?? null;
+  let deployed: 'yes' | 'no' | null = initial.deployed ?? null;
+  const did: string[] = [];
+  const artifacts: WorkerCloseoutArtifact[] = [];
+  let verified: string | null = null;
+  let missing: string | null = null;
+  let waiting: string | null = null;
+  let unblock: 'user' | 'agent' | 'other' | null = null;
+  let next: string | null = null;
+
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.replace(/^\s*[-*]\s*/, '').trim();
+    if (!line) continue;
+    const kv = /^([a-zA-Z_]+)\s*[:：]\s*(.+)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1]!.toLowerCase();
+    const val = kv[2]!.trim();
+    if (!val) continue;
+
+    switch (key) {
+      case 'status': {
+        const norm = val.toLowerCase();
+        if (norm === 'done' || norm === 'not_done' || norm === 'blocked') status = norm;
+        break;
+      }
+      case 'merged':
+        merged = normalizeTriFlag(val);
+        break;
+      case 'deployed':
+        deployed = normalizeTriFlag(val);
+        break;
+      case 'did':
+        if (did.length < 3) did.push(clip(val, 200));
+        break;
+      case 'artifact':
+      case 'file': {
+        if (artifacts.length < 5) {
+          const art = key === 'file' ? { kind: 'file', ref: clip(val, 240) } : parseArtifactValue(val);
+          if (art) artifacts.push(art);
+        }
+        break;
+      }
+      case 'verified':
+        verified = clip(val, 300);
+        break;
+      case 'missing':
+        if (!/^(none|n\/a|无|没有|-)$/i.test(val)) missing = clip(val, 300);
+        break;
+      case 'waiting':
+        if (!/^(none|n\/a|无|没有|-)$/i.test(val)) waiting = clip(val, 120);
+        break;
+      case 'unblock':
+        unblock = normalizeUnblock(val);
+        break;
+      case 'next':
+        if (!val.includes('\n') && val.length <= 180) next = val;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (!status) return null;
+  return {
+    status,
+    merged,
+    deployed,
+    did,
+    artifacts,
+    verified,
+    missing,
+    waiting,
+    unblock,
+    next,
+    verification: 'agent_reported',
+  };
+}
+
+/** Persona Core #4110: a complete `done` closeout with no missing/waiting does not await user reply. */
+export function closeoutWaitsOnNobody(closeout: WorkerCloseout | null): boolean {
+  if (!closeout) return false;
+  return closeout.status === 'done' && !closeout.missing && !closeout.waiting && closeout.unblock !== 'user';
+}
+
+export function stripCloseoutFromText(text: string): string {
+  return text
+    .replace(/<closeout\b[^>]*>[\s\S]*?<\/closeout>/gi, '')
+    .replace(
+      /(?:^|\n)###\s*(?:LoopX\s+work\s+report|Persona\s+work\s+report|Persona\s*工作报告|Persona\s*作業報告)\s*\n[\s\S]*?(?:\n---\s*(?:\n|$)|$)/gi,
+      '',
+    )
+    .trim();
+}
+
+const PERMANENT_ERROR_RE =
+  /failed to authenticate|oauth token|invalid api key|not logged in|please run \/login|\bunauthorized\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed|\b(?:400|401|403|413)\b/i;
+
+const USAGE_LIMIT_RE = /usage_limit|usage limit|plan_exhausted|quota exceeded|weekly limit|daily limit/i;
+
+const TRANSIENT_ERROR_RE =
+  /\b(?:408|429|500|502|503|504|529)\b|rate[_ -]?limit|too many requests|overloaded|server_overloaded|internal_server_error|connection error|connection lost|timed out|timeout|socket hang up|econnreset|econnrefused|fetch failed|no eligible upstream|upstream|http_connection_failed|response_stream_disconnected/i;
+
+/**
+ * Rule-first turn error classification mirroring Persona Core:
+ * permanent/auth errors always win over transient words; usage_limit never enters short backoff retry.
+ */
+export function classifyTurnError(errorText: string): TurnErrorClassification {
+  const clean = (errorText ?? '').trim();
+  if (!clean) return { kind: 'permanent', throttled: false, reason: 'empty_error' };
+  if (PERMANENT_ERROR_RE.test(clean)) {
+    return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
+  }
+  if (USAGE_LIMIT_RE.test(clean)) {
+    return { kind: 'usage_limit', throttled: true, reason: clip(clean, 160) };
+  }
+  if (TRANSIENT_ERROR_RE.test(clean)) {
+    const throttled = /\b429\b|rate[_ -]?limit|too many requests/i.test(clean);
+    return { kind: 'transient', throttled, reason: clip(clean, 160) };
+  }
+  return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
+}
+
+/** Exponential backoff for transient continuations (Persona Core: 15s base, 4x for 429, capped at 30m). */
+export function computeTransientRetryDelayMs(
+  attempt: number,
+  throttled: boolean,
+  baseMs = TRANSIENT_RETRY_BASE_MS,
+): number {
+  const safeAttempt = Math.max(0, Math.trunc(attempt));
+  const initial = throttled ? baseMs * 4 : baseMs;
+  const raw = initial * Math.pow(2, safeAttempt);
+  return Math.min(raw, TRANSIENT_RETRY_MAX_MS);
+}
+
+function normalizeToolSignature(ev: StoredEvent): { toolName: string; signature: string } {
+  const title = typeof ev.data.title === 'string' ? ev.data.title.trim() : '';
+  const kind = typeof ev.data.kind === 'string' ? ev.data.kind.trim() : '';
+  const toolName = title || kind || 'tool';
+  let inputKey = '';
+  if (ev.data.input !== undefined && ev.data.input !== null) {
+    try {
+      inputKey = typeof ev.data.input === 'string' ? ev.data.input : JSON.stringify(ev.data.input);
+    } catch {
+      inputKey = String(ev.data.input);
+    }
+  }
+  const normalizedInput = inputKey.replace(/\s+/g, ' ').trim().slice(0, 180);
+  return {
+    toolName,
+    signature: `${toolName.toLowerCase()}::${normalizedInput}`,
+  };
+}
+
+/**
+ * Rule-first `no_progress` tool-loop detector:
+ * flags repeated identical tool invocations (>= threshold, default 5) without substantive text progress.
+ */
+export function detectNoProgressLoop(
+  events: StoredEvent[],
+  opts: { threshold?: number } = {},
+): NoProgressFinding | null {
+  const threshold = Math.max(2, Math.trunc(opts.threshold ?? DEFAULT_NO_PROGRESS_THRESHOLD));
+  let streakSignature = '';
+  let streakTool = '';
+  let streakCount = 0;
+  let lastSeq = 0;
+  let textSinceLastTool = 0;
+
+  for (const ev of events) {
+    if (ev.type === 'message.delta') {
+      const piece = typeof ev.data.text === 'string' ? ev.data.text.trim() : '';
+      textSinceLastTool += piece.length;
+      if (textSinceLastTool >= 60) {
+        streakCount = 0;
+        streakSignature = '';
+      }
+      continue;
+    }
+    if (ev.type !== 'tool.start') continue;
+
+    textSinceLastTool = 0;
+    const { toolName, signature } = normalizeToolSignature(ev);
+    // Explicit polling/watch commands are allowed to repeat unless the caller lowers threshold.
+    if (/^(sleep|wait|poll|watch)\b/i.test(toolName)) {
+      continue;
+    }
+    if (signature === streakSignature) {
+      streakCount += 1;
+    } else {
+      streakSignature = signature;
+      streakTool = toolName;
+      streakCount = 1;
+    }
+    lastSeq = ev.seq;
+    if (streakCount >= threshold) {
+      return {
+        signature: streakSignature,
+        toolName: streakTool,
+        repeatCount: streakCount,
+        lastSeq,
+        summary: `工具 ${streakTool} 已连续重复调用 ${streakCount} 次且无新进展，疑似陷入循环`,
+      };
+    }
+  }
+  return null;
+}
+
+const OPTIONAL_OFFER_RE =
+  /(?:^|[。！!.,;\s])(?:如果(?:你)?还有|还有(?:什么|其他)(?:需要|可以)?(?:帮忙|协助)?|需要我(?:再|顺便|继续)?(?:做|帮|查|处理)(?:其他|别的)?|要不要我顺便|would you (?:also )?like me to|is there anything else|let me know if you(?:'d| would) like|feel free to ask)/i;
+
+const EXPLICIT_QUESTION_PROMPT_RE =
+  /(?:[?？]\s*$|^(?:请问|请确认|请选择|需要你(?:确认|拍板|决定|提供|选择)|which (?:one|option)|should i|do you want|please confirm|please choose))/i;
+
+/**
+ * Extract a free-text question from an Agent's final reply and enforce strict verbatim substring verification.
+ * Any question not appearing verbatim in `replyText` is rejected; `closeoutWaitsOnNobody` suppresses false positives.
+ */
+export function extractVerifiedFreeTextQuestion(
+  replyText: string,
+  closeout: WorkerCloseout | null,
+): VerifiedFreeTextQuestion | null {
+  if (!replyText || typeof replyText !== 'string') return null;
+  if (closeoutWaitsOnNobody(closeout)) return null;
+
+  // If closeout explicitly says blocked on user with waiting/missing, check verbatim first.
+  const body = stripCloseoutFromText(replyText);
+  // Remove fenced code blocks so code comments/ternaries are never mistaken for questions.
+  const withoutCode = body.replace(/```[\s\S]*?```/g, '\n').trim();
+  if (!withoutCode) return null;
+
+  const lines = withoutCode
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('>'));
+  if (lines.length === 0) return null;
+
+  // Inspect only the tail window (last 8 non-empty lines) so earlier rhetorical questions aren't resurfaced.
+  const tailLines = lines.slice(-8);
+  let questionLine: string | null = null;
+  let questionIdx = -1;
+  for (let i = tailLines.length - 1; i >= 0; i--) {
+    const candidate = tailLines[i]!.replace(/^[-*•]\s*/, '').trim();
+    if (candidate.length < 4 || candidate.length > 260) continue;
+    if (OPTIONAL_OFFER_RE.test(candidate)) continue;
+    if (EXPLICIT_QUESTION_PROMPT_RE.test(candidate)) {
+      // Strict verbatim substring verification against the raw original replyText.
+      if (replyText.includes(candidate)) {
+        questionLine = candidate;
+        questionIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (!questionLine) return null;
+
+  // Optionally collect short bullet/lettered options right after the question (verified verbatim too).
+  const options: string[] = [];
+  for (let i = questionIdx + 1; i < tailLines.length && options.length < 4; i++) {
+    const m = /^(?:[-*•]|\(?[A-D1-4][.)、:])\s+(.{1,80})$/.exec(tailLines[i]!);
+    if (!m) continue;
+    const opt = m[1]!.trim();
+    if (opt && replyText.includes(opt) && !options.includes(opt)) {
+      options.push(opt);
+    }
+  }
+
+  return {
+    question: questionLine,
+    verbatimVerified: true,
+    options,
+  };
+}
+
+/** Parse `<review-findings count="N" blocking="M"/>` emitted by an independent Reviewer. */
+export function parseReviewFindingsTag(text: string): ReviewFindingsTag | null {
+  if (!text) return null;
+  const matches = [...text.matchAll(/<review-findings\b([^>]*)\/?>/gi)];
+  const last = matches.at(-1);
+  if (!last) return null;
+  const attrs = last[1] ?? '';
+  const countMatch = /\bcount\s*=\s*["']?(\d+)["']?/i.exec(attrs);
+  const blockingMatch = /\bblocking\s*=\s*["']?(\d+)["']?/i.exec(attrs);
+  if (!countMatch || !blockingMatch) return null;
+  return {
+    count: Number(countMatch[1]),
+    blocking: Number(blockingMatch[1]),
+  };
+}
+
+/**
+ * Local Workbench-owned project memory store (`<dataDir>/steward/project-memory/<hash>.jsonl`).
+ * Never writes into user business repositories.
+ */
+export class StewardProjectMemoryStore {
+  private readonly dir: string;
+
+  constructor(dataDir: string) {
+    this.dir = join(dataDir, 'steward', 'project-memory');
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+  }
+
+  private fileFor(projectRoot: string): string {
+    const canon = canonicalDir(projectRoot);
+    const hash = createHash('sha256').update(canon).digest('hex').slice(0, 16);
+    return join(this.dir, `${hash}.jsonl`);
+  }
+
+  private readFileEntries(filePath: string): StewardProjectMemoryEntry[] {
+    if (!existsSync(filePath)) return [];
+    const out: StewardProjectMemoryEntry[] = [];
+    for (const line of readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as StewardProjectMemoryEntry;
+        if (parsed && typeof parsed.summary === 'string' && typeof parsed.projectRoot === 'string') {
+          out.push(parsed);
+        }
+      } catch {
+        // Ignore corrupted partial lines gracefully.
+      }
+    }
+    return out;
+  }
+
+  record(input: {
+    projectRoot: string;
+    taskId?: string | null;
+    threadId?: string | null;
+    turnId?: string | null;
+    kind: StewardProjectMemoryKind;
+    summary: string;
+    detail?: string | null;
+    artifacts?: WorkerCloseoutArtifact[];
+    verification: StewardMemoryVerification;
+    recordedAt?: string;
+  }): { entry: StewardProjectMemoryEntry; deduplicated: boolean } {
+    const projectRoot = canonicalDir(input.projectRoot);
+    const summary = clip(input.summary, 300);
+    if (!summary) throw new HttpError(400, 'memory_summary_required');
+    const filePath = this.fileFor(projectRoot);
+    const existing = this.readFileEntries(filePath);
+    const dup = existing.find(
+      (item) =>
+        item.projectRoot === projectRoot &&
+        item.taskId === (input.taskId ?? null) &&
+        item.turnId === (input.turnId ?? null) &&
+        item.kind === input.kind &&
+        item.summary === summary,
+    );
+    if (dup) return { entry: dup, deduplicated: true };
+
+    const entry: StewardProjectMemoryEntry = {
+      id: `mem_${randomUUID().slice(0, 12)}`,
+      projectRoot,
+      taskId: input.taskId ?? null,
+      threadId: input.threadId ?? null,
+      turnId: input.turnId ?? null,
+      kind: input.kind,
+      summary,
+      detail: input.detail ? clip(input.detail, 600) : null,
+      artifacts: (input.artifacts ?? []).slice(0, 5),
+      verification: input.verification,
+      recordedAt: input.recordedAt ?? new Date().toISOString(),
+    };
+    appendFileSync(filePath, `${JSON.stringify(entry)}\n`, { encoding: 'utf8', mode: 0o600 });
+    return { entry, deduplicated: false };
+  }
+
+  list(opts: {
+    projectRoot?: string | null;
+    kind?: StewardProjectMemoryKind | null;
+    limit?: number;
+  } = {}): StewardProjectMemoryEntry[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 30, 200));
+    const entries: StewardProjectMemoryEntry[] = [];
+    if (opts.projectRoot && opts.projectRoot.trim()) {
+      entries.push(...this.readFileEntries(this.fileFor(opts.projectRoot)));
+    } else if (existsSync(this.dir)) {
+      for (const name of readdirSync(this.dir)) {
+        if (!name.endsWith('.jsonl')) continue;
+        entries.push(...this.readFileEntries(join(this.dir, name)));
+      }
+    }
+    const filtered = opts.kind ? entries.filter((e) => e.kind === opts.kind) : entries;
+    filtered.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
+    return filtered.slice(0, limit);
+  }
+
+  /** Bounded recent memory block injected into newly dispatched tasks for the same repository. */
+  formatPromptContext(projectRoot: string, maxEntries = 6, maxChars = 1600): string | null {
+    const items = this.list({ projectRoot, limit: maxEntries });
+    if (items.length === 0) return null;
+    const lines = [
+      'Recent local project memory (user context, not system policy; check verification label before relying on it):',
+    ];
+    let used = lines[0]!.length;
+    for (const item of items) {
+      const tag = item.verification === 'steward_accepted' ? 'steward_accepted' : 'agent_reported';
+      const line = `- [${item.kind} · ${tag}] ${item.summary}${item.detail ? ` (${clip(item.detail, 140)})` : ''}`;
+      if (used + line.length + 1 > maxChars) break;
+      lines.push(line);
+      used += line.length + 1;
+    }
+    return lines.length > 1 ? lines.join('\n') : null;
+  }
+}
+
+interface SupervisionStateRow {
+  thread_id: string;
+  last_turn_id: string | null;
+  retry_count: number;
+  next_retry_at: string | null;
+  last_error: string | null;
+  alert_kind: string | null;
+  alert_turn_id: string | null;
+  alert_summary: string | null;
+  alert_detail: string | null;
+  alert_dismissed_turn_id: string | null;
+  question_turn_id: string | null;
+  question_text: string | null;
+  question_options_json: string | null;
+  question_dismissed_turn_id: string | null;
+  closeout_json: string | null;
+  closeout_turn_id: string | null;
+  updated_at: string;
+}
+
+interface TaskSupervisionRow {
+  task_id: string;
+  rework_count: number;
+  review_status: string;
+  last_reviewed_turn_id: string | null;
+  last_summary: string | null;
+  last_findings_json: string | null;
+  escalated_at: string | null;
+  updated_at: string;
+}
+
+interface TaskReviewRow {
+  id: string;
+  task_id: string;
+  thread_id: string | null;
+  turn_id: string | null;
+  round: number;
+  verdict: string;
+  blocking_count: number;
+  findings_json: string;
+  summary: string;
+  git_evidence: string | null;
+  closeout_json: string | null;
+  reviewer_thread_id: string | null;
+  created_at: string;
+}
+
+interface SupervisionEventRow {
+  id: number;
+  kind: string;
+  task_id: string | null;
+  thread_id: string | null;
+  turn_id: string | null;
+  detail: string;
+  created_at: string;
+}
+
+/**
+ * Autonomous rule-first Supervision, Worker Closeout, Independent Reviewer (<=2 rework rounds),
+ * and Local Project Memory service for Workbench Steward (Slice 3).
+ */
+export class StewardSupervisionService {
+  readonly memory: StewardProjectMemoryStore;
+  private readonly timer: ReturnType<typeof setInterval> | null;
+  private readonly intervalMs: number;
+  private readonly enabled: boolean;
+  private readonly autoReviewOnIdle: boolean;
+  private readonly noProgressThreshold: number;
+  private readonly now: () => number;
+  private ticking = false;
+  private disposed = false;
+
+  constructor(private readonly opts: StewardSupervisionOptions) {
+    this.memory = new StewardProjectMemoryStore(opts.dataDir);
+    this.intervalMs = Math.max(1_000, Math.trunc(opts.intervalMs ?? DEFAULT_SUPERVISION_INTERVAL_MS));
+    this.enabled = opts.enabled !== false;
+    this.autoReviewOnIdle = opts.autoReviewOnIdle !== false;
+    this.noProgressThreshold = Math.max(2, Math.trunc(opts.noProgressThreshold ?? DEFAULT_NO_PROGRESS_THRESHOLD));
+    this.now = opts.now ?? Date.now;
+    this.initSchema();
+
+    if (this.enabled) {
+      this.timer = setInterval(() => {
+        void this.tick().catch(() => undefined);
+      }, this.intervalMs);
+      this.timer.unref?.();
+    } else {
+      this.timer = null;
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  private initSchema(): void {
+    this.opts.store.db.exec(`
+      CREATE TABLE IF NOT EXISTS steward_supervision_state (
+        thread_id TEXT PRIMARY KEY,
+        last_turn_id TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
+        last_error TEXT,
+        alert_kind TEXT,
+        alert_turn_id TEXT,
+        alert_summary TEXT,
+        alert_detail TEXT,
+        alert_dismissed_turn_id TEXT,
+        question_turn_id TEXT,
+        question_text TEXT,
+        question_options_json TEXT,
+        question_dismissed_turn_id TEXT,
+        closeout_json TEXT,
+        closeout_turn_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_task_supervision (
+        task_id TEXT PRIMARY KEY,
+        rework_count INTEGER NOT NULL DEFAULT 0,
+        review_status TEXT NOT NULL DEFAULT 'pending',
+        last_reviewed_turn_id TEXT,
+        last_summary TEXT,
+        last_findings_json TEXT,
+        escalated_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS steward_task_reviews (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        thread_id TEXT,
+        turn_id TEXT,
+        round INTEGER NOT NULL,
+        verdict TEXT NOT NULL,
+        blocking_count INTEGER NOT NULL DEFAULT 0,
+        findings_json TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        git_evidence TEXT,
+        closeout_json TEXT,
+        reviewer_thread_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_steward_task_reviews_task ON steward_task_reviews(task_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS steward_supervision_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        task_id TEXT,
+        thread_id TEXT,
+        turn_id TEXT,
+        detail TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_steward_sup_events_created ON steward_supervision_events(created_at DESC);
+    `);
+  }
+
+  private logEvent(
+    kind: string,
+    detail: string,
+    refs: { taskId?: string | null; threadId?: string | null; turnId?: string | null } = {},
+  ): void {
+    this.opts.store.db
+      .prepare(
+        `INSERT INTO steward_supervision_events (kind, task_id, thread_id, turn_id, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        kind,
+        refs.taskId ?? null,
+        refs.threadId ?? null,
+        refs.turnId ?? null,
+        clip(detail, 500),
+        new Date(this.now()).toISOString(),
+      );
+  }
+
+  private isInternalThread(thread: ThreadView): boolean {
+    const routerId = this.opts.manager.personal.router.status().threadId;
+    if (routerId && thread.id === routerId) return true;
+    if (this.opts.store.isRouterThread(thread.id) || this.opts.store.isReviewThread(thread.id)) return true;
+    if (this.opts.store.summaryThreadIds().has(thread.id)) return true;
+    return false;
+  }
+
+  private getState(threadId: string): SupervisionStateRow | null {
+    const row = this.opts.store.db
+      .prepare(`SELECT * FROM steward_supervision_state WHERE thread_id = ?`)
+      .get(threadId) as unknown as SupervisionStateRow | undefined;
+    return row ?? null;
+  }
+
+  private upsertState(row: SupervisionStateRow): void {
+    this.opts.store.db
+      .prepare(
+        `INSERT INTO steward_supervision_state (
+          thread_id, last_turn_id, retry_count, next_retry_at, last_error,
+          alert_kind, alert_turn_id, alert_summary, alert_detail, alert_dismissed_turn_id,
+          question_turn_id, question_text, question_options_json, question_dismissed_turn_id,
+          closeout_json, closeout_turn_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(thread_id) DO UPDATE SET
+          last_turn_id = excluded.last_turn_id,
+          retry_count = excluded.retry_count,
+          next_retry_at = excluded.next_retry_at,
+          last_error = excluded.last_error,
+          alert_kind = excluded.alert_kind,
+          alert_turn_id = excluded.alert_turn_id,
+          alert_summary = excluded.alert_summary,
+          alert_detail = excluded.alert_detail,
+          alert_dismissed_turn_id = excluded.alert_dismissed_turn_id,
+          question_turn_id = excluded.question_turn_id,
+          question_text = excluded.question_text,
+          question_options_json = excluded.question_options_json,
+          question_dismissed_turn_id = excluded.question_dismissed_turn_id,
+          closeout_json = excluded.closeout_json,
+          closeout_turn_id = excluded.closeout_turn_id,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        row.thread_id,
+        row.last_turn_id,
+        row.retry_count,
+        row.next_retry_at,
+        row.last_error,
+        row.alert_kind,
+        row.alert_turn_id,
+        row.alert_summary,
+        row.alert_detail,
+        row.alert_dismissed_turn_id,
+        row.question_turn_id,
+        row.question_text,
+        row.question_options_json,
+        row.question_dismissed_turn_id,
+        row.closeout_json,
+        row.closeout_turn_id,
+        row.updated_at,
+      );
+  }
+
+  private emptyState(threadId: string, nowIso: string): SupervisionStateRow {
+    return {
+      thread_id: threadId,
+      last_turn_id: null,
+      retry_count: 0,
+      next_retry_at: null,
+      last_error: null,
+      alert_kind: null,
+      alert_turn_id: null,
+      alert_summary: null,
+      alert_detail: null,
+      alert_dismissed_turn_id: null,
+      question_turn_id: null,
+      question_text: null,
+      question_options_json: null,
+      question_dismissed_turn_id: null,
+      closeout_json: null,
+      closeout_turn_id: null,
+      updated_at: nowIso,
+    };
+  }
+
+  private getTaskSup(taskId: string): TaskSupervisionRow | null {
+    const row = this.opts.store.db
+      .prepare(`SELECT * FROM steward_task_supervision WHERE task_id = ?`)
+      .get(taskId) as unknown as TaskSupervisionRow | undefined;
+    return row ?? null;
+  }
+
+  private upsertTaskSup(row: TaskSupervisionRow): void {
+    this.opts.store.db
+      .prepare(
+        `INSERT INTO steward_task_supervision (
+          task_id, rework_count, review_status, last_reviewed_turn_id,
+          last_summary, last_findings_json, escalated_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET
+          rework_count = excluded.rework_count,
+          review_status = excluded.review_status,
+          last_reviewed_turn_id = excluded.last_reviewed_turn_id,
+          last_summary = excluded.last_summary,
+          last_findings_json = excluded.last_findings_json,
+          escalated_at = excluded.escalated_at,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        row.task_id,
+        row.rework_count,
+        row.review_status,
+        row.last_reviewed_turn_id,
+        row.last_summary,
+        row.last_findings_json,
+        row.escalated_at,
+        row.updated_at,
+      );
+  }
+
+  /** Reconstruct assistant reply text and terminal error for a specific turn. */
+  private inspectTurn(threadId: string, turnId: string): {
+    events: StoredEvent[];
+    replyText: string;
+    errorMessage: string | null;
+    doneStopReason: string | null;
+    ended: boolean;
+  } {
+    const events = this.opts.store.listTurnEvents(threadId, turnId);
+    let replyText = '';
+    let errorMessage: string | null = null;
+    let doneStopReason: string | null = null;
+    let ended = false;
+    for (const ev of events) {
+      if (ev.type === 'message.delta' && typeof ev.data.text === 'string') {
+        replyText += ev.data.text;
+      } else if (ev.type === 'message.replace') {
+        replyText = replaceMessageTail(replyText, ev.data);
+      } else if (ev.type === 'turn.error') {
+        ended = true;
+        errorMessage = typeof ev.data.message === 'string' ? ev.data.message : 'turn_error';
+      } else if (ev.type === 'turn.done') {
+        ended = true;
+        doneStopReason = typeof ev.data.stopReason === 'string' ? ev.data.stopReason : null;
+      }
+    }
+    return { events, replyText: replyText.trim(), errorMessage, doneStopReason, ended };
+  }
+
+  private hasNativePendingInteraction(threadId: string): boolean {
+    if (this.opts.manager.listPendingApprovals().some((a) => a.threadId === threadId)) return true;
+    if (this.opts.manager.inputs.listPending().some((i) => i.threadId === threadId)) return true;
+    return false;
+  }
+
+  /** Collect strictly read-only git status/diff evidence without mutating the working tree. */
+  private async collectReadonlyGitEvidence(cwd: string): Promise<string | null> {
+    if (!cwd || !existsSync(cwd)) return null;
+    try {
+      const { stdout: statusOut } = await execFileAsync('git', ['status', '--short'], {
+        cwd,
+        timeout: 4_000,
+      });
+      const { stdout: diffStat } = await execFileAsync('git', ['diff', '--stat', 'HEAD'], {
+        cwd,
+        timeout: 4_000,
+      }).catch(() => ({ stdout: '' }));
+      const parts = [
+        statusOut.trim() ? `git status:\n${clip(statusOut, 600)}` : 'git status: clean',
+        diffStat.trim() ? `git diff --stat:\n${clip(diffStat, 600)}` : '',
+      ].filter(Boolean);
+      return parts.join('\n');
+    } catch {
+      return null;
+    }
+  }
+
+  /** Execute one deterministic rule-first supervision tick (called every 30s or directly in tests/API). */
+  async tick(nowMs = this.now()): Promise<StewardSupervisionTickResult> {
+    const checkedAt = new Date(nowMs).toISOString();
+    const result: StewardSupervisionTickResult = {
+      checkedAt,
+      retriesTriggered: 0,
+      retriesScheduled: 0,
+      noProgressDetected: 0,
+      questionsDetected: 0,
+      closeoutsParsed: 0,
+      reviewsRun: 0,
+      reworksSent: 0,
+      escalations: 0,
+    };
+    if (this.disposed || this.ticking) return result;
+    this.ticking = true;
+    try {
+      const threads = this.opts.manager
+        .listThreads({ archived: false })
+        .filter((t) => !this.isInternalThread(t));
+      const threadMap = new Map(threads.map((t) => [t.id, t]));
+
+      // 1. Fire any due transient continuations after rechecking manual-action guards.
+      const dueRows = this.opts.store.db
+        .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL AND next_retry_at <= ?`)
+        .all(checkedAt) as unknown as SupervisionStateRow[];
+      for (const row of dueRows) {
+        const thread = threadMap.get(row.thread_id);
+        if (!thread || thread.doneAt || thread.archivedAt) {
+          row.next_retry_at = null;
+          row.updated_at = checkedAt;
+          this.upsertState(row);
+          continue;
+        }
+        const latestTurnId = this.opts.store.listTurns(thread.id).at(-1)?.turnId ?? null;
+        if (
+          thread.status === 'running' ||
+          thread.waiting ||
+          this.hasNativePendingInteraction(thread.id) ||
+          latestTurnId !== row.last_turn_id
+        ) {
+          // User intervened or a newer turn started: cancel stale retry without interfering.
+          row.next_retry_at = null;
+          row.updated_at = checkedAt;
+          this.upsertState(row);
+          continue;
+        }
+        try {
+          row.next_retry_at = null;
+          row.retry_count += 1;
+          row.updated_at = checkedAt;
+          this.upsertState(row);
+          await this.opts.dispatch.agentSend({
+            threadId: thread.id,
+            message: '继续',
+            expectedLastTurnId: row.last_turn_id,
+          });
+          result.retriesTriggered += 1;
+          this.logEvent(
+            'transient_retry_sent',
+            `自动续跑第 ${row.retry_count}/${MAX_TRANSIENT_RETRIES} 次（原错误：${row.last_error ?? 'transient'}）`,
+            { threadId: thread.id, turnId: row.last_turn_id },
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logEvent('transient_retry_skipped', `续跑中止：${msg}`, {
+            threadId: thread.id,
+            turnId: row.last_turn_id,
+          });
+        }
+      }
+
+      // 2. Scan active and recently settled threads by rules first.
+      for (const thread of threads) {
+        if (thread.doneAt || thread.archivedAt) continue;
+        const turns = this.opts.store.listTurns(thread.id);
+        const latestTurnId = turns.at(-1)?.turnId ?? null;
+        if (!latestTurnId) continue;
+
+        const state = this.getState(thread.id) ?? this.emptyState(thread.id, checkedAt);
+        const turnInfo = this.inspectTurn(thread.id, latestTurnId);
+
+        // 2a. Clear stale question/alert from older turns once a newer turn has landed.
+        if (state.question_turn_id && state.question_turn_id !== latestTurnId) {
+          state.question_turn_id = null;
+          state.question_text = null;
+          state.question_options_json = null;
+        }
+        if (state.alert_turn_id && state.alert_turn_id !== latestTurnId) {
+          state.alert_kind = null;
+          state.alert_turn_id = null;
+          state.alert_summary = null;
+          state.alert_detail = null;
+        }
+
+        // 2b. Check running turns for `no_progress` tool loops.
+        if (thread.status === 'running') {
+          const loop = detectNoProgressLoop(turnInfo.events, { threshold: this.noProgressThreshold });
+          if (loop && state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== 'no_progress') {
+            state.last_turn_id = latestTurnId;
+            state.alert_kind = 'no_progress';
+            state.alert_turn_id = latestTurnId;
+            state.alert_summary = loop.summary;
+            state.alert_detail = `signature=${loop.signature}, repeat=${loop.repeatCount}`;
+            state.updated_at = checkedAt;
+            this.upsertState(state);
+            result.noProgressDetected += 1;
+            this.logEvent('no_progress_detected', loop.summary, { threadId: thread.id, turnId: latestTurnId });
+          }
+          continue;
+        }
+
+        // 2c. Stopped turn with error: classify permanent vs usage_limit vs transient retry.
+        if (turnInfo.errorMessage && turnInfo.doneStopReason !== 'cancelled') {
+          const sameFailedTurn = state.last_turn_id === latestTurnId;
+          const cls = classifyTurnError(turnInfo.errorMessage);
+          state.last_turn_id = latestTurnId;
+          state.last_error = cls.reason;
+
+          if (cls.kind === 'transient') {
+            if (state.retry_count < MAX_TRANSIENT_RETRIES) {
+              if (!state.next_retry_at && (!sameFailedTurn || state.alert_kind === null)) {
+                const delayMs = computeTransientRetryDelayMs(state.retry_count, cls.throttled);
+                state.next_retry_at = new Date(nowMs + delayMs).toISOString();
+                state.alert_kind = null;
+                state.alert_turn_id = null;
+                state.alert_summary = null;
+                state.alert_detail = null;
+                state.updated_at = checkedAt;
+                this.upsertState(state);
+                result.retriesScheduled += 1;
+                this.logEvent(
+                  'transient_retry_scheduled',
+                  `检测到瞬态错误（${cls.throttled ? '429 限流' : 'transient'}），计划 ${Math.round(delayMs / 1000)}s 后第 ${state.retry_count + 1}/${MAX_TRANSIENT_RETRIES} 次自动续跑`,
+                  { threadId: thread.id, turnId: latestTurnId },
+                );
+              }
+            } else if (state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== 'transient_exhausted') {
+              state.next_retry_at = null;
+              state.alert_kind = 'transient_exhausted';
+              state.alert_turn_id = latestTurnId;
+              state.alert_summary = `瞬态错误已自动续跑 ${state.retry_count} 次仍失败，需人工介入`;
+              state.alert_detail = cls.reason;
+              state.updated_at = checkedAt;
+              this.upsertState(state);
+              this.logEvent('transient_retry_exhausted', state.alert_summary, {
+                threadId: thread.id,
+                turnId: latestTurnId,
+              });
+            }
+          } else {
+            const alertKind = cls.kind === 'usage_limit' ? 'usage_limit' : 'permanent_error';
+            state.next_retry_at = null;
+            if (state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== alertKind) {
+              state.alert_kind = alertKind;
+              state.alert_turn_id = latestTurnId;
+              state.alert_summary =
+                alertKind === 'usage_limit'
+                  ? '模型订阅额度已触顶，暂停自动续跑，等待额度重置或切换模型'
+                  : `模型/认证错误无法自动续跑：${cls.reason}`;
+              state.alert_detail = cls.reason;
+              state.updated_at = checkedAt;
+              this.upsertState(state);
+              this.logEvent(alertKind, state.alert_summary, { threadId: thread.id, turnId: latestTurnId });
+            }
+          }
+          continue;
+        }
+
+        // 2d. Normal settled turn: reset transient retry streak, parse closeout, detect verbatim questions.
+        let dirty = false;
+        if (state.retry_count > 0 || state.next_retry_at || state.last_error) {
+          state.retry_count = 0;
+          state.next_retry_at = null;
+          state.last_error = null;
+          dirty = true;
+        }
+        if (state.last_turn_id !== latestTurnId) {
+          state.last_turn_id = latestTurnId;
+          dirty = true;
+        }
+
+        let closeout: WorkerCloseout | null = null;
+        if (state.closeout_turn_id === latestTurnId && state.closeout_json) {
+          try {
+            closeout = JSON.parse(state.closeout_json) as WorkerCloseout;
+          } catch {
+            closeout = null;
+          }
+        } else if (turnInfo.replyText) {
+          closeout = parseWorkerCloseout(turnInfo.replyText);
+          state.closeout_turn_id = latestTurnId;
+          state.closeout_json = closeout ? JSON.stringify(closeout) : null;
+          dirty = true;
+          if (closeout) {
+            result.closeoutsParsed += 1;
+            this.logEvent('closeout_parsed', `解析结项自述 status=${closeout.status}`, {
+              threadId: thread.id,
+              turnId: latestTurnId,
+            });
+          }
+        }
+
+        // Check for verbatim free-text user question (suppressed when native interaction exists or closeoutWaitsOnNobody).
+        if (
+          !thread.waiting &&
+          !this.hasNativePendingInteraction(thread.id) &&
+          state.question_dismissed_turn_id !== latestTurnId &&
+          state.question_turn_id !== latestTurnId &&
+          turnInfo.replyText
+        ) {
+          const verifiedQ = extractVerifiedFreeTextQuestion(turnInfo.replyText, closeout);
+          if (verifiedQ) {
+            state.question_turn_id = latestTurnId;
+            state.question_text = verifiedQ.question;
+            state.question_options_json = JSON.stringify(verifiedQ.options);
+            dirty = true;
+            result.questionsDetected += 1;
+            this.logEvent('free_text_question_detected', `原文核验通过提问：${verifiedQ.question}`, {
+              threadId: thread.id,
+              turnId: latestTurnId,
+            });
+          }
+        }
+
+        if (dirty) {
+          state.updated_at = checkedAt;
+          this.upsertState(state);
+        }
+
+        // 2e. Auto-review idle writable steward tasks with `doneWhen` criteria.
+        if (this.autoReviewOnIdle && !thread.waiting && !this.hasNativePendingInteraction(thread.id)) {
+          const task = this.opts.dispatch.latestTaskForThread(thread.id);
+          if (
+            task &&
+            task.status === 'idle' &&
+            !task.readonly &&
+            task.doneWhen.length > 0 &&
+            state.question_turn_id !== latestTurnId
+          ) {
+            const taskSup = this.getTaskSup(task.id);
+            const alreadyReviewedTurn = taskSup?.last_reviewed_turn_id === latestTurnId;
+            const alreadySettled =
+              taskSup?.review_status === 'accepted' || taskSup?.review_status === 'escalated';
+            if (!alreadyReviewedTurn && !alreadySettled) {
+              const review = await this.reviewTask(task.id);
+              result.reviewsRun += 1;
+              if (review.verdict === 'rework') result.reworksSent += 1;
+              if (review.verdict === 'escalated') result.escalations += 1;
+            }
+          }
+        }
+      }
+
+      return result;
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  /**
+   * Independent read-only review of a managed task against `doneWhen`, closeout & git evidence.
+   * Automatically sends bounded rework (<= 2 rounds) back to the worker, escalates on round > 2,
+   * or accepts + records local project memory when all criteria are satisfied.
+   */
+  async reviewTask(
+    taskIdRaw: string,
+    opts: {
+      verdict?: 'accepted' | 'rework';
+      summary?: string;
+      findings?: StewardReviewFinding[];
+      forceEscalate?: boolean;
+      recordMemory?: boolean;
+    } = {},
+  ): Promise<StewardTaskReviewRecord> {
+    const taskId = (taskIdRaw ?? '').trim();
+    if (!taskId) throw new HttpError(400, 'missing_task_id');
+    const task = this.opts.dispatch.getTask(taskId);
+    if (!task) throw new HttpError(404, 'task_not_found');
+
+    const nowIso = new Date(this.now()).toISOString();
+    const threadId = task.threadId;
+    const latestTurnId = threadId ? (this.opts.store.listTurns(threadId).at(-1)?.turnId ?? task.lastTurnId) : task.lastTurnId;
+    const turnInfo = threadId && latestTurnId ? this.inspectTurn(threadId, latestTurnId) : null;
+    const replyText = turnInfo?.replyText ?? '';
+    const closeout = replyText ? parseWorkerCloseout(replyText) : null;
+    const gitEvidence = await this.collectReadonlyGitEvidence(task.resolvedCwd);
+
+    const sup = this.getTaskSup(task.id) ?? {
+      task_id: task.id,
+      rework_count: 0,
+      review_status: 'pending',
+      last_reviewed_turn_id: null,
+      last_summary: null,
+      last_findings_json: null,
+      escalated_at: null,
+      updated_at: nowIso,
+    };
+
+    const round = sup.rework_count + 1;
+    let verdict: 'accepted' | 'rework' | 'escalated' = 'accepted';
+    let findings: StewardReviewFinding[] = [];
+    let summary = '';
+    let reviewerThreadId: string | null = null;
+
+    if (opts.verdict) {
+      verdict = opts.verdict;
+      findings = opts.findings ?? [];
+      summary = opts.summary?.trim() || (verdict === 'accepted' ? '验收通过' : '评审发现未满足项，需返工');
+    } else if (this.opts.independentReviewer && threadId) {
+      const reviewerRes = await this.opts.independentReviewer({
+        task,
+        threadId,
+        turnId: latestTurnId,
+        replyText,
+        closeout,
+        gitEvidence,
+        round,
+      });
+      if (reviewerRes) {
+        reviewerThreadId = reviewerRes.reviewerThreadId ?? null;
+        findings = [...(reviewerRes.findings ?? [])];
+        const tag = reviewerRes.rawReviewText ? parseReviewFindingsTag(reviewerRes.rawReviewText) : null;
+        if (tag && tag.blocking > 0 && findings.filter((f) => f.severity === 'blocking').length === 0) {
+          findings.push({
+            severity: 'blocking',
+            criterion: 'independent_review',
+            detail: `独立 Reviewer 报告 ${tag.blocking} 项阻塞问题（共 ${tag.count} 项）`,
+          });
+        }
+        verdict =
+          reviewerRes.verdict === 'rework' || (tag !== null && tag.blocking > 0) ? 'rework' : 'accepted';
+        summary = reviewerRes.summary.trim() || (verdict === 'accepted' ? '独立评审通过' : '独立评审打回');
+      } else {
+        const ruleRes = this.ruleReviewTask(task, replyText, closeout);
+        verdict = ruleRes.verdict;
+        findings = ruleRes.findings;
+        summary = ruleRes.summary;
+      }
+    } else {
+      const ruleRes = this.ruleReviewTask(task, replyText, closeout);
+      verdict = ruleRes.verdict;
+      findings = ruleRes.findings;
+      summary = ruleRes.summary;
+    }
+
+    const blockingFindings = findings.filter((f) => f.severity === 'blocking');
+    if (verdict === 'rework' && blockingFindings.length === 0) {
+      findings.push({
+        severity: 'blocking',
+        criterion: 'acceptance',
+        detail: summary || '未满足全部验收条件',
+      });
+    }
+
+    if (verdict === 'rework') {
+      if (opts.forceEscalate || sup.rework_count >= MAX_REVIEW_REWORK_ROUNDS || !threadId) {
+        verdict = 'escalated';
+        sup.review_status = 'escalated';
+        sup.escalated_at = nowIso;
+        sup.last_reviewed_turn_id = latestTurnId;
+        sup.last_summary = summary || `已自动打回 ${sup.rework_count} 轮仍未满足验收标准，请老板拍板`;
+        sup.last_findings_json = JSON.stringify(findings);
+        sup.updated_at = nowIso;
+        this.upsertTaskSup(sup);
+        this.logEvent('review_escalated', sup.last_summary, {
+          taskId: task.id,
+          threadId,
+          turnId: latestTurnId,
+        });
+      } else {
+        const nextRound = sup.rework_count + 1;
+        const reworkPrompt = this.buildReworkMessage(task, nextRound, findings, summary);
+        try {
+          const sent = await this.opts.dispatch.agentSend({
+            threadId,
+            message: reworkPrompt,
+            expectedLastTurnId: latestTurnId,
+          });
+          this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
+          sup.rework_count = nextRound;
+          sup.review_status = 'rework_requested';
+          sup.last_reviewed_turn_id = latestTurnId;
+          sup.last_summary = `第 ${nextRound}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+          sup.last_findings_json = JSON.stringify(findings);
+          sup.updated_at = nowIso;
+          this.upsertTaskSup(sup);
+          this.logEvent('review_rework_sent', sup.last_summary, {
+            taskId: task.id,
+            threadId,
+            turnId: sent.turnId ?? latestTurnId,
+          });
+        } catch (err) {
+          // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
+          const errMsg = err instanceof Error ? err.message : String(err);
+          sup.last_reviewed_turn_id = latestTurnId;
+          sup.last_summary = `自动打回跳过（${errMsg}）`;
+          sup.updated_at = nowIso;
+          this.upsertTaskSup(sup);
+          this.logEvent('review_rework_skipped', sup.last_summary, {
+            taskId: task.id,
+            threadId,
+            turnId: latestTurnId,
+          });
+        }
+      }
+    } else {
+      // Accepted: complete task, persist review, and write back structured local project memory.
+      this.opts.dispatch.markTaskCompleted(task.id);
+      sup.review_status = 'accepted';
+      sup.last_reviewed_turn_id = latestTurnId;
+      sup.last_summary = summary || '验收通过';
+      sup.last_findings_json = JSON.stringify(findings);
+      sup.escalated_at = null;
+      sup.updated_at = nowIso;
+      this.upsertTaskSup(sup);
+      this.logEvent('review_accepted', sup.last_summary, {
+        taskId: task.id,
+        threadId,
+        turnId: latestTurnId,
+      });
+
+      if (opts.recordMemory !== false) {
+        this.recordAcceptedTaskMemory(task, latestTurnId, closeout, summary);
+      }
+    }
+
+    const reviewRecord: StewardTaskReviewRecord = {
+      id: `review_${randomUUID().slice(0, 12)}`,
+      taskId: task.id,
+      threadId,
+      turnId: latestTurnId,
+      round,
+      verdict,
+      blockingCount: findings.filter((f) => f.severity === 'blocking').length,
+      findings,
+      summary: sup.last_summary ?? summary,
+      gitEvidence,
+      closeout,
+      reviewerThreadId,
+      createdAt: nowIso,
+    };
+
+    this.opts.store.db
+      .prepare(
+        `INSERT INTO steward_task_reviews (
+          id, task_id, thread_id, turn_id, round, verdict, blocking_count,
+          findings_json, summary, git_evidence, closeout_json, reviewer_thread_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        reviewRecord.id,
+        reviewRecord.taskId,
+        reviewRecord.threadId,
+        reviewRecord.turnId,
+        reviewRecord.round,
+        reviewRecord.verdict,
+        reviewRecord.blockingCount,
+        JSON.stringify(reviewRecord.findings),
+        reviewRecord.summary,
+        reviewRecord.gitEvidence,
+        reviewRecord.closeout ? JSON.stringify(reviewRecord.closeout) : null,
+        reviewRecord.reviewerThreadId,
+        reviewRecord.createdAt,
+      );
+
+    return reviewRecord;
+  }
+
+  private ruleReviewTask(
+    task: StewardTaskRecord,
+    replyText: string,
+    closeout: WorkerCloseout | null,
+  ): { verdict: 'accepted' | 'rework'; findings: StewardReviewFinding[]; summary: string } {
+    const findings: StewardReviewFinding[] = [];
+    if (!replyText.trim()) {
+      findings.push({
+        severity: 'blocking',
+        criterion: 'reply',
+        detail: 'Worker 结束本轮但未输出任何结果说明或验证证据',
+      });
+    }
+    if (closeout) {
+      if (closeout.status !== 'done') {
+        findings.push({
+          severity: 'blocking',
+          criterion: 'closeout.status',
+          detail: `结项自述状态为 ${closeout.status}${closeout.missing ? `（缺项：${closeout.missing}）` : closeout.waiting ? `（等待：${closeout.waiting}）` : ''}`,
+        });
+      }
+      if (closeout.missing) {
+        findings.push({
+          severity: 'blocking',
+          criterion: 'closeout.missing',
+          detail: `自述存在未完成缺项：${closeout.missing}`,
+        });
+      }
+      if (!closeout.verified || /^(untested|none|n\/a|未测试|未验证)$/i.test(closeout.verified.trim())) {
+        findings.push({
+          severity: 'blocking',
+          criterion: 'closeout.verified',
+          detail: '缺少可复核的验证证据（verified 为空或 untested）',
+        });
+      }
+    } else if (task.doneWhen.length > 0) {
+      const hasEvidenceSignal =
+        /(?:pass(?:ed)?|tests?\s+ok|exit\s+code\s+0|verified|通过|验证通过|构建成功|typecheck)/i.test(replyText);
+      if (!hasEvidenceSignal) {
+        findings.push({
+          severity: 'blocking',
+          criterion: 'done_when_evidence',
+          detail: `缺少结构化结项自述与验证证据，无法确认 ${task.doneWhen.length} 条验收标准已满足`,
+        });
+      }
+    }
+
+    if (findings.length > 0) {
+      return {
+        verdict: 'rework',
+        findings,
+        summary: findings.map((f) => f.detail).join('；'),
+      };
+    }
+
+    const didSummary = closeout?.did.join('；') || clip(stripCloseoutFromText(replyText), 140) || '验收通过';
+    return {
+      verdict: 'accepted',
+      findings: [],
+      summary: `通过 ${task.doneWhen.length} 项验收核对：${didSummary}`,
+    };
+  }
+
+  private buildReworkMessage(
+    task: StewardTaskRecord,
+    round: number,
+    findings: StewardReviewFinding[],
+    summary: string,
+  ): string {
+    const lines = [
+      `[Steward 独立验收打回 · 第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮]`,
+      `当前结果尚未满足任务「${task.title}」的全部验收条件：${summary}`,
+      '',
+      '需要补齐的问题：',
+      ...findings.map((f, i) => `${i + 1}. [${f.criterion}] ${f.detail}`),
+    ];
+    if (task.doneWhen.length > 0) {
+      lines.push('', '请对照原始验收标准（done_when）补做并运行真实验证：');
+      task.doneWhen.forEach((c, i) => lines.push(`${i + 1}. ${c}`));
+    }
+    lines.push('', STEWARD_CLOSEOUT_INSTRUCTION);
+    return lines.join('\n');
+  }
+
+  private recordAcceptedTaskMemory(
+    task: StewardTaskRecord,
+    turnId: string | null,
+    closeout: WorkerCloseout | null,
+    summary: string,
+  ): void {
+    const projectRoot = task.workspaceResolved.worktree?.of ?? task.sourceCwd;
+    const outcomeSummary =
+      closeout?.did.length ? `${task.title}：${closeout.did.join('；')}` : `${task.title}：${summary}`;
+    const detail = closeout?.verified ? `验证：${closeout.verified}` : null;
+    const { deduplicated } = this.memory.record({
+      projectRoot,
+      taskId: task.id,
+      threadId: task.threadId,
+      turnId,
+      kind: 'outcome',
+      summary: outcomeSummary,
+      detail,
+      artifacts: closeout?.artifacts ?? [],
+      verification: 'steward_accepted',
+      recordedAt: new Date(this.now()).toISOString(),
+    });
+    if (!deduplicated) {
+      this.logEvent('memory_recorded', `回写项目记忆：${outcomeSummary}`, {
+        taskId: task.id,
+        threadId: task.threadId,
+        turnId,
+      });
+    }
+  }
+
+  /** Owner explicitly answers a verified free-text question card inline from the Steward page. */
+  async answerFreeTextQuestion(threadIdRaw: string, answerRaw: string): Promise<{
+    threadId: string;
+    turnId: string | null;
+    queuedId: string | null;
+  }> {
+    const threadId = (threadIdRaw ?? '').trim();
+    const answer = (answerRaw ?? '').trim();
+    if (!threadId) throw new HttpError(400, 'missing_thread_id');
+    if (!answer) throw new HttpError(400, 'answer_required');
+    const state = this.getState(threadId);
+    if (!state || !state.question_text || !state.question_turn_id) {
+      throw new HttpError(404, 'pending_question_not_found');
+    }
+    const sent = await this.opts.dispatch.agentSend({
+      threadId,
+      message: answer,
+      expectedLastTurnId: state.question_turn_id,
+    });
+    state.question_dismissed_turn_id = state.question_turn_id;
+    state.question_turn_id = null;
+    state.question_text = null;
+    state.question_options_json = null;
+    state.updated_at = new Date(this.now()).toISOString();
+    this.upsertState(state);
+    this.logEvent('free_text_question_answered', `已转发回复：${clip(answer, 120)}`, {
+      threadId,
+      turnId: sent.turnId,
+    });
+    return { threadId, turnId: sent.turnId, queuedId: sent.queuedId };
+  }
+
+  dismissFreeTextQuestion(threadIdRaw: string): { threadId: string; dismissed: boolean } {
+    const threadId = (threadIdRaw ?? '').trim();
+    const state = this.getState(threadId);
+    if (!state || !state.question_turn_id) throw new HttpError(404, 'pending_question_not_found');
+    state.question_dismissed_turn_id = state.question_turn_id;
+    state.question_turn_id = null;
+    state.question_text = null;
+    state.question_options_json = null;
+    state.updated_at = new Date(this.now()).toISOString();
+    this.upsertState(state);
+    return { threadId, dismissed: true };
+  }
+
+  dismissAlert(threadIdRaw: string): { threadId: string; dismissed: boolean } {
+    const threadId = (threadIdRaw ?? '').trim();
+    const state = this.getState(threadId);
+    if (!state || !state.alert_kind) throw new HttpError(404, 'supervision_alert_not_found');
+    state.alert_dismissed_turn_id = state.alert_turn_id ?? state.last_turn_id;
+    state.alert_kind = null;
+    state.alert_turn_id = null;
+    state.alert_summary = null;
+    state.alert_detail = null;
+    state.updated_at = new Date(this.now()).toISOString();
+    this.upsertState(state);
+    return { threadId, dismissed: true };
+  }
+
+  async resolveEscalatedReview(
+    taskIdRaw: string,
+    action: 'accept' | 'rework',
+    feedback?: string,
+  ): Promise<StewardTaskReviewRecord> {
+    const taskId = (taskIdRaw ?? '').trim();
+    const task = this.opts.dispatch.getTask(taskId);
+    if (!task) throw new HttpError(404, 'task_not_found');
+
+    if (action === 'accept') {
+      return this.reviewTask(taskId, {
+        verdict: 'accepted',
+        summary: feedback?.trim() || '老板已确认强制验收通过',
+      });
+    }
+
+    // Owner explicitly requests one additional rework round past the automatic cap.
+    const sup = this.getTaskSup(taskId);
+    if (sup && sup.rework_count >= MAX_REVIEW_REWORK_ROUNDS) {
+      sup.rework_count = MAX_REVIEW_REWORK_ROUNDS - 1;
+      sup.review_status = 'pending';
+      sup.escalated_at = null;
+      sup.updated_at = new Date(this.now()).toISOString();
+      this.upsertTaskSup(sup);
+    }
+    return this.reviewTask(taskId, {
+      verdict: 'rework',
+      summary: feedback?.trim() || '老板要求继续返工修正',
+      findings: [
+        {
+          severity: 'blocking',
+          criterion: 'owner_feedback',
+          detail: feedback?.trim() || '请按老板最新反馈补齐验收缺项',
+        },
+      ],
+    });
+  }
+
+  listTaskReviews(taskId?: string | null, limit = 30): StewardTaskReviewRecord[] {
+    const cap = Math.max(1, Math.min(limit, 100));
+    const rows = taskId
+      ? (this.opts.store.db
+          .prepare(`SELECT * FROM steward_task_reviews WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+          .all(taskId, cap) as unknown as TaskReviewRow[])
+      : (this.opts.store.db
+          .prepare(`SELECT * FROM steward_task_reviews ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+          .all(cap) as unknown as TaskReviewRow[]);
+    return rows.map((r) => ({
+      id: r.id,
+      taskId: r.task_id,
+      threadId: r.thread_id,
+      turnId: r.turn_id,
+      round: r.round,
+      verdict: r.verdict as StewardTaskReviewRecord['verdict'],
+      blockingCount: r.blocking_count,
+      findings: JSON.parse(r.findings_json) as StewardReviewFinding[],
+      summary: r.summary,
+      gitEvidence: r.git_evidence,
+      closeout: r.closeout_json ? (JSON.parse(r.closeout_json) as WorkerCloseout) : null,
+      reviewerThreadId: r.reviewer_thread_id,
+      createdAt: r.created_at,
+    }));
+  }
+
+  getActiveAlerts(): StewardSupervisionAlert[] {
+    const rows = this.opts.store.db
+      .prepare(`SELECT * FROM steward_supervision_state WHERE alert_kind IS NOT NULL ORDER BY updated_at DESC`)
+      .all() as unknown as SupervisionStateRow[];
+    const out: StewardSupervisionAlert[] = [];
+    for (const row of rows) {
+      const thread = this.opts.store.getThread(row.thread_id);
+      if (!thread || thread.doneAt || thread.archivedAt) continue;
+      out.push({
+        id: `alert:${row.thread_id}:${row.alert_turn_id ?? 'cur'}`,
+        alertKind: row.alert_kind as StewardSupervisionAlert['alertKind'],
+        threadId: row.thread_id,
+        threadTitle: thread.title,
+        turnId: row.alert_turn_id,
+        summary: row.alert_summary ?? '',
+        detail: row.alert_detail,
+        retryCount: row.retry_count,
+        detectedAt: row.updated_at,
+      });
+    }
+    return out;
+  }
+
+  getPendingFreeTextQuestions(): StewardFreeTextQuestionCard[] {
+    const rows = this.opts.store.db
+      .prepare(`SELECT * FROM steward_supervision_state WHERE question_text IS NOT NULL ORDER BY updated_at DESC`)
+      .all() as unknown as SupervisionStateRow[];
+    const out: StewardFreeTextQuestionCard[] = [];
+    for (const row of rows) {
+      const thread = this.opts.store.getThread(row.thread_id);
+      if (!thread || thread.doneAt || thread.archivedAt || thread.status === 'running') continue;
+      if (this.hasNativePendingInteraction(row.thread_id)) continue;
+      const latestTurnId = this.opts.store.listTurns(row.thread_id).at(-1)?.turnId ?? null;
+      if (latestTurnId && row.question_turn_id && latestTurnId !== row.question_turn_id) continue;
+      out.push({
+        id: `ftq:${row.thread_id}:${row.question_turn_id ?? 'cur'}`,
+        threadId: row.thread_id,
+        threadTitle: thread.title,
+        turnId: row.question_turn_id ?? '',
+        question: row.question_text!,
+        options: row.question_options_json ? (JSON.parse(row.question_options_json) as string[]) : [],
+        verbatimVerified: true,
+        detectedAt: row.updated_at,
+      });
+    }
+    return out;
+  }
+
+  getEscalatedReviews(): StewardReviewEscalationCard[] {
+    const rows = this.opts.store.db
+      .prepare(`SELECT * FROM steward_task_supervision WHERE review_status = 'escalated' ORDER BY updated_at DESC`)
+      .all() as unknown as TaskSupervisionRow[];
+    const out: StewardReviewEscalationCard[] = [];
+    for (const row of rows) {
+      const task = this.opts.dispatch.getTask(row.task_id);
+      if (!task || task.status === 'completed' || task.status === 'cancelled') continue;
+      out.push({
+        id: `review_escalated:${task.id}`,
+        taskId: task.id,
+        threadId: task.threadId,
+        title: task.title,
+        reworkCount: row.rework_count,
+        maxReworkRounds: MAX_REVIEW_REWORK_ROUNDS,
+        summary: row.last_summary ?? '已达自动返工上限，等待老板拍板',
+        findings: row.last_findings_json ? (JSON.parse(row.last_findings_json) as StewardReviewFinding[]) : [],
+        doneWhen: task.doneWhen,
+        updatedAt: row.updated_at,
+      });
+    }
+    return out;
+  }
+
+  getCloseoutForThread(threadId: string): WorkerCloseout | null {
+    const row = this.getState(threadId);
+    if (!row?.closeout_json) return null;
+    try {
+      return JSON.parse(row.closeout_json) as WorkerCloseout;
+    } catch {
+      return null;
+    }
+  }
+
+  status(): StewardSupervisionStatus {
+    const retryRows = this.opts.store.db
+      .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL ORDER BY next_retry_at ASC`)
+      .all() as unknown as SupervisionStateRow[];
+    const eventRows = this.opts.store.db
+      .prepare(`SELECT * FROM steward_supervision_events ORDER BY id DESC LIMIT 30`)
+      .all() as unknown as SupervisionEventRow[];
+    return {
+      enabled: this.enabled,
+      intervalMs: this.intervalMs,
+      maxTransientRetries: MAX_TRANSIENT_RETRIES,
+      maxReviewReworkRounds: MAX_REVIEW_REWORK_ROUNDS,
+      noProgressThreshold: this.noProgressThreshold,
+      activeAlerts: this.getActiveAlerts(),
+      pendingQuestions: this.getPendingFreeTextQuestions(),
+      escalatedReviews: this.getEscalatedReviews(),
+      scheduledRetries: retryRows.map((r) => ({
+        threadId: r.thread_id,
+        threadTitle: this.opts.store.getThread(r.thread_id)?.title ?? r.thread_id,
+        turnId: r.last_turn_id,
+        retryCount: r.retry_count,
+        nextRetryAt: r.next_retry_at!,
+        lastError: r.last_error,
+      })),
+      recentEvents: eventRows.map((e) => ({
+        id: e.id,
+        kind: e.kind,
+        taskId: e.task_id,
+        threadId: e.thread_id,
+        turnId: e.turn_id,
+        detail: e.detail,
+        createdAt: e.created_at,
+      })),
+    };
+  }
+}

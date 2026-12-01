@@ -131,6 +131,12 @@ export interface StewardFollowupRecord {
   updatedAt: string;
 }
 
+export interface StewardReviewFinding {
+  severity: 'blocking' | 'advisory';
+  criterion: string;
+  detail: string;
+}
+
 export type StewardInlineCard =
   | {
       id: string;
@@ -187,6 +193,42 @@ export type StewardInlineCard =
       dueAt: string;
       everyMinutes: number | null;
       threadId: string | null;
+    }
+  | {
+      id: string;
+      kind: 'free_text_question';
+      threadId: string;
+      threadTitle: string;
+      turnId: string;
+      question: string;
+      options: string[];
+      verbatimVerified: true;
+      detectedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'supervision_alert';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      threadId: string;
+      threadTitle: string;
+      turnId: string | null;
+      summary: string;
+      detail: string | null;
+      retryCount: number;
+      detectedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'review_escalated';
+      taskId: string;
+      threadId: string | null;
+      title: string;
+      reworkCount: number;
+      maxReworkRounds: number;
+      summary: string;
+      findings: StewardReviewFinding[];
+      doneWhen: string[];
+      updatedAt: string;
     };
 
 export interface StewardSurfaceItem {
@@ -1570,6 +1612,21 @@ export class Api {
   }
   stewardCancelFollowup(followupId: string): Promise<StewardFollowupRecord> {
     return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/cancel`, {});
+  }
+  stewardAnswerFreeTextQuestion(threadId: string, answer: string): Promise<{ threadId: string; turnId: string | null }> {
+    return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/answer`, { answer });
+  }
+  stewardDismissFreeTextQuestion(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
+    return this.request('POST', `/api/steward/supervision/questions/${encodeURIComponent(threadId)}/dismiss`, {});
+  }
+  stewardDismissAlert(threadId: string): Promise<{ threadId: string; dismissed: boolean }> {
+    return this.request('POST', `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`, {});
+  }
+  stewardReviewTask(
+    taskId: string,
+    body: { action?: 'accept' | 'rework'; feedback?: string } = {},
+  ): Promise<unknown> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }

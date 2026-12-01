@@ -9,6 +9,7 @@ import type { Store } from './store.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 import { findCheckout } from './worktrees.js';
+import { STEWARD_CLOSEOUT_INSTRUCTION } from './steward-supervision.js';
 
 export const STEWARD_OWNER_STEPS = ['money', 'outward', 'irreversible'] as const;
 export type StewardOwnerStep = (typeof STEWARD_OWNER_STEPS)[number];
@@ -81,6 +82,7 @@ export interface StewardTaskPlanItemInput {
   effort?: string | null;
   workspace?: StewardWorkspacePolicy;
   ownerStep?: StewardOwnerStep | null;
+  skipProjectMemory?: boolean;
 }
 
 export interface StewardTaskPlanInput {
@@ -235,6 +237,7 @@ function buildWorkerPrompt(task: {
   objective: string;
   doneWhen: string[];
   readonly: boolean;
+  projectMemoryContext?: string | null;
 }): string {
   const lines: string[] = [];
   if (task.readonly) {
@@ -242,12 +245,20 @@ function buildWorkerPrompt(task: {
   }
   lines.push(`Task: ${task.title}`);
   lines.push(task.objective);
+  if (task.projectMemoryContext) {
+    lines.push('');
+    lines.push(task.projectMemoryContext);
+  }
   if (task.doneWhen.length > 0) {
     lines.push('');
     lines.push('Acceptance criteria (done_when) — report verifiable evidence for each item before claiming completion:');
     task.doneWhen.forEach((criterion, index) => {
       lines.push(`${index + 1}. ${criterion}`);
     });
+  }
+  if (!task.readonly) {
+    lines.push('');
+    lines.push(STEWARD_CLOSEOUT_INSTRUCTION);
   }
   return lines.join('\n');
 }
@@ -292,6 +303,8 @@ export class StewardDispatchService {
   private readonly dirMutexes = new Map<string, Promise<void>>();
   /** Tracks tasks whose interrupt was requested while their Turn is still winding down. */
   private readonly pendingInterrupts = new Map<string, string | null>();
+  private readonly skipMemoryTasks = new Set<string>();
+  private projectMemoryProvider: ((projectRoot: string) => string | null) | null = null;
   private readonly unsubscribe: () => void;
   private disposed = false;
 
@@ -301,6 +314,39 @@ export class StewardDispatchService {
     this.unsubscribe = this.deps.manager.subscribe((ev) => {
       this.onThreadEvent(ev);
     });
+  }
+
+  setProjectMemoryProvider(provider: ((projectRoot: string) => string | null) | null): void {
+    this.projectMemoryProvider = provider;
+  }
+
+  markTaskCompleted(taskId: string): StewardTaskRecord | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    const now = new Date().toISOString();
+    task.status = 'completed';
+    task.settledAt = now;
+    task.updatedAt = now;
+    this.updateTask(task);
+    if (task.lockDir) {
+      const lockDir = task.lockDir;
+      queueMicrotask(() => {
+        void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
+      });
+    }
+    return task;
+  }
+
+  markTaskReworkRunning(taskId: string, turnId: string | null): StewardTaskRecord | null {
+    const task = this.getTask(taskId);
+    if (!task) return null;
+    const now = new Date().toISOString();
+    task.status = 'running';
+    if (turnId) task.lastTurnId = turnId;
+    task.settledAt = null;
+    task.updatedAt = now;
+    this.updateTask(task);
+    return task;
   }
 
   dispose(): void {
@@ -684,6 +730,10 @@ export class StewardDispatchService {
             effort: task.effort,
           });
 
+      const projectMemoryContext =
+        !targetThreadId && !this.skipMemoryTasks.has(task.id) && this.projectMemoryProvider
+          ? this.projectMemoryProvider(thread.worktree?.of ?? task.sourceCwd)
+          : null;
       const promptText = opts.promptOverride ?? (targetThreadId
         ? task.objective
         : buildWorkerPrompt({
@@ -691,6 +741,7 @@ export class StewardDispatchService {
             objective: task.objective,
             doneWhen: task.doneWhen,
             readonly: task.readonly,
+            projectMemoryContext,
           }));
 
       task.threadId = thread.id;
@@ -808,8 +859,12 @@ export class StewardDispatchService {
       const sourceCwd = this.resolveCwd({ cwd: item.cwd, repo: item.repo });
       const agent = await this.resolveAgent(item.agent);
 
+      const taskId = `task_${randomUUID().slice(0, 12)}`;
+      if (item.skipProjectMemory === true) {
+        this.skipMemoryTasks.add(taskId);
+      }
       prepared.push({
-        id: `task_${randomUUID().slice(0, 12)}`,
+        id: taskId,
         planId,
         title,
         objective,

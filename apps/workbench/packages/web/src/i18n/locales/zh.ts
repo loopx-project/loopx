@@ -3235,6 +3235,15 @@ export const zh = {
   'loopx.stewardCard.ownerStep.money': '涉及付费',
   'loopx.stewardCard.ownerStep.outward': '对外发送',
   'loopx.stewardCard.ownerStep.irreversible': '不可逆操作',
+  'loopx.stewardCard.verifiedQuestion': '原文核验提问',
+  'loopx.stewardCard.supervisionAlert': '督办告警',
+  'loopx.stewardCard.noProgress': '疑似死循环',
+  'loopx.stewardCard.reviewEscalated': '验收升级',
+  'loopx.stewardCard.acceptReview': '确认通过',
+  'loopx.stewardCard.reworkAgain': '再打回一轮',
+  'loopx.stewardCard.dismiss': '忽略',
+  'loopx.stewardCard.reply': '回复',
+  'loopx.stewardCard.reviewNow': '立即验收',
   'loopx.stewardFold.background': (n: number) => `已折叠 ${n} 条后台巡检/督办记录`,
 };
 

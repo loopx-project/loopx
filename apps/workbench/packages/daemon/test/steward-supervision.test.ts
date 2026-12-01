@@ -1,0 +1,590 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { AttachmentStore } from '../src/attachments.js';
+import { Workdirs } from '../src/workdirs.js';
+import { StewardLedgerService, stewardServer } from '../src/steward-ledger.js';
+import { createHttpServer, listenPrivate } from '../src/http.js';
+import {
+  classifyTurnError,
+  closeoutWaitsOnNobody,
+  computeTransientRetryDelayMs,
+  detectNoProgressLoop,
+  extractVerifiedFreeTextQuestion,
+  parseReviewFindingsTag,
+  parseWorkerCloseout,
+} from '../src/steward-supervision.js';
+import type { StoredEvent } from '../src/events.js';
+import type {
+  AgentAdapter,
+  AgentSession,
+  ModelOption,
+  SlashCommand,
+  StartSessionOptions,
+  TurnHooks,
+  TurnInput,
+  TurnResult,
+} from '../src/adapters/types.js';
+
+type ScriptedTurn = (input: TurnInput, hooks: TurnHooks) => Promise<TurnResult>;
+
+class ScriptedAdapter implements AgentAdapter {
+  readonly id = 'codex';
+  readonly label = 'Codex';
+  readonly capabilities = {
+    resume: true,
+    approvals: true,
+    permissionModes: ['ask', 'auto_edit', 'full_access'] as const,
+    effortLevels: [] as const,
+    images: false,
+    deleteSession: false,
+    history: false,
+    quota: false,
+    fork: false,
+    forkAt: false,
+    multiAccount: false,
+    forkInto: false,
+  };
+
+  readonly prompts: string[] = [];
+  private readonly handlers: ScriptedTurn[] = [];
+  private fallback: ScriptedTurn = async (_input, hooks) => {
+    hooks.emit({ type: 'message.delta', data: { text: 'ok' } });
+    return { stopReason: 'end_turn' };
+  };
+
+  enqueue(...turns: ScriptedTurn[]): void {
+    this.handlers.push(...turns);
+  }
+
+  setFallback(fn: ScriptedTurn): void {
+    this.fallback = fn;
+  }
+
+  async available() { return true; }
+  async models(): Promise<ModelOption[]> { return []; }
+  async commands(): Promise<SlashCommand[]> { return []; }
+  resumeCommand(id: string) { return `codex resume ${id}`; }
+  sessionOrigin(): 'cli' { return 'cli'; }
+
+  async start(opts: StartSessionOptions): Promise<AgentSession> {
+    let cancelFn: (() => void) | null = null;
+    return {
+      agentSessionId: opts.resumeSessionId ?? `sess-${Math.random().toString(36).slice(2, 8)}`,
+      prompt: async (input: TurnInput, hooks: TurnHooks): Promise<TurnResult> => {
+        this.prompts.push(input.text);
+        const handler = this.handlers.shift() ?? this.fallback;
+        return await new Promise<TurnResult>((resolve, reject) => {
+          cancelFn = () => resolve({ stopReason: 'cancelled' });
+          handler(input, hooks).then(resolve, reject);
+        });
+      },
+      cancel: async () => { cancelFn?.(); },
+      close: async () => { cancelFn?.(); },
+    };
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error('timed out waiting for condition');
+}
+
+function callUnixSocket(
+  socketPath: string,
+  body: unknown,
+  token?: string,
+): Promise<{ status: number; json: Record<string, any> }> {
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        path: '/rpc',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c as Buffer));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : {} });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+async function createSupervisionHarness(opts: { autoReviewOnIdle?: boolean; noProgressThreshold?: number } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'steward-supervision-'));
+  const workdir = join(dir, 'repo-main');
+  mkdirSync(workdir, { recursive: true });
+  let clockMs = Date.parse('2026-12-01T10:00:00.000Z');
+  const adapter = new ScriptedAdapter();
+  const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
+  const dataDir = join(dir, 'data');
+  const store = new Store(dataDir);
+  const attachments = new AttachmentStore(dataDir);
+  const workdirs = new Workdirs([workdir]);
+  const manager = new ThreadManager(store, adapters, workdirs, attachments);
+  const ledger = new StewardLedgerService({
+    store,
+    manager,
+    adapters,
+    dataDir,
+    supervision: {
+      enabled: false, // Driven deterministically via tick() in tests
+      autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
+      noProgressThreshold: opts.noProgressThreshold ?? 5,
+      now: () => clockMs,
+    },
+  });
+  const sockServer = stewardServer(ledger);
+  await listenPrivate(sockServer, ledger.socketPath);
+  const httpServer = createHttpServer({ manager, trusted: true, version: '0.1.0', stewardLedger: ledger });
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+  const port = (httpServer.address() as AddressInfo).port;
+  const cred = JSON.parse(readFileSync(ledger.credentialPath, 'utf8')) as { token: string; socketPath: string };
+
+  const cleanup = async () => {
+    await manager.shutdown();
+    await new Promise<void>((r) => sockServer.close(() => r()));
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    ledger.dispose();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  return {
+    dir,
+    dataDir,
+    workdir,
+    adapter,
+    store,
+    manager,
+    ledger,
+    port,
+    cred,
+    now: () => clockMs,
+    advanceMs: (delta: number) => { clockMs += delta; },
+    cleanup,
+  };
+}
+
+test('pure rules: closeout parser, error classifier, no_progress loop detector, verbatim question & review tag', () => {
+  // 1. XML & Markdown closeout parsing (last block wins; always agent_reported)
+  const xmlCloseout = parseWorkerCloseout(`Done!
+<closeout status="done" merged="no" deployed="n/a">
+did: Fixed CSV export quoting bug.
+artifact: pr https://github.com/org/repo/pull/42
+verified: pytest tests/test_csv.py (12/12 passed)
+</closeout>`);
+  assert.ok(xmlCloseout);
+  assert.equal(xmlCloseout.status, 'done');
+  assert.equal(xmlCloseout.merged, 'no');
+  assert.equal(xmlCloseout.deployed, null);
+  assert.deepEqual(xmlCloseout.did, ['Fixed CSV export quoting bug.']);
+  assert.deepEqual(xmlCloseout.artifacts, [{ kind: 'pr', ref: 'https://github.com/org/repo/pull/42' }]);
+  assert.equal(xmlCloseout.verified, 'pytest tests/test_csv.py (12/12 passed)');
+  assert.equal(xmlCloseout.verification, 'agent_reported');
+  assert.equal(closeoutWaitsOnNobody(xmlCloseout), true);
+
+  const mdCloseout = parseWorkerCloseout(`
+### Persona 工作报告
+- Status: blocked
+- Merged: no
+- Deployed: n/a
+- Did: Completed schema migration draft
+- Missing: Production DB window confirmation
+- Waiting: Owner approval for maintenance window
+- Unblock: user
+---`);
+  assert.ok(mdCloseout);
+  assert.equal(mdCloseout.status, 'blocked');
+  assert.equal(mdCloseout.unblock, 'user');
+  assert.equal(closeoutWaitsOnNobody(mdCloseout), false);
+
+  // 2. Error classification & backoff (permanent wins over transient; 429 starts at 60s)
+  assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').kind, 'transient');
+  assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').throttled, true);
+  assert.equal(computeTransientRetryDelayMs(0, true), 60_000);
+  assert.equal(computeTransientRetryDelayMs(1, true), 120_000);
+  assert.equal(computeTransientRetryDelayMs(0, false), 15_000);
+  assert.equal(classifyTurnError('401 Unauthorized: upstream invalid api key').kind, 'permanent');
+  assert.equal(classifyTurnError('usage_limit_exceeded: weekly quota reached').kind, 'usage_limit');
+
+  // 3. no_progress tool-loop detector
+  const loopEvents: StoredEvent[] = Array.from({ length: 5 }, (_, i) => ({
+    threadId: 'th-1',
+    seq: i + 1,
+    turnId: 'turn-1',
+    type: 'tool.start',
+    ts: '2026-12-01T10:00:00Z',
+    data: { title: 'Bash', input: { command: 'npm test' } },
+  }));
+  const foundLoop = detectNoProgressLoop(loopEvents, { threshold: 5 });
+  assert.ok(foundLoop);
+  assert.equal(foundLoop.repeatCount, 5);
+  assert.equal(foundLoop.toolName, 'Bash');
+
+  // Polling/wait command does not trigger false positive
+  const sleepEvents: StoredEvent[] = Array.from({ length: 6 }, (_, i) => ({
+    threadId: 'th-1',
+    seq: i + 1,
+    turnId: 'turn-1',
+    type: 'tool.start',
+    ts: '2026-12-01T10:00:00Z',
+    data: { title: 'wait', input: { seconds: 10 } },
+  }));
+  assert.equal(detectNoProgressLoop(sleepEvents, { threshold: 5 }), null);
+
+  // 4. Verbatim free-text question verification + closeout suppression
+  const replyWithQuestion = [
+    '我已经梳理完两套迁移方案。',
+    '请问这次需要保留旧版 API 兼容吗？',
+    '- A. 保留兼容 1 个版本',
+    '- B. 直接切换新接口',
+  ].join('\n');
+  const verifiedQ = extractVerifiedFreeTextQuestion(replyWithQuestion, null);
+  assert.ok(verifiedQ);
+  assert.equal(verifiedQ.verbatimVerified, true);
+  assert.equal(verifiedQ.question, '请问这次需要保留旧版 API 兼容吗？');
+  assert.equal(replyWithQuestion.includes(verifiedQ.question), true);
+  assert.equal(verifiedQ.options.length, 2);
+
+  // Suppressed by complete done closeout (#4110)
+  const doneWithOffer = `已完成改造，需要我顺便清理旧文件吗？\n<closeout status="done" merged="no" deployed="n/a">\ndid: Refactored parser\nverified: tests pass\n</closeout>`;
+  const parsedDone = parseWorkerCloseout(doneWithOffer);
+  assert.equal(extractVerifiedFreeTextQuestion(doneWithOffer, parsedDone), null);
+
+  // Optional polite offer without closeout is also ignored
+  assert.equal(extractVerifiedFreeTextQuestion('全部处理完毕。还有其他需要帮忙的吗？', null), null);
+
+  // 5. Review findings tag parser
+  assert.deepEqual(parseReviewFindingsTag('Looks good.\n<review-findings count="2" blocking="1"/>'), {
+    count: 2,
+    blocking: 1,
+  });
+});
+
+test('30s rule-first tick: 429 exponential auto-retry, exhaustion alert, and permanent error fail-fast', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    // Case A: 429 transient error -> scheduled at +60s -> auto-resumes with "继续" -> recovers & resets streak.
+    h.adapter.enqueue(
+      async () => { throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded'); },
+      async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: '已恢复并完成分析。' } });
+        return { stopReason: 'end_turn' };
+      },
+    );
+    const th429 = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: '429 Recovery' });
+    await h.manager.startTurn(th429.id, { text: 'run task' });
+    await waitFor(() => h.store.getThread(th429.id)?.status === 'error');
+
+    const t1 = await h.ledger.supervision.tick(h.now());
+    assert.equal(t1.retriesScheduled, 1);
+    assert.equal(t1.retriesTriggered, 0);
+    // While waiting for automatic retry, thread appears in inProgress (retrying), NOT needsYou.
+    const surfWaiting = h.ledger.inbox.surface(h.now());
+    assert.equal(surfWaiting.counts.needsYou, 0);
+    assert.equal(surfWaiting.inProgress.some((item) => item.threadId === th429.id && item.status === 'retrying'), true);
+
+    // Advance 61s -> tick sends automatic "继续" continuation.
+    h.advanceMs(61_000);
+    const t2 = await h.ledger.supervision.tick(h.now());
+    assert.equal(t2.retriesTriggered, 1);
+    await waitFor(() => h.store.getThread(th429.id)?.status === 'idle');
+    assert.equal(h.adapter.prompts.at(-1), '继续');
+
+    // Next tick sees recovered turn and clears retry state.
+    await h.ledger.supervision.tick(h.now());
+    assert.equal(h.ledger.supervision.status().scheduledRetries.length, 0);
+
+    // Case B: Permanent auth error never schedules automatic retry; surfaces permanent_error alert card immediately.
+    h.adapter.enqueue(async () => { throw new Error('401 Unauthorized: Invalid API key'); });
+    const thAuth = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Auth Error' });
+    await h.manager.startTurn(thAuth.id, { text: 'run task' });
+    await waitFor(() => h.store.getThread(thAuth.id)?.status === 'error');
+
+    const t3 = await h.ledger.supervision.tick(h.now());
+    assert.equal(t3.retriesScheduled, 0);
+    const surfAuth = h.ledger.inbox.surface(h.now());
+    assert.equal(
+      surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuth.id),
+      true,
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('30s rule-first tick: no_progress loop detection and verbatim free-text question inline answer flow', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false, noProgressThreshold: 4 });
+  try {
+    // 1. Running thread stuck repeating identical tool call -> no_progress alert card.
+    let releaseHung!: () => void;
+    const hungGate = new Promise<void>((r) => { releaseHung = r; });
+    h.adapter.enqueue(async (_input, hooks) => {
+      for (let i = 0; i < 4; i++) {
+        hooks.emit({ type: 'tool.start', data: { id: `call-${i}`, title: 'Bash', input: { command: 'npm test' } } });
+      }
+      await hungGate;
+      return { stopReason: 'end_turn' };
+    });
+    const thLoop = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Looping Worker' });
+    await h.manager.startTurn(thLoop.id, { text: 'fix tests' });
+    await waitFor(() => h.store.listEvents(thLoop.id).filter((e) => e.type === 'tool.start').length >= 4);
+
+    const tickLoop = await h.ledger.supervision.tick(h.now());
+    assert.equal(tickLoop.noProgressDetected, 1);
+    const surfLoop = h.ledger.inbox.surface(h.now());
+    assert.equal(
+      surfLoop.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'no_progress' && c.threadId === thLoop.id),
+      true,
+    );
+    // Dismiss alert via HTTP API.
+    const dismissRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/supervision/alerts/${thLoop.id}/dismiss`, {
+      method: 'POST',
+    });
+    assert.equal(dismissRes.status, 200);
+    releaseHung();
+    await waitFor(() => h.store.getThread(thLoop.id)?.status === 'idle');
+
+    // 2. Idle thread asking a free-text question -> verified inline card -> answered via HTTP -> forwarded to thread.
+    h.adapter.enqueue(
+      async (_input, hooks) => {
+        hooks.emit({
+          type: 'message.delta',
+          data: {
+            text: '迁移脚本已准备好。\n需要把历史数据一并回填吗？\n- A. 回填历史数据\n- B. 仅新数据生效',
+          },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: '收到，按选项 B 执行完成。' } });
+        return { stopReason: 'end_turn' };
+      },
+    );
+    const thAsk = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Migration Worker' });
+    await h.manager.startTurn(thAsk.id, { text: 'prepare migration' });
+    await waitFor(() => h.store.getThread(thAsk.id)?.status === 'idle');
+
+    const tickQ = await h.ledger.supervision.tick(h.now());
+    assert.equal(tickQ.questionsDetected, 1);
+    const surfQ = await fetch(`http://127.0.0.1:${h.port}/api/steward/surface`).then(
+      (r) => r.json() as Promise<Record<string, any>>,
+    );
+    const qCard = surfQ.inlineCards.find((c: { kind: string }) => c.kind === 'free_text_question');
+    assert.ok(qCard);
+    assert.equal(qCard.verbatimVerified, true);
+    assert.equal(qCard.question, '需要把历史数据一并回填吗？');
+
+    const ansRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/supervision/questions/${thAsk.id}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answer: '仅新数据生效' }),
+    });
+    assert.equal(ansRes.status, 200);
+    await waitFor(() => h.adapter.prompts.includes('仅新数据生效'));
+    await waitFor(() => h.store.getThread(thAsk.id)?.status === 'idle');
+    assert.equal(h.ledger.supervision.getPendingFreeTextQuestions().length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('independent reviewer bounds auto-rework to <=2 rounds, escalates on 3rd failure, records local project memory, and injects into next dispatch', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: true });
+  try {
+    // 3 consecutive unsatisfactory worker turns:
+    // Turn 1: untested -> auto rework #1
+    // Turn 2: still missing -> auto rework #2
+    // Turn 3: still missing -> escalates to owner (NO 3rd auto rework!)
+    h.adapter.enqueue(
+      async (_input, hooks) => {
+        hooks.emit({
+          type: 'message.delta',
+          data: {
+            text: '<closeout status="done" merged="no" deployed="n/a">\ndid: Drafted fix\nverified: untested\n</closeout>',
+          },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      async (_input, hooks) => {
+        hooks.emit({
+          type: 'message.delta',
+          data: {
+            text: '<closeout status="not_done" merged="no" deployed="n/a">\ndid: Added unit test\nmissing: E2E check still failing\nverified: unit test only\n</closeout>',
+          },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      async (_input, hooks) => {
+        hooks.emit({
+          type: 'message.delta',
+          data: {
+            text: '<closeout status="not_done" merged="no" deployed="n/a">\ndid: Retried E2E\nmissing: Flaky timeout remains\nverified: partial\n</closeout>',
+          },
+        });
+        return { stopReason: 'end_turn' };
+      },
+    );
+
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Fix payment webhook retry',
+          objective: 'Ensure webhook retries idempotently',
+          cwd: h.workdir,
+          doneWhen: ['unit and E2E tests pass'],
+        },
+      ],
+    });
+    const taskId = plan.tasks[0]!.id;
+    const threadId = plan.tasks[0]!.threadId!;
+
+    // Verify first worker prompt includes structured closeout contract and NEVER touches repo AGENTS.md/CLAUDE.md.
+    await waitFor(() => h.adapter.prompts.length >= 1);
+    assert.equal(h.adapter.prompts[0]!.includes('<closeout status='), true);
+    assert.equal(existsSync(join(h.workdir, 'AGENTS.md')), false);
+    assert.equal(existsSync(join(h.workdir, 'CLAUDE.md')), false);
+
+    // Turn 1 settles -> tick triggers automatic rework round 1.
+    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
+    const tick1 = await h.ledger.supervision.tick(h.now());
+    assert.equal(tick1.reviewsRun, 1);
+    assert.equal(tick1.reworksSent, 1);
+    assert.equal(tick1.escalations, 0);
+
+    // Turn 2 settles -> tick triggers automatic rework round 2.
+    await waitFor(() => h.adapter.prompts.length >= 2);
+    assert.equal(h.adapter.prompts[1]!.includes('第 1/2 轮'), true);
+    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
+    const tick2 = await h.ledger.supervision.tick(h.now());
+    assert.equal(tick2.reviewsRun, 1);
+    assert.equal(tick2.reworksSent, 1);
+    assert.equal(tick2.escalations, 0);
+
+    // Turn 3 settles -> cap (2 reworks) reached -> escalates to owner, does NOT auto-send round 3!
+    await waitFor(() => h.adapter.prompts.length >= 3);
+    assert.equal(h.adapter.prompts[2]!.includes('第 2/2 轮'), true);
+    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
+    const tick3 = await h.ledger.supervision.tick(h.now());
+    assert.equal(tick3.reviewsRun, 1);
+    assert.equal(tick3.reworksSent, 0);
+    assert.equal(tick3.escalations, 1);
+    assert.equal(h.adapter.prompts.length, 3);
+
+    // Surface shows review_escalated in needsYou and removes it from stewardReviewing (each item once!).
+    const surfEsc = h.ledger.inbox.surface(h.now());
+    const escCard = surfEsc.inlineCards.find((c) => c.kind === 'review_escalated' && c.taskId === taskId);
+    assert.ok(escCard);
+    assert.equal(escCard.reworkCount, 2);
+    assert.equal(surfEsc.stewardReviewing.some((item) => item.taskId === taskId), false);
+
+    // Owner accepts via HTTP review endpoint -> completes task & writes local project memory under dataDir.
+    const acceptRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/tasks/${taskId}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'accept', feedback: '超时是测试环境抖动，代码验收通过' }),
+    });
+    assert.equal(acceptRes.status, 200);
+    assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'completed');
+
+    // Memory stored under Workbench dataDir (never inside repo) and deduplicated.
+    const memList = h.ledger.supervision.memory.list({ projectRoot: h.workdir });
+    assert.equal(memList.length, 1);
+    assert.equal(memList[0]!.verification, 'steward_accepted');
+    assert.equal(memList[0]!.kind, 'outcome');
+    const dupRes = h.ledger.supervision.memory.record({
+      projectRoot: h.workdir,
+      taskId: memList[0]!.taskId,
+      turnId: memList[0]!.turnId,
+      kind: 'outcome',
+      summary: memList[0]!.summary,
+      verification: 'steward_accepted',
+    });
+    assert.equal(dupRes.deduplicated, true);
+
+    // Also verify Unix socket RPCs work for supervisor token and fail-closed 403 for worker/unauthorized callers.
+    const okStatus = await callUnixSocket(h.cred.socketPath, { method: 'steward_supervision_status', params: {} }, h.cred.token);
+    assert.equal(okStatus.status, 200);
+    const okMem = await callUnixSocket(
+      h.cred.socketPath,
+      {
+        method: 'steward_memory_record',
+        params: {
+          project_root: h.workdir,
+          kind: 'pitfall',
+          summary: 'Webhook E2E requires mock Redis port 6380',
+          verification: 'steward_accepted',
+        },
+      },
+      h.cred.token,
+    );
+    assert.equal(okMem.status, 200);
+    const denied = await callUnixSocket(
+      h.cred.socketPath,
+      { method: 'steward_task_review', params: { task_id: taskId } },
+      'worker-bad-token',
+    );
+    assert.equal(denied.status, 403);
+    assert.equal(denied.json.error, 'unauthorized_caller_role');
+
+    // Next dispatched task in the same repo automatically receives bounded local project memory context!
+    h.adapter.enqueue(
+      async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: 'done' } });
+        return { stopReason: 'end_turn' };
+      },
+      async (_input, hooks) => {
+        hooks.emit({ type: 'message.delta', data: { text: 'done' } });
+        return { stopReason: 'end_turn' };
+      },
+    );
+    await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Follow-up webhook metric', objective: 'Add retry counter', cwd: h.workdir, readonly: true }],
+    });
+    await waitFor(() => h.adapter.prompts.length >= 4);
+    assert.equal(h.adapter.prompts[3]!.includes('Recent local project memory'), true);
+    assert.equal(h.adapter.prompts[3]!.includes('Webhook E2E requires mock Redis port 6380'), true);
+
+    // `skipProjectMemory: true` omits automatic memory injection.
+    await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Clean room check',
+          objective: 'Audit without prior memory',
+          cwd: h.workdir,
+          readonly: true,
+          skipProjectMemory: true,
+        },
+      ],
+    });
+    await waitFor(() => h.adapter.prompts.length >= 5);
+    assert.equal(h.adapter.prompts[4]!.includes('Recent local project memory'), false);
+    assert.equal(h.ledger.supervision.listTaskReviews(taskId).length, 4);
+    assert.ok(threadId);
+  } finally {
+    await h.cleanup();
+  }
+});

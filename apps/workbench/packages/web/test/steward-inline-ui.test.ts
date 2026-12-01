@@ -198,3 +198,129 @@ test('StewardConversation renders inline cards, separated status dock pills, and
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
   }
 });
+
+test('StewardConversation renders Slice 3 supervision cards (free_text_question, supervision_alert, review_escalated) and routes actions', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const answeredQuestions: Array<{ threadId: string; answer: string }> = [];
+  const interruptedThreads: string[] = [];
+  const dismissedAlerts: string[] = [];
+  const reviewedTasks: Array<{ taskId: string; action?: string }> = [];
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'steward-session' });
+    if (path.endsWith('/sessions/steward-session')) return json({ messages: [] });
+    throw new Error(`unexpected fetch: ${path}`);
+  };
+
+  const surface: StewardSurfaceSnapshot = {
+    generatedAt: '2026-12-01T12:00:00Z',
+    counts: { needsYou: 3, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
+    inlineCards: [
+      {
+        id: 'ftq:th_q:turn_1',
+        kind: 'free_text_question',
+        threadId: 'th_q',
+        threadTitle: '迁移脚本',
+        turnId: 'turn_1',
+        question: '需要回填历史数据吗？',
+        options: ['回填历史', '仅新数据'],
+        verbatimVerified: true,
+        detectedAt: '2026-12-01T12:00:00Z',
+      },
+      {
+        id: 'alert:th_loop:turn_2',
+        kind: 'supervision_alert',
+        alertKind: 'no_progress',
+        threadId: 'th_loop',
+        threadTitle: '单测修复',
+        turnId: 'turn_2',
+        summary: '工具 Bash 连续重复 5 次',
+        detail: 'repeat=5',
+        retryCount: 0,
+        detectedAt: '2026-12-01T12:00:00Z',
+      },
+      {
+        id: 'review_escalated:task_esc',
+        kind: 'review_escalated',
+        taskId: 'task_esc',
+        threadId: 'th_esc',
+        title: '支付回调重试',
+        reworkCount: 2,
+        maxReworkRounds: 2,
+        summary: '已自动打回 2 轮仍缺 E2E 证据',
+        findings: [{ severity: 'blocking', criterion: 'closeout.verified', detail: '缺少 E2E 证据' }],
+        doneWhen: ['unit & E2E pass'],
+        updatedAt: '2026-12-01T12:00:00Z',
+      },
+    ],
+    inProgress: [],
+    stewardReviewing: [],
+    concerns: [],
+    followups: [],
+  };
+
+  const fakeApi = {
+    async stewardSurface() { return surface; },
+    async stewardAnswerFreeTextQuestion(threadId: string, answer: string) {
+      answeredQuestions.push({ threadId, answer });
+      return { threadId, turnId: 'turn_next' };
+    },
+    async stewardInterruptAgent(threadId: string) {
+      interruptedThreads.push(threadId);
+      return { threadId, wasRunning: true, dequeuedTaskId: null };
+    },
+    async stewardDismissAlert(threadId: string) {
+      dismissedAlerts.push(threadId);
+      return { threadId, dismissed: true };
+    },
+    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework' }) {
+      reviewedTasks.push({ taskId, action: body.action });
+      return { ok: true };
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        { createNodeMock: () => ({ scrollIntoView() {} }) },
+      );
+      await tick();
+      await tick();
+    });
+
+    const ftqCard = renderer!.root.findByProps({ 'data-card-kind': 'free_text_question' });
+    await act(async () => {
+      ftqCard.findAllByType('button')[0]!.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(answeredQuestions, [{ threadId: 'th_q', answer: '回填历史' }]);
+
+    const alertCard = renderer!.root.findByProps({ 'data-card-kind': 'supervision_alert' });
+    await act(async () => {
+      alertCard.findAllByType('button')[0]!.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(interruptedThreads, ['th_loop']);
+    assert.deepEqual(dismissedAlerts, ['th_loop']);
+
+    const escCard = renderer!.root.findByProps({ 'data-card-kind': 'review_escalated' });
+    await act(async () => {
+      escCard.findAllByType('button')[0]!.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(reviewedTasks, [{ taskId: 'task_esc', action: 'accept' }]);
+  } finally {
+    await act(async () => {
+      renderer?.unmount();
+    });
+    globalThis.fetch = originalFetch;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+  }
+});

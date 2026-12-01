@@ -3,6 +3,7 @@ import type { UserQuestion } from './adapters/types.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
 import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
+import type { StewardReviewFinding, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
 
 export const STEWARD_CONCERN_STATUSES = ['open', 'reported', 'cancelled'] as const;
@@ -94,6 +95,42 @@ export type StewardInlineCard =
       dueAt: string;
       everyMinutes: number | null;
       threadId: string | null;
+    }
+  | {
+      id: string;
+      kind: 'free_text_question';
+      threadId: string;
+      threadTitle: string;
+      turnId: string;
+      question: string;
+      options: string[];
+      verbatimVerified: true;
+      detectedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'supervision_alert';
+      alertKind: 'no_progress' | 'transient_exhausted' | 'permanent_error' | 'usage_limit';
+      threadId: string;
+      threadTitle: string;
+      turnId: string | null;
+      summary: string;
+      detail: string | null;
+      retryCount: number;
+      detectedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'review_escalated';
+      taskId: string;
+      threadId: string | null;
+      title: string;
+      reworkCount: number;
+      maxReworkRounds: number;
+      summary: string;
+      findings: StewardReviewFinding[];
+      doneWhen: string[];
+      updatedAt: string;
     };
 
 export interface StewardSurfaceItem {
@@ -189,6 +226,7 @@ export interface StewardInboxDeps {
   store: Store;
   manager: ThreadManager;
   dispatch: StewardDispatchService;
+  supervision?: StewardSupervisionService;
 }
 
 /**
@@ -623,6 +661,65 @@ export class StewardInboxService {
       });
     }
 
+    // 6. Slice 3 supervision cards: verbatim free-text questions, loop/error alerts, and escalated reviews (>2 reworks)
+    const escalatedTaskIds = new Set<string>();
+    const supervisionThreadsInNeedsYou = new Set<string>();
+    const scheduledRetryByThread = new Map<string, { retryCount: number; nextRetryAt: string }>();
+    if (this.deps.supervision) {
+      for (const q of this.deps.supervision.getPendingFreeTextQuestions()) {
+        supervisionThreadsInNeedsYou.add(q.threadId);
+        inlineCards.push({
+          id: q.id,
+          kind: 'free_text_question',
+          threadId: q.threadId,
+          threadTitle: q.threadTitle,
+          turnId: q.turnId,
+          question: q.question,
+          options: q.options,
+          verbatimVerified: true,
+          detectedAt: q.detectedAt,
+        });
+      }
+      for (const alert of this.deps.supervision.getActiveAlerts()) {
+        supervisionThreadsInNeedsYou.add(alert.threadId);
+        inlineCards.push({
+          id: alert.id,
+          kind: 'supervision_alert',
+          alertKind: alert.alertKind,
+          threadId: alert.threadId,
+          threadTitle: alert.threadTitle,
+          turnId: alert.turnId,
+          summary: alert.summary,
+          detail: alert.detail,
+          retryCount: alert.retryCount,
+          detectedAt: alert.detectedAt,
+        });
+      }
+      for (const esc of this.deps.supervision.getEscalatedReviews()) {
+        escalatedTaskIds.add(esc.taskId);
+        if (esc.threadId) supervisionThreadsInNeedsYou.add(esc.threadId);
+        inlineCards.push({
+          id: esc.id,
+          kind: 'review_escalated',
+          taskId: esc.taskId,
+          threadId: esc.threadId,
+          title: esc.title,
+          reworkCount: esc.reworkCount,
+          maxReworkRounds: esc.maxReworkRounds,
+          summary: esc.summary,
+          findings: esc.findings,
+          doneWhen: esc.doneWhen,
+          updatedAt: esc.updatedAt,
+        });
+      }
+      for (const retry of this.deps.supervision.status().scheduledRetries) {
+        scheduledRetryByThread.set(retry.threadId, {
+          retryCount: retry.retryCount,
+          nextRetryAt: retry.nextRetryAt,
+        });
+      }
+    }
+
     // Separate `inProgress` vs `stewardReviewing` (Persona Core: supervisor review is NOT owner's Needs you!)
     const inProgress: StewardSurfaceItem[] = [];
     const stewardReviewing: StewardSurfaceItem[] = [];
@@ -648,10 +745,17 @@ export class StewardInboxService {
           queuedBehindTaskId: task.workspaceResolved.queuedBehindTaskId,
           updatedAt: task.updatedAt,
         });
-      } else if (task.status === 'idle' && !task.readonly && task.doneWhen.length > 0) {
+      } else if (
+        task.status === 'idle' &&
+        !task.readonly &&
+        task.doneWhen.length > 0 &&
+        !escalatedTaskIds.has(task.id) &&
+        !(task.threadId && supervisionThreadsInNeedsYou.has(task.threadId))
+      ) {
         const thread = task.threadId ? this.deps.store.getThread(task.threadId) : null;
         if (!thread?.doneAt && !thread?.archivedAt) {
           if (task.threadId) seenThreads.add(task.threadId);
+          const closeout = task.threadId ? this.deps.supervision?.getCloseoutForThread(task.threadId) : null;
           stewardReviewing.push({
             id: `task:${task.id}`,
             kind: 'task',
@@ -661,7 +765,8 @@ export class StewardInboxService {
             agent: task.agent,
             cwd: task.resolvedCwd,
             status: 'steward_reviewing',
-            summary: thread?.report?.note || `待管家核验 ${task.doneWhen.length} 项验收标准`,
+            summary:
+              closeout?.did[0] || thread?.report?.note || `待管家核验 ${task.doneWhen.length} 项验收标准`,
             doneWhen: task.doneWhen,
             queuedBehindTaskId: null,
             updatedAt: task.updatedAt,
@@ -672,9 +777,10 @@ export class StewardInboxService {
 
     for (const thread of this.deps.manager.listThreads({ archived: false })) {
       if (seenThreads.has(thread.id)) continue;
-      if (thread.waiting) continue; // Already surfaced in inlineCards if live approval/input
+      if (thread.waiting || supervisionThreadsInNeedsYou.has(thread.id)) continue; // Already surfaced in inlineCards
       const linked = taskByThread.get(thread.id) ?? null;
-      if (thread.status === 'running') {
+      const pendingRetry = scheduledRetryByThread.get(thread.id);
+      if (thread.status === 'running' || pendingRetry) {
         inProgress.push({
           id: `thread:${thread.id}`,
           kind: 'thread',
@@ -683,8 +789,10 @@ export class StewardInboxService {
           title: thread.title,
           agent: thread.agent,
           cwd: thread.cwd,
-          status: 'running',
-          summary: thread.report?.note || thread.preview || null,
+          status: pendingRetry ? 'retrying' : 'running',
+          summary: pendingRetry
+            ? `瞬态错误待自动续跑（第 ${pendingRetry.retryCount + 1} 次）`
+            : thread.report?.note || thread.preview || null,
           doneWhen: linked?.doneWhen ?? [],
           queuedBehindTaskId: null,
           updatedAt: thread.updatedAt,
