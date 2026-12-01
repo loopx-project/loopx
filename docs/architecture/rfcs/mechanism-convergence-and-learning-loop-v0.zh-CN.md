@@ -414,7 +414,8 @@ quota。两组均使用 File、Codex App server 0.172.0 和中等推理强度的
 和输入文件均未给出该值。两组的第二份产物都采用了新值，首轮产物保持不变。每个原
 wake 均只准入并结算一次。
 [Complete Turn 源码](https://github.com/loopx-project/loopx/tree/8af533a8dca3b04ac5678d0cda18198ebf6ce6f8) ·
-[固定对照源码](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474)。
+[固定对照源码](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474) ·
+[本次配对回执](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750427603)。
 
 Complete Turn 首轮通过两次捕获读取取得所需值。第二轮通过五次捕获取得新值，并从
 App 工具返回拼回 19,707 字节的指定 Delta，偏移连续且 SHA-256 一致。首轮验收覆盖

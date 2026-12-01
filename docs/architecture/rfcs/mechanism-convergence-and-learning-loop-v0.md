@@ -492,7 +492,8 @@ changed a required output value. Neither the next prompt nor the input file
 contained that value. In both arms the second proof used the new value and kept
 the first proof intact. Each original wake admitted and settled once.
 [Complete Turn source](https://github.com/loopx-project/loopx/tree/8af533a8dca3b04ac5678d0cda18198ebf6ce6f8)
-· [Pinned control tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474).
+· [Pinned control tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474)
+· [Receipt for this paired run](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750427603).
 
 The Complete Turn arm made two capture reads on the first wake to obtain the
 required value. On the second, its five reads supplied the updated value and
