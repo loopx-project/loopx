@@ -41,11 +41,6 @@ from ..control_plane.quota.settlement import (
     SettlementIdentity, build_turn_scoped_cli_settlement_plan, read_heartbeat_settlement,
 )
 from ..control_plane.quota.settlement_cli import quota_rollout_details
-from ..control_plane.quota.heartbeat_receipt import (
-    find_heartbeat_receipt,
-    heartbeat_receipt_settlement_replan_obligation_id,
-    heartbeat_receipt_settlement_todo_id,
-)
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from ..control_plane.turn_driver.driver import build_loopx_turn_plan
 from ..control_plane.scheduler.execution_context import (
@@ -56,6 +51,7 @@ from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
 from ..control_plane.effect_runtime import effect_runtime_result
 from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
 from .lark_inbox import build_lark_operator_inbox_urgency_projector
+from .quota_action_selection import read_quota_action_selection, require_matching_receipt_todo
 from .turn_selection import turn_controller_advisory_primary
 
 #: The route source every Turn owner attributes its decision to.
@@ -147,6 +143,8 @@ def _build_turn_decision(
     turn_context_projector: TurnStartContextProjector | None = None,
     goal_ref: Mapping[str, object] | None = None,
     request_subject: Mapping[str, Any] | None = None,
+    receipt_bound_todo_id: str | None = None,
+    receipt_bound_replan_obligation_id: str | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Return the ``build_turn_decision`` every Turn owner resolves through.
 
@@ -167,11 +165,9 @@ def _build_turn_decision(
         if getattr(args, "turn_command", None) == "run-once" and project is not None else None
     )
     turn_instance_id = getattr(args, "turn_instance_id", None)
-    receipt = (find_heartbeat_receipt(runtime_root, goal_id=args.goal_id,
-        agent_id=args.agent_id, turn_instance_id=turn_instance_id, goal_ref=goal_ref)
-        if turn_instance_id else None)
-    bound_replan = heartbeat_receipt_settlement_replan_obligation_id(receipt) if receipt else None
-    bound_todo = heartbeat_receipt_settlement_todo_id(receipt) if receipt else None
+    # Once a receipt owns this Turn, project the original settlement lane.
+    # An unbound fresh request has no receipt clock for recovery decisions.
+    bound_turn = turn_instance_id if receipt_bound_todo_id or receipt_bound_replan_obligation_id else None
 
     def build_turn_decision(
         *, requested_action_todo_id: str | None = None
@@ -194,10 +190,9 @@ def _build_turn_decision(
             ),
             progress_review_context_reader=external_progress_review_context,
             requested_action_todo_id=requested_action_todo_id,
-            # Preserve ordinary Todo decision/context behavior. Only an
-            # already bound empty-frontier replan needs this scoped reentry.
-            receipt_bound_replan_obligation_id=bound_replan,
-            turn_instance_id=turn_instance_id if bound_replan else None,
+            receipt_bound_todo_id=receipt_bound_todo_id,
+            receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
+            turn_instance_id=bound_turn,
             turn_start_hook_dispatch=dict(turn_start_hook_dispatch or {}),
             turn_context_projector=turn_context_projector,
             workspace_path=workspace_path,
@@ -218,7 +213,7 @@ def _build_turn_decision(
             decision, registry_path=registry_path, runtime_root=runtime_root,
             goal_id=args.goal_id, agent_id=args.agent_id,
             turn_instance_id=turn_instance_id, goal_ref=goal_ref,
-            receipt_bound_todo_id=bound_todo,
+            receipt_bound_todo_id=receipt_bound_todo_id,
         )
 
     return build_turn_decision
@@ -286,11 +281,12 @@ class FreshTurnDecisionOwner:
     build_turn_decision: Callable[..., dict[str, Any]]
     requested_todo_id: str | None = None
     request_subject: Mapping[str, Any] | None = None
+    receipt_bound_todo_id: str | None = None
 
     def resolve(self) -> dict[str, Any]:
-        """Use an explicit eligible Todo, or preserve controller selection."""
+        """Honor the original binding, explicit selection or controller choice."""
 
-        if self.request_subject is not None:
+        if self.request_subject is not None or self.receipt_bound_todo_id is not None:
             return self.build_turn_decision()
         if self.requested_todo_id is None:
             return apply_controller_advisory_primary(self.build_turn_decision)
@@ -340,6 +336,13 @@ def build_fresh_turn_decision_owner(
     operator_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
         runtime_root_arg=runtime_root,
     )
+    selection = read_quota_action_selection(
+        runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+        turn_instance_id=getattr(args, "turn_instance_id", None), goal_ref=goal_ref,
+        requested_todo_id=getattr(args, "todo_id", None),
+    )
+    if selection.receipt_bound_todo_id is not None:
+        require_matching_receipt_todo(selection.requested_todo_id, selection.receipt_bound_todo_id)
     return FreshTurnDecisionOwner(
         status_payload=status_payload,
         scheduler_execution_context=scheduler_execution_context,
@@ -354,8 +357,11 @@ def build_fresh_turn_decision_owner(
             turn_start_hook_dispatch=turn_start_hook_dispatch,
             turn_context_projector=turn_context_projector,
             goal_ref=goal_ref, request_subject=request_subject,
+            receipt_bound_todo_id=selection.receipt_bound_todo_id,
+            receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
         ),
-        requested_todo_id=getattr(args, "todo_id", None), request_subject=request_subject,
+        requested_todo_id=selection.requested_todo_id, request_subject=request_subject,
+        receipt_bound_todo_id=selection.receipt_bound_todo_id,
     )
 
 
@@ -492,19 +498,17 @@ def current_heartbeat_host_launch_decision(
     from ..control_plane.quota.heartbeat_receipt import heartbeat_receipt_view
     from ..control_plane.scheduler.execution_context import scheduler_execution_context_for_runtime_profile
     from ..turn_identity import normalize_turn_instance_id
-    from .quota_action_selection import load_requested_quota_action_selection
 
     original_turn = normalize_turn_instance_id(turn_instance_id)
     if original_turn is None:
         raise FirstPartyHostRuntimeRejected("heartbeat_launch_turn_missing")
     args = argparse.Namespace(
-        goal_id=goal_id, agent_id=agent_id, turn_instance_id=original_turn,
-        todo_id=None, codex_app=False, runtime_profile="generic_cli",
-        limit=0,
+        goal_id=goal_id, agent_id=agent_id, limit=0,
         available_capabilities=["shell", "filesystem_write"],
     )
-    selection = load_requested_quota_action_selection(
-        args, runtime_root=runtime_root, turn_instance_id=original_turn, goal_ref=goal_ref,
+    selection = read_quota_action_selection(
+        runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
+        turn_instance_id=original_turn, goal_ref=goal_ref,
     )
     if original_quota is not None:
         held = original_quota.get("heartbeat_receipt")
