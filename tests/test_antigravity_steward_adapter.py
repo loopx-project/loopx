@@ -288,7 +288,7 @@ def adapter_for(tmp_path, **kwargs):
     return AntigravityAdapter.start(work_dir=tmp_path, objective="Act as LoopX Steward.", **kwargs)
 
 
-@pytest.mark.parametrize("fault", [None, "tool", "later-input", "cleared", "running", "wrong-anchor",
+@pytest.mark.parametrize("fault", [None, "account-credit", "wrong-credit-domain", "tool", "later-input", "cleared", "running", "wrong-anchor",
     "wrong-source", "wrong-code", "prose-only", "different-execution", "changed-during-read",
     "foreign-second-read"])
 def test_native_quota_readback_proves_no_execution_without_model_or_control_calls(language_server, monkeypatch, fault):
@@ -309,6 +309,11 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
                 "metadata": {"model": "gemini-4-argon-high"}})]}}}]
     anchor = {"thread_id": "synthetic-cascade", "start_step_index": 0,
               "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+    if fault in {"account-credit", "wrong-credit-domain"}:
+        detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"}
+        if fault == "wrong-credit-domain":
+            detail["domain"] = "foreign.example"
+        steps[1]["errorMessage"]["error"]["rpcErrorDetails"] = [json.dumps(detail)]
     if fault == "tool":
         steps[0]["runCommand"] = {"commandLine": "must never replay"}
     elif fault == "later-input":
@@ -344,7 +349,9 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
     proof = AntigravityAdapter.quota_failure_observation(cascade_id="synthetic-cascade",
         request_ref="foreign" if fault == "wrong-source" else ref, message="Original request",
         started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z", input_anchor=anchor)
-    assert (proof is not None) == (fault is None)
+    assert (proof is not None) == (fault in (None, "account-credit"))
+    if fault == "account-credit":
+        assert proof["quota_scope"] == "account_credits" and "model_id" not in proof
     if proof:
         assert proof["pre_execution_quota_failure"] and proof["only_original_user_item"]
         assert proof["input_sha256"] == anchor["input_sha256"]
@@ -5304,3 +5311,43 @@ def test_antigravity_stream_pauses_after_nonappend_revision(tmp_path, monkeypatc
     if rewrite:
         assert not any(index >= 1 and kind == "answer.delta" for index, kind, _ in events)
         assert any(index >= 1 and kind == "agent.phase" for index, kind, _ in events)
+
+
+def test_consume_creation_request_shares_single_effect_runtime_request_scope(tmp_path) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    class _StubTurn(ManagedSessionTurn):
+        def __init__(self) -> None:
+            self.controller = SimpleNamespace(
+                _session_adapter_lock=lambda _sid: contextmanager(lambda: (yield))()
+            )
+            self.store = SimpleNamespace(turn_for_client=lambda _sid, _cid: None)
+
+        def _request(self, _sid, _aid, _oid, _tid):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"actor": {"workspace_path": str(tmp_path), "goal_id": "g1", "agent_id": "a1"}}
+
+        def admit(self, _request, **_kwargs):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {"admitted": True}
+
+        def _validation_source(self, _request, _todo_id):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return {}
+
+        def _creation_allowance(self, _request):
+            revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            return False
+
+    creation = {"session_id": "s1", "agent_id": "a1", "operation_id": "op1", "todo_id": "t1"}
+    assert _StubTurn().consume_creation_request(creation) is True
+    assert len(revisions) == 4
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

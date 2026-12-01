@@ -14,6 +14,9 @@ from ..registry import find_registry_goal
 from ..turn_identity import normalize_turn_instance_id
 
 
+QUOTA_RECEIPT_READBACK_SCHEMA = "quota_receipt_readback_v0"
+
+
 def read_quota_receipt(
     args: argparse.Namespace,
     *,
@@ -21,7 +24,7 @@ def read_quota_receipt(
     runtime_root_arg: str | None,
     goal_ref_resolver: Callable[[], Mapping[str, object] | None],
 ) -> dict[str, object]:
-    payload: dict[str, object] = {"ok": False, "schema_version": "quota_receipt_readback_v0"}
+    payload: dict[str, object] = {"ok": False, "schema_version": QUOTA_RECEIPT_READBACK_SCHEMA}
     try:
         if not (args.goal_id and args.agent_id and args.turn_instance_id):
             raise ValueError("quota receipt requires --goal-id, --agent-id and --turn-instance-id")

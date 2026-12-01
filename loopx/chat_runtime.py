@@ -735,7 +735,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # All response effects preceded the durable reservation. Finish its
                 # idempotent transcript/events under the original execution fence;
                 # the running service can recover it without a restart or replay.
-                self.store.finalize_managed_turn_completion(session_id, turn_id)
+                finalized = self.store.finalize_managed_turn_completion(
+                    session_id, turn_id,
+                    coordination_runtime_root=self.coordination_runtime_root if self.registry_path is not None else None,
+                )
+                if finalized is not None:
+                    self.turn_release_wakeup.notify()
                 return
             if managed_turn_recovery_allowed(session, turn, managed=managed, owner_dead=True):
                 code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
@@ -1146,6 +1151,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             self.store.finalize_managed_turn_completion(
                 session_id,
                 turn_id,
+                coordination_runtime_root=self.coordination_runtime_root,
             )
         except CodexChatTimeoutError as exc:
             event_buffer.close()
@@ -1373,6 +1379,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 return self.store.finalize_turn_completion(
                     session_id,
                     turn_id,
+                    coordination_runtime_root=self.coordination_runtime_root if self.registry_path is not None else None,
                 ) or current
             return current
         session = self.store.load_session(session_id)

@@ -18,6 +18,8 @@ import subprocess
 import sys
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 
 from ...command_invocation import loopx_cli_argv
 from ...entrypoint import pin_utf8_stdio
@@ -33,6 +35,14 @@ from .launchd_watchdog import (
 
 DEFAULT_STALL_COOLDOWN_SECONDS = MIN_STALL_COOLDOWN_SECONDS
 LS_RESTART_SKEW_SECONDS = 5.0
+_NATIVE_INPUT_RPC_TIMEOUT_SECONDS = 8.0
+_CONVERSATION_SERVICE_TIMEOUT_SECONDS = 2.5
+_CASCADE_SUMMARY_TIMEOUT_SECONDS = 5.0
+_CONVERSATION_RUN_STATE_TO_CASCADE_STATUS: dict[str, str] = {
+    "RUN_STATE_IDLE": "CASCADE_RUN_STATUS_IDLE",
+    "RUN_STATE_RUNNING": "CASCADE_RUN_STATUS_RUNNING",
+    "RUN_STATE_CANCELLING": "CASCADE_RUN_STATUS_CANCELLING",
+}
 
 
 def retryable_native_error(error: Any) -> bool:
@@ -170,7 +180,13 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
     try:
         url = _local_url(address if "://" in address else "http://" + address)
         payload = {"cascadeId": args.conversation_id}
-        before = _rpc_post(url, token, "GetCascadeTrajectory", payload, timeout=2)
+        before = _rpc_post(
+            url,
+            token,
+            "GetCascadeTrajectory",
+            payload,
+            timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+        )
         total = before.get("numTotalSteps")
         status = before.get("status")
         if (
@@ -188,7 +204,7 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
                 token,
                 "GetCascadeTrajectorySteps",
                 {**payload, "stepOffset": offset, "startIndex": offset, "endIndex": end},
-                timeout=2,
+                timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
             )
             _require_step_page_identity(response, args.conversation_id)
             return response.get("steps")
@@ -213,7 +229,13 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
                 for index, step in indexed
                 if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
             ]
-        after = _rpc_post(url, token, "GetCascadeTrajectory", payload, timeout=2)
+        after = _rpc_post(
+            url,
+            token,
+            "GetCascadeTrajectory",
+            payload,
+            timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
+        )
     except (ValueError, CodexChatAgentError, OSError):
         return None
     if (
@@ -313,15 +335,85 @@ def _discover_endpoint() -> tuple[str, str, int | None] | None:
     return endpoint["url"], endpoint["csrf_token"], pid
 
 
+def _probe_conversation_service(
+    url: str,
+    csrf_token: str,
+    conversation_id: str,
+    *,
+    timeout: float = _CONVERSATION_SERVICE_TIMEOUT_SECONDS,
+) -> tuple[str, float | None] | None:
+    """Query the lightweight ``ConversationService/GetConversation`` endpoint first.
+
+    Returns ``(cascade_status, update_epoch)`` in O(1) without transferring
+    trajectory summaries or steps, or ``None`` so callers can fall back to
+    ``GetAllCascadeTrajectories`` on older Language Server builds.
+    """
+    from ...capabilities.native_chat.antigravity_discovery import (
+        _NO_PROXY_OPENER,
+        _local_url,
+    )
+
+    try:
+        endpoint = f"{_local_url(url)}/product.v1.ConversationService/GetConversation"
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps({"conversationId": conversation_id}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf_token,
+            },
+            method="POST",
+        )
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data: object = json.loads(raw) if raw.strip() else {}
+    except (
+        ValueError,
+        OSError,
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ):
+        return None
+    if not isinstance(data, dict):
+        return None
+    resp_id = data.get("id")
+    if resp_id is not None and resp_id != conversation_id:
+        return None
+    state_obj = data.get("state")
+    if not isinstance(state_obj, dict):
+        return None
+    run_state = state_obj.get("runState")
+    if not isinstance(run_state, str):
+        return None
+    status = _CONVERSATION_RUN_STATE_TO_CASCADE_STATUS.get(run_state)
+    if status is None:
+        return None
+    update_epoch = _parse_iso_epoch(state_obj.get("updateTime"))
+    if status == "CASCADE_RUN_STATUS_IDLE" and update_epoch is None:
+        return None
+    return status, update_epoch
+
+
 def _probe_cascade_summary(
     url: str, csrf_token: str, conversation_id: str
 ) -> tuple[str, float | None] | None:
+    fast = _probe_conversation_service(url, csrf_token, conversation_id)
+    if fast is not None:
+        return fast
+
     from ...capabilities.native_chat.antigravity_adapter import _local_url, _rpc_post
     from ...chat_agent import CodexChatAgentError
 
     try:
         resp = _rpc_post(
-            _local_url(url), csrf_token, "GetAllCascadeTrajectories", {}, timeout=3.0
+            _local_url(url),
+            csrf_token,
+            "GetAllCascadeTrajectories",
+            {},
+            timeout=_CASCADE_SUMMARY_TIMEOUT_SECONDS,
         )
     except (ValueError, CodexChatAgentError, OSError):
         return None

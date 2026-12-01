@@ -103,6 +103,87 @@ def generated(steward, tmp_path, monkeypatch, provider="sqlite"):
     return actor, reports, window, attempt_directory(reports.root, window), binding
 
 
+@pytest.mark.parametrize("provider_kind", ["file", "sqlite"])
+def test_original_audience_delivery_requires_a_qualified_native_receipt(
+    steward, tmp_path, monkeypatch, provider_kind,
+):
+    from copy import deepcopy
+    from loopx.capabilities.native_chat.steward_turn import report_turn
+    from loopx.control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
+    from loopx.control_plane.turn_driver.transaction import build_loopx_turn_transaction_plan
+
+    store, _, provider, transport, _, capture, _ = steward
+    actor, reports, window, folder, _ = generated(steward, tmp_path, monkeypatch, provider_kind)
+    original = report_turn(store, actor, window)
+    assert original is not None
+    turn_id = original["turn_id"]
+    native = original["response"]["native_loopx"]
+    assert native["ok"] is True and native["status"] == "committed"
+    wrong_actor = deepcopy(native)
+    wrong_actor["receipt"]["lineage"]["agent_id"] = "another-agent"
+    other_plan = build_loopx_turn_transaction_plan(
+        planned=True, lineage=native["receipt"]["lineage"], host="codex-app-server",
+        execution_mode="execute", session_action="resume", turn_instance_id="report.other-instance",
+    )
+    other_effect = other_plan["settlement_plan"]["identity"]["effect_id"]
+    other_turn = deepcopy(native)
+    other_turn["resume_turn_key"] = other_plan["turn_key"]
+    other_turn["receipt"].update(turn_key=other_plan["turn_key"], settlement_effect_id=other_effect)
+    for step in other_turn["settlement_result"]["receipts"]:
+        step["effect_id"] = other_effect
+    assert ValidatedTurnReceipt.from_execution(other_turn).settlement_effect_id == other_effect
+    without_settlement = {key: value for key, value in native.items() if key != "settlement_result"}
+    invalid = {
+        "unknown schema": {**native, "schema_version": "unknown-execution-version"},
+        "unknown receipt schema": {**native, "receipt": {**native["receipt"], "schema_version": "unknown-receipt-version"}},
+        "unqualified settlement": without_settlement,
+        "different actor": wrong_actor,
+        "different Turn key": {**native, "resume_turn_key": "sha256:" + "0" * 64},
+        "qualified receipt from another Turn": other_turn,
+    }
+
+    read_turn, read_events = store.turn_for_client, store.events_after
+    writes, calls = list(provider.writes), capture.read_bytes()
+    for source in ("response", "event"):
+        for case, value in invalid.items():
+            def projected_turn(*args):
+                row = read_turn(*args)
+                if row is None or row["turn_id"] != turn_id:
+                    return row
+                response = {**row["response"], "native_loopx": value if source == "response" else None}
+                return {**row, "response": response}
+
+            def projected_events(session_id, requested_turn_id, event_id):
+                rows = read_events(session_id, requested_turn_id, event_id)
+                if requested_turn_id != turn_id:
+                    return rows
+                return [
+                    row if row["kind"] != "native_loopx.result" else {**row, "payload": value}
+                    for row in rows if source == "event" or row["kind"] != "native_loopx.result"
+                ]
+
+            with monkeypatch.context() as projection:
+                projection.setattr(store, "turn_for_client", projected_turn)
+                projection.setattr(store, "events_after", projected_events)
+                assert transport.steward_reports.reconcile() == 0, (source, case)
+            assert provider.writes == writes and capture.read_bytes() == calls
+            assert not (folder / "private-delivery.json").exists()
+
+    # The original event can prove the same result after a lost response.
+    def without_response(*args):
+        row = read_turn(*args)
+        return {**row, "response": None} if row and row["turn_id"] == turn_id else row
+
+    with monkeypatch.context() as projection:
+        projection.setattr(store, "turn_for_client", without_response)
+        assert transport.steward_reports.reconcile() == 1
+    assert capture.read_bytes() == calls
+    assert (folder / "private-delivery.json").exists()
+    assert read_periodic_report_publication_cursor(
+        runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+    )["covered_until"] == window["due_at"]
+
+
 @pytest.mark.parametrize("fault", [None, "missing-chat", "foreign-chat", "thread", "group"])
 def test_private_result_verifies_placement_and_keeps_the_source_authority(steward, tmp_path, fault):
     from tests.extensions.test_lark_inbox_reactions import _fixture

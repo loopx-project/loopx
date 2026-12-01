@@ -295,6 +295,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
                      help="Cooperatively interrupt the session after this many seconds so partial JUnit and diagnostics flush before runner timeout.")
     parser.addoption("--ci-diagnostics-file", type=str, default="",
                      help="Write bounded live and final JSON progress/timeout diagnostics on the controller.")
+    parser.addoption("--ci-durations-out", type=str, default="",
+                     help="Write only this run's measured seconds as a pytest-split duration map. Unlike --store-durations it never carries forward the estimates it read, so a stale weight cannot outlive a fresh measurement.")
 
 
 @pytest.hookimpl(wrapper=True, trylast=True)
@@ -475,9 +477,12 @@ class TimingObserver:
         getoption = getattr(config, "getoption", None)
         raw_deadline = getoption("ci_session_deadline") if callable(getoption) else 0.0
         raw_diag = getoption("ci_diagnostics_file") if callable(getoption) else ""
+        raw_durations = getoption("ci_durations_out") if callable(getoption) else ""
         self.deadline_seconds = float(raw_deadline or 0.0)
         diag_str = str(raw_diag or "").strip()
         self.diagnostics_path = os.path.abspath(diag_str) if diag_str else ""
+        durations_str = str(raw_durations or "").strip()
+        self.durations_out_path = os.path.abspath(durations_str) if durations_str else ""
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._finished = False
@@ -599,6 +604,40 @@ class TimingObserver:
             except OSError:
                 # Optional diagnostics cannot mask test outcomes.
                 pass
+
+    def _write_durations(self) -> None:
+        """Write this run's finished measurements only, keyed by node id.
+
+        `--store-durations` merges the map it read back into the map it writes,
+        so an old estimate for a case this shard never ran survives forever and
+        can never be corrected downward. Recording the measurements here keeps
+        the fresh set separable from the estimate it was split from.
+
+        Only finished cases become weights. A cooperative deadline stops the
+        session while cases are mid-flight, and those cases have delivered
+        whatever phase reports they reached — often just a sub-second `setup`.
+        The merge replaces an observed entry outright, so publishing such a
+        partial would overwrite the real cost of a slow case with its setup
+        time, and the next split would under-weight it again on every retry.
+        The partial observations stay in the diagnostics as evidence; they are
+        simply not a measurement of the case's cost.
+        """
+        if not self.durations_out_path:
+            return
+        with self._lock:
+            measured = {
+                entry["nodeid"]: round(entry["measured_seconds"], 6)
+                for entry in self.cases.values()
+                if entry.get("finished")
+                and entry.get("nodeid")
+                and entry.get("measured_seconds", 0.0) > 0
+            }
+        try:
+            content = json.dumps(dict(sorted(measured.items())), ensure_ascii=True, indent=0) + "\n"
+            _atomic_write_text(self.durations_out_path, content)
+        except OSError:
+            # Optional measurement cannot mask test outcomes or the diagnostics.
+            pass
 
     def _interrupt_main_locked(self) -> None:
         # _thread.interrupt_main() does not interrupt POSIX sleep/wait syscalls;
@@ -800,7 +839,8 @@ class TimingObserver:
                 }
             entry = self.cases.get(test_id)
             if entry is None:
-                entry = {"display_nodeid": display, "phases": {}, "measured_seconds": 0.0, "finished": False}
+                entry = {"display_nodeid": display, "nodeid": report.nodeid,
+                         "phases": {}, "measured_seconds": 0.0, "finished": False}
                 self.cases[test_id] = entry
             if report.when in self.phase_seconds and report.when not in entry["phases"]:
                 entry["phases"][report.when] = report.outcome
@@ -875,6 +915,7 @@ class TimingObserver:
         )
         self.emit(event="end", exit_code=final_exit)
         self._write_diagnostics(execution_complete=complete, exit_code=final_exit, kind="final")
+        self._write_durations()
         return final_exit
 
     def finalize_completed_session(self, result: object) -> int | pytest.ExitCode:

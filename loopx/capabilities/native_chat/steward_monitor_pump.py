@@ -14,12 +14,13 @@ import time
 from typing import Protocol, TypeVar
 
 from ...agent_registry import load_goal_from_registry
+from ...chat_store import scheduled_task_completion_request
 from ...control_plane.projects.registry_codec import (
     RegistryFileRevision,
     read_registry_with_revision,
     registry_file_revision,
 )
-from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due
+from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
 from .steward_monitor_turns import (
     FOLLOWUP_TARGET_PREFIX,
@@ -55,9 +56,7 @@ _RegistryCacheEntry = tuple[RegistryFileRevision, dict[str, str]]
 _V = TypeVar("_V")
 
 
-def _ensure_dict_cache(
-    controller: StewardControllerProtocol, attr: str
-) -> dict[str, _V]:
+def _ensure_dict_cache(controller: StewardControllerProtocol, attr: str) -> dict[str, _V]:
     cache = getattr(controller, attr, None)
     if not isinstance(cache, dict):
         cache = {}
@@ -348,9 +347,11 @@ def _report_config_for_goal(controller: StewardControllerProtocol, goal_id: str)
     return report_config if isinstance(report_config, Mapping) else {}
 
 
-def _remaining_due_seconds(next_due_at: str) -> float:
-    due_dt = datetime.fromisoformat(next_due_at.replace("Z", "+00:00"))
-    return (due_dt - datetime.now(timezone.utc)).total_seconds()
+def _monitor_deadline(todo: StewardTodoRecord) -> datetime:
+    deadline = monitor_todo_next_due_at(todo)
+    if deadline is None:
+        raise ValueError("invalid monitor deadline")
+    return deadline
 
 
 def _schedule_soonest_monitor_backoff(
@@ -365,8 +366,8 @@ def _schedule_soonest_monitor_backoff(
     ]
     if not all_monitors:
         return
-    soonest = min(all_monitors, key=lambda row: datetime.fromisoformat(row["next_due_at"].replace("Z", "+00:00")))
-    remaining = _remaining_due_seconds(soonest["next_due_at"])
+    soonest = min(_monitor_deadline(row) for row in all_monitors)
+    remaining = (soonest - datetime.now(timezone.utc)).total_seconds()
     if remaining > 0:
         cache[binding_id] = time.monotonic() + min(60, remaining)
 
@@ -537,12 +538,15 @@ def _process_managed_session(
 
     session_id = str(session["session_id"])
     managed_agent_id = session.get("managed_agent_id")
-    if (
-        not managed_agent_id
-        or session.get("active_turn_id")
-        or session.get("status") == "closed"
-        or controller.store.queued_turns(session_id)
-    ):
+    active_turn_id = session.get("active_turn_id")
+    if not managed_agent_id or session.get("status") == "closed":
+        return
+    if isinstance(active_turn_id, str) and active_turn_id:
+        turn = controller.store.load_turn(session_id, active_turn_id)
+        if turn is not None and scheduled_task_completion_request(turn) is not None:
+            controller.recover_exited_turn(session_id, active_turn_id)
+        return
+    if controller.store.queued_turns(session_id):
         return
     now_mono = time.monotonic()
     key = "session." + session_id
@@ -562,11 +566,9 @@ def _process_managed_session(
         and not _failure_active(cache, calendar_fail_key, now_mono)
     ):
         from .session_calendar_tasks import SessionCalendarTasks
-        from .steward_reports import ManagedSessionReports
 
         try:
-            calendar_tasks: ManagedSessionReports = SessionCalendarTasks(controller)
-            accepted, created = calendar_tasks.frontier(session_id)
+            accepted, created = SessionCalendarTasks(controller).frontier(session_id)
             _clear_failure(cache, failures, calendar_fail_key)
             if created:
                 changed.append(_coerce_dict(accepted))
@@ -608,7 +610,7 @@ def _process_managed_session(
         if not monitor_todo_is_due(todo):
             _clear_failure(cache, failures, watch_fail_key)
             if todo.get("status") == "open" and todo.get("next_due_at") and not _any_session_failure_active(cache, session_id, now_mono):
-                remaining = _remaining_due_seconds(todo["next_due_at"])
+                remaining = (_monitor_deadline(todo) - datetime.now(timezone.utc)).total_seconds()
                 cache[key] = time.monotonic() + min(60, max(0, remaining))
             return
         accepted, created = service.submit(

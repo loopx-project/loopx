@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import {posix, win32} from "node:path";
 import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
+import { floorEpochSecondsMicros, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
@@ -26,7 +27,7 @@ const WORKER_EXITED_ERROR =
   "The LoopX Chat execution worker exited before this turn finished. Your conversation is saved; execution may have occurred. This turn was not retried automatically.";
 const FILE_LOCK_TIMEOUT_ERROR_PATTERN =
   /^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$/;
-const MONITOR_RECOVERY_RETRY_COOLDOWN_MS = 300_000;
+const MONITOR_RECOVERY_RETRY_COOLDOWN_MICROS = 300_000_000n;
 const REPORT_VALIDATOR_PREFIX =
   "from pathlib import Path; from loopx.capabilities.periodic_report.private_generation import validate_private_generation; "
   + "validate_private_generation(Path(";
@@ -135,12 +136,12 @@ function admitMonitorRestartRecovery(
       || (typeof original.error === "string" && FILE_LOCK_TIMEOUT_ERROR_PATTERN.test(original.error))
     )
   );
-  const completedAtMs = typeof original.completed_at === "string" ? Date.parse(original.completed_at) : NaN;
-  const observedAtMs = typeof basis.observed_at === "number" && Number.isFinite(basis.observed_at)
-    ? basis.observed_at * 1000 : NaN;
+  const completedAt = typeof original.completed_at === "string"
+    ? parseTodoTimestampMicros(original.completed_at.trim()) : null;
+  const observedAt = floorEpochSecondsMicros(basis.observed_at);
   const chainedPostContextWatchRecoverable = postContextWatchRecoverable
-    && Number.isFinite(completedAtMs) && Number.isFinite(observedAtMs)
-    && observedAtMs - completedAtMs >= MONITOR_RECOVERY_RETRY_COOLDOWN_MS;
+    && completedAt !== null && observedAt !== null
+    && observedAt - completedAt >= MONITOR_RECOVERY_RETRY_COOLDOWN_MICROS;
   const effectiveQueuedCount = queuedTurnCount !== undefined ? queuedTurnCount : params.queued_turn_count;
   const originalSessionMatches = original.session_id === session.session_id
     || (legacySessionId !== undefined && original.session_id === legacySessionId);
@@ -1125,11 +1126,24 @@ function hasMatchingApprovedReviewerDeclaration(item: JsonObject, requiredTokens
   );
 }
 
-function classifyStalledBucket(stalledAgeMs: number, authorReplyBypass: boolean): string {
+const MICROS_PER_HOUR = 3_600_000_000n;
+
+function stalledAgeThresholdMicros(hours: number): bigint {
+  const [mantissa, exponent = "0"] = hours.toString().split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  const shift = Number(exponent) - fraction.length;
+  const micros = BigInt(whole + fraction) * MICROS_PER_HOUR;
+  if (shift >= 0) return micros * 10n ** BigInt(shift);
+  const divisor = 10n ** BigInt(-shift);
+  // Ages are integral microseconds, so a fractional cutoff must round up.
+  return (micros + divisor - 1n) / divisor;
+}
+
+function classifyStalledBucket(stalledAgeMicros: bigint, authorReplyBypass: boolean): string {
   if (authorReplyBypass) return "awaiting_maintainer_reply";
-  if (stalledAgeMs >= 168 * 3_600_000) return "7d_plus";
-  if (stalledAgeMs >= 72 * 3_600_000) return "72h_plus";
-  if (stalledAgeMs >= 24 * 3_600_000) return "24h_to_72h";
+  if (stalledAgeMicros >= 168n * MICROS_PER_HOUR) return "7d_plus";
+  if (stalledAgeMicros >= 72n * MICROS_PER_HOUR) return "72h_plus";
+  if (stalledAgeMicros >= 24n * MICROS_PER_HOUR) return "24h_to_72h";
   return "under_24h";
 }
 
@@ -1158,13 +1172,13 @@ function filterScopedRepositoryItems(
   observedAtValue: unknown,
   plan?: RepositoryBackfillPlan,
 ): { items: RepositoryItem[]; observationIncomplete: boolean } {
-  const minStalledHours = typeof filter?.min_stalled_hours === "number" ? filter.min_stalled_hours : null;
-  let observedAtMs = NaN;
-  if (minStalledHours !== null && plan?.source !== "review") {
-    observedAtMs = typeof observedAtValue === "string" ? Date.parse(observedAtValue) : NaN;
-    if (!Number.isFinite(observedAtMs)) {
-      throw new EffectRuntimeRequestError("scoped monitor min_stalled_hours requires a valid observed_at timestamp");
-    }
+  const thresholdMicros = typeof filter?.min_stalled_hours === "number"
+    ? stalledAgeThresholdMicros(filter.min_stalled_hours) : null;
+  const checkAge = thresholdMicros !== null && plan?.source !== "review";
+  const observedAtMicros = checkAge && typeof observedAtValue === "string"
+    ? parseTodoTimestampMicros(observedAtValue.trim()) : null;
+  if (checkAge && observedAtMicros === null) {
+    throw new EffectRuntimeRequestError("scoped monitor min_stalled_hours requires a valid observed_at timestamp");
   }
   const effectiveVerdicts = Array.isArray(filter?.effective_verdicts)
     ? new Set(filter.effective_verdicts.map(String))
@@ -1178,7 +1192,7 @@ function filterScopedRepositoryItems(
   const excludeDrafts = filter?.exclude_drafts === true;
   const excludeConflicting = filter?.exclude_conflicting === true;
   const usesReviewVerdicts = effectiveVerdicts !== null || requiredApprovers !== null || excludeConflicting;
-  const requiresCompleteReviews = minStalledHours !== null || usesReviewVerdicts;
+  const requiresCompleteReviews = thresholdMicros !== null || usesReviewVerdicts;
 
   const matched: RepositoryItem[] = [];
   for (const item of items) {
@@ -1217,7 +1231,7 @@ function filterScopedRepositoryItems(
       continue;
     }
     let scopedItem = item;
-    if (minStalledHours !== null) {
+    if (thresholdMicros !== null && observedAtMicros !== null) {
       const authorReplied = item.author_replied_after_request_changes === true
         || reviewSummary?.author_replied_after_request_changes === true;
       const hasExplicitStalledSince = Object.prototype.hasOwnProperty.call(item, "stalled_since")
@@ -1237,9 +1251,10 @@ function filterScopedRepositoryItems(
         continue;
       }
       const basisIso = stalledSinceUnknown ? null : (rawStalledSince ?? item.updatedAt);
-      const basisMs = typeof basisIso === "string" ? Date.parse(basisIso) : NaN;
-      const basisKnown = Number.isFinite(basisMs);
-      const thresholdMet = basisKnown && observedAtMs - basisMs >= minStalledHours * 3_600_000;
+      const basisMicros = typeof basisIso === "string" ? parseTodoTimestampMicros(basisIso.trim()) : null;
+      const stalledAgeMicros = basisMicros === null ? null : observedAtMicros - basisMicros;
+      const basisKnown = stalledAgeMicros !== null;
+      const thresholdMet = stalledAgeMicros !== null && stalledAgeMicros >= thresholdMicros;
       if (!canBypassAge && basisKnown && !thresholdMet) continue;
 
       // Fail closed when comment pagination did not reach the stalled anchor or a newer
@@ -1259,11 +1274,10 @@ function filterScopedRepositoryItems(
         if (!basisKnown && plan === undefined) return { items: [], observationIncomplete: true };
         continue;
       }
-      const stalledAgeMs = basisKnown ? Math.max(0, observedAtMs - basisMs) : 0;
       scopedItem = {
         ...item,
         stalled_threshold_met: thresholdMet,
-        stalled_bucket: classifyStalledBucket(stalledAgeMs, authorReplyBypass),
+        stalled_bucket: classifyStalledBucket(stalledAgeMicros ?? 0n, authorReplyBypass),
       };
     }
     if (membershipUncertain) {

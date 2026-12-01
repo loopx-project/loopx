@@ -1,5 +1,8 @@
 """A canonical completion dependency must fence execution, not only selection."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -7,6 +10,8 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 
+from loopx.cli import main as cli_main
+from loopx.control_plane import effect_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 REPO = Path(__file__).resolve().parents[2]
@@ -18,7 +23,8 @@ FALLBACK = "todo_fallback"
 
 @pytest.fixture(params=["file", "sqlite"])
 def canonical_dependency(request, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if request.param == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     state.write_text("# Synthetic dependency execution\n\n## Agent Todo\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
@@ -42,23 +48,47 @@ def canonical_dependency(request, tmp_path, monkeypatch):
     )
     initialize_canonical_authority(runtime, GOAL, projection, state_path=state, provider=request.param)
 
-    def cli(command, todo_id, *arguments, expected_exit=0):
-        result = subprocess.run([
-            sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
-            *command, "--goal-id", GOAL, *(["--todo-id", todo_id] if todo_id else []), *arguments,
-        ], cwd=REPO, text=True, capture_output=True, timeout=60, check=False)
-        assert result.returncode == expected_exit, result.stdout + result.stderr
-        return json.loads(result.stdout)
+    def cli(command, todo_id, *arguments, expected_exit=0, via_subprocess=False):
+        argv = [
+            "--registry", str(registry), "--format", "json", *command,
+            "--goal-id", GOAL, *(["--todo-id", todo_id] if todo_id else []),
+            *(str(arg) for arg in arguments),
+        ]
+        if via_subprocess:
+            result = subprocess.run([
+                sys.executable, "-m", "loopx.cli", *argv,
+            ], cwd=REPO, text=True, capture_output=True, timeout=60, check=False)
+            assert result.returncode == expected_exit, result.stdout + result.stderr
+            return json.loads(result.stdout)
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(REPO)
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                try:
+                    code = cli_main(argv)
+                except SystemExit as exc:
+                    if exc.code is None:
+                        code = 0
+                    elif isinstance(exc.code, int):
+                        code = exc.code
+                    else:
+                        stderr_buf.write(str(exc.code))
+                        code = 1
+        finally:
+            os.chdir(prev_cwd)
+        assert code == expected_exit, stdout_buf.getvalue() + stderr_buf.getvalue()
+        return json.loads(stdout_buf.getvalue())
 
     try:
         yield cli
     finally:
-        shutdown = subprocess.run([
-            sys.executable, "-c",
-            "from loopx.control_plane.effect_runtime import effect_runtime_result; "
-            "effect_runtime_result('runtime.shutdown', {}, retry_safe=False)",
-        ], cwd=REPO, text=True, capture_output=True, timeout=30, check=False)
-        assert shutdown.returncode == 0, shutdown.stdout + shutdown.stderr
+        if request.param == "sqlite":
+            scoped_dir = effect_runtime._runtime_dir()
+            if any(scoped_dir.glob("runtime-*.json")):
+                effect_runtime.restart_effect_runtime(wait_for_exit=True)
+            effect_runtime.close_stale_cleanup_sweeps(runtime_dir=scoped_dir)
 
 
 def _acquire(cli, todo_id, owner, key, version=0, expected_exit=0):
@@ -99,7 +129,7 @@ def test_wait_fences_current_proof_and_completion_but_allows_cleanup(canonical_d
                    "--evidence", "validation://premature-completion", expected_exit=1)
     assert not rejected["ok"]
     assert rejected["failure_kind"] == "decision_rejection"
-    inspected = cli(["task-lease", "inspect"], WAITING)
+    inspected = cli(["task-lease", "inspect"], WAITING, via_subprocess=True)
     assert inspected["lease"]["status"] == "active"
     assert inspected["lease"]["version"] == 1
     assert inspected["active"] is False

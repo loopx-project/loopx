@@ -2636,6 +2636,11 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert ce_ep["cold_prefill_amortization_tokens"] == 128
     assert ce_ep["min_net_savings_tokens"] == 3241
     assert ce_ep["amortized_net_savings_tokens"] < 3241
+    assert ce_ep["hydrated_text"] is None
+    assert ce_ep["prefetched_output"] == ""
+    assert ce_ep["preserved_failure_facts"] == facts
+    assert ce_ep["preserved_open_obligations"] == [*obligations, "todo:todo_fixture0001"]
+    assert ce_ep["source_ref"] == counterexample_cfg["source_ref"]
 
     assert ce_host_entry["epoch_prefetch"]["operator"] == "KeepRaw"
     assert ce_host_entry["epoch_prefetch"]["fallback_reason"] == "negative_net_savings"
@@ -2655,11 +2660,12 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert ce_ep["rendered_prompt_delta_bytes"] == ce_stdin_bytes - ce_ep["rendered_prompt_baseline_bytes"]
     assert ce_ep["rendered_prompt_delta_tokens"] == ce_stdin_tokens - ce_ep["rendered_prompt_baseline_tokens"]
 
-    ce_journal = json.loads(
-        turn_journal_path(
-            runtime, goal_id="loopx-turn-fixture", turn_key=ce_res["resume_turn_key"],
-        ).read_text(encoding="utf-8")
+    ce_journal_path = turn_journal_path(
+        runtime, goal_id="loopx-turn-fixture", turn_key=ce_res["resume_turn_key"],
     )
+    ce_journal = json.loads(ce_journal_path.read_text(encoding="utf-8"))
+    assert ce_journal["epoch_prefetch"]["hydrated_text"] is None
+    assert ce_journal["epoch_prefetch"]["prefetched_output"] == ""
     assert ce_journal["epoch_prefetch"]["rendered_prompt_delivered_bytes"] == ce_stdin_bytes
     assert ce_journal["epoch_prefetch"]["rendered_prompt_delivered_tokens"] == ce_stdin_tokens
     assert ce_journal["epoch_prefetch"]["rendered_prompt_delta_bytes"] == (
@@ -2669,6 +2675,13 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
         ce_stdin_tokens - ce_ep["rendered_prompt_baseline_tokens"]
     )
     assert ce_journal["epoch_prefetch"]["amortized_net_savings_tokens"] == ce_ep["amortized_net_savings_tokens"]
+
+    # Reproduce prior journals whose final KeepRaw verdict retained the Stage body.
+    legacy_epoch = ce_journal["epoch_prefetch"]
+    legacy_epoch["hydrated_text"] = "Rejected staged context in a historical receipt."
+    legacy_epoch["prefetched_output"] = "Rejected staged context."
+    legacy_journal = json.dumps(ce_journal).encode("utf-8")
+    ce_journal_path.write_bytes(legacy_journal)
 
     ce_lane_dir = runtime.parent
     c_replay, ce_replay = _invoke_cli(
@@ -2692,8 +2705,6 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
             json.dumps([sys.executable, str(ce_lane_dir / "raw_stdin_generic_host_runner.py")]),
             "--validation-command-json",
             json.dumps([sys.executable, str(ce_lane_dir / "validator.py")]),
-            "--epoch-prefetch-json",
-            json.dumps(counterexample_cfg),
             "--no-global-sync",
             "--execute",
         ],
@@ -2702,6 +2713,11 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert ce_replay["epoch_prefetch"]["replayed"] is True
     assert ce_replay["epoch_prefetch"]["executed"] is False
     assert ce_replay["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert ce_replay["epoch_prefetch"]["hydrated_text"] is None
+    assert ce_replay["epoch_prefetch"]["prefetched_output"] == ""
+    assert ce_replay["epoch_prefetch"]["preserved_failure_facts"] == facts
+    assert ce_replay["epoch_prefetch"]["preserved_open_obligations"] == ce_ep["preserved_open_obligations"]
+    assert ce_journal_path.read_bytes() == legacy_journal
     assert ce_replay["epoch_prefetch"]["rendered_prompt_delivered_bytes"] == ce_stdin_bytes
     assert ce_replay["epoch_prefetch"]["rendered_prompt_delivered_tokens"] == ce_stdin_tokens
     assert ce_replay["epoch_prefetch"]["rendered_prompt_delta_bytes"] == (
@@ -2760,6 +2776,27 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert codex_gate["epoch_prefetch"]["operator"] == "EpochReset"
     assert codex_gate["epoch_prefetch"]["amortized_net_savings_tokens"] >= 3241
 
+    # A staged measurement cannot authorize adoption after its source changes
+    # or disappears. Keep the admitted raw input and report zero savings.
+    cap_file.write_text("different source bytes", encoding="utf-8")
+    try:
+        for source_exists in (True, False):
+            if not source_exists:
+                cap_file.unlink()
+            unavailable = apply_turn_epoch_prefetch_to_request(
+                req_obj,
+                epoch_receipt_ce,
+                epoch_prefetch=counterexample_cfg,
+                host="codex-cli",
+            )
+            unavailable_epoch = unavailable["epoch_prefetch"]
+            assert unavailable_epoch["operator"] == "KeepRaw"
+            assert unavailable_epoch["fallback_reason"] == "token_estimation_unavailable"
+            assert unavailable_epoch["bytes_saved"] == unavailable_epoch["round_trips_saved"] == 0
+            assert "hydrated_text" not in unavailable_epoch
+    finally:
+        cap_file.write_text(cap_raw, encoding="utf-8")
+
     # 3. Positive generic-cli case clearing actual stdin JSON threshold commits EpochReset & matches stdin bytes/tokens.
     positive_cfg = {
         **counterexample_cfg,
@@ -2776,6 +2813,8 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert pos_ep["round_trips_saved"] == 1
     assert pos_ep["cold_prefill_amortization_tokens"] == 128
     assert pos_ep["amortized_net_savings_tokens"] >= 2800
+    assert pos_ep["hydrated_text"]
+    assert pos_ep["prefetched_output"]
 
     pos_stdin = pos_host_entry["raw_stdin"]
     pos_tok_pair = count_verifiable_tokens(pos_stdin, encoding_name="o200k_base")

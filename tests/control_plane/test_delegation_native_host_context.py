@@ -139,3 +139,70 @@ def test_missing_or_substituted_original_message_prevents_host(saved_handoff, ch
     assert not (Path(binding["workspace"]) / "host-invocations").exists()
     assert not list((worker.root / "goals" / worker.goal_id / "turns").glob("*.json"))
     assert demo.canonical_tasks(root) == tasks
+
+
+def test_delegated_turn_context_shares_effect_runtime_request_scope_and_unwind(
+    saved_handoff, monkeypatch,  # noqa: F811
+):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration.delegation_context import delegated_turn_context
+
+    _, worker, binding, _, operation = saved_handoff
+    row = _read(worker.path(operation))
+    locator = json.dumps({
+        "requester_agent_id": worker.agent_id,
+        "execution_config": str(worker.config),
+        "operation_id": operation,
+    })
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_req = effect_runtime.effect_runtime_request
+
+    def counting_req(method: str, params: dict, **kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        return original_req(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", counting_req)
+
+    result = delegated_turn_context(
+        locator,
+        registry_path=worker.registry,
+        runtime_root=worker.root,
+        goal_id=worker.goal_id,
+        agent_id=binding["agent_id"],
+        todo_id=binding["todo_id"],
+        turn_instance_id=worker._turn_instance_id(row),
+        workspace=Path(binding["workspace"]),
+    )
+    assert result["required_reads"][0]["source"] == "delegation_work"
+    assert result["contexts"][0]["content"]["request_id"] == row["identity"]["request_id"]
+    assert rpc_calls >= 3
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_req(*_args, **_kwargs):
+        raise RuntimeError("synthetic delegation context failure")
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", failing_req)
+    with pytest.raises(RuntimeError, match="synthetic delegation context failure"):
+        delegated_turn_context(
+            locator,
+            registry_path=worker.registry,
+            runtime_root=worker.root,
+            goal_id=worker.goal_id,
+            agent_id=binding["agent_id"],
+            todo_id=binding["todo_id"],
+            turn_instance_id=worker._turn_instance_id(row),
+            workspace=Path(binding["workspace"]),
+        )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

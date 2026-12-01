@@ -16,7 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from ..control_plane.effect_program import settlement_result_payload
-from ..control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..control_plane.host_adapter_settlement import (
     HostGuardState,
     classify_host_guard_snapshot,
@@ -413,6 +417,40 @@ def start_governed_external_capability(
     environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Preview or idempotently start one selected-Todo material operation."""
+    with effect_runtime_request_scope():
+        return _start_governed_external_capability_in_scope(
+            state_file=state_file,
+            run_dir=run_dir,
+            registry_path=registry_path,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            turn_instance_id=turn_instance_id,
+            capability_id=capability_id,
+            operation=operation,
+            provider_input=provider_input,
+            admission=admission,
+            execute=execute,
+            environment=environment,
+        )
+
+
+def _start_governed_external_capability_in_scope(
+    *,
+    state_file: str | Path,
+    run_dir: str | Path,
+    registry_path: str | Path,
+    goal_id: str,
+    agent_id: str,
+    todo_id: str,
+    turn_instance_id: str,
+    capability_id: str,
+    operation: str,
+    provider_input: Mapping[str, Any],
+    admission: Mapping[str, Any],
+    execute: bool = False,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
 
     transaction_plan = build_loopx_turn_transaction_plan(
         planned=True,
@@ -610,6 +648,24 @@ def reconcile_governed_external_capability(
     environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Poll and idempotently settle one asynchronous material invocation."""
+    with effect_runtime_request_scope():
+        return _reconcile_governed_external_capability_in_scope(
+            run_dir=run_dir,
+            invocation_id=invocation_id,
+            writeback=writeback,
+            spend=spend,
+            environment=environment,
+        )
+
+
+def _reconcile_governed_external_capability_in_scope(
+    *,
+    run_dir: str | Path,
+    invocation_id: str,
+    writeback: MaterialEffect,
+    spend: MaterialEffect,
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
 
     path = _journal_path(run_dir, invocation_id)
     with exclusive_file_lock(path, operation="reconcile_governed_external_capability"):

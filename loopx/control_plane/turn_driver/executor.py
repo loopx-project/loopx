@@ -85,6 +85,14 @@ from .recovery import (
     build_turn_recovery_audit,
     require_turn_recovery_continuation,
 )
+from .replan_successor import (
+    HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS as HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS,
+    bounded_public_text as _bounded_public_text,
+    has_nonempty_replan_successor,
+    parse_host_replan_successor,
+    validate_autonomous_replan_host_contract,
+    validation_retry_reinvokes_host,
+)
 from .post_settlement import PostSettlement, recover_post_settlement, run_post_settlement_callback
 from ..capability_hooks import capability_result_fields, project_turn_context
 from ..reward_memory import reward_memory_automation_enabled
@@ -158,6 +166,7 @@ HOST_RESULT_FIELDS = {
     "path_delta_mode",
     "agent_vision_json",
     "progress_observation_json",
+    "replan_successor_json",
     "summary",
     "reward_memory_reflection_json",
     *HOST_RESULT_EVIDENCE_LIMITS,
@@ -247,37 +256,6 @@ def _build_staged_dispatch_request(plan: Mapping[str, Any]) -> dict[str, Any]:
     return _complete_loopx_turn_host_request(request)
 
 
-def _bounded_public_text(
-    result: Mapping[str, Any],
-    field: str,
-    *,
-    limit: int,
-    required: bool,
-    errors: list[str],
-) -> str | None:
-    value = result.get(field)
-    # Missing/null legacy optional text remains absent. Other JSON types must
-    # not acquire instruction meaning through Python string coercion.
-    if value is not None and not isinstance(value, str):
-        errors.append(f"{field} must be a string")
-        return None
-    text = (value or "").strip()
-    if required and not text:
-        errors.append(f"{field} is required")
-        return None
-    if not text:
-        return None
-    if len(text) > limit:
-        errors.append(f"{field} exceeds {limit} characters")
-        return None
-    try:
-        validate_public_safe_text(f"host_result.{field}", text)
-    except ValueError as exc:
-        errors.append(str(exc))
-        return None
-    return text
-
-
 def _bounded_public_evidence(
     result: Mapping[str, Any],
     field: str,
@@ -330,6 +308,7 @@ def _normalize_host_path_delta(
     unchanged_reason: str,
     errors: list[str],
     from_journal: bool = False,
+    allow_stop_outcome: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
     raw_path_delta_mode = result.get("path_delta_mode")
     path_delta_mode = ""
@@ -408,8 +387,13 @@ def _normalize_host_path_delta(
             errors.append(
                 "material_replan agent_vision_json requires goal_path_delta_v0"
             )
-        elif agent_vision["path_delta"].get("outcome") != "replan":
-            errors.append("material_replan goal_path_delta_v0 outcome must be replan")
+        elif agent_vision["path_delta"].get("outcome") != (
+            "stop" if allow_stop_outcome else "replan"
+        ):
+            errors.append(
+                "material_replan goal_path_delta_v0 outcome must be "
+                + ("stop" if allow_stop_outcome else "replan")
+            )
         if unchanged_reason:
             errors.append("material_replan cannot also declare vision_unchanged_reason")
     elif path_delta_mode == "unchanged":
@@ -452,7 +436,7 @@ def validate_loopx_turn_host_result(
         }
     allowed_fields = HOST_RESULT_FIELDS | subagent.subagent_host_result_fields(plan) | set(optional_fields)
     if from_journal:
-        allowed_fields = allowed_fields | {"agent_vision", "progress_observation"}
+        allowed_fields = allowed_fields | {"agent_vision", "progress_observation", "replan_successor"}
     unknown = sorted(set(result) - allowed_fields)
     if unknown:
         errors.append("unsupported host result fields: " + ", ".join(unknown))
@@ -566,12 +550,16 @@ def validate_loopx_turn_host_result(
                 normalized[field] = evidence
 
         unchanged_reason = str(normalized.get("vision_unchanged_reason") or "")
+        replan_successor = parse_host_replan_successor(
+            result, from_journal=from_journal, errors=errors,
+        )
         path_delta_mode, agent_vision = _normalize_host_path_delta(
             plan,
             result,
             unchanged_reason=unchanged_reason,
             errors=errors,
             from_journal=from_journal,
+            allow_stop_outcome=(replan_successor or {}).get("mode") == "settle_no_followup",
         )
         if (
             path_delta_mode == "material_replan"
@@ -580,21 +568,31 @@ def validate_loopx_turn_host_result(
             errors.append(
                 "material_replan path_delta_mode requires result_kind replan_required"
             )
-
+        validate_autonomous_replan_host_contract(
+            plan,
+            kind=kind,
+            replan_successor=replan_successor,
+            agent_vision=agent_vision,
+            from_journal=from_journal,
+            errors=errors,
+        )
         normalized["path_delta_mode"] = path_delta_mode
         if agent_vision is not None:
             normalized["agent_vision"] = agent_vision
+        if replan_successor is not None:
+            normalized["replan_successor"] = replan_successor
     elif (
         str(result.get("path_delta_mode") or "").strip()
         or str(result.get("agent_vision_json") or "").strip()
         or (from_journal and "agent_vision" in result)
         or ("progress_observation_json" in result and result["progress_observation_json"] != "")
         or (from_journal and "progress_observation" in result)
+        or has_nonempty_replan_successor(result, from_journal=from_journal)
         or any(field in result for field in HOST_RESULT_EVIDENCE_LIMITS)
     ):
         errors.append(
             "non-material host results cannot declare path_delta_mode or "
-            "agent_vision_json, progress observation, or work/validation evidence"
+            "agent_vision_json, progress observation, replan_successor, or work/validation evidence"
         )
     if subagent.subagent_execution_topology(plan) is not None:
         subagent.observe_subagent_host_result(plan, result, normalized, errors)
@@ -1576,7 +1574,7 @@ def _host_attempt_requirements(
         journal.get("status") == "failed"
         and isinstance(receipt, Mapping)
         and receipt.get("failed_phase") == "validation"
-        and journal.get("validation_stage") != "task_postcondition"
+        and validation_retry_reinvokes_host(journal)
     )
     needs_host = retry_validation or "typed_result" not in list(journal.get("completed_phases") or [])
     recorded = journal.get("plan")

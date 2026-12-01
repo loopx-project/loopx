@@ -372,6 +372,7 @@ def turn_command(
           if execution.timeout_seconds is not None else []),
         "--validation-command-json",
         json.dumps(execution.validation_command),
+        *(["--validation-command-scope", "selected_todo"] if execution.validation_command else []),
         "--available-capability",
         "shell",
         "--available-capability",

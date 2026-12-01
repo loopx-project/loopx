@@ -46,10 +46,6 @@ from .manager_input import manager_input_matches
 ANTIGRAVITY_IDLE_TIMEOUT_SEC = 300.0
 ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD = 200
 ANTIGRAVITY_MAX_CASCADE_STEPS = 500
-ANTIGRAVITY_ROLLOVER_MAX_MESSAGES = 24
-ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS = 4_000
-ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS = 48_000
-
 _SETTLED_STEP_STATUSES = {
     "CORTEX_STEP_STATUS_DONE",
     "CORTEX_STEP_STATUS_ERROR",
@@ -100,24 +96,6 @@ def _max_cascade_steps(env: Mapping[str, str] | None = None) -> int:
     except ValueError:
         return ANTIGRAVITY_MAX_CASCADE_STEPS
     return parsed if parsed >= 0 else ANTIGRAVITY_MAX_CASCADE_STEPS
-
-
-def _rollover_history(messages: Sequence[JsonMap]) -> list[dict[str, str]]:
-    """Keep bounded recent visible messages when rolling over an overfull cascade."""
-    kept: list[dict[str, str]] = []
-    used = 0
-    for item in reversed(list(messages)[-ANTIGRAVITY_ROLLOVER_MAX_MESSAGES:]):
-        content = str(item.get("content") or "")
-        if len(content) > ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS:
-            content = content[: ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS - 3].rstrip() + "..."
-        if kept and used + len(content) > ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS:
-            break
-        if len(content) > ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS:
-            content = content[: ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS - 3].rstrip() + "..."
-        kept.append({"role": str(item.get("role") or "user"), "content": content})
-        used += len(content)
-    kept.reverse()
-    return kept
 
 
 def _start_cascade(

@@ -10,7 +10,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..effect_program import SettlementIdentity
-from ..effect_runtime import effect_runtime_projection_result, source_number_tokens
+from ..effect_runtime import (
+    effect_runtime_projection_result,
+    effect_runtime_request_scope,
+    source_number_tokens,
+)
 from .driver import _historical_route_text
 from .transaction import LoopXTurnResultKind
 from .turn_contract_generated import LoopDisposition as LoopDisposition
@@ -210,12 +214,13 @@ def decide_loop_disposition(
     bounded_turn_budget: BoundedTurnBudget | None = None,
 ) -> dict[str, Any]:
     """Transport complete facts; the TS owner preserves ordered early returns."""
-    budget = bounded_turn_budget.to_mapping() if bounded_turn_budget is not None else None
-    if budget is not None:
-        budget = {**budget, "max_turns": str(budget["max_turns"]),
-                  "completed_turns": str(budget["completed_turns"])}
-    return _controller_result(
-        "disposition", receipt=turn_receipt.to_mapping() if turn_receipt else None,
-        decision=quota_decision, predecessor_turn_key=predecessor_turn_key,
-        budget=budget,
-    )
+    with effect_runtime_request_scope():
+        budget = bounded_turn_budget.to_mapping() if bounded_turn_budget is not None else None
+        if budget is not None:
+            budget = {**budget, "max_turns": str(budget["max_turns"]),
+                      "completed_turns": str(budget["completed_turns"])}
+        return _controller_result(
+            "disposition", receipt=turn_receipt.to_mapping() if turn_receipt else None,
+            decision=quota_decision, predecessor_turn_key=predecessor_turn_key,
+            budget=budget,
+        )

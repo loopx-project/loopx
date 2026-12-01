@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.runtime.status_projection_cache import (
     resolve_status_projection_cache_runtime_root,
 )
@@ -63,6 +64,9 @@ def handle_turn_managed_step(
     if args.turn_command != "managed-step":
         return None
     try:
+        registry_path, runtime_root_arg = resolve_goal_command_source(
+            registry_path, runtime_root_arg, args.goal_id,
+        )
         runtime_root = resolve_status_projection_cache_runtime_root(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,

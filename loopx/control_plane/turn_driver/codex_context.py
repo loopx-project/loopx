@@ -387,7 +387,9 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
     Known invalidation/IO failures cannot leave a usable stale baseline.
     """
     from ..quota.turn_envelope import update_native_context_lifecycle
-    from ..effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
+    from ..effect_runtime import (
+        EffectRuntimeRemoteError, EffectRuntimeStartupError, effect_runtime_request_scope,
+    )
     from .codex_context_history import (
         checkpoint_native_read, checkpoint_native_selection, native_resume_sections, native_resume_verified,
         observe_completed_native_reread, observe_native_read,
@@ -409,65 +411,66 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
     state: dict[str, Any] = {}
     recovery = None
     semantic_unit_output: dict[str, Any] | None = None
-    try:
-        with _locked(directory) as root:
-            try:
-                state = _state(root)
-                read_state = state
-                same_session = state.get("session_id") == session
-                same = same_session and state.get("cwd") == event.get("cwd")
-                if same:
-                    recovery = state.get("recovery")
-                    if name == "PostToolUse":
-                        pages = _verified_context_pages(state, pages)
-                        read_state = observe_native_read(state, event,
-                            [page for page in pages if "read_sections" not in page])
-                elif same_session and name == "PostToolUse":
-                    # Tool workdirs are not host lifecycle transitions. Keep
-                    # only byte-verified selections from the current capture.
-                    pages = _verified_context_pages(state, pages, selected_only=True)
-                    if not pages or not isinstance(event.get("cwd"), str) or not event["cwd"]:
-                        return {}
-                resume_verified = name == "SessionStart" and native_resume_verified(state, event)
-                updated = update_native_context_lifecycle(read_state, event,
-                    new_epoch=uuid.uuid4().hex, pages=pages, pages_verified=True,
-                    resume_verified=resume_verified,
-                    resume_sections=native_resume_sections(state, event) if name == "SessionStart" and not resume_verified else None)
-                if name == "PostToolUse" and same:
-                    full_pages = [page for page in pages if "read_sections" not in page]
-                    checkpoint_native_read(read_state, updated, event, full_pages)
-                    observe_completed_native_reread(read_state, updated, event, full_pages)
-                    checkpoint_native_selection(state, updated, event, raw_pages, pages)
-                    _mark_ready_read_observed(updated, pages)
-                if updated != state:
-                    _save(root, updated)
-                before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
-                semantic_unit_output = run_locked_semantic_unit_hook(
-                    hook_name=name, session=session,
-                    state=state, updated=updated, event=event,
-                )
-                if (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds")) != before_semantic_state:
-                    _save(root, updated)
-                saved = updated.get("recovery")
-                current_file_epoch = (isinstance(saved, dict)
-                    and saved.get("continuity_basis") == "captured_file"
-                    and isinstance(saved.get("target"), dict)
-                    and saved["target"].get("context_epoch") == updated.get("context_epoch"))
-                recovery_needed = same and not updated.get("candidate") and not current_file_epoch
-            except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
-                # A transient read/reduction failure can miss invalidation just
-                # as a failed write can. While holding the same lock, retire
-                # this journal before IO recovery can revive its old candidate.
-                # Immutable full captures and explicit references stay intact.
-                _discard_recovery(root)
-                raise
-    except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
-        recovery_needed = True
-    return _resolve_codex_context_hook_output(
-        directory=directory, name=name, state=state, event=event,
-        recovery=recovery, recovery_needed=recovery_needed,
-        semantic_unit_output=semantic_unit_output,
-    )
+    with effect_runtime_request_scope():
+        try:
+            with _locked(directory) as root:
+                try:
+                    state = _state(root)
+                    read_state = state
+                    same_session = state.get("session_id") == session
+                    same = same_session and state.get("cwd") == event.get("cwd")
+                    if same:
+                        recovery = state.get("recovery")
+                        if name == "PostToolUse":
+                            pages = _verified_context_pages(state, pages)
+                            read_state = observe_native_read(state, event,
+                                [page for page in pages if "read_sections" not in page])
+                    elif same_session and name == "PostToolUse":
+                        # Tool workdirs are not host lifecycle transitions. Keep
+                        # only byte-verified selections from the current capture.
+                        pages = _verified_context_pages(state, pages, selected_only=True)
+                        if not pages or not isinstance(event.get("cwd"), str) or not event["cwd"]:
+                            return {}
+                    resume_verified = name == "SessionStart" and native_resume_verified(state, event)
+                    updated = update_native_context_lifecycle(read_state, event,
+                        new_epoch=uuid.uuid4().hex, pages=pages, pages_verified=True,
+                        resume_verified=resume_verified,
+                        resume_sections=native_resume_sections(state, event) if name == "SessionStart" and not resume_verified else None)
+                    if name == "PostToolUse" and same:
+                        full_pages = [page for page in pages if "read_sections" not in page]
+                        checkpoint_native_read(read_state, updated, event, full_pages)
+                        observe_completed_native_reread(read_state, updated, event, full_pages)
+                        checkpoint_native_selection(state, updated, event, raw_pages, pages)
+                        _mark_ready_read_observed(updated, pages)
+                    if updated != state:
+                        _save(root, updated)
+                    before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
+                    semantic_unit_output = run_locked_semantic_unit_hook(
+                        hook_name=name, session=session,
+                        state=state, updated=updated, event=event,
+                    )
+                    if (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds")) != before_semantic_state:
+                        _save(root, updated)
+                    saved = updated.get("recovery")
+                    current_file_epoch = (isinstance(saved, dict)
+                        and saved.get("continuity_basis") == "captured_file"
+                        and isinstance(saved.get("target"), dict)
+                        and saved["target"].get("context_epoch") == updated.get("context_epoch"))
+                    recovery_needed = same and not updated.get("candidate") and not current_file_epoch
+                except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+                    # A transient read/reduction failure can miss invalidation just
+                    # as a failed write can. While holding the same lock, retire
+                    # this journal before IO recovery can revive its old candidate.
+                    # Immutable full captures and explicit references stay intact.
+                    _discard_recovery(root)
+                    raise
+        except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+            recovery_needed = True
+        return _resolve_codex_context_hook_output(
+            directory=directory, name=name, state=state, event=event,
+            recovery=recovery, recovery_needed=recovery_needed,
+            semantic_unit_output=semantic_unit_output,
+        )
 
 
 def _mark_ready_read_observed(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:

@@ -409,6 +409,16 @@ def execute_steward_turn(
         try:
             typed_adapter = cast(_TurnAdapterProtocol, adapter)
             sink_fn = cast(Callable[[str, dict[str, object]], None] | None, event_sink)
+            # Calendar responses are available to Chat after the original result is verified.
+            invocation_sink = (
+                (
+                    lambda kind, payload: sink_fn(kind, payload)
+                    if kind not in {"answer.delta", "answer.final", "turn.native_result"}
+                    else None
+                )
+                if (governance_work or request.get("work_kind") == "scheduled_task") and sink_fn is not None
+                else sink_fn
+            )
             if managed_turn and not governance_work:
                 from ...control_plane.effect_runtime import effect_runtime_result
 
@@ -425,17 +435,8 @@ def execute_steward_turn(
                         },
                     )
                 )
-                response = as_mapping(typed_adapter.start_native_task_turn(prompt, sink_fn, policy))
+                response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy))
             else:
-                invocation_sink = (
-                    (
-                        lambda kind, payload: sink_fn(kind, payload)
-                        if kind not in {"answer.delta", "answer.final", "turn.native_result"}
-                        else None
-                    )
-                    if (governance_work and sink_fn is not None)
-                    else sink_fn
-                )
                 if (report_work or steward_advancement or governance_work) and isinstance(adapter, AntigravityAdapter):
                     response = as_mapping(
                         adapter.start_turn(

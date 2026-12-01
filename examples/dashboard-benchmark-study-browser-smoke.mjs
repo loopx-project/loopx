@@ -188,10 +188,10 @@ async function main() {
     await desktop.getByRole("button", { name: "Arms", exact: true }).click();
     await desktop.getByText("2/2 countable", { exact: true }).first().waitFor();
     await desktop.getByText("goal-v1 (2)", { exact: true }).waitFor();
-    await desktop.getByText("contract_miss (1)", { exact: true }).waitFor();
+    await desktop.getByText("contract_miss (1), none (1)", { exact: true }).waitFor();
     await desktop.getByRole("button", { name: "Cases", exact: true }).click();
     await desktop.getByRole("columnheader", { name: "Largest eligible delta", exact: true }).waitFor();
-    await desktop.getByText("goal_hint: +2", { exact: true }).waitFor();
+    await desktop.getByText("goal_hint: +20 pp", { exact: true }).waitFor();
     await desktop.getByText("preservation: 20/20 tests", { exact: true }).first().waitFor();
     await desktop.getByText("reward: 0", { exact: true }).first().waitFor();
     await desktop.getByRole("button", { name: /Countable/ }).first().click();

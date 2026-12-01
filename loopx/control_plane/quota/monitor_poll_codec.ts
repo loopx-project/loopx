@@ -684,20 +684,19 @@ export function requestDigest(request: MonitorRequest): string {
   }));
 }
 
-export function blockedFrontierIdentity(decision: MonitorDecision): string | null {
-  const wait = exactBlockedWait(decision);
-  if (!wait) return null;
+export function blockedFrontierIdentity(agentId: unknown, todoId: unknown, resumeWhen: unknown): string {
   return sha256Hex(pythonJson({
-    agent_id: typeof wait.agent_id === "string" ? wait.agent_id.trim() : "",
+    agent_id: typeof agentId === "string" ? agentId.trim() : "",
     reason_code: "exact_blocked_successor",
-    selected_todo_id: normalizedTodoId(wait.selected_todo_id, "decision.vision_wait_state.selected_todo_id"),
-    resume_when: String(wait.resume_when ?? "").trim(),
+    selected_todo_id: normalizedTodoId(todoId, "decision.vision_wait_state.selected_todo_id"),
+    resume_when: String(resumeWhen ?? "").trim(),
   })).slice(0, 16);
 }
 
 export function monitorTarget(decision: MonitorDecision, monitorMode: string): JsonObject {
   const actionSummary = collapsedSummary(decision.recommended_action ?? decision.reason ?? "");
-  const frontierIdentity = blockedFrontierIdentity(decision);
+  const wait = exactBlockedWait(decision);
+  const frontierIdentity = wait ? blockedFrontierIdentity(wait.agent_id, wait.selected_todo_id, wait.resume_when) : null;
   const parts: JsonObject = {
     goal_id: decision.goal_id,
     agent_id: decision.agent_id ?? "",
