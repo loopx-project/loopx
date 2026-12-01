@@ -377,7 +377,7 @@ def test_native_history_is_complete_exact_data_once_on_a_new_thread(
 def test_manager_context_migration_keeps_all_stored_visible_history(
     tmp_path, monkeypatch, language_server, profile,
 ):
-    from loopx import chat_manager_context
+    from loopx.chat import manager_context as chat_manager_context
     from loopx.chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CONTEXT_VERSION
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
@@ -668,7 +668,7 @@ def test_manager_readback_does_not_confuse_quoted_frames_with_transport(change):
 def test_manager_runtime_sends_user_first_and_complete_context_over_http(
     tmp_path, monkeypatch, language_server, profile, long_request, delivery_history,
 ):
-    from loopx import chat_manager_context
+    from loopx.chat import manager_context as chat_manager_context
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     from loopx.chat_manager import MANAGER_AGENT_GOAL_ID

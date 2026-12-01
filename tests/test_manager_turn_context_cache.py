@@ -10,7 +10,7 @@ import sqlite3
 
 import pytest
 
-import loopx.chat_manager_context as manager_ctx
+import loopx.chat.manager_context as manager_ctx
 from loopx.capabilities.manager_context import POLICY_SCHEMA, _root, _write
 from loopx.capabilities.manager_context.turn_context_cache import (
     DEFAULT_MAX_AGE_SECONDS,
