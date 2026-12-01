@@ -317,6 +317,7 @@ def update_goal_todo(
     project: Path | None = None,
     state_file: Path | None = None,
     dry_run: bool = False,
+    require_active_goal: bool = False,
 ) -> dict[str, Any]:
     if priority is not None and clear_priority:
         raise ValueError("provide either priority or clear_priority, not both")
@@ -452,6 +453,7 @@ def update_goal_todo(
             task_lease_expected_version=task_lease_expected_version,
             monitor_observation=monitor_metadata if isinstance(monitor_metadata, todo_monitor_metadata.MonitorPollObservation) else None,
             completion_validation_revision=validation_revision_declaration,
+            require_active_goal=require_active_goal,
             planning_intent={**planning_intent, **(
                 {"monitor_metadata": monitor_intent["metadata"]} if monitor_intent["metadata"] else {}
             )},

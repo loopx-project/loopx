@@ -70,19 +70,37 @@ def _prepare_dsh_session(
     plan = request.get("session") or {}
     action = plan.get("action")
     context = plan.get("context_policy") or {}
-    if ("work_contract" not in request or not identity.get("todo_id")
-            or context.get("mode") != "resume" or action not in {"start_new", "resume"}):
+    session_scope = str(context.get("binding_scope") or "todo")
+    if (
+        "work_contract" not in request
+        or context.get("mode") != "resume"
+        or action not in {"start_new", "resume"}
+        or session_scope not in {"todo", "agent"}
+        or (session_scope == "todo" and not identity.get("todo_id"))
+        or (
+            session_scope == "agent"
+            and (
+                not identity.get("goal_id")
+                or not identity.get("agent_id")
+                or bool(identity.get("todo_id"))
+            )
+        )
+    ):
         return None
 
     profile_digest = _dsh_session_profile(arguments)
     if action == "start_new" and profile_digest is None:
         return None
-    lineage = _lineage(request, checked_lineage={key: identity[key] for key in ("goal_id", "agent_id", "todo_id")})
+    lineage = _lineage(
+        request,
+        session_scope=session_scope,
+        checked_lineage={key: str(identity.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")},
+    )
     native_id = arguments["session_id"]
     if action == "resume":
         original = select_codex_cli_session(
-            runtime_root, lineage=lineage, host="dsh", goal_admission=goal_admission,
-            ordinary_dsh=True,
+            runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
+            goal_admission=goal_admission, ordinary_dsh=True,
         )
         if original is None:
             if profile_digest is None:
@@ -93,16 +111,16 @@ def _prepare_dsh_session(
             raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
         return DshSession(resume_existing=True)
 
-    binding_path = _session_path(runtime_root, lineage, ordinary_dsh=True)
+    binding_path = _session_path(runtime_root, lineage, session_scope=session_scope, ordinary_dsh=True)
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
     def store_created() -> None:
         def store() -> None:
             _store_codex_cli_session(
-                runtime_root, lineage=lineage, host="dsh", session_id=native_id,
-                goal_ref=request.get("goal_ref"), session_profile_digest=profile_digest,
-                ordinary_dsh=True, require_absent=True,
+                runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
+                session_id=native_id, goal_ref=request.get("goal_ref"),
+                session_profile_digest=profile_digest, ordinary_dsh=True, require_absent=True,
             )
 
         if goal_admission is None:
