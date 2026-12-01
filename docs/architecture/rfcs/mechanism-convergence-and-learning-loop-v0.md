@@ -353,7 +353,8 @@ no compaction requests, so the ordinary and all-request counter bases coincide.
 The counts retain the from-start Turn that did not commit and both arms that
 failed the held-out task. Planning used more recorded requests in each
 comparison. Billing and study effort remain open.
-[Request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
+[Per-session reconciliation receipt](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001) and
+[request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
 
 **Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
 the same synthetic task and accepted incumbent on isolated SQLite. Each Host

@@ -311,7 +311,8 @@ Codex CLI 0.172.0、中等推理强度的 GPT-5.6-Sol，每个任务各一次 Ho
 | 四对选择性规划 | 8/8 | 27 | 30 |
 
 请求数计入从头对照中未结算的 Turn，也计入留出任务失败的两组。各组对照中，规划组记录的请求数均更多。
-计费和试验人力仍未测量。[逐请求对账契约](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage)。
+计费和试验人力仍未测量。[逐会话对账回执](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001)和
+[逐请求对账契约](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage)。
 
 **预算与反证（2026-11-30）。** 两次原生 Codex Turn 使用同一合成任务和已验收产物作为起点，
 各用隔离 SQLite，Host 时限均为 180 秒。用例只调整剩余评估额度。剩余 3 个额度时，Host 保留原产物，
