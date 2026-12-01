@@ -16,6 +16,7 @@ import selectors
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 from typing import Any, cast
 
@@ -49,6 +50,20 @@ _MAX_VERIFIED_SOURCE_BYTES = 10 * 1024 * 1024
 DEFAULT_TOKENIZER_ENCODING = "o200k_base"
 
 
+def _resolve_bundled_tiktoken_cache_dir() -> Path | None:
+    """Return a bundled tiktoken cache directory under `sys.prefix`, if present."""
+    for candidate in (
+        Path(sys.prefix) / "tiktoken-cache",
+        Path(sys.prefix) / "share" / "tiktoken-cache",
+    ):
+        try:
+            if candidate.is_dir() and any(candidate.iterdir()):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def count_verifiable_tokens(
     text: str,
     *,
@@ -66,6 +81,10 @@ def count_verifiable_tokens(
         return count, {"name": "configured_tokenizer", "encoding": encoding_name}
     try:
         from importlib.metadata import version
+        if not os.environ.get("TIKTOKEN_CACHE_DIR") and not os.environ.get("DATA_GYM_CACHE_DIR"):
+            bundled_cache = _resolve_bundled_tiktoken_cache_dir()
+            if bundled_cache is not None:
+                os.environ["TIKTOKEN_CACHE_DIR"] = str(bundled_cache)
         import tiktoken
 
         encoding = tiktoken.get_encoding(encoding_name)

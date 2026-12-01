@@ -273,6 +273,9 @@ def extract_turn_authority(
             if key not in {"replan_action_packet", "replan_read_argv", "core_goal", "planning_horizon", "acceptance_index"}}
         authority["action_signature"] = signature
     authority.update(host_context_projection(request))
+    retry_remediation = request.get("retry_remediation")
+    if isinstance(retry_remediation, str) and retry_remediation.strip():
+        authority["retry_remediation"] = retry_remediation.strip()
     return authority
 
 
@@ -461,6 +464,12 @@ def render_prompt(
             "Turn executor. The profile grants no new permissions.\n"
             if authority.get("execution_profile") else ""
         )
+        retry_instruction = (
+            str(authority["retry_remediation"]).strip() + "\n"
+            if isinstance(authority.get("retry_remediation"), str)
+            and str(authority["retry_remediation"]).strip()
+            else ""
+        )
         input_prompt = (
             "You are executing one bounded LoopX-governed work segment.\n"
             "The JSON below is the complete host authority for this Turn. Execute "
@@ -481,6 +490,7 @@ def render_prompt(
             f"{replan_instruction}"
             f"{acceptance_instruction}"
             f"{work_instruction}"
+            f"{retry_instruction}"
             f"Turn authority JSON:\n{authority_json}\n\n"
         )
     return (
