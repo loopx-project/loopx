@@ -78,7 +78,7 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
             finding_path = project / f"{turn}-explore.json"
             finding_path.write_text(json.dumps(findings))
             attachments = ["--explore-result-json", str(finding_path)]
-        cli("refresh-state", *identity, "--todo-id", task, "--turn-instance-id", turn,
+        result = cli("refresh-state", *identity, "--todo-id", task, "--turn-instance-id", turn,
             "--classification", "fixture_peak_measurement", "--delivery-batch-scale", "implementation",
             "--delivery-outcome", "outcome_progress",
             "--delivery-boundary", "in_flight_continuation",
@@ -88,6 +88,7 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
             "--no-global-sync", "--suppress-external-sinks", *attachments)
         if settle:
             spend(turn, task)
+        return result
 
     def review(turn, *, scope=todo, continues=False):
         guard(turn)
@@ -194,12 +195,30 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
         result_class = "blocked"
         resolution = "The incumbent peak source is unavailable. Test an independent measurement mechanism."
     else:
-        work(tail_turn, todo, [22, 32], meta_decision=previous, expect_gap=True, settle=False)
+        tail_run = work(tail_turn, todo, [22, 32], meta_decision=previous, expect_gap=True, settle=False)
         uncommitted_events = rollout.read_bytes()
         assert all(row["result_class"] != "unchanged" for row in task_record()["subsequent_evidence"])
         spend(tail_turn, todo)
         result_class = "unchanged"
         resolution = "The tail exceeded the limit at 32 seconds. Compare a different mechanism next."
+        if explore_measurements:
+            # The original attachment was delivered before settlement. Later
+            # standalone findings may share its labels without sharing its proof.
+            source = json.loads((project / f"{tail_turn}-explore.json").read_text())
+            source["node_id"] = tail_run["explore_result_delivery"]["node_id"]
+            del source["question"], source["applicability"]
+            debits = fixture._spend_run_count(runtime)
+            for index, claimed_turn in enumerate([tail_turn, *[f"unsettled-{i}" for i in range(6)]]):
+                ref = f"measurement:late-{index}"
+                late = {**source, "observation": f"Late standalone measurement {index}", "evidence_refs": [ref],
+                    "measurements": [{**row, "evidence_ref": ref,
+                        "value": 12 if row["candidate_ref"] == "candidate:proposed" else row["value"]}
+                        for row in source["measurements"]]}
+                path = project / "late-explore.json"
+                path.write_text(json.dumps(late))
+                cli("explore", "finding", *identity, "--todo-id", todo, "--turn-instance-id", claimed_turn,
+                    "--result-json", str(path))
+            assert fixture._spend_run_count(runtime) == debits
 
     context, stride = review("review-peak-result", continues=True)
     [basis] = context["todo_meta_goals"]
@@ -207,11 +226,11 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     assert len(basis["evidence"]) == (1 if compact else 2)
     tail = next(row for row in basis["evidence"] if row["result_class"] == result_class)
     if explore_measurements:
-        [finding] = tail["measurement_findings"]
-        assert [(m["candidate_ref"], m["value"], m["comparison_scope"], m["evidence_ref"])
-            for m in finding["measurements"]] == [
-            ("candidate:incumbent", 22, "workload:peak", "measurement:peak-tail"),
-            ("candidate:proposed", 32, "workload:peak", "measurement:peak-tail"),
+        [comparison] = tail["measurement_preview"]["comparisons"]
+        assert comparison["comparison_scope"] == "workload:peak"
+        assert comparison["observations"] == [
+            {"candidate_ref": "candidate:incumbent", "value": 22, "evidence_ref": "measurement:peak-tail"},
+            {"candidate_ref": "candidate:proposed", "value": 32, "evidence_ref": "measurement:peak-tail"},
         ]
         captured = guard("review-peak-result", todo)
         capture = tmp_path / "bound-review.json"
@@ -221,8 +240,9 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
         assert staged["todo_meta_goals"] == [basis]
         first = cli("quota", "context-read", "--capture-file", str(capture), "--capture-sha256", capture_hash,
             "--initial-read", "--page-bytes", "6200", "--max-page-output-bytes", "12000")
-        assert '"measurement_findings"' in first["content"]
+        assert '"measurement_preview"' in first["content"]
         assert '"resolution_criterion"' in first["content"]
+        assert "measurement:peak-tail" in first["content"] and "measurement:late-" not in first["content"]
     stride.update(action="switch", meta_goal={"todo_id": todo, "previous_decision_ref": previous,
         "resolution": resolution})
     next_scope = "Test the streaming mechanism on the same peak workload."

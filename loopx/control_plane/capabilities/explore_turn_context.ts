@@ -2,7 +2,7 @@
 import {createHash} from "node:crypto";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
-import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString, requireStringArray} from "../runtime_decode.ts";
+import {requireInteger, requireJsonObject, requireNonEmptyString, requireStringArray} from "../runtime_decode.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {PLANNING_TODO_ID} from "../work_items/planning_relations.ts";
 
@@ -87,22 +87,6 @@ function prioritizeLinkedResults(results: JsonObject[], refs: Set<string>, fallb
   return [...counterexamples, ...linked.filter(row => !reserved.has(row)),
     ...fallbackResults.filter(row => !refs.has(String(row.node_id ?? "")))];
 }
-
-/** Evidence for one selected replan Todo, independent of Yardstick enrollment. */
-function replanMeasurementFindings(findings: JsonObject[], goal: string, agent: string, todo: string): JsonObject[] {
-  const results: JsonObject[] = [];
-  for (const finding of findings) {
-    const binding = jsonObject(finding.work_binding);
-    if (finding.status !== "confirmed" || binding?.goal_id !== goal || binding.agent_id !== agent
-      || binding.todo_id !== todo || !Array.isArray(finding.measurements)) continue;
-    const measurements = finding.measurements.filter(value => typeof jsonObject(value)?.value === "number");
-    if (!measurements.length) continue;
-    results.push({finding_id: finding.finding_id, node_id: finding.node_id, work_binding: binding, measurements});
-    if (results.length === 6) break;
-  }
-  return results;
-}
-
 export function projectExploreTurnContext(params: JsonObject, yardstick?: YardstickProjection): JsonObject {
   const goal = requireNonEmptyString(params.goal_id, "goal_id");
   const agent = requireNonEmptyString(params.agent_id, "agent_id");
@@ -302,15 +286,12 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
       command("turn-context", "--agent-id", agent, "--todo-id", String(todo.todo_id), "--result-limit", "20"));
     return facts ? [facts] : [];
   }) : [];
-  const replanMeasurements = graph && typeof params.replan_measurement_todo_id === "string"
-    ? replanMeasurementFindings(findings, goal, agent, params.replan_measurement_todo_id) : [];
   return {
     ok: true, goal_id: goal, agent_id: agent, graph_enabled: graph, harness_enabled: harness,
     ...(todoId === null ? {} : {todo_id: todoId}),
     ...(reviewPages ? {review_pages: reviewPages} : {}),
     graph: graph ? {
       counts: projection.counts ?? {},
-      ...(replanMeasurements.length ? {replan_measurement_findings: replanMeasurements} : {}),
       ...(evaluation ? {
         work_yardstick_capture: {optional: true, field: "work_yardstick_decision", schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
           guidance: "Before a proxy would discard a viable candidate or redirect work, check agreement with the accepted outcome in this scope. When agreement is unknown or the signals disagree, use one bounded accepted-outcome comparison if available within the existing constraints. At a meaningful target, yardstick or method change, optionally record that decision and its counterevidence in the same Todo's Explore result. Cite its prior_finding_id (null initially); omit the attachment when the decision is unchanged. Read the task-scoped Explore context for the template and omitted decisions." + (todoId === null ? "" : " " + exploreInTurnFeedbackGuidance()),

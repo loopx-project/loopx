@@ -867,9 +867,9 @@ function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] |
   return entries.map(value => {
     const entry = jsonObject(value);
     if (!entry || entry === bound || !Array.isArray(entry.evidence)
-      || !entry.evidence.some(row => Object.hasOwn(object(row), "measurement_findings"))) return value;
+      || !entry.evidence.some(row => Object.hasOwn(object(row), "measurement_preview"))) return value;
     return {...entry, evidence: entry.evidence.map(value => {
-      const {measurement_findings: _measurements, ...evidence} = object(value);
+      const {measurement_preview: _measurements, ...evidence} = object(value);
       return evidence;
     })};
   });

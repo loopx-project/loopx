@@ -1110,7 +1110,7 @@ export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
   const index = entries.findIndex(value => {
     const entry = jsonObject(value), goal = jsonObject(entry?.meta_goal);
     return goal?.todo_id === scope.todo && goal.resolution === undefined
-      && Array.isArray(entry?.evidence) && entry.evidence.some(row => Array.isArray(jsonObject(row)?.measurement_findings));
+      && Array.isArray(entry?.evidence) && entry.evidence.some(row => jsonObject(jsonObject(row)?.measurement_preview));
   });
   return index < 0 ? undefined : {entry: entries[index], path: [...REPLAN_CONTEXT_PATH, "todo_meta_goals", index]};
 }
@@ -1333,7 +1333,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     include(...metaGoal.path, "decision_ref");
     const evidence = metaGoal.entry.evidence as JsonObject[];
     evidence.forEach((row, index) => {
-      if (Array.isArray(jsonObject(row)?.measurement_findings)) include(...metaGoal.path, "evidence", index);
+      if (jsonObject(jsonObject(row)?.measurement_preview)) include(...metaGoal.path, "evidence", index);
     });
   }
   if (context.effective_action === EffectiveAction.NORMAL_RUN && context.normal_delivery_allowed === true

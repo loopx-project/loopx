@@ -814,19 +814,20 @@ no-spend closeout. The accepted writeback retains its exact qualified references
 If the settlement source becomes unavailable, Todo detail still displays the
 saved question and decision and marks the evidence gap.
 
-In a bound review, a subsequent settled evidence row can include
-`measurement_findings` from the same recorded work Turn. The bounded preview
-keeps the finding and evidence references, candidate, value, direction, unit,
-input revision, comparison scope and evaluator. Match those facts against the
-original criterion before changing course. Yardstick remains optional and can
-explain a ranking disagreement. Use Explore and exact history reads for
-omitted evidence. The measurement preview leaves the decision and settlement
-contracts intact.
+In a bound review, a subsequent settled evidence row can include a
+`measurement_preview` from its verified writeback's Explore attachment.
+The preview groups candidate observations by their exact profile (metric, unit,
+direction, input revision, comparison scope and evaluator) and retains their
+evidence refs. Omitted profiles and separately recorded findings remain
+available through Explore and exact history reads. Apply the original criterion
+to the delivered observations before changing course. Yardstick remains
+optional and can explain a ranking disagreement.
 
-在已绑定的复盘中，后续已结算证据可以附带同一工作轮的 `measurement_findings`。
-预览保留发现和证据引用、候选、数值、方向、单位、输入版本、工况和评估器。
-调整路线前按原验收条件核对这些事实。Yardstick 可选，用于提示排序分歧。
-省略的证据仍通过 Explore 和精准历史引用读取。测量预览沿用原决定和结算契约。
+在已绑定的复盘中，后续已结算证据可以提供经结算核实的原写回所附带的
+`measurement_preview`。预览按指标、单位、方向、输入版本、工况和评估器的
+精确组合归组候选数值，保留各自的证据引用。省略的测量组合和单独记录的发现
+仍可通过 Explore 和精确历史引用读取。调整路线前按原验收条件核对数值。
+Yardstick 可选，用于提示排序分歧。
 
 Keep new questions brief. Put actions and probes in their existing Stride
 fields and give each axis its own decision-relevant reason. Use a citation
