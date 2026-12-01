@@ -578,14 +578,21 @@ the newer run used Messages.
 
 Restoring a `0.1.5rc1` session with the bundled `0.2.2rc2` runtime failed when
 the native persistence worker could not load. The original v3 history survived
-without additional model calls or debits. Existing history therefore requires
-its own migration qualification before built-in adoption.
+without additional model calls or debits. The same SDK explicitly restored
+`0.1.5rc1` sessions when tested with the official npm `0.2.2-rc.2` runtime via
+`--dsh-runtime-bin` and Node 26.0.0 on macOS arm64. Both File and SQLite kept the
+original v3 archive byte-identical, published v4 for the same session, and
+delivered the previous response and revised requirement in the second request.
+Each original Turn settled once, and replay added no Host call or debit.
+Removing the v3 archive in the SQLite negative case blocked the second request,
+v4 publication and the second debit.
+[DSH runtime release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.2).
 
 Built-in adoption requires binding restoration to the original Goal, Agent,
-Todo and execution profile through the existing Host Session contract. The
-shipped built-in adapter still pins `0.1.5rc1`. Ordinary DeepSeek admission,
-recovery and matching of accepted outcomes and complete costs remain open on
-the real model profile.
+Todo and execution profile through the existing Host Session contract and
+qualifying the packaged runtime's migration. The shipped built-in adapter still
+pins `0.1.5rc1`. Ordinary DeepSeek admission, recovery and matching of accepted
+outcomes and complete costs remain open on the real model profile.
 
 The [published Runtime round trip](controller-executor-unified-contract-v0.md#runtime-release-roundtrip)
 qualifies cross-version CLI readback and local activation on File and SQLite.

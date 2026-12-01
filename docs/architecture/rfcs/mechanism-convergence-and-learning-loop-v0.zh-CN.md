@@ -479,11 +479,16 @@ SQLite 演练用两个独立的 `loopx turn run-once --host dsh` 进程执行同
 [已发布 SDK 文档](https://pypi.org/project/deepseek-harness-sdk/0.2.2rc2/)。
 
 用打包的 `0.2.2rc2` runtime 恢复 `0.1.5rc1` 会话时，原生持久化 worker 无法加载，恢复失败。
-原 v3 历史保留，新增模型调用和扣额均为零。内置宿主接入前须单独验证已有历史的迁移。
+原 v3 历史保留，新增模型调用和扣额均为零。同一个 SDK 在 macOS arm64 上以 Node 26.0.0
+运行官方 npm `0.2.2-rc.2` runtime，通过 `--dsh-runtime-bin` 选择该 runtime 后显式恢复旧会话。
+File 和 SQLite 都逐字节保留了原 v3 文件，为同一会话发布 v4，并在第二个请求传入首轮回复和新约束。
+两个原 Turn 各结算一次，重放没有再次启动 Host 或扣额。SQLite 负例移走 v3 后，第二个模型请求、
+v4 发布和第二次扣额均未发生。
+[DSH runtime 发行版本](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.2)。
 
-内置宿主接入须沿用现有 Host Session 契约，将恢复绑定到原 Goal、Agent、Todo 和执行配置。
-当前发布的内置适配器仍固定 `0.1.5rc1`。实际模型配置下的普通准入、恢复、同输入验收成果和
-完整成本仍待对照。
+内置宿主接入须沿用现有 Host Session 契约，将恢复绑定到原 Goal、Agent、Todo 和执行配置，
+并验证打包 runtime 的迁移。当前发布的内置适配器仍固定 `0.1.5rc1`。实际模型配置下的普通准入、
+恢复、同输入验收成果和完整成本仍待对照。
 
 [公开 Runtime 版本往返](controller-executor-unified-contract-v0.zh-CN.md#runtime-release-roundtrip)
 在 File 和 SQLite 上验证了跨版本 CLI 读回与本地切换。
