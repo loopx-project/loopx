@@ -54,10 +54,15 @@ def _dict_or_empty(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _str_list_or_empty(value: object) -> list[str]:
+def _result_pages_or_none(value: object) -> list[dict[str, object]] | None:
+    """Replay pages are typed objects ({revision, offset, limit, todo_id}), not strings.
+
+    A string-only filter silently emptied the list and detached the stride
+    result-page replay guard from every delivered page.
+    """
     if not isinstance(value, list):
-        return []
-    return [str(item) for item in value if isinstance(item, str)]
+        return None
+    return [dict(page) for page in value if isinstance(page, Mapping)]
 
 
 @dataclass(frozen=True)
@@ -224,8 +229,7 @@ def qualify_vision_replan_and_completion(
             },
             goal_id=read_goal_id,
             agent_id=read_agent_id,
-            review_pages=_str_list_or_empty(explore_review.get("result_pages"))
-            or None,
+            review_pages=_result_pages_or_none(explore_review.get("result_pages")),
         )
 
     selected_obligation = settlement_replan_guard.get("selected_obligation_id")
