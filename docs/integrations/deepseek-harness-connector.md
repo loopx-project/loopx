@@ -44,10 +44,8 @@ Install LoopX's optional DeepSeek Harness extra:
 python -m pip install 'loopx[deepseek-harness]'
 ```
 
-The pin tracks the newest published dsh release channel rather than an
-unreleased tag: `0.1.5rc1` for the PyPI SDK/runtime wheels and `0.1.5-rc.1` for
-the npm `@deepseek-ai/dsh` `latest` tag. Upstream also publishes newer
-`next`/`alpha` tags that are not the released channel. This release keeps the
+The LoopX extra pins `0.1.5rc1` for the PyPI SDK/runtime wheels. The
+corresponding npm runtime is `@deepseek-ai/dsh@0.1.5-rc.1`. This SDK keeps the
 Python client surface of the previously pinned `0.1.2a3` and moves the bundled
 dsh runtime; LoopX selects the SDK's default `sdk` profile unless the operator
 supplies an explicit cordis composition.
@@ -127,6 +125,25 @@ retrying that same transaction keeps its identity. The default
 above. A durable Agent identity is not a reason to reuse another Todo's task
 packet or chat context. Independent questions should select fresh context;
 continuations must keep the exact task lineage and refresh explicit inputs.
+
+An environment with the published Python SDK and bundled runtime both at
+`0.2.2rc2` can restore persisted history for the ordinary Turn entrypoints.
+Install LoopX without the pinned extra in that separate environment, then
+install `deepseek-harness-sdk==0.2.2rc2`. Use the normal
+`loopx turn run-once --host dsh --iteration-context resume` route with the
+same workspace, SDK home and model configuration. This SDK uses a
+Messages-compatible provider endpoint. On subsequent Turns, the SDK restores
+the exact scoped session before accepting a new prompt. The first Turn for a
+new SDK or execution profile establishes its own session identity. A first-session
+absence can start a session when the current Turn already plans a new one.
+Busy or unreadable history and a restored workspace outside the current scope
+stop the launch. Select `--iteration-context fresh` for an intentional
+new context.
+
+独立环境使用同版 `0.2.2rc2` SDK 和自带运行时，且沿用同一工作区、
+SDK home 与模型设置时，普通 DSH Turn 可跨进程恢复会话。新版 SDK 使用
+Messages 兼容端点。会话无法读回、被占用或恢复目录超出工作区时停止。
+需要主动开启新上下文时使用 `--iteration-context fresh`。
 
 The built-in DSH adapter forwards `LOOPX_TURN_GOAL_ID`,
 `LOOPX_TURN_AGENT_ID`, `LOOPX_TURN_TODO_ID`, and `LOOPX_TURN_WORKSPACE`
@@ -287,9 +304,10 @@ fact. `plan` reports the same verdict without refusing.
   completion. An independent validator is required before LoopX writeback.
 - The dsh Python SDK is an optional dependency. Core LoopX remains runtime
   dependency-free.
-- The adapter derives an owner-local session id, but LoopX does not project or
-  validate a DSH Host Session Binding. This surface therefore does not claim a
-  managed supervisor or cross-process resume guarantee.
+- Ordinary DSH restoration is scoped to the qualified bundled SDK/runtime and
+  its local session identity. Managed-operation Host Session Bindings and
+  approval remain separate. The pinned `0.1.5rc1` SDK and explicit runtime
+  binary overrides retain their existing behavior.
 
 ## Hermetic Validation
 

@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 from hashlib import sha256
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1623,6 +1624,69 @@ def test_dsh_sdk_overrides_follow_each_verified_turn(
         assert env["DSH_PERMISSION_MODE"] == "read-only"
     assert pinned["LOOPX_TURN_TODO_ID"] == "stale-todo"
     assert pinned["LOOPX_TURN_KEY"] == "stale-turn"
+
+
+@pytest.mark.parametrize("scenario", ["restore", "first", "bound_missing", "other_id", "outside", "occupied"])
+def test_qualified_dsh_resume_dispatches_once_in_the_bound_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str,
+) -> None:
+    class FixtureRpcError(Exception):
+        def __init__(self, message: str, *, code: int = -32603) -> None:
+            super().__init__(message)
+            self.code, self.message, self.data = code, message, None
+
+    monkeypatch.setattr(metadata, "version", lambda _name: "0.2.2rc2")
+    monkeypatch.setitem(sys.modules, "deepseek_harness.errors", SimpleNamespace(JsonRpcError=FixtureRpcError))
+    calls: list[tuple[str, str]] = []
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+
+    def cold(_prompt: str, *, session_id: str) -> str:
+        calls.append(("cold", session_id))
+        return "new"
+
+    def resume(session_id: str) -> object:
+        calls.append(("restore", session_id))
+        if scenario in {"first", "bound_missing", "occupied"}:
+            state = "occupied" if scenario == "occupied" else "not found"
+            raise FixtureRpcError(f'session "{session_id}" {state}')
+
+        def run(_prompt: str) -> str:
+            calls.append(("continued", session_id))
+            return "continued"
+
+        return SimpleNamespace(
+            id="different" if scenario == "other_id" else session_id,
+            get_working_directory=lambda: str(tmp_path if scenario == "outside" else workspace),
+            run=run,
+        )
+
+    def dispatch(action: str, *, endpoint: str = "http://127.0.0.1:4000") -> object:
+        return turn_host_adapter._run_sdk_resume(
+            SimpleNamespace(run=cold, resume_session=resume), prompt="Continue the authorized work",
+            session_id="test-lineage", session={"action": action},
+            config={"cwd": str(workspace), "dsh_home": str(tmp_path / "sdk"),
+                    "provider": "deepseek-official", "model": "mock",
+                    "env": {"DEEPSEEK_BASE_URL": endpoint}},
+        )
+
+    if scenario == "restore":
+        assert dispatch("start_new") == "continued"
+        assert [op for op, _id in calls] == ["restore", "continued"]
+        assert calls[0][1] == calls[1][1]
+        assert dispatch("start_new", endpoint="http://127.0.0.1:4001") == "continued"
+        assert calls[2][1] != calls[0][1]
+    elif scenario == "first":
+        assert dispatch("start_new") == "new"
+        assert [op for op, _id in calls] == ["restore", "cold"]
+        assert calls[0][1] == calls[1][1]
+    else:
+        error = turn_host_adapter.DshHostResultError if scenario in {"outside", "other_id"} else FixtureRpcError
+        action = "resume" if scenario == "bound_missing" else "start_new"
+        with pytest.raises(error):
+            dispatch(action)
+        assert [op for op, _id in calls] == ["restore"]
+
 
 
 @pytest.mark.parametrize("goal,agent,todo", [

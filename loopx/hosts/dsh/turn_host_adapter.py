@@ -27,6 +27,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -250,6 +251,7 @@ def run_dsh_turn(
     runtime_bin: str | None,
     request_timeout_seconds: float | None,
     env: Mapping[str, str] | None = None,
+    session: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one bounded DeepSeek Harness session through the Python SDK.
 
@@ -284,8 +286,72 @@ def run_dsh_turn(
         env=env,
     )
     with DeepSeekHarness(DeepSeekHarnessConfig(**config)) as harness:
-        result = harness.run(prompt, session_id=session_id)
+        if session and _mapping(session.get("context_policy")).get("mode") == "resume":
+            result = _run_sdk_resume(
+                harness, prompt=prompt, session_id=session_id, session=session, config=config,
+            )
+        else:
+            result = harness.run(prompt, session_id=session_id)
     return normalize_runner_outcome(result)
+
+
+def _run_sdk_resume(
+    harness: Any, *, prompt: str, session_id: str,
+    session: Mapping[str, Any], config: Mapping[str, Any],
+) -> object:
+    # The older packaged SDK and explicit runtime overrides retain their
+    # original dispatch. Only the verified SDK and bundled runtime pair has
+    # the tested restoration and first-session error behavior below.
+    resume = getattr(harness, "resume_session", None)
+    if not callable(resume) or "dsh_bin" in config:
+        return harness.run(prompt, session_id=session_id)
+    from importlib import metadata
+
+    try:
+        installed = (
+            metadata.version("deepseek-harness-sdk"),
+            metadata.version("deepseek-harness-runtime-bin"),
+        )
+    except metadata.PackageNotFoundError:
+        return harness.run(prompt, session_id=session_id)
+    if installed != ("0.2.2rc2", "0.2.2rc2"):
+        return harness.run(prompt, session_id=session_id)
+
+    from deepseek_harness.errors import JsonRpcError
+
+    # Include the current workspace, store and execution profile in the
+    # opaque ID. A change must not send the previous history to the new route.
+    runtime_env = _mapping(config.get("env"))
+    profile = {key: config.get(key) for key in (
+        "cwd", "dsh_home", "provider", "model", "reasoning_effort", "max_tokens",
+    )}
+    profile["base_url"] = runtime_env.get("DEEPSEEK_BASE_URL", os.environ.get("DEEPSEEK_BASE_URL"))
+    profile["permission_mode"] = runtime_env.get(
+        "DSH_PERMISSION_MODE", os.environ.get("DSH_PERMISSION_MODE"),
+    )
+    profile["patches"] = [
+        [path, sha256(Path(path).read_bytes()).hexdigest()] for path in config.get("patches", ())
+    ]
+    scoped_hash = _canonical_hash([session_id, installed, profile]).removeprefix("sha256:")
+    scoped_id = "dsh-profile-v1-" + scoped_hash
+    try:
+        restored = resume(scoped_id)
+    except JsonRpcError as exc:
+        # session/resume never prompts. This exact local 0.2.2rc2 response
+        # allows an already planned first launch only. Other errors stay
+        # closed and a known resume must not create replacement history.
+        if (session.get("action") != "start_new" or exc.code != -32603
+                or exc.data is not None or exc.message != f'session "{scoped_id}" not found'):
+            raise
+        return harness.run(prompt, session_id=scoped_id)
+
+    workspace = Path(str(config["cwd"])).resolve()
+    if restored.id != scoped_id:
+        raise DshHostResultError("DSH restored a different session")
+    directory = Path(restored.get_working_directory())
+    if not directory.is_absolute() or not directory.resolve().is_relative_to(workspace):
+        raise DshHostResultError("DSH restored a session outside the bound workspace")
+    return restored.run(prompt)
 
 
 def terminal_error_reason(outcome: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -537,6 +603,8 @@ def _execute_turn_host_request(
                 "LOOPX_TURN_TODO_ID": str(work_identity.get("todo_id") or ""),
                 "LOOPX_TURN_WORKSPACE": str(workspace),
             }
+            if "work_contract" in request:
+                runner_arguments["session"] = _mapping(request.get("session"))
         outcome = normalize_runner_outcome(runner(**runner_arguments))
     except DshHostResultError as exc:
         raise BuiltInHostError(
