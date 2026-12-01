@@ -76,13 +76,15 @@ function revision(value: unknown): string | null {
   return text(value, "expected_revision (use null for an empty store)", 256);
 }
 function scopeOf(request: JsonObject): JsonObject {
-  const scope = {goal_state_ref: text(request.goal_state_ref, "goal_state_ref", 4096),
-    goal_instance_id: request.goal_instance_id == null ? null : text(request.goal_instance_id, "goal_instance_id", 256),
-    goal_id: text(request.goal_id, "goal_id", 256), agent_id: text(request.agent_id, "agent_id", 256)};
-  if (!requireStringArray(request.registered_agents, "registered_agents").includes(scope.agent_id)) {
-    throw new EffectRuntimeRequestError("agent must be registered in this Goal");
-  }
-  return scope;
+  return requestValue(() => {
+    const scope = {goal_state_ref: text(request.goal_state_ref, "goal_state_ref", 4096),
+      goal_instance_id: request.goal_instance_id == null ? null : text(request.goal_instance_id, "goal_instance_id", 256),
+      goal_id: text(request.goal_id, "goal_id", 256), agent_id: text(request.agent_id, "agent_id", 256)};
+    if (!requireStringArray(request.registered_agents, "registered_agents").includes(scope.agent_id)) {
+      throw new EffectRuntimeRequestError("agent must be registered in this Goal");
+    }
+    return scope;
+  });
 }
 function recordsOf(head: JsonObject, scope: JsonObject): Preference[] {
   if (head.schema_version !== SCHEMA || canonicalAuthorityBytes(requireJsonObject(head.scope, "scope")).compare(canonicalAuthorityBytes(scope))) {
@@ -119,16 +121,10 @@ function current(records: Preference[], providerRevision: string | null, now: st
 /** Injectable persistence seam is exercised against real File and SQLite stores. */
 export async function executeAgentPreferences(request: JsonObject, store: AuthorityStore,
   now = new Date().toISOString()): Promise<JsonObject> {
-  const {scope, action} = requestValue(() => {
-    if (request.schema_version !== "agent_preferences_request_v1") {
-      throw new EffectRuntimeRequestError("preference request schema mismatch");
-    }
-    const parsedAction = request.action;
-    if (!["read", "observe", "turn_context", "remember", "retire", "history"].includes(String(parsedAction))) {
-      throw new EffectRuntimeRequestError("invalid preference action");
-    }
-    return {scope: scopeOf(request), action: parsedAction};
-  });
+  if (request.schema_version !== "agent_preferences_request_v1") throw new EffectRuntimeRequestError("preference request schema mismatch");
+  const scope = scopeOf(request);
+  const action = request.action;
+  if (!["read", "observe", "turn_context", "remember", "retire", "history"].includes(String(action))) throw new EffectRuntimeRequestError("invalid preference action");
   const loaded = await store.loadAuthority();
   if (loaded.status !== "loaded" && loaded.status !== "missing") return {ok: false, status: "unavailable", error: "preference_store_unreadable"};
   const rows = loaded.status === "loaded" ? recordsOf(loaded.head, scope) : [];
@@ -152,25 +148,20 @@ export async function executeAgentPreferences(request: JsonObject, store: Author
     return {ok: true, status: "history", events: page.transactions.flatMap(tx => tx.events),
       next_cursor: page.next_cursor, has_more: page.has_more, current: view};
   }
-  const {expected, operation, key, sourceRef, sourceQuote, statement, expires} = requestValue(() => {
-    const parsedExpected = revision(request.expected_revision);
-    const parsedOperation = text(request.operation_id, "operation_id", 128);
-    const parsedKey = token(request.key, "key");
-    // The trusted local caller attests an explicit instruction. Provider/model
-    // recall is not an admissible write source; source_ref is provenance, not auth.
-    if (request.source_kind !== "user_instruction") {
-      throw new EffectRuntimeRequestError("only explicit user instructions may update preferences");
-    }
-    return {
-      expected: parsedExpected,
-      operation: parsedOperation,
-      key: parsedKey,
-      sourceRef: text(request.source_ref, "source_ref", 1024),
-      sourceQuote: text(request.source_quote, "source_quote", 1600),
-      statement: action === "remember" ? text(request.statement, "statement", 1200) : null,
-      expires: action === "remember" && request.expires_at != null ? timestamp(request.expires_at, "expires_at") : null,
-    };
-  });
+  const {expected, operation, key} = requestValue(() => ({
+    expected: revision(request.expected_revision),
+    operation: text(request.operation_id, "operation_id", 128),
+    key: token(request.key, "key"),
+  }));
+  // The trusted local caller attests an explicit instruction. Provider/model
+  // recall is not an admissible write source; source_ref is provenance, not auth.
+  if (request.source_kind !== "user_instruction") throw new EffectRuntimeRequestError("only explicit user instructions may update preferences");
+  const {sourceRef, sourceQuote, statement, expires} = requestValue(() => ({
+    sourceRef: text(request.source_ref, "source_ref", 1024),
+    sourceQuote: text(request.source_quote, "source_quote", 1600),
+    statement: action === "remember" ? text(request.statement, "statement", 1200) : null,
+    expires: action === "remember" && request.expires_at != null ? timestamp(request.expires_at, "expires_at") : null,
+  }));
   const intent: JsonObject = {scope, action, operation_id: operation, key,
     expected_revision: expected, source_ref: sourceRef, source_quote: sourceQuote, statement, expires_at: expires};
   const intentHash = hash(intent);
@@ -213,13 +204,8 @@ export async function executeAgentPreferences(request: JsonObject, store: Author
 }
 
 export async function agentPreferences(request: JsonObject): Promise<JsonObject> {
-  const {scope, directory} = requestValue(() => {
-    const parsedScope = scopeOf(request);
-    return {
-      scope: parsedScope,
-      directory: join(text(request.runtime_root, "runtime_root", 4096), "agent-preferences", hash(parsedScope)),
-    };
-  });
+  const scope = scopeOf(request);
+  const directory = join(requestValue(() => text(request.runtime_root, "runtime_root", 4096)), "agent-preferences", hash(scope));
   // Separate private context namespace; never adds semantic prose to Goal/Todo
   // authority or changes its provider. Reuse the existing transactional journal.
   const mutating = (request.action === "remember" || request.action === "retire") && request.execute === true;
