@@ -552,7 +552,7 @@ async function prepareReturn(command: ReturnCommand, state: JsonObject): Promise
   const verify = priorStatus === "verification_required" || command.exact && state.attempt != null;
   return returnResponse({ action: sourceChatReturn ? "private" : verify ? "verify" : "send",
     text: returnTranscriptText(reply, command.exact), message_id: returnMessageId(String(command.request.request_id), command.key),
-    ...((priorStatus === "queued" || priorStatus === "retry_pending") && !command.exact && !privateConversation && state.attempt == null
+    ...((priorStatus === "queued" || priorStatus === "retry_pending") && !command.exact && !sourceChatReturn && state.attempt == null
       ? { check_original_dispatch: true } : {}),
     attempt: verify ? savedAttempt(state.attempt) : null, attachments: reply.attachments ?? [],
     revision: deliveryRevision(state), token: (state.admission as JsonObject | undefined)?.token ?? null });

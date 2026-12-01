@@ -800,17 +800,15 @@ def _deliver_return(host, path, sender, frozen_route):
         recovered = transact("settle", private_readback=original)
         return recovered["processed"]
 
-    provider = None
-    if plan.get("check_original_dispatch"):
-        identify = getattr(sender, "return_dispatch_provider", None)
-        if callable(identify):
-            try:
-                provider = identify(source["route"], source["session"])
-            except (OSError, ValueError, KeyError, RuntimeError):
-                # Route resolution still runs at delivery. An unavailable
-                # binding cannot attest to the original worker's protocol.
-                pass
     try:
+        provider = None
+        if plan.get("check_original_dispatch"):
+            identify = getattr(sender, "return_dispatch_provider", None)
+            if callable(identify):
+                # Resolve the original provider before writing the transcript.
+                # A transient binding read failure must leave the fresh result
+                # retryable rather than persisting an indistinguishable legacy row.
+                provider = identify(source["route"], source["session"])
         original_message = store.append_message(source["route"]["session_id"], role="agent", text=plan["text"],
             turn_id=source["turn"]["turn_id"], origin="manager_followup", message_id=plan["message_id"],
             **({"return_dispatch_provider": provider} if provider else {}))

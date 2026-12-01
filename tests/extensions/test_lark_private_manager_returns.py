@@ -915,9 +915,40 @@ def test_fresh_return_resumes_when_binding_observation_recovers(private_return, 
     with monkeypatch.context() as patch:
         patch.setattr(transport.bindings, "session_context", unavailable)
         drain(sender.root, controller.registry_path, store, composition)
-    assert reply_status(sender.root, route)[0]["status"] == "retry_pending" and replies == []
+    assert reply_status(sender.root, route)[0]["status"] in {"queued", "retry_pending"} and replies == []
     for minutes in (120, 125):
         drain(sender.root, controller.registry_path, store, composition,
               now=datetime.now(timezone.utc) + timedelta(minutes=minutes))
     assert reply_status(sender.root, route)[0]["status"] == "delivered" and len(replies) == 1
     assert len([m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]) == 1
+
+
+def test_fresh_return_resumes_when_binding_index_read_recovers(private_return, monkeypatch):
+    from loopx.capabilities.native_chat.transports import ChatConversationTransports
+
+    sender, session, _, route, _, provider, transport, replies = private_return
+    controller = transport.core.controller
+    store = controller.store
+    composition = ChatConversationTransports(observe_default=transport.bindings.observe,
+        transports=[SimpleNamespace(transport_ref="another-transport")])
+    composition.bindings, composition.default_return = transport.bindings, sender
+    provider.verify_replies = True
+    acknowledge(sender.root, route["goal_id"], route["agent_id"], route["request_id"], "adopt", "Inspect receipt")
+    report(sender.root, route["goal_id"], route["agent_id"], route["request_id"], "conclusion", "Original result")
+
+    def unavailable(*args, **kwargs):
+        raise OSError("binding index unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(composition, "return_dispatch_provider", unavailable)
+        drain(sender.root, controller.registry_path, store, composition)
+    assert reply_status(sender.root, route)[0]["status"] in {"queued", "retry_pending"} and replies == []
+    assert not [m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
+
+    for minutes in (120, 125):
+        drain(sender.root, controller.registry_path, store, composition,
+              now=datetime.now(timezone.utc) + timedelta(minutes=minutes))
+    assert reply_status(sender.root, route)[0]["status"] == "delivered" and len(replies) == 1
+    followups = [m for m in store.messages(session["session_id"]) if m.get("origin") == "manager_followup"]
+    assert len(followups) == 1
+    assert followups[0].get("return_dispatch_provider") == "lark"

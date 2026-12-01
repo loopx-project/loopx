@@ -396,8 +396,7 @@ def _run_inbox_return(
             attachment_names=attachment_names, finalize_reactions=not attachments, resume_parts=True,
             before_send=before_send, reply_placement=reply_placement)
     else:
-        scoped_dispatch = getattr(delivery_attempt_recorder, "before_provider_dispatch", None)
-        before_dispatch = (partial(scoped_dispatch, "lark") if callable(scoped_dispatch)
+        before_dispatch = (partial(dispatch, "lark") if callable(dispatch := getattr(delivery_attempt_recorder, "before_provider_dispatch", None))
                            else getattr(delivery_attempt_recorder, "before_provider_send", None))
         result = reply_lark_event_inbox(
             project=project, config_path=config_path, message_id=message_id, text=text, content_format="markdown",
@@ -449,9 +448,7 @@ class LarkManagerReturnTransport:
     """Send or read back one saved result through the existing Lark adapter."""
 
     supports_result_files = True
-
-    def return_dispatch_provider(self, route: PayloadView, session: PayloadView) -> str:
-        return "lark"
+    def return_dispatch_provider(self, route: PayloadView, session: PayloadView) -> str: return "lark"
 
     def __init__(self, server: _ReturnServer, root: Path) -> None:
         self.server, self.root, self.cancelled = server, root, lambda: False
