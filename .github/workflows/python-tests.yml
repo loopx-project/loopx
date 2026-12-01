@@ -613,7 +613,11 @@ jobs:
     # partition the suite differently per shard: duplicated and dropped cases
     # while every shard still exits 0. Publishing one artifact makes the input
     # identical for all six, or absent for all six.
-    if: ${{ !cancelled() }}
+    # Same admission as the shards: when no Python run is selected there is no
+    # matrix to feed, and the classifier's answer is already known here.
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          needs.changes.outputs.python_tests == 'true' }}
     needs: [changes]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -632,13 +636,19 @@ jobs:
         run: |
           if [ ! -s .test_durations ]; then printf '{}\n' > .test_durations; fi
       - name: Publish the snapshot every shard will use
+        # Retention must cover the shard rerun window, not just one day. A
+        # failed job can be re-run hours later and reuses this successful
+        # producer job instead of running it again; when the artifact had
+        # already expired, every retried shard failed at the download step and
+        # the only recovery was a full new run. Seven days matches the bundle
+        # and the per-shard measurement artifacts this job feeds.
         uses: actions/upload-artifact@v7
         with:
           name: python-durations-baseline
           path: .test_durations
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   test-shard:
     # The bundle admits only statically qualified candidates or explicit
@@ -827,7 +837,11 @@ jobs:
     # Same admission as the shards: with no Python run there is nothing to
     # collect, and that has to be a skip rather than a failed merge — the
     # current optional-collection semantics, not a new red check.
-    # Writes are keyed by run id so a re-run never collides with a saved cache.
+    # Writes are keyed by run id and attempt. A saved cache key is immutable, so
+    # a key without the attempt silently skips the save on every re-run — and a
+    # re-run is exactly when a fresh measurement has to replace the one the
+    # failed attempt produced. The shared prefix keeps the key restorable by the
+    # snapshot job's `restore-keys`.
     if: >-
       ${{ always() && needs.changes.outputs.python_tests == 'true' &&
           !cancelled() }}
@@ -859,7 +873,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .test_durations
-          key: python-test-durations-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}
+          key: python-test-durations-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   pytest:
     # Keep the required check name; a skipped/failed shard must not turn it green.
