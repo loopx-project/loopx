@@ -423,6 +423,12 @@ def _handle_turn_command_scoped(
                             or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
                             or decision.get("normal_delivery_allowed") is not True):
                         raise ValueError(preparation_error)
+            inspect_codex_binding = (
+                args.turn_command == "plan"
+                and args.include_transaction_detail
+                and args.host == "codex-cli"
+                and decision.get("normal_delivery_allowed") is True
+            )
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
             session_scope = (args.session_scope if args.host in {"codex-cli", "codex-app-server"}
@@ -432,10 +438,12 @@ def _handle_turn_command_scoped(
             if native_session_binding_resolver is not None:
                 session_binding = native_session_binding_resolver(decision)
             if (
-                args.turn_command == "run-once"
-                and (args.host == "codex-cli" or dsh_operation_module)
+                (
+                    inspect_codex_binding
+                    or (args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
+                )
                 and not resume_requested
-                and not args.resume_turn_key
+                and not getattr(args, "resume_turn_key", None)
                 and args.iteration_context != "fresh"
                 and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value
             ):
@@ -444,7 +452,7 @@ def _handle_turn_command_scoped(
                 session_binding = codex_cli_session_binding(
                     runtime_root, work_contract=decision,
                     goal_admission=strict_goal_admission,
-                    session_scope=session_scope, host=args.host,
+                    session_scope=session_scope, host=args.host, read_only=inspect_codex_binding,
                 )
             payload = build_loopx_turn_plan(
                 decision,

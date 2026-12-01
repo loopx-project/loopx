@@ -780,6 +780,8 @@ def test_write_resume_rejects_unapproved_or_other_profile_changes(tmp_path, monk
 
 
 def test_agent_binding_still_requires_exact_goal_lifetime(tmp_path, monkeypatch):
+    from loopx.control_plane.goals import first_party_host_admission
+
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     admission = _source_admission(tmp_path)
@@ -788,6 +790,17 @@ def test_agent_binding_still_requires_exact_goal_lifetime(tmp_path, monkeypatch)
     request["session"]["context_policy"] = {"mode": "resume", "binding_scope": "agent"}
     run_codex_cli_host(request, runtime_root=tmp_path / "runtime", project=tmp_path,
                        codex_bin=str(executable), goal_admission=admission)
+
+    def unexpected_writer_lock(*args, **kwargs):
+        pytest.fail("read-only session inspection took the writer lock")
+
+    with monkeypatch.context() as inspection:
+        inspection.setattr(first_party_host_admission, "exclusive_cross_runtime_file_lock", unexpected_writer_lock)
+        assert codex_cli_session_binding(
+            tmp_path / "runtime", request["turn_envelope"],
+            session_scope="agent", goal_admission=admission, read_only=True,
+        )["agent_id"] == "codex-fixture"
+
     with source_session_registry_transaction(admission.registry_path, operation="fixture_new_lifetime") as transaction:
         registry = transaction.payload_copy()
         registry["goals"][0]["goal_instance_id"] = "ginst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -795,6 +808,9 @@ def test_agent_binding_still_requires_exact_goal_lifetime(tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="first-party Host runtime rejected"):
         codex_cli_session_binding(tmp_path / "runtime", request["turn_envelope"],
                                   session_scope="agent", goal_admission=admission)
+    with pytest.raises(RuntimeError, match="first-party Host runtime rejected"):
+        codex_cli_session_binding(tmp_path / "runtime", request["turn_envelope"],
+                                  session_scope="agent", goal_admission=admission, read_only=True)
     request["session"]["context_policy"]["mode"] = "fresh"
     with pytest.raises(RuntimeError, match="first-party Host runtime rejected"):
         run_codex_cli_host(request, runtime_root=tmp_path / "runtime", project=tmp_path,

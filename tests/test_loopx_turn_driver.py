@@ -1074,12 +1074,13 @@ def test_turn_plan_rejects_session_binding_identity_drift() -> None:
     assert payload["effects"]["host_invoked"] is False
 
 
-def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, monkeypatch, provider):
     from benchmark.runtime.codex import Execution
     from benchmark.runtime.sessions import BenchmarkSessionWake
     from tests.test_loopx_turn_codex_cli import _fake_codex
 
-    project, runtime, registry = _write_live_fixture(tmp_path, extra_agent_todo_lines=(
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, extra_agent_todo_lines=(
         "- [ ] [P1] Complete the successor fixture.",
         "  <!-- loopx:todo todo_id=todo_fixture0002 status=open task_class=advancement_task "
         "action_kind=fixture claimed_by=codex-fixture priority=P1 -->",
@@ -1101,9 +1102,10 @@ def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, 
     binary.write_text(binary.read_text().replace('"validated_progress"', '"validated_completion"').replace(
         'output_path = ', 'pathlib.Path("completed-todo.txt").write_text("complete")\noutput_path = ',
     ))
-    argv = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-            "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
-            "--host", "codex-cli", "--project", str(project),
+    cli_route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    host_selection = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+                      "--host", "codex-cli", "--execution-mode", "isolated-headless"]
+    argv = [*cli_route, "turn", "run-once", *host_selection, "--project", str(project),
             "--codex-bin", str(binary), "--codex-model", "fixture-model",
             "--codex-reasoning-effort", "high", "--codex-sandbox", "read-only",
             "--no-global-sync", "--validation-command-json",
@@ -1111,12 +1113,22 @@ def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, 
             "--execute"]
     results = []
     for number in range(2):
+        instance = ["--turn-instance-id", f"completion-{number}"]
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            code = cli_main([*argv, "--turn-instance-id", f"completion-{number}"])
+            code = cli_main([*cli_route, "turn", "plan", *host_selection, *instance,
+                             "--include-transaction-detail"])
+        plan = json.loads(output.getvalue())
+        assert code == 0, plan
+        assert plan["session"]["action"] == "resume"
+        assert not any(plan["effects"].values())
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli_main([*argv, *instance])
         result = json.loads(output.getvalue())
         assert code == 0, result
         assert result["status"] == "committed", result
+        assert result["resume_turn_key"] == plan["transaction"]["turn_key"]
         results.append(result)
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(calls) == 2 and all("resume" in call and "session-fixture-0001" in call for call in calls)
