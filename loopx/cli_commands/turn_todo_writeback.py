@@ -28,6 +28,8 @@ from ..control_plane.turn_driver.replan_successor import (
 from ..control_plane.turn_driver.replan_successor_publication import (
     publish_settled_replan_successor as publish_settled_replan_successor,
     reconcile_settled_replan_successors as reconcile_settled_replan_successors,
+    remove_replan_successor_turn_locator as _remove_replan_successor_turn_locator,
+    save_replan_successor_turn_locator as _save_replan_successor_turn_locator,
     staged_successor_todo_id as _staged_successor_todo_id,
 )
 from ..control_plane.work_items.progress_observation import normalize_progress_observation
@@ -279,6 +281,17 @@ def materialize_replan_successor_before_refresh(
     staged_successor: dict[str, str] | None = None
     try:
         if spec.get("mode") == "create_successor":
+            tx = plan.get("transaction") if isinstance(plan.get("transaction"), Mapping) else {}
+            turn_key = str(tx.get("turn_key") or "")
+            if turn_key:
+                _save_replan_successor_turn_locator(
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    runtime_root_arg=runtime_root_arg,
+                    settlement_identity=settlement_identity,
+                    todo_id=_staged_successor_todo_id(settlement_identity),
+                    turn_key=turn_key,
+                )
             created = _run_successor_add(spec, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
                                        settlement_identity=settlement_identity, dry_run=False, staged_deferred=True)
             todo_id = str(created.get("todo_id") or "")
@@ -313,6 +326,13 @@ def materialize_replan_successor_before_refresh(
                     agent_id=settlement_identity.agent_id,
                     reason="Retried autonomous replan switched to settle_no_followup.",
                 )
+            _remove_replan_successor_turn_locator(
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                runtime_root_arg=runtime_root_arg,
+                goal_id=settlement_identity.goal_id,
+                todo_id=prior_id,
+            )
             _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
                                   runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=False)
         return None, None

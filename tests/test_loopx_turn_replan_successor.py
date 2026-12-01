@@ -2339,3 +2339,517 @@ def test_reconcile_concurrent_owner_stop_at_update_entry_preserves_deferred_unti
     row_resumed = next(t for t in listed_resumed["todos"] if t["todo_id"] == staged_id)
     assert row_resumed["status"] == "open"
     assert not row_resumed.get("resume_when")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("race_seam", ["update_entry", "ts_dispatch"])
+def test_concurrent_resume_when_pause_preserved_at_successor_publication_and_replay_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, race_seam: str,
+) -> None:
+    from loopx.control_plane.todos import provider_update
+    from loopx.control_plane.turn_driver import replan_successor_publication
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    calls = {"host": 0}
+    staged_id, replan_turn_key = _trigger_before_publish_exit(
+        monkeypatch=monkeypatch, registry=registry, runtime=runtime, host_project=host_project,
+        turn_instance_id=f"replan-pause-race-{race_seam}-{provider}", calls=calls,
+    )
+    assert calls["host"] == 1
+
+    new_pause = "resume_at:2026-12-31T00:00:00Z"
+    injected = {"done": False}
+
+    def _inject_concurrent_pause() -> None:
+        if injected["done"]:
+            return
+        injected["done"] = True
+        rc_pause, out_pause = _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "todo", "update", "--goal-id", "loopx-turn-fixture", "--todo-id", staged_id,
+            "--role", "agent", "--agent-id", "codex-fixture", "--status", "deferred",
+            "--resume-when", new_pause, "--reason", "Concurrent pause before publish.",
+        ])
+        assert rc_pause == 0 and out_pause["ok"] is True, out_pause
+
+    if race_seam == "update_entry":
+        real_update = replan_successor_publication.update_goal_todo
+
+        def _racing_update(**kwargs: Any) -> dict[str, Any]:
+            _inject_concurrent_pause()
+            return real_update(**kwargs)
+
+        monkeypatch.setattr(replan_successor_publication, "update_goal_todo", _racing_update)
+    else:
+        real_dispatch = provider_update._dispatch_canonical_todo_update
+
+        def _racing_dispatch(req: dict[str, Any], *, registry_path: Path) -> Any:
+            _inject_concurrent_pause()
+            return real_dispatch(req, registry_path=registry_path)
+
+        monkeypatch.setattr(provider_update, "_dispatch_canonical_todo_update", _racing_dispatch)
+
+    rc_guard, guard = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"pause-guard-{race_seam}-{provider}",
+    ])
+    assert injected["done"] is True
+    assert rc_guard == 0, guard
+    assert not guard.get("selected_todo"), guard
+
+    listed_paused = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    paused_row = next(t for t in listed_paused["todos"] if t["todo_id"] == staged_id)
+    assert paused_row["status"] == "deferred"
+    assert paused_row.get("resume_when") == new_pause
+
+    # Original Turn replay still succeeds idempotently without clearing the concurrent pause.
+    rc_replay, out_replay = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-key", replan_turn_key, "--no-global-sync", "--execute",
+    ])
+    assert rc_replay == 0 and out_replay["status"] == "committed", out_replay
+    assert out_replay.get("replayed") is True, out_replay
+    assert calls["host"] == 1
+
+    listed_after_replay = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    row_after_replay = next(t for t in listed_after_replay["todos"] if t["todo_id"] == staged_id)
+    assert row_after_replay["status"] == "deferred"
+    assert row_after_replay.get("resume_when") == new_pause
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unrelated_revision_conflict_retains_operation_id_and_publishes_on_next_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.control_plane.turn_driver import replan_successor_publication
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    calls = {"host": 0}
+    staged_id, replan_turn_key = _trigger_before_publish_exit(
+        monkeypatch=monkeypatch, registry=registry, runtime=runtime, host_project=host_project,
+        turn_instance_id=f"replan-unrelated-rev-{provider}", calls=calls,
+    )
+
+    real_update = replan_successor_publication.update_goal_todo
+    bumped = {"done": False}
+
+    def _bump_unrelated_revision(**kwargs: Any) -> dict[str, Any]:
+        if not bumped["done"]:
+            bumped["done"] = True
+            rc_add, out_add = _cli_json([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "todo", "add", "--goal-id", "loopx-turn-fixture", "--role", "agent",
+                "--text", "Unrelated note bumping provider revision", "--status", "deferred",
+                "--resume-when", "resume_at:2026-12-31T00:00:00Z",
+            ])
+            assert rc_add == 0 and out_add["ok"] is True, out_add
+        return real_update(**kwargs)
+
+    monkeypatch.setattr(replan_successor_publication, "update_goal_todo", _bump_unrelated_revision)
+    assert replan_successor_publication.reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    ) == []
+    assert bumped["done"] is True
+    monkeypatch.setattr(replan_successor_publication, "update_goal_todo", real_update)
+
+    # Next reconcile publishes with the retained original publication operation ID.
+    assert replan_successor_publication.reconcile_settled_replan_successors(
+        registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+    ) == [staged_id]
+
+    rc_replay, out_replay = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-key", replan_turn_key, "--no-global-sync", "--execute",
+    ])
+    assert rc_replay == 0 and out_replay["status"] == "committed", out_replay
+    assert out_replay.get("replayed") is True, out_replay
+    assert calls["host"] == 1
+    _assert_successor_published(registry, runtime, staged_id)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_exact_origin_turn_locator_bounds_journal_reads_and_recovers_missing_or_corrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.control_plane.turn_driver import replan_successor_publication
+    from test_loopx_turn_driver import _link_fixture_goal_source
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    shared_runtime, shared_registry = _link_fixture_goal_source(tmp_path, registry)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    calls = {"host": 0}
+    staged_id, replan_turn_key = _trigger_before_publish_exit(
+        monkeypatch=monkeypatch, registry=registry, runtime=runtime, host_project=host_project,
+        turn_instance_id=f"replan-locator-{provider}", calls=calls,
+    )
+    locator_path = runtime / "goals" / "loopx-turn-fixture" / "replan-successors" / f"{staged_id}.json"
+    assert locator_path.is_file()
+    origin_journal_path = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=replan_turn_key)
+    origin_journal_bytes = origin_journal_path.read_bytes()
+
+    # Add 512 unrelated synthetic history snapshots into turns/.
+    turns_dir = runtime / "goals" / "loopx-turn-fixture" / "turns"
+    for i in range(512):
+        digest = f"{i:064x}"
+        (turns_dir / f"{digest}.json").write_text(
+            json.dumps({
+                "schema_version": "loopx_turn_journal_v0",
+                "status": "committed",
+                "turn_key": f"sha256:{digest}",
+                "plan": {"transaction": {"settlement_plan": {"identity": {"goal_id": "loopx-turn-fixture"}}}},
+            }),
+            encoding="utf-8",
+        )
+
+    journal_reads: list[Path] = []
+    real_load_journal = replan_successor_publication.load_turn_journal
+
+    def _spy_load_journal(path: Path) -> dict[str, Any] | None:
+        journal_reads.append(Path(path).resolve())
+        return real_load_journal(path)
+
+    monkeypatch.setattr(replan_successor_publication, "load_turn_journal", _spy_load_journal)
+
+    # Read-only `turn plan` from linked global registry reads ONLY the exact origin journal (bounded <= 6).
+    rc_plan, plan = _cli_json([
+        "--registry", str(shared_registry), "--format", "json",
+        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"linked-plan-{provider}", "--include-transaction-detail",
+    ])
+    assert rc_plan == 0, plan
+    assert plan["route"].get("effective_action") == "normal_run", plan
+    assert (plan["route"].get("selected_todo") or {}).get("todo_id") == staged_id, plan
+    assert 1 <= len(journal_reads) <= 6, len(journal_reads)
+    assert set(journal_reads) == {origin_journal_path.resolve()}, set(journal_reads)
+    assert not (shared_runtime / "goals" / "loopx-turn-fixture").exists()
+    assert origin_journal_path.read_bytes() == origin_journal_bytes
+
+    # Corrupt locator -> automatic recovery leaves Todo deferred without scanning 512 snapshots.
+    saved_locator_text = locator_path.read_text(encoding="utf-8")
+    locator_path.write_text("{corrupt-json", encoding="utf-8")
+    journal_reads.clear()
+    rc_bad_guard, bad_guard = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"bad-locator-guard-{provider}",
+    ])
+    assert rc_bad_guard == 0, bad_guard
+    assert not bad_guard.get("selected_todo"), bad_guard
+    assert journal_reads == []
+
+    # Missing locator -> also leaves Todo deferred without scanning 512 snapshots.
+    locator_path.unlink()
+    rc_missing_guard, missing_guard = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"missing-locator-guard-{provider}",
+    ])
+    assert rc_missing_guard == 0, missing_guard
+    assert not missing_guard.get("selected_todo"), missing_guard
+    assert journal_reads == []
+
+    # Restore valid locator -> `quota should-run` via linked global registry reads <= 2 exact origin reads,
+    # publishes staged_id, and removes locator_path.
+    locator_path.write_text(saved_locator_text, encoding="utf-8")
+    journal_reads.clear()
+    rc_good_guard, good_guard = _cli_json([
+        "--registry", str(shared_registry), "--format", "json",
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"good-locator-guard-{provider}",
+    ])
+    assert rc_good_guard == 0, good_guard
+    assert (good_guard.get("selected_todo") or {}).get("todo_id") == staged_id, good_guard
+    assert 1 <= len(journal_reads) <= 2, len(journal_reads)
+    assert set(journal_reads) == {origin_journal_path.resolve()}, set(journal_reads)
+    assert not locator_path.exists()
+    assert not (shared_runtime / "goals" / "loopx-turn-fixture").exists()
+    listed_after = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    row_after = next(t for t in listed_after["todos"] if t["todo_id"] == staged_id)
+    assert row_after["status"] == "open"
+    assert not row_after.get("resume_when")
+
+    # Also verify explicit `--resume-turn-key` recovery when locator is corrupt/missing.
+    project2, runtime2, registry2 = _write_live_fixture(tmp_path / "explicit", provider=provider)
+    host_project2 = project2 / "isolated-host-workspace"
+    host_project2.mkdir()
+    _complete_initial_todo(monkeypatch, runtime2, registry2, host_project2)
+    calls2 = {"host": 0}
+    staged_id2, replan_turn_key2 = _trigger_before_publish_exit(
+        monkeypatch=monkeypatch, registry=registry2, runtime=runtime2, host_project=host_project2,
+        turn_instance_id=f"replan-explicit-recover-{provider}", calls=calls2,
+    )
+    locator_path2 = runtime2 / "goals" / "loopx-turn-fixture" / "replan-successors" / f"{staged_id2}.json"
+    locator_path2.write_text("{corrupt", encoding="utf-8")
+    rc_explicit, out_explicit = _cli_json([
+        "--registry", str(registry2), "--runtime-root", str(runtime2), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project2),
+        "--resume-turn-key", replan_turn_key2, "--no-global-sync", "--execute",
+    ])
+    assert rc_explicit == 0 and out_explicit["status"] == "committed", out_explicit
+    assert out_explicit.get("replayed") is True, out_explicit
+    assert calls2["host"] == 1
+    assert not locator_path2.exists()
+    _assert_successor_published(registry2, runtime2, staged_id2)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from types import SimpleNamespace
+    from loopx.cli_commands import turn_dsh_host
+    from loopx.cli_commands.turn_decision import current_turn_host_launch_decision
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+    from loopx.control_plane.quota.settlement import SettlementIdentity
+    from loopx.hosts.dsh import turn_host_adapter
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+
+    # 1. Ordinary DSH work (with an open Todo) retains Todo session scope.
+    rc_ordinary, plan_ordinary = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"dsh-ord-{provider}", "--include-transaction-detail",
+    ])
+    assert rc_ordinary == 0, plan_ordinary
+    assert plan_ordinary["route"]["kind"] == "ready_for_host"
+    assert plan_ordinary["session"]["context_policy"].get("binding_scope", "todo") == "todo"
+
+    # Complete initial Todo -> enter Todo-less autonomous_replan_required.
+    _complete_initial_todo(monkeypatch, runtime, registry, host_project)
+
+    # 2. Built-in DSH admits Goal/Agent session ONLY for Todo-less autonomous_replan_required.
+    rc_replan, plan_replan = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"dsh-replan-{provider}", "--include-transaction-detail",
+    ])
+    assert rc_replan == 0, plan_replan
+    assert plan_replan["route"]["kind"] == "replan_required", plan_replan
+    assert plan_replan["route"]["would_invoke_host"] is True, plan_replan
+    assert plan_replan["session"]["context_policy"].get("binding_scope") == "agent", plan_replan
+
+    # 3. Explicit --session-scope todo keeps Todo-less replan blocked.
+    rc_todo_scope, plan_todo_scope = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--session-scope", "todo",
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--turn-instance-id", f"dsh-todo-scope-{provider}", "--include-transaction-detail",
+    ])
+    assert rc_todo_scope == 0, plan_todo_scope
+    assert plan_todo_scope["route"]["kind"] == "blocked", plan_todo_scope
+    assert plan_todo_scope["route"]["would_invoke_host"] is False, plan_todo_scope
+
+    # 4. Custom runner and operational module keep Todo session restrictions (blocked).
+    dummy_runner = tmp_path / "custom_dsh_runner.py"
+    dummy_runner.write_text("def run_dsh_turn(**_kw): return {}\n", encoding="utf-8")
+    rc_runner, plan_runner = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--dsh-runner", str(dummy_runner),
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--project", str(host_project),
+        "--turn-instance-id", f"dsh-runner-{provider}",
+    ])
+    assert rc_runner == 1 and plan_runner["ok"] is False, plan_runner
+    assert "not host executable" in plan_runner["error"], plan_runner
+    assert plan_runner["effects"]["host_invoked"] is False
+
+    dummy_op = tmp_path / "dsh_op.mjs"
+    dummy_op.write_text("export {};\n", encoding="utf-8")
+    rc_op, plan_op = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--dsh-operation-module", str(dummy_op),
+        "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--project", str(host_project),
+        "--turn-instance-id", f"dsh-op-{provider}",
+    ])
+    assert rc_op == 1 and plan_op["ok"] is False, plan_op
+    assert "incomplete turn lineage" in plan_op["error"], plan_op
+    assert plan_op["effects"]["host_invoked"] is False
+
+    # 5. Launch recheck shares the exact same session scope selection.
+    from loopx.cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+
+    sid = SettlementIdentity(
+        goal_id="loopx-turn-fixture",
+        agent_id="codex-fixture",
+        todo_id="",
+        turn_instance_id=f"dsh-replan-{provider}",
+        replan_obligation_id=str(plan_replan["work_contract"]["replan_action_packet"]["obligation_id"]),
+    )
+    launch_args = SimpleNamespace(
+        host="dsh", execution_mode="isolated-headless", scheduler_owner=None,
+        session_scope="agent", iteration_context="resume", codex_operation_tools=False,
+        dsh_operation_module=None, dsh_runner=None, available_capabilities=[],
+        project=str(host_project), goal_id="loopx-turn-fixture",
+        agent_id="codex-fixture", limit=20,
+    )
+    inbox_projector = build_lark_operator_inbox_urgency_projector(runtime_root_arg=str(runtime))
+    launch = current_turn_host_launch_decision(
+        launch_args, registry_path=registry, runtime_root=runtime, identity=sid,
+        planned_effective_action="autonomous_replan_required",
+        planned_selected_work_basis=None,
+        scheduler_execution_context=plan_replan["scheduler_execution_context"],
+        operator_inbox_urgency_projector=inbox_projector,
+    )
+    assert launch["current"].get("should_run") is True
+
+    launch_args_todo = SimpleNamespace(**{**vars(launch_args), "session_scope": "todo"})
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_launch_not_allowed"):
+        current_turn_host_launch_decision(
+            launch_args_todo, registry_path=registry, runtime_root=runtime, identity=sid,
+            planned_effective_action="autonomous_replan_required",
+            planned_selected_work_basis=None,
+            scheduler_execution_context=plan_replan["scheduler_execution_context"],
+            operator_inbox_urgency_projector=inbox_projector,
+        )
+
+    # 6. Built-in DSH end-to-end execution: missing successor rejected (0 spend), then valid successor
+    #    with before-publish exit -> explicit `--resume-turn-key` recovery publishes with 0 extra host calls.
+    calls = {"dsh": 0}
+    mode = {"missing": True}
+
+    def fake_dsh_turn(**kwargs: Any) -> dict[str, Any]:
+        calls["dsh"] += 1
+        payload: dict[str, Any] = {
+            "result_kind": "replan_required",
+            "classification": "dsh_replan",
+            "recommended_action": "Execute successor.",
+            "next_action": "Execute successor.",
+            "delivery_batch_scale": "single_surface",
+            "delivery_outcome": "outcome_progress",
+            "path_delta_mode": "unchanged",
+            "vision_unchanged_reason": "Same path.",
+            "summary": "DSH replan.",
+            "work_evidence": ["artifact:dsh-plan"],
+            "validation_evidence": ["check:dsh-plan"],
+        }
+        if not mode["missing"]:
+            payload["replan_successor_json"] = json.dumps({
+                "schema_version": "turn_replan_successor_v0",
+                "mode": "create_successor",
+                "text": "Follow-up step",
+                "priority": "P1",
+                "action_kind": "implement",
+                "target_key": "followup-step",
+            })
+        return {
+            "session_id": kwargs["session_id"],
+            "finish_reason": "stop",
+            "final_response": json.dumps(payload),
+            "events": [],
+        }
+
+    from loopx.cli_commands import turn as turn_command
+    from loopx.control_plane.turn_driver import host_binding
+
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _probe=None: True)
+    monkeypatch.setattr(turn_command, "operator_provider_environ", lambda **_kw: {"DEEPSEEK_API_KEY": "sk-fixture"})
+    monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", fake_dsh_turn)
+    rc_reject, out_reject = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--turn-instance-id", f"dsh-exec-reject-{provider}",
+        "--no-global-sync", "--execute",
+    ])
+    assert rc_reject == 1 and out_reject["status"] == "failed", out_reject
+    assert out_reject.get("validation_stage") == "host_result_contract", out_reject
+    assert calls["dsh"] == 1
+
+    mode["missing"] = False
+    real_publish = turn_run_once_command.publish_settled_replan_successor
+    monkeypatch.setattr(
+        turn_run_once_command,
+        "publish_settled_replan_successor",
+        lambda **_kw: (_ for _ in ()).throw(SystemExit(73)),
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        _cli_json([
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "run-once", "--host", "dsh", "--execution-mode", "isolated-headless",
+            "--goal-id", "loopx-turn-fixture",
+            "--agent-id", "codex-fixture", "--project", str(host_project),
+            "--turn-instance-id", f"dsh-exec-ok-{provider}",
+            "--no-global-sync", "--execute",
+        ])
+    assert exc_info.value.code == 73
+    assert calls["dsh"] == 2
+    monkeypatch.setattr(turn_run_once_command, "publish_settled_replan_successor", real_publish)
+
+    journal = _find_turn_journal_by_instance(runtime, f"dsh-exec-ok-{provider}")
+    assert journal["status"] == "committed"
+    listed_pre = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
+    assert [t for t in listed_pre["todos"] if t.get("status") == "open"] == [], listed_pre
+    deferred_pre = [
+        t for t in listed_pre["todos"]
+        if t.get("status") == "deferred" and t.get("title") == "Follow-up step"
+    ]
+    assert len(deferred_pre) == 1, listed_pre
+    staged_id = str(deferred_pre[0]["todo_id"])
+    locator_path = runtime / "goals" / "loopx-turn-fixture" / "replan-successors" / f"{staged_id}.json"
+    assert locator_path.is_file()
+
+    rc_recover, out_recover = _cli_json([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--resume-turn-key", journal["turn_key"], "--no-global-sync", "--execute",
+    ])
+    assert rc_recover == 0 and out_recover["status"] == "committed", out_recover
+    assert out_recover.get("replayed") is True, out_recover
+    assert calls["dsh"] == 2
+    assert not locator_path.exists()
+    _assert_successor_published(registry, runtime, staged_id)
+
+    # 7. _prepare_dsh_session handles agent-scoped Todo-less session persistence & resume.
+    monkeypatch.setattr(turn_dsh_host, "version", lambda _distribution: "0.2.2rc2")
+    dsh_identity = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": ""}
+    dsh_profile = {
+        "provider": "deepseek-official", "model": "fixture-model", "reasoning_effort": "high",
+        "max_tokens": 16384, "workspace": project, "session_root": tmp_path / "dsh-home", "env": {},
+        "session_id": "dsh-agent-session",
+    }
+    assert turn_dsh_host._prepare_dsh_session(
+        runtime, None, {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume", "binding_scope": "todo"}}},
+        dsh_identity, dsh_profile,
+    ) is None
+    agent_req = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume", "binding_scope": "agent"}}}
+    created = turn_dsh_host._prepare_dsh_session(runtime, None, agent_req, dsh_identity, dsh_profile)
+    assert created is not None and created.store_created is not None
+    created.store_created()
+    agent_req["session"]["action"] = "resume"
+    restored = turn_dsh_host._prepare_dsh_session(runtime, None, agent_req, dsh_identity, dsh_profile)
+    assert restored is not None and restored.resume_existing is True

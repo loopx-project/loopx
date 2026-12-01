@@ -21,6 +21,7 @@ from ..control_plane.runtime.status_projection_cache import (
 from ..control_plane.turn_driver import (
     build_loopx_turn_plan,
     load_loopx_turn_plan_from_journal,
+    resolve_turn_session_scope,
 )
 from .turn_inspection import handle_turn_journal_inspection
 from .turn_registration import register_turn_commands as register_turn_commands
@@ -439,15 +440,22 @@ def _handle_turn_command_scoped(
                         raise ValueError(preparation_error)
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
-            session_scope = (args.session_scope if args.host in {"codex-cli", "codex-app-server"}
-                             and not getattr(args, "codex_operation_tools", False) else "todo")
-            if args.host in {"codex-cli", "codex-app-server"} and delegated_context and delegated_context.get("request_subject") is not None:
-                session_scope = "agent"
+            session_scope = resolve_turn_session_scope(
+                host=args.host,
+                requested_session_scope=args.session_scope,
+                codex_operation_tools=bool(getattr(args, "codex_operation_tools", False)),
+                dsh_operation_module=dsh_operation_module,
+                dsh_runner=getattr(args, "dsh_runner", None),
+                delegated_request=bool(
+                    delegated_context and delegated_context.get("request_subject") is not None
+                ),
+                decision=decision,
+            )
             if native_session_binding_resolver is not None:
                 session_binding = native_session_binding_resolver(decision)
             if (
                 ((args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
-                 or (builtin_dsh_session and decision.get("selected_todo")))
+                 or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent")))
                 and not resume_requested
                 and not getattr(args, "resume_turn_key", None)
                 and args.iteration_context != "fresh"

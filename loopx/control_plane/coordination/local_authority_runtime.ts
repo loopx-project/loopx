@@ -1287,8 +1287,9 @@ export async function updateLocalCoordinationTodo(
       "active_goal_registry_path"].some(field => Object.hasOwn(input, field))) {
       throw new TypeError("Todo update admission and revision fields require request v2");
     }
-    if (input.active_goal_registry_path !== undefined &&
-        (typeof input.active_goal_registry_path !== "string" || !isAbsolute(input.active_goal_registry_path))) {
+    const activeGoalRegistryPath = input.active_goal_registry_path;
+    if (activeGoalRegistryPath !== undefined &&
+        (typeof activeGoalRegistryPath !== "string" || !isAbsolute(activeGoalRegistryPath))) {
       throw new TypeError("active_goal_registry_path must be an absolute path");
     }
     const grants = reviewed ? input.lifecycle_grants : [];
@@ -1319,8 +1320,8 @@ export async function updateLocalCoordinationTodo(
             expected_provider_revision: requireAuthorityStoreId(input.expected_provider_revision, "expected_provider_revision")}),
           ...(input.expected_registry_sha256 == null ? {} : {
             expected_registry_sha256: claimAgentValue(input.expected_registry_sha256, "expected_registry_sha256")}),
-          ...(input.active_goal_registry_path == null ? {} : {
-            active_goal_registry_path: input.active_goal_registry_path}),
+          ...(activeGoalRegistryPath === undefined ? {} : {
+            active_goal_registry_path: activeGoalRegistryPath}),
         } : {}),
         lease_idempotency_key: input.lease_idempotency_key == null ? null :
           requireAuthorityStoreId(input.lease_idempotency_key, "lease_idempotency_key"),

@@ -809,8 +809,10 @@ def execute_turn_run_once(
             if dsh_operation or (not getattr(args, "dsh_runner", None)
                                  and (payload.get("session") or {}).get("action") == "resume"):
                 def resolve_dsh_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
+                    session_scope = str((payload.get("session", {}).get("context_policy") or {}).get("binding_scope") or "todo")
                     return codex_cli_session_binding(
                         runtime_root, goal_admission=goal_admission, host="dsh",
+                        session_scope=session_scope,
                         ordinary_dsh=not dsh_operation,
                         **({"work_contract": payload["work_contract"]} if "work_contract" in payload
                            else {"turn_envelope": envelope}),
