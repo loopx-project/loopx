@@ -1080,10 +1080,13 @@ function legacyRecommendationFallbackReferences(payload: JsonObject): JsonObject
 }
 
 function presentationDetailFlags(request: JsonObject): {
+  includeVisionDetail: boolean;
   includeGoalAcceptanceDetail: boolean;
   includeAgentTodosDetail: boolean;
 } {
   return {
+    includeVisionDetail: request.include_vision_detail === undefined ? false
+      : requireBoolean(request.include_vision_detail, "include_vision_detail"),
     includeGoalAcceptanceDetail: request.include_goal_acceptance_detail === undefined ? false
       : requireBoolean(request.include_goal_acceptance_detail, "include_goal_acceptance_detail"),
     includeAgentTodosDetail: request.include_agent_todos_detail === undefined ? false
@@ -1094,12 +1097,13 @@ function presentationDetailFlags(request: JsonObject): {
 function buildContextPresentationPlan(
   payload: JsonObject,
   surface: unknown,
-  flags: {includeGoalAcceptanceDetail: boolean; includeAgentTodosDetail: boolean},
+  flags: ReturnType<typeof presentationDetailFlags>,
 ): JsonObject {
   return progressiveContextPlan(
     {
       payload,
       surface,
+      ...(flags.includeVisionDetail ? {include_vision_detail: true} : {}),
       ...(flags.includeGoalAcceptanceDetail ? {include_goal_acceptance_detail: true} : {}),
       ...(flags.includeAgentTodosDetail ? {include_agent_todos_detail: true} : {}),
     },
@@ -1597,7 +1601,8 @@ function capturedDecisionSelection(request: JsonObject): JsonObject {
   const initial = request.initial_read === true || request.list_fields === true
     && Array.isArray(request.select) && request.select.length === 1 && request.select[0] === "";
   const selection = capturedContextSelection(scoped, initial ? initialContextReadPointers(
-    context ?? requireJsonObject(request.context, "captured context"), INITIAL_CONTEXT_DECISION_FIELDS) : []);
+    context ?? requireJsonObject(request.context, "captured context"), INITIAL_CONTEXT_DECISION_FIELDS,
+    request.include_vision_detail === true) : []);
   const opening = context && selection.initial_read_plan ? readyWorkOpening(context) : undefined;
   return opening ? {...selection, inline_opening: opening} : selection;
 }

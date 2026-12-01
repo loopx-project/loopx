@@ -533,7 +533,8 @@ def model_context_reference(view: dict[str, Any], *, reader_argv: list[str] | No
                 reference_file=Path(view["first_read_reference"]), reader_argv=reader_argv)
         else:
             result["first_read_command"] = context_capture_read_command(Path(recovery["path"]), recovery["sha256"],
-                page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes, initial_read=True,
+                page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes,
+                initial_read="--initial-read" in shlex.split(view["first_read_command"]),
                 reference_file=Path(result["recovery"]["reference_file"]), reader_argv=reader_argv)
         if "remaining_read_command" in view:
             result["remaining_read_command"] = view["remaining_read_command"]
@@ -554,6 +555,7 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
                               first_read_budget: tuple[int, int],
                               page_attached: bool = False,
                               first_read_requested: bool = False,
+                              include_vision_detail: bool = False,
                               reader_argv: list[str] | None = None) -> dict[str, Any]:
     """Build the bounded native reference without publishing or registering it."""
     target = projected.get("target") if projected.get("schema_version") == "context_delivery_v1" else None
@@ -592,10 +594,10 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
     # The reference must fit even under an explicit small caller ceiling.
     def fits() -> bool:
         return len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= min(output_bytes, 7900)
-    if first_read_requested or initial_read_pointers:
+    if first_read_requested or initial_read_pointers or include_vision_detail:
         overview = result.pop("overview")
         instruction = result["instruction"]
-        if first_read_requested:
+        if first_read_requested and not include_vision_detail:
             instruction = ("If the initial selection names a Vision authoring step, select the complete vision_authoring object "
                 "at that step before composing a Vision. " + instruction)
         elif any(pointer.endswith("/vision_authoring/rule") for pointer in (initial_read_pointers or ())):
@@ -609,9 +611,11 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
         result["instruction"] = (first_read + ", without reading an older baseline. "
             "Read each complete optional attachment from its captured step before using it. " + instruction)
         first_page_bytes, first_output_bytes = first_read_budget
+        # If the explicit selection cannot be pinned, use the bounded full
+        # capture. The ordinary initial selector omits authoring detail.
         result["first_read_command"] = context_capture_read_command(current_path, current["sha256"],
             page_bytes=first_page_bytes, max_page_output_bytes=first_output_bytes,
-            initial_read=True, reader_argv=reader_argv)
+            initial_read=not include_vision_detail, reader_argv=reader_argv)
         if not fits():
             result.pop("first_read_command")  # A complete optional selection or the existing generic recovery.
             result["overview"] = overview

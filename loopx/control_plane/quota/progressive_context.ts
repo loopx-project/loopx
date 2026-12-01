@@ -343,6 +343,14 @@ function deferReadySettlementAuthoring(payload: JsonObject, deferred: JsonObject
   const attachments = at(payload, path);
   const explore = exploreResultWritebackAffordance();
   if (!isDeepStrictEqual(attachments, [explore])) return;
+  const sources = at(payload, ["interaction_contract", "agent_channel", "work_context", "sources"]);
+  // Existing Explore references resolve in this view. Preserve their owner
+  // when the graph already shares the attachment's guidance.
+  if (Array.isArray(sources) && sources.some(value => {
+    const source = jsonObject(value);
+    const graph = jsonObject(jsonObject(source?.content)?.graph);
+    return source?.kind === "explore_turn_context" && graph && Object.hasOwn(graph, "result_writeback_guidance_ref");
+  })) return;
   deferred.push({path, read_instruction:
     "Before using the optional Explore attachment, select its supporting_material_pointer through context_details. "});
   instructions.push({path, value: [{
@@ -581,6 +589,8 @@ export function progressiveContextPlan(request: JsonObject,
     extraReferences: readonly JsonObject[] = []): JsonObject {
   const includeGoalAcceptanceDetail = request.include_goal_acceptance_detail === undefined ? false
     : requireBoolean(request.include_goal_acceptance_detail, "include_goal_acceptance_detail");
+  const includeVisionDetail = request.include_vision_detail === undefined ? false
+    : requireBoolean(request.include_vision_detail, "include_vision_detail");
   if (request.include_agent_todos_detail !== undefined) {
     requireBoolean(request.include_agent_todos_detail, "include_agent_todos_detail");
   }
@@ -623,7 +633,7 @@ export function progressiveContextPlan(request: JsonObject,
     && !requiredCapabilities.has("explore")
     && payload.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
     && payload.replan_action_packet == null;
-  deferReadySettlementAuthoring(payload, deferred, instructions, allowExploreGraphDeferral);
+  if (!includeVisionDetail) deferReadySettlementAuthoring(payload, deferred, instructions, allowExploreGraphDeferral);
   const sources = at(payload, sourcePath);
   if (Array.isArray(sources)) sources.forEach((value, i) => {
     const source = jsonObject(value), content = jsonObject(source?.content);
@@ -782,6 +792,7 @@ function contextProjectionPlan(request: JsonObject): JsonObject {
   return progressiveContextPlan({
     payload: request.context,
     surface: request.surface,
+    ...(request.include_vision_detail === undefined ? {} : {include_vision_detail: request.include_vision_detail}),
     ...(request.include_goal_acceptance_detail === undefined ? {} : {include_goal_acceptance_detail: request.include_goal_acceptance_detail}),
     ...(request.include_agent_todos_detail === undefined ? {} : {include_agent_todos_detail: request.include_agent_todos_detail}),
   });
@@ -983,7 +994,9 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
     const sourceValues: ProjectionSourceValues = new WeakMap();
     const required = requiredNativeContext(request, sourceValues, projection);
     const observe = request.observe_first_read === true && !!jsonObject(required.context.selected_todo)?.todo_id;
-    const groups = observe || withReader ? initialContextReadGroups(required.context, decisionFields, openingBudget) : undefined;
+    const groups = observe || withReader
+      ? initialContextReadGroups(required.context, decisionFields, openingBudget, request.include_vision_detail === true)
+      : undefined;
     const openingSplit = withReader && groups ? prepareInitialOpening(required.context, groups, exactBody?.path) : undefined;
     const pointers = groups ? [...groups.opening, ...groups.remaining] : [];
     const initial = withReader && groups ? nativeContextReadPlan(required.context, pointers, groups, openingSplit) : undefined;
@@ -1163,8 +1176,9 @@ function nativeContextReadPlan(context: JsonObject, pointers: string[],
     ...(openingInstruction ? {opening_context_instruction: openingInstruction} : {})};
 }
 
-export function initialContextReadPointers(context: JsonObject, decisionFields: readonly string[]): string[] {
-  const {opening, remaining} = initialContextReadGroups(context, decisionFields);
+export function initialContextReadPointers(context: JsonObject, decisionFields: readonly string[],
+    includeVisionDetail = false): string[] {
+  const {opening, remaining} = initialContextReadGroups(context, decisionFields, undefined, includeVisionDetail);
   return [...opening, ...remaining];
 }
 
@@ -1258,7 +1272,8 @@ function managerReturnAttention(value: unknown, requiredReads: unknown[]): JsonO
   return attention;
 }
 
-function initialContextReadGroups(context: JsonObject, decisionFields: readonly string[], openingBudget?: number): {
+function initialContextReadGroups(context: JsonObject, decisionFields: readonly string[], openingBudget?: number,
+    includeVisionDetail = false): {
   opening: string[]; remaining: string[]; deferredSuggestedOutcomes?: string[];
 } {
   const object = (value: unknown): JsonObject | undefined =>
@@ -1538,6 +1553,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     include(...source, "content", "todo", "text");
     include(...source, "content", "todo", "note");
     include(...source, "content", "graph", "guidance");
+    if (includeVisionDetail && sourceRow?.kind === "explore_turn_context")
+      include(...source, "content", "graph", "result_writeback_guidance_ref");
     include(...source, "content", "graph", "recent_findings");
     include(...source, "content", "graph", "result_page");
     include(...source, "content", "harness", "guidance");
@@ -1584,13 +1601,16 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       const step = object(value), stepPath = [...planPath, "ordered_steps", stepIndex];
       if (!step) { include(...stepPath); return; }
       for (const field of Object.keys(step)) {
-        if (field === "vision_authoring" && knownVisionAuthoring(step)) {
+        if (!includeVisionDetail && field === "vision_authoring" && knownVisionAuthoring(step)) {
           // Keep the decision and continuation policy at admission. Field limits
           // and worked examples are read from this step when writing the Vision.
           for (const key of ["schema_version", "rule", "continuation_review"]) include(...stepPath, field, key);
           continue;
         }
-        if (field !== "optional_attachments" || !Array.isArray(step[field])) { include(...stepPath, field); continue; }
+        if (includeVisionDetail || field !== "optional_attachments" || !Array.isArray(step[field])) {
+          include(...stepPath, field);
+          continue;
+        }
         step[field].forEach((attachment, attachmentIndex) => {
           const path = [...stepPath, field, attachmentIndex];
           if (object(attachment)?.required !== false) { include(...path); return; }

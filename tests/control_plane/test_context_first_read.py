@@ -71,6 +71,83 @@ def test_cold_ready_reader_keeps_full_authoring_when_navigation_costs_more(tmp_p
     assert _spend_run_count(runtime) == 0
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("native", [False, True])
+def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkeypatch, provider, native):
+    from test_codex_context_lifecycle import setup
+    from test_quota_settlement_cli import (
+        AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
+        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+    )
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_read_only_todo(project)
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["explore_graph"] = {"enabled": True}
+    registry.write_text(json.dumps(configuration))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    captures, journal = tmp_path / "captures", tmp_path / "journal"
+    if native:
+        journal.mkdir(mode=0o700)
+        setup(journal, monkeypatch)
+
+    def cli(*args):
+        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        assert code == 0 and result["ok"], result
+        return result
+
+    lane = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    turn = "explicit-vision-authoring"
+    cli("todo", "claim", *lane, "--todo-id", TODO_ID, "--claimed-by", AGENT_ID)
+    view = cli("quota", "should-run", "--codex-app", "--context-delivery", "on", "--include-detail", "vision",
+        *lane, "--todo-id", TODO_ID, "--turn-instance-id", turn,
+        "--decision-output-dir", str(captures),
+        *(("--codex-context-dir", str(journal)) if native else ()))
+    original = json.loads((captures / "decision.json").read_bytes())
+    interaction = original["interaction_contract"]
+    steps = interaction["cli_channel"]["settlement_plan"]["ordered_steps"]
+    step_index, = (i for i, step in enumerate(steps) if step["kind"] == "durable_writeback")
+    step_path = f"/interaction_contract/cli_channel/settlement_plan/ordered_steps/{step_index}"
+    writeback = steps[step_index]
+    sources = interaction["agent_channel"]["work_context"]["sources"]
+    explore_index, = (i for i, row in enumerate(sources) if row.get("kind") == "explore_turn_context")
+    graph_path = f"/interaction_contract/agent_channel/work_context/sources/{explore_index}/content/graph"
+    guidance_ref = sources[explore_index]["content"]["graph"]["result_writeback_guidance_ref"]
+    assert guidance_ref.endswith(f"ordered_steps[{step_index}].optional_attachments[0].guidance")
+
+    recovery = view["recovery"]
+    _, reference = read_context_read_reference(recovery["reference_file"])
+    values = {}
+    pages = 0
+    for route in ("first_read_command", "remaining_read_command"):
+        command = view.get(route)
+        parts = []
+        while command:
+            words = shlex.split(command)
+            for option in ("--page-bytes", "--max-page-output-bytes"):
+                words[words.index(option) + 1] = "6000"
+            _, selected = read_context_read_reference(words[words.index("--reference-file") + 1])
+            assert selected["sha256"] == reference["sha256"]
+            page = cli(*words[words.index("quota"):])
+            assert len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode()) <= 6000
+            parts.append(page["content"])
+            pages += 1
+            command = page.get("next_command")
+        if parts:
+            values.update(selected_context_values("".join(parts)))
+    assert pages > 1
+    assert values[step_path + "/vision_authoring"] == writeback["vision_authoring"]
+    assert values[step_path + "/optional_attachments"] == writeback["optional_attachments"]
+    assert values[graph_path + "/result_writeback_guidance_ref"] == guidance_ref
+    assert values[step_path + "/optional_attachments/0/guidance"] == writeback["optional_attachments"][0]["guidance"]
+    assert values["/heartbeat_receipt"] == original["heartbeat_receipt"]
+    assert _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
+
+
 def test_small_native_navigation_keeps_both_reader_routes():
     from loopx.cli_commands.quota_context_reader import _native_context_reference, _native_output_bytes
 
@@ -612,8 +689,9 @@ def test_prepared_initial_read_keeps_exact_body_without_retransmitting_unused_pr
     assert Path(view["recovery"]["path"]).read_bytes() == raw
 
 
+@pytest.mark.parametrize("include_vision_detail", [False, True])
 def test_initial_navigation_keeps_the_original_recipe_when_cursor_metadata_is_unwritable(
-    tmp_path, monkeypatch, decision,
+    tmp_path, monkeypatch, decision, include_vision_detail,
 ):
     import errno
     from loopx.cli_commands import quota_capture
@@ -622,9 +700,25 @@ def test_initial_navigation_keeps_the_original_recipe_when_cursor_metadata_is_un
         raise OSError(errno.ENOSPC, "synthetic cursor metadata unavailable")
 
     monkeypatch.setattr(quota_capture, "write_context_read_reference", unavailable)
-    view = native_context_capture_view(decision, tmp_path)
+    view = native_context_capture_view(decision, tmp_path, include_vision_detail=include_vision_detail)
     assert "first_read_reference" not in view
-    assert "--initial-read" in view["first_read_command"]
+    assert ("--initial-read" in view["first_read_command"]) is not include_vision_detail
+    if include_vision_detail:
+        view = model_context_reference(view)
+        assert "--initial-read" not in view["first_read_command"]
+        words = shlex.split(view["first_read_command"])
+        args = Namespace(reference_file=words[words.index("--reference-file") + 1],
+            offset=0, page_bytes=64000, max_page_output_bytes=64000, format="json")
+        parts = []
+        while True:
+            page = read_context_capture(args)
+            assert page["ok"]
+            parts.append(page["content"])
+            if page["eof"]:
+                break
+            args.offset = page["next_offset"]
+        assert json.loads("".join(parts)) == decision
+        return
     page, values = read_selection(view["first_read_command"])
     assert page["ok"] and page["eof"]
     assert values["/goal_boundary"] == decision["goal_boundary"]

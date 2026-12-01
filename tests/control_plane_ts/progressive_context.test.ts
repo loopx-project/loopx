@@ -5,6 +5,7 @@ import {exploreResultWritebackAffordance} from "../../loopx/control_plane/capabi
 import {contextReadSectionDigests, initialContextReadPointers,
   prepareProgressiveContextDelivery, progressiveContextPlan} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
+import {referenceExploreGuidance} from "../../loopx/control_plane/quota/turn_envelope_references.ts";
 import {FULL_OUTCOME_READ_GUIDANCE, PROGRESSIVE_OUTCOME_READ_GUIDANCE} from "../../loopx/control_plane/work_items/interaction_contract.ts";
 
 const outcome = {id: "o", objective: "Keep all requirements.", revision: 1, owner_agent_id: "a", todo_ids: ["t"],
@@ -293,6 +294,16 @@ test("ready work defers exact settlement authoring to the original capture", () 
   const research = {...payload, selected_todo: {...payload.selected_todo, required_capabilities: ["explore"]}};
   const researchView = progressiveContextPlan({surface: "quota_packet", payload: research}) as typeof view;
   assert.deepEqual(researchView.deferred.map(row => row.path), [[...path, "vision_authoring"]]);
+  const shared = referenceExploreGuidance({...payload, interaction_contract: {...payload.interaction_contract,
+    agent_channel: {...payload.interaction_contract.agent_channel, work_context: {sources: [{
+      kind: "explore_turn_context",
+      content: {ok: true, graph_enabled: true, graph: {result_writeback_guidance: explore.guidance}},
+    }]}}}});
+  const sharedView = progressiveContextPlan({surface: "quota_packet", payload: shared}) as typeof view;
+  assert.deepEqual(sharedView.deferred.map(row => row.path), [[...path, "vision_authoring"]]);
+  assert.deepEqual(progressiveContextPlan({
+    surface: "quota_packet", payload: shared, include_vision_detail: true,
+  }).deferred, []);
 });
 
 test("bounded ready opening discloses omitted suggested outcome parents before dependent work", () => {

@@ -969,6 +969,12 @@ complete instructions in this Turn's immutable capture. This deferral applies on
 when the native reader can reduce its initial selection, including navigation and
 any opening plus remainder. Ordinary selection still works with the original
 authoring fields when their deferred view offers no measured reduction.
+`quota should-run --include-detail vision` delivers the complete Vision and
+settlement attachments through its initial read and page continuations. Existing
+Explore guidance references keep their target in the same view.
+
+`quota should-run --include-detail vision` 在首读和后续分页中交付完整的 Vision
+编写说明及结算附件。已有 Explore 指引引用仍可在同一视图中解析。
 
 就绪的渐进视图可以内联 Vision 规则与结算命令，并通过
 `supporting_material_pointer` 指向完整编写说明。在编写 Vision 或使用按需

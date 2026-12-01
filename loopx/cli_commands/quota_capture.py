@@ -62,6 +62,7 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
                                 first_read_page_bytes: int | None = None,
                                 page_attached: bool = False,
                                 include_work_opening: bool = False,
+                                include_vision_detail: bool = False,
                                 reader_argv: list[str] | None = None,
                                 initial_read_plan: dict[str, Any] | None = None) -> dict[str, Any]:
     """Publish the cheaper readable native transport for an already-decided view.
@@ -135,7 +136,8 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     if stateless_navigation:
         try:
             navigation_plan = _turn_envelope_result("context_select", context=current_document,
-                select=[""], list_fields=True, include_initial_read_plan=True, normal_work_initial_read=True)
+                select=[""], list_fields=True, include_initial_read_plan=True, normal_work_initial_read=True,
+                **({"include_vision_detail": True} if include_vision_detail else {}))
         except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
             pass
         else:
@@ -173,7 +175,8 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
             progressive_enabled=progressive_enabled,
             initial_read_reference=initial_read_reference,
             page_bytes=page_bytes, output_bytes=output_bytes, first_read_budget=first_read_budget,
-            page_attached=page_attached, first_read_requested=stateless_first_read, reader_argv=reader_argv)
+            page_attached=page_attached, first_read_requested=stateless_first_read,
+            include_vision_detail=include_vision_detail, reader_argv=reader_argv)
 
     if typed and mode == "delta":
         result = None
@@ -337,6 +340,7 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         progressive_enabled=progressive_enabled,
         captured_decision=decision_ref,
         max_page_output_bytes=getattr(args, "max_page_output_bytes", None),
+        include_vision_detail="vision" in detail_sections,
         include_goal_acceptance_detail="goal_acceptance" in detail_sections,
         include_agent_todos_detail="agent-todos" in detail_sections)
     recovery = prepared.delivery.get("recovery")
@@ -344,6 +348,7 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         progressive_enabled=progressive_enabled, initial_read_plan=prepared.initial_read_plan,
         metadata={"capture_sha256": capture_id, **({"recovery": recovery} if recovery is not None else {})},
         include_work_opening=getattr(args, "quota_command", None) == "should-run",
+        include_vision_detail=progressive_enabled and "vision" in detail_sections,
         max_page_output_bytes=getattr(args, "max_page_output_bytes", None), reader_argv=reader_argv)
     return _present_work_opening(view, reader_argv=reader_argv,
         output_limit=getattr(args, "max_page_output_bytes", None))
@@ -404,7 +409,8 @@ def progressive_context_capture_view(payload: dict[str, Any], args: argparse.Nam
         metadata={"context_delivery": native_context_activation(args),
             **({"capture_sha256": args.capture_sha256} if getattr(args, "capture_sha256", None) else {})},
         max_page_output_bytes=getattr(args, "max_page_output_bytes", None), page_attached=page_attached,
-        include_work_opening=getattr(args, "quota_command", None) == "should-run", reader_argv=reader_argv)
+        include_work_opening=getattr(args, "quota_command", None) == "should-run",
+        include_vision_detail="vision" in detail_sections, reader_argv=reader_argv)
     readable = _present_work_opening(view, reader_argv=reader_argv,
         output_limit=getattr(args, "max_page_output_bytes", None))
     # Small results need no extra navigation. The complete original and required

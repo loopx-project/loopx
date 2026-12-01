@@ -1093,6 +1093,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           hook_session: str | None = None,
                           saved_capture: bool = False,
                           publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+                          include_vision_detail: bool = False,
                           include_goal_acceptance_detail: bool = False,
                           include_agent_todos_detail: bool = False,
                           ) -> NativeContextPreparation:
@@ -1200,6 +1201,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                             "command_template": recovery["command"] + " --select '<pointer>'",
                         } if presentation else None, consumed_pointers=state.get("consumed_pointers"),
                         observe_first_read=progressive,
+                        include_vision_detail=include_vision_detail,
                         include_goal_acceptance_detail=include_goal_acceptance_detail,
                         include_agent_todos_detail=include_agent_todos_detail)
                 except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
