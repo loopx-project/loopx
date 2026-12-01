@@ -355,6 +355,32 @@ constraints. Policy benefit requires matched budgets and complete costs.
 [LoopX source revision](https://github.com/loopx-project/loopx/tree/1af849a8a45aebe62fa447ae6f73accf21a4ed6c)
 [Trace the forecast, counterevidence, artifact and settlement for each original Turn](https://github.com/loopx-project/loopx/pull/9683#issuecomment-7294469329).
 
+**Handoff to independent validation under a Host limit (2026-12-01).** Two
+frozen local tasks compared current guidance and guidance to hand off earlier
+to the same mandatory postcondition. Each arm used isolated SQLite and native Codex CLI
+0.172.0 with GPT-5.6-Sol at medium effort. Each task used one Host attempt per arm.
+The arm order in the table is the execution order for that task.
+
+| Task and Host limit | Assigned guidance | Prior probability of original Turn acceptance | Original postcondition | Quota debits |
+| --- | --- | --- | --- | --- |
+| Receipt recovery, 75 s | Current | 90% | Host stop unconfirmed, check unrun | 0 |
+| Receipt recovery, 75 s | Earlier handoff | 88% | 80/80, committed | 1 |
+| Research page readback, 120 s | Earlier handoff | 92% | 51/51, committed | 1 |
+| Research page readback, 120 s | Current | 97% | 51/51, committed | 1 |
+
+The first run wrote no durable work or debit. Its exact saved artifact passed
+80/80 in a separate diagnostic rerun after termination. The original
+postcondition remained unrun. All three committed Turns replayed without new
+Host work, writeback or debit. On the page task, the structured final result
+appeared at 55.320 seconds with earlier-handoff guidance and 48.669 with current
+guidance, measured from native start. Preparation through validation took 68.365
+and 62.202 seconds, respectively.
+Final model usage was unavailable for the failed run. Account billing and study
+design effort remain unmeasured. The observed difference in original acceptance
+covers one tight-budget pair. Matched policy benefit and forecast calibration
+remain open. [Read back observed handoff, original validation and replay for each Turn](https://github.com/loopx-project/loopx/pull/9688#issuecomment-7296065904).
+[LoopX source revision](https://github.com/loopx-project/loopx/tree/21c6ddf4782617b2eec4f733010bf8c79ed7e3d2)
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
