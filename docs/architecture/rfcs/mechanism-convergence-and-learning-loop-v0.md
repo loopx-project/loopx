@@ -339,6 +339,23 @@ experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
 [Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
 
+**Request usage in the saved sessions.** The request records reconciled with
+the native cumulative counters in all 24 sessions from the three comparisons
+below. The counts deduplicate model responses. The saved sessions contained
+no compaction requests, so the ordinary and all-request counter bases coincide.
+
+| Registered comparison | Sessions checked | Current-method requests | Planning requests |
+| --- | ---: | ---: | ---: |
+| Six from-start pairs | 12/12 | 50 | 54 |
+| Two held-out pairs | 4/4 | 17 | 21 |
+| Four selective-planning pairs | 8/8 | 27 | 30 |
+
+The counts retain the from-start Turn that did not commit and both arms that
+failed the held-out task. Planning used more recorded requests in each
+comparison. Billing and study effort remain open.
+[Per-session reconciliation receipt](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001) and
+[request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
+
 **Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
 the same synthetic task and accepted incumbent on isolated SQLite. Each Host
 had a 180-second cap. The fixture varied only the remaining evaluator credits.
@@ -465,6 +482,36 @@ The three Complete Turn arms each lacked the assigned digest and EOF on at
 least one wake, so the preregistered strict wire comparison had no eligible
 pair. This fixed-order sample records the observed reads, usage and outcomes.
 [Source-bound counts and retry readback](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733).
+
+### C1 same-session constraint change
+
+A separate fixed-order pair ran Complete Turn first, followed by the original
+quota control using the qualified historical stdio port. Both arms used File,
+Codex App server 0.172.0 and GPT-5.6-Sol at medium effort, with two wakes capped
+at 140 seconds each. After the first settlement, the canonical Todo update
+changed a required output value. Neither the next prompt nor the input file
+contained that value. In both arms the second proof used the new value and kept
+the first proof intact. Each original wake admitted and settled once.
+[Complete Turn source](https://github.com/loopx-project/loopx/tree/8af533a8dca3b04ac5678d0cda18198ebf6ce6f8)
+· [Pinned control tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474)
+· [Receipt for this paired run](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750427603).
+
+The Complete Turn arm made two capture reads on the first wake to obtain the
+required value. On the second, its five reads supplied the updated value and
+reconstructed the assigned 19,707-byte Delta from results at the App tool
+boundary, with contiguous byte offsets and matching SHA-256. The first wake
+qualifies the facts needed for that proof.
+
+| Arm | Uncached input tokens | Cached input tokens | Output tokens | Capture reads | Setup through receipt checks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original quota packet | 72,420 | 1,055,104 | 5,250 | 0 | 159.555 s |
+| Complete Turn | 53,715 | 820,736 | 6,523 | 7 | 190.770 s |
+
+The App's last and cumulative usage figures reconciled across 24 observed
+updates in the control and 22 in Complete Turn. In this pair Complete Turn used
+less input and more output, with longer elapsed time. Provider-side request
+coverage, billing and study effort remain unmeasured. The single pair does not
+qualify default adoption or complete-cost benefit.
 
 ### C1 staged replan on the native App
 

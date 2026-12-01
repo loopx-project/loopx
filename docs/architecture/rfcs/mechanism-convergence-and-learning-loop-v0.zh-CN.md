@@ -301,6 +301,19 @@ Codex CLI 0.172.0、中等推理强度的 GPT-5.6-Sol，每个任务各一次 Ho
 账单和试验设计耗时尚未测量。当前样本未证实选择性规划能改善结果或降低已测成本。
 [逐轮复算结算、独立检查、预测顺序及耗时误差](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898)。
 
+**已保存会话的逐请求用量。** 下列三组对照的 24 个会话均完成逐请求与原生累计计数的对账。
+请求按模型响应标识去重。已保存的轨迹中没有压缩请求，两种累计口径在这些会话中相同。
+
+| 登记的对照 | 已核对会话 | 现行方法请求数 | 规划组请求数 |
+| --- | ---: | ---: | ---: |
+| 六对从头对照 | 12/12 | 50 | 54 |
+| 两对留出任务 | 4/4 | 17 | 21 |
+| 四对选择性规划 | 8/8 | 27 | 30 |
+
+请求数计入从头对照中未结算的 Turn，也计入留出任务失败的两组。各组对照中，规划组记录的请求数均更多。
+计费和试验人力仍未测量。[逐会话对账回执](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001)和
+[逐请求对账契约](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage)。
+
 **预算与反证（2026-11-30）。** 两次原生 Codex Turn 使用同一合成任务和已验收产物作为起点，
 各用隔离 SQLite，Host 时限均为 180 秒。用例只调整剩余评估额度。剩余 3 个额度时，Host 保留原产物，
 未消耗评估额度。剩余 7 个额度时，探测发现 4 个尾部违规，反驳了初筛的零违规预测。Host 读到该结果后
@@ -393,6 +406,30 @@ Complete Turn 由运行时负责扣额，额外一次捕获内容补读返回了
 三组 Complete Turn 都至少有一次唤醒未观察到指定摘要和 EOF，按预登记规则没有
 合格的完整读页对照。这轮固定顺序用例记录了实际补读、用量和结果。
 [绑定源码的计数与补跑读回](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733)。
+
+### C1 同会话约束变更
+
+另做一组固定顺序的配对。先跑 Complete Turn，再跑使用已验证历史 stdio 端口的原始
+quota。两组均使用 File、Codex App server 0.172.0 和中等推理强度的 GPT-5.6-Sol，
+两轮各限 140 秒。首轮结算后，通过权威 Todo 更新修改产物的必填值，下一轮的 prompt
+和输入文件均未给出该值。两组的第二份产物都采用了新值，首轮产物保持不变。每个原
+wake 均只准入并结算一次。
+[Complete Turn 源码](https://github.com/loopx-project/loopx/tree/8af533a8dca3b04ac5678d0cda18198ebf6ce6f8) ·
+[固定对照源码](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474) ·
+[本次配对回执](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750427603)。
+
+Complete Turn 首轮通过两次捕获读取取得所需值。第二轮通过五次捕获取得新值，并从
+App 工具返回拼回 19,707 字节的指定 Delta，偏移连续且 SHA-256 一致。首轮验收覆盖
+写入产物所需的事实。
+
+| 对照组 | 未缓存输入 token | 缓存输入 token | 输出 token | 捕获读取次数 | 从准备到回执核验 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原始 quota packet | 72,420 | 1,055,104 | 5,250 | 0 | 159.555 秒 |
+| Complete Turn | 53,715 | 820,736 | 6,523 | 7 | 190.770 秒 |
+
+App 的单次与累计用量逐条对齐，原始 quota 有 24 次已观察更新，Complete Turn 有
+22 次。本组 Complete Turn 用了更少输入和更多输出，耗时更长。服务端请求覆盖、计费和
+试验人力仍未测量。默认采用和完整成本收益继续按原条件验收。
 
 ### C1 原生 App 分阶段重规划
 
