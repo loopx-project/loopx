@@ -847,6 +847,20 @@ def execute_turn_run_once(
                 )
 
             else:
+                if (
+                    args.execute
+                    and getattr(args, "resume_turn_key", None)
+                    and not getattr(args, "dsh_runner", None)
+                ):
+                    from ..control_plane.turn_driver.journal_store import turn_journal_path
+                    from ..hosts.dsh.context_pages import reclaim_abandoned_context_pages
+
+                    # An interrupted Turn can have used pages even if recovery
+                    # has no paging flag and stops before calling the Host.
+                    journal = turn_journal_path(
+                        runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
+                    )
+                    reclaim_abandoned_context_pages(journal.parent / "decisions")
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
@@ -939,9 +953,14 @@ def execute_turn_run_once(
             )
 
         execution_started = bool(args.execute)
-        unmeasurable_operation_host = (
+        unmeasurable_host_input = (
             (args.host == "codex-cli" and bool(getattr(args, "codex_operation_tools", False)))
-            or (args.host == "dsh" and bool(getattr(args, "dsh_operation_module", None)))
+            # The private page path is assigned after start admission. Until
+            # then the prepared renderer cannot measure the delivered prompt.
+            or (args.host == "dsh" and (
+                bool(getattr(args, "dsh_operation_module", None))
+                or bool(getattr(args, "dsh_context_pages", False))
+            ))
         )
         result = run_loopx_turn_once(
             payload,
@@ -984,7 +1003,7 @@ def execute_turn_run_once(
             ) if raw_argv is not None and goal_admission is not None else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=quiet_turn_option,
-            **({"host_input_renderer": None} if unmeasurable_operation_host else {}),
+            **({"host_input_renderer": None} if unmeasurable_host_input else {}),
         )
         if args.execute:
             if result.get("status") == "committed":

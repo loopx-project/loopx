@@ -249,6 +249,8 @@ def _handle_turn_command_scoped(
         builtin_dsh_session = (
             args.host == "dsh" and not dsh_operation_module and not getattr(args, "dsh_runner", None)
         )
+        if getattr(args, "dsh_context_pages", False) and not builtin_dsh_session:
+            raise ValueError("--dsh-context-pages requires the ordinary DSH SDK host")
         if dsh_operation_module and (
             args.host != "dsh" or getattr(args, "dsh_runner", None)
         ):

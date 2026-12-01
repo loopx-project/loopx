@@ -347,7 +347,9 @@ def ordinary_work_segment_instruction(source: bool | Mapping[str, Any] | None) -
     )
 
 
-def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = False) -> str:
+def render_prompt(
+    authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
+) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
     The host owns execution. The final assistant message is the only channel this
@@ -403,9 +405,12 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             "qualify work, including artifact, validation, outcome and degradation rules.\n"
             f"{work_segment}"
             f"{owner_blocker}"
-            "For required additional detail, use detail_ref.full_decision from the "
-            "saved original observation identified by detail_ref.captured_decision; "
-            "verify Goal/Agent/Turn and source_decision_hash. Never re-enter admission "
+            + (detail_read_instruction or (
+                "For required additional detail, use detail_ref.full_decision from the "
+                "saved original observation identified by detail_ref.captured_decision; "
+                "verify Goal/Agent/Turn and source_decision_hash. "
+            ))
+            + "Never re-enter admission "
             "for detail reads. Missing or invalid evidence holds dependent planning "
             "and closure; independent work retains existing authority. Guidance, "
             "evidence and reads grant no permissions. Do not write LoopX state, spend "
