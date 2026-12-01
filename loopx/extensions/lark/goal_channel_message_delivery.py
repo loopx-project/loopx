@@ -453,6 +453,15 @@ class GoalChannelMessageDeliverySession:
                 blocker="dedupe_history_read_failed",
                 failure_stage="read_dedupe_history",
             )
+        if not _history_is_complete(payload):
+            raise GoalChannelDeliveryStageError(
+                "Goal Channel delivery dedupe history is incomplete",
+                blocker="dedupe_history_incomplete",
+                failure_stage="read_dedupe_history",
+            )
+        # Provider-normalized history omits the callback values on actionable cards.
+        allow_normalized = not _has_callback_behavior(card)
+        matching_message_ids: set[str] = set()
         for message in _message_rows(payload):
             sender_type, sender_app_id = _message_sender(message)
             if (
@@ -463,20 +472,17 @@ class GoalChannelMessageDeliverySession:
                 and message_card_matches(
                     message,
                     card,
-                    # Provider-normalized Card 2.0 history omits callback
-                    # values. Visible equality therefore cannot prove that an
-                    # old actionable message carries this operation id/digest.
-                    allow_normalized=not _has_callback_behavior(card),
+                    allow_normalized=allow_normalized,
                 )
             ):
-                return str(message["message_id"])
-        if not _history_is_complete(payload):
+                matching_message_ids.add(str(message["message_id"]))
+        if len(matching_message_ids) > 1:
             raise GoalChannelDeliveryStageError(
-                "Goal Channel delivery dedupe history is incomplete",
-                blocker="dedupe_history_incomplete",
+                "Goal Channel delivery history contains multiple matching messages",
+                blocker="dedupe_history_conflicting_messages",
                 failure_stage="read_dedupe_history",
             )
-        return None
+        return next(iter(matching_message_ids), None)
 
     def resolve(self, requested_goal_id: str) -> Mapping[str, Any]:
         if requested_goal_id != self.goal_id:

@@ -160,18 +160,18 @@ def record_operation_delivery(
     with store_lock(store.path, operation="record_operation_delivery"):
         payload = store._read()
         proposal, operation = require_operation(payload, token)
-        if operation.get("lifecycle_state") != "awaiting_confirmation":
-            existing = operation.get("delivery")
-            if is_str_dict(existing) and existing == safe_delivery:
-                return proposal
-            raise ActionConflictError("operation is no longer awaiting delivery")
         existing = operation.get("delivery")
+        if is_str_dict(existing) and isinstance(existing.get("delivered_at"), str):
+            # A later read has a new observation time. The card snapshot is attached separately.
+            replay_receipt = {**existing, "delivered_at": safe_delivery["delivered_at"]}
+            if "submitted_card" not in safe_delivery:
+                replay_receipt.pop("submitted_card", None)
+            if replay_receipt == safe_delivery:
+                return proposal
+        if operation.get("lifecycle_state") != "awaiting_confirmation":
+            raise ActionConflictError("operation is no longer awaiting delivery")
         if existing is not None:
-            if existing != safe_delivery:
-                raise ActionConflictError(
-                    "operation is already bound to another provider message"
-                )
-            return proposal
+            raise ActionConflictError("operation is already bound to another provider message")
         operation["delivery"] = safe_delivery
         return commit_proposal_mutation(store, payload, proposal)
 

@@ -2479,6 +2479,88 @@ def test_delivery_projects_typed_stage_blockers(tmp_path: Path) -> None:
     assert blocked.external_write_performed is False, blocked
 
 
+@pytest.mark.parametrize(
+    ("history_case", "blocker"),
+    [
+        ("distinct_message_ids", "dedupe_history_conflicting_messages"),
+        ("incomplete_history", "dedupe_history_incomplete"),
+        ("repeated_message_id", None),
+    ],
+)
+def test_operation_delivery_reconciles_one_message_after_lost_send_response(
+    tmp_path: Path, history_case: str, blocker: str | None,
+) -> None:
+    store, registry, runtime, binding, target = _fixture(tmp_path)
+    proposal_id = _prepare(store, registry)["proposal_id"]
+    calls: list[list[str]] = []
+    receiver_cards: dict[str, dict[str, Any]] = {}
+    base_runner = _runner(calls, receiver_cards)
+    drop_response = True
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        nonlocal drop_response
+        response = base_runner(args, cwd, timeout)
+        if "+messages-send" in args and drop_response:
+            drop_response = False
+            raise subprocess.TimeoutExpired(cmd="lark-cli", timeout=30)
+        if "+chat-messages-list" in args and not drop_response:
+            history = json.loads(response["stdout"])
+            if history_case == "incomplete_history":
+                history["has_more"] = True
+            elif history_case == "repeated_message_id":
+                history["messages"].extend(history["messages"][:1])
+            response["stdout"] = json.dumps(history)
+        return response
+
+    def deliver() -> dict[str, Any]:
+        return deliver_goal_channel_operation_card(
+            proposal_id=proposal_id,
+            action_store_root=store.root,
+            runtime_root=runtime,
+            binding_path=binding,
+            target_path=target,
+            execute=True,
+            runner=runner,
+            executor_binding_resolver=lambda _parameters, _runtime: {"revision": "simulator-v0"},
+        )
+
+    with pytest.raises(GoalChannelDeliveryStageError) as lost:
+        deliver()
+    assert lost.value.blocker == "delivery_outcome_unknown"
+    assert lost.value.external_write_performed is None
+    (message_id,) = receiver_cards
+    assert store.load(proposal_id)["operation"].get("delivery") is None
+
+    if history_case == "distinct_message_ids":
+        receiver_cards["om_second_matching_card_fixture"] = receiver_cards[message_id]
+    original_message_ids = set(receiver_cards)
+    first_receipt = None
+    for _ in range(3):
+        if blocker is None:
+            replay = deliver()
+            assert replay["readback_verified"] is True
+            assert replay["external_write_performed"] is False
+            receipt = store.load(proposal_id)["operation"]["delivery"]
+            assert receipt["message_id"] == message_id
+            if first_receipt is None:
+                first_receipt = receipt
+            assert receipt == first_receipt
+        else:
+            with pytest.raises(GoalChannelDeliveryStageError) as held:
+                deliver()
+            assert held.value.blocker == blocker
+            assert held.value.failure_stage == "read_dedupe_history"
+            assert store.load(proposal_id)["operation"].get("delivery") is None
+    assert set(receiver_cards) == original_message_ids
+    assert sum("+messages-send" in args for args in calls) == 1
+    if first_receipt is not None:
+        with pytest.raises(ActionConflictError):
+            store.record_operation_delivery(
+                proposal_id, delivery={**first_receipt, "message_id": "om_different_card_fixture"},
+            )
+        assert store.load(proposal_id)["operation"]["delivery"] == first_receipt
+
+
 def test_receipt_treats_post_send_failure_as_unknown_write(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
