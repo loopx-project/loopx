@@ -509,6 +509,9 @@ ordinary admission, changed constraints in the same session, interrupted
 recovery, once-only settlement, and complete costs on the declared profile.
 [M1 prompt and evaluator](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179).
 
+The [published Runtime round trip](controller-executor-unified-contract-v0.md#runtime-release-roundtrip)
+qualifies cross-version CLI readback and local activation on File and SQLite.
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
