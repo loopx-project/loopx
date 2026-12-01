@@ -1,8 +1,9 @@
 """CI ownership, background cadence and PR/publication concurrency contracts."""
 from __future__ import annotations
 
-import re
 import json
+import re
+import shlex
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -403,24 +404,27 @@ def test_nightly_schedules_exist_and_release_publication_never_fires_on_schedule
 
 def test_package_smoke_prepares_each_distribution_output_once_before_workspace() -> None:
     steps = workflow("package-smoke")["jobs"]["core"]["steps"]
-    prepare_outputs: list[str] = []
-    for step in steps:
+    prepare = ["uv", "run", "--extra", "test", "python", "packages/loopx-core/prepare.py"]
+    preparations: dict[str, tuple[int, str]] = {}
+    for step_index, step in enumerate(steps):
         normalized = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
         for line in normalized.splitlines():
-            if "packages/loopx-core/prepare.py" in line:
-                match = re.search(r'--output\s+"([^"]+)"|--output\s+(\S+)', line)
-                assert match is not None, line
-                prepare_outputs.append(match.group(1) or match.group(2))
-    assert len(prepare_outputs) == len(set(prepare_outputs)), prepare_outputs
-    assert prepare_outputs.count("$RUNNER_TEMP/benchmark-source") == 1
-    toolkit_indices = [
-        idx for idx, step in enumerate(steps)
-        if "loopx-capability-benchmark-toolkit" in str(step.get("run", ""))
-    ]
-    workspace_indices = [
-        idx for idx, step in enumerate(steps)
-        if "loopx-workspace" in str(step.get("run", ""))
-    ]
-    assert len(toolkit_indices) == 1
-    assert len(workspace_indices) == 1
-    assert toolkit_indices[0] < workspace_indices[0]
+            if not line.lstrip().startswith("uv run "):
+                continue
+            command = shlex.split(line)
+            if command[:len(prepare)] != prepare:
+                continue
+            distribution = (
+                command[command.index("--distribution") + 1]
+                if "--distribution" in command else "loopx-core"
+            )
+            assert "--output" in command, command
+            assert distribution not in preparations, distribution
+            preparations[distribution] = (step_index, command[command.index("--output") + 1])
+
+    outputs = [output for _, output in preparations.values()]
+    assert len(outputs) == len(set(outputs)), outputs
+    toolkit_step, toolkit_output = preparations["loopx-capability-benchmark-toolkit"]
+    workspace_step, _ = preparations["loopx-workspace"]
+    assert toolkit_output == "$RUNNER_TEMP/benchmark-source"
+    assert toolkit_step < workspace_step
