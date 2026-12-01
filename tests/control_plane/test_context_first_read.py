@@ -19,6 +19,58 @@ from loopx.control_plane.turn_driver.decision_capture import capture_page_range
 from tests.control_plane.codex_checkpoint_fixture import selected_context_values
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_cold_ready_reader_keeps_full_authoring_when_navigation_costs_more(tmp_path, monkeypatch, provider):
+    from test_codex_context_lifecycle import setup
+    from test_quota_settlement_cli import (
+        AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
+        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+    )
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_read_only_todo(project)
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["explore_graph"] = {"enabled": True}
+    registry.write_text(json.dumps(configuration))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    journal, captures = tmp_path / "journal", tmp_path / "captures"
+    journal.mkdir(mode=0o700)
+    captures.mkdir(mode=0o700)
+    setup(journal, monkeypatch)
+
+    def cli(*args):
+        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        assert code == 0 and result["ok"], result
+        return result
+
+    def writeback(document):
+        plan = document["interaction_contract"]["cli_channel"]["settlement_plan"]
+        return next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
+
+    lane = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    turn = "cold-authoring"
+    cli("todo", "claim", *lane, "--todo-id", TODO_ID, "--claimed-by", AGENT_ID)
+    saved = captures / "original"
+    original = cli("quota", "should-run", "--codex-app", "--context-delivery", "off", *lane,
+        "--todo-id", TODO_ID, "--turn-instance-id", turn, "--decision-output-dir", str(saved))
+    path = saved / "decision.json"
+    raw = path.read_bytes()
+    step = writeback(original)
+    assert step["optional_attachments"][0]["guidance"]
+    view = cli("quota", "context-project", "--codex-app", "--context-delivery", "on", *lane,
+        "--turn-instance-id", turn, "--codex-context-dir", str(journal), "--decision-output-root", str(captures),
+        "--capture-file", str(path), "--capture-sha256", hashlib.sha256(raw).hexdigest())
+    _, current = read_context_read_reference(view["recovery"]["reference_file"])
+    required = json.loads(Path(current["path"]).read_bytes())
+    assert writeback(required) == step
+    assert "first_read_command" in view and path.read_bytes() == raw
+    assert _heartbeat_receipt_count(runtime, turn) == 1
+    assert _spend_run_count(runtime) == 0
+
+
 def test_small_native_navigation_keeps_both_reader_routes():
     from loopx.cli_commands.quota_context_reader import _native_context_reference, _native_output_bytes
 

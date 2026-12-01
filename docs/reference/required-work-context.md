@@ -965,12 +965,16 @@ A ready progressive view can keep the Vision rules and settlement commands
 inline and give the complete authoring instructions a `supporting_material_pointer`.
 Use `context_details.command_template` with that pointer before composing a
 Vision or using a deferred optional Explore attachment. The pointer addresses the
-complete instructions in this Turn's immutable capture.
+complete instructions in this Turn's immutable capture. This deferral applies only
+when the native reader can reduce its initial selection, including navigation and
+any opening plus remainder. Ordinary selection still works with the original
+authoring fields when their deferred view offers no measured reduction.
 
 就绪的渐进视图可以内联 Vision 规则与结算命令，并通过
 `supporting_material_pointer` 指向完整编写说明。在编写 Vision 或使用按需
 读取的可选 Explore 附件前，将该指针填入 `context_details.command_template`，
-从本轮不可变捕获中读取完整说明。
+从本轮不可变捕获中读取完整说明。原生读者的实际选择视图（含导航和可能的开场、剩余页）
+能缩小时才启用按需读取。没有节省时，原有编写字段仍可通过普通选读取得。
 
 Each progressive `context_details.source_path` names this Turn's complete immutable
 `projection.json`, including when a warm wire omits unchanged material. The current
