@@ -339,6 +339,7 @@ export function hydrateWork(history: StoredEvent[], live: StoredEvent[], snapsho
       const thought = thoughts.find(t => event.seq >= t.seq && event.seq <= Number(t.data.detail?.version));
       if (thought && (!localSeqs.has(thought.seq) || !localSeqs.has(Number(thought.data.detail?.version)))) continue;
     }
+    if ((event.type === 'turn.done' || event.type === 'turn.error') && events.get(event.seq)?.data.workDetail) continue;
     events.set(event.seq, event);
   }
   return [...events.values()].sort((a, b) => a.seq - b.seq);

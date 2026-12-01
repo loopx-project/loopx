@@ -110,6 +110,9 @@ const MIME: Record<string, string> = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
 };
 
 /** Constant-time check of a bearer token. Hashing first makes the length comparison safe. */
@@ -1571,7 +1574,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'POST' && sub === 'fork') {
         // An empty body copies the whole thread; `turnId` names the turn the copy ends with;
         // `lightweight: true` opens a fresh session on any agent/model with a 0-token progress anchor.
-        const body = await readJson(req);
+        const body = await readJson(req, MAX_TURN_BODY);
         return sendJson(
           res,
           201,
@@ -1579,6 +1582,8 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(typeof body?.turnId === 'string' ? { turnId: body.turnId } : {}),
             ...(typeof body?.agent === 'string' && body.agent.trim() ? { agent: body.agent.trim() } : {}),
             ...(typeof body?.model === 'string' && body.model ? { model: body.model } : body?.model === null ? { model: null } : {}),
+            ...(typeof body?.effort === 'string' && body.effort ? { effort: body.effort } : body?.effort === null ? { effort: null } : {}),
+            ...(typeof body?.speed === 'string' && body.speed ? { speed: body.speed } : body?.speed === null ? { speed: null } : {}),
             worktree: body?.worktree === true,
             ...(body?.grouped === true ? { grouped: true } : {}),
             ...(body?.lightweight === true ? { lightweight: true } : {}),
@@ -1586,6 +1591,8 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(body?.forkKind === 'fork' || body?.forkKind === 'handoff' || body?.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
             ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
             ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
+            ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
+            ...(Array.isArray(body?.references) && body.references.length ? { references: body.references } : {}),
           }),
         );
       }

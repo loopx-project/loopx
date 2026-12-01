@@ -7,6 +7,7 @@ existing worker and sandbox; private steward preparation remains distinct.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 from pathlib import Path
 import re
@@ -737,3 +738,127 @@ class ManagedSessionTurn:
             return receipt
 
         return validate
+
+
+def _compact_managed_monitor_entry(
+    row: Mapping[str, Any],
+    *,
+    signal_scope: Mapping[str, Any] | None,
+    protected_paths: list[Path],
+) -> dict[str, Any]:
+    """Build a bounded, path-redacted summary row for one managed monitor Todo."""
+    from ...chat import redact_local_paths
+
+    raw_title = str(row.get("title") or row.get("text") or "").strip()
+    entry: dict[str, Any] = {
+        "todo_id": str(row["todo_id"]),
+        "target_key": row.get("target_key"),
+        "task_class": row.get("task_class"),
+        "status": row.get("status"),
+        "cadence": row.get("cadence"),
+        "last_checked_at": row.get("last_checked_at"),
+        "next_due_at": row.get("next_due_at"),
+        "title": redact_local_paths(raw_title, protected_paths=protected_paths)[:240],
+    }
+    if row.get("unblocks_todo_id"):
+        entry["unblocks_todo_id"] = row["unblocks_todo_id"]
+    if isinstance(signal_scope, Mapping):
+        entry["signal_scope"] = dict(signal_scope)
+    return entry
+
+
+def bound_steward_managed_monitors(
+    controller: Any, session: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Project the managed Steward's own monitor status and open monitor Todos read-only."""
+    steward_context = session.get("steward_context")
+    if not isinstance(steward_context, Mapping):
+        return None
+    binding_id = str(steward_context.get("binding_id") or "").strip()
+    if not binding_id:
+        return None
+    project_contexts = getattr(controller, "project_contexts", None)
+    bindings = getattr(project_contexts, "conversation_bindings", None) if project_contexts is not None else None
+    if bindings is None:
+        return None
+    try:
+        rows = bindings.read().get("bindings") or []
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    binding = next(
+        (row for row in rows if isinstance(row, Mapping) and row.get("binding_id") == binding_id),
+        None,
+    )
+    if binding is None:
+        return None
+    actor = binding.get("managed_actor")
+    if not isinstance(actor, Mapping):
+        return None
+    goal_id = str(actor.get("goal_id") or "")
+    agent_id = str(actor.get("agent_id") or "")
+    try:
+        health = StewardManagedMode(controller, bindings).health(binding_id)
+    except (KeyError, OSError, ValueError, TypeError):
+        health = {"available": False, "error_code": "managed_steward_identity_unavailable"}
+    if not health.get("available"):
+        return {
+            "available": False,
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "error_code": str(health.get("error_code") or "managed_steward_identity_unavailable"),
+            "monitors": [],
+        }
+
+    from ...control_plane.runtime.time import chronology_key
+    from .steward_monitor import FOLLOWUP_TARGET_PREFIX, StewardMonitor, read_steward_monitor_scope
+
+    try:
+        raw_todos = StewardMonitor(controller).todos(actor)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        raw_todos = []
+    open_items = [
+        row for row in raw_todos
+        if isinstance(row, Mapping)
+        and row.get("status") == "open"
+        and (
+            row.get("task_class") == "continuous_monitor"
+            or (
+                row.get("task_class") == "advancement_task"
+                and str(row.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX)
+            )
+        )
+    ]
+    open_items.sort(
+        key=lambda row: (
+            0 if row.get("task_class") == "continuous_monitor" else 1,
+            chronology_key(row.get("next_due_at")),
+            str(row.get("todo_id") or ""),
+        )
+    )
+    runtime_root = getattr(controller, "coordination_runtime_root", controller.store.root.parent)
+    protected_paths: list[Path] = [Path(controller.store.root), Path(runtime_root)]
+    monitors: list[dict[str, Any]] = []
+    for row in open_items[:16]:
+        target_key = row.get("target_key")
+        signal_scope: Mapping[str, Any] | None = None
+        if row.get("task_class") == "continuous_monitor" and isinstance(target_key, str) and target_key:
+            try:
+                signal_scope = read_steward_monitor_scope(runtime_root, goal_id, target_key)
+            except (OSError, ValueError, TypeError):
+                signal_scope = None
+        monitors.append(
+            _compact_managed_monitor_entry(
+                row,
+                signal_scope=signal_scope,
+                protected_paths=protected_paths,
+            )
+        )
+    return {
+        "available": True,
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "goal_active": bool(health.get("goal_active")),
+        "scheduling_enabled": bool(health.get("scheduling_enabled")),
+        "monitor_count": len(monitors),
+        "monitors": monitors,
+    }

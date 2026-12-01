@@ -6,6 +6,7 @@ import {
   interpretTurnJournalEffect,
   type TurnJournalInspectionRequest,
 } from "../../loopx/control_plane/turn_driver/turn_journal.ts";
+import { buildTurnEnvelope } from "../../loopx/control_plane/quota/turn_envelope.ts";
 
 const turnKey = `sha256:${"a".repeat(64)}`;
 const todoId = "todo_fixture0001";
@@ -617,4 +618,91 @@ test("JSON non-string phases keep the Python boundary normalization", () => {
   assert.deepEqual(result.completed_phases, ["host_execute", "None"]);
   assert.equal(result.phases_form_ordered_prefix, false);
   assert.equal(result.replay_legal, false);
+});
+
+test("Todo-less autonomous_replan failed task_postcondition resumes at host_execute while Todo-bound stays at validation", () => {
+  const obligationId = "replan-05b5511e2c98598c";
+  const identity = {
+    schema_version: "quota_settlement_identity_v1",
+    goal_id: "fixture-goal",
+    agent_id: "fixture-agent",
+    turn_instance_id: turnKey,
+    binding_kind: "autonomous_replan",
+    binding_id: obligationId,
+    replan_obligation_id: obligationId,
+    effect_id: `fixture-goal:fixture-agent:autonomous_replan:${obligationId}:${turnKey}`,
+  };
+  const envelope = buildTurnEnvelope({
+    payload: {
+      ok: true,
+      goal_id: "fixture-goal",
+      agent_id: "fixture-agent",
+      agent_identity: { agent_id: "fixture-agent" },
+      decision: "run",
+      should_run: true,
+      effective_action: "autonomous_replan_required",
+      state: "eligible",
+      reason: "periodic replan due",
+      action_required: false,
+      open_count: 0,
+      recommended_action: "Replan.",
+      selected_todo: null,
+      replan_action_packet: {
+        schema_version: "replan_action_packet_v0",
+        obligation_id: obligationId,
+      },
+      interaction_contract: {
+        schema_version: "loopx_interaction_contract_v0",
+        mode: "autonomous_replan",
+        user_channel: { action_required: false, notify: "DONT_NOTIFY" },
+        agent_channel: { must_attempt: true, delivery_allowed: false, quiet_noop_allowed: false },
+        cli_channel: {
+          spend_after_validation: true,
+          settlement_plan: { schema_version: "quota_settlement_plan_v1", identity, ordered_steps: [] },
+        },
+      },
+    },
+    scheduler_execution_args: "",
+  });
+  const replanInput: TurnJournalInspectionRequest = {
+    schema_version: "loopx_turn_journal_interpretation_request_v0",
+    goal_id: "fixture-goal",
+    agent_id: "fixture-agent",
+    turn_key: turnKey,
+    retry_failed: true,
+    journal: {
+      schema_version: "loopx_turn_journal_v0",
+      goal_id: "fixture-goal",
+      turn_key: turnKey,
+      status: "failed",
+      completed_phases: ["host_execute", "typed_result"],
+      validation_stage: "task_postcondition",
+      task_validation: { status: "failed", ok: false, summary: "invalid candidate" },
+      receipt: { turn_key: turnKey, failed_phase: "validation" },
+      plan: {
+        turn_envelope: envelope,
+        transaction: {
+          turn_key: turnKey,
+          settlement_plan: { schema_version: "quota_settlement_plan_v1", identity },
+        },
+      },
+    },
+  };
+  const replanInspected = interpretTurnJournal(replanInput);
+  assert.equal(replanInspected.journal_consistent, true);
+  assert.equal(replanInspected.recovery_decision.action, "continue");
+  assert.equal(replanInspected.recovery_decision.resume_from, "host_execute");
+  assert.equal(replanInspected.recovery_decision.reinvoke_host, true);
+
+  const todoBound = request("failed");
+  todoBound.retry_failed = true;
+  todoBound.journal.completed_phases = ["host_execute", "typed_result"];
+  todoBound.journal.validation_stage = "task_postcondition";
+  todoBound.journal.task_validation = { status: "failed", ok: false, summary: "artifact missing" };
+  todoBound.journal.receipt = { turn_key: turnKey, failed_phase: "validation" };
+  const todoInspected = interpretTurnJournal(todoBound);
+  assert.equal(todoInspected.journal_consistent, true);
+  assert.equal(todoInspected.recovery_decision.action, "continue");
+  assert.equal(todoInspected.recovery_decision.resume_from, "validation");
+  assert.equal(todoInspected.recovery_decision.reinvoke_host, false);
 });
