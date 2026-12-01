@@ -2496,6 +2496,8 @@ def test_operation_delivery_reconciles_one_message_after_lost_send_response(
     receiver_cards: dict[str, dict[str, Any]] = {}
     base_runner = _runner(calls, receiver_cards)
     drop_response = True
+    first_receipt = None
+    message_deleted = False
 
     def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
         nonlocal drop_response
@@ -2508,8 +2510,15 @@ def test_operation_delivery_reconciles_one_message_after_lost_send_response(
             if history_case == "incomplete_history":
                 history["has_more"] = True
             elif history_case == "repeated_message_id":
-                history["messages"].extend(history["messages"][:1])
+                if first_receipt is None:
+                    history["messages"].extend(history["messages"][:1])
+                else:
+                    history["messages"] = []
             response["stdout"] = json.dumps(history)
+        if "+messages-mget" in args and message_deleted:
+            readback = json.loads(response["stdout"])
+            readback["data"]["items"][0]["deleted"] = True
+            response["stdout"] = json.dumps(readback)
         return response
 
     def deliver() -> dict[str, Any]:
@@ -2534,7 +2543,6 @@ def test_operation_delivery_reconciles_one_message_after_lost_send_response(
     if history_case == "distinct_message_ids":
         receiver_cards["om_second_matching_card_fixture"] = receiver_cards[message_id]
     original_message_ids = set(receiver_cards)
-    first_receipt = None
     for _ in range(3):
         if blocker is None:
             replay = deliver()
@@ -2554,10 +2562,36 @@ def test_operation_delivery_reconciles_one_message_after_lost_send_response(
     assert set(receiver_cards) == original_message_ids
     assert sum("+messages-send" in args for args in calls) == 1
     if first_receipt is not None:
+        message_deleted = True
+        deleted = deliver()
+        assert deleted["status"] == "readback_unverified"
+        assert deleted["external_write_performed"] is False
         with pytest.raises(ActionConflictError):
             store.record_operation_delivery(
                 proposal_id, delivery={**first_receipt, "message_id": "om_different_card_fixture"},
             )
+        assert store.load(proposal_id)["operation"]["delivery"] == first_receipt
+        add_lark_goal_channel_target(
+            target_path=target,
+            target_name="changed-route",
+            chat_id="oc_changed_operation_fixture",
+            chat_name="Changed Operation Fixture",
+            identity_mode="project_bot",
+            sender_profile="operation-bot",
+            sender_identity="bot",
+            bot_app_id=APP_ID,
+            bot_display_name="Operation Bot",
+            cli_bin="lark-cli",
+            execute=True,
+        )
+        binding_document = json.loads(binding.read_text())
+        binding_document["bindings"][GOAL_ID]["target_ref"] = "changed-route"
+        write_goal_channel_binding(binding, binding_document)
+
+        with pytest.raises(GoalChannelDeliveryStageError) as held:
+            deliver()
+        assert held.value.blocker == "delivery_receipt_conflict"
+        assert sum("+messages-send" in args for args in calls) == 1
         assert store.load(proposal_id)["operation"]["delivery"] == first_receipt
 
 

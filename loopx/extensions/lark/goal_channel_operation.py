@@ -40,7 +40,7 @@ from .goal_channel_message_delivery import (
     GoalChannelMessageDeliverySession,
     resolve_bound_goal_channel,
 )
-from .identity_shapes import require_card_callback_identity
+from .identity_shapes import LARK_MESSAGE_ID_SEARCH, require_card_callback_identity
 from .cli_transport import CommandRunner, default_subprocess_runner
 
 
@@ -527,6 +527,28 @@ def deliver_goal_channel_operation_card(
     )
     card_digest = _digest(card)
     key = str(operation["confirmation_digest"])
+    delivery_binding = {
+        "provider": "lark",
+        "chat_id": route["chat_id"],
+        "app_id": route["bot_app_id"],
+        "binding_digest": goal_channel_binding_digest(binding),
+        "card_digest": card_digest,
+    }
+    prior_delivery = operation.get("delivery")
+    prior_message_id = None
+    if prior_delivery is not None:
+        prior_message_id = prior_delivery.get("message_id") if isinstance(prior_delivery, Mapping) else None
+        if (
+            not isinstance(prior_delivery, Mapping)
+            or not isinstance(prior_message_id, str)
+            or not LARK_MESSAGE_ID_SEARCH.fullmatch(prior_message_id)
+            or any(prior_delivery.get(field) != value for field, value in delivery_binding.items())
+        ):
+            raise GoalChannelDeliveryStageError(
+                "The recorded operation card belongs to a different delivery binding",
+                blocker="delivery_receipt_conflict",
+                failure_stage="prepare_delivery_transaction",
+            )
     if not execute:
         return operation_packet(
             ok=True,
@@ -574,7 +596,7 @@ def deliver_goal_channel_operation_card(
     build_goal_channel_operation_card(
         proposal, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000)
     )
-    sent = dict(session.send(card, key, route))
+    sent = dict(session.send(card, key, route, receipt_message_id=prior_message_id))
     message_id = str(sent.get("message_id") or "")
     try:
         observed = dict(session.readback(message_id))
@@ -608,12 +630,8 @@ def deliver_goal_channel_operation_card(
         store.record_operation_delivery(
             proposal_id,
             delivery={
-                "provider": "lark",
+                **delivery_binding,
                 "message_id": message_id,
-                "chat_id": route["chat_id"],
-                "app_id": route["bot_app_id"],
-                "binding_digest": goal_channel_binding_digest(binding),
-                "card_digest": card_digest,
                 "delivered_at": datetime.now(timezone.utc).isoformat(),
             },
         )

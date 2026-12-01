@@ -526,7 +526,8 @@ class GoalChannelMessageDeliverySession:
         return verified
 
     def send(
-        self, card: Mapping[str, Any], key: str, route: Mapping[str, Any]
+        self, card: Mapping[str, Any], key: str, route: Mapping[str, Any],
+        *, receipt_message_id: str | None = None,
     ) -> Mapping[str, Any]:
         with ExitStack() as locks:
             # Match the writer order used by Goal Topic connect: the binding
@@ -548,7 +549,7 @@ class GoalChannelMessageDeliverySession:
                     blocker="binding_drifted",
                     failure_stage="prepare_delivery_transaction",
                 )
-            existing_message_id = self._existing_message(card, route)
+            existing_message_id = receipt_message_id or self._existing_message(card, route)
             # The history lookup is a provider round trip. Recheck under the same
             # lock used by binding writers immediately before either accepting
             # the dedupe result or performing the external write.
@@ -629,6 +630,7 @@ class GoalChannelMessageDeliverySession:
         exact = bool(
             result.get("returncode") == 0
             and message is not None
+            and message.get("deleted") is not True
             and contains_exact_field(message, "chat_id", str(self.route["chat_id"]))
             and message_card_matches(message, expected_card)
             and sender_type == "app"
