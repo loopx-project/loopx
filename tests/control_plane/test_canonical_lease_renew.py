@@ -131,3 +131,66 @@ def test_public_renew_preserves_canonical_authority_and_historical_receipt(tmp_p
     finally:
         subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
                        capture_output=True, text=True, timeout=30, check=True)
+
+
+def test_handle_task_lease_command_shares_request_scope(tmp_path, monkeypatch, capsys):
+    from loopx.cli import main
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
+    goal = "lease-scope"
+    state.write_text("# Lease Scope\n\n## Agent Todo\n", encoding="utf-8")
+    registry.write_text(json.dumps({
+        "common_runtime_root": str(runtime),
+        "goals": [{"id": goal, "repo": str(tmp_path), "state_file": state.name,
+                   "coordination": {"registered_agents": ["agent-a"]}}],
+    }))
+    now = datetime.now(UTC).replace(microsecond=0)
+    iso = lambda value: value.isoformat().replace("+00:00", "Z")  # noqa: E731
+    lease = {
+        "schema_version": "task_lease_v0", "goal_id": goal, "todo_id": "todo_renew",
+        "owner": "agent-a", "idempotency_key": "execution-a", "version": 1, "lease_epoch": 7,
+        "status": "active", "write_scopes": ["src/**"], "acquire_ttl_seconds": 600,
+        "acquired_at": iso(now - timedelta(seconds=60)),
+        "updated_at": iso(now - timedelta(seconds=60)),
+        "expires_at": iso(now + timedelta(seconds=300)),
+    }
+    projection = build_todo_runtime_shadow_projection(
+        goal_id=goal, handoff_mode="hard_lease", leases=[lease], todos=[{
+            "schema_version": "todo_item_v0", "todo_id": "todo_renew", "role": "agent", "status": "open",
+            "done": False, "text": "Scope renewal", "archive_state": "active", "source_section": "Agent Todo",
+            "index": 1, "claimed_by": "agent-a", "task_class": "advancement_task",
+        }],
+    )
+    for todo in projection["todos"]:
+        todo["schema_version"] = "todo_domain_record_v0"
+        todo.pop("index")
+        todo.pop("source_section")
+    projection["todo_read_model"] = {
+        "schema_version": TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
+        "contract_fields": list(TODO_DOMAIN_RECORD_FIELDS),
+        "todo_count": 1,
+        "records_sha256": hashlib.sha256(canonical_bytes(projection["todos"])).hexdigest(),
+    }
+    initialize_canonical_authority(runtime, goal, projection, state_path=state, provider="sqlite")
+
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc = main([
+        "--registry", str(registry), "--format", "json", "task-lease", "renew",
+        "--goal-id", goal, "--todo-id", "todo_renew", "--owner", "agent-a",
+        "--idempotency-key", "execution-a", "--expected-version", "1", "--ttl-seconds", "600",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and seen
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

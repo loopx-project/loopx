@@ -132,3 +132,30 @@ def test_short_source_read_cannot_publish_partial_inventory_or_replace_backup(tm
     assert archive.read_bytes() == b"previous archive"
     assert manifest.read_bytes() == b"previous manifest"
     assert sorted(path.name for path in output.iterdir()) == sorted([archive.name, manifest.name])
+
+
+def test_handle_backup_state_command_shares_request_scope(tmp_path, monkeypatch, capsys):
+    from loopx.cli import main
+    from loopx.control_plane import effect_runtime
+
+    project, runtime, _state, registry = fixture(tmp_path)
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc = main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "backup-state", "--project", str(project), "--output-dir", str(tmp_path / "backups"),
+        "--backup-id", "scope-cli", "--no-automations", "--no-skills",
+        "--current-project-only", "--execute",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and len(seen) >= 2
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

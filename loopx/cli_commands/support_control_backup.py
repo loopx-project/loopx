@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..history import load_registry
 from ..paths import resolve_runtime_root
 from ..state_backup import (
@@ -80,6 +81,7 @@ def register_backup_state_command(
     )
 
 
+@effect_runtime_request_scope()
 def handle_backup_state_command(
     args: argparse.Namespace,
     *,
