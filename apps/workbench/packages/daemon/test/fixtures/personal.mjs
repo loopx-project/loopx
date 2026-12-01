@@ -1,9 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
+import { appendFileSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 let router = false;
 /** A portable coding agent needs only shell execution, its scoped env and the prompt. */
 export function personalFixture(text) {
+  if (process.env.FAKE_PI_INBOUND_RECEIPTS && /^<loochat-lark-signals>$/m.test(text)) {
+    if (process.env.FAKE_PI_HOLD_INBOUND === '1') return '__hold__';
+    text = text.slice(text.indexOf('<loochat-lark-signals>'));
+    router = true;
+  }
   const context = text.match(/^<loochat-context>\n([\s\S]*?)\n<\/loochat-context>\n\n/);
   const command = text.slice(context?.[0].length ?? 0).split('\n')[0];
   if (text.includes('<loochat-personal-router>')) router = true;
@@ -116,8 +121,26 @@ export function personalFixture(text) {
         try {
           const roleReason = signal.senderRole === 'boss' ? '老板提的' : signal.senderRole === 'pm' ? 'PM 提的' : null;
           const importance = roleReason || signal.source.type === 'lark-task' ? 'high' : 'normal';
-          const todo = cli(['todo', 'add', '--owner', 'me', '--lane', 'you', '--importance', importance, '--source-file', file,
-            ...(signal.dueAt ? ['--due', signal.dueAt] : []), ...(signal.urgentUntil ? ['--urgent-until', signal.urgentUntil] : []), '--text-file', '-'], signal.summary);
+          const args = ['todo', 'add', '--owner', 'me', '--lane', 'you', '--importance', importance, '--source-file', file,
+            ...(signal.dueAt ? ['--due', signal.dueAt] : []), ...(signal.urgentUntil ? ['--urgent-until', signal.urgentUntil] : []), '--text-file', '-'];
+          const add = title => {
+            const log = process.env.FAKE_PI_INBOUND_RECEIPTS;
+            const record = reply => { if (log) appendFileSync(log + '.actions', JSON.stringify({ ref:signal.source.ref, title, ...reply }) + '\n'); };
+            record({ phase:'request' });
+            try {
+              const item = cli(args, title);
+              record({ phase:'response', id:item.id });
+              return item;
+            } catch (error) { record({ phase:'rejected' }); throw error; }
+          };
+          const todo = add(signal.summary);
+          if (process.env.FAKE_PI_REPEAT_PROPOSAL === 'repeat') add(signal.summary);
+          if (process.env.FAKE_PI_REPEAT_PROPOSAL === 'changed-intent') {
+            try { add('different fixture proposal'); }
+            catch (err) {
+              if (!String(err.stderr).includes('original signal proposal')) throw err;
+            }
+          }
           cli(['todo', 'update', todo.id, '--rev', String(todo.rev), '--note-file', '-'], `## 下一步\n请确认是否跟踪。\n## 轻重理由\n${roleReason ?? signal.reason ?? '分给你的任务，需要你确认。'}`);
           count++;
         } finally { unlinkSync(file); }

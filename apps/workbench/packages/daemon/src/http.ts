@@ -421,10 +421,14 @@ export function createHttpServer(deps: HttpDeps): Server {
     // What has reached a matter: the archive the channel keeps of every signal and where it went.
     if (path === '/api/personal/signals' && method === 'GET') {
       const matterId = url.searchParams.get('matterId') ?? undefined;
-      const rows = manager.personal.store.listSignals({ ...(matterId ? { matterId } : {}), limit: 50, materialScope: manager.lark.materialScope() });
+      const outcome = url.searchParams.get('outcome');
+      if (outcome !== null && outcome !== 'unconfirmed') throw new HttpError(400, 'unsupported signal outcome filter');
+      const rows = manager.personal.store.listSignals({ matterId, unconfirmed: outcome === 'unconfirmed', limit: 50, materialScope: manager.lark.materialScope() });
       return sendJson(res, 200, { signals: rows.map(({ payload, disposition, ...rest }) => {
         const signal = payload as { summary?: unknown; source?: unknown; meeting?: unknown };
-        return { ...rest, summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
+        return { ...rest, ...(disposition.outcome === 'unconfirmed' ? {
+          review: { owner: 'me', route: 'personal-router', since: rest.at, ageMs: Math.max(0, Date.now() - Date.parse(rest.at)) },
+        } : {}), summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
       }) });
     }
     if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'material' && parts.length === 5 && method === 'GET') {

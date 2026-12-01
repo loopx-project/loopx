@@ -575,7 +575,7 @@ export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router'; reason?: string; pending?: boolean };
+  disposition: { outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'withdrawn'; reason?: string; pending?: boolean };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;

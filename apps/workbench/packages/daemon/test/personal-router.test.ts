@@ -775,3 +775,21 @@ test('switching her agent is instant, starts no eager handover turn, and keeps h
     assert.equal(h.manager.personal.settings().agent, 'pi2');
   } finally { await h.close(); }
 });
+
+test('the personal signals API lists unresolved inputs with their owner and waiting age', async () => {
+  const h = await setup();
+  try {
+    for (const [id, outcome] of [['old', 'unconfirmed'], ['sent', 'router'], ['new', 'unconfirmed']] as const) {
+      h.store.insertSignal(id, { summary: id }, { outcome }, id === 'old' ? '2020-01-01T00:00:00Z' : '2021-01-01T00:00:00Z');
+    }
+    const response = await h.request('/api/personal/signals?outcome=unconfirmed');
+    assert.equal(response.status, 200);
+    const { signals } = await response.json();
+    assert.deepEqual(signals.map((s: { key: string }) => s.key), ['old','new']);
+    assert.equal(signals[0].review.owner, 'me');
+    assert.equal(signals[0].review.route, 'personal-router');
+    assert.equal(signals[0].review.since, signals[0].at);
+    assert.ok(signals[0].review.ageMs > signals[1].review.ageMs);
+    assert.equal((await fetch(response.url)).status, 401);
+  } finally { await h.close(); }
+});
