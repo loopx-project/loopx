@@ -986,3 +986,38 @@ def test_quality_skill_uses_managed_project_delivery(tmp_path: Path) -> None:
     )
     assert readback["status"] == "current"
     assert readback["managed"] is True
+
+
+def test_derive_change_quality_guardrails_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    guardrails = derive_change_quality_guardrails(
+        {
+            "risks": [],
+            "validation": [
+                {
+                    "validator": "fixture",
+                    "status": "passed",
+                    "scope": "focused change-quality contract",
+                    "required": True,
+                }
+            ],
+        }
+    )
+
+    assert guardrails["derived"] is True
+    assert [m for m, _ in seen] == ["capabilities.change_quality.validation_gate"]
+    assert seen[0][1] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
