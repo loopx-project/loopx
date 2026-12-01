@@ -872,6 +872,9 @@ def test_legacy_git_skips_bare_record_and_syncs_linked_worktree(
     seed = _repository(tmp_path / "seed")
     bare = tmp_path / "bare.git"
     _git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    # Linked worktrees commit into this repository and share its local config.
+    for key in ("user.name", "user.email"):
+        _git(bare, "config", key, _git(seed, "config", key))
     _git(seed, "remote", "add", "origin", str(bare))
     _git(seed, "push", "origin", "main", "feature-a", "fix-b")
     linked = tmp_path / "linked"
