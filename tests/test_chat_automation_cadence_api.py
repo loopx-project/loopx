@@ -328,3 +328,34 @@ def test_invalid_owner_readback_is_never_reported_as_a_client_error(
     assert "next_eligible_at_ms" not in json.dumps(
         [read_payload, write_payload]
     )
+
+
+def test_handle_automation_cadence_command_shares_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from loopx.cli import main
+    from loopx.control_plane import effect_runtime
+
+    runtime, registry = tmp_path / "runtime", tmp_path / "registry.json"
+    registry.write_text(json.dumps({
+        "common_runtime_root": str(runtime),
+        "goals": [{"id": "cadence-scope", "repo": str(tmp_path)}],
+    }))
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc = main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "automation-cadence", "--goal-id", "cadence-scope",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and seen
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -4,6 +4,7 @@ from ..control_plane.coordination.local_authority import LocalCoordinationAuthor
 
 from ..control_plane.coordination.legacy_writer_fence import LegacyCoordinationWriterFenced
 from ..control_plane.coordination.shadow_management import ShadowManagementError
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 
 import argparse
 from collections.abc import Callable
@@ -109,6 +110,7 @@ def register_handoff_mode_command(
     parser.add_argument("--execute", action="store_true", help="Apply a reviewed migration after verifying its full backup.")
 
 
+@effect_runtime_request_scope()
 def handle_handoff_mode_command(
     args: argparse.Namespace,
     *,

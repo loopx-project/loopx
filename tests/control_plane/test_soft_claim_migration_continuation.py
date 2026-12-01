@@ -165,3 +165,41 @@ def test_migrated_owner_cli_and_app_continue_without_rewriting_history(migrated_
     assert cli(*edit, "--task-lease-idempotency-key", "previous-execution",
         "--task-lease-expected-version", str(lease["version"]), ok=False)["error_code"] == "handoff_mode_requires_lease"
     assert snapshot() == copied
+
+
+def test_handle_handoff_mode_command_shares_request_scope(tmp_path, monkeypatch, capsys):
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
+    state.write_text("# Mode Scope\n\n## Agent Todo\n", encoding="utf-8")
+    registry.write_text(json.dumps({
+        "common_runtime_root": str(runtime),
+        "goals": [{"id": "mode-scope", "repo": str(tmp_path), "state_file": state.name,
+                   "coordination": {"registered_agents": ["agent-a"]}}],
+    }))
+    initialize_canonical_authority(
+        runtime,
+        "mode-scope",
+        build_todo_runtime_shadow_projection(goal_id="mode-scope", handoff_mode="soft_claim", todos=[]),
+        state_path=state,
+        provider="sqlite",
+    )
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "handoff-mode", "show", "--goal-id", "mode-scope",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and seen
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
