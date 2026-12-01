@@ -1229,3 +1229,36 @@ def test_retention_does_not_advance_the_derived_head(tmp_path: Path) -> None:
     assert second["admission"] == "admitted"
     assert second["admission_facts"] == ["base_source_basis_unverifiable"]
     assert _canonical_tree_snapshot(paths) == before_tree
+
+
+def test_admit_goal_amendment_proposal_enters_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals import goal_amendment_proposal as gap_mod
+    from loopx.control_plane.goals import shared_goal_alignment as sga_mod
+
+    paths = _write_fixture(tmp_path, provider="file")
+    seen: list[tuple[str, object]] = []
+    orig_sga = sga_mod.effect_runtime_result
+    orig_gap = gap_mod.effect_runtime_result
+
+    def _spy_sga(*a: Any, **kw: Any) -> Any:
+        seen.append(("sga", effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return orig_sga(*a, **kw)
+
+    def _spy_gap(*a: Any, **kw: Any) -> Any:
+        seen.append(("gap", effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return orig_gap(*a, **kw)
+
+    monkeypatch.setattr(sga_mod, "effect_runtime_result", _spy_sga)
+    monkeypatch.setattr(gap_mod, "effect_runtime_result", _spy_gap)
+
+    proposal = _proposal(paths)
+    seen.clear()
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    admitted = _admit(paths, proposal)
+    assert admitted["admission"] == "admitted"
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [tag for tag, _ in seen] == ["sga", "gap"]
+    assert seen[0][1] is not None and seen[0][1] is seen[1][1]

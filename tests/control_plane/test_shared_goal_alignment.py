@@ -910,3 +910,62 @@ def test_registered_method_rejects_an_illegal_request() -> None:
             },
         )
     assert excinfo.value.error_kind == "request_rejected"
+
+
+def test_project_shared_goal_alignment_enters_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from loopx.control_plane import effect_runtime
+
+    registry = tmp_path / ".loopx" / "registry.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": "goal-scope",
+                        "repo": str(tmp_path),
+                        "status": "active",
+                        "coordination": {"registered_agents": ["agent-a"]},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen: list[object] = []
+
+    def _fake_work_source(**_kw):
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return SimpleNamespace(
+            goal_id="goal-scope",
+            state_text="---\nstatus: active\nupdated_at: 2026-12-01T00:00:00Z\n---\n",
+            canonical_basis={"revision": "sqlite:scope:1", "cursor": "1", "source_authority": "sqlite_v0"},
+            items=[],
+            observed_at="2026-12-01T00:00:00Z",
+        )
+
+    def _fake_effect(_method: str, _request: dict) -> dict:
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "schema_version": shared_goal_alignment.SHARED_GOAL_ALIGNMENT_SCHEMA_VERSION,
+            "read_only": True,
+            "goal_id": "goal-scope",
+            "agent_id": "agent-a",
+            "drift_facts": [],
+            "conflict_facts": [],
+        }
+
+    monkeypatch.setattr(shared_goal_alignment, "read_shared_goal_work_source", _fake_work_source)
+    monkeypatch.setattr(shared_goal_alignment, "effect_runtime_result", _fake_effect)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = project_shared_goal_alignment(
+        goal_id="goal-scope", agent_id="agent-a", project=tmp_path, registry_path=registry, runtime_root=tmp_path / "rt",
+    )
+    assert result["goal_id"] == "goal-scope"
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 2 and seen[0] is not None and seen[0] is seen[1]

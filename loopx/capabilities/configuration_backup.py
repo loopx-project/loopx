@@ -2,13 +2,14 @@
 from pathlib import Path
 from typing import Any
 
-from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..control_plane.projects.registry_codec import load_registry
 from ..registry import registry_goals
 from .machine_configuration.store import read_stored_machine_configuration
 
 
+@effect_runtime_request_scope()
 def capture_configuration_backup(
     *, registry_path: Path, runtime_root: Path, goal_ids: list[str] | None = None,
     source_snapshots: dict[Path, bytes | None] | None = None,
@@ -42,11 +43,13 @@ def capture_configuration_backup(
     return backup
 
 
+@effect_runtime_request_scope()
 def verify_configuration_backup(backup: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = effect_runtime_result("configuration.backup", {"action": "verify", "backup": backup})
     return result
 
 
+@effect_runtime_request_scope()
 def compare_configuration_backups(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = effect_runtime_result("configuration.backup", {
         "action": "compare", "before": before, "after": after,
@@ -54,6 +57,7 @@ def compare_configuration_backups(before: dict[str, Any], after: dict[str, Any])
     return result
 
 
+@effect_runtime_request_scope()
 def restore_configuration_backup(
     backup: dict[str, Any], *, destination: Path, expected_sha256: str, execute: bool = False,
 ) -> dict[str, Any]:
