@@ -291,6 +291,7 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
 
     monkeypatch.setattr(turn_dsh_host, "run_dsh_host", capture)
     args = SimpleNamespace(
+        goal_id="fixture-goal",
         dsh_provider=None,
         dsh_model=None,
         dsh_reasoning_effort=None,
@@ -304,11 +305,15 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
     runner = turn_dsh_host.build_dsh_host_runner(
         args,
         workspace=tmp_path,
+        runtime_root=tmp_path / "loopx-runtime",
         environ=resolved,
     )
 
     assert runner({}) == {"ok": True}
     assert dict(captured[0].env or {}) == expected
+    assert captured[0].session_binding_root == (
+        tmp_path / "loopx-runtime" / "goals" / "fixture-goal" / "turn-sessions" / "dsh"
+    )
 
 
 def test_dsh_goal_mode_is_a_first_class_subpackage() -> None:
@@ -1623,6 +1628,97 @@ def test_dsh_sdk_overrides_follow_each_verified_turn(
         assert env["DSH_PERMISSION_MODE"] == "read-only"
     assert pinned["LOOPX_TURN_TODO_ID"] == "stale-todo"
     assert pinned["LOOPX_TURN_KEY"] == "stale-turn"
+
+
+@pytest.mark.parametrize("scenario", [
+    "restore", "first", "bound_missing", "binding_removed", "other_id", "outside", "occupied", "fresh",
+])
+def test_qualified_dsh_resume_dispatches_once_in_the_bound_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str,
+) -> None:
+    class FixtureRpcError(Exception):
+        def __init__(self, message: str, *, code: int = -32603) -> None:
+            super().__init__(message)
+            self.code, self.message, self.data = code, message, None
+
+    monkeypatch.setitem(sys.modules, "deepseek_harness.errors", SimpleNamespace(JsonRpcError=FixtureRpcError))
+    calls: list[tuple[str, str]] = []
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+
+    def cold(_prompt: str, *, session_id: str) -> str:
+        calls.append(("cold", session_id))
+        return "new"
+
+    def resume(session_id: str) -> object:
+        calls.append(("restore", session_id))
+        if scenario in {"first", "bound_missing", "occupied"}:
+            state = "occupied" if scenario == "occupied" else "not found"
+            raise FixtureRpcError(f'session "{session_id}" {state}')
+
+        def run(_prompt: str) -> str:
+            calls.append(("continued", session_id))
+            return "continued"
+
+        return SimpleNamespace(
+            id="different" if scenario == "other_id" else session_id,
+            get_working_directory=lambda: str(tmp_path if scenario == "outside" else workspace),
+            run=run,
+        )
+
+    def binding_for(endpoint: str = "http://127.0.0.1:4000"):
+        return turn_host_adapter._sdk_session_binding(
+            {"cwd": str(workspace), "dsh_home": str(tmp_path / "sdk"),
+             "provider": "deepseek-official", "model": "mock",
+             "env": {"DEEPSEEK_BASE_URL": endpoint}},
+            "test-lineage",
+        )
+
+    original = binding_for()
+    if scenario in {"bound_missing", "fresh"}:
+        original.store(original.initial_id, create_only=True)
+
+    def dispatch(action: str, *, endpoint: str = "http://127.0.0.1:4000", mode: str = "resume") -> object:
+        def start(prompt: str, *, session_id: str) -> object:
+            value = cold(prompt, session_id=session_id)
+            return SimpleNamespace(session_id=session_id) if mode == "fresh" else value
+
+        return turn_host_adapter._run_bound_sdk_session(
+            SimpleNamespace(run=start, resume_session=resume),
+            "Continue the authorized work", "test-iteration",
+            {"action": action, "context_policy": {"mode": mode}}, binding_for(endpoint),
+        )
+
+    if scenario == "restore":
+        assert dispatch("start_new") == "continued"
+        assert [op for op, _id in calls] == ["restore", "continued"]
+        assert calls[0][1] == calls[1][1]
+        assert original.read() == calls[0][1]
+        assert dispatch("start_new", endpoint="http://127.0.0.1:4001") == "continued"
+        assert calls[2][1] != calls[0][1]
+    elif scenario == "first":
+        assert dispatch("start_new") == "new"
+        assert [op for op, _id in calls] == ["restore", "cold"]
+        assert calls[0][1] == calls[1][1]
+        assert original.read() == calls[0][1]
+    elif scenario == "fresh":
+        result = dispatch("start_new", mode="fresh")
+        assert result.session_id != original.initial_id
+        assert original.read() == result.session_id
+        assert dispatch("resume") == "continued"
+        assert calls == [(operation, result.session_id) for operation in ("cold", "restore", "continued")]
+    elif scenario in {"bound_missing", "binding_removed"}:
+        with pytest.raises(BuiltInHostError, match="--iteration-context fresh") as failure:
+            # Generic stdio may not know there is a binding when it plans.
+            dispatch("start_new" if scenario == "bound_missing" else "resume")
+        assert failure.value.failure_kind == "session_missing"
+        assert calls == ([("restore", original.initial_id)] if scenario == "bound_missing" else [])
+    else:
+        error = turn_host_adapter.DshHostResultError if scenario in {"outside", "other_id"} else FixtureRpcError
+        with pytest.raises(error):
+            dispatch("start_new")
+        assert [op for op, _id in calls] == ["restore"]
+
 
 
 @pytest.mark.parametrize("goal,agent,todo", [

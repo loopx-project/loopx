@@ -1033,6 +1033,24 @@ def test_turn_plan_resumes_only_a_matching_session_binding() -> None:
     assert payload["boundary"]["opaque_session_handle_omitted"] is True
 
 
+def test_automatic_session_lookup_preserves_the_original_turn_transaction() -> None:
+    options = dict(
+        host="dsh", execution_mode="isolated-headless",
+        turn_instance_id="original-ordinary-turn", automatic_session_binding=True,
+    )
+    cold = build_loopx_turn_plan(_envelope(), **options)
+    warm = build_loopx_turn_plan(_envelope(), **options, session_binding={
+        "schema_version": LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION,
+        "goal_id": "fixture-goal",
+        "agent_id": "codex-fixture",
+        "todo_id": "todo_fixture0001",
+    })
+
+    assert cold["session"]["action"] == "start_new"
+    assert warm["session"]["action"] == "resume"
+    assert cold["transaction"] == warm["transaction"]
+
+
 @pytest.mark.parametrize("field", ["goal_id", "agent_id", "todo_id"])
 def test_agent_session_scope_preserves_current_turn_identity(field) -> None:
     binding = {
@@ -3122,6 +3140,8 @@ def run_dsh_turn(**kwargs):
         assert exit_code == 0, json.dumps(payload, indent=2)
         assert payload["result_kind"] == "iteration_failed"
         assert payload["status"] == "stopped"
+        assert payload["classification"] == "fixture_iteration_failed"
+        assert payload["next_action"] == "Await a new controller-authorized iteration."
         assert payload["effects"]["state_written"] is False
         assert payload["effects"]["quota_spent"] is False
         return payload
@@ -3140,6 +3160,77 @@ def run_dsh_turn(**kwargs):
     assert session_ids[2].startswith("dsh-lineage-v1-")
     assert session_ids[2] == session_ids[3]
     assert state_path.read_text(encoding="utf-8") == before_state
+
+
+def test_turn_dsh_resume_detects_loss_of_the_entire_sdk_home(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.hosts.dsh import turn_host_adapter
+
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    sdk_home = tmp_path / "sdk-home"
+    prompts: list[str] = []
+
+    class MissingSession(Exception):
+        def __init__(self, session_id: str):
+            self.code = -32603
+            self.data = None
+            self.message = f'session "{session_id}" not found'
+
+    class FixtureHarness:
+        def __init__(self, config):
+            assert Path(config["dsh_home"]) == sdk_home
+            sdk_home.mkdir(exist_ok=True)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def run(self, prompt, *, session_id):
+            prompts.append(prompt)
+            (sdk_home / session_id).touch()
+            return SimpleNamespace(session_id=session_id, final_response=json.dumps({
+                "result_kind": "iteration_failed",
+                "classification": "fixture_stop",
+                "next_action": "End this isolated resume regression.",
+            }))
+
+        def resume_session(self, session_id):
+            assert not (sdk_home / session_id).exists()
+            raise MissingSession(session_id)
+
+    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
+        DeepSeekHarness=FixtureHarness, DeepSeekHarnessConfig=dict,
+    ))
+    monkeypatch.setitem(sys.modules, "deepseek_harness.errors", SimpleNamespace(JsonRpcError=MissingSession))
+    monkeypatch.setattr(turn_host_adapter, "_supports_sdk_session_binding", lambda _: True)
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-dsh-session-loss")
+
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", "turn"]
+    route = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture", "--host", "dsh",
+             "--project", str(project), "--dsh-home", str(sdk_home)]
+
+    def call(command, *options):
+        code = cli_main([*prefix, command, *route, *options])
+        return code, json.loads(capsys.readouterr().out)
+
+    code, fresh = call("run-once", "--turn-instance-id", "fresh", "--iteration-context", "fresh",
+                       "--no-global-sync", "--execute")
+    assert code == 0 and fresh["status"] == "stopped", fresh
+    assert len(prompts) == 1
+    sdk_home.rename(tmp_path / "removed-sdk-home")
+
+    code, plan = call("plan", "--include-transaction-detail")
+    assert code == 0 and plan["session"]["action"] == "resume", plan
+    code, missing = call("run-once", "--turn-instance-id", "missing", "--no-global-sync", "--execute")
+    assert code == 1 and missing["host_failure"]["kind"] == "session_missing", missing
+    assert missing["effects"]["state_written"] is False
+    assert missing["effects"]["quota_spent"] is False
+    assert len(prompts) == 1
 
 
 @pytest.mark.parametrize("malformed_packet", [False, True], ids=["material-replan", "invalid-json-array"])

@@ -24,12 +24,16 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
+from importlib import metadata
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from ...control_plane.runtime.document_io import atomic_write_state_text
 from ...control_plane.turn_driver.host_candidate import (
     ACCEPTED_RESULT_KINDS as ACCEPTED_RESULT_KINDS,
     COMPLETED_PHASES as COMPLETED_PHASES,
@@ -94,6 +98,10 @@ DEFAULT_MODEL = MANAGED_MODEL_DEFAULT
 DEFAULT_PROVIDER = MANAGED_PROVIDER_DEFAULT
 DEFAULT_REASONING_EFFORT = MANAGED_REASONING_EFFORT_DEFAULT
 DEFAULT_SESSION_ROOT_NAME = ".dsh-sessions"
+_RESTORE_SDK_PAIR = ("0.2.2rc2", "0.2.2rc2")
+_SESSION_HISTORY_MISSING = (
+    "DSH session history is missing. Restore it or start a new Turn with --iteration-context fresh."
+)
 
 
 def build_result(
@@ -250,6 +258,9 @@ def run_dsh_turn(
     runtime_bin: str | None,
     request_timeout_seconds: float | None,
     env: Mapping[str, str] | None = None,
+    session: Mapping[str, Any] | None = None,
+    session_lineage_id: str | None = None,
+    session_binding_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run one bounded DeepSeek Harness session through the Python SDK.
 
@@ -284,8 +295,130 @@ def run_dsh_turn(
         env=env,
     )
     with DeepSeekHarness(DeepSeekHarnessConfig(**config)) as harness:
-        result = harness.run(prompt, session_id=session_id)
+        if (
+            session and session_lineage_id
+            and _mapping(session.get("context_policy")).get("mode") in ("resume", "fresh")
+            and _supports_sdk_session_binding(runtime_bin)
+        ):
+            if not callable(getattr(harness, "resume_session", None)):
+                raise DshHostResultError("The selected DSH SDK cannot restore a session")
+            binding = _sdk_session_binding(config, session_lineage_id, root=session_binding_root)
+            result = _run_bound_sdk_session(harness, prompt, session_id, session, binding)
+        else:
+            result = harness.run(prompt, session_id=session_id)
     return normalize_runner_outcome(result)
+
+
+@dataclass(frozen=True)
+class _DshSessionBinding:
+    """Opaque SDK session metadata, separate from the native transcript."""
+
+    workspace: Path
+    path: Path
+    initial_id: str
+
+    def read(self) -> str | None:
+        try:
+            with self.path.open(encoding="ascii") as handle:
+                value = handle.read(256)
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError) as exc:
+            raise DshHostResultError("DSH session binding is unreadable") from exc
+        if value == self.initial_id + "\n":
+            return self.initial_id
+        prefix = self.initial_id + "-"
+        if value.startswith(prefix) and re.fullmatch(r"[a-f0-9]{64}\n", value[len(prefix):]):
+            return value[:-1]
+        raise DshHostResultError("DSH session binding does not match this profile")
+
+    def store(self, session_id: str, *, create_only: bool = False) -> None:
+        atomic_write_state_text(self.path, session_id + "\n", private=True, create_only=create_only)
+
+
+def _supports_sdk_session_binding(runtime_bin: str | None) -> bool:
+    # Older SDKs and explicit binary overrides retain their original dispatch.
+    if runtime_bin is not None:
+        return False
+    try:
+        installed = (
+            metadata.version("deepseek-harness-sdk"),
+            metadata.version("deepseek-harness-runtime-bin"),
+        )
+    except metadata.PackageNotFoundError:
+        return False
+    return installed == _RESTORE_SDK_PAIR
+
+
+def _sdk_session_binding(
+    config: Mapping[str, Any], lineage_id: str, *, root: Path | None = None,
+) -> _DshSessionBinding:
+    # Include the current workspace, store and execution profile in the
+    # opaque ID. A change must not send the previous history to the new route.
+    runtime_env = _mapping(config.get("env"))
+    profile = {key: config.get(key) for key in (
+        "cwd", "dsh_home", "provider", "model", "reasoning_effort", "max_tokens",
+    )}
+    profile["base_url"] = runtime_env.get("DEEPSEEK_BASE_URL", os.environ.get("DEEPSEEK_BASE_URL"))
+    profile["permission_mode"] = runtime_env.get(
+        "DSH_PERMISSION_MODE", os.environ.get("DSH_PERMISSION_MODE"),
+    )
+    profile["patches"] = [
+        [path, sha256(Path(path).read_bytes()).hexdigest()] for path in config.get("patches", ())
+    ]
+    scoped_hash = _canonical_hash([lineage_id, _RESTORE_SDK_PAIR, profile]).removeprefix("sha256:")
+    scoped_id = "dsh-profile-v1-" + scoped_hash
+    binding_root = root if root is not None else Path(str(config["dsh_home"])) / "loopx-turn-sessions"
+    return _DshSessionBinding(Path(str(config["cwd"])), binding_root / scoped_hash, scoped_id)
+
+
+def _run_bound_sdk_session(
+    harness: Any,
+    prompt: str,
+    session_id: str,
+    session: Mapping[str, Any],
+    binding: _DshSessionBinding,
+) -> object:
+    from deepseek_harness.errors import JsonRpcError
+
+    if _mapping(session.get("context_policy")).get("mode") == "fresh":
+        fresh_id = binding.initial_id + "-" + sha256(session_id.encode("utf-8")).hexdigest()
+        result = harness.run(prompt, session_id=fresh_id)
+        if _result_field(result, "session_id") != fresh_id:
+            raise DshHostResultError("DSH started a different session")
+        binding.store(fresh_id)
+        return result
+
+    observed = binding.read()
+    if observed is None and session.get("action") == "resume":
+        raise BuiltInHostError(_SESSION_HISTORY_MISSING, failure_kind="session_missing")
+    scoped_id = observed or binding.initial_id
+    try:
+        restored = harness.resume_session(scoped_id)
+    except JsonRpcError as exc:
+        # This exact response is from session/resume, which never prompts.
+        # Any other response must retain its own failure classification.
+        if (exc.code != -32603 or exc.data is not None
+                or exc.message != f'session "{scoped_id}" not found'):
+            raise
+        if observed is not None or session.get("action") != "start_new":
+            raise BuiltInHostError(
+                _SESSION_HISTORY_MISSING, failure_kind="session_missing",
+            ) from exc
+        # Reserve this exact ID before the first prompt. If a crash leaves no
+        # native history, a later Turn cannot silently repeat that attempt.
+        binding.store(scoped_id, create_only=True)
+        return harness.run(prompt, session_id=scoped_id)
+
+    if restored.id != scoped_id:
+        raise DshHostResultError("DSH restored a different session")
+    directory = Path(restored.get_working_directory())
+    if not directory.is_absolute() or not directory.resolve().is_relative_to(binding.workspace):
+        raise DshHostResultError("DSH restored a session outside the bound workspace")
+    if observed is None:
+        # Adopt an exact legacy ID only after the SDK proves it is resumable.
+        binding.store(scoped_id, create_only=True)
+    return restored.run(prompt)
 
 
 def terminal_error_reason(outcome: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -408,6 +541,8 @@ class DshHostConfig:
     # Only the resolved operator provider pair belongs in the child runtime;
     # the caller deliberately excludes unrelated service environment values.
     env: Mapping[str, str] | None = None
+    # The built-in CLI keeps its binding if the SDK session store is lost.
+    session_binding_root: Path | None = None
 
     def resolved_profile(self) -> dict[str, Any]:
         """Return the profile fields this attempt would use, with their source."""
@@ -417,6 +552,37 @@ class DshHostConfig:
             model=self.model,
             reasoning_effort=self.reasoning_effort,
         )
+
+    def read_session_binding(
+        self, work_contract: Mapping[str, Any], goal_ref: Mapping[str, Any],
+    ) -> dict[str, str] | None:
+        """Read the same host-owned binding that dispatch will recheck."""
+        if self.dsh_runner is not None or not _supports_sdk_session_binding(self.runtime_bin):
+            return None
+        from ...control_plane.quota.turn_envelope import _turn_envelope_result
+        from ...control_plane.turn_driver import LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION
+
+        lineage = _turn_envelope_result("complete_host_lineage", payload=work_contract)
+        if not all(lineage.values()):
+            return None
+        workspace = self.workspace.expanduser().resolve()
+        profile = self.resolved_profile()
+        budget = dsh_output_token_budget(self.max_tokens)
+        if managed_profile_unavailable_reason(profile) or not budget["valid"]:
+            return None
+        config = build_sdk_config(
+            workspace=workspace, dsh_home=resolve_dsh_home(workspace, self.dsh_home),
+            provider=str(profile["provider"]), model=str(profile["model"]),
+            reasoning_effort=str(profile["reasoning_effort"]), max_tokens=budget["max_tokens"],
+            cordis=self.cordis, runtime_bin=None,
+            request_timeout_seconds=self.request_timeout_seconds, env=self.env,
+        )
+        binding = _sdk_session_binding(
+            config, _lineage_session_id(lineage, goal_ref), root=self.session_binding_root,
+        )
+        if binding.read() is None:
+            return None
+        return {"schema_version": LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION, **lineage}
 
 
 def _work_identity(
@@ -457,12 +623,17 @@ def _derive_session_id(
     # component position before hashing: delimiter-joined ids can collide when
     # an id itself contains the delimiter.
     identity = _work_identity(request) if work_identity is None else work_identity
+    return _lineage_session_id(identity, _mapping(request.get("goal_ref")), turn_key)
+
+
+def _lineage_session_id(
+    identity: Mapping[str, Any], goal_ref: Mapping[str, Any], turn_key: str = "",
+) -> str:
     lineage = [identity.get(key) for key in ("goal_id", "agent_id", "todo_id")]
     # Keep the legacy truthiness boundary: empty or non-string false-like
     # values are not lineage identities, while their positions stay encoded.
     lineage = [value if value else None for value in lineage]
     if any(lineage):
-        goal_ref = _mapping(request.get("goal_ref"))
         goal_instance_id = goal_ref.get("goal_instance_id")
         if goal_instance_id:
             return "dsh-lineage-v2-" + _canonical_hash(
@@ -537,7 +708,15 @@ def _execute_turn_host_request(
                 "LOOPX_TURN_TODO_ID": str(work_identity.get("todo_id") or ""),
                 "LOOPX_TURN_WORKSPACE": str(workspace),
             }
+            if "work_contract" in request:
+                runner_arguments["session"] = _mapping(request.get("session"))
+                runner_arguments["session_binding_root"] = config.session_binding_root
+                runner_arguments["session_lineage_id"] = _lineage_session_id(
+                    work_identity, _mapping(request.get("goal_ref")), str(request.get("turn_key") or ""),
+                )
         outcome = normalize_runner_outcome(runner(**runner_arguments))
+    except BuiltInHostError:
+        raise
     except DshHostResultError as exc:
         raise BuiltInHostError(
             "dsh_host_result_rejected",
@@ -740,6 +919,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             warn=lambda message: print(message, file=sys.stderr),
         )
     except BuiltInHostError as exc:
+        if exc.failure_kind == "session_missing":
+            result = build_result(request, {
+                "result_kind": "iteration_failed",
+                "classification": exc.failure_kind,
+                "summary": exc.reason,
+                "next_action": exc.reason,
+            })
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")), flush=True)
+            return 0
         cause = exc.__cause__
         detail = (
             f"{type(cause).__name__}: {cause}" if cause is not None else exc.reason

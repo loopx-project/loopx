@@ -403,6 +403,7 @@ def build_loopx_turn_plan(
     execution_mode: str,
     scheduler_owner: str | None = None,
     session_binding: Mapping[str, Any] | None = None,
+    automatic_session_binding: bool = False,
     turn_instance_id: str | None = None,
     iteration_context_policy: str = "resume",
     session_scope: str | None = None,
@@ -530,6 +531,7 @@ def build_loopx_turn_plan(
         execution_mode=execution_mode,
         scheduler_owner=str(context_projection.get("scheduler_owner") or ""),
         session_action=str(session.get("action") or "none"),
+        automatic_session_binding=automatic_session_binding,
         turn_instance_id=(turn_instance_id if turn_instance_id is not None else
                           (settlement_identity.turn_instance_id if settlement_identity else None)),
         goal_ref=goal_ref,
