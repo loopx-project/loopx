@@ -55,8 +55,12 @@ CHAT_SESSION_MODES = ("managed_runtime", "attached_host")
 CHAT_SESSION_MODE_MANAGED = CHAT_SESSION_MODES[0]
 CHAT_SESSION_MODE_ATTACHED = CHAT_SESSION_MODES[1]
 RESUMABLE_SESSION_STATES = {"ready", "busy", "stale", "resuming"}
-TERMINAL_TURN_STATES = {"completed", "interrupted", "timed_out", "failed"}
-TERMINAL_EVENT_KINDS = {"turn.completed", "turn.failed", "turn.interrupted"}
+TERMINAL_EVENT_BY_TURN_STATE = {
+    "completed": "turn.completed", "interrupted": "turn.interrupted",
+    "failed": "turn.failed", "timed_out": "turn.failed",
+}
+TERMINAL_TURN_STATES = set(TERMINAL_EVENT_BY_TURN_STATE)
+TERMINAL_EVENT_KINDS = set(TERMINAL_EVENT_BY_TURN_STATE.values())
 REPLAY_ONLY_EVENT_KINDS = {"answer.delta", "assistant.delta", "agent.phase", "turn.activity"}
 
 _SESSION_RELEASE_UNSET = object()

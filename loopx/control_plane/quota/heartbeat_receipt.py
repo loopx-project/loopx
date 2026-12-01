@@ -251,6 +251,31 @@ def find_heartbeat_receipt(
     return event
 
 
+def _host_dispatch_receipt_fields(
+    identity: SettlementIdentity, previous_details: object, turn_key: str | None,
+) -> dict[str, str]:
+    """Keep an idempotent journal locator on the original settlement binding."""
+    if turn_key is None:
+        return {}
+    from ..turn_driver.journal_store import TURN_KEY_RE
+
+    if identity.binding_kind not in (
+        SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN,
+    ) or not TURN_KEY_RE.fullmatch(turn_key):
+        raise ValueError("Host dispatch requires a Todo or autonomous replan binding and its exact journal key")
+    previous_key = (
+        previous_details.get("host_dispatch_turn_key")
+        if isinstance(previous_details, Mapping) else None
+    )
+    if previous_key == turn_key:
+        return {}
+    if previous_key is not None:
+        raise HeartbeatReceiptIdentityConflictError(
+            "Turn heartbeat receipt belongs to another Host dispatch journal"
+        )
+    return {"host_dispatch_turn_key": turn_key}
+
+
 def ensure_turn_heartbeat_settlement_receipt(
     runtime_root: Path,
     identity: SettlementIdentity,
@@ -262,6 +287,7 @@ def ensure_turn_heartbeat_settlement_receipt(
     task_lease_proof: Mapping[str, object] | None = None,
     task_lease_epoch: int | None = None,
     prepared_lease_required: bool = False,
+    host_dispatch_turn_key: str | None = None,
     goal_ref: Mapping[str, object] | None = None,
     before_bind: Callable[[], None] | None = None,
 ) -> dict[str, object]:
@@ -271,6 +297,7 @@ def ensure_turn_heartbeat_settlement_receipt(
     obligation was selected.  Persist that explicit empty selection so an
     obligation opened while the host is running cannot retroactively reject
     the admitted Turn.  Old envelopes without the field stay legacy-unscoped.
+    A Host bound to a Todo or autonomous replan can bind its exact journal before submitting input.
     """
 
     normalized_semantic_replan_obligation_id = (
@@ -315,11 +342,10 @@ def ensure_turn_heartbeat_settlement_receipt(
             raise HeartbeatReceiptIdentityConflictError(
                 "Turn heartbeat receipt belongs to another settlement identity"
             )
-        previous_details = effective.get("details") if effective is not None else None
-        previous_source = (
-            previous_details.get("quota_spend_source")
-            if observed is not None and isinstance(previous_details, Mapping) else None
-        )
+        previous_details = effective.get("details") if effective is not None and observed is not None else None
+        effective_details = previous_details if isinstance(previous_details, Mapping) else {}
+        dispatch_fields = _host_dispatch_receipt_fields(identity, effective_details, host_dispatch_turn_key)
+        previous_source = effective_details.get("quota_spend_source")
         if previous_source is not None and quota_spend_source not in (None, previous_source):
             raise HeartbeatReceiptIdentityConflictError(
                 "Turn heartbeat receipt belongs to another quota spend source"
@@ -340,19 +366,14 @@ def ensure_turn_heartbeat_settlement_receipt(
         preserved_details: dict[str, object] = {}
         if effective is not None:
             if observed is not None:
-                effective_details = effective.get("details")
-                effective_details = (
-                    effective_details
-                    if isinstance(effective_details, Mapping)
-                    else {}
-                )
                 preserved_details = dict(effective_details)
                 lease_unchanged = rebound_lease_fields is None or (
                     all(effective_details.get(k) == v for k, v in rebound_lease_fields.items())
                     and (task_lease_epoch is not None or "prepared_lease_epoch" not in effective_details)
                 )
+                binding_unchanged = lease_unchanged and not dispatch_fields
                 if not semantic_replan_guard_scoped:
-                    if lease_unchanged:
+                    if binding_unchanged:
                         return effective
                 elif "semantic_replan_obligation_id" in effective_details:
                     raw_existing_guard = effective_details.get(
@@ -383,11 +404,12 @@ def ensure_turn_heartbeat_settlement_receipt(
                         raise HeartbeatReceiptIdentityConflictError(
                             "Turn heartbeat receipt belongs to another capability guard"
                         )
-                    if lease_unchanged:
+                    if binding_unchanged:
                         return effective
 
         details = {
             **preserved_details,
+            **dispatch_fields,
             "turn_instance_id": identity.turn_instance_id,
             "todo_id": str(identity.todo_id or ""),
             "replan_obligation_id": str(identity.replan_obligation_id or ""),

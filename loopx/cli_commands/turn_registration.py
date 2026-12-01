@@ -206,6 +206,16 @@ def register_turn_commands(
         ),
     )
     run_once.add_argument(
+        "--validation-command-scope",
+        choices=["all", "selected_todo"],
+        default="all",
+        help=(
+            "When --validation-command-json applies: all (default, including "
+            "Todo-less governance replans) or selected_todo (skip Todo-less "
+            "governance replans without reflection)."
+        ),
+    )
+    run_once.add_argument(
         "--validation-timeout-seconds",
         type=float,
         default=30.0,

@@ -75,7 +75,7 @@ import {
 
 import {
   candidateReadbackBinding,
-  missingCloseoutReceipts,
+  assessCloseoutReceipts,
   selectCloseoutCandidates,
   type PriorHostTurnCloseoutCandidate,
 } from "./prior_turn_closeout.ts";
@@ -1220,7 +1220,9 @@ function owedPriorTurnFromSnapshot(
     turnInstanceId,
     options,
   );
-  for (const {candidate: selected, requireWritebackForRecovery} of candidates) {
+  const closeoutScope = {runtimeRoot: request.runtime_root, goalId: request.goal_id, agentId};
+  for (const check of candidates) {
+    const selected = check.candidate;
     // A committed monitor poll is its own exact no-spend closeout. This is the
     // same acceptance rule the next-Turn preflight applies; using only the
     // advancement writeback/spend chain here incorrectly made every later
@@ -1234,7 +1236,7 @@ function owedPriorTurnFromSnapshot(
       }, request.owner)
       : null;
     const missingReceipts = monitorPoll === null
-      ? missingCloseoutReceipts(readQuotaSettlementFromRequest(
+      ? assessCloseoutReceipts(readQuotaSettlementFromRequest(
         {
           ...request,
           agent_id: agentId,
@@ -1248,7 +1250,7 @@ function owedPriorTurnFromSnapshot(
         },
         snapshot,
         false,
-      ), requireWritebackForRecovery)
+      ), check, closeoutScope)?.missingReceipts
       : null;
     if (missingReceipts != null) {
       return { ...selected, missing_receipts: missingReceipts };

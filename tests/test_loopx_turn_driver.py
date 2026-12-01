@@ -8,7 +8,9 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Mapping
+from importlib.machinery import ModuleSpec
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1888,6 +1890,211 @@ def _write_live_fixture(
         provider=provider,
     )
     return project, runtime, registry
+
+
+def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch):
+    from loopx.cli_commands import turn_dsh_host
+    from loopx.control_plane.turn_driver.codex_sessions import (
+        _session_path,
+        _store_codex_cli_session,
+        load_codex_cli_session,
+    )
+
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    monkeypatch.chdir(project)
+    lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": "todo_fixture0001"}
+    argv = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", lineage["goal_id"], "--agent-id", lineage["agent_id"],
+        "--host", "dsh", "--execution-mode", "isolated-headless", "--include-transaction-detail",
+    ]
+
+    def session_action(*context_flags):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert cli_main([*argv, *context_flags]) == 0
+        plan = json.loads(output.getvalue())
+        assert plan["effects"]["host_invoked"] is False
+        return plan["session"]["action"]
+
+    assert session_action() == "start_new"
+    _store_codex_cli_session(runtime, lineage=lineage, host="dsh", session_id="operation-session",
+                             operation_profile_digest="a" * 64)
+    operation_path = _session_path(runtime, lineage)
+    original_operation = operation_path.read_bytes()
+    assert session_action() == "start_new"
+    monkeypatch.setattr(turn_dsh_host, "version", lambda _distribution: "0.2.2rc2")
+    request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume"}}}
+    profile = {
+        "provider": "deepseek-official", "model": "fixture-model", "reasoning_effort": "high",
+        "max_tokens": 16384, "workspace": project, "session_root": tmp_path / "dsh-home", "env": {},
+        "session_id": "ordinary-session",
+    }
+    created = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
+    assert created is not None and created.store_created is not None
+    created.store_created()
+
+    assert session_action() == "resume"
+    request["session"]["action"] = "resume"
+    restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
+    assert restored is not None and restored.resume_existing
+    assert session_action("--iteration-context", "fresh") == "start_new"
+    assert operation_path.read_bytes() == original_operation
+    assert load_codex_cli_session(runtime, lineage=lineage, host="dsh")["session_id"] == "operation-session"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receipt_only_original_turn_keeps_its_quota_recovery_route(tmp_path, provider):
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    location = {"registry_path": registry, "runtime_root": runtime, "cwd": project}
+    scope = ("--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture")
+    guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope)
+    prior = "original-app-heartbeat"
+    code, admitted = run_json_cli_result(
+        *guard, "--turn-instance-id", prior, "--decision-output-dir", str(tmp_path / "capture"), **location,
+    )
+    assert code == 0 and admitted["should_run"] is True
+    journal_dir = runtime / "goals" / "loopx-turn-fixture" / "turns"
+    assert not list(journal_dir.glob("*.json"))
+
+    execute = ("turn", "run-once", "--host", "codex-cli", *scope,
+               "--project", str(project), "--no-global-sync", "--execute")
+    code, blocked = run_json_cli_result(*execute, "--turn-instance-id", prior, **location)
+    assert code == 1
+    assert blocked["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == prior
+    assert blocked["effects"] == dict.fromkeys(("host_invoked", "state_written", "scheduler_acknowledged", "quota_spent"), False)
+    assert "resume_turn_instance_id" not in blocked and "resume_turn_key" not in blocked
+    assert "--resume-turn-instance-id" not in render_loopx_turn_execution_markdown(blocked)
+
+    command = next(action for action in blocked["next_cli_actions"] if f"--turn-instance-id {prior}" in action)
+    argv = shlex.split(command)
+    assert argv[0] == "loopx" and "quota should-run" in command
+    args = argv[argv.index("quota"):]
+    code, reentry = run_json_cli_result(*args, **location)
+    assert code == 0 and reentry["selected_todo"]["todo_id"] == admitted["selected_todo"]["todo_id"]
+    assert not list(journal_dir.glob("*.json"))
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("outcome", ["unknown-outcome", "typed-stop", "stale-plan", "earlier-observation"])
+def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider, outcome):
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-test-credential")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
+    interrupted = outcome != "typed-stop"
+    submissions = []
+
+    class FixtureHarness:
+        def __init__(self, _config):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def run(self, prompt, **_kwargs):
+            submissions.append(prompt)
+            if interrupted:
+                raise KeyboardInterrupt
+            return json.dumps({
+                "result_kind": "iteration_failed",
+                "classification": "fixture_iteration_failed",
+                "summary": "The fixture iteration did not complete.",
+                "next_action": "Await a new controller decision.",
+            })
+
+    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
+        __spec__=ModuleSpec("deepseek_harness", loader=None),
+        DeepSeekHarness=FixtureHarness,
+        DeepSeekHarnessConfig=dict,
+    ))
+    cli = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    lineage = ["--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture"]
+    host = [*lineage, "--host", "dsh", "--iteration-context", "fresh"]
+    execute = ["turn", "run-once", *host, "--project", str(project), "--no-global-sync", "--execute"]
+
+    def observe(*args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cli_main([*cli, *args])
+        return json.loads(output.getvalue())
+
+    def interrupt_original():
+        with pytest.raises(KeyboardInterrupt):
+            pytest.fail(str(observe(*execute, "--turn-instance-id", "original-dsh-turn")))
+
+    fresh = ["--turn-instance-id", "fresh-dsh-turn"]
+    if outcome == "earlier-observation":
+        from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+
+        goal = "loopx-turn-fixture"
+        append_rollout_event(rollout_event_log_path(runtime, goal), build_rollout_event(
+            goal_id=goal, agent_id="codex-fixture", event_kind="quota_should_run",
+            run_id="fresh-dsh-turn", status="observed", summary="Earlier decision observation",
+            details={"turn_instance_id": "fresh-dsh-turn"},
+        ))
+    if outcome in ("stale-plan", "earlier-observation"):
+        execute_plan = turn_run_once_command.run_loopx_turn_once
+
+        def execute_after_prior_dispatch(plan, **kwargs):
+            assert plan["route"]["would_invoke_host"] is True
+            monkeypatch.setattr(turn_run_once_command, "run_loopx_turn_once", execute_plan)
+            interrupt_original()
+            return execute_plan(plan, **kwargs)
+
+        monkeypatch.setattr(turn_run_once_command, "run_loopx_turn_once", execute_after_prior_dispatch)
+        try:
+            stale = observe(*execute, *fresh)
+        except KeyboardInterrupt:
+            pytest.fail(f"Stale plan submitted a second prompt, with {len(submissions)} total submissions")
+        assert stale.get("error_code") == "goal_launch_not_allowed", stale
+        assert stale["effects"]["host_invoked"] is False and stale["effects"]["quota_spent"] is False, stale
+        assert "resume_turn_key" not in stale and "journal_ref" not in stale, stale
+        assert stale["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == "original-dsh-turn", stale
+        assert stale["resume_turn_instance_id"] == "original-dsh-turn", stale
+        assert "--resume-turn-instance-id original-dsh-turn" in render_loopx_turn_execution_markdown(stale)
+        resumed = observe(*execute, "--resume-turn-instance-id", stale["resume_turn_instance_id"])
+        assert resumed["recovery_decision"]["reason"] == "host_outcome_unknown", resumed
+        assert resumed["recovery_decision"]["reinvoke_host"] is False, resumed
+        assert resumed["resume_turn_key"] == _turn_journal(runtime)["turn_key"]
+        assert len(submissions) == 1
+    elif interrupted:
+        interrupt_original()
+    else:
+        stopped = observe(*execute, "--turn-instance-id", "original-dsh-turn")
+        assert stopped["status"] == "stopped" and stopped["effects"]["quota_spent"] is False
+    original = _turn_journal(runtime)
+    assert original["status"] == ("in_progress" if interrupted else "stopped")
+    assert original["host_attempt_count"] == 1
+
+    plan = observe("turn", "plan", *host, "--include-transaction-detail", *fresh)
+    assert plan["route"]["would_invoke_host"] is not interrupted
+    quota = observe("quota", "should-run", "--codex-app", "--context-delivery", "off", *lineage, *fresh)
+    if interrupted:
+        assert quota.get("unsettled_host_turn_recovery", {}).get("prior_turn_instance_id") == "original-dsh-turn", quota
+        blocked = observe(*execute, "--turn-instance-id", "blocked-dsh-turn")
+        assert blocked["resume_turn_instance_id"] == "original-dsh-turn", blocked
+        assert "resume_turn_key" not in blocked and "journal_ref" not in blocked, blocked
+        assert blocked["effects"]["host_invoked"] is False and blocked["effects"]["quota_spent"] is False, blocked
+        execution = observe(*execute, "--todo-id", "todo_fixture0001", "--turn-instance-id", "independent-dsh-turn")
+        assert execution["effects"]["host_invoked"] is False
+        assert execution["effects"]["quota_spent"] is False
+    else:
+        assert quota.get("effective_action") == "normal_run", quota
+    assert len(submissions) == 1
+    assert _turn_journal(runtime) == original
+    if outcome == "unknown-outcome":
+        (journal_path,) = (runtime / "goals" / "loopx-turn-fixture" / "turns").glob("*.json")
+        journal_path.unlink()
+        unresolved = observe(*execute, "--turn-instance-id", "missing-journal")
+        assert unresolved["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == "original-dsh-turn"
+        assert "resume_turn_instance_id" not in unresolved
+        assert any("--turn-instance-id original-dsh-turn" in action for action in unresolved["next_cli_actions"])
+        assert unresolved["effects"]["host_invoked"] is False and unresolved["effects"]["quota_spent"] is False
+        assert len(submissions) == 1
 
 
 def _link_fixture_goal_source(tmp_path: Path, source_registry: Path) -> tuple[Path, Path]:

@@ -1801,6 +1801,14 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     // need the historical executor projection to prove agreement with them.
     const legacy = Object.hasOwn(request, "complete_host_request") ? null : completeHostSource(request);
     const decision = legacy?.decision ?? completeHostDecision(request);
+    if (Object.hasOwn(request, "required_write_scope")) {
+      const scope = [requireNonEmptyString(request.required_write_scope, "required Host write scope")];
+      const todoId = selectedWorkTodoId(decision);
+      if (!todoId || !isDeepStrictEqual(object(decision.goal_boundary).write_scope, scope) ||
+          !isDeepStrictEqual(selectedTodoRequiredWriteScopes(decision, todoId), scope)) {
+        throw new EffectRuntimeRequestError("Codex write directory must match the admitted task and goal scope.");
+      }
+    }
     const {primaryAction, replanPacket} = legacy
       ? {primaryAction: object(legacy.projection.action).primary_action ?? null,
         replanPacket: legacy.projection.replan_action_packet ?? null}
@@ -1950,6 +1958,12 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
  */
 function scopedTurnSettlementIdentity(work: JsonObject, turnInstanceId?: unknown): JsonObject | null {
   assertSupportedQuotaPacket(work);
+  if (work.effective_action === EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY &&
+      object(work.action).delivery_allowed === false) {
+    // A blocked Turn displays the prior settlement for recovery. The original
+    // Turn retains its settlement identity.
+    return null;
+  }
   const writeback = object(work.writeback);
   const plan = Object.keys(object(writeback.settlement_plan)).length ? object(writeback.settlement_plan)
     : {identity: writeback.settlement_identity};
