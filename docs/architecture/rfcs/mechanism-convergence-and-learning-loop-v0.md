@@ -381,6 +381,39 @@ covers one tight-budget pair. Matched policy benefit and forecast calibration
 remain open. [Read back observed handoff, original validation and replay for each Turn](https://github.com/loopx-project/loopx/pull/9688#issuecomment-7296065904).
 [LoopX source revision](https://github.com/loopx-project/loopx/tree/21c6ddf4782617b2eec4f733010bf8c79ed7e3d2)
 
+### C1 cold full-context comparison on the native Host
+
+On 2026-12-01, the original quota packet and current Complete Turn ran the same
+final Todo and immutable proof on isolated File storage. Both used Codex CLI
+0.172.0, GPT-5.6-Sol at medium effort, and one cold attempt capped at 180 seconds.
+The original-quota arm ran first. Tool calls ran in a network-restricted workspace
+and explicitly selected the executable from the pinned checkout. The original
+source used a local port of the shipped stdio Effect transport. The stock TCP
+source and the stdio port produced the same settlement-plan digest. In the
+existing scripted 12,000- and 64,000-byte terminal fixtures, they emitted the
+same request byte counts and reached the same debit and closeout states.
+Earlier native attempts failed before admission under the workspace's TCP
+restriction or when the shell picked a different installed LoopX.
+[Original source](https://github.com/loopx-project/loopx/tree/513b6f168a405d5c071c79ae23fb18d2b4f5ae5d)
+[Shipped stdio transport](https://github.com/loopx-project/loopx/pull/9140)
+[Current source](https://github.com/loopx-project/loopx/tree/1bdf851e9447bc7c22ab29d10948a674bf4687c4)
+
+| Contract | Guard output bytes | Host tool calls | Uncached input tokens | Cached input tokens | Output tokens | Setup through receipt check |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original quota packet | 55,307 | 11 | 47,345 | 499,072 | 4,332 | 119.957 s |
+| Complete Turn | 48,610 | 12 | 53,753 | 573,312 | 4,828 | 134.535 s |
+
+Both Hosts read the original proof. Each original Turn admitted once, debited
+once, and returned a terminal receipt that a separate read verified. Complete
+Turn performed runtime-owned spend and made an additional capture read that
+returned 52,018 bytes. The observed time and model token counts increased in this
+pair. Billing and study design effort remain unmeasured.
+[C1 adoption](controller-executor-unified-contract-v0.md#default-adoption-and-retirement-qualification)
+still needs evidence for warm continuation, replan, a missing baseline, interrupted
+recovery, the DeepSeek profile, and complete costs.
+
+[Recompute both native Turns and reconstruct the historical transport tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474).
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
