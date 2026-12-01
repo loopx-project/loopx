@@ -479,3 +479,30 @@ test("reconciliation ages use the first open instant and preserve a backward or 
     assert.equal(item.attempt_evidence, null);
   }
 });
+
+test("reconciliation includes historical admissions with unknown dispatch and age", async t => {
+  const f = fixture(t);
+  const paths: string[] = [];
+  for (const [index, fields] of [[1, {}], [2, {dispatch_started: false}]] as const) {
+    const row = f.publish(index);
+    const folder = join(f.base, "replies", row.request_id);
+    mkdirSync(folder, {recursive: true});
+    writeFileSync(join(folder, "conclusion.json"), JSON.stringify({...row, phase: "conclusion"}));
+    const path = join(folder, "conclusion.delivery.json");
+    writeFileSync(path, JSON.stringify({status: "admitted", goal_ref: ref, admission: {token: "retained", ...fields}}));
+    paths.push(path);
+  }
+  const before = paths.map(path => readFileSync(path));
+  const report = await f.call("reconciliation", {offset: 0, limit: 2, escalate_after_seconds: 60});
+  assert.equal(report.scan_complete, true);
+  assert.equal(report.open_count, 1);
+  assert.equal(report.unknown_age_count, 1);
+  const [item] = report.rows as JsonObject[];
+  assert.equal((report.rows as JsonObject[]).length, 1);
+  assert.equal(item.request_id, f.row(1).request_id);
+  assert.equal(item.mode, "automatic_check");
+  assert.equal(item.unverified_since, null);
+  assert.equal(item.age_seconds, null);
+  assert.equal(item.escalation_due, null);
+  assert.deepEqual(paths.map(path => readFileSync(path)), before);
+});

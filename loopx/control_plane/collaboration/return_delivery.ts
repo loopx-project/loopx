@@ -320,9 +320,10 @@ function deliveryRevision(state: JsonObject): string {
 
 export function returnReconciliationMode(state: JsonObject): "manual" | "automatic_check" | null {
   if (state.status === "explicit_unverified") return "manual";
+  // Older admissions can have sent before dispatch checkpoints were recorded.
   if (state.status === "verification_required" ||
       state.status === "retry_pending" && state.attempt != null ||
-      state.status === "admitted" && (state.attempt != null || jsonObject(state.admission)?.dispatch_started === true)) {
+      state.status === "admitted" && (state.attempt != null || jsonObject(state.admission)?.dispatch_started !== false)) {
     return "automatic_check";
   }
   return null;
@@ -332,8 +333,7 @@ async function writeDeliveryState(command: ReturnCommand, previous: JsonObject, 
   const state = {...next};
   if (returnReconciliationMode(state)) {
     // A historical open case without a recorded start keeps its unknown age.
-    const legacyAdmission = previous.status === "admitted" && jsonObject(previous.admission)?.dispatch_started == null;
-    state.unverified_since = returnReconciliationMode(previous) || legacyAdmission
+    state.unverified_since = returnReconciliationMode(previous)
       ? previous.unverified_since ?? null : command.now;
   } else delete state.unverified_since;
   if (command.witness) {
