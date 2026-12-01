@@ -245,3 +245,49 @@ def test_goal_availability_transport_preserves_full_read_and_recovery(tmp_path, 
     native_channel = json.loads(raw)["interaction_contract"]["agent_channel"]
     assert_complete_goal(native_channel, initial)
     assert state.read_bytes() == initial
+
+
+def test_attach_work_context_shares_request_scope(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
+    goal = "goal-scope"
+    state.write_text("---\nstatus: active\n---\n# Goal\n## Objective\nShare request scope.\n", encoding="utf-8")
+    write_fixture_registry(
+        project=tmp_path,
+        runtime_root=runtime,
+        registry_path=registry,
+        goal_id=goal,
+        domain="software",
+        adapter_kind="generic_project_goal_v0",
+        state_file=str(state),
+        registered_agents=["agent-a"],
+        quota_allowed_slots=None,
+    )
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    payload = {
+        "goal_id": goal,
+        "agent_identity": {"agent_id": "agent-a"},
+        "interaction_contract": {
+            "agent_channel": {
+                "required_reads": [{"source": "goal_state", "command": "goal-state-read"}],
+            }
+        },
+    }
+    context_readback.attach_work_context(
+        payload, registry_path=registry, runtime_root=runtime, hook_dispatch=None,
+    )
+    methods = [m for m, _ in seen]
+    scopes = [scope for _, scope in seen]
+    assert len(seen) >= 2 and "work_item.context.plan" in methods and "work_item.context.project" in methods
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -269,3 +269,37 @@ def test_real_http_material_reader_is_same_origin_and_keeps_canonical_state(revi
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_report_review_entrypoints_share_request_scope(review_goal, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    created = request_report_review(**review_goal, agent_id="researcher", bundle=review_bundle(), execute=True)
+    request_scopes = [scope for _, scope in seen]
+    assert len(seen) >= 2 and all(scope is not None for scope in request_scopes)
+    assert len(set(map(id, request_scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    seen.clear()
+    rows = report_review_inventory(**review_goal)
+    inventory_scopes = [scope for _, scope in seen]
+    assert len(rows) == 1 and len(seen) >= 2 and all(scope is not None for scope in inventory_scopes)
+    assert len(set(map(id, inventory_scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    seen.clear()
+    readback = read_report_review(**review_goal, todo_id=created["todo_id"])
+    read_scopes = [scope for _, scope in seen]
+    assert readback["todo"]["todo_id"] == created["todo_id"]
+    assert len(seen) >= 2 and all(scope is not None for scope in read_scopes)
+    assert len(set(map(id, read_scopes))) == 1
+    assert len({id(request_scopes[0]), id(inventory_scopes[0]), id(read_scopes[0])}) == 3
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

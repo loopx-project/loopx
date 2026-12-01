@@ -24,7 +24,7 @@ from .control_plane.goals.source_session_registry_state import (
     registration_journal_directory,
     turn_settlement_directory,
 )
-from .control_plane.effect_runtime import effect_runtime_result
+from .control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from .control_plane.projects.registry_codec import load_registry
 from .control_plane.runtime.document_io import fsync_state_directory
 from .control_plane.runtime.runtime_projection_route import (
@@ -795,6 +795,7 @@ def _backup_name_conflict(path: Path) -> FileExistsError:
         "a new --backup-id or --output-dir", str(path))
 
 
+@effect_runtime_request_scope()
 def execute_state_backup_plan(payload: dict[str, Any]) -> dict[str, Any]:
     archive_path = Path(str(payload["archive_path"])).expanduser()
     manifest_path = Path(str(payload["manifest_path"])).expanduser()
