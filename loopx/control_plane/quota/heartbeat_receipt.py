@@ -18,7 +18,10 @@ from ..todos.contract import normalize_todo_id, normalize_todo_replan_obligation
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from .effective_action import EffectiveAction
 from .effect_program import SettlementBindingKind, SettlementIdentity
-from .error_codes import HeartbeatReceiptIdentityConflictError
+from .error_codes import (
+    HeartbeatReceiptIdentityConflictError,
+    TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE,
+)
 from .semantic_replan_guard_merge import (
     SEMANTIC_REPLAN_REVIEW_FIELDS,
     append_repaired_identity_upgrade_receipt,
@@ -339,9 +342,7 @@ def ensure_turn_heartbeat_settlement_receipt(
             identity.effect_id,
         )
         if observed is not None and observed != expected:
-            raise HeartbeatReceiptIdentityConflictError(
-                "Turn heartbeat receipt belongs to another settlement identity"
-            )
+            raise HeartbeatReceiptIdentityConflictError(TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE)
         previous_details = effective.get("details") if effective is not None and observed is not None else None
         effective_details = previous_details if isinstance(previous_details, Mapping) else {}
         dispatch_fields = _host_dispatch_receipt_fields(identity, effective_details, host_dispatch_turn_key)

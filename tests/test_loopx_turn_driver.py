@@ -1961,14 +1961,30 @@ def test_receipt_only_original_turn_keeps_its_quota_recovery_route(tmp_path, pro
     journal_dir = runtime / "goals" / "loopx-turn-fixture" / "turns"
     assert not list(journal_dir.glob("*.json"))
 
+    host_started = tmp_path / "unexpected-host-start"
+    codex = tmp_path / "codex"
+    codex.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\n"
+        f"Path({str(host_started)!r}).touch()\nraise SystemExit(2)\n"
+    )
+    codex.chmod(0o700)
     execute = ("turn", "run-once", "--host", "codex-cli", *scope,
-               "--project", str(project), "--no-global-sync", "--execute")
+               "--project", str(project), "--codex-bin", str(codex), "--no-global-sync", "--execute")
     code, blocked = run_json_cli_result(*execute, "--turn-instance-id", prior, **location)
     assert code == 1
+    assert not host_started.exists()
     assert blocked["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == prior
     assert blocked["effects"] == dict.fromkeys(("host_invoked", "state_written", "scheduler_acknowledged", "quota_spent"), False)
     assert "resume_turn_instance_id" not in blocked and "resume_turn_key" not in blocked
     assert "--resume-turn-instance-id" not in render_loopx_turn_execution_markdown(blocked)
+
+    code, planned = run_json_cli_result(
+        "turn", "plan", "--host", "generic-cli", "--execution-mode", "isolated-headless",
+        *scope, "--turn-instance-id", prior, **location,
+    )
+    assert code == 0
+    assert planned["route"]["effective_action"] == "unsettled_host_turn_recovery"
+    assert planned["route"]["would_invoke_host"] is False
 
     command = next(action for action in blocked["next_cli_actions"] if f"--turn-instance-id {prior}" in action)
     argv = shlex.split(command)
