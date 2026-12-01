@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.operator_actions import (
     GOAL_ACTION_CATALOG_SCHEMA_VERSION,
     build_goal_action_catalog,
@@ -29,6 +30,7 @@ def register_goal_actions_command(
     )
 
 
+@effect_runtime_request_scope()
 def handle_goal_actions_command(
     args: argparse.Namespace,
     *,

@@ -225,3 +225,41 @@ def test_explicit_null_text_override_preserves_raw_text_even_with_strip_requeste
     assert compact_todo_summary_items([row], texts=[None], strip_text=True)[0]["text"] == "  Work  "
     with pytest.raises(ValueError, match="cardinality"):
         compact_todo_summary_items([row], texts=[])
+
+
+def test_handle_todo_continuation_enters_effect_runtime_request_scope(tmp_path, monkeypatch, capsys):
+    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from loopx.cli import main as cli_main
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, _runtime, _state = promoted_create_fixture(tmp_path, provider="sqlite")
+    assert cli_main([
+        "--format", "json", "--registry", str(registry), "todo", "add",
+        "--goal-id", "goal-a", "--role", "agent", "--text", "Inspect handoff scope",
+        "--operation-id", "handoff-scope-add",
+    ]) == 0
+    todo_id = json.loads(capsys.readouterr().out)["todo_id"]
+
+    real_request = effect_runtime.effect_runtime_request
+    seen = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    code = cli_main([
+        "--format", "json", "--registry", str(registry), "handoff", "inspect",
+        "--goal-id", "goal-a", "--todo-id", todo_id, "--agent-id", "agent-a", "--session-id", "sess-1",
+    ])
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 0, out
+    assert out["ok"] is True
+    assert "coordination.local_authority.todo_continuation" in [m for m, _ in seen]
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

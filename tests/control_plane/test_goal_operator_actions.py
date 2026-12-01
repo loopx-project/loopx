@@ -612,3 +612,33 @@ def test_fresh_projected_lifecycle_action_applies_and_projects_resume(
     )
     assert resume["action_id"] == "goal.resume"
     assert resume["execution"]["argv"][-1] == "--execute"
+
+
+def test_handle_goal_actions_command_enters_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from loopx.cli import main as cli_main
+    from loopx.control_plane import effect_runtime
+
+    _project, registry_path = _write_registry(tmp_path)
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    code = cli_main(["--registry", str(registry_path), "--format", "json", "goal-actions", "--goal-id", GOAL_ID])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 0
+    assert payload["ok"] is True
+    assert seen
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

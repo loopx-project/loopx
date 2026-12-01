@@ -10,7 +10,10 @@ from __future__ import annotations
 
 from ..agent_registry import load_goal_from_registry
 from ..control_plane.agents.directory import build_peer_agent_directory
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError
+from ..control_plane.effect_runtime import (
+    EffectRuntimeRemoteError,
+    effect_runtime_request_scope,
+)
 from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
 
 
@@ -40,6 +43,7 @@ def register_agent_directory(subparsers, add_format):
     )
 
 
+@effect_runtime_request_scope()
 def handle_agent_directory(args, registry_path, runtime_root, print_payload, output_format):
     goal = load_goal_from_registry(registry_path, args.goal_id)
     if not goal:
