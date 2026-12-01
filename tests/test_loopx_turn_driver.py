@@ -3143,7 +3143,7 @@ def run_dsh_turn(**kwargs):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
-@pytest.mark.parametrize("mode", ["off", "active", "missing", "changed", "wrong_turn"])
+@pytest.mark.parametrize("mode", ["off", "active", "epoch", "missing", "changed", "wrong_turn"])
 def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypatch, capsys, mode):
     from hashlib import sha256
     from loopx.cli_commands import turn_dsh_host
@@ -3183,7 +3183,7 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
         detail = model_input["detail_ref"]
         assert model_input["task_context"]["selected_todo"]["todo_id"] == "todo_fixture0001"
         assert "full_decision" in detail
-        if mode == "active":
+        if mode in {"active", "epoch"}:
             reference = detail["dsh_read"]
             path = checked["pages"] = Path(reference["file_path"])
             assert path.stat().st_mode & 0o077 == 0
@@ -3217,6 +3217,32 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
             "--iteration-context", "fresh", "--no-global-sync", "--execute"]
     if mode != "off":
         args.append("--dsh-context-pages")
+    if mode == "epoch":
+        raw = json.dumps({"summary": "ok", "history": ["long history row " * 5] * 120})
+        baseline = tmp_path / "previous-context.json"
+        baseline.write_text(raw, encoding="utf-8")
+        digest = sha256(raw.encode("utf-8")).hexdigest()
+        selected = '{"summary":"ok"}'
+        page = tmp_path / "prefetch-page.json"
+        page.write_text(json.dumps({
+            "ok": True,
+            "schema_version": "context_capture_selection_page_v1",
+            "sha256": digest,
+            "offset": 0,
+            "next_offset": None,
+            "total_bytes": len(selected),
+            "eof": True,
+            "content": selected,
+        }), encoding="utf-8")
+        args += ["--epoch-prefetch-json", json.dumps({
+            "enabled": True,
+            "context_epoch": "fixture-with-dsh-pages",
+            "prefetch_command": ["cat", str(page)],
+            "source_ref": {"path": str(baseline), "sha256": digest},
+            "baseline_bytes": len(raw.encode("utf-8")),
+            "timeout_ms": 2000,
+            "max_output_bytes": 4096,
+        })]
     code = cli_main(args)
     result = json.loads(capsys.readouterr().out)
     if mode == "wrong_turn":
@@ -3225,8 +3251,14 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
         return
     assert code == 0 and result["status"] == "stopped", json.dumps(result, ensure_ascii=False)
     assert result["effects"]["quota_spent"] is False
-    if mode == "active":
+    if mode in {"active", "epoch"}:
         assert not checked["pages"].exists()
+    if mode == "epoch":
+        epoch = result["epoch_prefetch"]
+        assert epoch["operator"] == "KeepRaw"
+        assert epoch["fallback_reason"] == "host_input_unmeasurable"
+        assert "rendered_prompt_delivered_bytes" not in epoch
+        assert "rendered_prompt_delivered_tokens" not in epoch
 
 
 @pytest.mark.parametrize("malformed_packet", [False, True], ids=["material-replan", "invalid-json-array"])

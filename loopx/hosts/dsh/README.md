@@ -102,11 +102,15 @@ leaves the checked inline task and existing recovery reference available. Omit
 the flag to return to the existing reader. The original contract governs Turn
 and tool authority.
 
+With native pages enabled, EpochReset selects KeepRaw because the admitted
+attempt creates its page reference after the preflight measurement.
+
 在普通的 `loopx turn run-once --host dsh` 调用中加入
 `--dsh-context-pages`，可通过 DSH 的原生 `read` 逐行读取共享的首读选段
 和完整的原始观察，按当前任务选择所需段落。分页文件为本次执行临时生成，
 引用绑定原 Turn。分页不可用时，仍可使用已校验的内联任务和原有恢复引用。
 省略开关即可恢复原读取方式。读取只提供证据，执行权限仍由原契约约束。
+原生分页在预检计量之后才创建引用。同时启用 EpochReset 时会选择 KeepRaw。
 
 ### Output budget semantics / 输出预算语义
 
