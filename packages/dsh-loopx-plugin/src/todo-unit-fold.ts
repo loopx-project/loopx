@@ -8,6 +8,9 @@ export const TODO_UNIT_FOLD_SCHEMA_VERSION = 'loopx_semantic_unit_fold_swap_v0' 
 export const DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS = 64
 export const DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR = 20
 export const DEFAULT_TODO_FOLD_MAX_OBS_BYTES = 16_384
+export const MAX_TODO_FOLD_FAILURE_FACTS = 32
+export const MAX_TODO_FOLD_OPEN_OBLIGATIONS = 64
+export const MAX_TODO_FOLD_FACT_LENGTH = 512
 
 const BARE_SHA256_RE = /^[a-f0-9]{64}$/u
 const DISALLOWED_SHELL_OPERATORS = new Set([';', '|', '&', '&&', '||', '>', '>>', '<', '<<', '<<<', '(', ')'])
@@ -180,21 +183,27 @@ function approximateTokens(text: string): number {
   return bytes === 0 ? 0 : Math.ceil(bytes / 4)
 }
 
-function cleanFacts(values: readonly string[] | undefined, limit: number): string[] {
-  if (!Array.isArray(values)) return []
+function mergeFactLists(
+  primary: readonly string[] | undefined,
+  secondary?: readonly string[] | undefined,
+): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const item of values) {
-    if (typeof item !== 'string') continue
-    const trimmed = item.trim()
-    if (!trimmed) continue
-    const bounded = trimmed.length > 512 ? `${trimmed.slice(0, 509)}...` : trimmed
-    if (seen.has(bounded)) continue
-    seen.add(bounded)
-    out.push(bounded)
-    if (out.length >= limit) break
+  for (const list of [primary, secondary]) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (!trimmed || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
   }
   return out
+}
+
+function exceedsFactBudget(values: readonly string[], maxCount: number): boolean {
+  return values.length > maxCount || values.some(item => item.length > MAX_TODO_FOLD_FACT_LENGTH)
 }
 
 function splitCommandTokens(rawCommand: string | readonly string[]): string[] | null {
@@ -392,8 +401,8 @@ export function applyTodoUnitFoldAndPrefetch(
   storedAnchor?: TodoUnitAnchor,
 ): TodoUnitFoldOutcome {
   const receipt = request.completionReceipt
-  const preservedFailureFacts = cleanFacts(receipt?.failureFacts ?? request.failureFacts, 32)
-  const preservedOpenObligations = cleanFacts(receipt?.openObligations ?? request.openObligations, 64)
+  const preservedFailureFacts = mergeFactLists(receipt?.failureFacts, request.failureFacts)
+  const preservedOpenObligations = mergeFactLists(receipt?.openObligations, request.openObligations)
 
   const keepRawOutcome = (
     status: 'disabled' | 'fallback_keep_raw',
@@ -557,6 +566,26 @@ export function applyTodoUnitFoldAndPrefetch(
       return keepRawOutcome('fallback_keep_raw', obsFail, undefined, undefined, livePrefixDigest, obsMeta)
     }
     obsText = output.length > 0 ? output : null
+  }
+  if (exceedsFactBudget(preservedFailureFacts, MAX_TODO_FOLD_FAILURE_FACTS)) {
+    return keepRawOutcome(
+      'fallback_keep_raw',
+      'failure_facts_budget_exceeded',
+      undefined,
+      undefined,
+      livePrefixDigest,
+      obsMeta,
+    )
+  }
+  if (exceedsFactBudget(preservedOpenObligations, MAX_TODO_FOLD_OPEN_OBLIGATIONS)) {
+    return keepRawOutcome(
+      'fallback_keep_raw',
+      'open_obligations_budget_exceeded',
+      undefined,
+      undefined,
+      livePrefixDigest,
+      obsMeta,
+    )
   }
 
   const reclaimRange: readonly [number, number] = [anchor.anchorStepIndex, request.nowStepIndex]
@@ -776,8 +805,8 @@ export function decodeQuotaSettlementReadback(
       completionReceiptId: receiptId,
       exitCode: 0,
       sha256,
-      failureFacts: cleanFacts(Array.isArray(raw?.failure_facts) ? raw.failure_facts as string[] : undefined, 32),
-      openObligations: cleanFacts(Array.isArray(raw?.open_obligations) ? raw.open_obligations as string[] : undefined, 64),
+      failureFacts: mergeFactLists(Array.isArray(raw?.failure_facts) ? raw.failure_facts as string[] : undefined),
+      openObligations: mergeFactLists(Array.isArray(raw?.open_obligations) ? raw.open_obligations as string[] : undefined),
       sourceRef: { path: sourcePath, sha256: sourceSha },
     },
   }

@@ -2133,8 +2133,8 @@ export class LoopXContinuationDriver {
         nowStepIndex: Math.max(active.startStepIndex, active.endStepIndex),
         completionReceipt: receipt,
         obsNextCmd,
-        failureFacts: [...receipt.failureFacts, ...(policy.defaultFailureFacts ?? [])],
-        openObligations: [...receipt.openObligations, ...(policy.defaultOpenObligations ?? [])],
+        failureFacts: policy.defaultFailureFacts,
+        openObligations: policy.defaultOpenObligations,
         quiescentBoundary: true,
       })
     } catch (error: unknown) {

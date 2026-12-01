@@ -670,6 +670,8 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
         todoUnitFold: {
           enabled: true,
           minNetSavingsTokens: 64,
+          defaultFailureFacts: ['todo_real_1 initial lint note', 'policy default failure note'],
+          defaultOpenObligations: ['policy default obligation'],
           resolveObsNextCmd: ({ settledTodoId, nextTodoId }) => {
             expect(settledTodoId).toBe('todo_real_1')
             expect(nextTodoId).toBe('todo_real_2')
@@ -738,6 +740,8 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
       expect(foldText).toContain('todo_id: todo_real_1')
       expect(foldText).toContain('completion_receipt_id: ev-turn-on-1')
       expect(foldText).toContain('OBS_OUTPUT cmd=git status --short status=clean')
+      expect(foldText).toContain(`failure_facts: ${JSON.stringify(['todo_real_1 initial lint note', 'policy default failure note'])}`)
+      expect(foldText).toContain(`open_obligations: ${JSON.stringify(['verify todo_real_2 downstream', 'policy default obligation'])}`)
       expect(foldText).toContain('verify todo_real_2 downstream')
     } finally {
       await harness.dispose()
@@ -1429,6 +1433,162 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
     } finally {
       await harness.dispose()
       await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('merges and deduplicates receipt and configured request facts in receipt-first order into next-turn derived messages', async () => {
+    for (const scenario of ['empty-receipt', 'receipt-plus-overlap'] as const) {
+      const cwd = await mkdtemp(join(tmpdir(), `dsh-fold-facts-${scenario}-`))
+      const harness = await createRealSessionHarness(cwd)
+      try {
+        const prefixSeqs = appendPrefixQ(harness.session)
+        const driver = new LoopXContinuationDriver({
+          isLiveAgent: () => true,
+          todoUnitFold: { enabled: true, minNetSavingsTokens: 64 },
+        })
+        driver.anchorTodoUnit(harness.agent, {
+          todoId: VALID_RECEIPT.todoId,
+          turnInstanceId: `turn-facts-${scenario}`,
+          contextEpoch: `epoch-facts-${scenario}`,
+          anchorStepIndex: 2,
+        })
+        appendTodoExploratorySuffix(harness.session, `facts-${scenario}`, 2)
+
+        const receiptFacts = scenario === 'empty-receipt' ? [] : ['receipt-failure-1']
+        const receiptObligations = scenario === 'empty-receipt' ? [] : ['receipt-obligation-1']
+        const requestFacts = scenario === 'empty-receipt'
+          ? ['configured-failure-a', 'configured-failure-b']
+          : ['configured-failure-a', 'receipt-failure-1', 'configured-failure-b']
+        const requestObligations = scenario === 'empty-receipt'
+          ? ['configured-obligation-a', 'configured-obligation-b']
+          : ['configured-obligation-a', 'receipt-obligation-1', 'configured-obligation-b']
+
+        const outcome = await driver.onTodoUnitSettled(harness.agent, {
+          todoId: VALID_RECEIPT.todoId,
+          turnInstanceId: `turn-facts-${scenario}`,
+          contextEpoch: `epoch-facts-${scenario}`,
+          nowStepIndex: 6,
+          completionReceipt: {
+            ...VALID_RECEIPT,
+            completionReceiptId: `cqr-facts-${scenario}`,
+            failureFacts: receiptFacts,
+            openObligations: receiptObligations,
+          },
+          failureFacts: requestFacts,
+          openObligations: requestObligations,
+          obsNextCmd: {
+            command: ['git', 'status', '--short'],
+            exitCode: 0,
+            output: 'clean',
+          },
+        })
+
+        expect(outcome.operator).toBe('FoldToReceipt')
+        const expectedFailures = scenario === 'empty-receipt'
+          ? ['configured-failure-a', 'configured-failure-b']
+          : ['receipt-failure-1', 'configured-failure-a', 'configured-failure-b']
+        const expectedObligations = scenario === 'empty-receipt'
+          ? ['configured-obligation-a', 'configured-obligation-b']
+          : ['receipt-obligation-1', 'configured-obligation-a', 'configured-obligation-b']
+        expect(outcome.preservedFailureFacts).toEqual(expectedFailures)
+        expect(outcome.preservedOpenObligations).toEqual(expectedObligations)
+
+        const nextAssembled = harness.session.deriveMessages()
+        expect(nextAssembled.length).toBe(prefixSeqs.length + 1)
+        const foldMessage = nextAssembled.at(-1) as UserMessage
+        expect(foldMessage.source.kind).toBe('loopx-todo-fold')
+        const rendered = (foldMessage.content[0] as { type: 'text'; text: string }).text
+        expect(rendered).toContain(`failure_facts: ${JSON.stringify(expectedFailures)}`)
+        expect(rendered).toContain(`open_obligations: ${JSON.stringify(expectedObligations)}`)
+      } finally {
+        await harness.dispose()
+        await rm(cwd, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('falls back to KeepRaw preserving raw exploratory tail and all configured facts when merged facts exceed caps or per-item length', async () => {
+    const cases = [
+      {
+        name: 'failure-facts-over-32',
+        receiptFacts: Array.from({ length: 16 }, (_, i) => `receipt-f-${i}`),
+        requestFacts: Array.from({ length: 17 }, (_, i) => `request-f-${i}`),
+        receiptObligations: ['r-ob'],
+        requestObligations: ['c-ob'],
+        reason: 'failure_facts_budget_exceeded',
+      },
+      {
+        name: 'open-obligations-over-64',
+        receiptFacts: ['r-f'],
+        requestFacts: ['c-f'],
+        receiptObligations: Array.from({ length: 32 }, (_, i) => `receipt-ob-${i}`),
+        requestObligations: Array.from({ length: 33 }, (_, i) => `request-ob-${i}`),
+        reason: 'open_obligations_budget_exceeded',
+      },
+      {
+        name: 'item-over-512-chars',
+        receiptFacts: [],
+        requestFacts: ['x'.repeat(513)],
+        receiptObligations: [],
+        requestObligations: ['ok-ob'],
+        reason: 'failure_facts_budget_exceeded',
+      },
+    ] as const
+
+    for (const tc of cases) {
+      const cwd = await mkdtemp(join(tmpdir(), `dsh-fold-cap-${tc.name}-`))
+      const harness = await createRealSessionHarness(cwd)
+      try {
+        const prefixSeqs = appendPrefixQ(harness.session)
+        const suffixSeqs = appendTodoExploratorySuffix(harness.session, tc.name, 2)
+        const beforeNodes = [...harness.session.surface.nodes]
+        const beforeMessages = harness.session.deriveMessages()
+
+        const driver = new LoopXContinuationDriver({
+          isLiveAgent: () => true,
+          todoUnitFold: { enabled: true, minNetSavingsTokens: 64 },
+        })
+        driver.anchorTodoUnit(harness.agent, {
+          todoId: VALID_RECEIPT.todoId,
+          turnInstanceId: `turn-cap-${tc.name}`,
+          contextEpoch: `epoch-cap-${tc.name}`,
+          anchorStepIndex: 2,
+          anchorSurfaceSeq: suffixSeqs[0],
+        })
+
+        const outcome = await driver.onTodoUnitSettled(harness.agent, {
+          todoId: VALID_RECEIPT.todoId,
+          turnInstanceId: `turn-cap-${tc.name}`,
+          contextEpoch: `epoch-cap-${tc.name}`,
+          nowStepIndex: 6,
+          completionReceipt: {
+            ...VALID_RECEIPT,
+            completionReceiptId: `cqr-cap-${tc.name}`,
+            failureFacts: tc.receiptFacts,
+            openObligations: tc.receiptObligations,
+          },
+          failureFacts: tc.requestFacts,
+          openObligations: tc.requestObligations,
+          obsNextCmd: {
+            command: ['git', 'status', '--short'],
+            exitCode: 0,
+            output: 'clean',
+          },
+        })
+
+        expect(outcome.operator).toBe('KeepRaw')
+        expect(outcome.status).toBe('fallback_keep_raw')
+        expect(outcome.fallbackReason).toBe(tc.reason)
+        expect(outcome.preservesRawState).toBe(true)
+        expect(outcome.preservedFailureFacts).toEqual([...tc.receiptFacts, ...tc.requestFacts])
+        expect(outcome.preservedOpenObligations).toEqual([...tc.receiptObligations, ...tc.requestObligations])
+        expect(harness.session.surface.nodes).toEqual(beforeNodes)
+        expect(harness.session.surface.nodes.length).toBe(prefixSeqs.length + suffixSeqs.length)
+        expect(harness.session.deriveMessages()).toEqual(beforeMessages)
+      } finally {
+        await harness.dispose()
+        await rm(cwd, { recursive: true, force: true })
+      }
     }
   })
 })

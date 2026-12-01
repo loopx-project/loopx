@@ -750,3 +750,50 @@ def test_turn_report_requires_the_same_validator_argv(trial, profile_digest):
     else:
         with pytest.raises(ValueError, match="validator argv"):
             export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+
+
+@pytest.mark.parametrize(
+    "receipt_digest,profile_digest,expected_valid",
+    [
+        (None, None, True),
+        ("d" * 64, "d" * 64, True),
+        ("d" * 64, None, False),
+        (None, "d" * 64, False),
+        ("d" * 64, "e" * 64, False),
+        ("not-a-sha256", "not-a-sha256", False),
+    ],
+)
+def test_report_validates_and_preserves_semantic_unit_fold_digest(
+    trial, receipt_digest, profile_digest, expected_valid
+):
+    runs, selection, output, _ = trial
+    task = runs / "run" / "case"
+    for name, fold_digest in (("runtime-receipt", receipt_digest), ("worker-profile", profile_digest)):
+        path = task / (name + ".json")
+        record = json.loads(path.read_text())
+        if fold_digest is not None:
+            record["semantic_unit_fold_sha256"] = fold_digest
+        write(path, record)
+    if not expected_valid:
+        with pytest.raises(ValueError, match="semantic_unit_fold_sha256|Semantic unit fold digest"):
+            export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+        assert not output.exists()
+        return
+
+    export(runs, selection, output, observed_at="2026-01-02T00:00:00+00:00")
+    assert verify(output)["verified"] is True
+    config = json.loads((output / "settings/run.json").read_text())
+    for field in ("runner", "worker_profile"):
+        if receipt_digest is None:
+            assert "semantic_unit_fold_sha256" not in config[field]
+        else:
+            assert config[field]["semantic_unit_fold_sha256"] == receipt_digest
+
+    if receipt_digest is not None:
+        settings_path = output / "settings/run.json"
+        tampered = json.loads(settings_path.read_text())
+        tampered["worker_profile"]["semantic_unit_fold_sha256"] = "f" * 64
+        write(settings_path, tampered)
+        reseal(output, "settings/run.json")
+        with pytest.raises(ValueError, match="Semantic unit fold digest"):
+            verify(output)

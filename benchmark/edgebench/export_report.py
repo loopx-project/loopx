@@ -42,6 +42,21 @@ def _validate_turn_validator(runner, profile):
         raise ValueError("Unexpected Turn validator on another worker")
 
 
+def _validate_semantic_unit_fold(runner, profile):
+    key = "semantic_unit_fold_sha256"
+    runner_digest = runner.get(key)
+    profile_digest = profile.get(key)
+    if runner_digest is None and profile_digest is None:
+        return
+    if runner_digest is None or profile_digest is None:
+        raise ValueError("Semantic unit fold digest missing on one side")
+    for digest_value in (runner_digest, profile_digest):
+        if not isinstance(digest_value, str) or not re.fullmatch("[0-9a-f]{64}", digest_value):
+            raise ValueError("Invalid semantic_unit_fold_sha256 digest")
+    if runner_digest != profile_digest:
+        raise ValueError("Semantic unit fold digest mismatch between runner and profile")
+
+
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -143,6 +158,7 @@ def _validate_run_data(row, config, summary, points):
     runner, profile = config["runner"], config["worker_profile"]
     _validate_feedback_payload(runner, profile)
     _validate_turn_validator(runner, profile)
+    _validate_semantic_unit_fold(runner, profile)
     if (
         runner["runner_commit"] != row["runner_revision"]
         or runner["model"] != row["model_id"]
@@ -271,6 +287,7 @@ def export(runs_root: Path, selection: list, output: Path, *, observed_at: str):
             raise ValueError("Board and runner revision disagree")
         _validate_feedback_payload(receipt, profile)
         _validate_turn_validator(receipt, profile)
+        _validate_semantic_unit_fold(receipt, profile)
         if receipt.get("planning_horizon_goal") != profile.get("planning_horizon_goal"):
             raise ValueError("Profile disagrees with runtime: planning_horizon_goal")
         for source in (receipt, profile):
@@ -362,6 +379,9 @@ def export(runs_root: Path, selection: list, output: Path, *, observed_at: str):
         if "stride_strategy" in receipt:
             config["runner"]["stride_strategy"] = receipt["stride_strategy"]
             config["worker_profile"]["stride_strategy"] = profile["stride_strategy"]
+        if receipt.get("semantic_unit_fold_sha256") is not None:
+            config["runner"]["semantic_unit_fold_sha256"] = receipt["semantic_unit_fold_sha256"]
+            config["worker_profile"]["semantic_unit_fold_sha256"] = profile["semantic_unit_fold_sha256"]
         row["status"], row["observed_at"] = "completed", observed_at
         row["metrics"]["best_score"] = {
             "value": final["best_score"],
