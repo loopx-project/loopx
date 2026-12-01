@@ -152,6 +152,17 @@ C versus B is the decision comparison for memory investment. If B already
 resolves the problem in the target population within the declared margins,
 stop at the cheaper rule and keep the regression dataset.
 
+### Prototype before provider integration
+
+Screen one candidate experience on a small, frozen B/C panel before building
+a new delivery path for that candidate. Start both arms from the same decision
+snapshot and give C the frozen experience directly. Observe actual source
+reads and the resulting action with a separate grader. This tests what the
+experience changes given delivery. A tie or regression holds investment in
+that candidate. Keep the panel as regression cases and look for a real
+failure of B before spending more on the candidate. The later milestones
+measure provider recall, task acceptance, and human time with real cases.
+
 ## 7. Privacy, authorization, and compatibility
 
 Use authorized private source roots, local artifacts, and redacted aggregates
@@ -173,8 +184,10 @@ for audit under the original access and retention policy.
 Declare the target population, sampling window, cases, rubric, smallest
 worthwhile improvement and uncertainty calculation before the comparison.
 Evaluate all preselected eligible pairs by independent task family, including
-recall misses. Show coverage, guardrail failures and unknown counts by case
-type.
+recall misses. Show coverage, guardrail failures, unknown counts, and changes
+from accepted to failed by case type. Keep failed and timed-out attempts in
+the comparison and check qualification before interpreting a time reduction
+as savings.
 
 | Claim | Evidence required | Progression decision |
 | --- | --- | --- |
