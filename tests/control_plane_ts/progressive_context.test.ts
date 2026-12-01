@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {visionAuthoringContract} from "../../loopx/control_plane/goals/vision_checkpoint.ts";
+import {exploreResultWritebackAffordance} from "../../loopx/control_plane/capabilities/explore_context_delivery.ts";
 import {contextReadSectionDigests, initialContextReadPointers,
   prepareProgressiveContextDelivery, progressiveContextPlan} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
@@ -247,6 +248,51 @@ test("first read keeps decision rules and preserves nonstandard Vision obligatio
     required.vision_authoring = {...schema, new_stop: "Keep this changed policy visible."};
     assert.ok(initialContextReadPointers(context, []).includes(base));
   }
+});
+
+test("ready work defers exact settlement authoring to the original capture", () => {
+  const identity = {goal_id: "g", agent_id: "a", todo_id: "t", turn_instance_id: "turn", effect_id: "effect"};
+  const vision = visionAuthoringContract(false);
+  const explore = exploreResultWritebackAffordance();
+  const step = {kind: "durable_writeback", owner: "agent", precondition: "Verify current evidence first.",
+    command_template: "refresh this Turn", semantic_closeout_command_template: "settle this Turn with a Vision",
+    vision_authoring: vision, optional_attachments: [explore]};
+  const payload = {ok: true, effective_action: "normal_run", normal_delivery_allowed: true,
+    registry: "registry.json", runtime_root: "runtime",
+    goal_id: "g", selected_todo: {todo_id: "t", required_capabilities: [] as string[]},
+    heartbeat_receipt: {status: "committed", closeout_required: true, turn_instance_id: "turn", settlement_identity: identity},
+    interaction_contract: {user_channel: {action_required: false}, agent_channel: {delivery_allowed: true},
+      cli_channel: {execution_preparation: {state: "ready", todo_id: "t"},
+        settlement_plan: {schema_version: "quota_settlement_plan_v2", identity, ordered_steps: [step]}}}};
+  const before = structuredClone(payload);
+  const path = ["interaction_contract", "cli_channel", "settlement_plan", "ordered_steps", 0];
+  const view = progressiveContextPlan({surface: "quota_packet", payload}) as {
+    deferred: {path: (string | number)[]; read_instruction?: string}[];
+    instructions: {path: (string | number)[]; value: unknown}[];
+  };
+  assert.deepEqual(view.deferred.map(row => row.path), [[...path, "vision_authoring"], [...path, "optional_attachments"]]);
+  assert.deepEqual(view.instructions[0].value, {schema_version: vision.schema_version, rule: vision.rule,
+    continuation_review: vision.continuation_review,
+    supporting_material_pointer: "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0/vision_authoring"});
+  assert.deepEqual(view.instructions[1].value, [{capability_id: "explore", required: false, option: explore.option,
+    inline_option: explore.inline_option, inline_field: explore.inline_field, attachment_schema: explore.attachment_schema,
+    path_delta_attachment_schema: explore.path_delta_attachment_schema,
+    supporting_material_pointer: "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0/optional_attachments"}]);
+  assert.ok(view.deferred.every(row => row.read_instruction?.includes("context_details")));
+  assert.deepEqual(payload, before);
+
+  for (const changed of [
+    {...payload, normal_delivery_allowed: false},
+    {...payload, heartbeat_receipt: {...payload.heartbeat_receipt, settlement_identity: {...identity, effect_id: "other"}}},
+    {...payload, autonomous_replan_obligation: {kind: "review"}},
+  ]) assert.deepEqual(progressiveContextPlan({surface: "quota_packet", payload: changed}).deferred, []);
+  const cli = payload.interaction_contract.cli_channel;
+  const future = {...payload, interaction_contract: {...payload.interaction_contract, cli_channel: {...cli,
+    settlement_plan: {...cli.settlement_plan, ordered_steps: [{...step, vision_authoring: {...vision, future_stop: "wait"}}]}}}};
+  assert.deepEqual(progressiveContextPlan({surface: "quota_packet", payload: future}).deferred, []);
+  const research = {...payload, selected_todo: {...payload.selected_todo, required_capabilities: ["explore"]}};
+  const researchView = progressiveContextPlan({surface: "quota_packet", payload: research}) as typeof view;
+  assert.deepEqual(researchView.deferred.map(row => row.path), [[...path, "vision_authoring"]]);
 });
 
 test("bounded ready opening discloses omitted suggested outcome parents before dependent work", () => {
