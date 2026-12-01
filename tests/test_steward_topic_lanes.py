@@ -648,7 +648,7 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
     thread_id = "omt_expected"
 
     # chat_root accepts unthreaded root and a root message promoted to thread_message_position="-1",
-    # and rejects threaded replies (thread_id with position="0" or omitted position).
+    # A child position is a conflict and an omitted position leaves the placement unknown.
     assert _private_root_readback_matches({"chat_id": chat_id, "message_id": "om_top"}, chat_id) is True
     assert _private_root_readback_matches(
         {"chat_id": chat_id, "message_id": src_id, "thread_id": thread_id, "thread_message_position": "-1"},
@@ -661,7 +661,7 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
     assert _private_root_readback_matches(
         {"chat_id": chat_id, "message_id": "om_child", "thread_id": thread_id},
         chat_id,
-    ) is False
+    ) is None
 
     # source_thread fails closed on top-level chat_root leak (no thread_id), root self-reference,
     # non-numeric position, foreign thread_id, and explicit parent_id/root_id mismatch.
