@@ -561,6 +561,7 @@ def start_governed_external_capability(
             execute=execute,
             environment=environment,
             read_start_result=read_start_result,
+            reserve_restored_start=reserve_restored_start,
         )
 
 
@@ -580,6 +581,7 @@ def _start_governed_external_capability_in_scope(
     execute: bool = False,
     environment: Mapping[str, str] | None = None,
     read_start_result: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
+    reserve_restored_start: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     transaction_plan = build_loopx_turn_transaction_plan(
         planned=True,
@@ -839,6 +841,7 @@ def reconcile_governed_external_capability(
             writeback=writeback,
             spend=spend,
             environment=environment,
+            read_running_result=read_running_result,
         )
 
 
@@ -849,6 +852,7 @@ def _reconcile_governed_external_capability_in_scope(
     writeback: MaterialEffect,
     spend: MaterialEffect,
     environment: Mapping[str, str] | None = None,
+    read_running_result: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
 
     path = _journal_path(run_dir, invocation_id)
