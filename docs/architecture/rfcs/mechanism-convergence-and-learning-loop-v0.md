@@ -466,6 +466,35 @@ least one wake, so the preregistered strict wire comparison had no eligible
 pair. This fixed-order sample records the observed reads, usage and outcomes.
 [Source-bound counts and retry readback](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733).
 
+### C1 same-session constraint change
+
+A separate fixed-order pair ran Complete Turn first, followed by the original
+quota control using the qualified historical stdio port. Both arms used File,
+Codex App server 0.172.0 and GPT-5.6-Sol at medium effort, with two wakes capped
+at 140 seconds each. After the first settlement, the canonical Todo update
+changed a required output value. Neither the next prompt nor the input file
+contained that value. In both arms the second proof used the new value and kept
+the first proof intact. Each original wake admitted and settled once.
+[Complete Turn source](https://github.com/loopx-project/loopx/tree/8af533a8dca3b04ac5678d0cda18198ebf6ce6f8)
+· [Pinned control tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474).
+
+The Complete Turn arm made two capture reads on the first wake to obtain the
+required value. On the second, its five reads supplied the updated value and
+reconstructed the assigned 19,707-byte Delta from results at the App tool
+boundary, with contiguous byte offsets and matching SHA-256. The first wake
+qualifies the facts needed for that proof.
+
+| Arm | Uncached input tokens | Cached input tokens | Output tokens | Capture reads | Setup through receipt checks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original quota packet | 72,420 | 1,055,104 | 5,250 | 0 | 159.555 s |
+| Complete Turn | 53,715 | 820,736 | 6,523 | 7 | 190.770 s |
+
+The App's last and cumulative usage figures reconciled across 24 observed
+updates in the control and 22 in Complete Turn. In this pair Complete Turn used
+less input and more output, with longer elapsed time. Provider-side request
+coverage, billing and study effort remain unmeasured. The single pair does not
+qualify default adoption or complete-cost benefit.
+
 ### C1 staged replan on the native App
 
 The earlier File attempt used an explicit capture directory with Progressive
