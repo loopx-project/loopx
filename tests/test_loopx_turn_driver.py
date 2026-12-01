@@ -1944,6 +1944,38 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receipt_only_original_turn_keeps_its_quota_recovery_route(tmp_path, provider):
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    location = {"registry_path": registry, "runtime_root": runtime, "cwd": project}
+    scope = ("--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture")
+    guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope)
+    prior = "original-app-heartbeat"
+    code, admitted = run_json_cli_result(
+        *guard, "--turn-instance-id", prior, "--decision-output-dir", str(tmp_path / "capture"), **location,
+    )
+    assert code == 0 and admitted["should_run"] is True
+    journal_dir = runtime / "goals" / "loopx-turn-fixture" / "turns"
+    assert not list(journal_dir.glob("*.json"))
+
+    execute = ("turn", "run-once", "--host", "codex-cli", *scope,
+               "--project", str(project), "--no-global-sync", "--execute")
+    code, blocked = run_json_cli_result(*execute, "--turn-instance-id", prior, **location)
+    assert code == 1
+    assert blocked["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == prior
+    assert blocked["effects"] == dict.fromkeys(("host_invoked", "state_written", "scheduler_acknowledged", "quota_spent"), False)
+    assert "resume_turn_instance_id" not in blocked and "resume_turn_key" not in blocked
+    assert "--resume-turn-instance-id" not in render_loopx_turn_execution_markdown(blocked)
+
+    command = next(action for action in blocked["next_cli_actions"] if f"--turn-instance-id {prior}" in action)
+    argv = shlex.split(command)
+    assert argv[0] == "loopx" and "quota should-run" in command
+    args = argv[argv.index("quota"):]
+    code, reentry = run_json_cli_result(*args, **location)
+    assert code == 0 and reentry["selected_todo"]["todo_id"] == admitted["selected_todo"]["todo_id"]
+    assert not list(journal_dir.glob("*.json"))
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("outcome", ["unknown-outcome", "typed-stop", "stale-plan", "earlier-observation"])
 def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider, outcome):
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
@@ -2054,6 +2086,15 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
         assert quota.get("effective_action") == "normal_run", quota
     assert len(submissions) == 1
     assert _turn_journal(runtime) == original
+    if outcome == "unknown-outcome":
+        (journal_path,) = (runtime / "goals" / "loopx-turn-fixture" / "turns").glob("*.json")
+        journal_path.unlink()
+        unresolved = observe(*execute, "--turn-instance-id", "missing-journal")
+        assert unresolved["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == "original-dsh-turn"
+        assert "resume_turn_instance_id" not in unresolved
+        assert any("--turn-instance-id original-dsh-turn" in action for action in unresolved["next_cli_actions"])
+        assert unresolved["effects"]["host_invoked"] is False and unresolved["effects"]["quota_spent"] is False
+        assert len(submissions) == 1
 
 
 def _link_fixture_goal_source(tmp_path: Path, source_registry: Path) -> tuple[Path, Path]:
