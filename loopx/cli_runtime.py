@@ -690,6 +690,8 @@ def _dispatch_common_command(
 
 		return handle_host_mode_plan_command(
 			args, output_format=output_format, print_payload=print_payload,
+			registry_path=registry_path if registry_was_configured else None,
+			runtime_root=args.runtime_root,
 		)
 	if args.command == "heartbeat-prompt":
 		from .cli_commands.support_control_heartbeat import handle_heartbeat_prompt_command

@@ -163,7 +163,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert get_host_capabilities("dsh") == DSH_HOST_CAPABILITIES
 
     assert AGY_HOST_CAPABILITIES.integration_tier == "orchestrated_app"
-    assert AGY_HOST_CAPABILITIES.supported_capabilities == ()
+    assert AGY_HOST_CAPABILITIES.supported_capabilities == ("session_identity_binding",)
     assert AGY_HOST_CAPABILITIES.hook_events == ("Stop",)
     assert AGY_HOST_CAPABILITIES.native_goal_primitive is True
     assert AGY_HOST_CAPABILITIES.native_scheduler_primitive is True
@@ -175,7 +175,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert CLAUDE_HOST_CAPABILITIES.native_scheduler_primitive is True
 
     assert CODEX_APP_HOST_CAPABILITIES.integration_tier == "orchestrated_app"
-    assert CODEX_APP_HOST_CAPABILITIES.supported_capabilities == ()
+    assert CODEX_APP_HOST_CAPABILITIES.supported_capabilities == (
+        "local_file_pointer_read", "session_identity_binding", "delta_captured_file",
+    )
     assert CODEX_APP_HOST_CAPABILITIES.hook_events == ()
     assert CODEX_APP_HOST_CAPABILITIES.requires_utf8_stdio is True
     assert CODEX_APP_HOST_CAPABILITIES.native_goal_primitive is False
@@ -185,6 +187,7 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.supported_capabilities == (
         "session_fork",
         "managed_thread_resume",
+        "session_identity_binding",
     )
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.hook_events == ()
     assert CODEX_APP_SERVER_HOST_CAPABILITIES.requires_utf8_stdio is True
@@ -196,6 +199,8 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
         "epoch_reset",
         "quiet_turn",
         "managed_thread_resume",
+        "local_file_pointer_read",
+        "session_identity_binding",
     )
     assert CODEX_CLI_HOST_CAPABILITIES.hook_events == ()
     assert CODEX_CLI_HOST_CAPABILITIES.requires_utf8_stdio is True
@@ -208,6 +213,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
         "fold_and_prefetch",
         "quiet_turn",
         "compact_hook",
+        "local_file_pointer_read",
+        "session_identity_binding",
+        "delta_lifecycle_hook",
     )
     assert CODEX_CLI_HOOKS_HOST_CAPABILITIES.hook_events == CONTEXT_LIFECYCLE_HOOKS
     assert "Stop" not in CODEX_CLI_HOOKS_HOST_CAPABILITIES.hook_events
@@ -216,7 +224,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert CODEX_CLI_HOOKS_HOST_CAPABILITIES.native_scheduler_primitive is False
 
     assert DSH_HOST_CAPABILITIES.integration_tier == "in_tree_codesigned"
-    assert DSH_HOST_CAPABILITIES.supported_capabilities == ()
+    assert DSH_HOST_CAPABILITIES.supported_capabilities == (
+        "local_file_pointer_read", "session_identity_binding",
+    )
     assert DSH_HOST_CAPABILITIES.hook_events == ()
     assert DSH_HOST_CAPABILITIES.native_goal_primitive is False
     assert DSH_HOST_CAPABILITIES.native_scheduler_primitive is False
@@ -242,19 +252,21 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert host_supports_capability("agy", "quiet_turn") is False
     assert [entry.host_id for entry in list_host_capabilities()] == [
         "agy",
+        "antigravity-app",
         "claude",
         "codex-app",
         "codex-app-server",
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "trae-app",
     ]
     assert [
         entry.host_id for entry in list_host_capabilities(tier="boundary_cli")
     ] == ["claude", "codex-cli", "codex-cli-hooks"]
     assert [
         entry.host_id for entry in list_host_capabilities(tier="orchestrated_app")
-    ] == ["agy", "codex-app", "codex-app-server"]
+    ] == ["agy", "antigravity-app", "codex-app", "codex-app-server", "trae-app"]
     assert [
         entry.host_id
         for entry in list_host_capabilities(tier="in_tree_codesigned")
@@ -266,17 +278,49 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     isolated = HostCapabilitiesRegistry(builtin_modules=BUILTIN_HOST_ADAPTER_MODULES)
     assert [entry.host_id for entry in isolated.list()] == [
         "agy",
+        "antigravity-app",
         "claude",
         "codex-app",
         "codex-app-server",
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "trae-app",
     ]
     assert isolated.get("codex-cli") == CODEX_CLI_HOST_CAPABILITIES
     assert isolated.get("codex-cli-hooks") == CODEX_CLI_HOOKS_HOST_CAPABILITIES
     assert isolated.get("codex-app") == CODEX_APP_HOST_CAPABILITIES
     assert isolated.get("codex-app-server") == CODEX_APP_SERVER_HOST_CAPABILITIES
+
+
+def test_runtime_aliases_keep_file_and_hook_continuity_independent() -> None:
+    antigravity = get_host_capabilities("antigravity_app")
+    assert antigravity is not None and antigravity.host_id == "antigravity-app"
+    trae = get_host_capabilities("trae_app")
+    assert trae is not None and trae.host_id == "trae-app"
+    assert get_host_capabilities("claude-code") == get_host_capabilities("claude")
+    assert host_supports_capability("codex_app", "delta_captured_file") is True
+    assert host_supports_capability("codex_app", "delta_lifecycle_hook") is False
+    assert host_supports_capability("codex-cli-hooks", "delta_lifecycle_hook") is True
+    assert host_supports_capability("codex-cli-hooks", "delta_captured_file") is False
+    assert host_supports_capability("trae_app", "session_identity_binding") is True
+    assert host_supports_capability("trae_app", "delta_captured_file") is False
+    assert get_host_capabilities("codex-app-ssh") is None
+
+
+def test_legacy_descriptor_round_trips_and_rejects_v1_capabilities() -> None:
+    claude = get_host_capabilities("claude")
+    assert claude is not None
+    legacy = {**claude.to_dict(), "schema_version": "loopx_host_harness_capabilities_v0"}
+    assert validate_host_harness_capabilities(legacy).to_dict() == legacy
+    with pytest.raises(ValueError, match="require a v1 descriptor"):
+        validate_host_harness_capabilities({
+            **legacy, "supported_capabilities": ["session_identity_binding"],
+        })
+    with pytest.raises(ValueError, match="require non-empty hook_events"):
+        validate_host_harness_capabilities({
+            **claude.to_dict(), "supported_capabilities": ["delta_lifecycle_hook"], "hook_events": [],
+        })
 
 
 def test_capabilities_lookup_loads_flagship_adapters_lazily_without_cold_import_leak() -> None:
@@ -303,6 +347,24 @@ assert 'loopx.hosts.codex_capabilities' not in sys.modules
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+def test_dsh_capability_lookup_leaves_execution_unloaded() -> None:
+    script = """
+import sys
+from loopx.hosts.capabilities import get_host_capabilities
+
+descriptor = get_host_capabilities("dsh")
+assert descriptor is not None and descriptor.supports("session_identity_binding")
+assert "loopx.hosts.dsh" not in sys.modules
+assert "loopx.control_plane.turn_driver.driver" not in sys.modules
+assert "loopx.control_plane.quota.turn_envelope" not in sys.modules
+
+from loopx.hosts.dsh import DSH_HOST_CAPABILITIES
+from loopx.hosts.dsh.turn_host_adapter import DSH_HOST_CAPABILITIES as adapter_descriptor
+assert descriptor is DSH_HOST_CAPABILITIES is adapter_descriptor
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, check=True)
 
 
 def test_codex_capabilities_lookup_avoids_heavy_runtime_imports() -> None:
@@ -1063,12 +1125,14 @@ with pytest.raises(ValueError, match='conflicting host capabilities registration
 entries = isolated.list()
 assert [entry.host_id for entry in entries] == [
     'agy',
+    'antigravity-app',
     'claude',
     'codex-app',
     'codex-app-server',
     'codex-cli',
     'codex-cli-hooks',
     'dsh',
+    'trae-app',
 ]
 assert isolated.get('claude') is not None
 assert isolated.get('codex-cli') is not None
@@ -1082,6 +1146,7 @@ import loopx.hosts.agy as agy_mod
 import loopx.claude_goal_mode as claude_mod
 import loopx.hosts.codex_capabilities as codex_mod
 import loopx.hosts.dsh.turn_host_adapter as dsh_mod
+import loopx.hosts.trae_capabilities as trae_mod
 from loopx.hosts.capabilities import (
     BUILTIN_HOST_ADAPTER_MODULES,
     HostCapabilitiesRegistry,
@@ -1114,21 +1179,25 @@ assert isolated.get('codex-cli-hooks') == codex_mod.CODEX_CLI_HOOKS_HOST_CAPABIL
 assert isolated.get('dsh') == dsh_mod.DSH_HOST_CAPABILITIES
 assert [entry.host_id for entry in isolated.list()] == [
     'agy',
+    'antigravity-app',
     'claude',
     'codex-app',
     'codex-app-server',
     'codex-cli',
     'codex-cli-hooks',
     'dsh',
+    'trae-app',
 ]
 assert isolated.list() == (
     agy_mod.AGY_HOST_CAPABILITIES,
+    agy_mod.ANTIGRAVITY_APP_HOST_CAPABILITIES,
     claude_mod.CLAUDE_HOST_CAPABILITIES,
     codex_mod.CODEX_APP_HOST_CAPABILITIES,
     codex_mod.CODEX_APP_SERVER_HOST_CAPABILITIES,
     codex_mod.CODEX_CLI_HOST_CAPABILITIES,
     codex_mod.CODEX_CLI_HOOKS_HOST_CAPABILITIES,
     dsh_mod.DSH_HOST_CAPABILITIES,
+    trae_mod.TRAE_APP_HOST_CAPABILITIES,
 )
 """
     for script in (cold_single_and_list_script, warm_and_override_isolated_script):
@@ -1145,12 +1214,14 @@ assert isolated.list() == (
     warm_isolated = HostCapabilitiesRegistry(builtin_modules=BUILTIN_HOST_ADAPTER_MODULES)
     assert [entry.host_id for entry in warm_isolated.list()] == [
         "agy",
+        "antigravity-app",
         "claude",
         "codex-app",
         "codex-app-server",
         "codex-cli",
         "codex-cli-hooks",
         "dsh",
+        "trae-app",
     ]
 
     partial = HostCapabilitiesRegistry(
@@ -1219,7 +1290,9 @@ def test_dsh_output_token_budget_does_not_claim_native_context_budget() -> None:
     assert host_supports_capability("dsh", "native_context_budget") is False
     py_dsh = get_host_capabilities("dsh")
     assert py_dsh is not None
-    assert py_dsh.supported_capabilities == ()
+    assert host_supports_capability("dsh", "local_file_pointer_read") is True
+    assert host_supports_capability("dsh", "delta_captured_file") is False
+    assert host_supports_capability("dsh", "in_tree_span_fold") is False
     assert (
         HostCapabilitiesRegistry(builtin_modules=BUILTIN_HOST_ADAPTER_MODULES).supports(
             "dsh", "native_context_budget"

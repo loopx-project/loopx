@@ -189,6 +189,12 @@ top-level packages:
   versus `FoldAndPrefetch` support, stdio/encoding requirements, and stop/pause
   fence fidelity—never claiming autonomous execution or budget enforcement a host
   cannot verify.
+  V1 declares local pointer reads, session identity, captured-file delta, and
+  lifecycle-hook delta independently. Branch folding, in-process span folding,
+  and trajectory size observation require their own host evidence. Existing v0
+  descriptors remain readable. `loopx host-mode-plan --host-identity` reports the
+  registered descriptor for a known visible host alongside its operator-supplied
+  readiness inputs.
 - **Consolidating `loopx/*_goal_mode/` into `loopx/hosts/`:** migrate the `9`
   top-level `loopx/*_goal_mode/` packages (`6` migrated into `loopx/hosts/`:
   `hosts/agy`, `hosts/dsh`, `hosts/kiro_cli`, `hosts/opencode`, `hosts/opencode2`,
