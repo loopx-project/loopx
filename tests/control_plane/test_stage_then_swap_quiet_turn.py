@@ -2760,6 +2760,27 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert codex_gate["epoch_prefetch"]["operator"] == "EpochReset"
     assert codex_gate["epoch_prefetch"]["amortized_net_savings_tokens"] >= 3241
 
+    # A staged measurement cannot authorize adoption after its source changes
+    # or disappears. Keep the admitted raw input and report zero savings.
+    cap_file.write_text("different source bytes", encoding="utf-8")
+    try:
+        for source_exists in (True, False):
+            if not source_exists:
+                cap_file.unlink()
+            unavailable = apply_turn_epoch_prefetch_to_request(
+                req_obj,
+                epoch_receipt_ce,
+                epoch_prefetch=counterexample_cfg,
+                host="codex-cli",
+            )
+            unavailable_epoch = unavailable["epoch_prefetch"]
+            assert unavailable_epoch["operator"] == "KeepRaw"
+            assert unavailable_epoch["fallback_reason"] == "token_estimation_unavailable"
+            assert unavailable_epoch["bytes_saved"] == unavailable_epoch["round_trips_saved"] == 0
+            assert "hydrated_text" not in unavailable_epoch
+    finally:
+        cap_file.write_text(cap_raw, encoding="utf-8")
+
     # 3. Positive generic-cli case clearing actual stdin JSON threshold commits EpochReset & matches stdin bytes/tokens.
     positive_cfg = {
         **counterexample_cfg,
