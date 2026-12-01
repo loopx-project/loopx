@@ -439,3 +439,61 @@ def test_receipt_bound_turn_cannot_switch_to_a_fallback_todo() -> None:
         "heartbeat_receipt"
     )
     assert "action_portfolio" not in packet
+
+
+def test_action_portfolio_entrypoints_enter_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import action_portfolio as ap_mod
+
+    seen: list[tuple[str, object]] = []
+
+    def _fake_eval(method: str, _payload: dict) -> dict:
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        if method == "work_item.action_selection.qualify":
+            return {"schema_version": ap_mod.ACTION_SELECTION_QUALIFICATION_SCHEMA_VERSION}
+        if method == "work_item.action_selection.reconcile_retained":
+            return {"schema_version": ap_mod.RETAINED_ACTION_SELECTION_REENTRY_SCHEMA_VERSION}
+        return {"schema_version": ap_mod.QUOTA_PLANNING_PACKET_SCHEMA_VERSION}
+
+    monkeypatch.setattr(ap_mod, "effect_runtime_result", _fake_eval)
+
+    todo = quota_todo_item(todo_id="todo_scope", index=1, priority="P1", title="Scope fixture")
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    ap_mod.qualify_action_selection(
+        requested_todo_id="todo_scope",
+        candidate=todo,
+        requested_task_class="advancement_task",
+        should_run=True,
+        normal_delivery_allowed=True,
+        delivery_preemptions=[],
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    ap_mod.reconcile_retained_action_selection(
+        retained_todo_id="todo_scope",
+        projected_todo_id="todo_scope",
+        effective_action="normal_run",
+        replan_obligation_id=None,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    ap_mod.build_quota_planning_packet(
+        projection_enabled=False,
+        include_detail=True,
+        goal_id="goal-scope",
+        selected=todo,
+        agent_id="agent-scope",
+        agent_todo_summary={"executable_backlog_items": [todo]},
+        agent_todo_source_items=[todo],
+        capability_gate=None,
+        blocked_priority_fallback=None,
+        goal_frontier_projection=None,
+        planning_horizon_goal=False,
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [m for m, _ in seen] == [
+        "work_item.action_selection.qualify",
+        "work_item.action_selection.reconcile_retained",
+        "work_item.action_portfolio.project",
+    ]
+    assert all(rev is not None for _, rev in seen)

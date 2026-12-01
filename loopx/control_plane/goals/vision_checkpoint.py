@@ -6,7 +6,11 @@ import json
 import re
 from typing import Any, NoReturn
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 
 VISION_CHECKPOINT_SCHEMA_VERSION = "vision_checkpoint_v0"
 VISION_REFRESH_REQUEST_SCHEMA = "loopx_vision_refresh_request_v0"
@@ -69,6 +73,7 @@ def _raise_rejection(exc: EffectRuntimeRejected) -> NoReturn:
     raise ValueError(message) from None
 
 
+@effect_runtime_request_scope()
 def prepare_vision_refresh(
     packet: dict[str, Any],
     *,
@@ -117,6 +122,7 @@ def prepare_vision_refresh(
     return agent_vision
 
 
+@effect_runtime_request_scope()
 def build_vision_checkpoint(
     *,
     agent_id: str | None,

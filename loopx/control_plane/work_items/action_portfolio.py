@@ -3,7 +3,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..goals.goal_vision_policy import DEFAULT_PLANNING_HORIZON_GOAL
 from ..coordination.coordination_state_contract_generated import (
     ACTION_PORTFOLIO_PLANNING_PACKET_REQUEST_SCHEMA,
@@ -42,6 +46,7 @@ def _frontier_acceptance_gaps(
     return acceptance_gaps if isinstance(acceptance_gaps, list) else []
 
 
+@effect_runtime_request_scope()
 def build_quota_planning_packet(
     *,
     projection_enabled: bool,
@@ -118,6 +123,7 @@ def build_quota_planning_packet(
     return result
 
 
+@effect_runtime_request_scope()
 def qualify_action_selection(
     *,
     requested_todo_id: str,
@@ -158,6 +164,7 @@ def qualify_action_selection(
     return dict(result)
 
 
+@effect_runtime_request_scope()
 def qualify_action_selection_from_inventory(
     *,
     requested_todo_id: str,
@@ -202,6 +209,7 @@ def qualify_action_selection_from_inventory(
     )
 
 
+@effect_runtime_request_scope()
 def reconcile_retained_action_selection(
     *,
     retained_todo_id: str,

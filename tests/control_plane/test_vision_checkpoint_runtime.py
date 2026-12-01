@@ -313,3 +313,45 @@ def test_python_facade_preserves_typed_unchanged_revision() -> None:
         "kind": "existing_vision_unchanged",
         "vision_generated_at": generated_at,
     }
+
+
+def test_vision_checkpoint_entrypoints_enter_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[object, object]] = []
+    original = vision_checkpoint.effect_runtime_result
+
+    def _spy(method: str, payload: dict, **kw: object) -> object:
+        seen.append((payload.get("phase"), effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, payload, **kw)
+
+    monkeypatch.setattr(vision_checkpoint, "effect_runtime_result", _spy)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    prepared = vision_checkpoint.prepare_vision_refresh(
+        {"vision_summary": "Ship one bounded route."},
+        goal_id="goal-main",
+        agent_id="codex-main",
+        existing_agent_vision=None,
+        merge_patch=False,
+        require_path_delta_for_durable_change=False,
+    )
+    assert prepared["state"] == "vision_patch_proposed"
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    finalized = vision_checkpoint.build_vision_checkpoint(
+        agent_id="codex-main",
+        agent_vision=None,
+        existing_agent_vision={
+            "agent_id": "codex-main",
+            "state": "vision_active",
+            "generated_at": "2026-08-22T18:30:17+08:00",
+        },
+        vision_unchanged_reason="Validated evidence keeps the route intact.",
+        delivery_outcome="outcome_progress",
+        active_state_next_action_update=None,
+    )
+    assert finalized["decision"] == "unchanged_with_reason"
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert [phase for phase, _ in seen] == ["prepare", "finalize"]
+    assert all(rev is not None for _, rev in seen)
