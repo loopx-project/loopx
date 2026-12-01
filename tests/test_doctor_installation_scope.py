@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from importlib.metadata import PathDistribution
+from importlib.metadata import PathDistribution, distributions
 import json
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from loopx import doctor
+from loopx import doctor, python_install_owner
 from loopx.control_plane.runtime import runtime_projection_route
 
 
@@ -636,6 +636,38 @@ def test_runtime_distribution_only_defers_for_matching_meta(
         return distributions[name]
 
     assert installed_loopx_distribution(lookup).name == expected
+
+
+@pytest.mark.parametrize(
+    ("requirement", "constrained"),
+    [
+        (None, False),
+        ("loopx-core", False),
+        ("loopx-core-tools==2.4.1", False),
+        ("loopx-core==2.4.1", True),
+        ('LoopX_Core [standard] (== 2.4.1); extra == "installed-suite"', True),
+    ],
+)
+def test_core_install_detects_reverse_dependency_from_installed_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requirement: str | None, constrained: bool,
+) -> None:
+    core = tmp_path / "loopx_core-2.4.1.dist-info"
+    core.mkdir()
+    (core / "METADATA").write_text("Name: loopx-core\nVersion: 2.4.1\n", encoding="utf-8")
+    (core / "INSTALLER").write_text("pip\n", encoding="utf-8")
+    if requirement is not None:
+        peer = tmp_path / "loopx_workspace-2.4.1.dist-info"
+        peer.mkdir()
+        (peer / "METADATA").write_text(
+            f"Name: loopx-workspace\nVersion: 2.4.1\nRequires-Dist: {requirement}\n", encoding="utf-8",
+        )
+    monkeypatch.setattr(doctor, "_python_distribution_owning_module", lambda _: PathDistribution(core))
+    monkeypatch.setattr(python_install_owner, "distributions", lambda: distributions(path=[str(tmp_path)]))
+
+    installation = doctor.python_distribution_install(tmp_path / "loopx/doctor.py")
+
+    assert installation["distribution_name"] == "loopx-core"
+    assert installation.get("requires_matched_release", False) is constrained
 
 
 def test_read_editable_direct_url_rejects_null_dir_info_and_unreadable_file_on_path_distribution(

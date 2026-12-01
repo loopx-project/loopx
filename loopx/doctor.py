@@ -29,6 +29,7 @@ from .paths import configured_runtime_route, default_runtime_route, global_regis
 from .python_install_owner import (
     PythonInstallOwner,
     SPLIT_UPDATE_GUIDANCE,
+    core_upgrade_requires_matched_release,
     distribution_record_path,
     installed_loopx_distribution,
     python_distribution_upgrade_command,
@@ -198,6 +199,7 @@ def python_distribution_install(module_path: Path) -> dict[str, Any]:
         return {"available": False}
     installer = (installed.read_text("INSTALLER") or "").strip() or "unknown"
     owner = resolve_python_install_owner(default_installer=installer, prefix=Path(sys.prefix))
+    is_core = getattr(installed, "name", "loopx") == "loopx-core"
     return {
         "available": True,
         "kind": "python_distribution",
@@ -205,8 +207,8 @@ def python_distribution_install(module_path: Path) -> dict[str, Any]:
         "installer": owner.manager,
         "installer_environment": owner.environment,
         "root": str(Path(cast(Path, installed.locate_file(""))).resolve()),
-        **({"distribution_name": "loopx-core"}
-           if getattr(installed, "name", "loopx") == "loopx-core" else {}),
+        **({"distribution_name": "loopx-core"} if is_core else {}),
+        **({"requires_matched_release": True} if is_core and core_upgrade_requires_matched_release() else {}),
     }
 
 
@@ -352,12 +354,15 @@ def build_install_freshness(
         distribution_install.get("installer_environment"),
     ) if distribution_install else None
     distribution_name = str((distribution_install or {}).get("distribution_name") or "loopx")
-    upgrade_command = python_distribution_upgrade_command(
-        owner=distribution_owner,
-        python_executable=sys.executable,
-        doctor_command=f"loopx doctor{doctor_agent_arg}",
-        distribution_name=distribution_name,
-    ) if distribution_owner else no_clone_command
+    requires_matched_release = (distribution_install or {}).get("requires_matched_release") is True
+    upgrade_command: str | None = no_clone_command
+    if distribution_owner:
+        upgrade_command = None if requires_matched_release else python_distribution_upgrade_command(
+            owner=distribution_owner,
+            python_executable=sys.executable,
+            doctor_command=f"loopx doctor{doctor_agent_arg}",
+            distribution_name=distribution_name,
+        )
     manifest_source_git_commit = manifest_source.get("git_commit")
     manifest_source_revision = (
         manifest_source_git_commit
@@ -423,7 +428,7 @@ def build_install_freshness(
         "release_age_hours": age_hours,
         "upgrade_command": upgrade_command,
         **({"upgrade_guidance": SPLIT_UPDATE_GUIDANCE + " Keep the current environment for rollback."}
-           if distribution_name == "loopx-core" else {}),
+           if requires_matched_release else {}),
         "no_clone_upgrade_command": no_clone_command,
         "contributor_upgrade_command": contributor_upgrade_command,
         "doctor_after_upgrade": f"loopx doctor{doctor_agent_arg}",

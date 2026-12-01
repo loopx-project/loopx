@@ -10,11 +10,12 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from collections.abc import Callable
-from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution
+from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution, distributions
 from importlib.util import find_spec
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 from typing import Any
 
@@ -268,6 +269,24 @@ def builtin_capability_installed(
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
+
+_CORE_DEPENDENCY_CONSTRAINT = re.compile(
+    r"^\s*loopx[-_.]+core\s*(?:\[[^\]]+\]\s*)?\(?\s*(?:==|!=|<=?|>=?|~=|@)",
+    re.IGNORECASE,
+)
+
+
+def core_upgrade_requires_matched_release() -> bool:
+    """Preserve installed version constraints when the next Core version is unknown."""
+    # Installed metadata does not record selected extras. Include conditional
+    # constraints so a package with an active optional dependency stays usable.
+    return any(
+        _CORE_DEPENDENCY_CONSTRAINT.match(requirement)
+        for installed in distributions()
+        for requirement in installed.requires or ()
+    )
+
+
 @dataclass(frozen=True)
 class PythonInstallOwner:
     manager: str
@@ -340,10 +359,6 @@ def python_distribution_upgrade_command(
     doctor_command: str,
     distribution_name: str = "loopx",
 ) -> str | None:
-    if distribution_name == "loopx-core":
-        # Core may share its version with installed peers that pin it exactly.
-        # An unqualified package upgrade can break that composition.
-        return None
     if owner.manager == "pipx":
         package_command = f"pipx upgrade {shlex.quote(owner.environment or distribution_name)}"
     elif owner.manager == "pip":
