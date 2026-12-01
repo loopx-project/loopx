@@ -53,14 +53,20 @@ def _receiver(ledger, event, case, scan_day):
             else:
                 chat = "oc_different_fixture" if case == "different-chat" else event["chat_id"]
                 parent = source_id if threaded else None
-                if case in sent_as_reply:
+                if case in sent_as_reply or case == "wrong-parent-in-same-thread":
                     parent = "om_other_source"
                 with closing(sqlite3.connect(ledger)) as db, db:
                     effect_id = db.execute("insert into received(chat,parent,content,key,operation,day) values (?,?,?,?,?,?)",
                         (chat, parent, content, args[args.index("--idempotency-key") + 1], operation, day)).lastrowid
                 response = {"data": {"message_id": source_id if case == "source-message-id" else f"om_effect_{effect_id}"}}
-        elif "+messages-mget" in args:
-            mid = args[args.index("--message-ids") + 1]
+        elif "+messages-mget" in args or "api" in args:
+            raw = "api" in args
+            if raw:
+                command, path = args[args.index("api") + 1 : args.index("api") + 3]
+                assert command == "GET" and path.startswith("/open-apis/im/v1/messages/")
+                mid = path.rsplit("/", 1)[-1]
+            else:
+                mid = args[args.index("--message-ids") + 1]
             if mid == source_root:
                 original = {"message_id": mid, "chat_id": event["chat_id"], "thread_id": event["thread_id"]}
                 return {"returncode": 0, "stdout": json.dumps({"data": {"items": [original]}})}
@@ -87,11 +93,14 @@ def _receiver(ledger, event, case, scan_day):
                     observed["reply_to"] = "om_other_source"
                 if case == "parent-with-main-chat-position":
                     observed["thread_message_position"] = "-1"
-            elif case == "cli-thread-only":
+            elif case in {"cli-thread-only", "wrong-parent-in-same-thread", "missing-raw-parent"}:
                 observed.update(thread_id=event["thread_id"], thread_message_position="2")
+                if raw and case != "missing-raw-parent":
+                    observed.update(parent_id=parent, root_id=source_root)
             if case == "missing-chat" and day < 4:
                 del observed["chat_id"]
-            reads.append({"day": day, "message": mid, "placement": {k:v for k,v in observed.items() if k != "content"}})
+            reads.append({"day": day, "message": mid, "raw": raw,
+                          "placement": {k:v for k,v in observed.items() if k != "content"}})
             response = {"data": {"items": [observed]}}
         else:
             raise AssertionError(args)
@@ -116,6 +125,8 @@ def _receiver(ledger, event, case, scan_day):
     ("conflicting-parents", True, "conflict"),
     ("parent-with-main-chat-position", True, "conflict"),
     ("cli-thread-only", True, "verified"),
+    ("wrong-parent-in-same-thread", True, "conflict"),
+    ("missing-raw-parent", True, "unknown"),
 ], ids=lambda value: value if isinstance(value, str) else None)
 def test_explicit_placement_can_only_verify_the_original_result(tmp_path, case, threaded, verdict):
     kwargs, _, bindings = topic_fixture._manager_fixture(tmp_path)
@@ -147,9 +158,10 @@ def test_explicit_placement_can_only_verify_the_original_result(tmp_path, case, 
     (tmp_path / "placement-trace.json").write_text(json.dumps(evidence, indent=2))
     assert effects == keys == 1
     assert [r.get("reply_verified") for r in history] == {
-        "verified": [True, True, True], "conflict": [False, False, False], "recover": [False, False, True],
+        "verified": [True, True, True], "conflict": [False, False, False],
+        "recover": [False, False, True], "unknown": [False, False, False],
     }[verdict]
-    if verdict == "recover":
+    if verdict in {"recover", "unknown"}:
         assert history[1]["blocker"] == "provider_verification_unavailable"
     if verdict == "conflict":
         assert all(r["blocker"] == "provider_delivery_mismatch" for r in history[1:])
