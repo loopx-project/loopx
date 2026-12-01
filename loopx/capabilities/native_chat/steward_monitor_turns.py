@@ -15,7 +15,7 @@ from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.runtime.time import timestamp_age_at_least
 from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
 from ...file_lock import exclusive_file_lock
-from .steward_turn_common import has_no_steward_advancement_effects
+from .steward_turn_common import has_no_steward_advancement_effects_for_retry
 
 TARGET = "steward-portfolio-watch"
 FOLLOWUP_TARGET_PREFIX = "steward-monitor-followup:"
@@ -439,25 +439,6 @@ def _past_precommit_cooldown(turn: Mapping[str, object], now: float | None) -> b
     )
 
 
-def _legacy_host_failure_had_no_effects(result: Mapping[str, object]) -> bool:
-    if (
-        "schema_version" in result or result.get("status") != "failed" or result.get("result_kind") != "host_failure"
-        or result.get("replayed", False) is not False or "recorded_effects" in result
-    ):
-        return False
-    receipt, effects = result.get("receipt"), result.get("effects")
-    eligibility = receipt.get("commit_eligibility") if isinstance(receipt, Mapping) else None
-    if (
-        not isinstance(eligibility, Mapping) or eligibility.get("writeback") is not False
-        or not isinstance(effects, Mapping) or effects.get("state_written") is not False
-    ):
-        return False
-    # The historical refusal precedes quota and scheduler effects. Explicit
-    # unknowns, effects, and completed receipt phases still veto retry.
-    legacy_effects = {"quota_spent": False, "scheduler_acknowledged": False, **effects}
-    return has_no_steward_advancement_effects({**result, "effects": legacy_effects})
-
-
 def _zero_write_advancement_response(
     turn: Mapping[str, object], *, now: float | None = None,
 ) -> Mapping[str, object] | None:
@@ -470,7 +451,7 @@ def _zero_write_advancement_response(
     nl = resp.get("native_loopx")
     if not isinstance(nl, Mapping) or nl.get("ok") is not False:
         return None
-    if not has_no_steward_advancement_effects(nl) and not _legacy_host_failure_had_no_effects(nl):
+    if not has_no_steward_advancement_effects_for_retry(nl):
         return None
     version = nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION)
     return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None

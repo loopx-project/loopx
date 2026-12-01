@@ -741,6 +741,26 @@ def has_no_steward_advancement_effects(result: Mapping[str, object]) -> bool:
     )
 
 
+def has_no_steward_advancement_effects_for_retry(result: Mapping[str, object]) -> bool:
+    """Recognize zero effects for retry, including the original Host refusal shape."""
+    if has_no_steward_advancement_effects(result):
+        return True
+    if (
+        "schema_version" in result or result.get("status") != "failed" or result.get("result_kind") != "host_failure"
+        or result.get("replayed", False) is not False or "recorded_effects" in result
+    ):
+        return False
+    receipt = as_mapping(result.get("receipt"))
+    eligibility = as_mapping(receipt.get("commit_eligibility"))
+    effects = as_mapping(result.get("effects"))
+    if eligibility.get("writeback") is not False or effects.get("state_written") is not False:
+        return False
+    # The historical refusal precedes quota and scheduler effects. Explicit
+    # unknowns, effects, and completed receipt phases still veto retry.
+    legacy_effects = {"quota_spent": False, "scheduler_acknowledged": False, **effects}
+    return has_no_steward_advancement_effects({**result, "effects": legacy_effects})
+
+
 def merge_steward_advancement_effects(
     initial: Mapping[str, object], governance: Mapping[str, object],
 ) -> dict[str, object]:
