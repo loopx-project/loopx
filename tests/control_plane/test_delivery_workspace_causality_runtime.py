@@ -182,3 +182,23 @@ def test_python_facade_rejects_contradictory_workspace_resolution(
                 "reason": "todo_write_contract_not_explicit",
             }
         )
+
+
+def test_delivery_workspace_causality_pins_request_runtime_revision(
+    monkeypatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    revisions = []
+    original = causality.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(causality, "effect_runtime_result", spy_effect_runtime_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    projected = causality.project_goal_write_scopes("/tmp/example", ["docs"])
+    assert projected["allowed_write_scopes"] == ["docs"]
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

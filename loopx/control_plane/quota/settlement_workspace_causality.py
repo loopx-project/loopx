@@ -6,7 +6,11 @@ from typing import Any, cast
 
 from collections.abc import Mapping
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..coordination.coordination_state_contract_generated import (
     DELIVERY_WORKSPACE_CAUSALITY_REQUEST_SCHEMA,
     DELIVERY_WORKSPACE_CAUSALITY_RESULT_SCHEMA,
@@ -55,14 +59,15 @@ def project_goal_write_scopes(
 
 def _runtime_result(operation: str, **params: Any) -> Mapping[str, Any]:
     try:
-        result = effect_runtime_result(
-            "quota.delivery_workspace_causality.evaluate",
-            {
-                "schema_version": DELIVERY_WORKSPACE_CAUSALITY_REQUEST_SCHEMA,
-                "operation": operation,
-                **params,
-            },
-        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(
+                "quota.delivery_workspace_causality.evaluate",
+                {
+                    "schema_version": DELIVERY_WORKSPACE_CAUSALITY_REQUEST_SCHEMA,
+                    "operation": operation,
+                    **params,
+                },
+            )
     except EffectRuntimeRejected as exc:
         raise RuntimeError(str(exc)) from None
     if not isinstance(result, Mapping):

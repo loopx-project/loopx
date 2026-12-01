@@ -6,7 +6,11 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .state import normalize_scheduler_rrule, rrule_for_minutes
 
 
@@ -89,7 +93,8 @@ def project_monitor_todo_schedule(
 
 def _runtime_result(params: dict[str, Any]) -> Mapping[str, Any]:
     try:
-        result = effect_runtime_result("scheduler.state_transition.evaluate", params)
+        with effect_runtime_request_scope():
+            result = effect_runtime_result("scheduler.state_transition.evaluate", params)
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping):
