@@ -288,6 +288,21 @@ test("only an unstarted native lane refusal keeps delegation queued", () => {
   assert.throws(() => transitionDelegationObservation({...input, to: "prepared"}), /transition/);
 });
 
+test("a contended read of the original Turn is not its result", () => {
+  const key = "sha256:" + "a".repeat(64);
+  const result = {schema_version: "loopx_turn_execution_v0", mode: "run_once", ok: false,
+    error_code: "lock_acquire_timeout", effects_scope: "current_invocation"};
+  const input = {from: "running", to: "turn_returned", resuming_turn_key: key, turn_execution: result};
+  assert.deepEqual(transitionDelegationObservation(input), {status: "running"});
+  assert.deepEqual(transitionDelegationObservation({...input, turn_execution: {...result, resume_turn_key: key}}), {status: "running"});
+  for (const resuming_turn_key of [null, ""])
+    assert.deepEqual(transitionDelegationObservation({...input, resuming_turn_key}), {status: "turn_returned"});
+  assert.deepEqual(transitionDelegationObservation({...input, unstarted_turn: true}), {status: "turn_returned"});
+  for (const patch of [{error_code: "validation_failed"}, {effects_scope: "original_turn"}, {mode: "plan"},
+    {status: "committed"}, {result_kind: "validation_failed"}, {resume_turn_key: "sha256:" + "b".repeat(64)}])
+    assert.deepEqual(transitionDelegationObservation({...input, turn_execution: {...result, ...patch}}), {status: "turn_returned"});
+});
+
 test("native interval waits retain only an unstarted effect-free operation", () => {
   const effects = {host_invoked: false, state_written: false, quota_spent: false,
     scheduler_acknowledged: false};
