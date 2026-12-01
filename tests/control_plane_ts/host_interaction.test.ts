@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { projectMcpInteraction } from "../../loopx/control_plane/turn_driver/host_interaction.ts";
+import { projectMcpInteraction, projectUnboundMcpReplan } from "../../loopx/control_plane/turn_driver/host_interaction.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 
 function guard(overrides: JsonObject = {}): JsonObject {
@@ -37,4 +37,35 @@ test("replan, blocked and unavailable guards never lose their actual actions", (
   const failed = guard({ok: false});
   assert.deepEqual(projectMcpInteraction(failed), failed);
   assert.deepEqual(projectMcpInteraction({ok: true}), {ok: true});
+});
+
+
+test("only an unbound replan can present its binding action without the full reply", () => {
+  const binding = "loopx quota should-run --turn-instance-id <turn>";
+  const agent = {must_attempt: true, quiet_noop_allowed: false, delivery_allowed: false,
+    required_reads: [], primary_action: binding};
+  const cli = {turn_binding_required: true, spend_allowed_now: false, next_cli_actions: [binding]};
+  const interaction = {schema_version: "loopx_interaction_contract_v0", mode: "autonomous_replan",
+    agent_channel: agent, cli_channel: cli, user_channel: {action_required: false, notify: "NOTIFY"}};
+  const obligation = {schema_version: "autonomous_replan_obligation_v0", obligation_id: "replan-fixture"};
+  const packet = {schema_version: "replan_action_packet_v0", decision: "replan_required",
+    obligation_id: obligation.obligation_id, required_outcome: "Resolve pending acceptance."};
+  const source = guard({schema_version: "loopx_turn_envelope_v1", should_run: true,
+    effective_action: "autonomous_replan_required", normal_delivery_allowed: false,
+    recovery_delivery_allowed: false, self_repair_allowed: false, workspace_repair_allowed: false,
+    capability_repair_allowed: false, safe_bypass_allowed: false, selected_todo: null,
+    interaction_contract: interaction, autonomous_replan_obligation: obligation, replan_action_packet: packet});
+  const opening = projectUnboundMcpReplan(source);
+  assert.ok(opening);
+  assert.deepEqual(opening.replan_action_packet, packet);
+  assert.deepEqual(opening.interaction_contract, interaction);
+  assert.equal(opening.should_run, true);
+  assert.equal(opening.normal_delivery_allowed, false);
+  for (const override of [
+    {should_run: false},
+    {recovery_delivery_allowed: true},
+    {replan_action_packet: {...packet, obligation_id: "other"}},
+    {interaction_contract: {...interaction, agent_channel: {...agent, required_reads: ["owner inbox"]}}},
+    {interaction_contract: {...interaction, cli_channel: {...cli, settlement_plan: {}}}},
+  ]) assert.equal(projectUnboundMcpReplan({...source, ...override}), undefined);
 });

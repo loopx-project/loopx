@@ -1,4 +1,5 @@
 import type { JsonObject } from "../effect_program.ts";
+import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { visionAuthoringContract } from "../goals/vision_checkpoint.ts";
 
 function object(value: unknown): JsonObject | null {
@@ -32,4 +33,58 @@ export function projectMcpInteraction(guard: JsonObject): JsonObject {
       checkpoint_recovery_tool: "review_task_vision",
     },
   }};
+}
+
+/** Present the original replan entry action before any delivery is authorized. */
+export function projectUnboundMcpReplan(guard: JsonObject): JsonObject | undefined {
+  const contract = object(guard.interaction_contract);
+  const cli = object(contract?.cli_channel), agent = object(contract?.agent_channel);
+  const user = object(contract?.user_channel), replan = object(guard.replan_action_packet);
+  const obligation = object(guard.autonomous_replan_obligation);
+  const actions = cli?.next_cli_actions;
+  if (guard.schema_version !== "loopx_turn_envelope_v1" ||
+      guard.ok !== true || guard.should_run !== true ||
+      contract?.schema_version !== "loopx_interaction_contract_v0" ||
+      guard.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED ||
+      guard.normal_delivery_allowed !== false || guard.selected_todo !== null ||
+      guard.recovery_delivery_allowed !== false || guard.self_repair_allowed !== false ||
+      guard.workspace_repair_allowed !== false || guard.capability_repair_allowed !== false ||
+      guard.safe_bypass_allowed !== false || guard.blocked_action_scope != null ||
+      contract?.mode !== "autonomous_replan" || agent?.must_attempt !== true ||
+      agent.delivery_allowed !== false || agent.quiet_noop_allowed !== false ||
+      !Array.isArray(agent.required_reads) || agent.required_reads.length !== 0 ||
+      user?.action_required !== false || cli?.turn_binding_required !== true ||
+      cli.spend_allowed_now !== false || cli.settlement_plan != null ||
+      !Array.isArray(actions) || actions.length !== 1 || typeof actions[0] !== "string" ||
+      actions[0] !== agent.primary_action ||
+      replan?.schema_version !== "replan_action_packet_v0" || replan.decision !== "replan_required" ||
+      replan.settlement_only === true || typeof replan.obligation_id !== "string" ||
+      obligation?.schema_version !== "autonomous_replan_obligation_v0" ||
+      replan.obligation_id !== obligation.obligation_id) return undefined;
+
+  const facts = ["ok", "goal_id", "goal_ref", "agent_identity", "decision", "reason", "should_run",
+    "effective_action", "normal_delivery_allowed", "recovery_delivery_allowed", "self_repair_allowed",
+    "workspace_repair_allowed", "capability_repair_allowed", "safe_bypass_allowed", "selected_todo",
+    "blocked_action_scope", "goal_boundary", "execution_obligation", "scheduler_hint"];
+  return {
+    ...Object.fromEntries(facts.filter(key => Object.hasOwn(guard, key)).map(key => [key, guard[key]])),
+    interaction_contract: {
+      schema_version: contract.schema_version,
+      mode: contract.mode,
+      user_channel: user,
+      agent_channel: {
+        delivery_allowed: agent.delivery_allowed, must_attempt: agent.must_attempt,
+        quiet_noop_allowed: agent.quiet_noop_allowed, primary_action: agent.primary_action,
+        required_reads: agent.required_reads,
+      },
+      cli_channel: {
+        turn_binding_required: cli.turn_binding_required, spend_allowed_now: cli.spend_allowed_now,
+        next_cli_actions: actions,
+      },
+    },
+    replan_action_packet: {
+      schema_version: replan.schema_version, decision: replan.decision,
+      obligation_id: replan.obligation_id, required_outcome: replan.required_outcome,
+    },
+  };
 }

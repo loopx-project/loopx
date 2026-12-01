@@ -173,6 +173,11 @@ def test_real_claude_stdio_mcp_binding_and_identity_gate(tmp_path):
                 assert argv[argv.index("--turn-instance-id") + 1] == "<unique-work-iteration-id-reuse-on-retry>"
                 assert contract["mcp_channel"]["delivery_executor"] == "complete_task"
                 assert contract["mcp_channel"]["delivery_todo_id"] is None
+                auto = await session.call_tool("should_run", {"context_delivery": "auto"})
+                auto_guard = json.loads(auto.content[0].text)
+                assert "result_details" not in auto_guard
+                assert auto_guard["selected_todo"] == payload["selected_todo"]
+                assert auto_guard["interaction_contract"]["cli_channel"] == channel
                 assert contract["mcp_channel"]["vision_authoring"]["fields"]["vision_patch"]["acceptance_summary"] == 420
                 rejected = await session.call_tool("claim_task", {"todo_id": "todo_reducer", "agent_id": "other-agent"})
                 assert json.loads(rejected.content[0].text)["ok"] is False
@@ -213,8 +218,45 @@ def _run_projected_action(
     return payload
 
 
-def test_replan_fixture_reentry_executes_bound_vision_settlement_once(tmp_path):
+def test_replan_fixture_reentry_executes_bound_vision_settlement_once(tmp_path, monkeypatch):
+    from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
+
     project, runtime, launcher = runner.setup_replan(tmp_path)
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    control = GoalModeMCPControlPlane(
+        GoalModeMCPConfig("fixture", "claude_code", "claude_code"),
+        lambda: {"goal_id": runner.shared.GOAL, "agent_id": runner.shared.AGENT},
+    )
+    control.command_prefix = lambda: [str(launcher)]
+    raw = json.loads(control.should_run())
+    compact = control.should_run("auto")
+    opening = json.loads(compact)
+    assert len(compact.encode()) <= 12_000
+    assert opening["should_run"] is True and opening["normal_delivery_allowed"] is False
+    assert opening["interaction_contract"]["agent_channel"]["must_attempt"] is True
+    assert opening["replan_action_packet"]["obligation_id"] == raw["replan_action_packet"]["obligation_id"]
+    assert opening["interaction_contract"]["cli_channel"]["next_cli_actions"] == (
+        raw["interaction_contract"]["cli_channel"]["next_cli_actions"]
+    )
+    command = opening["result_details"]["command"]
+    chunks = []
+    cursor = 0
+    while command:
+        page = json.loads(subprocess.run(
+            shlex.split(command), check=True, capture_output=True, text=True, timeout=20,
+        ).stdout)
+        assert page["ok"] and page["offset"] == cursor
+        chunks.append(page["content"])
+        cursor += len(chunks[-1].encode())
+        assert cursor == (page["total_bytes"] if page["eof"] else page["next_offset"])
+        command = None if page["eof"] else page["next_command"]
+    restored = json.loads("".join(chunks))
+    assert restored["replan_action_packet"] == raw["replan_action_packet"]
+    assert restored["interaction_contract"] == raw["interaction_contract"]
+    with monkeypatch.context() as off:
+        off.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+        assert "result_details" not in json.loads(control.should_run("auto"))
     todos = runner.shared.cli(launcher, "todo", "list", "--goal-id", runner.shared.GOAL, "--role", "agent")["todos"]
     assert len(todos) == 1
     assert todos[0]["status"] == "done"

@@ -140,6 +140,19 @@ If you ran `--harden`, remove the loopx `PreToolUse` block (and the `statusLine`
 from `<scope>/.claude/settings.json` by hand — the installer never edits your
 existing rules for you.
 
+## Replan guard delivery
+
+The native `/loop` prompt opts into `should_run(context_delivery="auto")`.
+When a large guard requires binding a replan Turn, Claude sees the current
+obligation and binding action directly. Use `result_details.command` for the
+full guard and follow the returned page cursors when needed. Obtain the bound
+context before deciding on work or writing back. An empty Todo list can still
+leave a required Goal replan.
+
+A plain `should_run()` or an explicit `context_delivery="off"` returns the
+full reply. `LOOPX_CONTEXT_DELIVERY=off` disables this presentation for Claude
+even when the prompt requests auto.
+
 ## Test
 
 ```bash
