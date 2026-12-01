@@ -8,6 +8,7 @@ from typing import Any, Iterable, Mapping
 from urllib.parse import unquote
 
 from .control_plane.todos.mutation_api import add_goal_todo
+from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
 )
@@ -858,6 +859,7 @@ def _normalize_goal_draft(
     }
 
 
+@effect_runtime_request_scope()
 def normalize_agent_response(
     payload: Mapping[str, Any],
     *,

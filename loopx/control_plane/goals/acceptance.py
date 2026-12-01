@@ -17,6 +17,7 @@ from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_
 from ..coordination.local_authority import local_authority_is_promoted
 from ..effect_runtime import (
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
@@ -292,6 +293,7 @@ def update_goal_objective(
     return _result("goal.acceptance.objective", request, timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
 
 
+@effect_runtime_request_scope()
 def inspect_goal_acceptance(
     *,
     registry_path: Path,
@@ -387,6 +389,7 @@ def public_goal_acceptance(value: PayloadView, *, include_contract: bool = True)
     }
 
 
+@effect_runtime_request_scope()
 def verify_goal_acceptance(
     *,
     registry_path: Path,

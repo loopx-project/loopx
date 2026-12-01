@@ -25,6 +25,7 @@ from .hosts.codex_capabilities import (
 )
 from .hosts.codex_rollout_cursor import Reader, RolloutCursor
 from .hosts.codex_rollout_file import open_rollout
+from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.agents.host_thread_activity import (
     HostDeliveryExpectation,
     HostDeliveryScope,
@@ -163,6 +164,7 @@ def current_codex_execution_identity(
         return {"status": "unavailable", "reason": "host_runtime_unavailable"}
 
 
+@effect_runtime_request_scope()
 def observe_codex_thread_execution_identity(
     thread_id: str,
     *,

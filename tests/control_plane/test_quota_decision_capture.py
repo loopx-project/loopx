@@ -1,6 +1,8 @@
 """Capture is a transport readback, never a second guard or fresh admission."""
 import argparse
+import contextlib
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from loopx.cli_commands.quota_capture import capture_decision, prepare_decision_capture
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.quota.error_codes import QuotaCommandValidationError, QuotaDecisionTransportError
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_source_fixture,
@@ -430,8 +433,7 @@ def test_real_guard_saved_before_envelope_and_read_without_reexecution(tmp_path,
     if os.name != 'nt':
         content, offset = [], 0
         while command:
-            readback = subprocess.run(command, shell=True, cwd=tmp_path,
-                                      capture_output=True, text=True, check=True)
+            readback = _run_emitted_cli_inprocess(command, cwd=tmp_path, check=True)
             page = json.loads(readback.stdout)
             assert page['ok'] and page['offset'] == offset
             content.append(page['content'])
@@ -447,8 +449,7 @@ def test_real_guard_saved_before_envelope_and_read_without_reexecution(tmp_path,
     if os.name != 'nt':
         try:
             saved.write_bytes(original_bytes + b'\n')
-            failed = subprocess.run(envelope['detail_ref']['full_decision'], shell=True,
-                                    cwd=tmp_path, capture_output=True, text=True)
+            failed = _run_emitted_cli_inprocess(envelope['detail_ref']['full_decision'], cwd=tmp_path)
             assert failed.returncode != 0 and json.loads(failed.stdout)['ok'] is False
             assert _heartbeat_receipt_count(runtime, TURN_ID) == before
         finally:
@@ -470,8 +471,7 @@ def test_real_guard_saved_before_envelope_and_read_without_reexecution(tmp_path,
     saved.unlink()
     before = _heartbeat_receipt_count(runtime, TURN_ID)
     if os.name != 'nt':
-        failed = subprocess.run(envelope['detail_ref']['full_decision'], shell=True,
-                                cwd=tmp_path, capture_output=True, text=True)
+        failed = _run_emitted_cli_inprocess(envelope['detail_ref']['full_decision'], cwd=tmp_path)
         assert failed.returncode != 0
     assert not saved.exists()
     assert _heartbeat_receipt_count(runtime, TURN_ID) == before
@@ -1058,6 +1058,60 @@ def test_unexpected_collection_failure_names_typed_runtime_cause_only():
     assert 'secret' not in json.dumps(private) and 'diagnostic_code' not in private
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _strip_loopx_cli_prefix(parts: list[str]) -> list[str] | None:
+    if len(parts) >= 3 and parts[1] == "-m" and parts[2] in {"loopx.cli", "loopx.entrypoint"}:
+        return parts[3:]
+    if parts and Path(parts[0]).name in {"loopx", "loopx.exe"}:
+        return parts[1:]
+    return None
+
+
+def _run_emitted_cli_inprocess(
+    cmd: list[str] | str,
+    *,
+    cwd: Path,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    parts = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+    stripped = _strip_loopx_cli_prefix(parts)
+    if stripped is None:
+        return subprocess.run(parts, cwd=cwd, capture_output=True, text=True, check=check)
+
+    from loopx.cli import main as cli_main
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = cli_main(stripped)
+            except SystemExit as exc:
+                code = exc.code
+                if code is None:
+                    rc = 0
+                elif isinstance(code, int):
+                    rc = code
+                else:
+                    err_buf.write(str(code))
+                    rc = 1
+    finally:
+        os.chdir(previous_cwd)
+    returncode = int(rc) if isinstance(rc, int) else 0
+    stdout = out_buf.getvalue()
+    stderr = err_buf.getvalue()
+    if check and returncode != 0:
+        raise subprocess.CalledProcessError(returncode, parts, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(parts, returncode, stdout, stderr)
+
+
 @pytest.mark.parametrize('source', [
     {'schema_version': 'loopx_turn_envelope_v99'},
     {'contract_binding': {}},
@@ -1073,3 +1127,84 @@ def test_unknown_source_cannot_enter_optional_delivery_fallback(tmp_path, monkey
     with pytest.raises(QuotaDecisionTransportError, match='Unsupported saved quota decision'):
         quota_capture.progressive_context_or_current(source, argparse.Namespace(),
             runtime_root=tmp_path, directory=None, reader_argv=None)
+
+
+def test_verify_goal_acceptance_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals import acceptance
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(acceptance, "_routing", lambda *_a, **_kw: (tmp_path / "reg.json", {}, {"runtime_root": str(tmp_path), "goal_id": "g1"}))
+    monkeypatch.setattr(acceptance, "_criterion_effects", lambda criteria: list(criteria))
+    monkeypatch.setattr(acceptance, "run_goal_acceptance_effects", lambda **_kw: [{"passed": True}])
+    monkeypatch.setattr(acceptance, "observe_goal_acceptance_oracles", lambda **kw: kw["contract"])
+    monkeypatch.setattr(acceptance, "public_goal_acceptance", lambda value, **_kw: dict(value))
+
+    def fake_result(method: str, request: dict, **_kw: object) -> dict:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "status": "ok",
+            "provider_revision": "rev-1",
+            "contract": {"criteria": [{"id": "c1", "oracle": {"kind": "synthetic"}}]},
+            "goal_acceptance_contract": {"digest": "sha256:" + "0" * 64, "revision": 1, "status": "accepted"},
+        }
+
+    monkeypatch.setattr(acceptance, "_result", fake_result)
+    res = acceptance.verify_goal_acceptance(registry_path=tmp_path / "reg.json", goal_id="g1", execute=True)
+    assert res["executed"] is True and res["acceptance_ready"] is True
+    assert len(revisions) == 3 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_normalize_agent_response_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx import chat as chat_mod
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def fake_runtime(name: str, payload: dict) -> dict:
+        assert name == "collaboration.steward.memory_preferences"
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"preferences": payload["memory_preferences"]}
+
+    orig_gate = chat_mod._normalize_gate
+
+    def spy_gate(value: object, *, protected_paths: Any = ()) -> Any:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_gate(value, protected_paths=protected_paths)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fake_runtime)
+    monkeypatch.setattr(chat_mod, "_normalize_gate", spy_gate)
+    out = chat_mod.normalize_agent_response({"message": "hi", "memory_preferences": [{"content": "concise"}]})
+    assert out["message"] == "hi"
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_observe_codex_thread_execution_identity_shares_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx import codex_app_thread_activity as activity
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    monkeypatch.setattr(activity, "_state_db", lambda home: home / "state.sqlite")
+    monkeypatch.setattr(activity, "_thread_rows", lambda _db, ids: {ids[0]: (str(tmp_path / "rollout.jsonl"), 0)})
+
+    def fake_runtime(name: str, payload: dict) -> dict:
+        assert name == "runtime.execution_identity.codex"
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"status": "bound", "thread_id": payload["thread_id"]}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fake_runtime)
+    home1 = tmp_path / "home1"
+    home1.mkdir()
+    out = activity.observe_codex_thread_execution_identity("thr-1", homes=[home1])
+    assert out["status"] == "bound"
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
