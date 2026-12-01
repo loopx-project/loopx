@@ -239,6 +239,8 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
 
+For an existing Todo-bound Turn, `turn plan` and `turn run-once` read the original heartbeat receipt through the same selection owner as `quota should-run`. A pending dependency keeps the original Todo's closeout command and blocks Host dispatch. An admitted attached heartbeat without a Host journal retains its original quota recovery command. An explicit replacement Todo produces `heartbeat_receipt_identity_conflict`. After closeout, the original Turn stays closed and a fresh Turn can select the successor. [File and SQLite regression](../../../tests/test_quota_bound_wait_recovery.py)
+
 App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.
 
 Qualify implementation through isolated File/SQLite real entrypoints, retaining original required qualification for other affected backends. Product readback covers current basis, prior expectations, negative feedback, next work and unknowns through App/CLI and affected Lark. Semantic tests do not establish benefit.
@@ -726,8 +728,41 @@ route and reject terminal closeout without the original completion validation.
 Readers preserve the original settlement identity and perform no debit. The
 unchanged runtime at the pinned base and author/composition sources supports
 this path; the obsolete test consumer failed before its reader migration.
-This is scripted local execution and caller qualification. Actual model
-adoption, calibration, matched-budget and cross-task benefit remain unproven.
+This scripted exercise qualifies the local caller path.
+
+**Author readback of native feedback on one installed Todo (2026-11-30).** Two native Codex CLI
+0.172.0 Turns with GPT-6.2-Sol ran on SQLite at the [recorded source revision](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b).
+After the first independent six-case check, a confirmed Explore finding was
+released. The second Host received the finding inline, cited it in its saved
+decision and kept the original classifier before using it on seven new records.
+The program bytes match those written by the first Host. Both original Turns
+committed with one debit each. Five model requests per Turn reconcile to the
+native counters.
+
+Offline checks with the original validator reject an unrelated reference and
+modified output. The validator also accepts a contradictory plan carrying the
+genuine reference. The ordered native tool record establishes the observed
+method use, and the validator establishes the artifact result.
+[Run observations and validator replay](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
+
+**Author observation of captured feedback in the native Codex App route.** The route-comparison fixture
+started from one settled result in isolated SQLite with a hard lease. Two native
+Turns used Codex App server 0.172.0 and GPT-5.6-Sol at medium effort, with 180
+seconds per Turn. The first Host followed the selected Turn's captured review,
+Explore and writeback commands. It saved a decision naming the original finding
+and revision before settling the review with one debit. The next Host read the
+new Turn capture and ran the recorded comparison on the same Todo. The original
+captures and released result were preserved. Independent enumeration checked all
+three allowed routes and accepted cost one. It also verified that the proposed
+route matched the executed candidate.
+
+The two native Turns took 153.904 and 50.350 seconds. The fixture stopped at
+independent artifact acceptance for the second Turn, before its terminal
+writeback. The single example establishes captured-reader use and subsequent
+work on this route. Comparable complete costs, matched benefit, forecast
+calibration and transfer remain open.
+[LoopX source revision](https://github.com/loopx-project/loopx/commit/27ff8373a06a6ecc07c25a5070025d2df7528205) ·
+[Ordered capture and acceptance observations](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
 
 Direct `run-once` recovery now carries that committed replay through both the
 ordinary writeback callback and its resolver. A verified original receipt repair
