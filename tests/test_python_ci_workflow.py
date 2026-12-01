@@ -625,14 +625,37 @@ def test_every_shard_must_fetch_the_shared_snapshot() -> None:
     assert "printf '{}\\n' > .test_durations" in pin["run"]
 
 
-def test_a_shard_records_the_snapshot_identity_it_split_from() -> None:
+def test_a_shard_rejects_a_snapshot_the_producer_did_not_publish() -> None:
     """Every shard must prove it split from the same map as the other five.
 
-    A download succeeding is not the same claim: the check has to fail on a
-    missing, empty, malformed or non-object snapshot, and it has to publish the
-    digest so two shards can be compared after the fact.
+    Hashing what the shard downloaded proves nothing on its own: two different
+    but valid maps would each hash cleanly and both proceed, which is precisely
+    the divergent-partition failure. The check therefore compares against the
+    digest the producer exported, and it has to fail on a missing, empty,
+    malformed or non-object snapshot as well.
     """
-    shard_job = yaml.safe_load(WORKFLOW)["jobs"]["test-shard"]
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    producer = jobs["test-durations-snapshot"]
+    digest_step = next(
+        step for step in producer["steps"]
+        if step.get("id") == "digest"
+    )
+    # The producer has to derive the digest with a real hash and export it, or
+    # the shard has nothing trustworthy to compare against.
+    assert "hashlib.sha256" in digest_step["run"]
+    assert "$GITHUB_OUTPUT" in digest_step["run"]
+    assert "snapshot_sha256" in {key for key in producer.get("outputs", {})}
+    assert "${{ steps.digest.outputs.sha256 }}" in producer["outputs"]["snapshot_sha256"]
+    # The digest must describe the bytes that are then uploaded, not a different
+    # intermediate file.
+    publish = next(
+        step for step in producer["steps"]
+        if step.get("with", {}).get("name") == "python-durations-baseline"
+    )
+    assert publish["with"]["path"] == ".test_durations"
+    assert ".test_durations" in digest_step["run"]
+
+    shard_job = jobs["test-shard"]
     verify = next(
         step for step in shard_job["steps"]
         if step.get("name") == "Verify the shared snapshot identity"
@@ -647,6 +670,12 @@ def test_a_shard_records_the_snapshot_identity_it_split_from() -> None:
         "shared duration snapshot must be a JSON object",
     ):
         assert guard in run, f"identity check lost its {guard!r} guard"
+    # The comparison is the point of the step: it must read the producer's
+    # output and exit non-zero on a mismatch.
+    assert "EXPECTED_SNAPSHOT_SHA256" in verify["env"]
+    assert "needs.test-durations-snapshot.outputs.snapshot_sha256" in verify["env"]["EXPECTED_SNAPSHOT_SHA256"]
+    assert "producer did not publish a snapshot digest" in run
+    assert "differs from the published one" in run
     # It has to sit between the download and the run, or the shard would split
     # before the identity was ever checked.
     names = [step.get("name") for step in shard_job["steps"]]

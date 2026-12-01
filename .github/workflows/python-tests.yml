@@ -621,6 +621,11 @@ jobs:
     needs: [changes]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      # The identity each shard must confirm before it splits. Published by the
+      # one job that produced the artifact, so every shard compares against the
+      # same expected value instead of merely printing its own.
+      snapshot_sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v7
       - name: Restore the newest measured baseline
@@ -635,6 +640,25 @@ jobs:
         # behaviour, so a first run splits byte-for-byte as it does now.
         run: |
           if [ ! -s .test_durations ]; then printf '{}\n' > .test_durations; fi
+      - name: Record the identity of the published snapshot
+        # The shards cannot prove they used the same input by hashing whatever
+        # they received: two different-but-valid maps would both pass. This job
+        # hashes the artifact it is about to upload and exports that digest as a
+        # job output, so each shard compares against the producer's value.
+        # The failure is made explicit here rather than left to the shards: this
+        # job has no `setup-python`, and a shell that swallowed a missing
+        # interpreter would publish an empty expected value, turning every shard
+        # red with a misleading message.
+        id: digest
+        run: |
+          set -euo pipefail
+          sha=$(python3 -c "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('.test_durations').read_bytes()).hexdigest())")
+          if [ "${#sha}" -ne 64 ]; then
+            echo "could not compute a sha256 for the published snapshot: ${sha:-<empty>}" >&2
+            exit 1
+          fi
+          printf 'sha256=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'snapshot sha256=%s\n' "$sha"
       - name: Publish the snapshot every shard will use
         # Retention must cover the shard rerun window, not just one day. A
         # failed job can be re-run hours later and reuses this successful
@@ -738,11 +762,11 @@ jobs:
           name: python-durations-baseline
           path: .
       - name: Verify the shared snapshot identity
-        # Every shard must be able to prove it split from the same map as the
-        # other five. The artifact name already scopes the download, but a
-        # recorded digest turns "we all downloaded something" into a checkable
-        # claim: a shard whose digest differs from the producer's is not
-        # splitting from the same weights and must not proceed.
+        # A shard can only prove it split from the same map as the other five by
+        # matching the digest the producer published, not by hashing whatever it
+        # happened to download. Without the comparison, two shards could each
+        # receive a different but valid map and both proceed — which is exactly
+        # the divergent-partition failure this job is meant to rule out.
         run: |
           python - <<'PY'
           import hashlib, json, os, pathlib, sys
@@ -758,6 +782,15 @@ jobs:
               sys.exit("shared duration snapshot must be a JSON object")
 
           digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+          expected = os.environ.get("EXPECTED_SNAPSHOT_SHA256", "").strip()
+          if not expected:
+              sys.exit("producer did not publish a snapshot digest to compare against")
+          if digest != expected:
+              sys.exit(
+                  "shared duration snapshot differs from the published one: "
+                  f"expected {expected}, got {digest}"
+              )
+
           shard = os.environ.get("MATRIX_SHARD", "n/a")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
               handle.write(
@@ -769,6 +802,7 @@ jobs:
           PY
         env:
           MATRIX_SHARD: ${{ matrix.shard }}
+          EXPECTED_SNAPSHOT_SHA256: ${{ needs.test-durations-snapshot.outputs.snapshot_sha256 }}
 
       - name: Run test shard
         # Split the whole collection, not a hand-maintained list of directories.
