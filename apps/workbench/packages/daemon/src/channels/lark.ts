@@ -470,6 +470,11 @@ export class LarkChannel {
     });
     return this.store.getSignal(key)!;
   }
+  private needsRouting(key: string, disposition: SignalDisposition): boolean {
+    if (disposition.reason === 'legacy-seen') return this.store.signalWorkerReceipts(key).length > 0;
+    return disposition.pending === true;
+  }
+
   /** Both polling and live events enter here. Serialize claims, never the agent's work. */
   receive(signals: LarkSignal[]): Promise<number> {
     const directory = this.personal.directory();
@@ -485,7 +490,7 @@ export class LarkChannel {
         const fresh = this.store.insertSignal(key, signal, reason ? { outcome: 'filtered', reason } : { outcome: 'router', pending: true }, this.now().toISOString());
         // Recheck after each awaited delivery: an overlapping input cannot dispatch twice.
         const record = this.archiveMeeting(key);
-        if (!record.disposition.pending) {
+        if (!this.needsRouting(key, record.disposition)) {
           this.reconcileWorkerResults(key, record.disposition);
           continue;
         }
@@ -502,6 +507,7 @@ export class LarkChannel {
         const waiting = disposition.workerStates?.some(worker => worker.state === 'queued') ?? false;
         const reported = waiting ? disposition.matterIds?.filter(id => !disposition.workerStates?.some(w => w.matterId === id && w.state !== 'queued')) : undefined;
         this.store.updateSignalDisposition(key, { ...disposition, pending: waiting, routerMatterIds: reported,
+          ...(disposition.reason === 'legacy-seen' && !waiting ? { reason: undefined } : {}),
           ...(disposition.outcome === 'router' && routed ? { threadId: routed.threadId } : {}) }, this.now().toISOString());
       }
       return count;
@@ -530,8 +536,10 @@ export class LarkChannel {
   private async route(signal: LarkSignal, now: Date, previous: SignalDisposition, fresh: boolean): Promise<{ lines: object[]; disposition: SignalDisposition }> {
     const key = signalKey(signal);
     const receipts = new Map(this.store.signalWorkerReceipts(key).map(r => [r.matterId, r]));
-    const originalMatters = [...new Set([...(previous.matterIds ?? []), ...receipts.keys()])];
-    const subscribed = signal.thread ? this.store.subscribedTodos(signal.thread, now) : [];
+    // A surviving cursor records prior collection. Only an original receiver receipt can authorize recovery.
+    const cursorOnly = previous.reason === 'legacy-seen';
+    const originalMatters = cursorOnly ? [...receipts.keys()] : [...new Set([...(previous.matterIds ?? []), ...receipts.keys()])];
+    const subscribed = signal.thread && !cursorOnly ? this.store.subscribedTodos(signal.thread, now) : [];
     const associated = originalMatters.map(id => this.store.getTodo(id)).filter((todo): todo is TodoRecord => Boolean(todo))
       .filter(todo => !todo.done && todo.state !== 'done' || Boolean(todo.doneAt && Date.parse(todo.doneAt) >= now.getTime() - 14 * 86400000));
     const matches = [...new Map([...subscribed, ...associated].map(todo => [todo.id, todo])).values()];
@@ -562,9 +570,10 @@ export class LarkChannel {
       }
       states.push({ matterId, threadId, state: receipt.scope === scope && receipt.state === 'withdrawn' ? 'withdrawn' : 'unconfirmed' });
     }
-    const notified = previous.routerMatterIds ?? [];
+    const notified = cursorOnly ? originalMatters : previous.routerMatterIds ?? [];
     const disposition = (): SignalDisposition => ({ outcome: states.find(w => w.state === 'unconfirmed')?.state
         ?? (deliveries.length ? 'delivered' : states[0]?.state ?? 'router'), pending: true,
+      ...(cursorOnly ? { reason: 'legacy-seen' } : {}),
       ...(active.length || receipts.size ? { workerScope: scope } : {}),
       matterIds: [...new Set([...originalMatters, ...matches.map(t => t.id), ...deliveries.map(d => d.matterId)])],
       ...(states.length ? { workerStates: states } : {}), ...(notified.length ? { routerMatterIds: notified } : {}),
@@ -610,7 +619,7 @@ export class LarkChannel {
     const lines: object[] = [];
     if (newlyDelivered.length) lines.push({ delivered: true, summary: `已交给在跟的对话：${newlyDelivered.map(d => this.store.getTodo(d.matterId)?.text ?? d.matterId).join('、')}` });
     if (unhandled.length) lines.push({ ...referencedSignal, matterIds: unhandled.map(todo => todo.id) });
-    else if (!matches.length && !originalMatters.length) lines.push(referencedSignal);
+    else if (!cursorOnly && !matches.length && !originalMatters.length) lines.push(referencedSignal);
     lines.push(...reminders);
     return { lines, disposition: disposition() };
   }
@@ -685,12 +694,12 @@ export class LarkChannel {
         const unique = new Map<string, LarkSignal>(retry.map(s => [signalKey(s), s]));
         for (const signal of fresh) {
           const key = signalKey(signal);
-          const record = this.store.getSignal(key);
-          if (record && !record.disposition.pending && !record.disposition.workerStates?.some(w => w.state === 'unconfirmed')) continue;
-          if (seen.has(key) && !record) {
-            this.store.insertSignal(key, signal, { outcome: 'router', reason: 'legacy-seen' }, at.toISOString());
-            continue;
+          let disposition = this.store.getSignal(key)?.disposition;
+          if (!disposition && seen.has(key)) {
+            disposition = { outcome: 'router', reason: 'legacy-seen' };
+            this.store.insertSignal(key, signal, disposition, at.toISOString());
           }
+          if (disposition && !this.needsRouting(key, disposition) && !disposition.workerStates?.some(w => w.state === 'unconfirmed')) continue;
           if (!unique.has(key) || filterReason(unique.get(key)!, settings, this.identity, false)) unique.set(key, signal);
         }
         cursor.pending = [...unique.values()];

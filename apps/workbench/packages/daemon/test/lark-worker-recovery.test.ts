@@ -119,3 +119,41 @@ test('an interrupted attempt without a confirmed outcome never restarts on repla
     assert.equal(h.outcome(a), 'unconfirmed');
   }
 });
+
+for (const original of ['queue-cut', 'normal'] as const) {
+  test(`a surviving seen cursor recovers only the original Worker receipt after ${original}`, t => {
+    const h = fixture(t);
+    h.run('prepare');
+    const before = join(h.root, 'before-intake.db');
+    copyFileSync(h.dbPath, before);
+    h.run(original, original === 'queue-cut' ? 74 : 0);
+    const atCut = h.calls();
+    const source = 'lark-message:' + a;
+    const cursor = JSON.parse(readFileSync(join(h.root, 'personal', '.loochat', 'lark-cursors.json'), 'utf8'));
+    assert.ok(cursor.seen.includes(source));
+    const archived = h.db(db => db.prepare('SELECT * FROM signals WHERE key = ?').get(source)!);
+    h.db(db => db.exec('PRAGMA wal_checkpoint(TRUNCATE)'));
+    copyFileSync(before, h.dbPath);
+    if (original === 'normal') {
+      // An earlier collector may already have materialized the cursor-only archive row.
+      h.db(db => db.prepare('INSERT INTO signals VALUES (?, ?, ?, ?, ?)').run(
+        source, archived.at, archived.payload, JSON.stringify({ outcome: 'router', reason: 'legacy-seen' }), archived.updated_at));
+    }
+    h.run('new-subscription');
+    h.run('replay');
+    assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a]);
+    const disposition = h.db(db => JSON.parse(String(db.prepare('SELECT disposition FROM signals WHERE key = ?').get(source)?.disposition)));
+    assert.deepEqual(disposition.matterIds, ['matter-one']);
+    assert.equal(disposition.pending, false);
+    if (original === 'queue-cut') {
+      assert.equal(disposition.outcome, 'delivered');
+      assert.equal(h.calls().length, atCut.length + 1, 'only the original queued Worker starts');
+    } else {
+      assert.equal(disposition.outcome, 'unconfirmed');
+      assert.deepEqual(h.calls(), atCut, 'an uncertain delivery does not wake either host');
+    }
+    h.messages(a, b);
+    h.run('normal');
+    assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a, 'worker-one/matter-one/' + b, 'worker-two/matter-two/' + b]);
+  });
+}

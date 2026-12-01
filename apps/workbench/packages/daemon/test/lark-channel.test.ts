@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { LarkChannel, calendarSignals, nextLarkRun, type LarkChannelSettings } from '../src/channels/lark.js';
+import { LarkChannel, calendarSignals, nextLarkRun, type LarkChannelSettings, type LarkSignal } from '../src/channels/lark.js';
 import { Store, type TodoThread } from '../src/store.js';
 import { DatabaseSync } from 'node:sqlite';
 import { HttpError } from '../src/errors.js';
@@ -284,6 +284,24 @@ test('topic catch-up pages all replies from untracked senders and isolates broke
     assert.equal(h.deliveries.length, 2, 'rescanning an exhausted topic does not redeliver');
     assert.equal(h.store.listSignals({ matterId: 'active' }).length, 2);
     assert.deepEqual(h.store.getSignal('lark-message:om_second')?.disposition.threadIds, ['worker']);
+  } finally { await h.close(); }
+});
+
+test('a legacy cursor without a Worker receipt authorizes no new delivery', async () => {
+  const h = setup(discussion('legacy', '请看这条消息'));
+  try {
+    h.channel.save(settings);
+    await h.channel.run();
+    const key = 'lark-message:legacy';
+    assert.ok(h.cursor().seen.includes(key));
+    h.store.db.prepare('DELETE FROM signals WHERE key = ?').run(key);
+    h.subscribe('later', topic, [h.worker('new-worker')]);
+    const originalNotices = h.sent.length;
+    await h.channel.run();
+    assert.deepEqual(h.store.getSignal(key)?.disposition, { outcome: 'router', reason: 'legacy-seen' });
+    assert.equal(await h.channel.receive([h.store.getSignal(key)!.payload as LarkSignal]), 0);
+    assert.equal(h.deliveries.length, 0);
+    assert.equal(h.sent.length, originalNotices);
   } finally { await h.close(); }
 });
 

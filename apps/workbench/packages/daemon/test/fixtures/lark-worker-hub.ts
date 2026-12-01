@@ -54,7 +54,7 @@ async function waitFor(predicate: () => boolean) {
 }
 worker(workerOne);
 subscribe('matter-one', workerOne);
-if (phase === 'fanout-cut') {
+if (phase === 'fanout-cut' || phase === 'new-subscription') {
   worker(workerTwo);
   subscribe('matter-two', workerTwo);
 }
