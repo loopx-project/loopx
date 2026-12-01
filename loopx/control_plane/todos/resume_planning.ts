@@ -178,9 +178,16 @@ function successorWaits(resumeBlocked: readonly Item[], deferredItems: readonly 
     .filter((entry) => {
       const lane = claimLane(entry, agent);
       const condition = jsonObject(entry.payload.resume_condition);
+      const targetClaim = readAgent(condition?.target_claimed_by);
+      const selfBlockedAdvancementTarget = entry.diagnosis?.kind === "todo_done" &&
+        (condition?.target_status ?? entry.targetStatus) === "blocked" &&
+        (condition?.target_task_class ?? entry.targetClass) === "advancement_task" &&
+        (targetClaim === null || targetClaim === agent);
       return entry.payload.task_class === "advancement_task" &&
         (lane === "current_agent" || lane === "unclaimed") && entry.resume !== null &&
         condition?.satisfied === false && entry.diagnosis?.state === "pending" &&
+        entry.diagnosis.kind !== "pr_merged" &&
+        !selfBlockedAdvancementTarget &&
         (entry.diagnosis.kind !== "monitor_changed" ||
           resumeConditionHasKnownPendingTarget(condition, entry.payload));
     }).map((entry) => ({ ...entry, payload: {

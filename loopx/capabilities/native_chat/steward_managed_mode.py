@@ -13,7 +13,7 @@ import re
 from typing import Any
 
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...chat_store import _atomic_write_json
+from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
 
@@ -335,7 +335,7 @@ class ManagedSessionTurn:
             if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
                 raise ValueError("invalid operation identity")
             # Readback of an accepted/unknown request is not another execution.
-            result["turn"] = self.store.turn_for_client(session_id, "managed." + operation_id)
+            result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id))
         try:
             self.admit(self._request(session_id, agent_id or session.get("managed_agent_id") or "", "preview"))
             result["available"] = True
@@ -552,32 +552,34 @@ class ManagedSessionTurn:
     def consume_creation_request(self, creation: dict[str, Any]) -> bool:
         """Consume one saved request through the existing managed acceptance owner."""
         from ...attached_session import managed_session_goal_commit
+        from ...control_plane.effect_runtime import effect_runtime_request_scope
         from .creation_queue import queued_turn_unstarted
-        session_id = creation["session_id"]
-        request = self._request(session_id, creation["agent_id"], creation["operation_id"], creation["todo_id"])
-        request["creation_request"] = creation
-        with self.controller._session_adapter_lock(session_id):
-            existing = self.store.turn_for_client(session_id, "managed." + creation["operation_id"])
-            if existing is not None:
-                if existing.get("loopx_request") != request:
-                    raise ValueError("the original creation operation belongs to another managed request")
-                if not queued_turn_unstarted(existing):
-                    return False  # Unknown, failed and completed operations are never re-executed.
-                with managed_session_goal_commit(store=self.store, registry_path=self.controller.registry_path,
-                        session_id=session_id)():
-                    admitted = self.admit(request, turn=existing)
-                    self._validation_source(request, creation["todo_id"])
-                    if not self._creation_allowance(request):
-                        return True
-                self._dispatch_accepted_turn(existing, admitted)
-                return True
-            self.admit(request)
-            self._validation_source(request, creation["todo_id"])
-            if not self._creation_allowance(request):
-                return True
-        self.submit(session_id, agent_id=creation["agent_id"], operation_id=creation["operation_id"],
-            todo_id=creation["todo_id"], _creation_request=creation)
-        return True
+        with effect_runtime_request_scope():
+            session_id = creation["session_id"]
+            request = self._request(session_id, creation["agent_id"], creation["operation_id"], creation["todo_id"])
+            request["creation_request"] = creation
+            with self.controller._session_adapter_lock(session_id):
+                existing = self.store.turn_for_client(session_id, "managed." + creation["operation_id"])
+                if existing is not None:
+                    if existing.get("loopx_request") != request:
+                        raise ValueError("the original creation operation belongs to another managed request")
+                    if not queued_turn_unstarted(existing):
+                        return False  # Unknown, failed and completed operations are never re-executed.
+                    with managed_session_goal_commit(store=self.store, registry_path=self.controller.registry_path,
+                            session_id=session_id)():
+                        admitted = self.admit(request, turn=existing)
+                        self._validation_source(request, creation["todo_id"])
+                        if not self._creation_allowance(request):
+                            return True
+                    self._dispatch_accepted_turn(existing, admitted)
+                    return True
+                self.admit(request)
+                self._validation_source(request, creation["todo_id"])
+                if not self._creation_allowance(request):
+                    return True
+            self.submit(session_id, agent_id=creation["agent_id"], operation_id=creation["operation_id"],
+                todo_id=creation["todo_id"], _creation_request=creation)
+            return True
 
     def _creation_allowance(self, request: dict[str, Any]) -> bool:
         """Read the existing typed selected-work admission, without binding or effects.
@@ -615,34 +617,38 @@ class ManagedSessionTurn:
         return admitted
 
     def _validation_source(self, request: dict[str, Any], todo_id: str) -> dict[str, Any]:
-        from ...control_plane.effect_runtime import effect_runtime_result
+        from ...control_plane.effect_runtime import (
+            effect_runtime_request_scope,
+            effect_runtime_result,
+        )
         from ...control_plane.goals.acceptance import inspect_goal_acceptance, validation_effect_files_current
         from ...control_plane.todos.completion_validation import resolve_private_completion_validation_declaration
         from ...materials import goal_state_path
-        actor = request["actor"]
-        workspace = Path(actor["workspace_path"])
-        basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
-            runtime_root=str(self.controller.coordination_runtime_root), goal_id=actor["goal_id"],
-            agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
-        todo = basis.get("todo")
-        goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
-        if not isinstance(todo, dict) or goal is None:
-            raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
-        declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
-            state_file=goal_state_path(goal), runtime_root=self.controller.coordination_runtime_root,
-            registry_path=self.controller.registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
-            role=todo.get("role"), persist_if_resolved=False)
-        # Only the existing owner can resolve acceptance to explicit null.
-        # Applicable unbound/stale checks and failed reads must never fall back.
-        plan = effect_runtime_result("goal.task.validation_plan", {
-            "todo_id": todo_id, "basis": basis, "declaration": declaration})
-        if plan["state"] != "ready":
-            raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
-        if not validation_effect_files_current(effects=plan["effects"],
-                registry_path=self.controller.registry_path, goal_id=actor["goal_id"],
-                validation_workspace_path=workspace):
-            raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
-        return {**todo, "plan": plan}
+        with effect_runtime_request_scope():
+            actor = request["actor"]
+            workspace = Path(actor["workspace_path"])
+            basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
+                runtime_root=str(self.controller.coordination_runtime_root), goal_id=actor["goal_id"],
+                agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
+            todo = basis.get("todo")
+            goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
+            if not isinstance(todo, dict) or goal is None:
+                raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
+            declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
+                state_file=goal_state_path(goal), runtime_root=self.controller.coordination_runtime_root,
+                registry_path=self.controller.registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
+                role=todo.get("role"), persist_if_resolved=False)
+            # Only the existing owner can resolve acceptance to explicit null.
+            # Applicable unbound/stale checks and failed reads must never fall back.
+            plan = effect_runtime_result("goal.task.validation_plan", {
+                "todo_id": todo_id, "basis": basis, "declaration": declaration})
+            if plan["state"] != "ready":
+                raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
+            if not validation_effect_files_current(effects=plan["effects"],
+                    registry_path=self.controller.registry_path, goal_id=actor["goal_id"],
+                    validation_workspace_path=workspace):
+                raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
+            return {**todo, "plan": plan}
 
     def prepare_validation(self, request: dict[str, Any], native_request: dict[str, Any], *,
                            _checked_work_identity: dict[str, str] | None = None) -> None:

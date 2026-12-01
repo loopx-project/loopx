@@ -220,6 +220,28 @@ def resolve_goal_source_runtime_route(
     )
 
 
+def resolve_goal_command_source(
+    registry_path: Path, runtime_root_override: str | None, goal_id: str | None,
+) -> tuple[Path, str | None]:
+    """Bind ordinary Goal commands to a declared source before reading or writing."""
+    if not goal_id or runtime_root_override:
+        return registry_path, runtime_root_override
+    from ...agent_registry import load_goal_from_registry
+
+    try:
+        goal = load_goal_from_registry(registry_path, goal_id)
+        if not goal or not goal.get("source_registry"):
+            return registry_path, runtime_root_override
+        route = resolve_goal_source_runtime_route(registry_path=registry_path, goal_id=goal_id)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(
+            "Goal source_registry is unavailable. Repair the registry route before retrying."
+        ) from exc
+    if route["routed_to_source_registry"]:
+        return Path(str(route["source_registry"])), str(route["source_runtime_root"])
+    return registry_path, runtime_root_override
+
+
 def compact_goal_source_runtime_route(route: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": GOAL_SOURCE_RUNTIME_ROUTE_SCHEMA_VERSION,

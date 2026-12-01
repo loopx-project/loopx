@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools==83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loopx"
+dynamic = ["version", "dependencies"]
+description = "LoopX Core, local Workspace, and matching companion capabilities."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "LICENSE-MIT"]
+authors = [{ name = "LoopX contributors" }]
+
+[project.urls]
+Homepage = "https://loopx-project.github.io/loopx/"
+Documentation = "https://loopx-project.github.io/loopx/docs/"
+Repository = "https://github.com/loopx-project/loopx"
+Issues = "https://github.com/loopx-project/loopx/issues"
+Changelog = "https://github.com/loopx-project/loopx/releases"
+
+[tool.setuptools]
+packages = []
+py-modules = []
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}
+dependencies = {file = "requires-release.txt"}

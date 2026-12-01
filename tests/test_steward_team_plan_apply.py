@@ -671,3 +671,80 @@ def test_a_lane_failure_receipt_must_use_the_typed_vocabulary() -> None:
     ):
         with pytest.raises(ValueError, match="lane_failure is invalid"):
             validate_governed_transition_receipts([{**base, "lane_failure": malformed}])
+
+
+def test_settle_governed_transition_proposals_shares_effect_runtime_request_scope_and_unwind(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import provider_create
+
+    _project, registry_path = _fixture(tmp_path)
+    proposals = [
+        {
+            "proposal_id": f"monitor-proposal-{idx}",
+            "kind": "continuous_monitor_upsert",
+            "monitor_key": f"monitor:key-{idx}",
+            "target_key": f"target-{idx}",
+            "text": f"Watch governed target {idx}",
+            "action_kind": "monitor",
+            "required_capabilities": ["external_evidence_poll"],
+            "cadence": "5m",
+            "next_due_at": "2099-01-01T00:00:00Z",
+            "expires_at": "2099-01-02T00:00:00Z",
+        }
+        for idx in (1, 2)
+    ]
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_rpc = effect_runtime.effect_runtime_result
+
+    def counting_rpc(method: str, params: dict, **kwargs):
+        nonlocal rpc_calls
+        assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None
+        rpc_calls += 1
+        return original_rpc(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    for mod in (effect_runtime, provider_create):
+        monkeypatch.setattr(mod, "effect_runtime_result", counting_rpc)
+
+    receipts = settle_governed_transition_proposals(
+        registry_path=registry_path,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        effect_id="effect-monitor-batch",
+        proposals=proposals,
+        existing_receipts=[],
+        checkpoint=lambda _receipts: None,
+        phase=GovernedTransitionSettlementPhase.PRE_SETTLEMENT,
+    )
+    assert len(receipts) == 2
+    assert rpc_calls >= 4
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_rpc(*_args, **_kwargs):
+        raise RuntimeError("synthetic settlement failure")
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", failing_rpc)
+    with pytest.raises(RuntimeError, match="synthetic settlement failure"):
+        settle_governed_transition_proposals(
+            registry_path=registry_path,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            effect_id="effect-monitor-fail",
+            proposals=[{**proposals[0], "proposal_id": "monitor-proposal-fail", "monitor_key": "monitor-key-fail"}],
+            existing_receipts=[],
+            checkpoint=lambda _receipts: None,
+            phase=GovernedTransitionSettlementPhase.PRE_SETTLEMENT,
+        )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

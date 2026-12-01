@@ -204,6 +204,8 @@ class StewardControllerProtocol(Protocol):
     closed: StewardClosedSignalProtocol
     project_contexts: StewardProjectContextsProtocol
 
+    def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None: ...
+
 
 class StewardHostProtocol(Protocol):
     def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None: ...
