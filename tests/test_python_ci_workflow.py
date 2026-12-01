@@ -559,7 +559,7 @@ def test_shard_names_failed_cases_before_the_remaining_tests_finish(tmp_path: Pa
     assert len([case for case in cases if case.find("failure") is not None]) == 1
 
 
-def test_python_shards_preserve_two_workers_and_deadline_diagnostics() -> None:
+def test_python_shards_use_three_workers_and_preserve_deadline_diagnostics() -> None:
     shard_job = yaml.safe_load(WORKFLOW)["jobs"]["test-shard"]
     assert shard_job["timeout-minutes"] == 60
     steps = {step.get("name", f"idx-{idx}"): step for idx, step in enumerate(shard_job["steps"])}
@@ -567,6 +567,10 @@ def test_python_shards_preserve_two_workers_and_deadline_diagnostics() -> None:
     assert start_step["name"] == "Record job start time"
     assert "LOOPX_SHARD_JOB_START_EPOCH=" in start_step["run"]
     assert "GITHUB_ENV" in start_step["run"]
+    uv_setup = steps["Install uv for wheel tests"]
+    assert uv_setup["uses"].startswith("astral-sh/setup-uv@")
+    assert "if" not in uv_setup
+    assert shard_job["steps"].index(uv_setup) < shard_job["steps"].index(steps["Run test shard"])
     isolation = steps["Prepare native shell isolation"]["run"]
     assert "if ! command -v bwrap >/dev/null 2>&1; then" in isolation
     run_args = shlex.split(steps["Run test shard"]["run"])
@@ -578,7 +582,7 @@ def test_python_shards_preserve_two_workers_and_deadline_diagnostics() -> None:
     assert wrapper_args[wrapper_args.index("--min-session-seconds") + 1] == "300"
     assert wrapper_args[wrapper_args.index("--diagnostics-file") + 1] == "ci-shard-diagnostics.json"
     assert "--ci-session-deadline" not in " ".join(pytest_args)
-    assert pytest_args[pytest_args.index("-n") + 1] == "2"
+    assert pytest_args[pytest_args.index("-n") + 1] == "3"
     assert pytest_args[pytest_args.index("-p") + 1] == "scripts.ci.pytest_timing"
     assert pytest_args[pytest_args.index("--ci-stall-after") + 1] == "120"
     assert pytest_args[pytest_args.index("--ci-diagnostics-file") + 1] == "ci-shard-diagnostics.json"
