@@ -119,17 +119,43 @@ def test_pending_peer_dependency_does_not_hide_independent_or_due_work(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_missing_peer_source_cannot_qualify_a_quiet_wait(tmp_path, isolated_effect, provider):
+def test_missing_peer_source_requires_a_bounded_stall_observation(tmp_path, isolated_effect, provider):
     registry, runtime, state, waiting_ids = mixed_wait_fixture(tmp_path, target_status=None)
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
-    rc, guard = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                    "--agent-id", AGENT, "--turn-instance-id", "mixed-unknown-source")
-    assert rc == 0, guard
+    index = runtime / f"goals/{GOAL}/runs/index.jsonl"
+    original = index.read_bytes()
+    args = ("quota", "should-run", "--codex-app", "--goal-id", GOAL,
+            "--agent-id", AGENT)
+    rc, preview = cli(registry, runtime, *args, "--dry-run")
+    assert rc == 0, preview
+    assert preview["interaction_contract"]["agent_channel"]["must_attempt"] is True
+    assert preview["interaction_contract"]["agent_channel"]["quiet_noop_allowed"] is False
+    assert index.read_bytes() == original
+
+    turn = (*args, "--turn-instance-id", "mixed-unknown-source")
+    rc, guard = cli(registry, runtime, *turn)
+    assert rc == 0 and guard["effective_action"] == "agent_scope_wait", guard
     wait = guard["vision_wait_state"]
     assert wait["waiting_todo_count"] == len(waiting_ids)
     assert wait["pending_resume_count"] == len(waiting_ids) - 1
-    assert guard["interaction_contract"]["agent_channel"]["must_attempt"] is True
-    assert guard["interaction_contract"]["agent_channel"]["quiet_noop_allowed"] is False
+    receipt = guard["heartbeat_receipt"]
+    assert receipt["stall_observation"] == "appended"
+    assert "settlement_identity" not in receipt
+    assert guard["interaction_contract"]["agent_channel"]["quiet_noop_allowed"] is True
+
+    observed = index.read_bytes()
+    rc, replay = cli(registry, runtime, *turn)
+    assert rc == 0 and replay["heartbeat_receipt"]["event_id"] == receipt["event_id"], replay
+    assert index.read_bytes() == observed
+
+    rc, next_turn = cli(registry, runtime, *args, "--turn-instance-id", "mixed-unknown-source-next")
+    assert rc == 0 and next_turn["effective_action"] == "autonomous_replan_required", next_turn
+    trigger, = next_turn["autonomous_replan_obligation"]["triggers"]
+    assert trigger["kind"] == "blocked_successor_no_progress_repeat"
+    assert trigger["run_count"] == 2
+    history = [json.loads(line) for line in index.read_text().splitlines()]
+    assert sum(row.get("classification") == "quota_monitor_poll" for row in history) == 2
+    assert not any(row.get("classification") == "quota_slot_spent" for row in history)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

@@ -362,10 +362,14 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     assert first[cli + "/selection_required"] is True
     assert first[cli + "/spend_allowed_now"] is False
     assert first["/interaction_contract/agent_channel/delivery_allowed"] is False
-    assert address not in first and address + "/items" not in first
+    # The reader may coalesce a compact summary into its parent object.
+    # The request rows still belong to the pending Inbox read.
+    rows = address + "/items"
+    assert not any(pointer == rows or pointer.startswith(rows + "/") for pointer in first)
     assert first[address + "/incoming_count"] == len(request_ids) == 23
     assert first[address + "/omitted_count"] > 0
     read, = (row for row in first["/interaction_contract/agent_channel/required_reads"] if row.get("kind") == "operator_inbox")
+    assert first[address + "/read_command"] == read["command"]
     command = shlex.split(read["command"])
     assert command[0] == str(console)
     assert "--attention-only" in command

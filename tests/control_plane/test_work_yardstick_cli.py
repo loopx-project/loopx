@@ -9,6 +9,7 @@ from itertools import groupby
 import json
 from pathlib import Path
 import shlex
+import subprocess
 
 import pytest
 
@@ -768,6 +769,23 @@ def test_receipt_reentry_keeps_the_selected_work_outside_the_global_context_wind
             graph = dict(expected["graph"])
             assert graph.pop("result_writeback_guidance") == shared
             expected = {**expected, "graph": {**graph, "result_writeback_guidance_ref": reference}}
+
+        if view["graph"].get("result_writeback_guidance_summary_only") is True:
+            command = view["graph"]["result_writeback_guidance_cold_read_command"]
+            cold = json.loads(subprocess.run(shlex.split(command), cwd=project,
+                capture_output=True, text=True, check=True, timeout=60).stdout)
+            assert cold["ok"] and cold["graph_enabled"]
+            assert (cold["goal_id"], cold["agent_id"], cold["todo_id"]) == (GOAL_ID, AGENT_ID, target)
+            graph = dict(expected["graph"])
+            for field in ("result_writeback_guidance", "result_attachment_template",
+                          "linked_question_attachment_template", "path_delta_attachment_template",
+                          "optional_question_evolution_example", "optional_measurement_example",
+                          "optional_execution_observation_example"):
+                assert field not in view["graph"]
+                assert cold["graph"][field] == graph.pop(field)
+            expected = {**expected, "graph": {**graph,
+                "result_writeback_guidance_summary_only": True,
+                "result_writeback_guidance_cold_read_command": command}}
         assert view == expected
     opening = starting_page(project, runtime, path, turn, saved, monkeypatch)["content"]
     assert ("/content/graph/work_measurements/0" in opening) is enabled
