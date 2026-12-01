@@ -110,3 +110,32 @@ def test_repeated_planning_rows_are_independent_mutable_copies():
     first["required_capabilities"].append("synthetic.write")
     assert backlog["required_capabilities"] == ["synthetic.read"]
     assert item["required_capabilities"] == ["synthetic.read"]
+
+
+def test_quota_selection_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+
+    revisions = []
+    original = quota_selection.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if payload.get("schema_version") == "todo_quota_planning_batch_v0":
+            return {
+                "schema_version": "todo_quota_planning_batch_result_v0",
+                "quota_wires": [{}],
+            }
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        quota_selection, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    summary = quota_summary.summarize_user_todos_for_quota({"items": [], "open_count": 0})
+    assert summary["open_count"] == 0
+    wires = quota_selection.project_quota_wires_with_head_checks(
+        [{"id": "req-1"}], authority_checks=[], error="mismatch"
+    )
+    assert wires == [{}]
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

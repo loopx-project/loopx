@@ -66,3 +66,31 @@ def test_valid_partial_progress_and_unspecified_delivery_remain_legal():
     for record in ({}, {"delivery_outcome": "outcome_progress", "delivery_turn_kind": "product_path_execution"},
         {"delivery_outcome": "outcome_gap", "delivery_turn_kind": "blocker_writeback"}):
         require_consistent_delivery_claim(record)
+
+
+def test_delivery_history_pins_request_runtime_revision(monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import delivery_history
+
+    revisions = []
+    original = delivery_history.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        delivery_history, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    history = delivery_history.project_delivery_history([])
+    assert history["runs"] == []
+    delivery_history.require_consistent_delivery_claim(
+        {"delivery_outcome": "outcome_progress", "delivery_turn_kind": "product_path_execution"}
+    )
+    response = delivery_history.project_delivery_response(
+        {"todo_id": "todo_1", "delivery_outcome": "outcome_progress"}, None
+    )
+    assert isinstance(response, dict)
+    assert len(revisions) == 3 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

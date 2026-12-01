@@ -68,3 +68,29 @@ def test_legacy_task_class_text_inputs_remain_consumer_owned() -> None:
     })
     assert resume["task_class"] == route["task_class"] == "continuous_monitor"
     assert succession["task_class"] == "advancement_task"
+
+
+def test_decision_scope_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import decision_scope
+
+    revisions = []
+    original = decision_scope.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if method == "todo.decision_scope.evaluate":
+            return {
+                "schema_version": decision_scope.TYPED_DECISION_SCOPE_RESULT_SCHEMA_VERSION,
+                "result": {"ok": True},
+            }
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(decision_scope, "effect_runtime_result", spy_effect_runtime_result)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    eval_res = decision_scope._evaluate("consistency")
+    assert eval_res["result"] == {"ok": True}
+    global_res = decision_scope.project_global_todo_readiness({"goals": []})
+    assert isinstance(global_res, dict)
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

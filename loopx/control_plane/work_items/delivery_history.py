@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from enum import Enum
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 
 def _text(value: Any) -> str:
@@ -56,11 +56,12 @@ def project_delivery_history(
     Do not send raw trajectories, evidence bodies, recommendations or profiles.
     The profile adapter passes only whether the legacy outcome floor is enabled.
     """
-    result = effect_runtime_result("work_item.delivery_history.project", {
-        "schema_version": "delivery_history_request_v0",
-        "runs": [_run_facts(run) for run in runs],
-        "outcome_floor_configured": outcome_floor_configured,
-    })
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("work_item.delivery_history.project", {
+            "schema_version": "delivery_history_request_v0",
+            "runs": [_run_facts(run) for run in runs],
+            "outcome_floor_configured": outcome_floor_configured,
+        })
     if (not isinstance(result, dict) or result.get("schema_version") != "delivery_history_v0"
         or not isinstance(result.get("runs"), list) or len(result["runs"]) != len(runs)):
         raise RuntimeError("TypeScript delivery history shape mismatch")
@@ -76,7 +77,8 @@ def require_consistent_delivery_claim(record: Mapping[str, Any]) -> None:
     """Reject contradictory authored claims before effects; add no new fields."""
     if not any(record.get(key) for key in ("delivery_outcome", "delivery_turn_kind", "outcome_followthrough_required")):
         return
-    result = effect_runtime_result("work_item.delivery_claim.validate", _run_facts(record))
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("work_item.delivery_claim.validate", _run_facts(record))
     if not isinstance(result, dict) or result.get("schema_version") != "delivery_claim_validation_v0":
         raise RuntimeError("TypeScript delivery claim validation shape mismatch")
     if result.get("valid") is not True:
@@ -107,11 +109,12 @@ def project_delivery_response(
             "scheduled_for", "evaluated_at", "clock_provider", "generation_fence", "material_change",
             "resume_receipt",
         ) if key in condition}
-    result = effect_runtime_result("work_item.delivery_response.project", {
-        "run": _run_facts(run), "todo": todo,
-        "agent_id": todo_summary_claim_scope_agent_id(summary),
-        "run_agent_id": run.get("agent_id"),
-    })
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("work_item.delivery_response.project", {
+            "run": _run_facts(run), "todo": todo,
+            "agent_id": todo_summary_claim_scope_agent_id(summary),
+            "run_agent_id": run.get("agent_id"),
+        })
     if not isinstance(result, dict) or result.get("schema_version") != "delivery_response_v0":
         raise RuntimeError("TypeScript delivery response shape mismatch")
     if result["outcome_followthrough"] is not None:

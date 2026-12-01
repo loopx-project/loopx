@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypedDict, cast
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..quota.effective_action import EffectiveAction
 from .contract import (
     normalize_todo_blocks_agent,
@@ -61,9 +61,10 @@ class _ScopedGateFallbackSelection(TypedDict):
 
 
 def _evaluate(operation: str, **facts: object) -> dict[str, object]:
-    result: object = effect_runtime_result("todo.decision_scope.evaluate", {
-        "schema_version": "todo_decision_scope_request_v0", "operation": operation, **facts,
-    })
+    with effect_runtime_request_scope():
+        result: object = effect_runtime_result("todo.decision_scope.evaluate", {
+            "schema_version": "todo_decision_scope_request_v0", "operation": operation, **facts,
+        })
     if (
         not isinstance(result, dict)
         or result.get("schema_version")
@@ -409,9 +410,10 @@ def _global_readiness_request(payload: Mapping[str, object]) -> dict[str, object
 
 def project_global_todo_readiness(payload: Mapping[str, object]) -> dict[str, object]:
     """Decode persisted fields and reuse the shared Python gate selector."""
-    result = effect_runtime_result(
-        "todo.global_readiness.project", _global_readiness_request(payload),
-    )
+    with effect_runtime_request_scope():
+        result = effect_runtime_result(
+            "todo.global_readiness.project", _global_readiness_request(payload),
+        )
     projection = _required_projection(
         "global_readiness", result, schema_version="global_todo_readiness_v0",
     )
