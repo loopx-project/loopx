@@ -566,7 +566,7 @@ runtime refused it as already existing, before a model request or debit. The
 `fresh` control used separate session IDs and settled both Turns once.
 [LoopX source](https://github.com/loopx-project/loopx/tree/2d47ab9efad0654dc37dbb4994663bb08637b3df).
 
-The plain adapter also failed on `0.2.2rc2`. When the test called the SDK's
+The pre-fix adapter also failed on `0.2.2rc2`. When the test called the SDK's
 public `resume_session` before sending the second prompt, the fixed local
 provider received both the original response and the revised requirement.
 Both Turns settled once. The original capture, journal and artifact remained
@@ -588,11 +588,34 @@ Removing the v3 archive in the SQLite negative case blocked the second request,
 v4 publication and the second debit.
 [DSH runtime release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.2).
 
-Built-in adoption requires binding restoration to the original Goal, Agent,
-Todo and execution profile through the existing Host Session contract and
-qualifying the packaged runtime's migration. The shipped built-in adapter still
-pins `0.1.5rc1`. Ordinary DeepSeek admission, recovery and matching of accepted
-outcomes and complete costs remain open on the real model profile.
+[The built-in restoration path](https://github.com/loopx-project/loopx/pull/9730)
+is on `main`. With the matching `0.2.2rc2` SDK and bundled runtime, it checks
+the original Goal, Agent, Todo and launch profile through the existing Host
+Session contract. On File and SQLite, separate CLI processes continued the
+same native session with the prior response and the revised requirement. The
+ordinary and operation-tool bindings remained independently selectable. On an
+already bound session, a pre-input transport failure retried on the original
+Turn. Committed replay added zero model requests or quota debits. These runs
+used fixed local model responses.
+
+On the merged source, a separate check terminated the native process after it
+acknowledged an initial session ID and before it received its first prompt.
+No history or managed binding had been written. On File and SQLite, explicit
+retry on the original Turn kept its capture and native ID, initialized the
+session, and settled once. A later Turn resumed that session with the revised
+requirement. Replaying either settled Turn added no model request or quota
+debit.
+
+An SDK-only check of the published macOS arm64 wheel reproduced the v3 worker
+load failure. The v3 file remained byte-identical, with zero model requests and
+no v4 publication. The same wheel reopened persisted v4 in a new process
+without a model request. [The upstream fix](https://github.com/deepseek-ai/deepseek-harness/commit/bebb3fb7d3c7241aa635e50257ad1dd707e28ed9)
+makes the migration worker's path usable by the embedded filesystem and adds a
+v3 restore and packaged restart regression. The published `0.2.2rc2` wheels
+predate that fix. LoopX still pins `0.1.5rc1`. Default adoption requires a
+released, matching SDK and runtime pair and a packaged migration check.
+Ordinary DeepSeek admission, recovery, matched accepted outcomes and complete
+costs remain open on the real model profile.
 
 The [published Runtime round trip](controller-executor-unified-contract-v0.md#runtime-release-roundtrip)
 qualifies cross-version CLI readback and local activation on File and SQLite.
