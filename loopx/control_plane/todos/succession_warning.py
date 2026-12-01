@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..agents.agent_scope import agent_scope_item_claimed_by_agent_or_unclaimed
 from .compact_projection import compact_todo_projection_item
 from .contract import (
@@ -226,7 +226,8 @@ def project_succession(items: list[dict[str, Any]], *, reuse: bool = False) -> l
         # No graph/evidence is supplied and no row can be returned. Empty
         # summary closure still goes through its ordinary typed projection.
         return []
-    result = effect_runtime_result("todo.succession.project", succession_request(items, reuse=reuse))
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("todo.succession.project", succession_request(items, reuse=reuse))
     if (not isinstance(result, dict) or result.get("schema_version") != _SUCCESSION_WIRE["result_schema"]
             or result.get("evaluation_columns") != list(SUCCESSION_EVALUATION_COLUMNS)):
         raise ValueError("invalid typed Todo succession result")

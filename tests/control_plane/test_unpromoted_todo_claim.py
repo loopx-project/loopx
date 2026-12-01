@@ -49,3 +49,33 @@ def test_unpromoted_claim_requires_canonical_authority_before_writes(
     }
     assert state.read_bytes() == before
     assert not (runtime / "authority").exists()
+
+
+def test_declared_fallback_gap_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals.goal_frontier import fallback_source
+
+    revisions = []
+    original = fallback_source.effect_runtime_result
+
+    def spy_effect_runtime_result(name, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(name, payload, **kwargs)
+
+    monkeypatch.setattr(
+        fallback_source, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = fallback_source.declared_fallback_gap_from_agent_vision(
+        {
+            "fallback_declarations": [
+                {"declaration_id": "direction", "target_todo_id": "todo_fallback"}
+            ]
+        },
+        agent_todo_summary={"current_agent_blocker_items": [{}]},
+        agent_id="antigravity",
+        agent_todo_source_items=[],
+    )
+    assert result is not None
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

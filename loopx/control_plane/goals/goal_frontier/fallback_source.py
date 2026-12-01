@@ -17,7 +17,7 @@ from ...todos.contract import (
     normalize_todo_resume_when,
     normalize_todo_status,
 )
-from ...effect_runtime import effect_runtime_result
+from ...effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ...todos.resume_planning import build_todo_resume_planning_request
 from ...todos.todo_semantics import (
     agent_scoped_selectable_advancement_todo_ids as agent_scoped_selectable_advancement_todo_ids,
@@ -214,33 +214,34 @@ def declared_fallback_gap_from_agent_vision(
     ]
     path = agent_vision.get("path_delta")
     path = path if isinstance(path, dict) else {}
-    result = effect_runtime_result("goal.fallback_disposition.project", {
-        "schema_version": "goal_fallback_disposition_request_v0",
-        "terminal": goal_vision_state_is_closed(agent_vision.get("state"))
-        or str(path.get("outcome") or "").strip().lower() == VISION_FALLBACK_TERMINAL_PATH_OUTCOME,
-        "agent_id": normalize_todo_claimed_by(agent_id),
-        "blocker_present": bool(summary.get("current_agent_blocker_items")),
-        "resume_planning": build_todo_resume_planning_request(summary, agent_id=agent_id),
-        "source_state": "complete" if isinstance(source, list) else
-            "unavailable" if source is FallbackTodoReadState.UNAVAILABLE else "omitted",
-        "items": facts,
-        "resume_evaluation": {
-            key: value for key, value in resume_request.items()
-            if key not in {"items", "source_items"}
-        },
-        "legacy_selectable_ids": sorted(agent_scoped_selectable_advancement_todo_ids(
-            summary, agent_id=agent_id,
-        )) if source is None else [],
-        "declarations": [
-            {"candidate_ids": sorted(entry.candidate_todo_ids),
-             "unresolved_id": entry.unresolved_todo_id}
-            for entry in declarations
-        ],
-        "created_or_reopened_ids": sorted({
-            todo_id for action, todo_id in parse_vision_todo_delta_entries(agent_vision.get("todo_delta"))
-            if action in VISION_TODO_DELTA_SUCCESSOR_ACTIONS
-        }),
-    })
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("goal.fallback_disposition.project", {
+            "schema_version": "goal_fallback_disposition_request_v0",
+            "terminal": goal_vision_state_is_closed(agent_vision.get("state"))
+            or str(path.get("outcome") or "").strip().lower() == VISION_FALLBACK_TERMINAL_PATH_OUTCOME,
+            "agent_id": normalize_todo_claimed_by(agent_id),
+            "blocker_present": bool(summary.get("current_agent_blocker_items")),
+            "resume_planning": build_todo_resume_planning_request(summary, agent_id=agent_id),
+            "source_state": "complete" if isinstance(source, list) else
+                "unavailable" if source is FallbackTodoReadState.UNAVAILABLE else "omitted",
+            "items": facts,
+            "resume_evaluation": {
+                key: value for key, value in resume_request.items()
+                if key not in {"items", "source_items"}
+            },
+            "legacy_selectable_ids": sorted(agent_scoped_selectable_advancement_todo_ids(
+                summary, agent_id=agent_id,
+            )) if source is None else [],
+            "declarations": [
+                {"candidate_ids": sorted(entry.candidate_todo_ids),
+                 "unresolved_id": entry.unresolved_todo_id}
+                for entry in declarations
+            ],
+            "created_or_reopened_ids": sorted({
+                todo_id for action, todo_id in parse_vision_todo_delta_entries(agent_vision.get("todo_delta"))
+                if action in VISION_TODO_DELTA_SUCCESSOR_ACTIONS
+            }),
+        })
     if not isinstance(result, dict) or result.get("schema_version") != "goal_fallback_disposition_v0":
         raise RuntimeError("TypeScript fallback disposition shape mismatch")
     if result["kind"] == "resolved":
