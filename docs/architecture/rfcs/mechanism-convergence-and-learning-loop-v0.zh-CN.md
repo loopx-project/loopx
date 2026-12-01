@@ -500,8 +500,19 @@ macOS arm64 的已发布 wheel 在单独的 SDK 演练中复现 v3 迁移 worker
 模型请求为零，没有发布 v4。同一 wheel 可在新进程打开已有 v4，打开过程不发模型请求。
 [上游修复](https://github.com/deepseek-ai/deepseek-harness/commit/bebb3fb7d3c7241aa635e50257ad1dd707e28ed9)
 让内嵌文件系统可解析迁移 worker 的路径，并增加 v3 恢复及打包进程重启回归。已发布的 `0.2.2rc2`
-wheel 早于该修复。LoopX 仍固定 `0.1.5rc1`。默认切换须等修复进入同版 SDK 和 runtime 的发行包，
-并验证打包迁移。实际模型配置下的普通准入、恢复、同输入验收成果和完整成本仍待对照。
+wheel 早于该修复。LoopX 仍固定 `0.1.5rc1`。
+
+从 `main` 构建的 Core 2.4.1 安装版在 File 和 SQLite 上用 `0.1.5rc1` 执行首轮，留下了原生 v3
+历史，普通会话的启动配置绑定缺失。
+装入 `0.2.2rc2` 后，普通第二轮尝试使用原生 ID，因会话已存在而被拒绝。显式调用 SDK 恢复则遇到
+worker 加载失败。两条路径的 v3 历史和原日志都逐字节保留，新增模型请求和扣额均为零，已结算的
+首轮可按原回执重放，宿主启动次数为零。`0.2.2rc2` 同版对照在两个后端均沿同一原生会话续接，
+两轮各结算一次。演练的本地模型端使用固定响应。
+[受测 LoopX 源码](https://github.com/loopx-project/loopx/tree/250932eee1eafd0c926cd2d498f5a11870c78432)。
+
+默认切换需要同版 SDK 和 runtime 的发行包及安装版 v3 迁移证据。恢复前要沿权威记录核对旧会话的
+Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI 跨进程验证原日志保真和一次结算。
+实际模型配置下的普通准入、恢复、同输入验收成果和完整成本仍待对照。
 
 [公开 Runtime 版本往返](controller-executor-unified-contract-v0.zh-CN.md#runtime-release-roundtrip)
 在 File 和 SQLite 上验证了跨版本 CLI 读回与本地切换。
