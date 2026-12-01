@@ -18,13 +18,15 @@ import test_quota_settlement_cli as fixture
 def _isolated_stride_cli_runtime(tmp_path, monkeypatch):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", True)
+    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", False)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("compact", [False, True], ids=["inline", "by-reference"])
 @pytest.mark.parametrize("no_debit", [False, True], ids=["charged", "no-debit"])
-def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, provider, compact, no_debit):
+def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, monkeypatch, provider, compact, no_debit):
+    # Keep charged by-reference delivery on fresh CLI processes through writeback and replay.
+    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", no_debit or not compact)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 12
@@ -288,14 +290,9 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, pro
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize(("count", "external_cli"), [
-    pytest.param(6, True, id="6"),
-    pytest.param(7, False, id="7"),
-])
-def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, monkeypatch, provider, count, external_cli):
-    # Keep a complete subprocess CLI journey, including generated commands, for each provider.
-    if external_cli:
-        monkeypatch.setenv("LOOPX_TEST_FORCE_SUBPROCESS_CLI", "1")
+@pytest.mark.parametrize("count", [6, 7])
+def test_stride_review_keeps_the_bound_todos_open_question(tmp_path, provider, count):
+    # Exercise fresh CLI invocations for every route and generated settlement command.
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 20
