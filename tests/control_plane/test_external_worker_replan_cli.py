@@ -201,6 +201,58 @@ def _worker_http_readback(args, *, registry_path=None):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("matching", [True, False], ids=["current-attempt", "foreign-attempt"])
+def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, provider, matching):
+    _, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
+    calls = tmp_path / "wake-calls"
+    wake = tmp_path / "host.py"
+    wake.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        f"with Path({str(calls)!r}).open('a') as calls:\n"
+        "    calls.write('wake\\n')\n"
+        "attempt = os.environ['LOOPX_HOST_ATTEMPT_ID']\n"
+        f"if {not matching!r}:\n"
+        "    attempt = ('0' if attempt[0] != '0' else '1') + attempt[1:]\n"
+        "print(json.dumps({'ok': True, 'host_attempt_id': attempt, "
+        "'session': {'binding_scope': 'agent', 'session_id': 'replan-session'}}))\n"
+    )
+    args = _args(
+        fake_cli=Path(sys.executable).parent / "loopx", state_file=tmp_path / "worker-state.json",
+        wake_cmd=shlex.join([sys.executable, str(wake)]), quota_timeout_seconds=90,
+    )
+    args.registry, args.runtime_root = str(tmp_path / "registry.json"), str(runtime)
+    args.goal_id, args.agent_id, args.wake_host_failure = GOAL, AGENT, True
+    before = index.read_bytes()
+
+    expected_rc = 0 if matching else 2
+    assert worker.run_worker(args) == expected_rc
+    state = json.loads(Path(args.state_file).read_text())
+    assert len(state["replan_attempts"]) == 1
+    original = state["replan_attempts"][0]
+    assert original["wake_rc"] == 0
+    assert original["status"] == ("returned" if matching else "unknown")
+    if matching:
+        assert "host_attempt" not in state
+    else:
+        assert state["host_attempt"]["host_failure"]["kind"] == "unknown"
+        assert state["host_attempt"]["replan_obligation_id"] == original["obligation_id"]
+        assert worker._host_pending(Path(args.state_file)) is True
+
+    assert worker.run_worker(args) == expected_rc
+    assert calls.read_text().splitlines() == ["wake"]
+    assert index.read_bytes() == before
+    observed = _worker_readback(args)
+    assert observed["read_status"] == "read"
+    assert len(observed["rows"]) == 1
+    row = observed["rows"][0]
+    assert row["status"] == ("replan_paused" if matching else "replan_outcome_unknown")
+    assert row["obligation_id"] == original["obligation_id"] and row["agent_id"] == AGENT
+    with _worker_http_readback(args) as read:
+        assert read() == observed
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_real_worker_main_uses_the_core_canonical_agent_across_case_changes(tmp_path, monkeypatch, provider):
     call, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
     packet = call("quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT.upper(),

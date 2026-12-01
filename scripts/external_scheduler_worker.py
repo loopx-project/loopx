@@ -988,17 +988,20 @@ def _run_worker_locked(
                     stop_code = getattr(args, "wake_stop_exit_code", None)
                     expected_stop = (stop_code is not None and wake_failure_kind is None
                                      and wake_rc == stop_code)
+                    failure = (
+                        _host_result(wake_result, state["host_attempt"], clock())
+                        if host_guard and not expected_stop else None
+                    )
+                    wake_failed = wake_failure_kind is not None or wake_rc != 0 or failure is not None
                     if attempt is not None:
-                        # This records process transport only. It is neither a
-                        # semantic ACK nor a completion/spend receipt.
-                        attempt.update(status="returned" if wake_failure_kind is None and
-                                       (wake_rc == 0 or expected_stop) else "unknown",
+                        # The transport observation follows the guarded Host check.
+                        # Acknowledgement and spend still belong to original settlement.
+                        attempt.update(status="returned" if expected_stop or not wake_failed else "unknown",
                                        wake_rc=wake_rc, failure_kind=wake_failure_kind)
                         _save_state(state_path, state)
                         if attempt["status"] == "unknown":
                             _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")
-                    if (stop_code is not None and wake_failure_kind is None
-                            and wake_rc == stop_code):
+                    if expected_stop:
                         _log(f"status=wake_requested_stop wake_rc={wake_rc}")
                         if host_guard:
                             state["host_attempt"].update(status="stopped", stop_exit_code=wake_rc)
@@ -1008,9 +1011,7 @@ def _run_worker_locked(
                                if host_guard else {}),
                         })
                         return 0
-                    wake_failed = wake_failure_kind is not None or wake_rc != 0
                     if host_guard:
-                        failure = _host_result(wake_result, state["host_attempt"], clock())
                         if failure is None:
                             state.pop("host_attempt", None)
                             if handoff is not None and not state.get("recovery_handoff_delivered"):
@@ -1020,7 +1021,6 @@ def _run_worker_locked(
                                 state["recovery_handoff_delivered"] = True
                         else:
                             state["host_attempt"] = failure
-                            wake_failed = True
                         state.update(last_wake_rc=wake_rc,
                                      last_wake_status="wake_failed" if wake_failed else "wake_ok",
                                      last_wake_failure_kind=wake_failure_kind)
