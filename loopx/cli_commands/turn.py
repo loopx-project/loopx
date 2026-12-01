@@ -245,6 +245,9 @@ def _handle_turn_command_scoped(
         if getattr(args, "codex_operation_tools", False) and args.host != "codex-cli":
             raise ValueError("--codex-operation-tools requires the codex-cli host")
         dsh_operation_module = getattr(args, "dsh_operation_module", None)
+        builtin_dsh_session = (
+            args.host == "dsh" and not dsh_operation_module and not getattr(args, "dsh_runner", None)
+        )
         if dsh_operation_module and (
             args.host != "dsh" or getattr(args, "dsh_runner", None)
         ):
@@ -432,10 +435,10 @@ def _handle_turn_command_scoped(
             if native_session_binding_resolver is not None:
                 session_binding = native_session_binding_resolver(decision)
             if (
-                args.turn_command == "run-once"
-                and (args.host == "codex-cli" or dsh_operation_module)
+                ((args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
+                 or (builtin_dsh_session and decision.get("selected_todo")))
                 and not resume_requested
-                and not args.resume_turn_key
+                and not getattr(args, "resume_turn_key", None)
                 and args.iteration_context != "fresh"
                 and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value
             ):
@@ -445,6 +448,7 @@ def _handle_turn_command_scoped(
                     runtime_root, work_contract=decision,
                     goal_admission=strict_goal_admission,
                     session_scope=session_scope, host=args.host,
+                    ordinary_dsh=builtin_dsh_session,
                 )
             payload = build_loopx_turn_plan(
                 decision,
