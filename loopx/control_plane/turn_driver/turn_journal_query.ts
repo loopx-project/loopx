@@ -147,28 +147,27 @@ function evidenceForJournal(
   };
 }
 
-/** Read the one journal named by a dispatch receipt. A typed stop requires no
- * settlement. Missing, ambiguous, or mismatched evidence cannot prove a stop. */
-export function hasStoppedDispatchJournal(
+/** Read and validate the one journal named by a dispatch receipt. */
+export function readDispatchJournalEvidence(
   runtimeRoot: string, turnKey: string, identity: BoundSettlementIdentity,
   goalRefValue: unknown,
-): boolean {
+): JournalEvidence | null {
   const digest = /^sha256:([a-f0-9]{64})$/u.exec(turnKey)?.[1];
   if (!digest || !isAbsolute(runtimeRoot) || runtimeRoot.includes("\0") ||
-      [".", ".."].includes(identity.goal_id) || /[/\\\0]/u.test(identity.goal_id)) return false;
+      [".", ".."].includes(identity.goal_id) || /[/\\\0]/u.test(identity.goal_id)) return null;
   try {
     const goalRef = goalRefValue === undefined ? null : decodeGoalRef(goalRefValue);
     const path = join(runtimeRoot, "goals", identity.goal_id, "turns", `${digest}.json`);
     const handle = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      if (!fstatSync(handle).isFile()) return false;
+      if (!fstatSync(handle).isFile()) return null;
       const parsed = parseJsonSource(new TextDecoder("utf-8", {fatal: true}).decode(readFileSync(handle)));
-      return evidenceForJournal(parsed.value, turnKey, identity, goalRef, parsed.numbers, true)?.stopped === true;
+      return evidenceForJournal(parsed.value, turnKey, identity, goalRef, parsed.numbers, true);
     } finally {
       closeSync(handle);
     }
   } catch {
-    return false;
+    return null;
   }
 }
 

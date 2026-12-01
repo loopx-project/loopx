@@ -406,3 +406,32 @@ def test_strict_read_reports_a_mid_utf8_torn_record(tmp_path: Path) -> None:
         match="rollout event log line 2 must contain valid UTF-8",
     ):
         list(iter_rollout_events(log_path, strict=True))
+
+
+def test_append_once_isolates_legacy_and_goal_ref_rows(tmp_path: Path) -> None:
+    """Append-once deduplication keeps absent-key legacy rows separate from GoalRef rows."""
+    log_path = tmp_path / "rollout-event-log.jsonl"
+    identity = ("goal_id", "event_kind", "agent_id", "todo_id", "run_id")
+    base = dict(goal_id="goal-a", event_kind="refresh_state", agent_id="agent-a", todo_id="todo-1", run_id="turn-a")
+    ref_a = {"goal_id": "goal-a", "goal_instance_id": "ginst_11111111111111111111111111111111"}
+    ref_b = {"goal_id": "goal-a", "goal_instance_id": "ginst_22222222222222222222222222222222"}
+
+    append_rollout_event(log_path, build_rollout_event(**base, goal_ref=ref_a, recorded_at="2026-09-23T00:00:00Z"))
+    append_rollout_event(log_path, {**build_rollout_event(**base, recorded_at="2026-09-23T00:00:01Z"), "goal_ref": None})
+
+    legacy = build_rollout_event(**base, recorded_at="2026-09-23T00:00:02Z")
+    written, appended = append_rollout_event_once(log_path, legacy, identity_fields=identity)
+    assert appended is True and written == legacy and "goal_ref" not in written
+
+    replayed, appended_again = append_rollout_event_once(
+        log_path, build_rollout_event(**base, recorded_at="2026-09-23T00:00:03Z"), identity_fields=identity,
+    )
+    assert appended_again is False and replayed == legacy
+
+    instance_b = build_rollout_event(**base, goal_ref=ref_b, recorded_at="2026-09-23T00:00:04Z")
+    written_b, appended_b = append_rollout_event_once(log_path, instance_b, identity_fields=identity)
+    assert appended_b is True and written_b == instance_b
+    replayed_b, appended_b_again = append_rollout_event_once(
+        log_path, build_rollout_event(**base, goal_ref=ref_b, recorded_at="2026-09-23T00:00:05Z"), identity_fields=identity,
+    )
+    assert appended_b_again is False and replayed_b == instance_b

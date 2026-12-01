@@ -67,7 +67,7 @@ def build_turn_error_payload(
     planned: dict[str, Any], exc: Exception, *, turn_command: str,
     execution_started: bool = False,
     journal_readback: Mapping[str, Any] | None = None,
-    prior_recovery: Mapping[str, Any] | None = None,
+    prior_decision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Preserve the failed Turn's identity and effect readback at the CLI edge."""
 
@@ -75,7 +75,7 @@ def build_turn_error_payload(
     transaction = transaction if isinstance(transaction, Mapping) else {}
     turn_key = str(transaction.get("turn_key") or "")
     run_once = turn_command == "run-once"
-    if run_once and prior_recovery is None:
+    if run_once and prior_decision is None:
         route = planned.get("route")
         source = planned.get("work_contract")
         if (isinstance(route, Mapping) and route.get("would_invoke_host") is False
@@ -83,14 +83,21 @@ def build_turn_error_payload(
                 and isinstance(source, Mapping)):
             recovery = source.get("unsettled_host_turn_recovery")
             if isinstance(recovery, Mapping):
-                prior_recovery = recovery
+                prior_decision = source
                 execution_started = False
     resume: dict[str, object] = {}
-    if run_once and prior_recovery is not None:
+    prior_recovery = prior_decision.get("unsettled_host_turn_recovery") if prior_decision is not None else None
+    if run_once and isinstance(prior_recovery, Mapping):
         resume["unsettled_host_turn_recovery"] = dict(prior_recovery)
-        prior_instance = prior_recovery.get("prior_turn_instance_id")
+        prior_instance = prior_recovery.get("resume_turn_instance_id")
         if isinstance(prior_instance, str) and prior_instance:
             resume["resume_turn_instance_id"] = prior_instance
+        else:
+            contract = prior_decision.get("interaction_contract") if prior_decision is not None else None
+            cli = contract.get("cli_channel") if isinstance(contract, Mapping) else None
+            actions = cli.get("next_cli_actions") if isinstance(cli, Mapping) else None
+            if isinstance(actions, list) and actions and all(isinstance(action, str) for action in actions):
+                resume["next_cli_actions"] = actions
     elif run_once and turn_key:
         resume = {
             "resume_turn_key": turn_key,
@@ -244,6 +251,7 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
         if isinstance(payload.get("journal_observation"), dict) else {}
     )
     prior_instance = payload.get("resume_turn_instance_id")
+    next_actions = payload.get("next_cli_actions")
     return "\n".join(
         [
             "# LoopX Turn Run Once",
@@ -286,6 +294,8 @@ def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
             *([f"- error: {payload['error']}"] if payload.get("error") else []),
             *([f"- resume original Turn with `--resume-turn-instance-id {shlex.quote(prior_instance)}`"]
               if isinstance(prior_instance, str) and prior_instance else []),
+            *([f"- {action}" for action in next_actions if isinstance(action, str)]
+              if isinstance(next_actions, list) else []),
             *(
                 [
                     f"- reason: {payload['error_code']}",

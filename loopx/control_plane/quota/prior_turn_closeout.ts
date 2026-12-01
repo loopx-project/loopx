@@ -10,7 +10,7 @@
 import { settlementIdentity, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject } from "../runtime_decode.ts";
-import { hasStoppedDispatchJournal } from "../turn_driver/turn_journal_query.ts";
+import { readDispatchJournalEvidence } from "../turn_driver/turn_journal_query.ts";
 import {
   admitsAutonomousReplan,
   heartbeatReceiptBinding,
@@ -32,6 +32,8 @@ export interface PriorHostTurnCloseoutCandidate extends JsonObject {
   /** The Todo id or autonomous replan obligation id, per `binding_kind`. */
   binding_id: string;
   settlement_effect_id: string | null;
+  /** An exact dispatch journal was verified for this original Turn. */
+  resume_turn_instance_id?: string;
   /** The effective guard admitted an autonomous replan under this binding. */
   admitted_replan?: true;
   /** The effective guard admitted a replan under this Todo's settlement identity. */
@@ -186,13 +188,15 @@ function bundleFailed(readback: JsonObject, step: string): boolean {
 
 /**
  * The closeout receipts a candidate's settlement readback still lacks, or
- * null when the Turn's settlement validates, or undefined when a candidate
- * without a closeout marker has no verified writeback.
+ * null when the Turn's settlement validates, or undefined when there is no
+ * recoverable closeout debt. Check optional journal evidence at the same read
+ * boundary used to recognize a typed stop.
  */
-export function missingCloseoutReceipts(
+export function assessCloseoutReceipts(
   readback: JsonObject, check: CloseoutCandidateCheck,
   scope: { runtimeRoot: string; goalId: string; agentId: string },
-): string[] | null | undefined {
+  { confirmResumeJournal = false } = {},
+): { missingReceipts: string[]; resumeJournalConfirmed: boolean } | null | undefined {
   if (readback.found === true && !bundleFailed(readback, "settlement")) {
     return null;
   }
@@ -204,18 +208,23 @@ export function missingCloseoutReceipts(
   if (readback.found !== true || bundleFailed(readback, "spend")) {
     missingReceipts.push(SPEND_RECEIPT);
   }
-  if (check.dispatchJournal !== undefined && missingReceipts.length === 2 &&
+  const couldBeTypedStop = missingReceipts.length === 2 &&
       readback.writeback_run == null && readback.writeback_event == null &&
       readback.spend_run == null && readback.spend_event == null &&
-      readback.completion_event == null && readback.supersede_event == null) {
+      readback.completion_event == null && readback.supersede_event == null;
+  let resumeJournalConfirmed = false;
+  if (check.dispatchJournal !== undefined && (couldBeTypedStop || confirmResumeJournal)) {
     const identity = settlementIdentity({
       goal_id: scope.goalId, agent_id: scope.agentId, ...candidateReadbackBinding(check.candidate),
     });
-    if ((identity.binding_kind === "todo" || identity.binding_kind === "autonomous_replan") &&
-        hasStoppedDispatchJournal(scope.runtimeRoot, check.dispatchJournal.turnKey,
-          identity, check.dispatchJournal.goalRef)) return undefined;
+    if (identity.binding_kind === "todo" || identity.binding_kind === "autonomous_replan") {
+      const journal = readDispatchJournalEvidence(scope.runtimeRoot, check.dispatchJournal.turnKey,
+        identity, check.dispatchJournal.goalRef);
+      if (couldBeTypedStop && journal?.stopped) return undefined;
+      resumeJournalConfirmed = journal !== null && !journal.stopped;
+    }
   }
-  return missingReceipts;
+  return { missingReceipts, resumeJournalConfirmed };
 }
 
 /** Only an exact writeback can leave the original debit as the sole debt. */

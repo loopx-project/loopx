@@ -116,7 +116,7 @@ def execute_turn_run_once(
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
-    prior_launch_recovery: Mapping[str, Any] | None = None
+    prior_launch_decision: Mapping[str, Any] | None = None
     try:
         if args.execute and goal_admission is None:
             # Cached-result recovery still requires the current Goal lifetime.
@@ -760,7 +760,7 @@ def execute_turn_run_once(
         )
 
         def current_launch_decision(current_registry: Path) -> Mapping[str, Any]:
-            nonlocal prior_launch_recovery
+            nonlocal prior_launch_decision
             # Native and stdio transports recheck the original work at launch.
             # A global route checks its source even if the mirror is unchanged.
             launch = current_turn_host_launch_decision(
@@ -778,7 +778,7 @@ def execute_turn_run_once(
                 recovery = current.get("unsettled_host_turn_recovery")
                 if (current.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
                         and isinstance(recovery, Mapping)):
-                    prior_launch_recovery = recovery
+                    prior_launch_decision = current
             return launch
 
         def bind_heartbeat_settlement_receipt(*, host_dispatch_turn_key: str | None = None) -> None:
@@ -847,6 +847,20 @@ def execute_turn_run_once(
                 )
 
             else:
+                if (
+                    args.execute
+                    and getattr(args, "resume_turn_key", None)
+                    and not getattr(args, "dsh_runner", None)
+                ):
+                    from ..control_plane.turn_driver.journal_store import turn_journal_path
+                    from ..hosts.dsh.context_pages import reclaim_abandoned_context_pages
+
+                    # An interrupted Turn can have used pages even if recovery
+                    # has no paging flag and stops before calling the Host.
+                    journal = turn_journal_path(
+                        runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
+                    )
+                    reclaim_abandoned_context_pages(journal.parent / "decisions")
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
@@ -939,9 +953,14 @@ def execute_turn_run_once(
             )
 
         execution_started = bool(args.execute)
-        unmeasurable_operation_host = (
+        unmeasurable_host_input = (
             (args.host == "codex-cli" and bool(getattr(args, "codex_operation_tools", False)))
-            or (args.host == "dsh" and bool(getattr(args, "dsh_operation_module", None)))
+            # The private page path is assigned after start admission. Until
+            # then the prepared renderer cannot measure the delivered prompt.
+            or (args.host == "dsh" and (
+                bool(getattr(args, "dsh_operation_module", None))
+                or bool(getattr(args, "dsh_context_pages", False))
+            ))
         )
         result = run_loopx_turn_once(
             payload,
@@ -984,7 +1003,7 @@ def execute_turn_run_once(
             ) if raw_argv is not None and goal_admission is not None else None),
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=quiet_turn_option,
-            **({"host_input_renderer": None} if unmeasurable_operation_host else {}),
+            **({"host_input_renderer": None} if unmeasurable_host_input else {}),
         )
         if args.execute:
             if result.get("status") == "committed":
@@ -1011,11 +1030,11 @@ def execute_turn_run_once(
         return result
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
         if (isinstance(exc, FirstPartyHostRuntimeRejected) and exc.code == "goal_launch_not_allowed"
-                and prior_launch_recovery is not None):
+                and prior_launch_decision is not None):
             # The launch check runs before cadence reservation, journal
             # publication, and submission. The prior Turn carries the debt.
             return build_turn_error_payload(
-                payload, exc, turn_command="run-once", prior_recovery=prior_launch_recovery,
+                payload, exc, turn_command="run-once", prior_decision=prior_launch_decision,
             )
         from ..usage_ping import capture_failure
 
