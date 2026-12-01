@@ -274,7 +274,10 @@ def test_merge_gate_runs_on_all_prs_and_checks_every_core_aggregate() -> None:
             ) in job
             assert "if: always() && needs.changes.outputs.core_tests == 'true'" in job
         elif name == "test-shard":
-            assert "needs: [changes, chat-bundle]" in job
+            # One addition over the original admission: the shared duration
+            # snapshot, so all six shards split from one input. changes and
+            # chat-bundle still gate the job exactly as before.
+            assert "needs: [changes, chat-bundle, test-durations-snapshot]" in job
             assert f"needs.changes.outputs.{output} == 'true'" in job
         else:
             assert "needs: [changes, chat-bundle]" in job
@@ -632,15 +635,48 @@ def test_python_shards_use_three_workers_and_preserve_deadline_diagnostics() -> 
     assert diag_upload["with"]["if-no-files-found"] == "warn"
 
 
+def test_every_shard_must_fetch_the_shared_snapshot() -> None:
+    # A shard that silently falls back to equal weights while the other five
+    # split by measured cost produces overlapping partitions: duplicated and
+    # dropped cases with all six shards exiting 0. The fetch must therefore be
+    # a hard requirement, and the producer must always publish an artifact.
+    shard_job = yaml.safe_load(WORKFLOW)["jobs"]["test-shard"]
+    snapshot_step = next(
+        step for step in shard_job["steps"]
+        if step.get("with", {}).get("name") == "python-durations-baseline"
+    )
+    assert snapshot_step.get("continue-on-error") is not True
+    snapshot_job = yaml.safe_load(WORKFLOW)["jobs"]["test-durations-snapshot"]
+    publish = next(
+        step for step in snapshot_job["steps"]
+        if step.get("with", {}).get("name") == "python-durations-baseline"
+    )
+    assert publish["with"]["if-no-files-found"] == "error"
+    pin = next(
+        step for step in snapshot_job["steps"]
+        if step.get("name") == "Pin an empty baseline when no history exists"
+    )
+    # The heredoc/printf text in YAML keeps a literal backslash-n.
+    assert "printf '{}\\n' > .test_durations" in pin["run"]
+
+
 def test_backend_and_mixed_prs_require_the_browser_qualified_artifact() -> None:
     producer = WORKFLOW.split("  chat-bundle:\n", 1)[1].split("  chat-bundle-browser:\n", 1)[0]
     assert "needs.changes.outputs.core_tests == 'true'" in producer
     aggregate = WORKFLOW.split("  checks:\n", 1)[1].split("    steps:", 1)[0]
     assert "chat-bundle-browser" in aggregate
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
     for name in ("chat-bundle-browser", "kernel-contracts", "typescript-core", "dashboard-browser", "test-shard", "stage2c-suite", "windows-powershell", "presentation"):
         job = WORKFLOW.split(f"  {name}:\n", 1)[1].split("      - uses: actions/setup-", 1)[0]
-        assert "needs: [changes, chat-bundle]" in job
         assert "name: chat-bundle-${{ github.sha }}" in job
+        # The original admission still holds; test-shard additionally waits for
+        # the shared duration snapshot. Checked as a set so the assertion states
+        # which dependency was added rather than matching one exact string.
+        needs = jobs[name]["needs"]
+        assert {"changes", "chat-bundle"} <= set(needs), f"{name} lost original admission: {needs}"
+        extra = set(needs) - {"changes", "chat-bundle"}
+        expected = {"test-durations-snapshot"} if name == "test-shard" else set()
+        assert extra == expected, f"{name} gained unexpected needs: {extra}"
 
 
 def test_typescript_shards_select_every_test_file_exactly_once() -> None:

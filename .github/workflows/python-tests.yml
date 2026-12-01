@@ -719,9 +719,13 @@ jobs:
         # weights produce different partitions: some cases run twice, others
         # never run, while every shard still exits 0.
         uses: actions/download-artifact@v7
-        # A missing snapshot must degrade every shard to the same equal-weight
-        # split, not stop the shards that failed to fetch it.
-        continue-on-error: true
+        # Never fall back per shard. The producer always publishes an artifact
+        # (`{}` when there is no history), so a shard that cannot fetch it has
+        # lost the shared input the other five used. Continuing would split that
+        # shard by equal weights while the rest split by measured cost, and the
+        # resulting partitions overlap: some cases run twice, others never run,
+        # with all six shards still exiting 0. Fail this shard instead, so the
+        # incomplete qualification is visible rather than silently partial.
         with:
           name: python-durations-baseline
           path: .

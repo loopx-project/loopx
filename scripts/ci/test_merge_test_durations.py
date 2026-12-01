@@ -52,7 +52,19 @@ class MergeDurationsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_durations(wrong)
 
-    def test_discovery_finds_each_shard_subset_under_an_artifact_tree(self):
+    def test_discovery_finds_the_name_the_workflow_actually_uploads(self):
+        # The workflow uploads `.test_durations.shard`. Discovery used to match
+        # only `.test_durations`, so the real artifacts were skipped and the
+        # merge reported a clean skip while the feedback silently stopped.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            _write(root / "python-durations-shard-1" / ".test_durations.shard", {"x.py::t": 1})
+            _write(root / "python-durations-shard-2" / ".test_durations.shard", {"y.py::t": 2})
+            found = discover_durations(root)
+            self.assertEqual(len(found), 2)
+            self.assertTrue(all(p.name == ".test_durations.shard" for p in found))
+
+    def test_discovery_still_reads_a_tree_from_the_older_workflow(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             _write(root / "python-durations-1" / ".test_durations", {"x.py::t": 1})
@@ -61,6 +73,29 @@ class MergeDurationsTests(unittest.TestCase):
             found = discover_durations(root)
             self.assertEqual(len(found), 2)
             self.assertTrue(all(p.name == ".test_durations" for p in found))
+
+    def test_a_real_shard_artifact_replaces_a_stale_previous_weight(self):
+        # End-to-end through the exact filenames the workflow uses: six shard
+        # directories holding `.test_durations.shard`, plus the baseline as a
+        # separate `--previous` input. This is the regression the review found.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            inputs = root / "durations"
+            for shard in range(1, 7):
+                _write(inputs / f"python-durations-shard-{shard}" / ".test_durations.shard",
+                       {f"case_{shard}.py::t": 0.01})
+            previous = root / "baseline" / ".test_durations"
+            write_durations(previous, {f"case_{n}.py::t": 100.0 + n for n in range(1, 7)})
+            out = root / "merged" / ".test_durations"
+            self.assertEqual(main([
+                "--inputs-dir", str(inputs),
+                "--previous", str(previous),
+                "--output", str(out),
+            ]), 0)
+            merged = load_durations(out)
+            self.assertEqual(len(merged), 6)
+            for shard in range(1, 7):
+                self.assertAlmostEqual(merged[f"case_{shard}.py::t"], 0.01)
 
     def test_missing_directory_yields_no_inputs(self):
         with tempfile.TemporaryDirectory() as raw:
