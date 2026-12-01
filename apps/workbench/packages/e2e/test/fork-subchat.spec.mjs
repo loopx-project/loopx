@@ -646,3 +646,94 @@ test('inline handoff composer discards delayed model refresh from the previous a
     await page.unroute(routePattern);
   }
 });
+
+test('inline handoff composer accepts the initial catalog load when a newer refresh for the same agent fails', async () => {
+  const root = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '同Agent刷新失败主线' }) })).json();
+  await api(daemon, `/api/threads/${root.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '验证同 Agent 刷新失败后保留首读' }) });
+  await waitTurnDone(root.id, 1);
+
+  // Use a fresh browser context so localStorage does not carry a cached agy catalog from earlier tests.
+  const freshCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const freshPage = await freshCtx.newPage();
+
+  let armed = false;
+  let releaseAgyInit = null;
+  let agyInitCaptured = null;
+  let agyRefreshFailed = null;
+  const initCaptured = new Promise((resolve) => { agyInitCaptured = resolve; });
+  const initGate = new Promise((resolve) => { releaseAgyInit = resolve; });
+  const refreshFailed = new Promise((resolve) => { agyRefreshFailed = resolve; });
+  let failNextRefresh = true;
+  let initHeld = false;
+  let initSettled = Promise.resolve();
+
+  const routePattern = '**/api/agents/agy/models*';
+  await freshPage.route(routePattern, async (route) => {
+    const url = new URL(route.request().url());
+    if (!armed) {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+      return;
+    }
+    if (url.searchParams.get('refresh') === '1' && failNextRefresh) {
+      failNextRefresh = false;
+      agyRefreshFailed?.();
+      await route.abort('failed');
+      return;
+    }
+    if (!url.searchParams.has('refresh') && !initHeld) {
+      initHeld = true;
+      let done = null;
+      initSettled = new Promise((resolve) => { done = resolve; });
+      try {
+        const response = await route.fetch();
+        const body = await response.body();
+        agyInitCaptured?.();
+        await initGate;
+        await route.fulfill({ response, body }).catch(() => undefined);
+      } finally {
+        done?.();
+      }
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    await openUi(freshPage, daemon);
+    await freshPage.locator('.sidebar-inner').getByText('同Agent刷新失败主线').first().click();
+    await freshPage.getByText('hi there 验证同 Agent 刷新失败后保留首读').waitFor({ timeout: 10_000 });
+
+    await freshPage.locator('.topbar-more').click();
+    await freshPage.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+    const box = freshPage.locator('.handoff-composer');
+    await box.waitFor();
+
+    armed = true;
+    await box.locator('.composer-context .agent-btn').click();
+    await freshPage.locator('.pop-panel .pop-item', { hasText: /Antigravity|agy/i }).first().click();
+    await initCaptured;
+
+    // Open the model picker while initial load is still pending, causing refresh=1 to fail.
+    await box.locator('.model-control-trigger').click();
+    await refreshFailed;
+    await freshPage.keyboard.press('Escape');
+    await freshPage.waitForTimeout(150);
+    assert.doesNotMatch((await box.locator('.model-control-trigger').innerText()).trim(), /Fast/);
+
+    // Release the earlier HTTP 200 initial load; Fast must appear instead of staying on default model.
+    releaseAgyInit?.();
+    await initSettled;
+    await box.locator('.model-control-trigger', { hasText: /Fast/ }).waitFor({ timeout: 10_000 });
+
+    const triggerText = (await box.locator('.model-control-trigger').innerText()).trim();
+    assert.match(triggerText, /Fast/, `expected initial agy catalog Fast to commit after failed refresh, got "${triggerText}"`);
+
+    await box.getByRole('button', { name: '取消' }).click();
+    await box.waitFor({ state: 'detached', timeout: 5_000 });
+  } finally {
+    releaseAgyInit?.();
+    await initSettled;
+    await freshPage.unroute(routePattern).catch(() => undefined);
+    await freshCtx.close();
+  }
+});

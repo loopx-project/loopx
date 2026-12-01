@@ -123,3 +123,41 @@ test('createModelCatalogLoader ignores responses after dispose and supports Stri
   assert.equal(await afterRemount, true);
   assert.deepEqual(committed, [['fresh-after-remount']]);
 });
+
+test('createModelCatalogLoader still commits an earlier initial load when a newer refresh for the same agent fails', async () => {
+  const pending = new Map<string, Deferred<ModelOption[]>>();
+  const committed: Array<{ agent: string; ids: string[] }> = [];
+
+  const loader = createModelCatalogLoader({
+    initialAgent: 'agy',
+    fetchModels: (agent, refresh) => {
+      const d = deferred<ModelOption[]>();
+      pending.set(`${agent}:${refresh ? 'refresh' : 'init'}:${pending.size}`, d);
+      return d.promise;
+    },
+    onCommit: (agent, list) => {
+      committed.push({ agent, ids: list.map((m) => m.id) });
+    },
+  });
+
+  // 1. Initial load for agy is still in flight; user opens the picker and refresh fails.
+  const agyInit = loader.load('agy', false);
+  const agyFailedRefresh = loader.load('agy', true);
+  pending.get('agy:refresh:1')!.reject(new Error('network error'));
+  assert.equal(await agyFailedRefresh, false);
+
+  // 2. The earlier HTTP 200 initial load resolves and must still commit Fast.
+  pending.get('agy:init:0')!.resolve([opt('fast', 'Fast')]);
+  assert.equal(await agyInit, true);
+  assert.deepEqual(committed, [{ agent: 'agy', ids: ['fast'] }]);
+
+  // 3. Even if the next agent's refresh fails, an older agent's delayed response is still rejected.
+  const delayedAgy = loader.load('agy', true);
+  loader.setActiveAgent('pi');
+  const piFailed = loader.load('pi', true);
+  pending.get('pi:refresh:3')!.reject(new Error('network error'));
+  assert.equal(await piFailed, false);
+  pending.get('agy:refresh:2')!.resolve([opt('fast-stale', 'Fast')]);
+  assert.equal(await delayedAgy, false);
+  assert.deepEqual(committed, [{ agent: 'agy', ids: ['fast'] }]);
+});

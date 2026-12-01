@@ -1,8 +1,14 @@
 import type { ModelOption } from './api';
 
 /**
- * Guards async model-catalog loads against stale or out-of-order responses when switching
- * agents, triggering on-open refreshes, changing targets, or unmounting.
+ * Guards async model-catalog loads against stale or out-of-order responses across agent
+ * switches, target changes, on-open refreshes, and unmount/remount lifecycles.
+ *
+ * - `generation` increments on every scope change (mount, dispose, agent/target switch);
+ *   responses from an earlier generation are always discarded.
+ * - `committedSeq` advances only when a request in the current generation succeeds, so a
+ *   failed newer refresh never suppresses an earlier in-flight initial load for the same
+ *   agent, while a slower older response still cannot overwrite a newer successful result.
  */
 export interface ModelCatalogLoader {
   mount(): void;
@@ -18,23 +24,30 @@ export function createModelCatalogLoader(opts: {
 }): ModelCatalogLoader {
   let mounted = true;
   let activeAgent = opts.initialAgent;
-  let seq = 0;
+  let generation = 0;
+  let nextReqSeq = 0;
+  let committedSeq = 0;
 
   return {
     mount() {
       mounted = true;
-      seq += 1;
+      generation += 1;
+      committedSeq = 0;
     },
     setActiveAgent(agent: string) {
       activeAgent = agent;
-      seq += 1;
+      generation += 1;
+      committedSeq = 0;
     },
     async load(targetAgent: string, refresh = false) {
       if (!mounted || !targetAgent || targetAgent !== activeAgent) return false;
-      const reqSeq = ++seq;
+      const reqGeneration = generation;
+      const reqSeq = ++nextReqSeq;
       try {
         const list = await opts.fetchModels(targetAgent, refresh);
-        if (!mounted || activeAgent !== targetAgent || seq !== reqSeq) return false;
+        if (!mounted || generation !== reqGeneration || activeAgent !== targetAgent) return false;
+        if (reqSeq <= committedSeq) return false;
+        committedSeq = reqSeq;
         opts.onCommit(targetAgent, list);
         return true;
       } catch {
@@ -43,7 +56,8 @@ export function createModelCatalogLoader(opts: {
     },
     dispose() {
       mounted = false;
-      seq += 1;
+      generation += 1;
+      committedSeq = 0;
     },
   };
 }

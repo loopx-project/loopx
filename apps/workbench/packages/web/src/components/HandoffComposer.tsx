@@ -150,7 +150,7 @@ export function HandoffComposer({
     if (!agent || !hasModelCatalog) return;
     void loader.load(agent, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, agent, hasModelCatalog]);
+  }, [api, agent, hasModelCatalog, thread.id, mode]);
 
   // Allow Escape anywhere (when no popover/menu/dialog/lightbox is open) to leave handoff mode cleanly.
   useEffect(() => {
