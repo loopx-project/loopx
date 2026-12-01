@@ -278,12 +278,12 @@ def test_windows_interpreter_line_runs_a_real_executable(
 
 
 @pytest.mark.parametrize("manager", ["pip", "pipx"])
-def test_standalone_core_upgrade_keeps_its_composition(manager):
+def test_standalone_core_renders_only_its_package_upgrade(manager):
     command = python_distribution_upgrade_command(
         owner=PythonInstallOwner(manager), python_executable=sys.executable,
         doctor_command="loopx doctor", distribution_name="loopx-core",
     )
-    assert command is not None and "loopx-core" in command.splitlines()[0]
-    assert "workflow-skills" not in command
-    assert "slash-commands" not in command
-    assert command.splitlines()[-1] == "loopx doctor"
+    assert command is not None
+    upgrade, doctor_command = command.splitlines()
+    assert upgrade.endswith("install --upgrade loopx-core" if manager == "pip" else "pipx upgrade loopx-core")
+    assert doctor_command == "loopx doctor"
