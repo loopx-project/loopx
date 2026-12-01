@@ -836,7 +836,7 @@ def execute_turn_run_once(
                 def resolve_dsh_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
                     return codex_cli_session_binding(
                         runtime_root, goal_admission=goal_admission, host="dsh",
-                        require_session_profile=not dsh_operation,
+                        ordinary_dsh=not dsh_operation,
                         **({"work_contract": payload["work_contract"]} if "work_contract" in payload
                            else {"turn_envelope": envelope}),
                     )

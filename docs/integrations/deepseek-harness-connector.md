@@ -177,12 +177,15 @@ profile match. The profile binds the provider, endpoint, model, effort, output
 limit, physical workspace, Harness home, SDK/runtime versions and explicit
 Cordis patch. The binding stores a digest and the opaque session ID. A changed
 profile or unavailable native history refuses input. `fresh` opens a separate
-Turn-scoped session. The published optional dependency still selects `0.1.5rc1`.
+Turn-scoped session. Ordinary and operation-tool sessions keep separate
+bindings in the same Goal's Host Session store. The published optional
+dependency still selects `0.1.5rc1`.
 
 内置宿主使用同版 `0.2.2rc2` SDK 和打包 runtime 时，普通 `resume` Turn 将已确认的原生会话
 登记到现有 Host Session 记录。后续进程按原 Goal、Agent、Todo 和启动配置恢复会话。记录保存
 会话 ID 和配置摘要。配置变化或原生历史不可用时拒绝提交输入。`fresh` 使用独立的 Turn 会话。
-当前可选安装仍固定 `0.1.5rc1`。
+同一 Goal 的普通会话和 operation-tool 会话在 Host Session 存储中分别绑定。当前可选安装仍固定
+`0.1.5rc1`。
 
 ## Host Selection And Managed Executor Readback
 

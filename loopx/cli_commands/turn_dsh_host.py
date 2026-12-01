@@ -82,7 +82,7 @@ def _prepare_dsh_session(
     if action == "resume":
         original = select_codex_cli_session(
             runtime_root, lineage=lineage, host="dsh", goal_admission=goal_admission,
-            require_session_profile=True,
+            ordinary_dsh=True,
         )
         if original is None:
             if profile_digest is None:
@@ -93,7 +93,7 @@ def _prepare_dsh_session(
             raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
         return DshSession(resume_existing=True)
 
-    binding_path = _session_path(runtime_root, lineage)
+    binding_path = _session_path(runtime_root, lineage, ordinary_dsh=True)
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
@@ -102,7 +102,7 @@ def _prepare_dsh_session(
             _store_codex_cli_session(
                 runtime_root, lineage=lineage, host="dsh", session_id=native_id,
                 goal_ref=request.get("goal_ref"), session_profile_digest=profile_digest,
-                require_absent=True,
+                ordinary_dsh=True, require_absent=True,
             )
 
         if goal_admission is None:

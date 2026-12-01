@@ -154,7 +154,8 @@ conservative `wait`; an invalid runner/result shape is a typed
 
 The built-in host records and restores a session created with the bundled
 `0.2.2rc2` SDK and runtime through the existing Host Session store. It checks
-the original identity and profile before sending input. See the
+the original identity and profile before sending input. The ordinary and
+operation-tool bindings occupy separate records for the same Todo. See the
 [connector guide](../../../docs/integrations/deepseek-harness-connector.md#run-one-governed-turn-in-process---host-dsh)
 for the supported route and failure behavior.
 

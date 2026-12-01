@@ -448,7 +448,7 @@ def _handle_turn_command_scoped(
                     runtime_root, work_contract=decision,
                     goal_admission=strict_goal_admission,
                     session_scope=session_scope, host=args.host,
-                    require_session_profile=builtin_dsh_session,
+                    ordinary_dsh=builtin_dsh_session,
                 )
             payload = build_loopx_turn_plan(
                 decision,
