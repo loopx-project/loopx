@@ -145,8 +145,9 @@ def handle_history_command(
     resolved_runtime_root: Path | None = None
     if args.history_action == "inspect-index-duplicates":
         try:
+            loaded_registry = load_registry(registry_path)
             resolved_runtime_root = resolve_runtime_root(
-                load_registry(registry_path),
+                loaded_registry,
                 runtime_root_arg,
                 registry_path=registry_path,
             )
@@ -155,6 +156,7 @@ def handle_history_command(
                 runtime_root_override=str(resolved_runtime_root),
                 goal_id=args.goal_id,
                 limit=args.limit,
+                registry=loaded_registry,
             )
         except Exception as exc:
             payload = {
@@ -173,8 +175,9 @@ def handle_history_command(
 
     if args.history_action == "repair-index-duplicates":
         try:
+            loaded_registry = load_registry(registry_path)
             resolved_runtime_root = resolve_runtime_root(
-                load_registry(registry_path),
+                loaded_registry,
                 runtime_root_arg,
                 registry_path=registry_path,
             )
@@ -184,6 +187,7 @@ def handle_history_command(
                 goal_id=args.goal_id,
                 limit=args.limit,
                 execute=bool(args.execute),
+                registry=loaded_registry,
             )
         except Exception as exc:
             payload = {
@@ -207,8 +211,9 @@ def handle_history_command(
                 raise ValueError(
                     "history rebuild-index-collisions accepts either --dry-run or --execute, not both"
                 )
+            loaded_registry = load_registry(registry_path)
             resolved_runtime_root = resolve_runtime_root(
-                load_registry(registry_path),
+                loaded_registry,
                 runtime_root_arg,
                 registry_path=registry_path,
             )
@@ -231,6 +236,7 @@ def handle_history_command(
                 limit=args.limit,
                 reviewed_plan=reviewed_plan,
                 execute=bool(args.execute),
+                registry=loaded_registry,
             )
         except Exception as exc:
             payload = {
