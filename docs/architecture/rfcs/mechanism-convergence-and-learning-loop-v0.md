@@ -339,6 +339,22 @@ experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
 [Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
 
+**Request usage in the saved sessions.** The request records reconciled with
+the native cumulative counters in all 24 sessions from the three comparisons
+below. The counts deduplicate model responses. The saved sessions contained
+no compaction requests, so the ordinary and all-request counter bases coincide.
+
+| Registered comparison | Sessions checked | Current-method requests | Planning requests |
+| --- | ---: | ---: | ---: |
+| Six from-start pairs | 12/12 | 50 | 54 |
+| Two held-out pairs | 4/4 | 17 | 21 |
+| Four selective-planning pairs | 8/8 | 27 | 30 |
+
+The counts retain the from-start Turn that did not commit and both arms that
+failed the held-out task. Planning used more recorded requests in each
+comparison. Billing and study effort remain open.
+[Request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
+
 **Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
 the same synthetic task and accepted incumbent on isolated SQLite. Each Host
 had a 180-second cap. The fixture varied only the remaining evaluator credits.
