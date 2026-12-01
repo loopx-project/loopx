@@ -655,6 +655,81 @@ def test_a_shard_records_the_snapshot_identity_it_split_from() -> None:
     ) < names.index("Run test shard")
 
 
+def test_the_snapshot_job_does_not_run_without_python_selection() -> None:
+    """The producer exists only to feed the shard matrix.
+
+    Starting it on a docs-only or frontend-only change checks out the tree and
+    restores a cache to publish an artifact nothing downloads. Sharing the
+    shards' admission keeps the two from disagreeing: a snapshot that runs
+    while the matrix is skipped is wasted work, and a matrix that runs while
+    the producer is skipped would fail at the download step.
+    """
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    producer = jobs["test-durations-snapshot"]
+    shard = jobs["test-shard"]
+    assert "needs.changes.outputs.python_tests == 'true'" in producer["if"]
+    assert "needs.changes.result == 'success'" in producer["if"]
+    assert producer["needs"] == ["changes"]
+    assert "needs.changes.outputs.python_tests == 'true'" in shard["if"]
+    # The shard still waits on the producer, so a skipped producer cannot leave
+    # a shard downloading a nonexistent artifact.
+    assert "test-durations-snapshot" in shard["needs"]
+
+
+def test_the_snapshot_outlives_the_shard_rerun_window() -> None:
+    """A retried shard reuses the successful producer job, not a fresh one.
+
+    Re-running a failed shard keeps the upstream snapshot job from the original
+    attempt, so the shard downloads the artifact that was published hours
+    earlier. With a one-day retention a retry the next day failed at the
+    download step, and the only recovery left was a whole new run. The artifact
+    has to live at least as long as the shard measurement artifacts it feeds.
+    """
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    publish = next(
+        step for step in jobs["test-durations-snapshot"]["steps"]
+        if step.get("with", {}).get("name") == "python-durations-baseline"
+    )
+    shard_measurement = next(
+        step for step in jobs["test-shard"]["steps"]
+        if step.get("with", {}).get("name", "").startswith("python-durations-shard-")
+    )
+    retention = int(publish["with"]["retention-days"])
+    assert retention >= int(shard_measurement["with"]["retention-days"]), (
+        "the shared snapshot expires before the measurements it feeds"
+    )
+    assert retention >= 7, f"snapshot retention too short for a rerun: {retention}d"
+
+
+def test_a_rerun_can_save_its_own_measurement() -> None:
+    """A saved cache key is immutable, so the key has to distinguish attempts.
+
+    `run_id` is stable across re-run attempts. A key built from it alone is
+    always already taken on the second attempt, and `actions/cache/save` refuses
+    to overwrite — the rerun reports success while its fresh measurement is
+    discarded, so the next run still splits on the failed attempt's weights.
+    """
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    save = next(
+        step for step in jobs["test-durations-merge"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/cache/save")
+    )
+    key = save["with"]["key"]
+    assert "github.run_id" in key
+    assert "github.run_attempt" in key, f"cache key cannot distinguish attempts: {key}"
+    restore = next(
+        step for step in jobs["test-durations-snapshot"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/cache/restore")
+    )
+    # The save key must stay reachable through the restore prefix, or the
+    # written measurement is never read back.
+    assert "github.run_id" not in restore["with"]["key"]
+    assert any(
+        prefix in key
+        for prefix in restore["with"]["restore-keys"].split()
+    ), f"save key {key} is not restorable by {restore['with']['restore-keys']!r}"
+
+
 def test_backend_and_mixed_prs_require_the_browser_qualified_artifact() -> None:
     producer = WORKFLOW.split("  chat-bundle:\n", 1)[1].split("  chat-bundle-browser:\n", 1)[0]
     assert "needs.changes.outputs.core_tests == 'true'" in producer
