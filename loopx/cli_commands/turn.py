@@ -25,6 +25,7 @@ from ..control_plane.turn_driver import (
 )
 from .turn_inspection import handle_turn_journal_inspection
 from .turn_registration import register_turn_commands as register_turn_commands
+from .turn_registration import turn_cli_execution_mode
 from .turn_rendering import (
     build_turn_error_payload,
     project_turn_plan_inspection,
@@ -111,6 +112,7 @@ def _handle_turn_command_scoped(
         if preparation_state_written is not False and effects.get("state_written") is not True:
             effects["state_written"] = preparation_state_written
     try:
+        args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
             args.host != "codex-app-server" or native_host_runner is None or native_session_binding_resolver is None
         ):

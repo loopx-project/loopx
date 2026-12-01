@@ -2523,6 +2523,54 @@ def test_turn_cli_consumes_live_state_without_writes(
     assert before == after
 
 
+@pytest.mark.parametrize(
+    ("configured_host", "selected_host", "execution_mode"),
+    [
+        ("dsh", "claude-code", "interactive-visible"),
+        ("dsh", "codex-cli", "interactive-visible"),
+        ("codex-cli", "dsh", "isolated-headless"),
+        ("codex-cli", "generic-cli", "isolated-headless"),
+    ],
+)
+def test_turn_plan_defaults_follow_selected_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    configured_host: str, selected_host: str, execution_mode: str,
+) -> None:
+    monkeypatch.setenv("LOOPX_TURN_HOST", configured_host)
+    _, runtime, registry = _write_live_fixture(tmp_path)
+    code = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", selected_host, "--include-transaction-detail",
+    ])
+    plan = json.loads(capsys.readouterr().out)
+    assert code == 0, plan
+    assert plan["host"]["kind"] == selected_host
+    assert plan["host"]["execution_mode"] == execution_mode
+    assert not any(plan["effects"].values())
+
+
+@pytest.mark.parametrize("command", ["plan", "run-once"])
+def test_turn_cli_guides_unsupported_headless_claude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    monkeypatch.setenv("LOOPX_TURN_HOST", "claude-code")
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    tail = (["--host", "claude-code", "--include-transaction-detail"] if command == "plan"
+            else ["--project", str(project)])
+    code = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", command, "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--execution-mode", "isolated-headless", *tail,
+    ])
+    refused = json.loads(capsys.readouterr().out)
+    assert code == 1 and refused["ok"] is False
+    assert "--host generic-cli" in refused["error"]
+    assert "--host-adapter-command-json" in refused["error"]
+    assert not any(refused["effects"].values())
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("transaction_detail", [False, True])
 def test_turn_cli_inspection_cannot_become_execution(

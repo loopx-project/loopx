@@ -192,6 +192,10 @@ The default short Markdown view and recorded v0 rendering remain unchanged.
 Both detail formats include `host.supported_capabilities` when the selected
 Turn host has a registered descriptor. Read current launchability from
 `managed_executor` and the planned session action from `session`.
+Without an explicit `--execution-mode`, the selected host sets the plan's
+mode. DSH and `generic-cli` default to `isolated-headless`. Codex CLI and
+Claude Code default to `interactive-visible`. For headless Claude execution,
+select `generic-cli` and supply a typed adapter to `turn run-once`.
 
 使用 `loopx turn plan --include-transaction-detail --format markdown` 检查是否应运行、
 有效动作、原因及已选工作的摘要。**Full plan** JSON 块保留同一显式 JSON 详情视图中的
@@ -199,6 +203,10 @@ Turn host has a registered descriptor. Read current launchability from
 均不授予执行权限。默认简短 Markdown 视图与历史 v0 呈现保持原样。
 所选 Turn 宿主有已注册描述符时，两种详情均包含 `host.supported_capabilities`。
 当前能否启动见 `managed_executor`，本轮会话动作见 `session`。
+省略 `--execution-mode` 时，计划按所选宿主决定默认模式。DSH 和 `generic-cli`
+默认使用 `isolated-headless`。Codex CLI 和 Claude Code 默认使用
+`interactive-visible`。如需无头执行 Claude，选择 `generic-cli`，并向
+`turn run-once` 提供符合契约的适配器。
 
 The example uses the repository's TraeX adapter and an integration-supplied
 validator. The two programs separate the executor's completion claim from
