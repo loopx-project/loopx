@@ -606,12 +606,21 @@ class TimingObserver:
                 pass
 
     def _write_durations(self) -> None:
-        """Write this run's measurements only, keyed by node id.
+        """Write this run's finished measurements only, keyed by node id.
 
         `--store-durations` merges the map it read back into the map it writes,
         so an old estimate for a case this shard never ran survives forever and
         can never be corrected downward. Recording the measurements here keeps
         the fresh set separable from the estimate it was split from.
+
+        Only finished cases become weights. A cooperative deadline stops the
+        session while cases are mid-flight, and those cases have delivered
+        whatever phase reports they reached — often just a sub-second `setup`.
+        The merge replaces an observed entry outright, so publishing such a
+        partial would overwrite the real cost of a slow case with its setup
+        time, and the next split would under-weight it again on every retry.
+        The partial observations stay in the diagnostics as evidence; they are
+        simply not a measurement of the case's cost.
         """
         if not self.durations_out_path:
             return
@@ -619,7 +628,9 @@ class TimingObserver:
             measured = {
                 entry["nodeid"]: round(entry["measured_seconds"], 6)
                 for entry in self.cases.values()
-                if entry.get("nodeid") and entry.get("measured_seconds", 0.0) > 0
+                if entry.get("finished")
+                and entry.get("nodeid")
+                and entry.get("measured_seconds", 0.0) > 0
             }
         try:
             content = json.dumps(dict(sorted(measured.items())), ensure_ascii=True, indent=0) + "\n"
