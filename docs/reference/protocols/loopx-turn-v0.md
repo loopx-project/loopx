@@ -226,6 +226,13 @@ Turn request/result objects and that CLI's prompt, session, and output model.
 Raw transcript text, process exit zero, and the host's own completion claim are
 never sufficient validation.
 
+For Claude Code, use the native `/loop` path for an attached session. For
+headless `turn run-once`, select `generic-cli` and supply a Claude adapter that
+implements the typed stdin/stdout contract above.
+
+Claude Code 的附着会话通过原生 `/loop` 运行。用 `turn run-once` 无头执行时，
+选择 `generic-cli`，并提供实现上述标准输入输出契约的 Claude 适配器。
+
 The TraeX reference adapter (`traex exec`) renders the checked complete
 request and accepts the shared typed result fields. LoopX owns Goal and Todo
 authority, independent validation, writeback and quota. For another generic
@@ -237,6 +244,22 @@ A recorded v0 Turn keeps its original wire version. If recovery still needs
 the adapter, use a v0-compatible adapter and omit the declaration or pass
 `loopx_turn_host_request_v0`. Recovery with a saved typed result continues
 without launching an adapter.
+
+New generic v1 Turns on POSIX bind the original capture's byte digest in
+`detail_ref.captured_decision.sha256`. The shared model renderer exposes
+`detail_ref.context_read` for details needed during the Turn. Add `--select`
+with a JSON Pointer for a specific field. Follow `next_command` through the
+remaining pages if needed. The existing reader checks the digest on every
+read. If the capture is missing or its digest differs, restore the original
+before dependent work. The v1 adapter still receives its complete inline `work_contract`, and
+`detail_ref.full_decision` still returns the original JSON for existing readers.
+
+POSIX 上新建的 generic v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
+绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
+细节。用 `--select` 和 JSON Pointer 读取具体字段，必要时沿 `next_command` 读取
+余页。已有读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
+v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
+`detail_ref.full_decision` 读取原始 JSON。
 
 A DeepSeek Harness adapter lives in the `loopx.hosts.dsh` subpackage
 (run with `python -m loopx.hosts.dsh`; the legacy

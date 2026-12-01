@@ -1073,9 +1073,10 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
 
     traex = tmp_path / "traex-fixture"
     traex_calls = tmp_path / "traex-calls.txt"
+    detail_path = tmp_path / "traex-detail.json"
     traex.write_text(
         f"#!{sys.executable}\n"
-        "import json,sys\nfrom pathlib import Path\nfrom jsonschema import validate\n"
+        "import hashlib,json,shlex,subprocess,sys\nfrom pathlib import Path\nfrom jsonschema import validate\n"
         f"open({str(traex_calls)!r}, 'a').write('invoked\\n')\n"
         "args = sys.argv[1:]\n"
         "prompt = args[-1]\n"
@@ -1091,6 +1092,17 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
         "assert ref['source_hash_ref'] == '$.source_decision_hash'\n"
         "assert source['source_decision_hash'] == json.loads(original)['contract_binding']['content_hash']\n"
         "assert json.loads(original)['interaction_contract']['agent_channel'] == contract['interaction_contract']['agent_channel']\n"
+        "assert ref['sha256'] == hashlib.sha256(original).hexdigest()\n"
+        "assert 'run detail_ref.context_read' in prompt\n"
+        "reader = source['detail_ref']['context_read']\n"
+        "page = subprocess.run([*shlex.split(reader), '--select', '/selected_todo/todo_id'], "
+        "check=True, capture_output=True, timeout=10).stdout\n"
+        "assert len(page) <= 12000\n"
+        "selected = json.loads(page)\n"
+        "assert selected['eof'] and selected['sha256'] == ref['sha256']\n"
+        f"assert json.loads(selected['content'])['selections'] == "
+        f"[{{'pointer':'/selected_todo/todo_id','value':{fixture.TODO_ID!r}}}]\n"
+        f"Path({str(detail_path)!r}).write_text(json.dumps(source['detail_ref']))\n"
         f"Path({fixture.MARKER_NAME!r}).write_text({fixture._marker_value(1)!r})\n"
         "candidate = {'result_kind':'validated_progress','classification':'traex_complete_work',\n"
         "    'delivery_batch_scale':'implementation','delivery_outcome':'outcome_progress',\n"
@@ -1149,6 +1161,21 @@ def test_real_traex_cli_checks_the_adapter_before_dispatch_and_replays_once(
     plan = load_loopx_turn_plan_from_journal(runtime, goal_id=fixture.GOAL_ID,
         agent_id=fixture.AGENT_ID, turn_key=first["resume_turn_key"])
     request = build_loopx_turn_host_request(plan)
+    detail = json.loads(detail_path.read_text())
+    capture_path = Path(detail["captured_decision"]["path"])
+    original_capture = capture_path.read_bytes()
+    journal_path = turn_journal_path(runtime, goal_id=fixture.GOAL_ID, turn_key=first["resume_turn_key"])
+    recovered = prepare_turn_decision_capture(plan, journal_path=journal_path, decision=None, existing_journal=True)
+    assert recovered["detail_ref"] == request["detail_ref"]
+    capture_path.write_bytes(original_capture + b" ")
+    try:
+        rejected = subprocess.run(shlex.split(detail["context_read"]), capture_output=True, timeout=15)
+        assert rejected.returncode != 0 and b"capture digest mismatch" in rejected.stdout
+        with pytest.raises(ValueError, match="Original Turn decision capture bytes changed"):
+            stage_turn_decision_capture(plan, journal_path=journal_path, decision=None, existing_journal=True)
+        assert fixture._quota_spend_count(runtime) == 1
+    finally:
+        capture_path.write_bytes(original_capture)
     for invalid in ({**request, "turn_envelope": {}}, {**request, "work_contract": None}):
         result = subprocess.run(
             [sys.executable, str(adapter), "--traex-bin", str(traex), "--workspace", str(workspace)],
