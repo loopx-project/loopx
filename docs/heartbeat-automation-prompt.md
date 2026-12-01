@@ -459,16 +459,19 @@ loopx-canary heartbeat-prompt \
 
 ### Opt-in native context delivery
 
-`--context-delivery {off,on}` defaults to `on` for supported native Codex App/SSH and benchmark heartbeat entries; save the machine setting as off or pass `--context-delivery off` to disable. An explicitly saved off is preserved. Other hosts and ordinary CLI keep full delivery. It reuses
-existing scheduler-owned host declarations and the benchmark worker's explicit
-execution settings; it does not guess a host from process names or ambient native
-session variables. These declared run modes can activate it:
+`--context-delivery {off,on}` defaults to `on` for supported native Codex
+App/SSH and benchmark heartbeat entries. Save the machine setting as off or
+pass `--context-delivery off` to disable. Other hosts and ordinary CLI keep
+full delivery unless explicitly enabled for a supported host. Activation uses
+the scheduler-owned host declarations and the benchmark worker's explicit
+execution settings. These declared run modes can activate it:
 
 | Supported entry | Existing host declaration |
 | --- | --- |
 | Codex App heartbeat, same-session resume and recovery | `--codex-app`, equivalently `--runtime-profile codex_app_heartbeat` (or its complete explicit host tuple) |
 | Interactive Codex App SSH Goal | `--runtime-profile codex_app_ssh_goal`; retains native `--begin-turn` and visible-Goal settlement |
 | Codex benchmark heartbeat worker | Existing `generic_cli` profile plus the worker-owned `LOOPX_EXECUTION_MODE=heartbeat` and `LOOPX_CONTEXT_DELIVERY=on` declarations; its execution owner rejects other modes |
+| Antigravity App heartbeat | `--antigravity_app --context-delivery on` with the current explicit Turn identity. The session uses captured files without lifecycle hooks. |
 
 `--codex-app` is a shortcut for a complete runtime profile. `--host-surface` alone
 is only one field. With `on`, missing, incomplete, contradictory or unsupported
@@ -484,6 +487,19 @@ use the explicit original capture reference. If preparation fails before that
 can be established, or invalidation also fails, the CLI reports
 `quota_decision_transport_failed` with the saved decision and receipt. Do not
 rerun admission to recover a presentation failure.
+
+For an Antigravity App Goal, generate the ordinary thin heartbeat with
+`--antigravity_app --turn-instance-id <TURN_ID> --context-delivery on` and run its
+`quota should-run` command. An explicitly selected nested project with its own
+`.loopx/registry.json` uses that project's route, even inside another Git checkout.
+Use the same private capture root across Turns.
+LoopX defaults to the runtime's `context-delivery` directory. Use the returned
+navigation's `quota context-read` commands for the current capture and any exact
+baseline. The file Delta includes the corresponding paths and SHA-256 digests.
+A different or missing `ANTIGRAVITY_CONVERSATION_ID` or an unavailable baseline
+returns the current full view. A file baseline does not establish retained
+model input or authorize work. Pass `--context-delivery off` to return to full
+delivery.
 
 If the compact recovery reference cannot be written, a bounded failure reply can
 carry only the saved capture path and SHA-256. Use `quota context-read` with that

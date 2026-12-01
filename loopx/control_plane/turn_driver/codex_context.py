@@ -84,6 +84,7 @@ def context_delivery_activation(setting: str, *, runtime_profile: str | None = N
     if delta_delivery is not None and delta_delivery not in DELTA_DELIVERY_SETTINGS:
         raise ValueError("delta-delivery must be off or auto")
     scenario = None
+    captured_file_host = None
     # A lone legacy off is raw. An explicit pair can qualify Delta on the
     # full document without opting into progressive presentation.
     if delta_delivery == "auto" or (delta_delivery is None and setting != "off"):
@@ -97,10 +98,7 @@ def context_delivery_activation(setting: str, *, runtime_profile: str | None = N
             resolution = resolve_scheduler_execution_context(scheduler_execution_context)
         context = resolution.context if resolution.ok else None
         if context is not None:
-            # The machine's application row selects Codex. Other explicitly
-            # resolved hosts keep full delivery; an explicit CLI on still
-            # rejects them. Unknown/conflicting declarations never bypass this
-            # adapter, and generic_cli still needs the benchmark declaration.
+            # An inherited Codex preference cannot activate other hosts.
             if codex_machine_preference and context.host_surface in {
                 HostSurface.ARK_MANAGED_AGENT, HostSurface.TRAE_APP, HostSurface.ANTIGRAVITY_APP,
                 HostSurface.CLAUDE_CODE, HostSurface.KUNLUNCODE, HostSurface.KIRO_CLI,
@@ -120,18 +118,27 @@ def context_delivery_activation(setting: str, *, runtime_profile: str | None = N
                     and context.execution_mode is ExecutionMode.INTERACTIVE
                     and benchmark_mode == "heartbeat"):
                 scenario = "codex_benchmark_heartbeat"
+            elif (context is not None and context.host_surface is HostSurface.ANTIGRAVITY_APP
+                    and context.scheduler_owner is SchedulerOwner.HOST_AUTOMATION
+                    and context.execution_mode is ExecutionMode.HOSTED_AUTOMATION and setting == "on"):
+                from ...hosts.agy import ANTIGRAVITY_APP_INSTALL_SURFACE
+
+                scenario = HostSurface.ANTIGRAVITY_APP.value
+                captured_file_host = ANTIGRAVITY_APP_INSTALL_SURFACE
         if scenario is None and setting == "on":
             raise ValueError(
                 "--context-delivery on requires a supported declared run mode: "
                 "Codex App heartbeat (--codex-app or --runtime-profile codex_app_heartbeat), "
                 "Codex App SSH Goal (--runtime-profile codex_app_ssh_goal), "
-                "or the Codex benchmark heartbeat worker. Missing, contradictory or unsupported "
+                "the Codex benchmark heartbeat worker, or Antigravity App (--antigravity_app). "
+                "Missing, contradictory or unsupported "
                 "declarations are rejected; use --context-delivery off for ordinary full delivery."
             )
     return {"requested": setting, "enabled": scenario is not None, "scenario": scenario,
         "progressive_enabled": setting != "off", "delta_delivery": "auto" if scenario else "off",
         "reason": "supported_declared_run_mode" if scenario else "progressive_only" if setting != "off" else "disabled",
-        "supported_scenarios": list(CONTEXT_DELIVERY_SCENARIOS)}
+        "supported_scenarios": list(CONTEXT_DELIVERY_SCENARIOS) + ([scenario] if captured_file_host else []),
+        **({"captured_file_host": captured_file_host} if captured_file_host is not None else {})}
 
 
 def _read(path: Path, *, private: bool = True) -> dict[str, Any]:
@@ -172,16 +179,27 @@ def codex_context_directory(*, directory: str | None = None, root: str | None = 
         raise ValueError("choose codex-context-dir or codex-context-root")
     if root is None:
         return directory
-    import hashlib
-
     parent = _private_root(root)
     session = session if session is not None else os.environ.get("CODEX_THREAD_ID")
     if not isinstance(session, str) or not session:
         raise NativeContextSessionUnavailable("native session context requires CODEX_THREAD_ID or a native hook session")
-    child = parent / hashlib.sha256(session.encode()).hexdigest()
+    return _session_context_directory(parent, session, create=create)
+
+
+def _session_context_directory(root: Path, key: str, *, create: bool) -> str:
+    import hashlib
+
+    child = root / hashlib.sha256(key.encode()).hexdigest()
     if create:
         child.mkdir(mode=0o700, exist_ok=True)
     return str(_private_root(str(child)))
+
+
+def captured_file_context_directory(root: Path, *, host: str, session: str,
+                                    goal_id: str, agent_id: str) -> str:
+    """A private cursor for one host, conversation, and work lane."""
+    key = json.dumps([host, session, goal_id, agent_id], separators=(",", ":"))
+    return _session_context_directory(_private_root(str(root)), key, create=True)
 
 
 @contextmanager
@@ -1012,12 +1030,12 @@ def _commit_native_context_recovery(
     root: Path, state: dict[str, Any], reference: dict[str, Any], *,
     scope: Mapping[str, str], source: dict[str, Any],
     payload: dict[str, Any], capture_id: str, saved_capture: bool,
-    page_budget: tuple[int, int],
+    page_budget: tuple[int, int], hook_preparation: bool,
 ) -> None:
     """Publish the original source and the active recovery view together."""
     from ...command_invocation import current_loopx_cli_argv
 
-    preparation = compact_execution_preparation_request(payload)
+    preparation = compact_execution_preparation_request(payload) if hook_preparation else None
     if preparation:
         session = scope["session_id"]
         claim_source = None
@@ -1091,6 +1109,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                           selection_command_args_template: str | None = None,
                           captured_decision: dict[str, str] | None = None,
                           hook_session: str | None = None,
+                          captured_file_session: str | None = None,
                           saved_capture: bool = False,
                           publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
                           include_goal_acceptance_detail: bool = False,
@@ -1128,8 +1147,15 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
             recovery_committed = False
             try:
                 state = _state(root)
+                file_backed_only = captured_file_session is not None
+                if file_backed_only and (
+                    state.get("session_id") != captured_file_session
+                    or not isinstance(state.get("context_epoch"), str)
+                    or not state["context_epoch"]
+                ):
+                    state = {"session_id": captured_file_session, "context_epoch": uuid.uuid4().hex}
                 session, epoch = state.get("session_id"), state.get("context_epoch")
-                native_session = hook_session or os.environ.get("CODEX_THREAD_ID")
+                native_session = captured_file_session if file_backed_only else hook_session or os.environ.get("CODEX_THREAD_ID")
                 if (not isinstance(session, str) or not session
                         or (native_session and session != native_session)):
                     if check_saved_source:
@@ -1139,7 +1165,9 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 # Native lifecycle events own workspace identity and epoch.
                 # A shell tool may run in another checkout without changing
                 # the host session or losing its previously delivered context.
-                if (not native_session or not isinstance(state.get("cwd"), str) or not state["cwd"]):
+                if not native_session or (
+                    not file_backed_only and (not isinstance(state.get("cwd"), str) or not state["cwd"])
+                ):
                     raise ValueError("context recovery requires the same native session and workspace")
                 if not isinstance(epoch, str) or not epoch:
                     raise ValueError("context recovery requires a native context epoch")
@@ -1169,7 +1197,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     nonlocal recovery_committed
                     _commit_native_context_recovery(root, state, reference, scope=scope, source=source_recovery,
                         payload=payload, capture_id=capture_id, saved_capture=saved_capture,
-                        page_budget=(page_bytes, output_bytes))
+                        page_budget=(page_bytes, output_bytes), hook_preparation=not file_backed_only)
                     recovery_committed = True
 
                 if not check_saved_source:
@@ -1199,7 +1227,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                                 if include_initial_read_plan and progressive else {}),
                             "command_template": recovery["command"] + " --select '<pointer>'",
                         } if presentation else None, consumed_pointers=state.get("consumed_pointers"),
-                        observe_first_read=progressive,
+                        observe_first_read=progressive and not file_backed_only,
                         include_goal_acceptance_detail=include_goal_acceptance_detail,
                         include_agent_todos_detail=include_agent_todos_detail)
                 except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
