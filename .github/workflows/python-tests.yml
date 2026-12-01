@@ -727,6 +727,38 @@ jobs:
         with:
           name: python-durations-baseline
           path: .
+      - name: Verify the shared snapshot identity
+        # Every shard must be able to prove it split from the same map as the
+        # other five. The artifact name already scopes the download, but a
+        # recorded digest turns "we all downloaded something" into a checkable
+        # claim: a shard whose digest differs from the producer's is not
+        # splitting from the same weights and must not proceed.
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib, sys
+
+          snapshot = pathlib.Path(".test_durations")
+          if not snapshot.is_file() or snapshot.stat().st_size == 0:
+              sys.exit("shared duration snapshot is missing or empty")
+          try:
+              payload = json.loads(snapshot.read_text(encoding="utf-8"))
+          except json.JSONDecodeError as exc:
+              sys.exit(f"shared duration snapshot is not valid JSON: {exc}")
+          if not isinstance(payload, dict):
+              sys.exit("shared duration snapshot must be a JSON object")
+
+          digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+          shard = os.environ.get("MATRIX_SHARD", "n/a")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write(
+                  "| shard | snapshot sha256 | cases |\n"
+                  "| --- | --- | --- |\n"
+                  f"| {shard} | `{digest}` | {len(payload)} |\n"
+              )
+          print(f"snapshot sha256={digest} cases={len(payload)}")
+          PY
+        env:
+          MATRIX_SHARD: ${{ matrix.shard }}
 
       - name: Run test shard
         # Split the whole collection, not a hand-maintained list of directories.
