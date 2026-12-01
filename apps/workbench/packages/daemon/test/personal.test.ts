@@ -1163,6 +1163,31 @@ test('first topic signal goes to Router; after subscribe and delegate later repl
   } finally { h.service.router.receiveSignals = original; await channel.dispose(); await h.close(); }
 });
 
+test('the matter overview counts only its unresolved deliveries and keeps old ones reachable', async () => {
+  const h = await setup();
+  try {
+    const first = (await (await h.api('/api/todos', 'POST', { text: 'Review first matter' })).json()).id;
+    const second = (await (await h.api('/api/todos', 'POST', { text: 'Review second matter' })).json()).id;
+    const held = { outcome: 'unconfirmed' as const, matterIds: [first, second],
+      workerStates: [{ matterId: first, state: 'unconfirmed' as const }], deliveries: [{ matterId: second, threadId: h.thread.id }] };
+    const message = { summary: 'Synthetic delivery details' };
+    h.store.insertSignal('lark-message:old', message, held, '2026-01-01T00:00:00Z');
+    for (let i = 0; i < 55; i++) {
+      h.store.insertSignal('lark-message:recent-' + i, message, { outcome: 'delivered', matterIds: [first, second] }, '2026-11-01T00:00:00Z');
+    }
+    const list = async () => (await (await h.api('/api/todos')).json()) as Array<{ id: string; unconfirmedWorkerDeliveries?: number }>;
+    const todos = await list();
+    assert.equal(todos.find(t => t.id === first)?.unconfirmedWorkerDeliveries, 1);
+    assert.equal(todos.find(t => t.id === second)?.unconfirmedWorkerDeliveries, undefined);
+    assert.doesNotMatch(JSON.stringify(todos), /Synthetic delivery details/);
+    const signals = async (id: string) => (await (await h.api('/api/personal/signals?matterId=' + id)).json()).signals;
+    assert.equal((await signals(first))[0].key, 'lark-message:old');
+    assert.notEqual((await signals(second))[0].key, 'lark-message:old');
+    h.store.updateSignalDisposition('lark-message:old', { ...held, outcome: 'delivered', workerStates: [] });
+    assert.equal((await list()).find(t => t.id === first)?.unconfirmedWorkerDeliveries, undefined);
+  } finally { await h.close(); }
+});
+
 test('signals propose matters with archived provenance and never redefine approved work', async () => {
   const h = await setup(); try {
     h.store.insertSignal('lark-calendar:evt9', { summary: '评审会已结束', source: { type: 'lark-calendar', ref: 'evt9' }, thread: { kind: 'lark-thread', ref: 'omt_meet' }, meeting: { event: 'ended', meetingId: 'mtg9' } },

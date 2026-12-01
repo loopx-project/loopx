@@ -54,9 +54,10 @@ async function waitFor(predicate: () => boolean) {
 }
 worker(workerOne);
 subscribe('matter-one', workerOne);
-if (phase === 'fanout-cut' || phase === 'new-subscription') {
+if (phase === 'fanout-cut' || phase === 'new-subscription' || phase === 'new-association') {
   worker(workerTwo);
   subscribe('matter-two', workerTwo);
+  if (phase === 'new-association') store.associateSignal('lark-message:om_fixture_a', 'matter-two');
 }
 if (phase === 'relink') {
   worker(workerTwo);

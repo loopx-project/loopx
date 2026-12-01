@@ -157,3 +157,16 @@ for (const original of ['queue-cut', 'normal'] as const) {
     assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a, 'worker-one/matter-one/' + b, 'worker-two/matter-two/' + b]);
   });
 }
+
+for (const phase of ['new-subscription', 'new-association']) {
+  test(`ordinary pending replay keeps its original targets after ${phase}`, t => {
+    const h = fixture(t);
+    h.run('cut', 73);
+    h.run(phase);
+    h.run('replay');
+    assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a]);
+    h.messages(a, b);
+    h.run('normal');
+    assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a, 'worker-one/matter-one/' + b, 'worker-two/matter-two/' + b]);
+  });
+}

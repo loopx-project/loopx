@@ -37,6 +37,8 @@ export interface WorkerReceipt extends WorkerSignal {
 export interface SignalDisposition {
   outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'queued' | 'withdrawn';
   workerScope?: string;
+  /** Original routing targets while intake is pending; provenance links may still be added later. */
+  routingMatterIds?: string[];
   /** Targets already reported to the Router while another target is still queued. */
   routerMatterIds?: string[];
   workerStates?: Array<{ matterId: string; threadId?: string; state: 'unconfirmed' | 'queued' | 'withdrawn' }>;
@@ -511,6 +513,7 @@ export class Store {
         disposition TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS signals_at ON signals(at);
+      CREATE INDEX IF NOT EXISTS signals_worker_review ON signals(key) WHERE json_extract(disposition, '$.outcome') = 'unconfirmed';
       CREATE INDEX IF NOT EXISTS signals_meeting ON signals(json_extract(payload, '$.meeting.meetingId'));
       CREATE TABLE IF NOT EXISTS signal_materials (
         signal_key TEXT PRIMARY KEY REFERENCES signals(key) ON DELETE CASCADE,
@@ -1343,13 +1346,27 @@ export class Store {
       .run(JSON.stringify({ ...disposition, ...(matterIds.length ? { matterIds } : {}) }), at, key);
   }
 
+  unconfirmedWorkerCounts(): Map<string, number> {
+    const rows = this.db.prepare(`SELECT json_extract(w.value, '$.matterId') AS matterId, COUNT(DISTINCT s.key) AS count
+      FROM signals s, json_each(s.disposition, '$.workerStates') w
+      WHERE json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND json_extract(w.value, '$.state') = 'unconfirmed'
+      GROUP BY matterId`).all() as Array<{ matterId: string; count: number }>;
+    return new Map(rows.map(row => [row.matterId, row.count]));
+  }
+
   listSignals(options: { matterId?: string; pending?: boolean; limit?: number; materialScope?: string } = {}): SignalRecord[] {
-    return (this.db.prepare(`SELECT s.*, m.material FROM signals s LEFT JOIN signal_materials m
-      ON m.signal_key = s.key AND m.scope = ? WHERE
-      (? IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = ?))
-      AND (? = 0 OR json_extract(s.disposition, '$.pending') = 1)
-      ORDER BY s.at DESC, s.key LIMIT ?`).all(options.materialScope ?? null, options.matterId ?? null, options.matterId ?? null,
-        options.pending ? 1 : 0, Math.max(1, Math.min(options.limit ?? 100, 1000))) as SignalRow[]).map(toSignal);
+    const reviewOrder = options.matterId ? `(json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND EXISTS (
+      SELECT 1 FROM json_each(s.disposition, '$.workerStates') w WHERE json_extract(w.value, '$.matterId') = $matter
+      AND json_extract(w.value, '$.state') = 'unconfirmed')) DESC,` : '';
+    const rows = this.db.prepare(`SELECT s.*, m.material FROM signals s LEFT JOIN signal_materials m
+      ON m.signal_key = s.key AND m.scope = $scope WHERE
+      ($matter IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = $matter))
+      AND ($pending = 0 OR json_extract(s.disposition, '$.pending') = 1)
+      ORDER BY ${reviewOrder} s.at DESC, s.key LIMIT $limit`).all({
+        $scope: options.materialScope ?? null, $matter: options.matterId ?? null, $pending: options.pending ? 1 : 0,
+        $limit: Math.max(1, Math.min(options.limit ?? 100, 1000)),
+      }) as SignalRow[];
+    return rows.map(toSignal);
   }
 
   /** Explicit meeting identity, not a title, document token, meeting number or delivery ID. */

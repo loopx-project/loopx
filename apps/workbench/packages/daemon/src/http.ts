@@ -988,7 +988,9 @@ export function createHttpServer(deps: HttpDeps): Server {
         const counts = manager.personal.proactive.counts();
         const todos = manager.listTodos();
         const stages = todoStages(manager, todos);
-        return sendJson(res, 200, todos.map(todo => ({ ...todo, proactiveRunCount: counts[todo.id] ?? 0, stage: stages.get(todo.id) ?? null })));
+        const unconfirmed = manager.personal.store.unconfirmedWorkerCounts();
+        return sendJson(res, 200, todos.map(todo => ({ ...todo,
+          ...(unconfirmed.has(todo.id) ? { unconfirmedWorkerDeliveries: unconfirmed.get(todo.id) } : {}), proactiveRunCount: counts[todo.id] ?? 0, stage: stages.get(todo.id) ?? null })));
       }
       if (method === 'POST') {
         const body = await readJson(req);

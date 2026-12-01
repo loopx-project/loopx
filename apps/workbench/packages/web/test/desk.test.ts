@@ -200,6 +200,8 @@ test('yesterday follows the local calendar across a daylight-saving change', () 
 test('the head counts what waits on the person and what is to do now, each matter once', () => {
   const urgent = { urgent: true, reason: 'overdue' } as const;
   const count = (...todos: DeskTodo[]) => buildDesk(todos, NOW).needsYou;
+  assert.equal(count(todo({ unconfirmedWorkerDeliveries: 2 })), 1);
+  assert.equal(count(todo({ stage: 'review', unconfirmedWorkerDeliveries: 2 })), 1);
   assert.equal(count(todo({ stage: 'answer' }), todo({ stage: 'review' }), todo({ stage: 'blocked' })), 3);
   assert.equal(count(todo({ stage: 'working' }), todo({ stage: 'idle' }), todo({ stage: null }), todo()), 0);
   assert.equal(count(todo({ importance: 'high', urgency: urgent })), 1, 'to do now, whatever its stage');

@@ -280,6 +280,7 @@ export const zh = {
   "desk.signals": "收到过的消息",
   "desk.signalCount": (n: number) => `收到过的消息 ${n}`,
   "desk.noSignals": "还没有收到过消息",
+  "desk.signal.reviewCount": (n: number) => `${n} 条投递待核对`,
   "desk.signal.unconfirmed": "工作对话投递待核对",
   "desk.signal.queued": "已在工作对话排队",
   "desk.signal.withdrawn": "已撤回投递",

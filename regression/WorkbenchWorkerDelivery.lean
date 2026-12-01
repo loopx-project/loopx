@@ -32,4 +32,18 @@ def record (ledger : Key → Receipt) (key : Key) (turn : Nat) : Key → Receipt
 theorem independent_key (ledger : Key → Receipt) (a b : Key) (h : b ≠ a) (turn : Nat) :
     record ledger a turn b = ledger b := by simp [record, h]
 
+-- After intake, recovery uses the original roster and any surviving receiver binding.
+def mayRoute (archived : Option (Nat → Prop)) (hasReceipts : Bool)
+    (subscribed receipted : Nat → Prop) (matter : Nat) : Prop :=
+  (match archived with
+   | some original => original matter
+   | none => hasReceipts = false ∧ subscribed matter) ∨ receipted matter
+
+theorem later_subscription_cannot_expand_roster (original current received : Nat → Prop)
+    (matter : Nat) (hasReceipts : Bool) (h₁ : ¬ original matter) (h₂ : ¬ received matter) :
+    ¬ mayRoute (some original) hasReceipts current received matter := by simp [mayRoute, h₁, h₂]
+
+theorem missing_roster_uses_only_surviving_receipts (current received : Nat → Prop) (matter : Nat) :
+    mayRoute none true current received matter ↔ received matter := by simp [mayRoute]
+
 end WorkbenchWorkerDelivery

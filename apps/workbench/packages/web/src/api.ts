@@ -698,6 +698,7 @@ export interface Todo {
   notePreview?: string | null;
   /** How many things the assistant did on its own on this matter; the runs themselves load when asked for. */
   proactiveRunCount?: number;
+  unconfirmedWorkerDeliveries?: number;
   stage?: TodoStage | null;
   /** The outside threads this matter follows. */
   subscriptions?: TodoSubscription[];

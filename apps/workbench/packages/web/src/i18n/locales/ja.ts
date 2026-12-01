@@ -278,6 +278,7 @@ export const ja: Messages = {
   "desk.signals": "受信したメッセージ",
   "desk.signalCount": (n: number) => `受信したメッセージ ${n}`,
   "desk.noSignals": "まだメッセージを受信していません",
+  "desk.signal.reviewCount": (n: number) => `配信 ${n} 件が要確認`,
   "desk.signal.unconfirmed": "作業スレッドへの配信は要確認",
   "desk.signal.queued": "作業スレッドで待機中",
   "desk.signal.withdrawn": "配信は取り消されました",

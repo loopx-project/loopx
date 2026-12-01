@@ -280,6 +280,7 @@ export const en: Messages = {
   "desk.signals": "Messages received",
   "desk.signalCount": (n: number) => `${n} ${n === 1 ? 'message' : 'messages'} received`,
   "desk.noSignals": "No messages received yet",
+  "desk.signal.reviewCount": (n: number) => n === 1 ? '1 delivery needs review' : `${n} deliveries need review`,
   "desk.signal.unconfirmed": "Work thread delivery needs review",
   "desk.signal.queued": "Queued for the work thread",
   "desk.signal.withdrawn": "Delivery withdrawn",

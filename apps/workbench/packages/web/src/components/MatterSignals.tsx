@@ -40,44 +40,45 @@ function MaterialDetails({ signal, view, partial, onRead }: { signal: MatterSign
   </>;
 }
 
+type MatterSignalsProps = { api: Api; matterId: string; reviewCount: number };
+
 /** Identity changes discard list and body caches before another matter can be shown. */
-export function MatterSignals({ api, matterId }: { api: Api; matterId: string }) {
-  return <MatterSignalList key={matterId} api={api} matterId={matterId} />;
+export function MatterSignals({ api, matterId, reviewCount }: MatterSignalsProps) {
+  return <MatterSignalList key={matterId} api={api} matterId={matterId} reviewCount={reviewCount} />;
 }
 
 /** Two levels of disclosure: neither the list nor a meeting body is read until explicitly asked. */
-function MatterSignalList({ api, matterId }: { api: Api; matterId: string }) {
-  const [open, setOpen] = useState(false);
+function MatterSignalList({ api, matterId, reviewCount }: MatterSignalsProps) {
+  const [openApi, setOpenApi] = useState<Api | null>(null);
+  const open = openApi === api;
+  const [retry, setRetry] = useState(0);
   const [signals, setSignals] = useState<MatterSignal[] | null>(null);
   const [error, setError] = useState('');
   const [materials, setMaterials] = useState<Map<string, MaterialView>>(() => new Map());
   const bodyId = useId();
   const generation = useRef(0);
   const currentApi = useRef(api);
-  const listPending = useRef(false);
   const materialPending = useRef(new Set<string>());
   currentApi.current = api;
   useEffect(() => {
     ++generation.current;
-    setOpen(false); setSignals(null); setError(''); setMaterials(new Map());
-    listPending.current = false; materialPending.current.clear();
+    setOpenApi(null); setSignals(null); setError(''); setMaterials(new Map());
+    materialPending.current.clear();
     return () => { ++generation.current; };
   }, [api]);
   const isCurrent = (ticket: number) => ticket === generation.current && currentApi.current === api;
   const updateMaterial = (key: string, patch: Partial<MaterialView>) => {
     setMaterials(current => new Map(current).set(key, { open: true, loading: false, ...current.get(key), ...patch }));
   };
-  const load = () => {
-    if (listPending.current) return;
-    listPending.current = true;
-    const ticket = generation.current;
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
     setError('');
     void api.matterSignals(matterId).then(value => {
-      if (isCurrent(ticket)) setSignals(value.signals);
-    }).catch(e => { if (isCurrent(ticket)) setError(errorText(e)); }).finally(() => {
-      if (isCurrent(ticket)) listPending.current = false;
-    });
-  };
+      if (current) setSignals(value.signals);
+    }).catch(e => { if (current) setError(errorText(e)); });
+    return () => { current = false; };
+  }, [api, matterId, open, reviewCount, retry]);
   const readMaterial = (key: string) => {
     if (materialPending.current.has(key)) return;
     materialPending.current.add(key);
@@ -91,10 +92,6 @@ function MatterSignalList({ api, matterId }: { api: Api; matterId: string }) {
       if (isCurrent(ticket)) materialPending.current.delete(key);
     });
   };
-  const toggle = () => {
-    if (!open && !signals && !error) load();
-    setOpen(on => !on);
-  };
   const toggleMaterial = (key: string) => {
     const view = materials.get(key);
     const nextOpen = !view?.open;
@@ -102,8 +99,8 @@ function MatterSignalList({ api, matterId }: { api: Api; matterId: string }) {
     if (nextOpen && !view?.result && !view?.error) readMaterial(key);
   };
   return <div className="desk-subscriptions desk-signals">
-    <button className="desk-subscriptions-toggle" aria-expanded={open} onClick={toggle}>{signals ? t('desk.signalCount', signals.length) : t('desk.signals')}<IconChevron size={13} open={open} /></button>
-    {open && (error ? <p className="desk-signals-note problem" role="alert">{error} <button className="ghost" onClick={load}>{t('common.retry')}</button></p>
+    <button className="desk-subscriptions-toggle" aria-expanded={open} onClick={() => setOpenApi(open ? null : api)}>{signals ? t('desk.signalCount', signals.length) : t('desk.signals')}{!open && reviewCount > 0 && <span className="personal-warning">{t('desk.signal.reviewCount', reviewCount)}</span>}<IconChevron size={13} open={open} /></button>
+    {open && (error ? <p className="desk-signals-note problem" role="alert">{error} <button className="ghost" onClick={() => setRetry(n => n + 1)}>{t('common.retry')}</button></p>
       : !signals ? <p className="desk-signals-note" role="status">{t('common.loading')}</p>
       : !signals.length ? <p className="desk-signals-note">{t('desk.noSignals')}</p>
       : <ul>{signals.map(signal => {
