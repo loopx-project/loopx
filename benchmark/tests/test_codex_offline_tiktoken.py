@@ -118,6 +118,67 @@ class _FakeUploadEnv:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
+    async def exec(self, command: str, **_kwargs: object):
+        from types import SimpleNamespace
+        from benchmark.runtime.harbor import _PYTHON
+
+        assert self.remote_root is not None
+        translated = command.replace(_PYTHON, str(self._map_remote(_PYTHON)))
+        proc = subprocess.run(["bash", "-c", translated], capture_output=True, text=True)
+        return SimpleNamespace(
+            stdout=proc.stdout, stderr=proc.stderr, return_code=proc.returncode
+        )
+
+
+def _make_harbor_unix_tar_env(remote_root: Path):
+    import logging
+    from types import SimpleNamespace
+    from harbor.environments.base import ExecResult
+    from harbor.environments.docker.docker_unix import UnixOps
+    from benchmark.runtime.harbor import _PYTHON
+
+    class _HarborUnixTarEnv:
+        def __init__(self, root: Path) -> None:
+            self.remote_root = root
+            self.ops = UnixOps(SimpleNamespace(logger=logging.getLogger("test_harbor_unix")))
+
+        def _map_remote(self, target: str) -> Path:
+            return self.remote_root / target.lstrip("/")
+
+        async def upload_dir(self, source_dir: Path, target_dir: str) -> None:
+            dst = self._map_remote(target_dir)
+            dst.mkdir(parents=True, exist_ok=True)
+            tar_bytes = self.ops._tar_dir_contents(source_dir)
+            subprocess.run(
+                ["tar", "-xf", "-", "-C", str(dst)],
+                input=tar_bytes,
+                check=True,
+            )
+
+        async def upload_file(self, source_path: Path, target_path: str) -> None:
+            mapped_target = str(self._map_remote(target_path))
+            mapped_dir = self._map_remote(target_path)
+            target_is_dir = mapped_dir.is_dir() and not mapped_dir.is_symlink()
+            target_dir, target_name = self.ops._container_file_target(
+                source_path, mapped_target, target_is_dir=target_is_dir
+            )
+            subprocess.run(["mkdir", "-p", target_dir], check=True)
+            tar_bytes = self.ops._tar_file(source_path, target_name)
+            subprocess.run(
+                ["tar", "-xf", "-", "-C", target_dir],
+                input=tar_bytes,
+                check=True,
+            )
+
+        async def exec(self, command: str, **_kwargs: object) -> ExecResult:
+            translated = command.replace(_PYTHON, str(self._map_remote(_PYTHON)))
+            proc = subprocess.run(["bash", "-c", translated], capture_output=True, text=True)
+            return ExecResult(
+                stdout=proc.stdout, stderr=proc.stderr, return_code=proc.returncode
+            )
+
+    return _HarborUnixTarEnv(remote_root)
+
 
 def _run_isolated_offline_counter(
     *,
@@ -328,7 +389,7 @@ def test_stage_portable_python_scopes_and_verifies_targets(
     )
     assert staged_share == f"{_PYTHON}/share/tiktoken-cache"
 
-    # 3) Incomplete primary cache + valid external cache uploads exact BPE file to remote tiktoken-cache.
+    # 3) Corrupt file occupying primary tiktoken-cache/<fname> -> avoids collision and stages to share/tiktoken-cache.
     py_ext = _make_fake_portable_python(tmp_path / "ext-py", with_tiktoken=True)
     (py_ext / "tiktoken-cache").mkdir()
     (py_ext / "tiktoken-cache" / fname).write_bytes(b"corrupt")
@@ -337,9 +398,9 @@ def test_stage_portable_python_scopes_and_verifies_targets(
     staged_ext = asyncio.run(
         stage_portable_python(env_ext, _PYTHON, include_tiktoken_cache=True)
     )
-    assert staged_ext == f"{_PYTHON}/tiktoken-cache"
+    assert staged_ext == f"{_PYTHON}/share/tiktoken-cache"
     assert is_valid_tiktoken_cache_dir(
-        (tmp_path / "remote-ext" / _PYTHON.lstrip("/") / "tiktoken-cache"),
+        (tmp_path / "remote-ext" / _PYTHON.lstrip("/") / "share" / "tiktoken-cache"),
         encoding_name="o200k_base",
     )
 
@@ -429,6 +490,18 @@ def test_real_tiktoken_incomplete_bundled_cache_falls_through_to_default_or_shar
     assert fallback_res["downloads_after_1"] == 0
     assert fallback_res["tiktoken_env_present_after_1"] is False
 
+    # Case C: broken symlink at bundled tiktoken-cache must never match; valid share wins.
+    prefix_broken = tmp_path / "prefix-broken-symlink"
+    prefix_broken.mkdir()
+    (prefix_broken / "tiktoken-cache").symlink_to(tmp_path / "does-not-exist-dir")
+    broken_share = prefix_broken / "share" / "tiktoken-cache"
+    broken_share.mkdir(parents=True)
+    shutil.copy2(real_bpe, broken_share / real_bpe.name)
+    broken_res = _run_isolated_offline_counter(env_updates={}, sys_prefix=prefix_broken)
+    assert broken_res["resolved_bundled"] == str(broken_share.resolve())
+    assert broken_res["count1"] == 4
+    assert broken_res["downloads_after_1"] == 0
+
 
 def test_real_tiktoken_harbor_staging_end_to_end_receiver_with_incomplete_primary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -473,6 +546,119 @@ def test_real_tiktoken_harbor_staging_end_to_end_receiver_with_incomplete_primar
     )
     assert res["count1"] == 4
     assert res["downloads_after_1"] == 0
+
+
+@pytest.mark.parametrize("symlink_kind", ["dir_symlink", "file_symlink"])
+def test_harbor_unix_archive_dereferences_external_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink_kind: str,
+) -> None:
+    (
+        _portable_python_has_tiktoken,
+        _resolve_tiktoken_cache_dir,
+        stage_portable_python,
+        _verify_portable_python_tokenizer,
+    ) = _import_codex_offline()
+    from benchmark.runtime.harbor import BenchmarkCodex, _PYTHON
+
+    real_bpe = _require_real_o200k_base_file()
+    for key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
+
+    ext_dir = tmp_path / "external-host-cache"
+    ext_dir.mkdir()
+    shutil.copy2(real_bpe, ext_dir / real_bpe.name)
+
+    py_src = _make_fake_portable_python(tmp_path / f"py-{symlink_kind}", with_tiktoken=True)
+    if symlink_kind == "dir_symlink":
+        (py_src / "tiktoken-cache").symlink_to(ext_dir)
+    else:
+        (py_src / "tiktoken-cache").mkdir()
+        (py_src / "tiktoken-cache" / real_bpe.name).symlink_to(ext_dir / real_bpe.name)
+
+    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_src))
+    remote_root = tmp_path / f"container-{symlink_kind}"
+    env = _make_harbor_unix_tar_env(remote_root)
+
+    staged_dir = asyncio.run(stage_portable_python(env, _PYTHON, include_tiktoken_cache=True))
+    assert staged_dir == f"{_PYTHON}/share/tiktoken-cache"
+
+    # Remove the external host target to prove the container cache is self-contained.
+    shutil.rmtree(ext_dir)
+
+    agent = BenchmarkCodex(logs_dir=tmp_path / "logs", model_name="fixture")
+    agent._tiktoken_cache_dir = staged_dir
+    worker_env = agent._worker_env(cwd="/app")
+    assert worker_env["TIKTOKEN_CACHE_DIR"] == staged_dir
+
+    remote_cache_path = remote_root / staged_dir.lstrip("/")
+    assert not remote_cache_path.is_symlink()
+    assert not (remote_cache_path / real_bpe.name).is_symlink()
+
+    res = _run_isolated_offline_counter(
+        env_updates={"TIKTOKEN_CACHE_DIR": str(remote_cache_path)},
+        sys_prefix=tmp_path / "empty-prefix",
+    )
+    assert res["count1"] == 4
+    assert res["downloads_after_1"] == 0
+
+
+def test_harbor_unix_archive_avoids_non_directory_and_broken_symlink_collisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (
+        _portable_python_has_tiktoken,
+        _resolve_tiktoken_cache_dir,
+        stage_portable_python,
+        _verify_portable_python_tokenizer,
+    ) = _import_codex_offline()
+    from benchmark.runtime.harbor import BenchmarkCodex, _PYTHON
+
+    real_bpe = _require_real_o200k_base_file()
+    for key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
+
+    ext_dir = tmp_path / "external-host-cache"
+    ext_dir.mkdir()
+    shutil.copy2(real_bpe, ext_dir / real_bpe.name)
+
+    # Occupy tiktoken-cache with a regular file and share with a regular file (or broken symlink).
+    py_src = _make_fake_portable_python(tmp_path / "py-occupied", with_tiktoken=True)
+    (py_src / "tiktoken-cache").write_text("file-occupying-cache-slot", encoding="utf-8")
+    (py_src / "share").write_text("file-occupying-share-slot", encoding="utf-8")
+
+    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_src))
+    monkeypatch.setenv("LOOPX_TIKTOKEN_CACHE_DIR", str(ext_dir))
+
+    remote_root = tmp_path / "container-occupied"
+    env = _make_harbor_unix_tar_env(remote_root)
+    staged_dir = asyncio.run(stage_portable_python(env, _PYTHON, include_tiktoken_cache=True))
+    assert staged_dir == f"{_PYTHON}/.loopx-tiktoken-cache"
+
+    # Also verify broken symlink at share/tiktoken-cache falls back to .loopx-tiktoken-cache.
+    py_broken_share = _make_fake_portable_python(tmp_path / "py-broken-share", with_tiktoken=True)
+    (py_broken_share / "tiktoken-cache").write_text("file-occupying-cache", encoding="utf-8")
+    (py_broken_share / "share").mkdir()
+    (py_broken_share / "share" / "tiktoken-cache").symlink_to(tmp_path / "missing-target")
+    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_broken_share))
+    remote_broken = tmp_path / "container-broken-share"
+    env_broken = _make_harbor_unix_tar_env(remote_broken)
+    staged_broken = asyncio.run(
+        stage_portable_python(env_broken, _PYTHON, include_tiktoken_cache=True)
+    )
+    assert staged_broken == f"{_PYTHON}/.loopx-tiktoken-cache"
+
+    shutil.rmtree(ext_dir)
+    agent = BenchmarkCodex(logs_dir=tmp_path / "logs", model_name="fixture")
+    agent._tiktoken_cache_dir = staged_dir
+    assert agent._worker_env(cwd="/app")["TIKTOKEN_CACHE_DIR"] == staged_dir
+
+    for root, sdir in ((remote_root, staged_dir), (remote_broken, staged_broken)):
+        res = _run_isolated_offline_counter(
+            env_updates={"TIKTOKEN_CACHE_DIR": str(root / sdir.lstrip("/"))},
+            sys_prefix=tmp_path / "empty-prefix",
+        )
+        assert res["count1"] == 4
+        assert res["downloads_after_1"] == 0
 
 
 def test_epoch_prefetch_count_verifiable_tokens_configured_counter() -> None:

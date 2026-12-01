@@ -95,7 +95,7 @@ def is_valid_tiktoken_cache_dir(
         return False
     target = cache_dir / hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
     try:
-        if not target.is_file():
+        if not cache_dir.is_dir() or not target.is_file():
             return False
         data = target.read_bytes()
     except OSError:

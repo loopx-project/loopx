@@ -91,6 +91,54 @@ def verify_portable_python_tokenizer(
     return cache_dir
 
 
+def _is_archive_self_contained_cache(
+    source: Path,
+    cache_rel: Path,
+    encoding_name: str,
+) -> bool:
+    """Return True if `source / cache_rel` and its BPE file have zero symlinks."""
+    cur = source
+    for part in cache_rel.parts:
+        cur = cur / part
+        if cur.is_symlink() or not cur.is_dir():
+            return False
+    target_file = cur / tiktoken_cache_filename(encoding_name)
+    if target_file.is_symlink() or not target_file.is_file():
+        return False
+    return is_valid_tiktoken_cache_dir(cur, encoding_name=encoding_name)
+
+
+def _is_clean_target_rel(source: Path, rel: Path, target_name: str) -> bool:
+    """Return True if every step of `rel` and `<rel>/<target_name>` avoids files/symlinks."""
+    cur = source
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+        if cur.exists() and not cur.is_dir():
+            return False
+    target = cur / target_name
+    return not target.is_symlink() and not target.exists()
+
+
+def _select_clean_cache_rel(source: Path, target_name: str) -> Path:
+    """Choose a non-symlink, non-file-occupied relative dir under `source`."""
+    candidates = [
+        Path("tiktoken-cache"),
+        Path("share") / "tiktoken-cache",
+        Path(".loopx-tiktoken-cache"),
+    ]
+    for candidate in candidates:
+        if _is_clean_target_rel(source, candidate, target_name):
+            return candidate
+    idx = 1
+    while True:
+        candidate = Path(f".loopx-tiktoken-cache-{idx}")
+        if _is_clean_target_rel(source, candidate, target_name):
+            return candidate
+        idx += 1
+
+
 async def stage_portable_python(
     environment: BaseEnvironment,
     destination: str,
@@ -101,8 +149,10 @@ async def stage_portable_python(
     """Stage the configured runner interpreter without using the task PATH.
 
     When `include_tiktoken_cache` is True, verifies `tiktoken` availability plus a
-    hash-verified BPE cache for `encoding_name`, stages an external fallback cache if
-    needed, and returns the verified remote cache directory (or None if unavailable).
+    hash-verified BPE cache for `encoding_name`. If the uploaded archive contains a
+    self-contained (non-symlink) bundled cache, uses that location; otherwise uploads
+    the dereferenced BPE file to a clean conflict-free directory and verifies worker
+    readability before returning the remote cache path (or None if unavailable).
     """
     source = Path(os.environ["LOOPX_PORTABLE_PYTHON"]).resolve()
     await environment.upload_dir(source, destination)
@@ -112,20 +162,32 @@ async def stage_portable_python(
         cache_dir = verify_portable_python_tokenizer(source, encoding_name=encoding_name)
     except RuntimeError:
         return None
-    bundled = (source / "tiktoken-cache").resolve()
-    if cache_dir == bundled:
-        return f"{destination}/tiktoken-cache"
-    bundled_share = (source / "share" / "tiktoken-cache").resolve()
-    if cache_dir == bundled_share:
-        return f"{destination}/share/tiktoken-cache"
+
     target_name = tiktoken_cache_filename(encoding_name)
-    if (source / "tiktoken-cache").exists():
-        await environment.upload_file(
-            cache_dir / target_name, f"{destination}/tiktoken-cache/{target_name}"
-        )
-    else:
-        await environment.upload_dir(cache_dir, f"{destination}/tiktoken-cache")
-    return f"{destination}/tiktoken-cache"
+    remote_cache_dir: str | None = None
+    for self_contained_rel in (Path("tiktoken-cache"), Path("share") / "tiktoken-cache"):
+        if _is_archive_self_contained_cache(source, self_contained_rel, encoding_name):
+            remote_cache_dir = f"{destination}/{self_contained_rel.as_posix()}"
+            break
+
+    if remote_cache_dir is None:
+        resolved_source_file = (cache_dir / target_name).resolve()
+        if resolved_source_file.is_symlink() or not resolved_source_file.is_file():
+            return None
+        clean_rel = _select_clean_cache_rel(source, target_name)
+        remote_cache_dir = f"{destination}/{clean_rel.as_posix()}"
+        mkdir_res = await environment.exec(f"mkdir -p {shlex.quote(remote_cache_dir)}")
+        if getattr(mkdir_res, "return_code", 0) != 0:
+            return None
+        await environment.upload_file(resolved_source_file, f"{remote_cache_dir}/{target_name}")
+
+    remote_target = f"{remote_cache_dir}/{target_name}"
+    check_res = await environment.exec(
+        f"test -f {shlex.quote(remote_target)} && test -r {shlex.quote(remote_target)}"
+    )
+    if getattr(check_res, "return_code", 0) != 0:
+        return None
+    return remote_cache_dir
 
 
 class CodexOffline(Codex):
