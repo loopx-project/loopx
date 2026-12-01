@@ -9,7 +9,11 @@ from typing import TypedDict, cast
 import zlib
 
 from ...command_invocation import loopx_cli_argv as loopx_cli_argv
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result as effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result as effect_runtime_result,
+)
 from ..quota.decision_summary import compact_quota_decision
 from ..runtime.time import (
     now_utc as now_utc,
@@ -231,9 +235,10 @@ def _project_hint(
         len(json.dumps(request, ensure_ascii=True).encode("utf-8")) > 64 * 1024
     )
     try:
-        projected = effect_runtime_result(
-            "scheduler.hint.project", request, large_local_snapshot=large_snapshot
-        )
+        with effect_runtime_request_scope():
+            projected = effect_runtime_result(
+                "scheduler.hint.project", request, large_local_snapshot=large_snapshot
+            )
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if (

@@ -9,7 +9,7 @@ from ...todos.frontier_revision import (
     TODO_FRONTIER_REVISION_SCHEMA_VERSION,
     frontier_source_facts,
 )
-from ...effect_runtime import effect_runtime_result
+from ...effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
 
 LONG_TODO_CHAIN_TRIGGER = "long_todo_chain"
@@ -53,14 +53,15 @@ def long_todo_chain_successor_checkpoints(
     """Resolve successor checkpoints and fresh causal bindings in one TS read."""
 
     needs_predecessor_source = any(row["origin_obligation_id"] != obligation_id for row in candidates)
-    result: dict[str, Any] | None = effect_runtime_result("todo.frontier_revision.project", {
-        "schema_version": "todo_frontier_revision_request_v0",
-        "operation": "successor_checkpoints", "agent_id": agent_id,
-        "triggers": triggers,
-        "obligation_id": obligation_id, "candidates": candidates,
-        "index": frontier_revision_index,
-        "rows": frontier_source_facts(source_items) if needs_predecessor_source or not isinstance(frontier_revision_index, dict) else None,
-    })["source_checkpoint"]
+    with effect_runtime_request_scope():
+        result: dict[str, Any] | None = effect_runtime_result("todo.frontier_revision.project", {
+            "schema_version": "todo_frontier_revision_request_v0",
+            "operation": "successor_checkpoints", "agent_id": agent_id,
+            "triggers": triggers,
+            "obligation_id": obligation_id, "candidates": candidates,
+            "index": frontier_revision_index,
+            "rows": frontier_source_facts(source_items) if needs_predecessor_source or not isinstance(frontier_revision_index, dict) else None,
+        })["source_checkpoint"]
     return result
 
 
@@ -71,16 +72,17 @@ def evaluate_long_todo_chain(
     latest_replan_ack: dict[str, Any] | None = None,
 ) -> tuple[LongTodoChainObservation | None, LongTodoChainAckDecision | None]:
     """One typed observation + checkpoint qualification, not two rule RPCs."""
-    result = effect_runtime_result("goal.long_todo_chain.evaluate", {
-        "schema_version": "long_todo_chain_request_v0", "operation": "observe",
-        "summary": agent_todo_summary, "agent_counts": agent_counts,
-        "frontier_counts": frontier_counts, "agent_id": agent_id,
-        "rows": (
-            None if isinstance((agent_todo_summary or {}).get("advancement_frontier_revision_index"), dict)
-            else frontier_source_facts(agent_todo_source_items)
-        ),
-        "ack": latest_replan_ack,
-    })
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("goal.long_todo_chain.evaluate", {
+            "schema_version": "long_todo_chain_request_v0", "operation": "observe",
+            "summary": agent_todo_summary, "agent_counts": agent_counts,
+            "frontier_counts": frontier_counts, "agent_id": agent_id,
+            "rows": (
+                None if isinstance((agent_todo_summary or {}).get("advancement_frontier_revision_index"), dict)
+                else frontier_source_facts(agent_todo_source_items)
+            ),
+            "ack": latest_replan_ack,
+        })
     observation = result["observation"]
     decision = result["decision"]
     return (

@@ -107,3 +107,40 @@ def test_large_frontier_transport_preserves_exact_v0_identity_and_tail_edits():
     assert checkpoint["frontier_updated_at"] == "2026-09-01T00:00:00Z"
     source[-1]["text"] += " Material edit at the tail."
     assert summary_frontier_index(source)["all"]["frontier_revision"] != expected
+
+
+def test_long_todo_chain_pins_request_runtime_revision(monkeypatch):
+    from loopx.control_plane.goals.goal_frontier import long_todo_chain
+
+    source = rows()[:1]
+    source[0]["claimed_by"] = "Worker A"
+    index = summary_frontier_index(source)
+    revisions = []
+    original = long_todo_chain.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        long_todo_chain, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    checkpoint = long_todo_chain.long_todo_chain_successor_checkpoints(
+        source,
+        agent_id="worker-a",
+        triggers=[],
+        obligation_id="replan-test",
+        candidates=[],
+        frontier_revision_index=index,
+    )
+    assert checkpoint is not None
+    observation, ack = long_todo_chain.evaluate_long_todo_chain(
+        agent_todo_summary={"advancement_frontier_revision_index": index},
+        agent_counts={"open": 1, "advancement": 1, "monitor": 0, "hidden": 0},
+        frontier_counts={"open": 1, "advancement": 1, "monitor": 0, "hidden": 0},
+        agent_id="worker-a",
+    )
+    assert observation is None and ack is None
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

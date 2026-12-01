@@ -65,3 +65,27 @@ def test_receipt_binding_preserves_identity_across_peer_gate_override():
     assert selected["todo_id"] == "todo_local"
     assert selected["selection_binding"] == "heartbeat_receipt"
     assert payload["agent_scoped_user_gate_override"]["selected_action"] == selected["text"]
+
+
+def test_render_cli_settlement_plan_pins_request_runtime_revision(monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import effect_program as effect_program_module
+
+    revisions = []
+
+    def spy_effect_runtime_result(_method, payload, **_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"ok": True, "request": payload}
+
+    monkeypatch.setattr(
+        effect_program_module, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    uncached = effect_program_module._render_cli_settlement_plan({"op": "uncached"})
+    assert uncached["ok"] is True
+    with effect_program_module.reuse_cli_settlement_plans():
+        cached = effect_program_module._render_cli_settlement_plan({"op": "cached"})
+        cached_again = effect_program_module._render_cli_settlement_plan({"op": "cached"})
+    assert cached == cached_again
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
