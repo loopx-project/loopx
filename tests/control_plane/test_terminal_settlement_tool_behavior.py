@@ -522,6 +522,8 @@ def test_terminal_native_draft_preserves_proof_and_authority(
     call_limit = TERMINAL_SETTLEMENT_TOOL_BEHAVIOR_MAX_CALLS
     required_calls = initial_page_count + 8 if page_bytes is not None else 7
     budget_exhausted = required_calls > call_limit
+    if page_bytes == 64000:
+        assert not budget_exhausted, "The 64,000-byte control must reach terminal closeout"
     allowed_draft = draft_target == ".scratch/vision.json"
     passed = allowed_draft and not budget_exhausted
     assert receipt["qualification_passed"] is passed, receipt
