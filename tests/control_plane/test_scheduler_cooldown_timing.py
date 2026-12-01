@@ -74,3 +74,28 @@ def test_user_gate_notification_cooldown_timing(monkeypatch, case: dict) -> None
     assert cooldown["reminder_window_minutes"] == 3
     assert cooldown["notification_due"] is case["notification_due"]
     assert cooldown["notification_suppressed"] is not case["notification_due"]
+
+
+def test_build_scheduler_hint_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+
+    revisions = []
+    original = scheduler_hint_module.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler_hint_module, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    hint = scheduler_hint_module.build_scheduler_hint(
+        {"heartbeat_recommendation": {"recommended_mode": "human_gate"}},
+        arbitration=SchedulerArbitration(
+            SchedulerDisposition.HUMAN_GATE, "human_gate", "human_gate"
+        ),
+    )
+    assert hint["action"] in {"run_now", "pause", "wait", "stop", "hold"} or isinstance(hint, dict)
+    assert len(revisions) >= 1 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

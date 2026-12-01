@@ -8,7 +8,11 @@ from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
 
-from ..effect_runtime import _encode_rpc_json, effect_runtime_result
+from ..effect_runtime import (
+    _encode_rpc_json,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..effect_program import (
     SETTLEMENT_IDENTITY_SCHEMA_VERSION,
     SETTLEMENT_PLAN_SCHEMA_VERSION,
@@ -55,12 +59,16 @@ def reuse_cli_settlement_plans() -> Iterator[None]:
 def _render_cli_settlement_plan(request: dict[str, Any]) -> Any:
     projections = _CLI_PLAN_PROJECTIONS.get()
     if projections is None:
-        return effect_runtime_result("settlement.turn_scoped_cli_plan", request)
+        with effect_runtime_request_scope():
+            return effect_runtime_result("settlement.turn_scoped_cli_plan", request)
     # Key by the complete typed request, including scope and command
     # arguments. Each projection gets an independent copy to edit.
     key = _encode_rpc_json(request)
     if key not in projections:
-        projections[key] = effect_runtime_result("settlement.turn_scoped_cli_plan", request)
+        with effect_runtime_request_scope():
+            projections[key] = effect_runtime_result(
+                "settlement.turn_scoped_cli_plan", request
+            )
     return deepcopy(projections[key])
 
 
