@@ -29,6 +29,16 @@ export class UserInputs {
     return null;
   }
 
+  /** Snapshot of every live unanswered input request across all threads. */
+  listPending(): Array<{ inputId: string; threadId: string; turnId: string; request: UserInputRequest }> {
+    return [...this.pending.entries()].map(([inputId, p]) => ({
+      inputId,
+      threadId: p.threadId,
+      turnId: p.turnId,
+      request: p.request,
+    }));
+  }
+
   request(threadId: string, turnId: string, request: UserInputRequest): Promise<UserInputAnswer> {
     // A decision already made is said and done in one event: the log carries the request and its
     // answer together, so a reload shows the record without ever asking about it again.

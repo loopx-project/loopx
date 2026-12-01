@@ -101,6 +101,124 @@ export interface StewardSessionReadResult {
   chunks: StewardSessionReadChunk[];
   nextCursor: string | null;
 }
+
+export type StewardOwnerStep = 'money' | 'outward' | 'irreversible';
+
+export interface StewardConcernRecord {
+  id: string;
+  title: string;
+  conditionSummary: string;
+  targetThreadId: string | null;
+  originLaneKey: string;
+  status: 'open' | 'reported' | 'cancelled';
+  reportText: string | null;
+  reportEvidence: string | null;
+  acknowledgedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface StewardFollowupRecord {
+  id: string;
+  prompt: string;
+  dueAt: string;
+  everyMinutes: number | null;
+  threadId: string | null;
+  status: 'scheduled' | 'due' | 'fired' | 'cancelled';
+  lastFiredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type StewardInlineCard =
+  | {
+      id: string;
+      kind: 'plan_approval';
+      planId: string;
+      title: string;
+      ownerSteps: StewardOwnerStep[];
+      tasks: Array<{
+        taskId: string;
+        title: string;
+        objective: string;
+        doneWhen: string[];
+        cwd: string;
+        agent: string;
+        ownerStep: StewardOwnerStep | null;
+      }>;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      kind: 'thread_approval';
+      approvalId: string;
+      threadId: string;
+      threadTitle: string;
+      title: string;
+      options: Array<{ optionId: string; name: string; kind: string }>;
+    }
+  | {
+      id: string;
+      kind: 'thread_input';
+      inputId: string;
+      threadId: string;
+      threadTitle: string;
+      inputKind: 'question' | 'plan';
+      title: string;
+      plan?: string;
+      questions: UserQuestion[];
+    }
+  | {
+      id: string;
+      kind: 'concern_report';
+      concernId: string;
+      title: string;
+      reportText: string;
+      reportEvidence: string | null;
+      targetThreadId: string | null;
+      closedAt: string | null;
+    }
+  | {
+      id: string;
+      kind: 'followup_due';
+      followupId: string;
+      prompt: string;
+      dueAt: string;
+      everyMinutes: number | null;
+      threadId: string | null;
+    };
+
+export interface StewardSurfaceItem {
+  id: string;
+  kind: 'task' | 'thread';
+  taskId: string | null;
+  threadId: string | null;
+  title: string;
+  agent: string;
+  cwd: string;
+  status: string;
+  summary: string | null;
+  doneWhen: string[];
+  queuedBehindTaskId: string | null;
+  updatedAt: string;
+}
+
+export interface StewardSurfaceSnapshot {
+  generatedAt: string;
+  counts: {
+    needsYou: number;
+    inProgress: number;
+    stewardReviewing: number;
+    openConcerns: number;
+    dueFollowups: number;
+  };
+  inlineCards: StewardInlineCard[];
+  inProgress: StewardSurfaceItem[];
+  stewardReviewing: StewardSurfaceItem[];
+  concerns: StewardConcernRecord[];
+  followups: StewardFollowupRecord[];
+}
 import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/src/model-preferences';
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; required?: boolean }
@@ -1428,6 +1546,30 @@ export class Api {
     if (opts.cursor) q.set('cursor', opts.cursor);
     if (opts.maxChars !== undefined) q.set('maxChars', String(opts.maxChars));
     return this.request('GET', `/api/steward/sessions/read?${q}`, undefined, { signal });
+  }
+  stewardSurface(signal?: AbortSignal): Promise<StewardSurfaceSnapshot> {
+    return this.request('GET', '/api/steward/surface', undefined, { signal });
+  }
+  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: unknown[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  }
+  stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
+  }
+  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
+    return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
+  }
+  stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
+    return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/ack`, {});
+  }
+  stewardCancelConcern(concernId: string): Promise<StewardConcernRecord> {
+    return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/cancel`, {});
+  }
+  stewardAckFollowup(followupId: string): Promise<StewardFollowupRecord> {
+    return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/ack`, {});
+  }
+  stewardCancelFollowup(followupId: string): Promise<StewardFollowupRecord> {
+    return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/cancel`, {});
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }

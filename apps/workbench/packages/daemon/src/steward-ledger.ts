@@ -14,6 +14,11 @@ import {
   type StewardTaskStatus,
   type StewardWorkspacePolicy,
 } from './steward-dispatch.js';
+import {
+  StewardInboxService,
+  type StewardConcernStatus,
+  type StewardFollowupStatus,
+} from './steward-inbox.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 
 const EXTERNAL_HISTORY_CONCURRENCY = 4;
@@ -215,6 +220,7 @@ interface SearchableThreadDoc {
 export class StewardLedgerService {
   readonly gramIndex: GramExclusionIndex;
   readonly dispatch: StewardDispatchService;
+  readonly inbox: StewardInboxService;
   readonly credentialPath: string;
   readonly credentialFile: string;
   readonly socketPath: string;
@@ -237,6 +243,11 @@ export class StewardLedgerService {
       store: deps.store,
       manager: deps.manager,
       adapters: deps.adapters,
+    });
+    this.inbox = new StewardInboxService({
+      store: deps.store,
+      manager: deps.manager,
+      dispatch: this.dispatch,
     });
     const stewardDir = join(deps.dataDir, 'steward');
     mkdirSync(stewardDir, { recursive: true, mode: 0o700 });
@@ -272,6 +283,7 @@ export class StewardLedgerService {
   }
 
   dispose(): void {
+    this.inbox.dispose();
     this.dispatch.dispose();
     rmSync(this.socketPath, { force: true });
     rmSync(this.credentialPath, { force: true });
@@ -1193,6 +1205,53 @@ export function stewardServer(service: StewardLedgerService): Server {
           String(params.id ?? params.planId ?? params.plan_id ?? params.taskId ?? params.task_id ?? ''),
           typeof params.reason === 'string' ? params.reason : undefined,
         );
+      } else if (method === 'steward_concern_create') {
+        result = service.inbox.createConcern({
+          title: String(params.title ?? ''),
+          conditionSummary: typeof (params.conditionSummary ?? params.condition_summary) === 'string'
+            ? String(params.conditionSummary ?? params.condition_summary)
+            : undefined,
+          targetThreadId: typeof (params.targetThreadId ?? params.target_thread_id) === 'string'
+            ? String(params.targetThreadId ?? params.target_thread_id)
+            : null,
+          originLaneKey: typeof (params.originLaneKey ?? params.origin_lane_key) === 'string'
+            ? String(params.originLaneKey ?? params.origin_lane_key)
+            : undefined,
+        });
+      } else if (method === 'steward_concern_report') {
+        result = service.inbox.reportConcern({
+          id: String(params.id ?? params.concernId ?? params.concern_id ?? ''),
+          summary: String(params.summary ?? params.reportText ?? params.report_text ?? ''),
+          evidence: typeof params.evidence === 'string' ? params.evidence : null,
+        });
+      } else if (method === 'steward_concern_list') {
+        result = {
+          concerns: service.inbox.listConcerns({
+            status: typeof params.status === 'string' && params.status ? (params.status as StewardConcernStatus) : null,
+            limit: typeof params.limit === 'number' ? params.limit : undefined,
+          }),
+        };
+      } else if (method === 'steward_followup_schedule') {
+        const rawAfter = params.afterMinutes ?? params.after_minutes;
+        const rawEvery = params.everyMinutes ?? params.every_minutes;
+        result = service.inbox.scheduleFollowup({
+          prompt: String(params.prompt ?? ''),
+          afterMinutes: typeof rawAfter === 'number' ? rawAfter : undefined,
+          dueAt: typeof (params.dueAt ?? params.due_at) === 'string' ? String(params.dueAt ?? params.due_at) : undefined,
+          everyMinutes: typeof rawEvery === 'number' ? rawEvery : null,
+          threadId: typeof (params.threadId ?? params.thread_id) === 'string' ? String(params.threadId ?? params.thread_id) : null,
+        });
+      } else if (method === 'steward_followup_list') {
+        result = {
+          followups: service.inbox.listFollowups({
+            status: typeof params.status === 'string' && params.status ? (params.status as StewardFollowupStatus) : null,
+            limit: typeof params.limit === 'number' ? params.limit : undefined,
+          }),
+        };
+      } else if (method === 'steward_followup_cancel') {
+        result = service.inbox.cancelFollowup(String(params.id ?? params.followupId ?? params.followup_id ?? ''));
+      } else if (method === 'steward_surface') {
+        result = service.inbox.surface();
       } else {
         throw new HttpError(400, `unsupported_steward_method:${method}`);
       }

@@ -1031,6 +1031,76 @@ export function createHttpServer(deps: HttpDeps): Server {
       }));
     }
 
+    if (method === 'GET' && path === '/api/steward/surface') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward surface unavailable');
+      return sendJson(res, 200, deps.stewardLedger.inbox.surface());
+    }
+
+    if (path === '/api/steward/concerns') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward concerns unavailable');
+      if (method === 'GET') {
+        const status = url.searchParams.get('status') as NonNullable<Parameters<typeof deps.stewardLedger.inbox.listConcerns>[0]>['status'];
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        return sendJson(res, 200, { concerns: deps.stewardLedger.inbox.listConcerns({ status: status || null, limit }) });
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, deps.stewardLedger.inbox.createConcern({
+          title: typeof body.title === 'string' ? body.title : '',
+          conditionSummary: typeof body.conditionSummary === 'string' ? body.conditionSummary : undefined,
+          targetThreadId: typeof body.targetThreadId === 'string' ? body.targetThreadId : null,
+          originLaneKey: typeof body.originLaneKey === 'string' ? body.originLaneKey : undefined,
+        }));
+      }
+    }
+
+    const stewardConcernMatch = /^\/api\/steward\/concerns\/([^/]+)\/(report|ack|cancel)$/.exec(path);
+    if (method === 'POST' && stewardConcernMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward concerns unavailable');
+      const concernId = decodeURIComponent(stewardConcernMatch[1]!);
+      if (stewardConcernMatch[2] === 'ack') {
+        return sendJson(res, 200, deps.stewardLedger.inbox.acknowledgeConcern(concernId));
+      }
+      if (stewardConcernMatch[2] === 'cancel') {
+        return sendJson(res, 200, deps.stewardLedger.inbox.cancelConcern(concernId));
+      }
+      const body = await readJson(req);
+      return sendJson(res, 200, deps.stewardLedger.inbox.reportConcern({
+        id: concernId,
+        summary: typeof body.summary === 'string' ? body.summary : '',
+        evidence: typeof body.evidence === 'string' ? body.evidence : null,
+      }));
+    }
+
+    if (path === '/api/steward/followups') {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward followups unavailable');
+      if (method === 'GET') {
+        const status = url.searchParams.get('status') as NonNullable<Parameters<typeof deps.stewardLedger.inbox.listFollowups>[0]>['status'];
+        const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+        return sendJson(res, 200, { followups: deps.stewardLedger.inbox.listFollowups({ status: status || null, limit }) });
+      }
+      if (method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 201, deps.stewardLedger.inbox.scheduleFollowup({
+          prompt: typeof body.prompt === 'string' ? body.prompt : '',
+          afterMinutes: typeof body.afterMinutes === 'number' ? body.afterMinutes : undefined,
+          dueAt: typeof body.dueAt === 'string' ? body.dueAt : undefined,
+          everyMinutes: typeof body.everyMinutes === 'number' ? body.everyMinutes : null,
+          threadId: typeof body.threadId === 'string' ? body.threadId : null,
+        }));
+      }
+    }
+
+    const stewardFollowupMatch = /^\/api\/steward\/followups\/([^/]+)\/(ack|cancel)$/.exec(path);
+    if (method === 'POST' && stewardFollowupMatch) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward followups unavailable');
+      const followupId = decodeURIComponent(stewardFollowupMatch[1]!);
+      if (stewardFollowupMatch[2] === 'ack') {
+        return sendJson(res, 200, deps.stewardLedger.inbox.ackFollowup(followupId));
+      }
+      return sendJson(res, 200, deps.stewardLedger.inbox.cancelFollowup(followupId));
+    }
+
     // GET /api/machine-usage?hours=1|24|168&model=&launcher=: this machine's tokens by minute,
     // model and launcher, read off the agents' own transcripts.
     if (method === 'GET' && path === '/api/machine-usage') {

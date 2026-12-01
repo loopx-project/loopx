@@ -315,3 +315,164 @@
   font-size: 12px;
   color: var(--muted);
 }
+
+/* Slice 2: single-pane inline cards, status dock pills & folded background rounds */
+.steward-inline-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0 4px;
+}
+.steward-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--surface, #fff);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.steward-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+}
+.steward-card-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.steward-card-badge.is-warn {
+  background: color-mix(in srgb, var(--warn, #b76e18) 14%, transparent);
+  color: var(--warn, #b76e18);
+}
+.steward-card-badge.is-ok {
+  background: color-mix(in srgb, #1f8a52 14%, transparent);
+  color: #1f8a52;
+}
+.steward-card-chip {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--surface-2, rgba(31, 30, 28, 0.06));
+  color: var(--muted);
+}
+.steward-card-source {
+  color: var(--muted);
+}
+.steward-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.steward-card-body,
+.steward-card-meta {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.steward-card-list {
+  margin: 2px 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.steward-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.steward-card-btn {
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.steward-card-btn.is-primary {
+  background: var(--loopx-blue, #2563eb);
+  border-color: var(--loopx-blue, #2563eb);
+  color: #fff;
+}
+.steward-card-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.steward-card-link {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.steward-card-err {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger, #c43b3b);
+}
+.steward-card-inline-reply {
+  display: flex;
+  gap: 6px;
+  flex: 1 1 200px;
+}
+.steward-card-inline-reply input {
+  flex: 1;
+  min-width: 120px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+}
+.steward-dock-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+.steward-dock-dot.is-working {
+  background: var(--loopx-blue, #2563eb);
+}
+.steward-dock-dot.is-neutral {
+  background: var(--muted, #888);
+}
+.steward-tray-with-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.steward-tray-stop {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.steward-bg-fold {
+  margin: 4px 0;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 6px 10px;
+  background: var(--surface-2, rgba(31, 30, 28, 0.03));
+}
+.steward-bg-fold-summary {
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.steward-bg-fold-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

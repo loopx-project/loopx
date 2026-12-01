@@ -305,6 +305,8 @@ export { HttpError };
 interface PendingApproval {
   threadId: string;
   turnId: string;
+  title: string;
+  options: Array<{ optionId: string; name: string; kind: string }>;
   /** The option ids the agent offered. Anything else is refused instead of being passed on. */
   optionIds: string[];
   resolve(decision: ApprovalDecision): void;
@@ -475,6 +477,23 @@ export class ThreadManager {
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** Snapshot of every live pending approval request across all threads. */
+  listPendingApprovals(): Array<{
+    approvalId: string;
+    threadId: string;
+    turnId: string;
+    title: string;
+    options: Array<{ optionId: string; name: string; kind: string }>;
+  }> {
+    return [...this.approvals.entries()].map(([approvalId, p]) => ({
+      approvalId,
+      threadId: p.threadId,
+      turnId: p.turnId,
+      title: p.title,
+      options: p.options,
+    }));
   }
 
   /** Directory browsing permissions include the personal directory, but not scratch threads. */
@@ -3892,6 +3911,8 @@ export class ThreadManager {
           this.approvals.set(approvalId, {
             threadId,
             turnId,
+            title: req.title,
+            options: req.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
             optionIds: req.options.map((o) => o.optionId),
             resolve: (decision) => {
               this.emitThreadEvent(threadId, turnId, 'approval.resolved', { approvalId, decision });
