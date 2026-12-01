@@ -612,8 +612,25 @@ no v4 publication. The same wheel reopened persisted v4 in a new process
 without a model request. [The upstream fix](https://github.com/deepseek-ai/deepseek-harness/commit/bebb3fb7d3c7241aa635e50257ad1dd707e28ed9)
 makes the migration worker's path usable by the embedded filesystem and adds a
 v3 restore and packaged restart regression. The published `0.2.2rc2` wheels
-predate that fix. LoopX still pins `0.1.5rc1`. Default adoption requires a
-released, matching SDK and runtime pair and a packaged migration check.
+predate that fix. LoopX still pins `0.1.5rc1`.
+
+An installed Core 2.4.1 wheel built from `main` ran the first Turn with
+`0.1.5rc1` on File and SQLite. It left native v3 history and no ordinary
+profile binding. After installing `0.2.2rc2`, the
+ordinary second Turn tried the existing native ID and was refused as a
+duplicate. Explicit SDK restoration reached the separate worker load
+failure. Both paths kept the v3 history and original journal byte-identical,
+issued zero additional model requests and debits, and allowed replay of the
+settled first Turn without launching the Host. The same-version `0.2.2rc2`
+control continued one native session and settled both Turns once on each
+backend. These checks used fixed model responses on a local endpoint.
+[Tested LoopX source](https://github.com/loopx-project/loopx/tree/250932eee1eafd0c926cd2d498f5a11870c78432).
+
+Default adoption needs a released matching SDK and runtime pair, proof that
+the installed runtime migrates v3, and an authority-checked way to bind a
+legacy session to its Goal, Agent, Todo and launch profile before resuming
+it. Verify preservation of the original journal and once-only settlement
+through the installed CLI across processes.
 Ordinary DeepSeek admission, recovery, matched accepted outcomes and complete
 costs remain open on the real model profile.
 
