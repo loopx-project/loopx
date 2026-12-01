@@ -1247,3 +1247,50 @@ def test_progressive_result_reads_follow_real_cli_and_reject_stale_pages(tmp_pat
     assert read.returncode != 0
     assert "restart at result_offset 0" in json.loads(read.stdout)["error"]
     assert explore_turn_context(**keys)["graph"]["result_page"]["total"] == 8
+
+
+def test_result_writeback_prepare_and_deliver_share_request_scope(tmp_path, monkeypatch):
+    from loopx.capabilities.explore import result_writeback
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def spy_normalize(att, **_kw):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            **att,
+            "node_id": "q1",
+            "evidence_refs": [],
+            "work_yardstick_decision": {"decision": "advance"},
+        }
+
+    def fake_effect(method, _payload):
+        assert method == "work_item.yardstick.continuation"
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"source_snapshot": "snap-1"}
+
+    monkeypatch.setattr(result_writeback, "normalize_result_attachment", spy_normalize)
+    monkeypatch.setattr(result_writeback, "_policy", lambda *_a, **_kw: ({}, True, {"enabled": True}))
+    monkeypatch.setattr(result_writeback, "list_goal_todos", lambda **_kw: {"todo": {"claimed_by": "a1"}})
+    monkeypatch.setattr(result_writeback, "_events", lambda *_a, **_kw: [{"node_id": "q1", "node_kind": "question", "title": "Q", "summary": "S"}])
+    monkeypatch.setattr(result_writeback, "build_explore_result_projection", lambda *_a, **_kw: {"nodes": [], "findings": []})
+    monkeypatch.setattr(result_writeback, "effect_runtime_result", fake_effect)
+    monkeypatch.setattr(result_writeback, "_evolves_question", lambda *_a, **_kw: False)
+    monkeypatch.setattr(result_writeback, "update_goal_todo", lambda **_kw: {"ok": True, "todo": {}})
+
+    out = result_writeback.prepare_result_attachment(
+        {"question": "Q"},
+        registry_path=tmp_path / "reg.json",
+        runtime_root=tmp_path,
+        goal_id="g1",
+        agent_id="a1",
+        todo_id="t1",
+        turn_instance_id="turn-1",
+        _current_events=[],
+        _link_options={"todo_id": "t1"},
+    )
+    assert out["node_id"] == "q1"
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

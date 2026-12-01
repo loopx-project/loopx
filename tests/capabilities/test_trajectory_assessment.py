@@ -433,3 +433,34 @@ def test_execute_rejects_forged_key_before_creating_files(prepared, tmp_path):
     with pytest.raises(ValueError, match="key mismatch"):
         execute(prepared, tmp_path / "must-not-exist", codex="must-not-run")
     assert not (tmp_path / "must-not-exist").exists()
+
+
+def test_trajectory_assessment_execute_shares_request_scope(tmp_path, monkeypatch):
+    from loopx.capabilities.benchmark_toolkit import trajectory_assessment as ta
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    job_dir = tmp_path / "jobs" / "k1"
+    job_dir.mkdir(parents=True)
+    (job_dir / "receipt.json").write_text(json.dumps({"status": "succeeded", "attempt": 1}), encoding="utf-8")
+    (job_dir / "model-output.json").write_text(json.dumps({"assessments": []}), encoding="utf-8")
+
+    def fake_effect(method, _payload):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if method == "benchmark.trajectory.prepare":
+            return {"analysis_key": "k1", "input": {}, "config": {}}
+        if method == "benchmark.trajectory.qualify":
+            return {"ok": True, "display": {"coverage": {"missing": 0}}}
+        raise AssertionError(f"unexpected method: {method}")
+
+    monkeypatch.setattr(ta, "effect_runtime_result", fake_effect)
+    monkeypatch.setattr(ta, "read_job", lambda _d: {"status": "succeeded", "attempt": 1})
+    monkeypatch.setattr(ta, "_result_proof", lambda _d, _p: {"input_sha256": "x", "assessment_sha256": "y"})
+
+    res = ta.execute({"analysis_key": "k1", "input": {}, "config": {}}, tmp_path / "jobs")
+    assert res["reused"] is True
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

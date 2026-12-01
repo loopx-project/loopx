@@ -14,7 +14,7 @@ import subprocess
 import time
 from typing import Any
 
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..native_chat.codex_context import shared_chatgpt_transport
 
 
@@ -89,6 +89,7 @@ def _observed_usage(directory: Path) -> dict | None:
     return usage
 
 
+@effect_runtime_request_scope()
 def execute(
     prepared: dict[str, Any],
     output_root: Path,

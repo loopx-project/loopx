@@ -16,7 +16,7 @@ from typing import Any
 
 from ...chat_store import _read_json
 from ...control_plane.coordination.local_authority import CanonicalAuthorityRequired
-from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ...control_plane.todos.list_readback import list_goal_todos
 from ...file_lock import exclusive_file_lock, try_exclusive_file_lock, write_json_atomic
 from .goal_channel_transport import call, json_payload, lark_args
@@ -217,6 +217,7 @@ class LarkOwnerAttention:
         return dict(effect_runtime_result("presentation.owner_attention.observe",
                     {"state": state, "id": row["id"], "event": event, "now": time.time(), **facts}))
 
+    @effect_runtime_request_scope()
     def configure(self, *, binding_id: str, binding_revision: int, revision: int, enabled: bool) -> None:
         if (type(enabled) is not bool or type(revision) is not int or type(binding_revision) is not int):
             raise ValueError("select the current notification settings")
@@ -249,6 +250,7 @@ class LarkOwnerAttention:
         return {"message_id": row["message_id"], "chat_id": message["chat_id"], "app_id": sender["id"],
                 "message_sha256": hashlib.sha256(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()} if matches else None
 
+    @effect_runtime_request_scope()
     def reconcile(self) -> int:
         verified = 0
         # Each binding has one fenced outbox across processes. The caller uses
