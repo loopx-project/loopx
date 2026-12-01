@@ -142,7 +142,7 @@ def test_original_queue_returns_missing_final_message_from_retained_native_resul
 
 @pytest.mark.parametrize("status, expected", [
     ("DONE", "completed"), ("ERROR", "failed"), ("RUNNING", None),
-    ("GENERATING", None), ("WAITING", None), ("CANCELED", None), ("CLEARED", None),
+    ("GENERATING", None), ("WAITING", None), ("CANCELED", "completed"), ("CLEARED", None),
 ])
 def test_native_code_action_reports_only_its_observed_tool_result(tmp_path, status, expected):
     from loopx.capabilities.native_chat.antigravity_activity import AntigravityActivity
@@ -258,12 +258,14 @@ def test_native_running_poll_reuses_only_complete_steps_for_the_current_input(
     tmp_path, language_server, monkeypatch, embedded,
 ):
     from test_antigravity_steward_adapter import adapter_for, _native_clock, _native_frames
+    from loopx.chat_agent import CodexChatAgentError
 
     adapter = adapter_for(tmp_path)
     older_input = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
         "userInput": {"items": [{"text": "An earlier request"}]}}
     frames = _native_frames()
+    frames[0]["steps"][-1]["plannerResponse"]["response"] = "progress 0\n"
     for frame in frames:
         for index, step in enumerate(frame["steps"], start=1):
             step["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = index
@@ -297,9 +299,25 @@ def test_native_running_poll_reuses_only_complete_steps_for_the_current_input(
 
     monkeypatch.setattr(native, "_rpc_post", read)
     events = []
-    result = adapter.start_turn("Return the original result", event_sink=lambda kind, data: events.append((kind, data)))
+
+    def event_sink(kind, data):
+        events.append((kind, data))
+
+    if embedded == "foreign":
+        with pytest.raises(CodexChatAgentError) as failure:
+            adapter.start_turn("Return the original result", event_sink=event_sink)
+        assert failure.value.error_code == "antigravity_transport_error"
+        assert [kind for kind, _ in events] == ["turn.started"]
+        assert not detail_reads
+        assert language_server["cancelled"].is_set()
+        methods = [method for method, _ in language_server["calls"]]
+        assert methods.count("SendUserCascadeMessage") == 1
+        assert methods[-2:] == ["CancelCascadeInvocation", "GetCascadeTrajectory"]
+        return
+
+    result = adapter.start_turn("Return the original result", event_sink=event_sink)
     assert result["message"] == "native final"
-    assert any(kind == "answer.delta" and "progress" in data["text"] for kind, data in events)
+    assert "".join(data["text"] for kind, data in events if kind == "answer.delta") == "progress 0\n"
     assert "Stale embedded final" not in json.dumps(events)
     assert detail_reads.count("CASCADE_RUN_STATUS_IDLE") == 1
     assert detail_reads.count("CASCADE_RUN_STATUS_RUNNING") == (0 if embedded == "complete" else 4)

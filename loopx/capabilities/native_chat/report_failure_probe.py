@@ -7,6 +7,10 @@ import time
 from typing import Protocol, cast
 
 from ...chat_agent import CodexChatAgentError
+from .antigravity_cascade import _antigravity_has_final_response as _antigravity_has_final_response
+from .antigravity_cascade import _antigravity_has_running_step as _antigravity_has_running_step
+from .antigravity_discovery import _is_strict_int
+from .antigravity_observations import _report_inline_steps, _report_input_start, _steps_block_report_timeout
 
 ProofObject = dict[str, object]
 ProofMapping = Mapping[str, object]
@@ -202,78 +206,117 @@ def _extract_antigravity_turn_cascade(
     return _object_dict(session), started_id, [_object_dict(row) for row in events]
 
 
+def _extract_antigravity_input_anchor(
+    events: Sequence[ProofMapping], upstream_turn_id: object,
+) -> ProofMapping | None:
+    # The cascade extraction has already verified exactly one matching start event.
+    for row in events:
+        payload = _mapping(row.get("payload"))
+        if row.get("kind") == "turn.started" and payload.get("upstream_turn_id") == upstream_turn_id:
+            anchor = payload.get("native_input")
+            return _mapping(anchor) if isinstance(anchor, Mapping) else None
+    return None
+
+
 def _antigravity_trajectory_steps(
     url: str,
     csrf_token: str,
     cascade_id: str,
     traj: ProofMapping,
+    *,
+    start: int = 0,
 ) -> list[ProofObject] | None:
-    """Load complete trajectory steps from an idle Antigravity cascade."""
+    """Read the report steps without discarding observed activity or answers."""
     from .antigravity_adapter import _read_trajectory_steps, _rpc_post
+    from .antigravity_cascade import _require_step_page_identity
+    from .antigravity_discovery import _trajectory_has_required_identity
 
-    trajectory = _mapping(traj.get("trajectory"))
-    if trajectory.get("cascadeId") != cascade_id:
+    if not _trajectory_has_required_identity(traj, cascade_id):
         return None
+    trajectory = _mapping(traj.get("trajectory"))
     total = traj.get("numTotalSteps")
     inline_steps = trajectory.get("steps")
+    inline_report_steps: list[ProofObject] = []
+    if start:
+        if not _is_strict_int(total) or total < start:
+            return None
+        inline_report_steps, covered = _report_inline_steps(inline_steps, start, total)
+        if start == total:
+            return None if _steps_block_report_timeout(inline_report_steps) else []
+        if covered:
+            return inline_report_steps
     if type(total) is int and total > 0:
         if (
-            isinstance(inline_steps, list)
+            not start
+            and isinstance(inline_steps, list)
             and len(inline_steps) == total
             and all(isinstance(step, dict) for step in inline_steps)
         ):
             return [cast(ProofObject, step) for step in inline_steps]
-        try:
-            loaded = _read_trajectory_steps(
-                lambda offset, end: _rpc_post(
-                    url,
-                    csrf_token,
-                    "GetCascadeTrajectorySteps",
-                    {
-                        "cascadeId": cascade_id,
-                        "stepOffset": offset,
-                        "startIndex": offset,
-                        "endIndex": end,
-                    },
-                    timeout=5.0,
-                ).get("steps"),
-                start=0,
-                total=total,
+        def fetch_page(offset: int, end: int) -> object:
+            response = _rpc_post(
+                url,
+                csrf_token,
+                "GetCascadeTrajectorySteps",
+                {
+                    "cascadeId": cascade_id,
+                    "stepOffset": offset,
+                    "startIndex": offset,
+                    "endIndex": end,
+                },
+                timeout=5.0,
             )
-            if loaded is None:
+            _require_step_page_identity(response, cascade_id)
+            return response.get("steps")
+
+        def read_pages() -> list[ProofObject] | None:
+            try:
+                loaded = _read_trajectory_steps(fetch_page, start=start, total=total)
+            except (CodexChatAgentError, OSError, ValueError):
                 return None
-            after = _rpc_post(
-                url, csrf_token, "GetCascadeTrajectory", {"cascadeId": cascade_id}, timeout=2.5
-            )
-        except (CodexChatAgentError, OSError, ValueError):
+            if loaded is None or (start and loaded[1] != total):
+                return None
+            return [step for _, step in loaded[0]]
+
+        if not start:
+            inline_report_steps, _ = _report_inline_steps(inline_steps, start, total)
+        blocking_steps = inline_report_steps if _steps_block_report_timeout(inline_report_steps) else []
+        paged_steps = read_pages()
+        if paged_steps is not None:
+            page_blocks = _steps_block_report_timeout(paged_steps)
+            confirmation: ProofMapping
+            try:
+                confirmation = _rpc_post(
+                    url, csrf_token, "GetCascadeTrajectory", {"cascadeId": cascade_id}, timeout=2.5
+                )
+            except (CodexChatAgentError, OSError, ValueError):
+                confirmation = {}
+            confirmed_total = confirmation.get("numTotalSteps")
+            if (
+                confirmation.get("status") == "CASCADE_RUN_STATUS_IDLE"
+                and confirmed_total == total
+                and (not start or _is_strict_int(confirmed_total))
+                and _trajectory_has_required_identity(confirmation, cascade_id)
+            ):
+                confirmed_steps, _ = _report_inline_steps(
+                    _mapping(confirmation.get("trajectory")).get("steps"), start, total
+                )
+                if _steps_block_report_timeout(confirmed_steps):
+                    blocking_steps.extend(confirmed_steps)
+                if page_blocks or not blocking_steps:
+                    return [*blocking_steps, *paged_steps]
+            elif page_blocks:
+                return blocking_steps or None
+
+        if not blocking_steps:
             return None
-        if (
-            after.get("status") != "CASCADE_RUN_STATUS_IDLE"
-            or after.get("numTotalSteps") != total
-            or _mapping(after.get("trajectory")).get("cascadeId") != cascade_id
-        ):
-            return None
-        return [cast(ProofObject, step) for _, step in loaded[0]]
+        reread_steps = read_pages()
+        if reread_steps is not None and _steps_block_report_timeout(reread_steps):
+            blocking_steps.extend(reread_steps)
+        return blocking_steps
     if total == 0 or (total is None and isinstance(inline_steps, list) and len(inline_steps) == 0):
         return []
     return None
-
-
-def _antigravity_has_running_step(steps: Sequence[ProofMapping]) -> bool:
-    return any(step.get("status") == "CORTEX_STEP_STATUS_RUNNING" for step in steps)
-
-
-def _antigravity_has_final_response(steps: Sequence[ProofMapping]) -> bool:
-    for step in steps:
-        if step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            continue
-        planner = step.get("plannerResponse")
-        if not isinstance(planner, Mapping) or planner.get("toolCalls"):
-            continue
-        answer = planner.get("modifiedResponse") or planner.get("response")
-        if isinstance(answer, str) and answer.strip():
-            return True
-    return False
 
 
 def _probe_antigravity_report_failure(
@@ -287,8 +330,13 @@ def _probe_antigravity_report_failure(
     extracted = _extract_antigravity_turn_cascade(store, original)
     if extracted is None:
         return None
-    _, cascade_id, _ = extracted
+    _, cascade_id, events = extracted
+    input_anchor = _extract_antigravity_input_anchor(events, upstream_turn_id)
+    start = _report_input_start(cascade_id, input_anchor)
+    if start is None:
+        return None
     from .antigravity_adapter import _rpc_post, discover_antigravity_language_server
+    from .antigravity_discovery import _trajectory_has_required_identity
 
     found = discover_antigravity_language_server(
         include_model_config=False,
@@ -304,7 +352,7 @@ def _probe_antigravity_report_failure(
         )
     except (CodexChatAgentError, OSError, ValueError):
         return [cascade_id], None
-    if _mapping(traj.get("trajectory")).get("cascadeId") != cascade_id:
+    if not _trajectory_has_required_identity(traj, cascade_id):
         return [cascade_id], None
     base_proof: ProofObject = {
         "adapter_kind": "antigravity_ls",
@@ -318,7 +366,7 @@ def _probe_antigravity_report_failure(
             "target_in_progress": True,
             "contradicted": True,
         }
-    steps = _antigravity_trajectory_steps(url, csrf_token, cascade_id, traj)
+    steps = _antigravity_trajectory_steps(url, csrf_token, cascade_id, traj, start=start)
     if steps is None:
         return [cascade_id], None
     if _antigravity_has_running_step(steps):
@@ -363,6 +411,7 @@ def observe_antigravity_report_failure(
             cascade_id=cascade_id,
             turn_id=upstream_turn_id,
             native_timeout=native_timeout,
+            input_anchor=_extract_antigravity_input_anchor(events, upstream_turn_id),
             model_id=cast(str | None, session.get("agent_model_id")),
             reasoning_effort=cast(str | None, session.get("agent_reasoning_effort")),
         ),

@@ -14,7 +14,6 @@ from typing import Callable, Mapping, Sequence
 import uuid
 
 from ...chat import (
-    VisibleResponseStreamFilter,
     _turn_prompt,
     parse_agent_response as parse_agent_response,
 )
@@ -40,6 +39,7 @@ from .antigravity_cascade import (
     _max_cascade_steps,
     _native_completion_facts,
     _read_trajectory_steps as _read_trajectory_steps,
+    _require_step_page_identity,
     _running_snapshot_steps,
     _turn_progress_snapshot as _turn_progress_snapshot,
     _validate_review_envelope,
@@ -60,12 +60,15 @@ from .antigravity_discovery import (
     ANTIGRAVITY_MODEL_OPTIONS,
     ANTIGRAVITY_MODEL_PLACEHOLDERS,
     EventSink,
-    _as_int,
     _cascade_summary_entry,
+    _checked_poll_step_count,
     _is_dict,
+    _is_strict_int,
     _local_url as _local_url,
     _rpc_post as _rpc_post,
     _subdict,
+    _trajectory_identity_matches,
+    _trajectory_is_idle_for,
     resolve_antigravity_model_placeholder,
 )
 
@@ -210,12 +213,14 @@ class AntigravityAdapter:
     @staticmethod
     def failed_report_observation(
         *, cascade_id: str, turn_id: str, native_timeout: bool,
+        input_anchor: JsonMap | None = None,
         model_id: str | None = None, reasoning_effort: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> JsonDict | None:
         """Read an idle Antigravity cascade and capacity without starting or mutating work."""
         return _obs.observe_failed_report(
             cascade_id=cascade_id, turn_id=turn_id, native_timeout=native_timeout,
+            input_anchor=input_anchor,
             model_id=model_id, reasoning_effort=reasoning_effort, env=env,
             discover_fn=discover_antigravity_language_server, rpc_post_fn=_rpc_post,
             monotonic_fn=lambda: time.monotonic(), now_epoch_fn=lambda: time.time(),
@@ -348,16 +353,17 @@ class AntigravityAdapter:
                     ls_url, csrf_token, "GetCascadeTrajectory",
                     {"cascadeId": cascade_id}, timeout=10.0,
                 )
-                if _is_dict(traj) and traj.get("trajectory"):
-                    resumed = True
+                if _is_dict(traj) and traj.get("trajectory") and _trajectory_identity_matches(traj, cascade_id):
                     raw_steps = _subdict(traj, "trajectory").get("steps")
                     fallback_len = len(raw_steps) if isinstance(raw_steps, list) else 0
-                    total_steps = _as_int(traj.get("numTotalSteps")) or fallback_len
-                    rotate_now = (
-                        max_steps > 0 and total_steps >= max_steps
-                        and traj.get("status") != "CASCADE_RUN_STATUS_RUNNING"
-                        and history is not None
-                    )
+                    total_steps = traj.get("numTotalSteps", fallback_len)
+                    if _is_strict_int(total_steps) and total_steps >= 0:
+                        resumed = True
+                        rotate_now = (
+                            max_steps > 0 and total_steps >= max_steps
+                            and traj.get("status") != "CASCADE_RUN_STATUS_RUNNING"
+                            and history is not None
+                        )
             except CodexChatAgentError as exc:
                 resumed = False
                 if (
@@ -371,9 +377,11 @@ class AntigravityAdapter:
                         )
                     except CodexChatAgentError:
                         entry = None
+                    summary_steps = entry.get("stepCount") if entry is not None else None
                     if (
                         entry is not None
-                        and _as_int(entry.get("stepCount")) >= max_steps
+                        and _is_strict_int(summary_steps)
+                        and summary_steps >= max_steps
                         and entry.get("status") != "CASCADE_RUN_STATUS_RUNNING"
                     ):
                         rotate_now = True
@@ -524,6 +532,11 @@ class AntigravityAdapter:
             before_traj = self._post(
                 "GetCascadeTrajectory", {"cascadeId": target_cascade_id}, timeout=10.0,
             )
+            if not _trajectory_identity_matches(before_traj, target_cascade_id):
+                raise CodexChatAgentError(
+                    "Antigravity returned trajectory data with an incompatible conversation identity.",
+                    gate=None, error_code="resume_failed",
+                )
             if before_traj.get("status") != "CASCADE_RUN_STATUS_IDLE":
                 if event_sink is not None:
                     event_sink("agent.phase", {
@@ -535,7 +548,13 @@ class AntigravityAdapter:
                     "The original Antigravity conversation is still active. Stop it in Antigravity before retrying.",
                     gate=None, error_code="resume_failed",
                 )
-            start_step_index = _as_int(before_traj.get("numTotalSteps"))
+            step_count = before_traj.get("numTotalSteps")
+            if not _is_strict_int(step_count) or step_count < 0:
+                raise CodexChatAgentError(
+                    "Antigravity returned an invalid trajectory step count.",
+                    gate=None, error_code="resume_failed",
+                )
+            start_step_index = step_count
             if (
                 not self._read_only_review
                 and self._max_cascade_steps > 0
@@ -575,11 +594,9 @@ class AntigravityAdapter:
                     self._system_primed = True
                     self._pending_history.clear()
 
-        stream_filter = VisibleResponseStreamFilter()
+        answer_stream = _cascade._AntigravityAnswerStream()
         emitted_visible_delta = False
-        emitted_text_by_step: dict[int, str] = {}
         activity = AntigravityActivity(self.work_dir)
-        latest_response_text = ""
         effective_idle_timeout = (
             self.idle_timeout_sec if idle_timeout_sec is None else idle_timeout_sec
         )
@@ -603,6 +620,8 @@ class AntigravityAdapter:
         previous_progress: list[tuple[object, ...]] | None = None
         saw_running_or_new_step = False
         observed_native_errors: set[int] = set()
+        tool_call_steps: dict[str, int] = {}
+        native_step_progress: dict[tuple[int, str], _cascade._NativeStepProgress] = {}
         incomplete_running_polls = 0
         observation_limit = 10.0
 
@@ -705,7 +724,7 @@ class AntigravityAdapter:
                 summary = _cascade_summary_entry(summaries_resp, target_cascade_id)
                 if summary is not None:
                     s_status = str(summary.get("status") or "")
-                    s_total = _as_int(summary.get("stepCount") or summary.get("numTotalSteps"))
+                    s_total = _checked_poll_step_count(summary.get("stepCount", summary.get("numTotalSteps")))
                     mod_key = (s_status, s_total, summary.get("lastModifiedTime"))
                     now = time.monotonic()
                     if s_status == "CASCADE_RUN_STATUS_RUNNING":
@@ -726,8 +745,13 @@ class AntigravityAdapter:
                 traj = observe("GetCascadeTrajectory", {}, final_read_deadline)
                 if traj is None:
                     continue
+                if not _trajectory_identity_matches(traj, target_cascade_id):
+                    raise CodexChatAgentError(
+                        "Antigravity returned trajectory data with an incompatible conversation identity while polling.",
+                        gate=None, error_code="antigravity_transport_error",
+                    )
             status = str(traj.get("status") or "")
-            total_steps = _as_int(traj.get("numTotalSteps"))
+            total_steps = _checked_poll_step_count(traj.get("numTotalSteps"))
             if status == "CASCADE_RUN_STATUS_RUNNING" or total_steps > start_step_index:
                 saw_running_or_new_step = True
 
@@ -751,7 +775,10 @@ class AntigravityAdapter:
                             {"stepOffset": offset, "startIndex": offset, "endIndex": end},
                             final_read_deadline,
                         )
-                        return None if steps_resp is None else steps_resp.get("steps", _MISSING_STEPS)
+                        if steps_resp is None:
+                            return None
+                        _require_step_page_identity(steps_resp, target_cascade_id)
+                        return steps_resp.get("steps", _MISSING_STEPS)
 
                     try:
                         loaded = _read_trajectory_steps(
@@ -774,25 +801,34 @@ class AntigravityAdapter:
                     incomplete_running_polls = 0
                     current_steps, observed_total = loaded
                 if current_steps:
-                    text_now, step_emitted = _cascade._process_turn_steps(
+                    native_step_progress.update(_cascade._observed_native_step_progress(current_steps, native_step_progress))
+                    step_emitted = _cascade._process_turn_steps(
                         current_steps,
                         runtime_profile=self.runtime_profile,
                         read_only_review=self._read_only_review,
                         event_sink=event_sink,
                         activity=activity,
-                        stream_filter=stream_filter,
-                        emitted_text_by_step=emitted_text_by_step,
+                        native_step_progress=native_step_progress,
+                        answer_stream=answer_stream,
                         observed_native_errors=observed_native_errors,
                         on_retire_active_turn=self._retire_active_turn,
                     )
-                    if text_now:
-                        latest_response_text = text_now
                     if step_emitted:
                         emitted_visible_delta = True
 
-            progress = _turn_progress_snapshot(current_steps)
+            previous_tool_count = len(tool_call_steps)
+            # A repeated declaration must not reopen the error fence at a later step.
+            for call_id, index in _cascade._planned_tool_call_steps(current_steps, native_step_progress).items():
+                tool_call_steps.setdefault(call_id, index)
+            progress = _turn_progress_snapshot(
+                current_steps,
+                answer_text_by_step=answer_stream.text_by_step,
+                thinking_digests=activity.thinking_digests,
+                tool_plan_steps=set(tool_call_steps.values()),
+                native_step_progress=native_step_progress,
+            )
             now = time.monotonic()
-            if progress and progress != previous_progress:
+            if (progress and progress != previous_progress) or len(tool_call_steps) > previous_tool_count:
                 previous_progress, last_progress_at = progress, now
                 idle_status_since = now if status == "CASCADE_RUN_STATUS_IDLE" else None
             elif status == "CASCADE_RUN_STATUS_IDLE":
@@ -812,14 +848,16 @@ class AntigravityAdapter:
                 and status == "CASCADE_RUN_STATUS_IDLE"
                 and observed_total == total_steps
             ):
-                if _cascade._verify_idle_terminal(
+                current_steps = _cascade._discard_canceled_command_replays(current_steps, native_step_progress)
+                final_response_text = _cascade._verify_idle_terminal(
                     current_steps,
                     full_prompt=full_prompt,
                     read_only_review=self._read_only_review,
                     idle_expired=idle_expired,
                     timeout_fn=timeout,
                     on_retire_active_turn=self._retire_active_turn,
-                ):
+                )
+                if final_response_text is not None:
                     break
             elif idle_expired:
                 timeout("idle")
@@ -830,20 +868,16 @@ class AntigravityAdapter:
                 **_native_completion_facts(target_cascade_id, current_steps),
                 "upstream_turn_id": turn_id,
             })
-            tail = stream_filter.finish()
-            if tail:
-                emitted_visible_delta = True
-                event_sink("answer.delta", {"text": tail})
+            if not answer_stream.paused:
+                tail = answer_stream.filter.finish()
+                if tail:
+                    emitted_visible_delta = True
+                    event_sink("answer.delta", {"text": tail})
 
-        if not latest_response_text.strip():
-            raise CodexChatAgentError(
-                "Antigravity cascade finished without a planner response",
-                gate=None, error_code="empty_agent_response",
-            )
         if self._read_only_review:
-            _validate_review_envelope(latest_response_text)
+            _validate_review_envelope(final_response_text)
         parsed = _parse_native_final_response(
-            latest_response_text, work_dir=self.work_dir, team_plan_context=self.team_plan_context,
+            final_response_text, work_dir=self.work_dir, team_plan_context=self.team_plan_context,
         )
         if not isolated_cascade and not self._read_only_review:
             self._recent_history = _rollover_history([
@@ -852,7 +886,7 @@ class AntigravityAdapter:
                 {"role": "assistant", "content": str(parsed.get("message") or "")},
             ])
         if event_sink is not None:
-            if not emitted_visible_delta and str(parsed.get("message") or "").strip():
+            if not answer_stream.paused and not emitted_visible_delta and str(parsed.get("message") or "").strip():
                 event_sink("answer.delta", {"text": str(parsed["message"])})
             event_sink("answer.final", {"response": parsed})
         return parsed
@@ -879,7 +913,7 @@ class AntigravityAdapter:
                     trajectory = self._post(
                         "GetCascadeTrajectory", {"cascadeId": target_cascade_id}, timeout=2.0,
                     )
-                    if trajectory.get("status") == "CASCADE_RUN_STATUS_IDLE":
+                    if _trajectory_is_idle_for(trajectory, target_cascade_id):
                         break
                     if time.monotonic() >= deadline:
                         raise CodexChatAgentError(

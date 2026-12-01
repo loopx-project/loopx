@@ -8,7 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Callable, Mapping, Protocol, Sequence
+from typing import Callable, Mapping, NamedTuple, Protocol, Sequence
 
 from ...chat import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -20,11 +20,13 @@ from ...chat import (
 from ...chat_agent import CodexChatAgentError
 from .antigravity_activity import AntigravityActivity
 from .antigravity_contracts import (
+    INTERRUPTED_PLANNER_STATUSES,
     AntigravityRpcResponseDict,
     IndexedStep,
     JsonDict,
     JsonMap,
     JsonSeq,
+    planner_tool_declarations_allowed,
 )
 from .antigravity_discovery import (
     DiscoverFn,
@@ -35,6 +37,8 @@ from .antigravity_discovery import (
     _opt_dict,
     _rpc_post,
     _subdict,
+    _trajectory_has_required_identity,
+    _trajectory_identity_matches,
     discover_antigravity_language_server,
 )
 from .manager_input import manager_input_matches
@@ -47,6 +51,13 @@ _SETTLED_STEP_STATUSES = {
     "CORTEX_STEP_STATUS_ERROR",
     "CORTEX_STEP_STATUS_CANCELED",
     "CORTEX_STEP_STATUS_CLEARED",
+}
+
+_NATIVE_PROGRESS_STEP_TYPES = {
+    "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+    "CORTEX_STEP_TYPE_RUN_COMMAND",
+    "CORTEX_STEP_TYPE_VIEW_FILE",
+    "CORTEX_STEP_TYPE_CODE_ACTION",
 }
 
 _MISSING_STEPS = object()
@@ -112,6 +123,32 @@ def _start_cascade(
             error_code="antigravity_start_failed",
         )
     return cascade_id
+
+
+def _antigravity_has_running_step(steps: Sequence[object]) -> bool:
+    return any(
+        isinstance(step, Mapping) and step.get("status") == "CORTEX_STEP_STATUS_RUNNING" for step in steps
+    )
+
+
+def _antigravity_has_final_response(steps: Sequence[object]) -> bool:
+    for step in steps:
+        if not isinstance(step, Mapping) or step.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            continue
+        planner = step.get("plannerResponse")
+        if not isinstance(planner, Mapping) or planner.get("toolCalls"):
+            continue
+        status = step.get("status")
+        if (
+            status in ("CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_ERROR")
+            or (status == "CORTEX_STEP_STATUS_DONE"
+                and planner.get("stopReason") == "STOP_REASON_CLIENT_STREAM_ERROR")
+        ):
+            continue
+        for answer in (planner.get("response"), planner.get("modifiedResponse")):
+            if isinstance(answer, str) and answer.strip():
+                return True
+    return False
 
 
 def _step_allows_completed_turn(step: JsonMap, *, final: JsonMap) -> bool:
@@ -209,6 +246,14 @@ def _observed_turn_steps(
     if [index for index, _ in current] != list(range(start, total)):
         raise ValueError("Antigravity trajectory coverage is incomplete")
     return current, covered
+
+
+def _require_step_page_identity(response: JsonMap, cascade_id: str) -> None:
+    if not _trajectory_identity_matches(response, cascade_id):
+        raise CodexChatAgentError(
+            "Antigravity returned a step page with an incompatible conversation identity.",
+            gate=None, error_code="antigravity_transport_error",
+        )
 
 
 def _read_trajectory_steps(
@@ -309,9 +354,13 @@ def _running_snapshot_steps(
 
 
 def _check_positive_timeout(value: float | None, label: str = "hard") -> None:
-    if value is not None and (
-        type(value) not in (int, float) or not math.isfinite(value) or value <= 0
-    ):
+    try:
+        invalid = value is not None and (
+            type(value) not in (int, float) or value <= 0 or not math.isfinite(value)
+        )
+    except OverflowError:
+        invalid = True
+    if invalid:
         raise ValueError(f"Antigravity {label} timeout must be finite and positive")
 
 
@@ -319,23 +368,122 @@ def _check_hard_timeout(value: float | None) -> None:
     _check_positive_timeout(value, "hard")
 
 
+def _planned_tool_call_steps(
+    current_steps: Sequence[tuple[int, JsonMap]],
+    native_step_progress: Mapping[tuple[int, str], _NativeStepProgress],
+) -> dict[str, int]:
+    call_steps: dict[str, int] = {}
+    for index, step in current_steps:
+        step_type = step.get("type")
+        if step_type != "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            continue
+        observed = native_step_progress.get((index, step_type))
+        if not planner_tool_declarations_allowed(step.get("status"), observed.terminal_status if observed else None):
+            continue
+        planner = step.get("plannerResponse")
+        calls = planner.get("toolCalls") if _is_dict(planner) else None
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not _is_dict(call):
+                continue
+            call_id, name = call.get("id"), call.get("name")
+            if (
+                isinstance(call_id, str) and call_id and call_id == call_id.strip()
+                and isinstance(name, str) and name.strip()
+            ):
+                call_steps.setdefault(call_id, index)
+    return call_steps
+
+
+class _NativeStepProgress(NamedTuple):
+    output: str | None = None
+    exit_code: int | None = None
+    terminal_status: str | None = None
+    output_final: bool = False
+    exit_code_final: bool = False
+
+
+def _observed_native_step_progress(
+    current_steps: Sequence[tuple[int, JsonMap]],
+    previous: Mapping[tuple[int, str], _NativeStepProgress],
+) -> dict[tuple[int, str], _NativeStepProgress]:
+    observations: dict[tuple[int, str], _NativeStepProgress] = {}
+    for index, step in current_steps:
+        step_type = str(step.get("type") or "")
+        status = step.get("status")
+        canceled = status == "CORTEX_STEP_STATUS_CANCELED"
+        if step_type not in _NATIVE_PROGRESS_STEP_TYPES or (
+            canceled and step_type not in {"CORTEX_STEP_TYPE_RUN_COMMAND", "CORTEX_STEP_TYPE_PLANNER_RESPONSE"}
+        ):
+            continue
+        settled = (
+            canceled or status in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR")
+            or (step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and status == "CORTEX_STEP_STATUS_CLEARED")
+        )
+        key = (index, step_type)
+        prior = previous.get(key, _NativeStepProgress())
+        if prior.terminal_status is not None and not settled:
+            continue
+        output, exit_code = prior.output, prior.exit_code
+        output_final, exit_code_final = prior.output_final, prior.exit_code_final
+        # An incomplete terminal reply can still supply each field once.
+        command = (
+            step.get("runCommand")
+            if step_type == "CORTEX_STEP_TYPE_RUN_COMMAND"
+            and "CORTEX_STEP_STATUS_CANCELED" not in (status, prior.terminal_status)
+            else None
+        )
+        if _is_dict(command):
+            reported_output, reported_exit_code = command.get("combinedOutput"), command.get("exitCode")
+            if not output_final and isinstance(reported_output, str) and reported_output:
+                output, output_final = reported_output, settled
+            if not exit_code_final and _is_strict_int(reported_exit_code):
+                exit_code, exit_code_final = reported_exit_code, settled
+        terminal_status = prior.terminal_status or (str(status) if settled else None)
+        if (step_type, status, prior.terminal_status) == (
+            "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "CORTEX_STEP_STATUS_CLEARED", "CORTEX_STEP_STATUS_DONE",
+        ):
+            # Clearing a completed plan retires its tool declarations across later replays.
+            terminal_status = "CORTEX_STEP_STATUS_CLEARED"
+        if terminal_status is not None or output is not None or exit_code is not None:
+            observations[key] = _NativeStepProgress(output, exit_code, terminal_status, output_final, exit_code_final)
+    return observations
+
+
 def _turn_progress_snapshot(
     current_steps: Sequence[tuple[int, JsonMap]],
+    *,
+    answer_text_by_step: Mapping[int, str],
+    thinking_digests: Mapping[int, str],
+    tool_plan_steps: set[int] | None = None,
+    native_step_progress: Mapping[tuple[int, str], _NativeStepProgress] | None = None,
 ) -> list[tuple[object, ...]]:
     """Project turn progress while bounding repeated error -> thinking-only retry loops."""
+    if native_step_progress is None:
+        native_step_progress = _observed_native_step_progress(current_steps, {})
+    if tool_plan_steps is None:
+        tool_plan_steps = set(_planned_tool_call_steps(current_steps, native_step_progress).values())
     progress: list[tuple[object, ...]] = []
     error_fence_active, settled_thinking_only_retries = False, 0
     for index, step in current_steps:
-        step_type, step_status = str(step.get("type") or ""), str(step.get("status") or "")
+        step_type = str(step.get("type") or "")
+        key = (index, step_type)
+        observed = native_step_progress.get(key)
+        terminal_status = observed.terminal_status if observed else None
+        status = terminal_status or step.get("status")
+        step_status = str(status or "")
         if step_type == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
             if step_status != "CORTEX_STEP_STATUS_CLEARED":
                 error_fence_active = True
             continue
-        planner = step.get("plannerResponse")
-        planner_dict = planner if _is_dict(planner) else {}
-        response_text = planner_dict.get("modifiedResponse") or planner_dict.get("response")
+        response_text = None
         if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            if (isinstance(response_text, str) and response_text.strip()) or planner_dict.get("toolCalls"):
+            if step_status != "CORTEX_STEP_STATUS_CANCELED":
+                response_text = answer_text_by_step.get(index)
+            # Keep previously admitted IDs for deduplication without reopening retries on a failed plan.
+            has_tool_plan = step_status not in INTERRUPTED_PLANNER_STATUSES and index in tool_plan_steps
+            if (response_text and response_text.strip()) or has_tool_plan:
                 error_fence_active, settled_thinking_only_retries = False, 0
             elif error_fence_active:
                 if settled_thinking_only_retries >= 1:
@@ -350,17 +498,33 @@ def _turn_progress_snapshot(
             and step_type != "CORTEX_STEP_TYPE_USER_INPUT"
         ):
             continue
-        run_cmd = step.get("runCommand")
-        cmd_dict = run_cmd if _is_dict(run_cmd) else {}
         progress.append((
-            index,
-            step.get("status"),
+            key if step_type in _NATIVE_PROGRESS_STEP_TYPES else index,
+            status,
             response_text,
-            planner_dict.get("thinking"),
-            cmd_dict.get("combinedOutput"),
-            cmd_dict.get("exitCode"),
+            thinking_digests.get(index) if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" else None,
+            observed.output if observed else None,
+            observed.exit_code if observed else None,
         ))
     return progress
+
+
+def _discard_canceled_command_replays(
+    current_steps: list[IndexedStep],
+    native_step_progress: Mapping[tuple[int, str], _NativeStepProgress],
+) -> list[IndexedStep]:
+    verified_steps: list[IndexedStep] = []
+    for index, step in current_steps:
+        if step.get("type") == "CORTEX_STEP_TYPE_RUN_COMMAND" and step.get("status") == "CORTEX_STEP_STATUS_RUNNING":
+            observed = native_step_progress.get((index, "CORTEX_STEP_TYPE_RUN_COMMAND"))
+            if observed is not None and observed.terminal_status == "CORTEX_STEP_STATUS_CANCELED":
+                step = {
+                    "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                    "status": observed.terminal_status,
+                    "metadata": step.get("metadata"),
+                }
+        verified_steps.append((index, step))
+    return verified_steps
 
 
 def _native_completion_facts(cascade_id: str, current: Sequence[IndexedStep]) -> JsonDict:
@@ -437,7 +601,7 @@ def _idle_total(snapshot: JsonMap, cascade_id: str) -> int | None:
     if (
         snapshot.get("status") == "CASCADE_RUN_STATUS_IDLE"
         and _is_strict_int(total)
-        and _subdict(snapshot, "trajectory").get("cascadeId") == cascade_id
+        and _trajectory_has_required_identity(snapshot, cascade_id)
     ):
         return total
     return None
@@ -456,13 +620,16 @@ def _open_idle_cascade(
     url, token = str(found["url"]), str(found["csrf_token"])
 
     def read(method: str, **payload: object) -> AntigravityRpcResponseDict:
-        return rpc_post_fn(
+        response = rpc_post_fn(
             url,
             token,
             method,
             {"cascadeId": cascade_id, **payload},
             timeout=timeout,
         )
+        if method == "GetCascadeTrajectorySteps":
+            _require_step_page_identity(response, cascade_id)
+        return response
 
     before = read("GetCascadeTrajectory")
     total = _idle_total(before, cascade_id)
@@ -532,21 +699,51 @@ def _verify_anchored_user_step(
     return execution, created_at, digest
 
 
+def _planner_visible_text(planner: object) -> str:
+    if planner is None:
+        return ""
+    if _is_dict(planner):
+        original = planner.get("response")
+        modified = planner.get("modifiedResponse")
+        if (
+            (original is None or isinstance(original, str))
+            and (modified is None or isinstance(modified, str))
+        ):
+            return modified or original or ""
+    raise CodexChatAgentError(
+        "Antigravity returned malformed planner answer data.",
+        gate=None,
+        error_code="antigravity_transport_error",
+    )
+
+
+class _AntigravityAnswerStream:
+    def __init__(self) -> None:
+        self.filter = VisibleResponseStreamFilter()
+        self.text_by_step: dict[int, str] = {}
+        self.paused = False
+
+
 def _stream_planner_step(
     *,
     step_idx: int,
     step_status: str,
     text: str,
     event_sink: EventSink | None,
-    stream_filter: VisibleResponseStreamFilter,
-    emitted_text_by_step: dict[int, str],
+    answer_stream: _AntigravityAnswerStream,
 ) -> bool:
-    prev_text = emitted_text_by_step.get(step_idx, "")
-    delta_chunk = text[len(prev_text) :] if text.startswith(prev_text) else text
+    if answer_stream.paused:
+        return False
+    prev_text = answer_stream.text_by_step.get(step_idx, "")
+    if not text.startswith(prev_text):
+        # The terminal response replaces the append-only preview.
+        answer_stream.paused = True
+        return False
+    delta_chunk = text[len(prev_text) :]
     emitted = False
-    if delta_chunk and event_sink is not None:
+    if delta_chunk:
         if not prev_text:
-            combined_marker = stream_filter.marker_pending + delta_chunk.lstrip()
+            combined_marker = answer_stream.filter.marker_pending + delta_chunk.lstrip()
             continues_control_tag = bool(
                 combined_marker
                 and (
@@ -561,7 +758,7 @@ def _stream_planner_step(
             ):
                 return False
             prior_texts = [
-                val for idx, val in sorted(emitted_text_by_step.items()) if idx != step_idx and val
+                val for idx, val in sorted(answer_stream.text_by_step.items()) if idx != step_idx and val
             ]
             if prior_texts and not delta_chunk.startswith("\n") and not continues_control_tag:
                 last_prior = prior_texts[-1]
@@ -572,11 +769,11 @@ def _stream_planner_step(
                     if not last_prior.endswith("\n\n")
                     else ""
                 ) + delta_chunk
-        visible_delta = stream_filter.feed(delta_chunk)
-        if visible_delta:
+        visible_delta = answer_stream.filter.feed(delta_chunk)
+        if visible_delta and event_sink is not None:
             emitted = True
             event_sink("answer.delta", {"text": visible_delta})
-    emitted_text_by_step[step_idx] = text
+    answer_stream.text_by_step[step_idx] = text
     return emitted
 
 
@@ -622,11 +819,11 @@ def _process_turn_steps(
     read_only_review: bool,
     event_sink: EventSink | None,
     activity: AntigravityActivity,
-    stream_filter: VisibleResponseStreamFilter,
-    emitted_text_by_step: dict[int, str],
+    native_step_progress: Mapping[tuple[int, str], _NativeStepProgress],
+    answer_stream: _AntigravityAnswerStream,
     observed_native_errors: set[int],
     on_retire_active_turn: Callable[[], None],
-) -> tuple[str, bool]:
+) -> bool:
     """Validate observed steps and emit bounded activity/delta events."""
     if sum(step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, step in current_steps) > 1:
         on_retire_active_turn()
@@ -635,8 +832,9 @@ def _process_turn_steps(
             gate=None,
             error_code="upstream_transport_failure",
         )
-    latest_response_text = ""
     emitted_visible_delta = False
+    if event_sink is not None and not read_only_review:
+        activity.observe_code_action_ids(current_steps)
     for step_idx, step in current_steps:
         step_type, step_status = str(step.get("type") or ""), str(step.get("status") or "")
         if read_only_review and step_type not in {
@@ -660,7 +858,7 @@ def _process_turn_steps(
                 },
                 error_code="host_tool_gate",
             )
-        pr = step.get("plannerResponse") or {}
+        pr = step.get("plannerResponse")
         if (
             step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
             and _is_dict(pr)
@@ -672,27 +870,32 @@ def _process_turn_steps(
                 gate=None,
                 error_code="unsupported_configuration",
             )
-        if event_sink is not None:
-            raw_phases: object = activity.observe(step_idx, step)
-            if isinstance(raw_phases, list):
+        observed = native_step_progress.get((step_idx, step_type))
+        terminal_status = observed.terminal_status if observed else None
+        can_preview = step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" and (
+            "CORTEX_STEP_STATUS_CANCELED" not in (step_status, terminal_status)
+        )
+        text = _planner_visible_text(pr) if can_preview else ""
+        # Accepted reasoning drives idle timing even when there is no event subscriber.
+        if event_sink is not None or step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+            raw_phases: object = activity.observe(step_idx, step, terminal_status=terminal_status)
+            if event_sink is not None and isinstance(raw_phases, list):
                 for phase in raw_phases:
                     if _is_dict(phase):
                         event_sink("agent.phase", phase)
-        if step_type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
-            if not _is_dict(pr):
-                continue
-            text = str(pr.get("modifiedResponse") or pr.get("response") or "")
-            if text:
-                latest_response_text = text
-                if _stream_planner_step(
-                    step_idx=step_idx,
-                    step_status=step_status,
-                    text=text,
-                    event_sink=event_sink,
-                    stream_filter=stream_filter,
-                    emitted_text_by_step=emitted_text_by_step,
-                ):
-                    emitted_visible_delta = True
+        if can_preview:
+            cleared = (
+                step_idx in answer_stream.text_by_step and _is_dict(pr)
+                and "" in (pr.get("response"), pr.get("modifiedResponse"))
+            )
+            if (text or cleared) and _stream_planner_step(
+                step_idx=step_idx,
+                step_status=step_status,
+                text=text,
+                event_sink=event_sink,
+                answer_stream=answer_stream,
+            ):
+                emitted_visible_delta = True
         elif step_type == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
             if (
                 step_status != "CORTEX_STEP_STATUS_CLEARED"
@@ -704,7 +907,7 @@ def _process_turn_steps(
                         "agent.phase",
                         {"method": "native/error", "label": "原生助手记录了调用错误"},
                     )
-    return latest_response_text, emitted_visible_delta
+    return emitted_visible_delta
 
 
 def _verify_idle_terminal(
@@ -715,8 +918,8 @@ def _verify_idle_terminal(
     idle_expired: bool,
     timeout_fn: Callable[[str], None],
     on_retire_active_turn: Callable[[], None],
-) -> bool:
-    """Evaluate terminal idle status, tolerating cleared retries until answer settles."""
+) -> str | None:
+    """Read the verified final response, allowing cleared retries to settle."""
     final = current_steps[-1][1] if current_steps else {}
     final_is_error = final.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
     error_message = _subdict(final, "errorMessage") if final_is_error else {}
@@ -773,7 +976,7 @@ def _verify_idle_terminal(
     ):
         if idle_expired:
             timeout_fn("idle")
-        return False
+        return None
     if read_only_review:
         inputs = [
             step for _, step in current_steps if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
@@ -794,17 +997,18 @@ def _verify_idle_terminal(
                 gate=None,
                 error_code="upstream_transport_failure",
             )
-    if (
-        final.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-        or final.get("status") != "CORTEX_STEP_STATUS_DONE"
-        or planner.get("toolCalls")
-        or not _turn_steps_allow_completion(current_steps, final=final)
-        or not str(planner.get("modifiedResponse") or planner.get("response") or "").strip()
-        or planner.get("stopReason") != "STOP_REASON_STOP_PATTERN"
-    ):
+    final_text = (
+        _planner_visible_text(planner)
+        if final.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+        and final.get("status") == "CORTEX_STEP_STATUS_DONE"
+        and not planner.get("toolCalls")
+        and _turn_steps_allow_completion(current_steps, final=final)
+        else ""
+    )
+    if not final_text.strip() or planner.get("stopReason") != "STOP_REASON_STOP_PATTERN":
         raise CodexChatAgentError(
             "Antigravity ended without a verified final response; execution may have occurred.",
             gate=None,
             error_code="upstream_transport_failure",
         )
-    return True
+    return final_text

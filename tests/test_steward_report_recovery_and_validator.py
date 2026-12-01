@@ -16,6 +16,7 @@ from loopx.capabilities.periodic_report import cadence_runtime
 from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
 from loopx.capabilities.periodic_report.incremental import read_periodic_report_publication_cursor
 from loopx.capabilities.periodic_report.private_generation import attempt_directory
+from loopx.chat_store import ChatSessionStore
 import loopx.capabilities.native_chat.steward_reports as report_host
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_reports import configured, install_model
@@ -377,8 +378,9 @@ def test_frozen_report_recovers_host_result_contract_failure_without_model_call(
     assert task["status"] == "done"
 
 
+@pytest.mark.parametrize("layout", ["no-new-steps", "inline", "paged"])
 def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_without_codex_spawn(
-    steward, tmp_path, monkeypatch, caplog,
+    steward, tmp_path, monkeypatch, caplog, layout,
 ):
     import contextlib
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -391,6 +393,10 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     from test_native_steward_reports import configured, fake_report_model
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.report_failure_probe import (
+        _probe_antigravity_report_failure,
+        observe_antigravity_report_failure,
+    )
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
     from loopx.chat_agent import CodexChatAgentError
     from loopx.chat_manager import steward_machine_defaults
@@ -451,6 +457,17 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     if sid in runtime.adapters:
         runtime.adapters.pop(sid).close_session()
 
+    user_step = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
+    historical_answer = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+        "plannerResponse": {"response": "Synthetic answer from the previous turn"},
+    }
+    steps = [user_step, historical_answer]
+    if layout != "no-new-steps":
+        steps.extend([user_step, {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"}])
+    anchor = {"thread_id": "ag-cascade-1", "start_step_index": 2, "input_sha256": "a" * 64}
+    step_offsets = []
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -483,11 +500,19 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
                     }
                 }
             elif method == "GetCascadeTrajectory":
+                trajectory = {"cascadeId": body["cascadeId"]}
+                if layout != "paged":
+                    trajectory["steps"] = steps
                 resp = {
-                    "trajectory": {"cascadeId": body["cascadeId"]},
+                    "trajectory": trajectory,
                     "status": "CASCADE_RUN_STATUS_IDLE",
-                    "numTotalSteps": 4,
+                    "numTotalSteps": len(steps),
+                    "lastModifiedTime": "t1",
                 }
+            elif method == "GetCascadeTrajectorySteps":
+                offset = body["stepOffset"]
+                step_offsets.append(offset)
+                resp = {"cascadeId": body["cascadeId"], "steps": steps[offset:body["endIndex"]]}
             else:
                 raise AssertionError(method)
             payload = json.dumps(resp).encode()
@@ -540,6 +565,7 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
                     event_sink("turn.started", {
                         "threadId": "ag-cascade-1",
                         "upstream_turn_id": "agy_turn_timeout_1",
+                        "native_input": anchor,
                     })
                     event_sink("agent.phase", {
                         "method": "native/timeout",
@@ -576,6 +602,17 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
         assert original["response"]["native_loopx"]["result_kind"] == "host_failure"
         assert original["upstream_turn_id"] == "agy_turn_timeout_1"
         assert not reports.health(owner)["publication_verified"]
+
+        observed = observe_antigravity_report_failure(store, original)
+        assert observed is not None and observed["native_timeout"] and observed["quota_available"]
+        assert observed["no_final_response"] is True
+        probed = _probe_antigravity_report_failure(store, original)
+        assert probed is not None
+        threads, proof = probed
+        assert threads == ["ag-cascade-1"]
+        assert proof is not None and proof["no_final_response"] is True
+        assert not proof.get("explicit_contradiction")
+        assert step_offsets == ([2, 2, 2] if layout == "paged" else [])
 
         runtime._steward_monitor_next_check.clear()
         with caplog.at_level(logging.WARNING):
@@ -733,6 +770,9 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
                     "status": entry.get("status", "CASCADE_RUN_STATUS_IDLE"),
                     "numTotalSteps": entry.get("numTotalSteps", len(entry.get("steps", []))),
                 }
+                if snapshot_fields := entry.get("snapshot_fields_by_read"):
+                    entry["snapshot_reads"] = entry.get("snapshot_reads", 0) + 1
+                    resp.update(snapshot_fields.get(entry["snapshot_reads"], {}))
             elif method == "GetCascadeTrajectorySteps":
                 cid = body["cascadeId"]
                 offset = int(body.get("stepOffset", body.get("startIndex", 0)))
@@ -756,7 +796,8 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
                             },
                         }
                         for idx, step in enumerate(all_steps[offset:slice_end], start=offset)
-                    ]
+                    ],
+                    **entry.get("step_page_fields", {}).get(offset, {}),
                 }
             else:
                 raise AssertionError(method)
@@ -1050,7 +1091,49 @@ def test_steward_antigravity_report_failure_verification_fails_closed_on_running
         assert not contradiction_ledger.exists()
         ctx["ls_state"]["steps_error"] = False
 
+        paged_snapshot = ctx["ls_state"]["trajectories"]["ag-guard-1"]
+        paged_snapshot.update(omit_inline_steps=True, numTotalSteps=2, steps=[
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
+        ])
+        for conflicting_identity in ({"trajectory": {"cascadeId": "other-cascade"}}, {"cascadeId": None}):
+            paged_snapshot["step_page_fields"] = {
+                0: {"cascadeId": "ag-guard-1"},
+                1: conflicting_identity,
+            }
+            calls = ctx["ls_state"]["step_rpc_calls"]
+            calls.clear()
+            assert host.report_window_failure_verified(initial, old) is False
+            assert [call["offset"] for call in calls] == [0, 1]
+            assert not (old_folder / REPORT_FAILURE_PROOF).exists()
+            assert not contradiction_ledger.exists()
+            assert reports.current_window(owner)[1]["window_id"] == old["window_id"]
+
+        del paged_snapshot["step_page_fields"]
+        for read_index, identity, expected_offsets in ((1, "other-cascade", []), (2, None, [0, 1])):
+            paged_snapshot.update(snapshot_reads=0, snapshot_fields_by_read={read_index: {"cascadeId": identity}})
+            calls = ctx["ls_state"]["step_rpc_calls"]
+            calls.clear()
+            assert host.report_window_failure_verified(initial, old) is False
+            assert [call["offset"] for call in calls] == expected_offsets
+            assert not (old_folder / REPORT_FAILURE_PROOF).exists()
+            assert not contradiction_ledger.exists()
+            assert reports.current_window(owner)[1]["window_id"] == old["window_id"]
+
         # 2. Running cascade status or running step holds safely without writing durable contradiction.
+        running_snapshot = {"trajectory": {"cascadeId": "ag-guard-1", "steps": [{
+            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
+        }]}}
+        for read_index in (1, 2):
+            paged_snapshot.update(snapshot_reads=0, snapshot_fields_by_read={read_index: running_snapshot})
+            ctx["ls_state"]["step_rpc_calls"].clear()
+            assert host.report_window_failure_verified(initial, old) is False
+            assert [call["offset"] for call in ctx["ls_state"]["step_rpc_calls"]] == [0, 1, 0, 1]
+            assert not (old_folder / REPORT_FAILURE_PROOF).exists()
+            assert not contradiction_ledger.exists()
+
         ctx["ls_state"]["trajectories"]["ag-guard-1"] = {
             "status": "CASCADE_RUN_STATUS_RUNNING",
             "numTotalSteps": 1,
@@ -1093,7 +1176,7 @@ def test_steward_antigravity_report_failure_verification_fails_closed_on_running
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
-                    "plannerResponse": {"response": "Finished full report draft."},
+                    "plannerResponse": {"response": "Finished full report draft.", "modifiedResponse": " \t "},
                 },
             ],
         }
@@ -1645,6 +1728,65 @@ def test_selection_recovery_admission_resume_recovers_after_task_postcondition_r
     next_done = finish(runtime, next_day[0])
     assert next_done["response"]["native_loopx"]["status"] == "committed", next_done
     assert transport.steward_reports.reconcile() == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param(None, None, id="complete"),
+        pytest.param("response", None, id="missing-response"),
+        pytest.param("upstream_turn_id", None, id="missing-upstream-turn-id"),
+        pytest.param("started_at", None, id="missing-started-at"),
+        pytest.param("first_event_at", None, id="missing-first-event-at"),
+        pytest.param("started_at", "2026-11-26T02:03:00Z", id="started"),
+        pytest.param("host_claim_id", "claim-1", id="host-claimed"),
+        pytest.param("execution_dispatch", "pending", id="dispatch-pending"),
+        pytest.param("delta_count", False, id="boolean-delta-count"),
+        pytest.param("delta_count", 0.0, id="floating-point-delta-count"),
+    ],
+)
+def test_advancement_pre_dispatch_retry_requires_persisted_launch_evidence(tmp_path, field, value):
+    from loopx.capabilities.native_chat.steward_monitor_turns import (
+        ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
+        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+        advancement_turn_id,
+        resolve_advancement_turn_id,
+    )
+
+    store = ChatSessionStore(tmp_path)
+    session = store.create_session(
+        goal_id="goal", agent_id="steward", adapter_kind="codex", upstream_thread_id="thread-1",
+    )
+    session_id = session["session_id"]
+    actor = {"goal_id": "goal", "agent_id": "steward", "session_id": session_id}
+    todo = {"todo_id": "todo-1", "updated_at": "2026-11-26T02:00:00Z"}
+    base = advancement_turn_id(todo)
+    turn_id = store.accept_managed_turn(
+        session_id,
+        client_turn_id=native_steward_client_id(actor, base),
+        message="Advance the selected Todo.",
+        origin="native_loopx",
+        loopx_execution=True,
+        loopx_request={
+            "operation": "native_turn", "actor": actor, "turn_instance_id": base, "work_kind": "native_turn",
+        },
+    ).turn["turn_id"]
+    completed = datetime(2026, 11, 26, 2, 3, 34, tzinfo=timezone.utc)
+    failed = store.update_turn(
+        session_id, turn_id, status="failed", error_code="resume_failed", completed_at=completed.isoformat(),
+    )
+    assert failed is not None
+    if field is not None:
+        # Simulate an incomplete or contradictory persisted Turn readback.
+        if value is None:
+            del failed[field]
+        else:
+            failed[field] = value
+        store._turn_path(session_id, turn_id).write_text(json.dumps(failed), encoding="utf-8")
+
+    now = completed.timestamp() + ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS + 1
+    expected = base + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX if field is None else None
+    assert resolve_advancement_turn_id(store, actor, todo, now=now) == expected
 
 
 def test_advancement_followup_recovers_after_failed_inline_replan_and_pre_dispatch_resume_failed():

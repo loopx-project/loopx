@@ -165,6 +165,8 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
         _rpc_post,
         discover_antigravity_language_server,
     )
+    from ...capabilities.native_chat.antigravity_cascade import _require_step_page_identity
+    from ...capabilities.native_chat.antigravity_discovery import _trajectory_has_required_identity
 
     address = os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_LS_URL")
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
@@ -187,25 +189,25 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
         )
         total = before.get("numTotalSteps")
         status = before.get("status")
-        trajectory = before.get("trajectory")
         if (
             type(total) is not int
             or total < 1
             or not isinstance(status, str)
             or status not in {"CASCADE_RUN_STATUS_IDLE", "CASCADE_RUN_STATUS_RUNNING"}
-            or not isinstance(trajectory, dict)
-            or trajectory.get("cascadeId") != args.conversation_id
+            or not _trajectory_has_required_identity(before, args.conversation_id)
         ):
             return None
 
         def fetch_steps(offset: int, end: int) -> Any:
-            return _rpc_post(
+            response = _rpc_post(
                 url,
                 token,
                 "GetCascadeTrajectorySteps",
                 {**payload, "stepOffset": offset, "startIndex": offset, "endIndex": end},
                 timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
-            ).get("steps")
+            )
+            _require_step_page_identity(response, args.conversation_id)
+            return response.get("steps")
 
         start = max(0, total - 128)
         loaded = _read_trajectory_steps(fetch_steps, start=start, total=total)
@@ -236,14 +238,12 @@ def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] |
         )
     except (ValueError, CodexChatAgentError, OSError):
         return None
-    trajectory = after.get("trajectory")
     if (
         not inputs
         or covered != total
         or after.get("status") != status
         or after.get("numTotalSteps") != total
-        or not isinstance(trajectory, dict)
-        or trajectory.get("cascadeId") != args.conversation_id
+        or not _trajectory_has_required_identity(after, args.conversation_id)
     ):
         return None
     index, user = inputs[-1]

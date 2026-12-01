@@ -14,6 +14,8 @@ from ...chat_store import ChatSessionStore, _atomic_write_json
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.runtime.time import timestamp_age_at_least
 from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+from ...file_lock import exclusive_file_lock
+from .steward_turn_common import has_no_steward_advancement_effects_for_retry
 
 TARGET = "steward-portfolio-watch"
 FOLLOWUP_TARGET_PREFIX = "steward-monitor-followup:"
@@ -428,7 +430,6 @@ def advancement_turn_id(todo: Mapping[str, object]) -> str:
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
     "resume_failed", "runtime_unavailable", "model_auth_unavailable",
 })
-_TURN_DELIVERY_EFFECT_FIELDS = ("state_written", "quota_spent", "scheduler_acknowledged")
 
 
 def _past_precommit_cooldown(turn: Mapping[str, object], now: float | None) -> bool:
@@ -450,6 +451,8 @@ def _zero_write_advancement_response(
     nl = resp.get("native_loopx")
     if not isinstance(nl, Mapping) or nl.get("ok") is not False:
         return None
+    if not has_no_steward_advancement_effects_for_retry(nl):
+        return None
     version = nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION)
     return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None
 
@@ -463,8 +466,12 @@ def _is_zero_effect_pre_dispatch_failed_advancement_turn(
         and turn.get("origin") == "native_loopx"
         and turn.get("loopx_execution") is True
         and turn.get("error_code") in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES
-        and all(turn.get(k) is None for k in ("response", "upstream_turn_id", "started_at", "first_event_at"))
-        and turn.get("delta_count") == 0
+        # Chat persists explicit nulls for these fields before worker launch.
+        and all(k in turn and turn[k] is None for k in ("response", "upstream_turn_id", "started_at", "first_event_at"))
+        and turn.get("host_claim_id") is None
+        and turn.get("execution_dispatch") is None
+        and type(turn.get("delta_count")) is int
+        and turn["delta_count"] == 0
         and _past_precommit_cooldown(turn, now)
     )
 
@@ -485,24 +492,12 @@ def _is_precommit_retryable_advancement_turn(
             isinstance(refusal, Mapping) and refusal.get("state") == "deferred"
             and refusal.get("reason_code") == "autonomous_replan"
             and isinstance(effects, Mapping) and effects.get("host_invoked") is True
-            and _has_no_turn_delivery_effects(effects)
         )
     if nl.get("status") != "failed" or nl.get("result_kind") not in {"validation_failed", "host_failure"}:
         return False
     receipt = nl.get("receipt")
     eligibility = (receipt.get("commit_eligibility") if isinstance(receipt, Mapping) else None) or {}
-    recorded_effects = effects or {}
-    if not isinstance(eligibility, Mapping) or not isinstance(recorded_effects, Mapping):
-        return False
-    if nl.get("schema_version") == LOOPX_TURN_EXECUTION_SCHEMA_VERSION:
-        return _has_no_turn_delivery_effects(recorded_effects)
-    # Unversioned Chat records may only carry a writeback refusal or partial effects.
-    historical_refusal = eligibility.get("writeback") is False or recorded_effects.get("state_written") is False
-    return historical_refusal and not any(recorded_effects.get(key) is True for key in _TURN_DELIVERY_EFFECT_FIELDS)
-
-
-def _has_no_turn_delivery_effects(effects: Mapping[str, object]) -> bool:
-    return all(effects.get(key) is False for key in _TURN_DELIVERY_EFFECT_FIELDS)
+    return isinstance(eligibility, Mapping)
 
 
 def _is_zero_effect_selection_deferred_advancement_turn(
@@ -516,7 +511,6 @@ def _is_zero_effect_selection_deferred_advancement_turn(
         nl is not None and nl.get("error_code") == "turn_todo_selection_deferred"
         and isinstance(refusal, Mapping) and refusal.get("state") == "deferred"
         and isinstance(effects, Mapping) and effects.get("host_invoked") is False
-        and _has_no_turn_delivery_effects(effects)
     )
 
 
@@ -704,8 +698,8 @@ def write_steward_monitor_scope(
     if normalized is None:
         raise ValueError("signal_scope cannot be empty")
     path = steward_monitor_scope_path(runtime_root, goal_id, target_key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(path, normalized)
+    with exclusive_file_lock(path, operation="write_steward_monitor_scope"):
+        _atomic_write_json(path, normalized)
     return normalized
 
 

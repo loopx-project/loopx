@@ -9,6 +9,14 @@ JsonMap: TypeAlias = Mapping[str, object]
 JsonSeq: TypeAlias = Sequence[object]
 IndexedStep: TypeAlias = tuple[int, JsonDict]
 
+INTERRUPTED_PLANNER_STATUSES = (
+    "CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_CLEARED",
+)
+
+
+def planner_tool_declarations_allowed(reported_status: object, terminal_status: str | None) -> bool:
+    return reported_status not in INTERRUPTED_PLANNER_STATUSES and terminal_status not in INTERRUPTED_PLANNER_STATUSES
+
 
 class AntigravityStepMetadataDict(TypedDict, total=False):
     createdAt: str
@@ -39,6 +47,7 @@ class AntigravityRpcResponseDict(TypedDict, total=False):
     trajectory: AntigravityTrajectoryDict
     steps: list[AntigravityStepDict]
     numTotalSteps: int
+    lastModifiedTime: str
     status: str
     cascadeId: str
     clientModelConfigs: list[dict[str, object]]

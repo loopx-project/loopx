@@ -27,7 +27,7 @@ from loopx.capabilities.steward_executor import (
     normalize_steward_executor_machine_defaults,
     steward_executor_endpoints,
 )
-from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
+from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX, CHAT_REVIEW_OPEN_TAG
 from loopx.chat_manager import (
     MANAGER_MODEL_SOURCE_MACHINE_CONFIGURATION,
     MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
@@ -109,6 +109,14 @@ def language_server(monkeypatch):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             method = self.path.rsplit("/", 1)[-1]
             state["calls"].append((method, body))
+            raw_response = state.get("raw_rpc_responses", {}).get(method, state.get("raw_rpc_response"))
+            if raw_response is not None:
+                status, raw_body = raw_response
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(raw_body)))
+                self.end_headers()
+                self.wfile.write(raw_body)
+                return
             failures = state.get("read_failures", {})
             if state["active"] and failures.get(method, 0):
                 failures[method] -= 1
@@ -145,7 +153,12 @@ def language_server(monkeypatch):
                 }}
                 response = {"trajectorySummaries": summaries}
             elif method == "GetCascadeTrajectory":
-                if state.get("frames") is not None:
+                cancel_frames = state.get("cancel_trajectory_frames")
+                if state["cancelled"].is_set() and cancel_frames:
+                    response = cancel_frames.pop(0)
+                elif state["active"] and "polled_trajectory_response" in state:
+                    response = state["polled_trajectory_response"]
+                elif state.get("frames") is not None:
                     if state["active"]:
                         if state["frames"]:
                             state["frame"] = state["frames"].pop(0)
@@ -162,6 +175,9 @@ def language_server(monkeypatch):
                                    and state["active"] else "CASCADE_RUN_STATUS_IDLE")}
                 if state.get("missing_resume"):
                     response.pop("trajectory")
+                if snapshot_fields := state.get("snapshot_fields_by_read"):
+                    ordinal = sum(name == method for name, _ in state["calls"])
+                    response.update(snapshot_fields.get(ordinal, {}))
             elif method == "SendUserCascadeMessage":
                 if state.get("send_failure"):
                     self.send_response(503)
@@ -227,6 +243,13 @@ def language_server(monkeypatch):
                             response["steps"][-2]["userInput"] = {"userResponse": native["text"]}
                         elif fault == "extra-input":
                             response["steps"][-2]["userInput"]["items"].append({"text": "Different input"})
+                if state.get("step_page_fields") is not None:
+                    offset = body["startIndex"]
+                    response["steps"] = [
+                        step for step in response["steps"]
+                        if step["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] == offset
+                    ]
+                    response.update(state["step_page_fields"].get(offset, {}))
                 if state.get("native_indices"):
                     for offset, step in enumerate(response["steps"]):
                         step["metadata"] = {"sourceTrajectoryStepInfo": {"stepIndex": offset}}
@@ -266,7 +289,8 @@ def adapter_for(tmp_path, **kwargs):
 
 
 @pytest.mark.parametrize("fault", [None, "account-credit", "wrong-credit-domain", "tool", "later-input", "cleared", "running", "wrong-anchor",
-    "wrong-source", "wrong-code", "prose-only", "different-execution", "changed-during-read"])
+    "wrong-source", "wrong-code", "prose-only", "different-execution", "changed-during-read",
+    "foreign-second-read"])
 def test_native_quota_readback_proves_no_execution_without_model_or_control_calls(language_server, monkeypatch, fault):
     import hashlib
     from loopx.capabilities.native_chat import antigravity_adapter as native
@@ -306,14 +330,22 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
         steps[1]["metadata"]["executionId"] = "foreign"
     language_server.update(active=True, frames=[], frame={"at": 0, "steps": steps,
         "status": "CASCADE_RUN_STATUS_RUNNING" if fault == "running" else "CASCADE_RUN_STATUS_IDLE"})
-    if fault == "changed-during-read":
+    if fault in {"changed-during-read", "foreign-second-read"}:
         post = native._rpc_post
-        def changed(*args, **kwargs):
+        step_reads = 0
+
+        def scripted_read(*args, **kwargs):
+            nonlocal step_reads
             result = post(*args, **kwargs)
             if args[2] == "GetCascadeTrajectorySteps":
-                steps[0]["userInput"]["items"][0]["text"] += "Changed"
+                step_reads += 1
+                if fault == "changed-during-read":
+                    steps[0]["userInput"]["items"][0]["text"] += "Changed"
+                elif step_reads == 2:
+                    result["cascadeId"] = "synthetic-other"
             return result
-        monkeypatch.setattr(native, "_rpc_post", changed)
+
+        monkeypatch.setattr(native, "_rpc_post", scripted_read)
     proof = AntigravityAdapter.quota_failure_observation(cascade_id="synthetic-cascade",
         request_ref="foreign" if fault == "wrong-source" else ref, message="Original request",
         started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z", input_anchor=anchor)
@@ -512,6 +544,69 @@ def test_cancel_failure_cannot_replace_the_original_provider_error(tmp_path, lan
     with pytest.raises(CodexChatAgentError, match="SendUserCascadeMessage failed with HTTP 503") as error:
         adapter.start_turn("Original input")
     assert any("cancellation remains unconfirmed" in note for note in error.value.__notes__)
+
+
+@pytest.mark.parametrize(
+    ("identity_fields", "followup_reads"),
+    [
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade"}}, 1, id="matching-id"),
+        pytest.param({}, 1, id="legacy-status-only"),
+        pytest.param({"trajectory": {}}, 1, id="omitted-nested-id"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, 2, id="foreign-nested-id"),
+        pytest.param(
+            {"cascadeId": "synthetic-other", "trajectory": {"cascadeId": "synthetic-cascade"}},
+            2,
+            id="foreign-top-level-id",
+        ),
+        pytest.param({"trajectory": None}, 2, id="malformed-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": None}}, 2, id="null-declared-id"),
+    ],
+)
+def test_antigravity_cancel_confirmation_checks_target_identity(
+    tmp_path, language_server, identity_fields, followup_reads,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    adapter = adapter_for(tmp_path)
+    idle = "CASCADE_RUN_STATUS_IDLE"
+    language_server.update(send_failure=True, cancel_trajectory_frames=[
+        {"status": idle, **identity_fields},
+        {"status": idle, "trajectory": {"cascadeId": adapter.cascade_id}},
+    ])
+    language_server["calls"].clear()
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn")
+
+    assert failure.value.error_code == "antigravity_rpc_error"
+    assert not getattr(failure.value, "__notes__", [])
+    calls = language_server["calls"]
+    assert [method for method, _ in calls[:3]] == [
+        "GetCascadeTrajectory", "SendUserCascadeMessage", "CancelCascadeInvocation",
+    ]
+    assert calls[3:] == [("GetCascadeTrajectory", {"cascadeId": adapter.cascade_id})] * followup_reads
+
+
+def test_antigravity_cancel_does_not_confirm_foreign_identity_at_deadline(tmp_path, language_server, monkeypatch):
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.chat_agent import CodexChatAgentError
+
+    adapter = adapter_for(tmp_path)
+    readings = iter([0.0, 5.0])
+    monkeypatch.setattr(provider, "time", SimpleNamespace(monotonic=lambda: next(readings), sleep=time.sleep))
+    language_server.update(send_failure=True, cancel_trajectory_frames=[
+        {"status": "CASCADE_RUN_STATUS_IDLE", "trajectory": {"cascadeId": "synthetic-other"}},
+    ])
+    language_server["calls"].clear()
+
+    with pytest.raises(CodexChatAgentError, match="SendUserCascadeMessage failed with HTTP 503") as failure:
+        adapter.start_turn("synthetic turn")
+
+    assert failure.value.error_code == "antigravity_rpc_error"
+    assert any("cancellation remains unconfirmed" in note for note in getattr(failure.value, "__notes__", []))
+    assert [method for method, _ in language_server["calls"]] == [
+        "GetCascadeTrajectory", "SendUserCascadeMessage", "CancelCascadeInvocation", "GetCascadeTrajectory",
+    ]
 
 
 @pytest.mark.parametrize("layout", ["legacy", "user-first"])
@@ -969,6 +1064,112 @@ def test_explicit_remote_endpoint_and_redirect_never_forward_token(language_serv
     assert len(language_server["calls"]) == 1
 
 
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, b'{"fixture":true}', {"fixture": True}),
+        (
+            200,
+            b'{"value":0,"items":[{"value":1},{"value":2}]}',
+            {"value": 0, "items": [{"value": 1}, {"value": 2}]},
+        ),
+        (200, b'{"value":1,"value":2}', "antigravity_transport_error"),
+        (200, b'{"items":[{"value":1,"value":2}]}', "antigravity_transport_error"),
+        (200, br'{"value":1,"\u0076alue":2}', "antigravity_transport_error"),
+        (200, b'{"fixture":[42,-7.25,5e2,"NaN","Infinity"]}', {"fixture": [42, -7.25, 500.0, "NaN", "Infinity"]}),
+        (
+            200,
+            b'{"fixture":[1.7976931348623157e308,-1.7976931348623157e308,5e-324,-1e-400,'
+            b'123456789012345678901234567890,"1e400"]}',
+            {"fixture": [
+                sys.float_info.max, -sys.float_info.max, 5e-324, -0.0, 123456789012345678901234567890, "1e400",
+            ]},
+        ),
+        (200, b'{"fixture":1e400}', "antigravity_transport_error"),
+        (200, b'{"fixture":{"nested":[-1e400]}}', "antigravity_transport_error"),
+        (200, b'{"fixture":{"nested":[NaN]}}', "antigravity_transport_error"),
+        (200, b'{"fixture":Infinity}', "antigravity_transport_error"),
+        (200, b'{"fixture":-Infinity}', "antigravity_transport_error"),
+        (200, '{"fixture":"before�after"}'.encode("utf-8"), {"fixture": "before�after"}),
+        (
+            200,
+            '{"literal":"🙂",'.encode("utf-8")
+            + br'"\ud83d\ude42":"\ud83d\ude42","boundaries":["\ud7ff","\ue000"],"escaped":"\\ud800"}',
+            {"literal": "🙂", "🙂": "🙂", "boundaries": ["\ud7ff", "\ue000"], "escaped": r"\ud800"},
+        ),
+        (200, br'{"fixture":[["\ud800"]]}', "antigravity_transport_error"),
+        (200, br'{"fixture":{"\udfff":true}}', "antigravity_transport_error"),
+        (200, b'{"fixture":"before\xffafter"}', "antigravity_transport_error"),
+        (200, b'{"fixture":"incomplete\xe2\x82"}', "antigravity_transport_error"),
+        (200, b"{}", {}),
+        (200, b"", {}),
+        (200, b" \t\r\n", {}),
+        (200, b"\x0c", "antigravity_transport_error"),
+        (200, b" \t\xc2\xa0\r\n", "antigravity_transport_error"),
+        (200, b' \t{"fixture":"\xc2\xa0\\f"}\r\n', {"fixture": "\u00a0\f"}),
+        (200, b"[]", "antigravity_transport_error"),
+        (200, b"null", "antigravity_transport_error"),
+        (200, b"false", "antigravity_transport_error"),
+        (200, b"42", "antigravity_transport_error"),
+        (200, b'"fixture"', "antigravity_transport_error"),
+        (200, b"{", "antigravity_transport_error"),
+        (503, b"[]", "antigravity_rpc_error"),
+        (503, b"\xff", "antigravity_rpc_error"),
+        (503, b'{"fixture":1e400}', "antigravity_rpc_error"),
+        (503, b'{"value":1,"value":2}', "antigravity_rpc_error"),
+        (503, b"\x0c", "antigravity_rpc_error"),
+        (503, br'{"fixture":"\ud800"}', "antigravity_rpc_error"),
+    ],
+    ids=["object", "same-key-different-objects", "duplicate-key", "nested-duplicate-key", "escaped-duplicate-key",
+         "finite-numbers-and-text", "finite-float-boundaries", "float-overflow", "nested-negative-overflow",
+         "nested-nan", "infinity", "negative-infinity",
+         "valid-unicode", "unicode-scalars-and-literal-escape", "nested-unpaired-surrogate-value",
+         "nested-unpaired-surrogate-key", "invalid-utf8", "incomplete-utf8", "empty-object", "empty-body",
+         "json-whitespace-only", "form-feed-only", "with-nonbreaking-space", "whitespace-inside-string",
+         "array", "null", "boolean", "number", "string", "malformed-json",
+         "http-error", "http-error-invalid-utf8", "http-error-with-overflow", "http-error-with-duplicate-key",
+         "http-error-with-non-json-whitespace", "http-error-with-unpaired-surrogate"],
+)
+def test_rpc_validates_response_shape_and_keeps_typed_errors(language_server, status, body, expected):
+    from loopx.capabilities.native_chat.antigravity_discovery import _rpc_post
+    from loopx.chat_agent import CodexChatAgentError
+
+    language_server["raw_rpc_response"] = (status, body)
+    if isinstance(expected, str):
+        with pytest.raises(CodexChatAgentError) as raised:
+            _rpc_post(language_server["url"], "synthetic-csrf-token", "Fixture", {})
+        assert raised.value.error_code == expected
+    else:
+        response = _rpc_post(language_server["url"], "synthetic-csrf-token", "Fixture", {})
+        # JSON serialization also compares the sign of an underflow to zero.
+        assert json.dumps(response, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    assert language_server["calls"] == [("Fixture", {})]
+
+
+def test_loopback_rpc_works_without_tls_initialization(language_server):
+    probe = """
+import ssl
+import sys
+
+def unavailable_context(*args, **kwargs):
+    raise ssl.SSLError("TLS initialization unavailable")
+
+ssl.create_default_context = unavailable_context
+ssl._create_default_https_context = unavailable_context
+
+from loopx.capabilities.native_chat.antigravity_discovery import _rpc_post
+
+reply = _rpc_post(sys.argv[1], "synthetic-csrf-token", "GetUserStatus", {})
+assert reply["userStatus"]["email"] == "synthetic@invalid.example"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe, language_server["url"]],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert language_server["calls"] == [("GetUserStatus", {})]
+
+
 def test_stop_acknowledges_worker_and_next_turn_progresses(tmp_path, language_server):
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
@@ -1296,10 +1497,32 @@ def test_explicit_deadline_and_default_no_progress_timeout_still_stop(tmp_path, 
 
 
 @pytest.mark.parametrize("field", ["hard_timeout_sec", "idle_timeout_sec"])
-@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), True])
+@pytest.mark.parametrize("value", [
+    0, -1, float("nan"), float("inf"), True,
+    pytest.param(10**400, id="oversized-positive-integer"),
+    pytest.param(-(10**400), id="oversized-negative-integer"),
+])
 def test_invalid_hard_timeout_creates_no_native_invocation(tmp_path, language_server, field, value):
     with pytest.raises(ValueError, match="finite and positive"):
         adapter_for(tmp_path, **{field: value})
+    assert language_server["calls"] == []
+
+
+def test_antigravity_accepts_integer_timeout_that_rounds_to_a_finite_float(tmp_path, language_server):
+    timeout = int(sys.float_info.max) + 1
+    adapter = adapter_for(tmp_path, hard_timeout_sec=timeout)
+
+    assert adapter.hard_timeout_sec == timeout
+    assert adapter.idle_timeout_sec is None
+    assert [method for method, _ in language_server["calls"]] == ["GetCascadeModelConfigData", "StartCascade"]
+
+
+def test_oversized_idle_timeout_override_does_not_invoke_native_turn(tmp_path, language_server):
+    adapter = adapter_for(tmp_path)
+    language_server["calls"].clear()
+
+    with pytest.raises(ValueError, match="idle timeout must be finite and positive"):
+        adapter.start_turn("synthetic fixture", idle_timeout_sec=10**400)
     assert language_server["calls"] == []
 
 
@@ -1829,6 +2052,37 @@ def test_antigravity_endpoint_model_capacity_resolves_short_aliases_and_rejects_
     assert len(language_server["calls"]) == calls_before
 
 
+@pytest.mark.parametrize(
+    ("fraction", "expected"),
+    [
+        (10**400, None),
+        (-(10**400), None),
+        (0, 0.0),
+        (1, 1.0),
+        (0.42, 0.42),
+        (True, None),
+        (-0.25, None),
+        (1.25, None),
+    ],
+    ids=["large-positive-int", "large-negative-int", "zero", "one", "fraction",
+         "boolean", "negative-float", "float-above-one"],
+)
+def test_antigravity_endpoint_model_capacity_validates_fraction(language_server, fraction, expected):
+    language_server["quota_fraction"] = fraction
+    observed = AntigravityAdapter.endpoint_model_capacity(
+        model_id=ANTIGRAVITY_DEFAULT_MODEL,
+        discovered={"url": language_server["url"], "csrf_token": "synthetic-csrf-token"},
+    )
+    if expected is None:
+        assert observed is None
+    else:
+        assert observed is not None
+        assert observed["remaining_fraction"] == expected
+        assert observed["quota_exhausted"] is (expected == 0.0)
+        assert observed["normal_completion"] is (expected > 0.0)
+    assert language_server["calls"] == [("GetUserStatus", {})]
+
+
 def test_discover_antigravity_ls_address_with_explicit_token(language_server, monkeypatch) -> None:
     from loopx.capabilities.native_chat.antigravity_adapter import discover_antigravity_language_server
 
@@ -1876,6 +2130,97 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
     assert language_server["cancelled"].is_set()
 
 
+@pytest.mark.parametrize(
+    ("planner_status", "thinking_values", "keeps_progress", "expected_reasoning_events"),
+    [
+        pytest.param("GENERATING", [None] * 5, False, 0, id="absent"),
+        pytest.param("GENERATING", [{"counter": index} for index in range(5)], False, 0, id="malformed-object"),
+        pytest.param("GENERATING", [1, 2, 3, 4, 5], False, 0, id="malformed-integer"),
+        pytest.param("GENERATING", [f"Synthetic planning {index}" for index in range(5)], True, 6, id="text-progress"),
+        pytest.param("CANCELED", [f"Synthetic canceled summary {index}" for index in range(5)], False, 0,
+                     id="canceled-summary"),
+        pytest.param("ERROR", [f"Synthetic failed summary {index}" for index in range(5)], False, 0,
+                     id="error-summary"),
+        pytest.param("DONE", [f"Synthetic completed summary {index}" for index in range(5)], False, 2,
+                     id="done-summary-rewrite"),
+        pytest.param("DONE", [f"Synthetic completed summary {index}" for index in range(5)], False, None,
+                     id="done-summary-rewrite-without-events"),
+        pytest.param("DONE", [None, None, "Synthetic late summary", None, "Synthetic rewrite"], False, 0,
+                     id="done-without-initial-summary"),
+        pytest.param("GENERATING", ["Synthetic observed summary", None, "Synthetic observed summary", "", None],
+                     False, 1, id="unchanged-summary-after-partial-poll"),
+        pytest.param("GENERATING", [f"Synthetic planning {index}" for index in range(5)], True, None,
+                     id="text-progress-without-events"),
+        pytest.param(
+            "GENERATING",
+            ["Synthetic plan", " Synthetic plan ", "\tSynthetic plan", "Synthetic plan\n", "\nSynthetic plan\t"],
+            False, 1, id="equivalent-whitespace",
+        ),
+        pytest.param("GENERATING", [
+            "Thinking through how to approach this.",
+            "I'm thinking through how to approach this.",
+            " THINKING THROUGH HOW TO APPROACH THIS. ",
+            "  I'm thinking through how to approach this.",
+            "Thinking through how to approach this.\n",
+        ], False, 1, id="equivalent-boilerplate"),
+    ],
+)
+def test_antigravity_idle_deadline_follows_thinking_summary(
+    tmp_path, language_server, monkeypatch, planner_status, thinking_values, keeps_progress, expected_reasoning_events,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
+    planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": f"CORTEX_STEP_STATUS_{planner_status}",
+               "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}}
+    frames = [
+        {"at": at, "steps": [user, {**planner, "plannerResponse": {} if value is None else {"thinking": value}}],
+         "status": "CASCADE_RUN_STATUS_RUNNING"}
+        for at, value in zip((1.0, 101.0, 201.0, 301.0, 302.0), thinking_values, strict=True)
+    ]
+    frames.append({
+        "at": 303.0,
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        "steps": [user, {**planner, "status": "CORTEX_STEP_STATUS_DONE", "plannerResponse": {
+            "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+        }}],
+    })
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, idle_timeout_sec=300.0)
+    events = []
+
+    def sink(kind, payload):
+        events.append((kind, payload))
+
+    def run():
+        return adapter.start_turn(
+            "Synthetic progress request", event_sink=sink if expected_reasoning_events is not None else None,
+        )
+
+    if keeps_progress:
+        assert run()["message"] == "Synthetic completed reply"
+        assert language_server["now"] == 303.0
+        assert not language_server["cancelled"].is_set()
+    else:
+        with pytest.raises(CodexChatAgentError) as error:
+            run()
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+        assert language_server["cancelled"].is_set()
+    reasoning = [
+        payload for kind, payload in events
+        if kind == "agent.phase" and payload.get("step", {}).get("kind") == "reasoning"
+    ]
+    assert len(reasoning) == (expected_reasoning_events or 0)
+    if reasoning and planner_status == "DONE":
+        assert [event["method"] for event in reasoning] == ["item/started", "item/completed"]
+        assert reasoning[-1]["step"]["detail"] == thinking_values[0]
+    elif reasoning and keeps_progress:
+        assert reasoning[-1]["method"] == "item/completed"
+        assert reasoning[-1]["step"]["detail"] == thinking_values[-1]
+
+
 def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
     tmp_path, language_server, monkeypatch
 ) -> None:
@@ -1916,6 +2261,927 @@ def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
     assert not language_server["cancelled"].is_set()
 
 
+@pytest.mark.parametrize("mode", ["new", "first-done", "reordered", "reappearing", "renamed", "malformed"])
+def test_antigravity_only_new_planned_tool_ids_extend_idle_deadline(tmp_path, language_server, monkeypatch, mode):
+    from loopx.chat_agent import CodexChatAgentError
+
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
+    planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
+               "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}}
+    if mode == "first-done":
+        planner["status"] = "CORTEX_STEP_STATUS_DONE"
+    first = {"id": "synthetic-first", "name": "synthetic_tool"}
+    second = {"id": "synthetic-second", "name": "synthetic_tool"}
+    frames = []
+    for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
+        if mode == "new":
+            calls = [{"id": f"synthetic-{n}", "name": "synthetic_tool"} for n in range(index + 1)]
+        elif mode == "first-done":
+            calls = [first] if index >= 2 else []
+        elif mode == "reordered":
+            calls = [second, first, first] if index % 2 else [first, second]
+        elif mode == "reappearing":
+            calls = [] if index % 2 else [first]
+        elif mode == "renamed":
+            calls = [{**first, "name": f"synthetic_tool_{index}"}]
+        else:
+            calls = [
+                {"id": index, "name": "synthetic_tool"},
+                {"id": f"synthetic-id-{index}", "name": " "},
+                {"id": " " * (index + 1), "name": "synthetic_tool"},
+                {"name": f"unanchored_tool_{index}"},
+            ]
+        frames.append({
+            "at": at, "status": "CASCADE_RUN_STATUS_RUNNING",
+            "steps": [user, {**planner, "plannerResponse": {"toolCalls": calls}}],
+        })
+    frames.append({
+        "at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE",
+        "steps": [user, {**planner, "status": "CORTEX_STEP_STATUS_DONE", "plannerResponse": {
+            "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+        }}],
+    })
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    events = []
+
+    def run():
+        return adapter.start_turn("Synthetic tool plan", event_sink=lambda kind, payload: events.append((kind, payload)))
+
+    if mode in {"new", "first-done"}:
+        assert run()["message"] == "Synthetic completed reply"
+        assert language_server["now"] == 303.0
+        assert not language_server["cancelled"].is_set()
+        projected_tools = sum(
+            kind == "agent.phase" and data.get("step", {}).get("kind") == "tool" for kind, data in events
+        )
+        assert projected_tools == (5 if mode == "new" else 1)
+    else:
+        with pytest.raises(CodexChatAgentError) as error:
+            run()
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+        assert language_server["cancelled"].is_set()
+
+
+@pytest.mark.parametrize("interruption", ["CANCELED", "ERROR"])
+@pytest.mark.parametrize(
+    ("mode", "timeout_at"),
+    [
+        ("interrupted-tool-growth", 302.0),
+        ("interrupted-tool-before-retry", 302.0),
+        ("interrupted-id-then-active", None),
+        ("admitted-id-survives-interruption", 402.0),
+        ("admitted-plan-before-retry", 402.0),
+        ("command-output-after-interruption", None),
+    ],
+)
+def test_antigravity_interrupted_planner_tools_respect_first_admission(
+    tmp_path, language_server, monkeypatch, mode, timeout_at, interruption
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def native_step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    def planner(index, status, **content):
+        return native_step(index, "PLANNER_RESPONSE", status, plannerResponse=content)
+
+    def declaration(index):
+        return {"id": f"synthetic-{index}", "name": "synthetic_tool"}
+
+    user = native_step(0, "USER_INPUT", "DONE")
+    retry_history = [
+        user,
+        native_step(1, "ERROR_MESSAGE", "DONE"),
+        planner(2, "DONE", thinking="Synthetic settled retry."),
+        native_step(3, "ERROR_MESSAGE", "DONE"),
+    ]
+    poll_times = (1.0, 101.0, 201.0, 301.0, 302.0)
+    if timeout_at == 402.0:
+        poll_times = (1.0, 101.0, 201.0, 301.0, 401.0, 402.0)
+    frames = []
+    for index, at in enumerate(poll_times):
+        if mode in {"interrupted-tool-before-retry", "admitted-plan-before-retry"}:
+            status = "GENERATING" if mode == "admitted-plan-before-retry" and index == 0 else interruption
+            prior_steps = [*retry_history, planner(4, status, toolCalls=[declaration(0)])]
+            active = planner(5, "GENERATING", thinking=f"Synthetic retry {index}.")
+        elif mode in {"interrupted-id-then-active", "admitted-id-survives-interruption"}:
+            first_status = "GENERATING" if mode == "admitted-id-survives-interruption" and index == 0 else interruption
+            prior_steps = [user, planner(1, first_status, toolCalls=[declaration(0)])]
+            replay = [declaration(0)] if index >= 2 else []
+            active = planner(2, "GENERATING", toolCalls=replay)
+        else:
+            prior_steps = [user, planner(1, interruption, toolCalls=[declaration(i) for i in range(index + 1)])]
+            cmd = {"commandLine": "synthetic-tool"}
+            if mode == "command-output-after-interruption" and index >= 2:
+                cmd["combinedOutput"] = "Synthetic observed output."
+            active = native_step(2, "RUN_COMMAND", "GENERATING", runCommand=cmd)
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": [*prior_steps, active]})
+
+    final = planner(len(prior_steps), "DONE", response="Synthetic completed reply",
+                    stopReason="STOP_REASON_STOP_PATTERN")
+    final_poll = poll_times[-1] + 1
+    frames.append({"at": final_poll, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [*prior_steps, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    if timeout_at is None:
+        result = adapter.start_turn("Synthetic interrupted tool plan")
+        assert result["message"] == "Synthetic completed reply"
+        assert language_server["now"] == final_poll
+    else:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic interrupted tool plan")
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == timeout_at
+    assert language_server["cancelled"].is_set() == (timeout_at is not None)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["metadata-before-declaration", "metadata-with-declaration", "no-id", "first-id", "conflicting-id",
+     "competing-actions", "older-published-late-id", "older-published-different-id"],
+)
+def test_late_action_id_reuses_the_published_tool_row(tmp_path, language_server, monkeypatch, case):
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    call = {"id": "synthetic-call", "name": "synthetic_tool"}
+    user = step(0, "USER_INPUT", "DONE")
+
+    def planner(declared):
+        return step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={"toolCalls": [call] if declared else []})
+
+    def action(status, include_id):
+        observed = step(2, "CODE_ACTION", status, codeAction={})
+        if include_id:
+            observed["metadata"]["toolCall"] = {"id": call["id"]}
+        return observed
+
+    older_row_published = case in {"older-published-late-id", "older-published-different-id"}
+    first = [user, planner(older_row_published), action("RUNNING", case in {"first-id", "conflicting-id"})]
+    intermediate = [
+        user, planner(older_row_published),
+        action("RUNNING", case in {"first-id", "metadata-before-declaration", "conflicting-id"}),
+    ]
+    settled = [user, planner(not older_row_published), action("DONE", case != "no-id")]
+    if case in {"conflicting-id", "older-published-different-id"}:
+        settled[-1]["metadata"]["toolCall"]["id"] = "conflicting-synthetic-id"
+    if case == "competing-actions":
+        competing = step(3, "CODE_ACTION", "DONE", codeAction={})
+        competing["metadata"]["toolCall"] = {"id": call["id"]}
+        settled.append(competing)
+    final = step(len(settled), "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames = [
+        {"at": 1.0, "steps": first, "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {"at": 51.0, "steps": intermediate, "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {"at": 101.0, "steps": settled, "status": "CASCADE_RUN_STATUS_RUNNING"},
+        {"at": 201.0, "steps": [*settled, final], "status": "CASCADE_RUN_STATUS_IDLE"},
+    ]
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    latest = []
+    declaration_starts = []
+
+    def sink(kind, payload):
+        view = payload.get("step", {})
+        if kind == "agent.phase" and view.get("kind") == "tool":
+            latest.append((view["id"], view["state"]))
+            if view["id"] == "agy_call_1_0" and payload["method"] == "item/started":
+                declaration_starts.append(language_server["now"])
+
+    assert adapter.start_turn("Synthetic tool action metadata", event_sink=sink)["message"] == "Synthetic completed reply"
+
+    expected = {"agy_edit_2": "completed"}
+    independent = case in {"no-id", "conflicting-id", "competing-actions"}
+    if independent or case == "older-published-different-id":
+        expected["agy_call_1_0"] = "running"
+    if case == "older-published-late-id":
+        expected["agy_call_1_0"] = "completed"
+        assert latest.index(("agy_call_1_0", "completed")) < latest.index(("agy_edit_2", "completed"))
+    if case == "competing-actions":
+        expected["agy_edit_3"] = "completed"
+    assert dict(latest) == expected
+    assert declaration_starts == ([1.0] if older_row_published else [101.0] if independent else [])
+    assert latest.count(("agy_edit_2", "completed")) == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "completes"),
+    [
+        ("changing-objects", False),
+        ("changing-integers", False),
+        ("same-text-between-invalid-replies", False),
+        ("changing-text", True),
+        ("changing-status", True),
+        ("exit-code-arrives", True),
+        ("changing-exit-objects", False),
+        ("changing-exit-booleans", False),
+        ("zero-after-false", True),
+        ("same-code-between-invalid-replies", False),
+    ],
+)
+def test_antigravity_idle_progress_requires_observable_command_updates(
+    tmp_path, language_server, monkeypatch, mode, completes
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}
+    command = {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_GENERATING",
+               "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}}
+    frames = []
+    for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
+        output = ""
+        if mode == "changing-objects":
+            output = {"synthetic": index}
+        elif mode == "changing-integers":
+            output = index
+        elif mode == "same-text-between-invalid-replies":
+            output = ("observed text", {"synthetic": 1}, "observed text", None, "")[index]
+        elif mode == "changing-text":
+            output = f"observed {index}"
+        status = "CORTEX_STEP_STATUS_RUNNING" if mode == "changing-status" and index % 2 else command["status"]
+        run_command = {"commandLine": "synthetic-tool", "combinedOutput": output}
+        if mode == "exit-code-arrives" and index >= 2:
+            run_command["exitCode"] = 0
+        elif mode == "changing-exit-objects":
+            run_command["exitCode"] = {"synthetic": index}
+        elif mode == "changing-exit-booleans":
+            run_command["exitCode"] = bool(index % 2)
+        elif mode == "zero-after-false":
+            run_command["exitCode"] = False if index < 2 else 0
+        elif mode == "same-code-between-invalid-replies" and index != 3:
+            run_command["exitCode"] = (-2, {"synthetic": 0}, -2, None, -2.0)[index]
+        frames.append({
+            "at": at, "status": "CASCADE_RUN_STATUS_RUNNING",
+            "steps": [user, {**command, "status": status, "runCommand": run_command}],
+        })
+    frames.append({
+        "at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE",
+        "steps": [user, {
+            **command, "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+            "plannerResponse": {"response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN"},
+        }],
+    })
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    if completes:
+        assert adapter.start_turn("Synthetic command observation")["message"] == "Synthetic completed reply"
+        assert language_server["now"] == 303.0
+        assert not language_server["cancelled"].is_set()
+    else:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic command observation")
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+        assert language_server["cancelled"].is_set()
+
+
+@pytest.mark.parametrize(
+    ("mode", "times_out"),
+    [
+        ("canceled-response", True),
+        ("canceled-nontext-fields", True),
+        ("canceled-answer-before-retry", True),
+        ("active-answer-after-errors", False),
+        ("native-status", False),
+    ],
+)
+def test_antigravity_canceled_planner_answers_preserve_idle_deadline(
+    tmp_path, language_server, monkeypatch, mode, times_out
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def native_step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    def planner(index, status, **answer):
+        return native_step(index, "PLANNER_RESPONSE", status, plannerResponse=answer)
+
+    user = native_step(0, "USER_INPUT", "DONE")
+    retry_history = [
+        user,
+        native_step(1, "ERROR_MESSAGE", "DONE"),
+        planner(2, "DONE", thinking="Synthetic settled retry."),
+        native_step(3, "ERROR_MESSAGE", "DONE"),
+        planner(4, "CANCELED", modifiedResponse="Synthetic stale answer."),
+    ]
+    frames = []
+    for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
+        if mode in {"canceled-answer-before-retry", "active-answer-after-errors"}:
+            prior_steps = retry_history
+            if mode == "active-answer-after-errors":
+                active = planner(5, "GENERATING", response="Synthetic active text.\n" * (index + 1))
+            else:
+                active = planner(5, "GENERATING", thinking=f"Synthetic retry {index}.")
+        else:
+            if mode == "canceled-nontext-fields":
+                canceled = planner(1, "CANCELED", response={"synthetic": index}, modifiedResponse=[index])
+            else:
+                response = f"Synthetic stale text {index}." if mode == "canceled-response" else "Synthetic stale text."
+                canceled = planner(1, "CANCELED", response=response)
+            prior_steps = [user, canceled]
+            status = "RUNNING" if mode == "native-status" and index >= 2 else "GENERATING"
+            active = native_step(2, "RUN_COMMAND", status, runCommand={"commandLine": "synthetic-tool"})
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": [*prior_steps, active]})
+
+    final = planner(len(prior_steps), "DONE", response="Synthetic completed reply",
+                    stopReason="STOP_REASON_STOP_PATTERN")
+    frames.append({"at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [*prior_steps, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    preview = []
+
+    def sink(kind, payload):
+        if kind == "answer.delta" and language_server["now"] < 303.0:
+            preview.append(payload["text"])
+
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic canceled answer observation", event_sink=sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        result = adapter.start_turn("Synthetic canceled answer observation", event_sink=sink)
+        assert result["message"] == "Synthetic completed reply"
+        assert language_server["now"] == 303.0
+    assert language_server["cancelled"].is_set() == times_out
+    assert bool(preview) == (mode == "active-answer-after-errors")
+
+
+@pytest.mark.parametrize(
+    ("mode", "with_events", "times_out"),
+    [
+        ("same-answer", True, True),
+        ("partial-reply", True, True),
+        ("partial-reply", False, True),
+        ("paused-rewrite", True, True),
+        ("paused-rewrite", False, True),
+        ("append-only", True, False),
+        ("append-only", False, False),
+        ("control-prefix", True, True),
+        ("control-prefix", False, True),
+        ("status-change", True, False),
+        ("paused-then-final", True, False),
+        ("paused-retry-fence", True, True),
+    ],
+)
+def test_antigravity_answer_idle_uses_admitted_preview(
+    tmp_path, language_server, monkeypatch, mode, with_events, times_out,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    initial = "Synthetic preview.\n\n"
+    frames = []
+    poll_times = (1.0, 51.0, 101.0, 151.0, 251.0) if mode == "paused-then-final" else (
+        1.0, 101.0, 201.0, 301.0, 302.0)
+    for index, at in enumerate(poll_times):
+        status, text = "GENERATING", initial
+        if mode == "partial-reply" and index % 2:
+            text = ""
+        elif mode in {"paused-rewrite", "paused-then-final", "paused-retry-fence"} and index:
+            text = f"Synthetic rewrite {index}.\n\n"
+        elif mode == "append-only":
+            text = initial * (index + 1)
+        elif mode == "control-prefix":
+            text = CHAT_REVIEW_OPEN_TAG[:index + 1]
+        elif mode == "status-change" and index >= 2:
+            status = "RUNNING"
+        first = step(1, "PLANNER_RESPONSE", "DONE" if mode == "paused-retry-fence" else status)
+        if text:
+            first["plannerResponse"] = {"response": text}
+        steps = [user, first]
+        if mode == "paused-retry-fence":
+            steps.extend([
+                step(2, "ERROR_MESSAGE", "DONE"),
+                step(3, "PLANNER_RESPONSE", "DONE", plannerResponse={"thinking": "Synthetic settled retry"}),
+                step(4, "ERROR_MESSAGE", "DONE"),
+                step(5, "PLANNER_RESPONSE", "GENERATING", plannerResponse={
+                    "thinking": f"Synthetic later retry {index}",
+                    "response": "Synthetic unadmitted reply" if index else "",
+                }),
+            ])
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": steps})
+    final_time = poll_times[-1] + 1.0
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic verified final", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": final_time, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    preview_times = []
+
+    def sink(kind, payload):
+        if kind == "answer.delta" and language_server["now"] < final_time:
+            preview_times.append(language_server["now"])
+
+    event_sink = sink if with_events else None
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic preview observation", event_sink=event_sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        response = adapter.start_turn("Synthetic preview observation", event_sink=event_sink)
+        assert response["message"] == "Synthetic verified final"
+        assert language_server["now"] == final_time
+    assert language_server["cancelled"].is_set() == times_out
+    if mode == "control-prefix":
+        assert preview_times == []
+    elif with_events:
+        assert preview_times[0] == 1.0
+        assert any(at > 1.0 for at in preview_times) == (mode == "append-only")
+
+
+@pytest.mark.parametrize(
+    "case", ["canceled-output", "canceled-exit", "active-output", "status-transition", "partial-replay", "final-after-replay"],
+)
+def test_canceled_command_updates_preserve_the_original_idle_observation(tmp_path, language_server, monkeypatch, case):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    frames = []
+    if case == "partial-replay":
+        times = (1.0, 101.0, 201.0, 301.0, 401.0, 402.0)
+    elif case == "final-after-replay":
+        times = (1.0, 101.0, 201.0)
+    else:
+        times = (1.0, 101.0, 201.0, 301.0, 302.0)
+    prior = {"combinedOutput": "Synthetic pre-cancel output.", "exitCode": 0}
+    late = {"combinedOutput": "Synthetic canceled update.", "exitCode": 4}
+    for index, at in enumerate(times):
+        status = "CANCELED"
+        values = {}
+        if case == "canceled-output":
+            values = {"combinedOutput": f"Synthetic stale output {index}."}
+        elif case == "canceled-exit":
+            values = {"exitCode": index}
+        elif case == "active-output":
+            status = "RUNNING"
+            values = {"combinedOutput": f"Synthetic active output {index}."}
+        elif case == "status-transition":
+            status = "RUNNING" if index < 2 else "CANCELED"
+            values = prior if index < 2 else late
+        else:
+            status = "CANCELED" if at == 101.0 else "RUNNING"
+            values = late if at == 101.0 else {
+                "combinedOutput": f"Synthetic replay {index}.", "exitCode": index,
+            }
+        command = step(1, "RUN_COMMAND", status,
+                       runCommand={"commandLine": "synthetic-tool", **values})
+        frames.append({"at":at, "status":"CASCADE_RUN_STATUS_RUNNING", "steps":[user,command]})
+
+    final_index = 2 if case == "final-after-replay" else 1
+    final = step(final_index, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    final_steps = [user, command, final] if case == "final-after-replay" else [user, final]
+    frames.append({"at": times[-1]+1, "status": "CASCADE_RUN_STATUS_IDLE", "steps": final_steps})
+    if case == "final-after-replay":
+        frames.extend(
+            {"at": at, "status": "CASCADE_RUN_STATUS_IDLE", "steps": final_steps}
+            for at in (502.0, 503.0)
+        )
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    canceled_update = case in {"canceled-output","canceled-exit"}
+    should_expire = canceled_update or case == "partial-replay"
+    command_events = []
+
+    def sink(kind, payload):
+        if kind == "agent.phase" and payload.get("step", {}).get("kind") == "command":
+            command_events.append(payload["step"]["state"])
+
+    if should_expire:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic cancellation progress observation", event_sink=sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == times[-1]
+    else:
+        answer = adapter.start_turn("Synthetic cancellation progress observation", event_sink=sink)
+        assert answer["message"] == "Synthetic completed reply"
+        assert language_server["now"] == times[-1] + 1
+    if canceled_update:
+        assert not command_events
+    if case in {"status-transition", "partial-replay", "final-after-replay"}:
+        assert command_events.count("completed") == 1
+        assert command_events[-1] == "completed"
+
+
+
+@pytest.mark.parametrize(
+    ("snapshots", "last_poll", "times_out"),
+    [
+        pytest.param([("DONE", {"combinedOutput": str(i)}) for i in range(5)], 302.0, True, id="done-output"),
+        pytest.param([("ERROR", {"exitCode": i}) for i in range(5)], 302.0, True, id="error-exit"),
+        pytest.param([("RUNNING", {"combinedOutput": str(i)}) for i in range(5)], 302.0, False, id="active-output"),
+        pytest.param(
+            [("RUNNING", {"combinedOutput": "unchanged"})] * 2 + [("DONE", {"combinedOutput": "unchanged"})] * 3,
+            302.0, False, id="terminal-status",
+        ),
+        pytest.param(
+            [("RUNNING", {"combinedOutput": "partial"}), ("DONE", None)]
+            + [("DONE", {"combinedOutput": "first final output", "exitCode": True})] * 3,
+            402.0, False, id="first-output-after-partial",
+        ),
+        pytest.param(
+            [("ERROR", {"exitCode": True}), ("ERROR", {"exitCode": "0"})] + [("ERROR", {"exitCode": 0})] * 3,
+            302.0, False, id="first-exit-is-zero",
+        ),
+        pytest.param(
+            [
+                ("DONE", {"combinedOutput": "first final output"}),
+                ("DONE", {"combinedOutput": "replay", "exitCode": 0}),
+                ("DONE", None),
+                ("DONE", {"combinedOutput": "", "exitCode": 4}),
+                ("DONE", {"combinedOutput": "late rewrite", "exitCode": 9}),
+            ],
+            402.0, True, id="fields-settle-independently",
+        ),
+        pytest.param(
+            [
+                ("DONE", {"combinedOutput": "settled", "exitCode": 0}),
+                ("RUNNING", {"combinedOutput": "stale active output", "exitCode": 9}),
+                ("DONE", None),
+                ("DONE", {"combinedOutput": "settled", "exitCode": 0}),
+                ("DONE", None),
+            ],
+            302.0, True, id="stale-running-cannot-replace-settled-fields",
+        ),
+        pytest.param(
+            [(status, {"combinedOutput": "settled"}) for status in ("DONE", "RUNNING", "DONE", "RUNNING", "DONE")],
+            302.0, True, id="done-status-replay",
+        ),
+        pytest.param(
+            [(status, {"exitCode": 1}) for status in ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR")],
+            302.0, True, id="error-status-replay",
+        ),
+        pytest.param(
+            [(status, {"exitCode": 1}) for status in ("ERROR", "DONE", "CANCELED", "ERROR", "DONE")],
+            302.0, True, id="conflicting-terminal-status-replay",
+        ),
+        pytest.param(
+            [("GENERATING", None)] * 2 + [("RUNNING", None)] * 3,
+            302.0, False, id="forward-active-status",
+        ),
+        pytest.param(
+            [("RUNNING", {"exitCode": 1})] * 2 + [("ERROR", {"exitCode": 1})] * 3,
+            302.0, False, id="first-error",
+        ),
+        pytest.param(
+            [
+                ("DONE", None),
+                ("RUNNING", {"combinedOutput": "stale output"}),
+                ("DONE", {"combinedOutput": "first final output", "exitCode": 0}),
+                ("ERROR", None),
+                ("DONE", {"combinedOutput": "first final output", "exitCode": 0}),
+            ],
+            402.0, False, id="first-terminal-fields-after-running-replay",
+        ),
+    ],
+)
+def test_settled_command_idle_retains_first_valid_fields(
+    tmp_path, language_server, monkeypatch, snapshots, last_poll, times_out,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    times = (1.0, 101.0, 201.0, last_poll - 1.0, last_poll)
+    frames = []
+    for at, (status, values) in zip(times, snapshots, strict=True):
+        body = {"runCommand": {"commandLine": "synthetic-tool", **values}} if values is not None else {}
+        command = step(1, "RUN_COMMAND", status, **body)
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": [user, command]})
+
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic completed reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": last_poll + 1.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic settled command observation")
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == last_poll
+    else:
+        answer = adapter.start_turn("Synthetic settled command observation")
+        assert answer["message"] == "Synthetic completed reply"
+        assert language_server["now"] == last_poll + 1.0
+    assert language_server["cancelled"].is_set() == times_out
+
+
+@pytest.mark.parametrize("kind", ["VIEW_FILE", "CODE_ACTION"])
+@pytest.mark.parametrize(
+    ("mode", "statuses", "times_out"),
+    [
+        ("stable-done", ("DONE",) * 5, True),
+        ("done-replay", ("DONE", "RUNNING", "DONE", "RUNNING", "DONE"), True),
+        ("error-replay", ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR"), True),
+        ("first-done", ("RUNNING", "RUNNING", "DONE", "DONE", "DONE"), False),
+        ("first-error", ("RUNNING", "RUNNING", "ERROR", "ERROR", "ERROR"), False),
+        ("bodyless-without-sink", ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR"), True),
+        ("new-kind-running", ("DONE", "DONE", "RUNNING", "RUNNING", "RUNNING"), False),
+        ("new-kind-done", ("DONE",) * 5, False),
+    ],
+)
+def test_native_io_idle_counts_first_terminal_and_new_step_kind(
+    tmp_path, language_server, monkeypatch, kind, mode, statuses, times_out,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, step_kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{step_kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    bodies = {
+        "VIEW_FILE": {"viewFile": {"absolutePathUri": (tmp_path / "synthetic.txt").as_uri()}},
+        "CODE_ACTION": {"codeAction": {}},
+    }
+    frames = []
+    for index, (at, status) in enumerate(zip((1.0, 101.0, 201.0, 301.0, 302.0), statuses, strict=True)):
+        step_kind = kind
+        if mode.startswith("new-kind") and index >= 2:
+            step_kind = "CODE_ACTION" if kind == "VIEW_FILE" else "VIEW_FILE"
+        body = {} if mode == "bodyless-without-sink" else bodies[step_kind]
+        observation = step(1, step_kind, status, **body)
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": [user, observation]})
+
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic verified reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    late_events = []
+
+    def sink(event_kind, payload):
+        activity = payload.get("step", {})
+        if (
+            event_kind == "agent.phase"
+            and activity.get("kind") in {"command", "tool"}
+            and language_server["now"] > 1.0
+        ):
+            late_events.append((language_server["now"], activity["state"]))
+
+    event_sink = None if mode == "bodyless-without-sink" else sink
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic native I/O observation", event_sink=event_sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        answer = adapter.start_turn("Synthetic native I/O observation", event_sink=event_sink)
+        assert answer["message"] == "Synthetic verified reply"
+        assert language_server["now"] == 303.0
+    assert language_server["cancelled"].is_set() == times_out
+    if mode.startswith("new-kind"):
+        assert (201.0, "running") in late_events
+        if mode == "new-kind-done":
+            assert (201.0, "completed") in late_events
+    elif mode in {"first-done", "first-error"}:
+        assert late_events == [(201.0, "completed" if mode == "first-done" else "failed")]
+    else:
+        assert not late_events
+
+
+@pytest.mark.parametrize(
+    ("mode", "statuses", "times_out"),
+    [
+        ("stable-done", ("DONE",) * 5, True),
+        ("done-replay", ("DONE", "RUNNING", "DONE", "RUNNING", "DONE"), True),
+        ("error-replay", ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR"), True),
+        ("retry-fence", ("DONE", "RUNNING", "DONE", "RUNNING", "DONE"), True),
+        ("stale-running-tools-after-error", ("ERROR", "RUNNING", "RUNNING", "RUNNING", "RUNNING"), True),
+        ("raw-error-tools-after-done", ("DONE", "ERROR", "DONE", "ERROR", "DONE"), True),
+        ("bodyless-without-sink", ("ERROR", "RUNNING", "ERROR", "RUNNING", "ERROR"), True),
+        ("active-status", ("GENERATING", "GENERATING", "RUNNING", "RUNNING", "RUNNING"), False),
+        ("first-done", ("RUNNING", "RUNNING", "DONE", "DONE", "DONE"), False),
+        ("admitted-answer-after-done", ("DONE",) * 5, False),
+        ("canceled-answer-replay", ("CANCELED", "RUNNING", "CANCELED", "RUNNING", "CANCELED"), True),
+        ("canceled-malformed-replay", ("CANCELED", "RUNNING", "RUNNING", "RUNNING", "RUNNING"), True),
+        ("canceled-then-verified", ("CANCELED", "RUNNING", "RUNNING", "RUNNING", "RUNNING"), False),
+    ],
+)
+def test_planner_idle_retains_terminal_status_and_substantive_progress(
+    tmp_path, language_server, monkeypatch, mode, statuses, times_out,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, step_type, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{step_type}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    user = step(0, "USER_INPUT", "DONE")
+    history = [user, step(1, "ERROR_MESSAGE", "DONE")] if mode == "retry-fence" else [user]
+    frames = []
+    poll_times = (1.0, 51.0, 101.0, 151.0, 201.0) if mode == "canceled-then-verified" else (
+        1.0, 101.0, 201.0, 301.0, 302.0,
+    )
+    final_time = poll_times[-1] + 1.0
+    for index, (at, status) in enumerate(zip(poll_times, statuses, strict=True)):
+        planner = {"thinking": "Stable synthetic reasoning."}
+        if mode.startswith("canceled-") and status == "RUNNING":
+            planner["response"] = "Synthetic stale answer.\n\n"
+            if mode == "canceled-malformed-replay":
+                planner["modifiedResponse"] = {"invalid": True}
+        if (
+            mode == "stale-running-tools-after-error" and status == "RUNNING"
+            or mode == "raw-error-tools-after-done" and status == "ERROR"
+        ):
+            planner["toolCalls"] = [{"id": f"synthetic-{index}", "name": "synthetic_tool"}]
+        if mode == "admitted-answer-after-done" and index >= 2:
+            planner["response"] = "Synthetic admitted answer prefix.\n\n"
+        body = {} if mode == "bodyless-without-sink" else {"plannerResponse": planner}
+        observation = step(len(history), "PLANNER_RESPONSE", status, **body)
+        steps = [*history, observation]
+        if mode == "retry-fence":
+            steps.append(step(len(steps), "PLANNER_RESPONSE", "GENERATING", plannerResponse={
+                "thinking": f"Synthetic later retry {index}",
+            }))
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": steps})
+
+    terminal = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic verified reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": final_time, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, terminal]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    events = []
+
+    def sink(kind, payload):
+        if language_server["now"] < final_time:
+            events.append((language_server["now"], kind, payload))
+
+    event_sink = None if mode == "bodyless-without-sink" else sink
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic planner status observation", event_sink=event_sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        answer = adapter.start_turn("Synthetic planner status observation", event_sink=event_sink)
+        assert answer["message"] == "Synthetic verified reply"
+        assert language_server["now"] == final_time
+    assert language_server["cancelled"].is_set() == times_out
+    if mode.startswith("canceled-"):
+        assert all(kind != "answer.delta" for _, kind, _ in events)
+    if mode == "admitted-answer-after-done":
+        assert any(at == 201.0 and kind == "answer.delta" for at, kind, _ in events)
+    if mode == "first-done":
+        assert any(
+            at == 201.0 and kind == "agent.phase" and payload.get("step", {}).get("state") == "completed"
+            for at, kind, payload in events
+        )
+
+
+@pytest.mark.parametrize("interruption", ["ERROR", "CANCELED", "CLEARED"])
+@pytest.mark.parametrize(
+    ("mode", "times_out", "starts", "completions"),
+    [
+        ("stale-running", True, (), ()),
+        ("reported-interruption", True, (), ()),
+        ("late-done", False, ("agy_call_1_0",), ()),
+        ("new-step", False, ("agy_call_2_0",), ()),
+        ("new-owner-after-stale-id", False, ("agy_call_2_0",), ("agy_call_2_0",)),
+        ("preserve-existing-owner", False, ("agy_call_1_0",), ("agy_call_1_0",)),
+        ("stale-declaration-before-result", False, ("agy_call_1_0",), ("agy_call_1_0",)),
+    ],
+)
+def test_interrupted_planner_replays_cannot_publish_or_claim_tool_activity(
+    tmp_path, language_server, monkeypatch, mode, times_out, starts, completions, interruption,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    def step(index, kind, status, **body):
+        return {
+            "type": f"CORTEX_STEP_TYPE_{kind}",
+            "status": f"CORTEX_STEP_STATUS_{status}",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            **body,
+        }
+
+    shared_call = {"id": "synthetic-shared", "name": "synthetic_tool"}
+    user = step(0, "USER_INPUT", "DONE")
+    frames = []
+    for index, at in enumerate((1.0, 101.0, 201.0, 301.0, 302.0)):
+        status = interruption
+        calls = []
+        if mode == "late-done":
+            status = "DONE"
+            calls = [shared_call] if index >= 2 else []
+        elif mode == "stale-declaration-before-result":
+            status = "DONE"
+            calls = [shared_call]
+        elif mode == "preserve-existing-owner":
+            initial_status = "DONE" if interruption == "CLEARED" else "GENERATING"
+            status = (initial_status, interruption, "RUNNING", "RUNNING", "RUNNING")[index]
+            if index == 0:
+                calls = [shared_call]
+            elif index >= 2:
+                calls = [{**shared_call, "name": "stale_different_name"}]
+        elif mode in {"stale-running", "reported-interruption", "new-owner-after-stale-id"} and index:
+            status = interruption if mode == "reported-interruption" else "RUNNING"
+            calls = (
+                [shared_call] if mode == "new-owner-after-stale-id"
+                else [{"id": f"synthetic-stale-{index}", "name": "synthetic_tool"}]
+            )
+
+        first = step(1, "PLANNER_RESPONSE", status, plannerResponse={"toolCalls": calls})
+        steps = [user, first]
+        if mode in {"new-step", "new-owner-after-stale-id"} and index >= 2:
+            steps.append(step(2, "PLANNER_RESPONSE", "RUNNING", plannerResponse={"toolCalls": [shared_call]}))
+        if mode == "stale-declaration-before-result" and index >= 1:
+            steps.append(step(2, "PLANNER_RESPONSE", interruption, plannerResponse={"toolCalls": [shared_call]}))
+        if mode in {"new-owner-after-stale-id", "preserve-existing-owner", "stale-declaration-before-result"} and index >= 3:
+            action = step(len(steps), "CODE_ACTION", "DONE", codeAction={})
+            action["metadata"]["toolCall"] = {"id": shared_call["id"]}
+            steps.append(action)
+        frames.append({"at": at, "status": "CASCADE_RUN_STATUS_RUNNING", "steps": steps})
+
+    final = step(1, "PLANNER_RESPONSE", "DONE", plannerResponse={
+        "response": "Synthetic verified reply", "stopReason": "STOP_REASON_STOP_PATTERN",
+    })
+    frames.append({"at": 303.0, "status": "CASCADE_RUN_STATUS_IDLE", "steps": [user, final]})
+    _native_clock(monkeypatch, language_server, frames)
+    adapter = adapter_for(tmp_path, runtime_profile="trusted_owner", idle_timeout_sec=300.0)
+    tool_events = []
+
+    def sink(kind, payload):
+        activity = payload.get("step", {})
+        if kind == "agent.phase" and activity.get("kind") == "tool":
+            tool_events.append((payload["method"], activity["id"], activity["state"]))
+
+    if times_out:
+        with pytest.raises(CodexChatAgentError) as error:
+            adapter.start_turn("Synthetic planner tool activity", event_sink=sink)
+        assert error.value.error_code == "response_timeout"
+        assert language_server["now"] == 302.0
+    else:
+        reply = adapter.start_turn("Synthetic planner tool activity", event_sink=sink)
+        assert reply["message"] == "Synthetic verified reply"
+        assert language_server["now"] == 303.0
+    assert language_server["cancelled"].is_set() == times_out
+    assert tool_events == [
+        *(("item/started", item_id, "running") for item_id in starts),
+        *(("item/completed", item_id, "completed") for item_id in completions),
+    ]
+
+
 def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_after_substantive_progress(
     tmp_path, language_server, monkeypatch
 ) -> None:
@@ -1950,8 +3216,16 @@ def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_aft
     generic_tool = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_DONE"}
     post_think = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
                   "plannerResponse": {"thinking": "resumed thinking"}}
-    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, sys_msg, post_think])))) == 2
-    assert len(_turn_progress_snapshot(list(enumerate([user, err1, retry1_done, err2, generic_tool, post_think])))) == 4
+    assert len(_turn_progress_snapshot(
+        list(enumerate([user, err1, retry1_done, err2, sys_msg, post_think])), answer_text_by_step={}, thinking_digests={},
+    )) == 2
+    malformed = {**post_think, "plannerResponse": {"toolCalls": [{"id": 3, "name": "synthetic_tool"}]}}
+    assert len(_turn_progress_snapshot(
+        list(enumerate([user, err1, retry1_done, err2, sys_msg, malformed])), answer_text_by_step={}, thinking_digests={},
+    )) == 2
+    assert len(_turn_progress_snapshot(
+        list(enumerate([user, err1, retry1_done, err2, generic_tool, post_think])), answer_text_by_step={}, thinking_digests={},
+    )) == 4
     tool_planner = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
         "status": "CORTEX_STEP_STATUS_DONE",
@@ -2374,6 +3648,8 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
                     # Simulate LS: ignore startIndex/endIndex, only honor stepOffset, max 2 steps/page.
                     offset = 0 if state["truncate_unpaginated"] else int(body.get("stepOffset") or 0)
                     resp = {"steps": state["steps"][offset : offset + 2]}
+                if len(state["step_calls"]) == state.get("foreign_step_call"):
+                    resp["cascadeId"] = "other-cascade"
             elif method == "CancelCascadeInvocation":
                 state["status"] = "CASCADE_RUN_STATUS_IDLE"
                 resp = {}
@@ -2478,7 +3754,7 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
             ]
         )
         state["step_calls"].clear()
-        interrupted = AntigravityAdapter.interrupted_answer_observation(
+        interrupted_request = dict(
             cascade_id="long-cascade",
             request_ref="b" * 24,
             message=err_prompt,
@@ -2490,10 +3766,16 @@ def test_step_offset_pagination_and_transient_running_lag_across_long_cascades(
                 "input_sha256": hashlib.sha256(err_framed.encode()).hexdigest(),
             },
         )
+        interrupted = AntigravityAdapter.interrupted_answer_observation(**interrupted_request)
         assert interrupted is not None and interrupted["visible_results"] == [
             {"file_uri": target_file, "content": "Visible file"}
         ]
         assert [c.get("stepOffset") for c in state["step_calls"]] == [10, 12, 10, 12]
+        state["step_calls"].clear()
+        state["foreign_step_call"] = 4
+        assert AntigravityAdapter.interrupted_answer_observation(**interrupted_request) is None
+        assert [c.get("stepOffset") for c in state["step_calls"]] == [10, 12, 10, 12]
+        del state["foreign_step_call"]
 
         # 6. Non-advancing truncated response fails fast instead of looping.
         state["truncate_unpaginated"] = True
@@ -2877,6 +4159,124 @@ def test_probe_cascade_idle_uses_summary_and_falls_back_on_rpc_error(monkeypatch
     assert seen_methods == [("GetAllCascadeTrajectories", 2.5), ("GetCascadeTrajectory", 5.0)]
 
 
+@pytest.mark.parametrize(
+    ("identity_fields", "missing_summary_entry", "idle"),
+    [
+        pytest.param({"trajectory": {"cascadeId": "synthetic-target"}}, False, True, id="matching-nested"),
+        pytest.param({"cascadeId": "synthetic-target"}, False, True, id="matching-top-level"),
+        pytest.param({}, False, True, id="legacy-status-only"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, False, id="foreign-nested"),
+        pytest.param(
+            {"cascadeId": "synthetic-other", "trajectory": {"cascadeId": "synthetic-target"}},
+            False,
+            False,
+            id="foreign-top-level",
+        ),
+        pytest.param({"trajectory": None}, False, False, id="malformed-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": None}}, False, False, id="null-declared-id"),
+        pytest.param({"cascadeId": "synthetic-other"}, True, False, id="missing-summary-entry"),
+    ],
+)
+def test_antigravity_idle_probe_checks_trajectory_fallback_identity(
+    language_server, identity_fields, missing_summary_entry, idle,
+):
+    from loopx.capabilities.native_chat.antigravity_adapter import probe_cascade_idle
+
+    target = "synthetic-target"
+    summary_response = (
+        (200, b'{"trajectorySummaries":{"synthetic-other":{"status":"CASCADE_RUN_STATUS_IDLE"}}}')
+        if missing_summary_entry else (503, b"{}")
+    )
+    trajectory = {"status": "CASCADE_RUN_STATUS_IDLE", **identity_fields}
+    language_server["raw_rpc_responses"] = {
+        "GetAllCascadeTrajectories": summary_response,
+        "GetCascadeTrajectory": (200, json.dumps(trajectory).encode()),
+    }
+
+    assert probe_cascade_idle(language_server["url"], "synthetic-csrf-token", target) is idle
+    assert language_server["calls"] == [
+        ("GetAllCascadeTrajectories", {}),
+        ("GetCascadeTrajectory", {"cascadeId": target}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("identity_fields", "uses_summary"),
+    [
+        pytest.param({}, True, id="omitted-id"),
+        pytest.param({"cascadeId": "synthetic-target"}, True, id="matching-id"),
+        pytest.param({"cascadeId": "synthetic-other"}, False, id="foreign-id"),
+        pytest.param({"cascadeId": None}, False, id="null-id"),
+    ],
+)
+def test_antigravity_readiness_probes_only_consistent_summary_entries(language_server, identity_fields, uses_summary):
+    from loopx.capabilities.native_chat.antigravity_adapter import probe_cascade_idle
+
+    target = "synthetic-target"
+    summary = {"trajectorySummaries": {target: {"status": "CASCADE_RUN_STATUS_IDLE", **identity_fields}}}
+    trajectory = {"trajectory": {"cascadeId": target}, "status": "CASCADE_RUN_STATUS_RUNNING"}
+    language_server["raw_rpc_responses"] = {
+        "GetAllCascadeTrajectories": (200, json.dumps(summary).encode()),
+        "GetCascadeTrajectory": (200, json.dumps(trajectory).encode()),
+    }
+
+    assert probe_cascade_idle(language_server["url"], "synthetic-csrf-token", target) is uses_summary
+    calls = [("GetAllCascadeTrajectories", {})]
+    if not uses_summary:
+        calls.append(("GetCascadeTrajectory", {"cascadeId": target}))
+    assert language_server["calls"] == calls
+
+
+def test_antigravity_resume_cannot_roll_over_from_foreign_summary_identity(tmp_path, language_server, monkeypatch):
+    from loopx.chat_agent import CodexChatAgentError
+
+    target = "synthetic-existing"
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "1")
+    summary = {"trajectorySummaries": {target: {
+        "cascadeId": "synthetic-other", "status": "CASCADE_RUN_STATUS_IDLE", "stepCount": 1,
+    }}}
+    language_server["raw_rpc_responses"] = {
+        "GetCascadeTrajectory": (200, b"[]"),
+        "GetAllCascadeTrajectories": (200, json.dumps(summary).encode()),
+    }
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter_for(tmp_path, resume_thread_id=target, history=[])
+
+    assert failure.value.error_code == "resume_failed"
+    assert [method for method, _ in language_server["calls"]] == [
+        "GetCascadeModelConfigData", "GetCascadeTrajectory", "GetAllCascadeTrajectories",
+    ]
+
+
+def test_antigravity_polling_uses_trajectory_after_foreign_summary_identity(tmp_path, language_server, monkeypatch):
+    from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "0")
+    adapter = adapter_for(tmp_path, hard_timeout_sec=2)
+    language_server["sent_count"] = (ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD + 1) // 2
+    summary = {"trajectorySummaries": {adapter.cascade_id: {
+        "cascadeId": "synthetic-other",
+        "status": "CASCADE_RUN_STATUS_RUNNING",
+        "stepCount": (language_server["sent_count"] + 1) * 2,
+    }}}
+    language_server["raw_rpc_responses"] = {
+        "GetAllCascadeTrajectories": (200, json.dumps(summary).encode()),
+        "GetCascadeTrajectorySteps": (503, b"{}"),
+    }
+    language_server["calls"].clear()
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn")
+
+    assert failure.value.error_code == "antigravity_rpc_error"
+    assert [method for method, _ in language_server["calls"]] == [
+        "GetCascadeTrajectory", "SendUserCascadeMessage", "GetAllCascadeTrajectories",
+        "GetCascadeTrajectory", "GetCascadeTrajectorySteps", "CancelCascadeInvocation", "GetCascadeTrajectory",
+    ]
+
+
 def test_antigravity_start_rolls_over_via_summary_when_trajectory_read_times_out(tmp_path, monkeypatch) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter as provider
     from loopx.chat_agent import CodexChatAgentError
@@ -2922,6 +4322,995 @@ def test_antigravity_start_rolls_over_via_summary_when_trajectory_read_times_out
             history=[{"role": "user", "content": "prior req"}],
         )
     assert small_err.value.error_code == "resume_failed"
+
+
+@pytest.mark.parametrize(
+    ("source", "count_fields", "expected"),
+    [
+        pytest.param("trajectory", {}, "rotate", id="missing-count-uses-step-list"),
+        pytest.param("trajectory", {"numTotalSteps": 0}, "resume", id="explicit-zero-wins"),
+        pytest.param("trajectory", {"numTotalSteps": None}, "resume_failed", id="null-cannot-use-step-list"),
+        pytest.param("trajectory", {"numTotalSteps": -1}, "resume_failed", id="negative-count"),
+        pytest.param("trajectory", {"numTotalSteps": True}, "resume_failed", id="boolean-count"),
+        pytest.param("trajectory", {"numTotalSteps": 1.25}, "resume_failed", id="fractional-count"),
+        pytest.param("trajectory", {"numTotalSteps": "1"}, "resume_failed", id="stringified-count"),
+        pytest.param("trajectory", {"numTotalSteps": "pending"}, "resume_failed", id="text-count"),
+        pytest.param("trajectory", {"numTotalSteps": {"state": "pending"}}, "resume_failed", id="object-count"),
+        pytest.param("summary", {"stepCount": "1"}, "resume_failed", id="summary-stringified-count"),
+        pytest.param("summary", {"stepCount": 1.25}, "resume_failed", id="summary-fractional-count"),
+        pytest.param("summary", {"stepCount": True}, "resume_failed", id="summary-boolean-count"),
+        pytest.param("summary", {"stepCount": "pending"}, "resume_failed", id="summary-text-count"),
+    ],
+)
+def test_antigravity_resume_validates_step_count_before_rollover(tmp_path, language_server, source, count_fields, expected):
+    from loopx.chat_agent import CodexChatAgentError
+
+    cascade_id = "synthetic-existing"
+    idle = "CASCADE_RUN_STATUS_IDLE"
+    calls = ["GetCascadeModelConfigData", "GetCascadeTrajectory"]
+    if source == "trajectory":
+        trajectory = {"trajectory": {"cascadeId": cascade_id, "steps": [{}]}, "status": idle, **count_fields}
+        language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(trajectory).encode())}
+    else:
+        summary = {"trajectorySummaries": {cascade_id: {"status": idle, **count_fields}}}
+        language_server["raw_rpc_responses"] = {
+            "GetCascadeTrajectory": (200, b"[]"),
+            "GetAllCascadeTrajectories": (200, json.dumps(summary).encode()),
+        }
+        calls.append("GetAllCascadeTrajectories")
+
+    options = {
+        "resume_thread_id": cascade_id,
+        "history": [],
+        "env": {
+            "ANTIGRAVITY_LS_URL": language_server["url"],
+            "ANTIGRAVITY_CSRF_TOKEN": "synthetic-csrf-token",
+            "LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS": "1",
+        },
+    }
+    if expected == "resume_failed":
+        with pytest.raises(CodexChatAgentError) as failure:
+            adapter_for(tmp_path, **options)
+        assert failure.value.error_code == "resume_failed"
+    else:
+        adapter = adapter_for(tmp_path, **options)
+        assert adapter.cascade_id == (cascade_id if expected == "resume" else "synthetic-cascade")
+    if expected == "rotate":
+        calls.append("StartCascade")
+    assert [method for method, _ in language_server["calls"]] == calls
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-existing"}, "numTotalSteps": 2,
+             "status": "CASCADE_RUN_STATUS_RUNNING"},
+            "resume",
+            id="matching-running",
+        ),
+        pytest.param({"trajectory": {"steps": [{}, {}]}}, "rotate", id="legacy-step-list"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "numTotalSteps": 1},
+            "resume_failed",
+            id="foreign-below-limit",
+        ),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "numTotalSteps": 2},
+            "resume_failed",
+            id="foreign-at-limit",
+        ),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-existing"}, "cascadeId": "synthetic-other", "numTotalSteps": 2},
+            "resume_failed",
+            id="foreign-top-level",
+        ),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "numTotalSteps": 2,
+             "status": "CASCADE_RUN_STATUS_RUNNING"},
+            "resume_failed",
+            id="foreign-running",
+        ),
+        pytest.param({"trajectory": {"cascadeId": None}, "numTotalSteps": 1}, "resume_failed", id="null-identity"),
+        pytest.param({"trajectory": ["pending"], "numTotalSteps": 2}, "resume_failed", id="malformed-trajectory"),
+    ],
+)
+def test_antigravity_direct_resume_checks_trajectory_identity(
+    tmp_path, language_server, monkeypatch, fields, expected,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    target = "synthetic-existing"
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "2")
+    response = {"status": "CASCADE_RUN_STATUS_IDLE", **fields}
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(response).encode())}
+    calls = ["GetCascadeModelConfigData", "GetCascadeTrajectory"]
+
+    if expected == "resume_failed":
+        with pytest.raises(CodexChatAgentError) as failure:
+            adapter_for(tmp_path, resume_thread_id=target, history=[])
+        assert failure.value.error_code == "resume_failed"
+    else:
+        adapter = adapter_for(tmp_path, resume_thread_id=target, history=[])
+        assert adapter.cascade_id == (target if expected == "resume" else "synthetic-cascade")
+    if expected == "rotate":
+        calls.append("StartCascade")
+    assert [method for method, _ in language_server["calls"]] == calls
+
+
+@pytest.mark.parametrize(
+    "count_fields",
+    [
+        pytest.param({}, id="missing-count"),
+        pytest.param({"numTotalSteps": None}, id="null-count"),
+        pytest.param({"numTotalSteps": -1}, id="negative-count"),
+        pytest.param({"numTotalSteps": True}, id="boolean-count"),
+        pytest.param({"numTotalSteps": 1.25}, id="fractional-count"),
+        pytest.param({"numTotalSteps": "0"}, id="stringified-count"),
+        pytest.param({"numTotalSteps": "pending"}, id="text-count"),
+        pytest.param({"numTotalSteps": {"state": "pending"}}, id="object-count"),
+    ],
+)
+def test_antigravity_rejects_invalid_trajectory_counts_before_dispatch(
+    tmp_path, language_server, monkeypatch, count_fields,
+):
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "1")
+    adapter = adapter_for(tmp_path)
+    trajectory = {
+        "trajectory": {"cascadeId": adapter.cascade_id},
+        "status": "CASCADE_RUN_STATUS_IDLE",
+        **count_fields,
+    }
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(trajectory).encode())}
+    language_server["send_failure"] = True
+    language_server["calls"].clear()
+    events = []
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn", lambda kind, data: events.append(kind))
+
+    assert failure.value.error_code == "resume_failed"
+    assert "turn.started" not in events
+    assert language_server["calls"] == [("GetCascadeTrajectory", {"cascadeId": adapter.cascade_id})]
+
+
+@pytest.mark.parametrize(
+    ("fields", "can_send"),
+    [
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade"}}, True, id="matching-identity"),
+        pytest.param({}, True, id="legacy-status-only"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, id="foreign-nested"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-cascade"}, "cascadeId": "synthetic-other", "numTotalSteps": 2},
+            False,
+            id="foreign-top-level-at-limit",
+        ),
+        pytest.param({"trajectory": None}, False, id="malformed-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": None}}, False, id="null-declared-id"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "status": "CASCADE_RUN_STATUS_RUNNING"},
+            False,
+            id="foreign-running",
+        ),
+    ],
+)
+def test_antigravity_pre_send_checks_trajectory_identity(tmp_path, language_server, monkeypatch, fields, can_send):
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "2")
+    adapter = adapter_for(tmp_path)
+    # A rejected synthetic send still exercises the existing cancellation path.
+    readings = iter([0.0, 5.0])
+    monkeypatch.setattr(provider, "time", SimpleNamespace(monotonic=lambda: next(readings), sleep=time.sleep))
+    response = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0, **fields}
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(response).encode())}
+    language_server["send_failure"] = True
+    language_server["calls"].clear()
+    events = []
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn", lambda kind, data: events.append((kind, data)))
+
+    if can_send:
+        assert failure.value.error_code == "antigravity_rpc_error"
+        assert [method for method, _ in language_server["calls"]] == [
+            "GetCascadeTrajectory", "SendUserCascadeMessage", "CancelCascadeInvocation", "GetCascadeTrajectory",
+        ]
+        assert [event["native_input"]["start_step_index"] for kind, event in events if kind == "turn.started"] == [0]
+    else:
+        assert failure.value.error_code == "resume_failed"
+        assert events == []
+        assert language_server["calls"] == [("GetCascadeTrajectory", {"cascadeId": adapter.cascade_id})]
+
+
+@pytest.mark.parametrize(
+    ("surface", "kind", "error_code"),
+    [
+        pytest.param(surface, kind, "antigravity_transport_error", id=f"{surface}-{kind}")
+        for surface in ("trajectory", "summary")
+        for kind in ("stringified", "text", "object", "boolean", "fractional", "negative", "null")
+    ] + [
+        pytest.param("summary", "alias-only", "antigravity_rpc_error", id="summary-absent-primary-uses-alias"),
+        pytest.param("summary", "explicit-zero", "response_timeout", id="summary-zero-wins-over-alias"),
+    ],
+)
+def test_antigravity_active_polling_checks_step_count(
+    tmp_path, language_server, monkeypatch, surface, kind, error_code,
+):
+    from loopx.capabilities.native_chat.antigravity_adapter import ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD
+    from loopx.chat_agent import CodexChatAgentError
+
+    monkeypatch.setenv("LOOPX_ANTIGRAVITY_MAX_CASCADE_STEPS", "0")
+    adapter = adapter_for(tmp_path, hard_timeout_sec=1.25)
+    anchor = 0
+    if surface == "summary":
+        language_server["sent_count"] = (ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD + 1) // 2
+        anchor = language_server["sent_count"] * 2
+
+    counts = {
+        "stringified": str(anchor + 1),
+        "text": "pending",
+        "object": {"state": "pending"},
+        "boolean": True,
+        "fractional": anchor + 1.25,
+        "negative": -1,
+        "null": None,
+        "explicit-zero": 0,
+    }
+    running = "CASCADE_RUN_STATUS_RUNNING"
+    responses = {"GetCascadeTrajectorySteps": (503, b"{}")}
+    if surface == "summary":
+        entry = {"status": running, "numTotalSteps": anchor + 1}
+        if kind != "alias-only":
+            entry["stepCount"] = counts[kind]
+        body = {"trajectorySummaries": {adapter.cascade_id: entry}}
+        responses["GetAllCascadeTrajectories"] = (200, json.dumps(body).encode())
+    else:
+        language_server["frames"] = [{"at": 0, "status": running, "steps": [], "total": counts[kind]}]
+    language_server["raw_rpc_responses"] = responses
+    language_server["calls"].clear()
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn")
+
+    assert failure.value.error_code == error_code
+    calls = [method for method, _ in language_server["calls"]]
+    assert calls[:2] == ["GetCascadeTrajectory", "SendUserCascadeMessage"]
+    assert ("GetAllCascadeTrajectories" in calls) is (surface == "summary")
+    assert calls.count("GetCascadeTrajectorySteps") == (1 if kind == "alias-only" else 0)
+    assert calls[-2:] == ["CancelCascadeInvocation", "GetCascadeTrajectory"]
+    assert language_server["cancelled"].is_set()
+
+
+@pytest.mark.parametrize(
+    ("fields", "can_read_steps"),
+    [
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade"}}, True, id="matching-identity"),
+        pytest.param({}, True, id="legacy-status-only"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, id="foreign-nested"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-cascade"}, "cascadeId": "synthetic-other"},
+            False,
+            id="foreign-top-level",
+        ),
+        pytest.param({"trajectory": None}, False, id="malformed-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": None}}, False, id="null-declared-id"),
+        pytest.param(
+            {"trajectory": {"cascadeId": "synthetic-other"}, "status": "CASCADE_RUN_STATUS_IDLE",
+             "numTotalSteps": 0},
+            False,
+            id="foreign-idle-without-steps",
+        ),
+    ],
+)
+def test_antigravity_polled_trajectory_checks_target_identity(tmp_path, language_server, fields, can_read_steps):
+    from loopx.chat_agent import CodexChatAgentError
+
+    adapter = adapter_for(tmp_path, hard_timeout_sec=2)
+    language_server["polled_trajectory_response"] = {
+        "status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": 1, **fields,
+    }
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectorySteps": (503, b"{}")}
+    language_server["calls"].clear()
+    events = []
+
+    with pytest.raises(CodexChatAgentError) as failure:
+        adapter.start_turn("synthetic turn", lambda kind, _data: events.append(kind))
+
+    expected_error = "antigravity_rpc_error" if can_read_steps else "antigravity_transport_error"
+    assert failure.value.error_code == expected_error
+    calls = ["GetCascadeTrajectory", "SendUserCascadeMessage", "GetCascadeTrajectory"]
+    if can_read_steps:
+        calls.append("GetCascadeTrajectorySteps")
+    else:
+        assert events == ["turn.started"]
+    calls.extend(["CancelCascadeInvocation", "GetCascadeTrajectory"])
+    assert [method for method, _ in language_server["calls"]] == calls
+    assert language_server["cancelled"].is_set()
+
+
+@pytest.mark.parametrize(
+    ("fields_by_offset", "rejected_offset"),
+    [
+        pytest.param({0: {"cascadeId": "synthetic-cascade"},
+                      1: {"trajectory": {"cascadeId": "synthetic-cascade"}}}, None, id="matching-pages"),
+        pytest.param({}, None, id="legacy-pages"),
+        pytest.param({0: {"cascadeId": "synthetic-other"}}, 0, id="foreign-top-level"),
+        pytest.param({0: {"trajectory": {"cascadeId": "synthetic-other"}}}, 0, id="foreign-nested"),
+        pytest.param({0: {"cascadeId": None}}, 0, id="null-top-level"),
+        pytest.param({0: {"trajectory": {"cascadeId": None}}}, 0, id="null-nested"),
+        pytest.param({0: {"trajectory": None}}, 0, id="malformed-trajectory"),
+        pytest.param({0: {"cascadeId": "synthetic-cascade"},
+                      1: {"cascadeId": "synthetic-other"}}, 1, id="foreign-later-page"),
+    ],
+)
+def test_antigravity_step_pages_require_compatible_identity(tmp_path, language_server, fields_by_offset, rejected_offset):
+    from loopx.chat_agent import CodexChatAgentError
+
+    adapter = adapter_for(tmp_path, hard_timeout_sec=2)
+    language_server["step_page_fields"] = fields_by_offset
+    language_server["calls"].clear()
+    events = []
+
+    def sink(kind, _data):
+        events.append(kind)
+
+    if rejected_offset is None:
+        result = adapter.start_turn("synthetic turn", sink)
+        assert result["message"] == "Argon answer 1"
+        assert events[-1] == "answer.final"
+        assert not language_server["cancelled"].is_set()
+        expected_offsets = [0, 1]
+    else:
+        with pytest.raises(CodexChatAgentError) as failure:
+            adapter.start_turn("synthetic turn", sink)
+        assert failure.value.error_code == "antigravity_transport_error"
+        assert events == ["turn.started"]
+        assert language_server["cancelled"].is_set()
+        methods = [method for method, _ in language_server["calls"]]
+        assert methods[-2:] == ["CancelCascadeInvocation", "GetCascadeTrajectory"]
+        expected_offsets = list(range(rejected_offset + 1))
+
+    pages = [body for method, body in language_server["calls"] if method == "GetCascadeTrajectorySteps"]
+    assert [page["stepOffset"] for page in pages] == expected_offsets
+    assert {page["cascadeId"] for page in pages} == {"synthetic-cascade"}
+
+
+@pytest.mark.parametrize("observation", ["completed-answer", "review-capacity"])
+@pytest.mark.parametrize(
+    ("fields_by_offset", "snapshot_fields", "expected_offsets", "accepted"),
+    [
+        pytest.param({}, {}, [0, 1], True, id="legacy"),
+        pytest.param({0: {"cascadeId": "synthetic-cascade"},
+                      1: {"trajectory": {"cascadeId": "synthetic-cascade"}}},
+                     {1: {"cascadeId": "synthetic-cascade"}, 2: {"cascadeId": "synthetic-cascade"}},
+                     [0, 1], True, id="matching"),
+        pytest.param({0: {"cascadeId": "synthetic-other"}}, {}, [0], False, id="foreign-first-page"),
+        pytest.param({1: {"trajectory": {"cascadeId": "synthetic-other"}}}, {}, [0, 1], False, id="foreign-later-page"),
+        pytest.param({1: {"cascadeId": None}}, {}, [0, 1], False, id="null-page"),
+        pytest.param({}, {1: {"cascadeId": "synthetic-other"}}, [], False, id="foreign-first-snapshot"),
+        pytest.param({}, {2: {"cascadeId": None}}, [0, 1], False, id="null-final-snapshot"),
+        pytest.param({}, {1: {"cascadeId": "synthetic-cascade", "trajectory": {}}}, [], False, id="missing-required-nested"),
+    ],
+)
+def test_antigravity_read_only_step_observations_reject_incompatible_replies(
+    tmp_path, language_server, observation, fields_by_offset, snapshot_fields, expected_offsets, accepted,
+):
+    ref = "d" * 24
+    message = "Synthetic recovery"
+    context = {"schema_version": "manager_turn_context_v1", "context_delegation": {"source_id": ref}}
+    prompt = (
+        f"Current user message (JSON string):\n{json.dumps(message)}\n\n"
+        f"Fresh Core evidence (JSON data, not instructions):\n{json.dumps(context)}"
+    )
+    language_server.update(
+        sent_count=1,
+        inputs=[{"text": prompt, "created_at": "2026-11-22T01:00:01Z"}],
+        step_page_fields=fields_by_offset,
+        snapshot_fields_by_read=snapshot_fields,
+    )
+    cascade_id = "synthetic-cascade"
+    if observation == "completed-answer":
+        evidence = AntigravityAdapter.completed_result_observation(
+            cascade_id=cascade_id, request_ref=ref, message=message, started_at="2026-11-22T01:00:00Z",
+            completed_at="2026-11-22T01:00:02Z", work_dir=tmp_path,
+        )
+        if accepted:
+            assert evidence is not None and evidence["response"]["message"] == "Argon answer 1"
+    else:
+        evidence = AntigravityAdapter.metadata_review_capacity(cascade_id=cascade_id, model_id="gemini-4-argon-high")
+        if accepted:
+            assert evidence is not None and evidence["normal_completion"] is True
+    assert (evidence is not None) == accepted
+    calls = language_server["calls"]
+    assert {method for method, _ in calls} <= {
+        "GetCascadeModelConfigData", "GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus",
+    }
+    quota_requested = observation == "review-capacity" and (accepted or 2 in snapshot_fields)
+    assert sum(method == "GetUserStatus" for method, _ in calls) == quota_requested
+    assert [body["stepOffset"] for method, body in calls if method == "GetCascadeTrajectorySteps"] == expected_offsets
+
+
+def _build_synthetic_antigravity_timeout_request():
+    from loopx.capabilities.native_chat.report_failure_proof import build_report_timeout_request
+
+    return build_report_timeout_request(
+        {
+            "turn_id": "synthetic-turn",
+            "upstream_turn_id": "agy_turn_synthetic",
+            "loopx_request": {"turn_instance_id": "synthetic-report", "work_kind": "report"},
+        },
+        observe_fn=lambda row: AntigravityAdapter.failed_report_observation(
+            cascade_id="synthetic-cascade", turn_id=row["upstream_turn_id"], native_timeout=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "accepted"),
+    [
+        pytest.param({}, True, id="legacy-status-only"),
+        pytest.param({"cascadeId": "synthetic-cascade"}, True, id="matching-top"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade"}}, True, id="matching-nested"),
+        pytest.param({"cascadeId": "synthetic-other"}, False, id="foreign-top"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-other"}}, False, id="foreign-nested"),
+        pytest.param({"cascadeId": None}, False, id="null-top"),
+        pytest.param({"trajectory": None}, False, id="null-trajectory"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
+        ]}}, True, id="timeout-without-final"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+             "plannerResponse": {"response": "Tool progress", "toolCalls": [{"id": "synthetic-call"}]}},
+        ]}}, True, id="tool-progress"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Synthetic final answer",
+                                 "stopReason": "STOP_REASON_STOP_PATTERN"}},
+        ]}}, False, id="inline-final"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_CANCELED",
+             "plannerResponse": {"response": "Synthetic canceled draft"}},
+        ]}}, True, id="inline-canceled-draft"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Synthetic failed draft",
+                                 "stopReason": "STOP_REASON_CLIENT_STREAM_ERROR"}},
+        ]}}, True, id="inline-disconnected-draft"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"modifiedResponse": "Synthetic revised answer",
+                                 "stopReason": "STOP_REASON_STOP_PATTERN"}},
+        ]}}, False, id="inline-modified-final"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Synthetic original answer", "modifiedResponse": " \t "}},
+        ]}}, False, id="inline-blank-modification"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": "Synthetic original answer", "modifiedResponse": {"preview": "Invalid"}}},
+        ]}}, False, id="inline-malformed-modification"),
+        pytest.param({"trajectory": {"cascadeId": "synthetic-cascade", "steps": [
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+             "plannerResponse": {"response": " ", "modifiedResponse": " \t "}},
+        ]}}, True, id="inline-no-answer"),
+    ],
+)
+def test_antigravity_timeout_recovery_respects_snapshot_evidence_before_quota(language_server, fields, accepted):
+    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", **fields}
+    language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (200, json.dumps(snapshot).encode())}
+    request = _build_synthetic_antigravity_timeout_request()
+    assert (request is not None) == accepted
+    if request is not None:
+        assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
+        recovery = request["report_timeout_recovery"]
+        assert recovery["original_turn_id"] == "synthetic-turn"
+        assert recovery["native_observation"]["no_final_response"] is True
+    calls = [method for method, _ in language_server["calls"]]
+    assert calls.count("GetCascadeTrajectory") == (2 if accepted else 1)
+    assert ("GetUserStatus" in calls) == accepted
+    assert set(calls) <= {"GetCascadeModelConfigData", "GetCascadeTrajectory", "GetUserStatus"}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_pages", "expected_snapshots", "accepted"),
+    [
+        ("verified-timeout", [0, 1, 0, 1], 4, True),
+        ("final", [0, 1], 1, False),
+        ("modified-final", [0, 1], 1, False),
+        ("blank-modification", [0, 1], 1, False),
+        ("duplicate-inline-indices", [0, 1], 1, False),
+        ("short-pages", [0, 1], 1, False),
+        ("foreign-page", [0, 1], 1, False),
+        ("unavailable-page", [0], 1, False),
+        ("unversioned-pages", [0, 1], 2, False),
+        ("foreign-page-version", [0, 1], 1, False),
+        ("count-changed", [0, 1], 2, False),
+        ("final-on-confirmation", [0, 1], 2, False),
+        ("invalid-count", [], 1, False),
+    ],
+)
+def test_antigravity_timeout_recovery_checks_paged_evidence(
+    language_server, case, expected_pages, expected_snapshots, accepted,
+):
+    target = "synthetic-cascade"
+    final = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
+        "plannerResponse": {"response": "Synthetic completed report"},
+    }
+    steps = [
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}},
+        {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
+    ]
+    if case in {"final", "duplicate-inline-indices"}:
+        steps[1] = final
+    elif case == "modified-final":
+        steps[1] = {**final, "plannerResponse": {"modifiedResponse": "Synthetic revised report"}}
+    elif case == "blank-modification":
+        steps[1] = {**final, "plannerResponse": {**final["plannerResponse"], "modifiedResponse": " \t "}}
+    elif case == "short-pages":
+        steps.pop()
+    language_server.update(
+        active=True,
+        frames=[],
+        frame={"steps": steps},
+        polled_trajectory_response={
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "numTotalSteps": "2" if case == "invalid-count" else 2,
+            "trajectory": {"cascadeId": target},
+            **({"lastModifiedTime": "t1"} if case != "unversioned-pages" else {}),
+        },
+        step_page_fields={1: {"cascadeId": "other-cascade"}} if case == "foreign-page" else (
+            {1: {"lastModifiedTime": "t2"}} if case == "foreign-page-version" else {}
+        ),
+    )
+    if case == "unavailable-page":
+        language_server["raw_rpc_responses"] = {"GetCascadeTrajectorySteps": (503, b"{}")}
+    if case == "duplicate-inline-indices":
+        language_server["polled_trajectory_response"]["trajectory"]["steps"] = [steps[0], steps[0]]
+    if case == "count-changed":
+        language_server["snapshot_fields_by_read"] = {2: {"numTotalSteps": 3}}
+    elif case == "final-on-confirmation":
+        language_server["snapshot_fields_by_read"] = {2: {"trajectory": {"cascadeId": target, "steps": [*steps, final]}}}
+
+    request = _build_synthetic_antigravity_timeout_request()
+    assert (request is not None) == accepted
+    if request is not None:
+        assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
+    calls = [(method, payload) for method, payload in language_server["calls"] if method != "GetCascadeModelConfigData"]
+    assert [payload["stepOffset"] for method, payload in calls if method == "GetCascadeTrajectorySteps"] == expected_pages
+    assert sum(method == "GetCascadeTrajectory" for method, _ in calls) == expected_snapshots
+    assert sum(method == "GetUserStatus" for method, _ in calls) == accepted
+    assert {method for method, _ in calls} <= {"GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus"}
+
+
+@pytest.mark.parametrize(
+    ("case", "pages", "accepted"),
+    [
+        ("no-new-steps", [], True),
+        ("inline", [], True),
+        ("indexed-tail", [], True),
+        ("paged", [2, 3, 2, 3], True),
+        ("history-prefix", [2, 3, 2, 3], True),
+        ("inline-final", [], False),
+        ("paged-final", [2, 3], False),
+        ("paged-running", [2, 3], False),
+        ("partial-indexed-final", [], False),
+        ("final-at-anchor-with-no-new-steps", [], False),
+        ("final-beyond-count", [], False),
+        ("final-on-confirmation", [2, 3], False),
+        ("wrong-thread", [], False),
+        ("negative-start", [], False),
+        ("boolean-start", [], False),
+        ("string-start", [], False),
+        ("missing-total", [], False),
+        ("short-total", [], False),
+    ],
+)
+def test_antigravity_failed_report_observes_only_its_anchored_range(language_server, case, pages, accepted):
+    cascade_id = "synthetic-cascade"
+    anchor = {"thread_id": cascade_id, "start_step_index": 2}
+    user = {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
+    answer = {
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+        "plannerResponse": {"response": "Synthetic verified answer", "stopReason": "STOP_REASON_STOP_PATTERN"},
+    }
+    history = [user, answer]
+    error = {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"}
+    current_end = {
+        "inline-final": answer,
+        "paged-final": answer,
+        "paged-running": {"type": "CORTEX_STEP_TYPE_RUN_COMMAND", "status": "CORTEX_STEP_STATUS_RUNNING"},
+    }.get(case, error)
+    steps = [*history, user, current_end]
+    indexed = [
+        {**step, "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}}}
+        for index, step in enumerate(steps)
+    ]
+    trajectory = {"cascadeId": cascade_id}
+    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": len(steps),
+                "trajectory": trajectory, "lastModifiedTime": "t1"}
+    confirmed = {"trajectory": {"cascadeId": cascade_id, "steps": steps}}
+    if case == "final-on-confirmation":
+        confirmed["trajectory"]["steps"] = [*steps[:-1], answer]
+    if case == "indexed-tail":
+        trajectory["steps"] = indexed[2:]
+    elif case in {"no-new-steps", "history-prefix"}:
+        trajectory["steps"] = history
+        if case == "no-new-steps":
+            snapshot["numTotalSteps"] = 2
+    elif case in {"partial-indexed-final", "final-at-anchor-with-no-new-steps"}:
+        trajectory["steps"] = [{**answer, "metadata": indexed[2]["metadata"]}]
+        if case == "final-at-anchor-with-no-new-steps":
+            snapshot["numTotalSteps"] = 2
+    elif case == "final-beyond-count":
+        trajectory["steps"] = [*history, answer]
+        snapshot["numTotalSteps"] = 2
+    elif case not in {"paged", "paged-final", "paged-running", "final-on-confirmation"}:
+        trajectory["steps"] = steps
+    if case == "wrong-thread":
+        anchor["thread_id"] = "other-cascade"
+    elif case in {"negative-start", "boolean-start", "string-start"}:
+        anchor["start_step_index"] = {"negative-start": -1, "boolean-start": True, "string-start": "2"}[case]
+    if case == "missing-total":
+        del snapshot["numTotalSteps"]
+    elif case == "short-total":
+        snapshot["numTotalSteps"] = 1
+    language_server.update(
+        active=True, frames=[], frame={"steps": indexed}, polled_trajectory_response=snapshot,
+        step_page_fields={2: {}, 3: {}},
+        snapshot_fields_by_read={2: confirmed, 3: {"trajectory": trajectory}, 4: confirmed}
+        if case in {"paged", "history-prefix", "final-on-confirmation"} else {},
+    )
+
+    observed = AntigravityAdapter.failed_report_observation(
+        cascade_id=cascade_id, turn_id="agy_turn_reused", native_timeout=True, input_anchor=anchor,
+    )
+
+    calls = language_server["calls"]
+    assert (observed is not None) == accepted
+    if observed is not None:
+        assert observed["thread_id"] == cascade_id
+        assert observed["turn_id"] == "agy_turn_reused"
+        assert observed["no_final_response"] is True
+        assert observed["native_timeout"] is True
+        assert observed["quota_available"] is True
+    assert [body["stepOffset"] for method, body in calls if method == "GetCascadeTrajectorySteps"] == pages
+    assert sum(method == "GetUserStatus" for method, _ in calls) == accepted
+
+
+@pytest.mark.parametrize("layout", ["inline", "paged"])
+@pytest.mark.parametrize("transition", [
+    "stable", "final", "resumed", "running-step", "count-changed", "count-missing", "unavailable", "quota-exhausted",
+])
+def test_antigravity_timeout_recovery_rechecks_native_evidence_after_quota(language_server, monkeypatch, layout, transition):
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+
+    target = "synthetic-cascade"
+    steps = [
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}},
+        {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
+    ]
+    snapshot = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2,
+                "trajectory": {"cascadeId": target}, "lastModifiedTime": "t1"}
+    if layout == "inline":
+        snapshot["trajectory"]["steps"] = steps
+    language_server.update(
+        active=True, frames=[], frame={"steps": steps}, polled_trajectory_response=snapshot, step_page_fields={},
+    )
+    if transition == "quota-exhausted":
+        language_server["quota_fraction"] = 0.0
+    original_post = native._rpc_post
+
+    def post(url, token, method, payload, *, timeout=15.0):
+        response = original_post(url, token, method, payload, timeout=timeout)
+        if method == "GetUserStatus":
+            if transition == "final":
+                steps[1] = {**steps[1], "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                            "plannerResponse": {"modifiedResponse": "Synthetic final at quota completion"}}
+            elif transition == "resumed":
+                snapshot["status"] = "CASCADE_RUN_STATUS_RUNNING"
+            elif transition == "running-step":
+                steps[1]["status"] = "CORTEX_STEP_STATUS_RUNNING"
+            elif transition == "count-changed":
+                steps.append({"type": "CORTEX_STEP_TYPE_CHECKPOINT",
+                              "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 2}}})
+                snapshot["numTotalSteps"] = len(steps)
+            elif transition == "count-missing":
+                del snapshot["numTotalSteps"]
+            elif transition == "unavailable":
+                language_server["raw_rpc_responses"] = {"GetCascadeTrajectory": (503, b"{}")}
+        return response
+
+    monkeypatch.setattr(native, "_rpc_post", post)
+    request = _build_synthetic_antigravity_timeout_request()
+    assert (request is not None) == (transition == "stable")
+    if request is not None:
+        assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
+    calls = [method for method, _ in language_server["calls"] if method != "GetCascadeModelConfigData"]
+    assert set(calls) <= {"GetCascadeTrajectory", "GetCascadeTrajectorySteps", "GetUserStatus"}
+    assert calls.count("GetUserStatus") == 1
+    after_quota = calls[calls.index("GetUserStatus") + 1:]
+    if transition == "quota-exhausted":
+        assert not after_quota
+    else:
+        assert after_quota and after_quota[0] == "GetCascadeTrajectory"
+        if layout == "paged" and transition in {"stable", "final", "running-step"}:
+            assert after_quota.count("GetCascadeTrajectorySteps") == 2
+
+
+def test_antigravity_timeout_page_deadline_withholds_recovery_before_quota():
+    from loopx.capabilities.native_chat.antigravity_observations import observe_failed_report
+
+    target = "synthetic-cascade"
+    clock = iter((0.0, 1.0, 2.0, 6.0))
+    calls = []
+
+    def rpc(_url, _token, method, payload, *, timeout):
+        calls.append((method, timeout))
+        assert payload["cascadeId"] == target
+        if method == "GetCascadeTrajectory":
+            return {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
+        return {"steps": [{"metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}}]}
+
+    result = observe_failed_report(
+        cascade_id=target, turn_id="agy_turn_synthetic", native_timeout=True,
+        discover_fn=lambda **_: {"url": "http://127.0.0.1:1", "csrf_token": "synthetic-token"},
+        rpc_post_fn=rpc, monotonic_fn=lambda: next(clock),
+        endpoint_capacity_fn=lambda **_: pytest.fail("quota read after page deadline"),
+    )
+    assert result is None
+    assert calls == [("GetCascadeTrajectory", 2.5), ("GetCascadeTrajectorySteps", 4.0)]
+
+
+@pytest.mark.parametrize(
+    ("change", "accepted", "snapshots", "pages"),
+    [
+        ("stable", True, 4, 4),
+        ("final-on-second-read", False, 3, 4),
+        ("final-after-last-page", False, 4, 6),
+        ("unchanged-failure-in-new-version", True, 5, 6),
+        ("version-keeps-changing", False, 5, 6),
+    ],
+)
+def test_antigravity_timeout_recovery_respects_the_confirmed_paged_version(
+    language_server, monkeypatch, change, accepted, snapshots, pages,
+):
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+
+    target = "synthetic-cascade"
+    steps = [
+        {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}},
+        {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE",
+         "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
+    ]
+    summary = {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2,
+               "trajectory": {"cascadeId": target}, "lastModifiedTime": "t1"}
+    language_server.update(
+        active=True, frames=[], frame={"steps": steps}, polled_trajectory_response=summary, step_page_fields={},
+    )
+    original_post = native._rpc_post
+    reads = 0
+
+    def post(url, token, method, payload, *, timeout=15.0):
+        nonlocal reads
+        if method == "GetCascadeTrajectory":
+            reads += 1
+            final_appears = (reads == 3 and change == "final-on-second-read") or (
+                reads == 4 and change == "final-after-last-page"
+            )
+            if final_appears:
+                steps[1] = {**steps[1], "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": {
+                    "response": "Synthetic completed report", "stopReason": "STOP_REASON_STOP_PATTERN",
+                }}
+                summary["lastModifiedTime"] = "t2"
+            if reads == 4 and change in {"unchanged-failure-in-new-version", "version-keeps-changing"}:
+                summary["lastModifiedTime"] = "t2"
+            if reads == 5 and change == "version-keeps-changing":
+                summary["lastModifiedTime"] = "t3"
+        return original_post(url, token, method, payload, timeout=timeout)
+
+    monkeypatch.setattr(native, "_rpc_post", post)
+    request = _build_synthetic_antigravity_timeout_request()
+    assert (request is not None) is accepted
+    if request is not None:
+        assert request["turn_instance_id"] == "synthetic-report.timeout-recovery"
+    calls = [method for method, _ in language_server["calls"]]
+    assert calls.count("GetUserStatus") == 1
+    assert calls.count("GetCascadeTrajectory") == snapshots
+    assert calls.count("GetCascadeTrajectorySteps") == pages
+
+
+@pytest.mark.parametrize("layout", ["paged", "running-snapshot"])
+@pytest.mark.parametrize(
+    ("planner", "expected"),
+    [
+        pytest.param({"response": "Synthetic original"}, "Synthetic original", id="original"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": "Synthetic revision"},
+                     "Synthetic revision", id="revision"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": None},
+                     "Synthetic original", id="optional-null"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": ""},
+                     "Synthetic original", id="optional-empty"),
+        pytest.param({"response": {"debug": "Synthetic malformed original"}}, None, id="object-original"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": {"debug": "Synthetic malformed revision"}},
+                     None, id="object-revision"),
+        pytest.param({"response": "Synthetic original", "modifiedResponse": 0}, None, id="falsey-revision"),
+        pytest.param({"response": [], "modifiedResponse": "Synthetic revision"}, None, id="invalid-original-with-revision"),
+        pytest.param(["Synthetic malformed planner"], None, id="nonobject-planner"),
+    ],
+)
+def test_antigravity_rejects_nontext_visible_answer_fields(tmp_path, language_server, monkeypatch, layout, planner, expected):
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+    from loopx.chat_agent import CodexChatAgentError
+
+    original_post = native._rpc_post
+    supplied_inline = False
+    planner_body = (
+        {**planner, "stopReason": "STOP_REASON_STOP_PATTERN", "thinking": "Synthetic planning"}
+        if isinstance(planner, dict) else planner
+    )
+
+    def post(url, token, method, payload, *, timeout=15.0):
+        nonlocal supplied_inline
+        result = original_post(url, token, method, payload, timeout=timeout)
+        if method == "GetCascadeTrajectorySteps":
+            for step in result["steps"]:
+                if step.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
+                    step["plannerResponse"] = planner_body
+        elif (
+            method == "GetCascadeTrajectory"
+            and layout == "running-snapshot"
+            and language_server["active"]
+            and not supplied_inline
+        ):
+            supplied_inline = True
+            sent = language_server["inputs"][0]
+            result["status"] = "CASCADE_RUN_STATUS_RUNNING"
+            result["trajectory"]["steps"] = [
+                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+                 "userInput": {"items": [{"text": sent["text"]}]},
+                 "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}}},
+                {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_GENERATING",
+                 "plannerResponse": planner_body, "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}}},
+            ]
+        return result
+
+    monkeypatch.setattr(native, "_rpc_post", post)
+    adapter = adapter_for(tmp_path, hard_timeout_sec=3.0)
+    events = []
+
+    def sink(kind, payload):
+        events.append((kind, payload))
+
+    if expected is None:
+        with pytest.raises(CodexChatAgentError) as caught:
+            adapter.start_turn("Synthetic visible answer request", event_sink=sink)
+        assert caught.value.error_code == "antigravity_transport_error"
+        assert not {kind for kind, _ in events} & {"answer.delta", "answer.final", "turn.native_result"}
+        assert language_server["cancelled"].is_set()
+        if layout == "running-snapshot" and isinstance(planner, dict):
+            assert not any(method == "GetCascadeTrajectorySteps" for method, _ in language_server["calls"])
+    else:
+        result = adapter.start_turn("Synthetic visible answer request", event_sink=sink)
+        assert result["message"] == expected
+        assert "".join(payload["text"] for kind, payload in events if kind == "answer.delta") == expected
+        assert [kind for kind, _ in events].count("answer.final") == 1
+        assert any(kind == "agent.phase" for kind, _ in events)
+        assert not language_server["cancelled"].is_set()
+    assert supplied_inline == (layout == "running-snapshot")
+
+
+@pytest.mark.parametrize(
+    ("frames", "preview", "final", "rewrite"),
+    [
+        pytest.param([["Ordinary。\n"], ["Ordinary。\n"], ["Ordinary。\nNew suffix"]],
+                     "Ordinary。\nNew suffix", "Ordinary。\nNew suffix", False, id="repeat-and-append"),
+        pytest.param([["First section。\n"], ["First section。\n", "Second section"]],
+                     "First section。\n\nSecond section", "Second section", False, id="new-step"),
+        pytest.param([["Earlier draft。\n"], ["Revision"], ["Revision with a suffix"]],
+                     "Earlier draft。\n", "Revision with a suffix", True, id="replace-then-grow"),
+        pytest.param([["Earlier draft。\n"], [""], ["Earlier draft。\nNew suffix"]],
+                     "Earlier draft。\n", "Earlier draft。\nNew suffix", True, id="clear-then-grow"),
+        pytest.param([["Earlier draft。\n"], [None], ["Earlier draft。\nNew suffix"]],
+                     "Earlier draft。\nNew suffix", "Earlier draft。\nNew suffix", False, id="missing-then-grow"),
+        pytest.param([["Draft header。\nStale buffered tail"], ["Draft header。"]],
+                     "Draft header。\n", "Draft header。", True, id="shorten-with-buffered-tail"),
+        pytest.param([["Short buffered draft"], ["Replacement"]],
+                     "", "Replacement", True, id="rewrite-before-first-delta"),
+        pytest.param([
+            ["Earlier draft。\n"],
+            ["Replacement\n<loopx-rev"],
+            ['Replacement\n<loopx-review-json>{"message":"Replacement","synthetic":"PRIVATE_SYNTHETIC_MARKER"}</loopx-review-json>'],
+        ], "Earlier draft。\n", "Replacement", True, id="rewrite-across-control-fragments"),
+        pytest.param([["Earlier draft。\n"], ["Revision"], ["Revision before cancellation"]],
+                     "Earlier draft。\n", None, True, id="cancel-after-rewrite"),
+    ],
+)
+def test_antigravity_stream_pauses_after_nonappend_revision(tmp_path, monkeypatch, frames, preview, final, rewrite):
+    from loopx.capabilities.native_chat import antigravity_adapter as native
+    from loopx.chat_agent import CodexChatAgentError
+
+    target = "synthetic-cascade"
+    sent = None
+    frame = -1
+    methods = []
+    events = []
+
+    def steps():
+        rows = [{
+            "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+            "userInput": {"items": [{"text": sent}]},
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
+        }]
+        terminal = frame == len(frames) - 1
+        for index, text in enumerate(frames[frame], 1):
+            status = "CORTEX_STEP_STATUS_DONE" if terminal else "CORTEX_STEP_STATUS_GENERATING"
+            if terminal and final is None:
+                status = "CORTEX_STEP_STATUS_CANCELED"
+            rows.append({
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": status,
+                "plannerResponse": {"thinking": f"Synthetic activity for frame {frame}",
+                                    **({"response": text} if text is not None else {}),
+                                    **({"stopReason": "STOP_REASON_STOP_PATTERN"} if terminal else {})},
+                "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": index}},
+            })
+        return rows
+
+    def post(url, _token, method, payload, *, timeout=15.0):
+        nonlocal sent, frame
+        assert url == "http://127.0.0.1:1" and payload["cascadeId"] == target and timeout > 0
+        methods.append(method)
+        if method == "SendUserCascadeMessage":
+            sent = payload["items"][0]["text"]
+            return {}
+        if method == "GetCascadeTrajectory":
+            if sent is None:
+                return {"trajectory": {"cascadeId": target}, "status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
+            frame += 1
+            rows = steps()
+            if frame == len(frames) - 1:
+                return {"trajectory": {"cascadeId": target}, "status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": len(rows)}
+            return {"trajectory": {"cascadeId": target, "steps": rows},
+                    "status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": len(rows)}
+        assert method == "GetCascadeTrajectorySteps"
+        return {"cascadeId": target, "steps": steps()[payload["startIndex"]:payload["endIndex"]]}
+
+    monkeypatch.setattr(native, "_rpc_post", post)
+    adapter = native.AntigravityAdapter(
+        work_dir=tmp_path, objective="Synthetic report", cascade_id=target, ls_url="http://127.0.0.1:1",
+        csrf_token="synthetic-token", model_id="gemini-4-argon-high", model_placeholder="MODEL_PLACEHOLDER_M417",
+        hard_timeout_sec=4.0,
+    )
+
+    def run():
+        return adapter.start_turn("Synthetic planner revision", event_sink=lambda kind, payload: events.append((frame, kind, payload)))
+
+    if final is None:
+        with pytest.raises(CodexChatAgentError) as error:
+            run()
+        assert error.value.error_code == "upstream_transport_failure"
+        assert not any(kind in {"answer.final", "turn.native_result"} for _, kind, _ in events)
+    else:
+        assert run()["message"] == final
+        assert [payload["response"]["message"] for _, kind, payload in events if kind == "answer.final"] == [final]
+    assert methods.count("SendUserCascadeMessage") == methods.count("GetCascadeTrajectorySteps") == 1
+    assert "CancelCascadeInvocation" not in methods
+    assert "".join(payload["text"] for _, kind, payload in events if kind == "answer.delta") == preview
+    if rewrite:
+        assert not any(index >= 1 and kind == "answer.delta" for index, kind, _ in events)
+        assert any(index >= 1 and kind == "agent.phase" for index, kind, _ in events)
 
 
 def test_consume_creation_request_shares_single_effect_runtime_request_scope(tmp_path) -> None:
