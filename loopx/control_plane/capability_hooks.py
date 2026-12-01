@@ -16,6 +16,7 @@ from .effect_runtime import (
     EffectRuntimeRemoteError as EffectRuntimeRemoteError,
     EffectRuntimeStartupError as EffectRuntimeStartupError,
     effect_runtime_projection_result,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 from .hook_runtime.contracts import (
@@ -140,6 +141,7 @@ def dispatch_turn_context_hooks(
     )
 
 
+@effect_runtime_request_scope()
 def project_turn_context(
     payload: Mapping[str, object],
     *,
@@ -153,6 +155,7 @@ def project_turn_context(
     )
 
 
+@effect_runtime_request_scope()
 def dispatch_interaction_projection_hooks(
     registrations: Sequence[InteractionProjectionHookRegistration] | None,
 ) -> dict[str, object]:
@@ -162,6 +165,7 @@ def dispatch_interaction_projection_hooks(
     )
 
 
+@effect_runtime_request_scope()
 def dispatch_turn_start_hooks(
     registrations: Sequence[TurnStartHookRegistration] | None,
 ) -> dict[str, object]:
@@ -187,6 +191,7 @@ def _enter_legacy_post_writeback_guard(
     )
 
 
+@effect_runtime_request_scope()
 def dispatch_post_writeback_hooks(
     registrations: Sequence[PostWritebackHookRegistration] | None,
     *,

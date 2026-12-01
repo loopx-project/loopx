@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ...control_plane.todos.monitor_metadata import MonitorPollObservation
 from ...control_plane.coordination.local_authority import LOCAL_AUTHORITY_SOURCES
 from ...control_plane.todos.provider_projection import settle_canonical_todo_projection
@@ -124,6 +128,7 @@ def _release_attempt(*, registry_path: Path, runtime_root: Path, goal_id: str,
             expected_version=lease["version"])
 
 
+@effect_runtime_request_scope()
 def materialize_issue_fix_grouped_monitors(
     *, registry_path: Path, goal_id: str, project: Path, ledger_path: Path,
     claimed_by: str, cadence: str, generated_at: str, runtime_root: Path | None = None,

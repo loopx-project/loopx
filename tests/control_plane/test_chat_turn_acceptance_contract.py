@@ -375,3 +375,25 @@ def test_queued_steering_preserves_nonempty_and_rejects_malformed_attachments(tm
             "action": "reject",
             "error_code": "queue_steering_attachments_unavailable",
         }
+
+
+def test_chat_turn_acceptance_enters_effect_runtime_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    real, seen = effect_runtime.effect_runtime_request, []
+    monkeypatch.setattr(
+        effect_runtime, "effect_runtime_request",
+        lambda m, p, **kw: (seen.append((m, effect_runtime._REQUEST_RUNTIME_REVISION.get())), real(m, p, **kw))[1],
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    idle, busy, active = {"status": "idle", "active_turn_id": None}, {"status": "running", "active_turn_id": "t"}, {"turn_id": "t", "status": "running"}
+    assert cta.managed_turn_execution_allowed(busy, active) is True and effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert cta.managed_turn_recovery_allowed(busy, active, managed=True, owner_dead=True) is True and effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    plan = cta.plan_managed_turn_acceptance(
+        session_id="s-scope", client_turn_id="ct-scope", message="hi", display_message="", attachments=(),
+        origin="web", loopx_execution=False, loopx_request=None, candidate_turn_id="t-new", candidate_message_id="m-new",
+        accepted_at="2026-11-26T00:00:00Z", session=idle, active_turn=None, matching_turn=None, turns=(), messages=(), queued_events=(),
+    )
+    assert plan.disposition == "created"
+    assert [m for m, _ in seen] == ["chat.turn.execution_allowed", "chat.turn.recovery_allowed", "chat.turn.accept"]
+    assert all(scope is not None for _, scope in seen) and len({id(scope) for _, scope in seen}) == 3
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
