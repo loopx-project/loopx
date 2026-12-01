@@ -14,7 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from ..content_digest import BARE_SHA256_PATTERN
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..todos.path_resolution import resolve_todo_state_path
 
 
@@ -79,10 +83,11 @@ def is_monitor_receipt_line(line: str, *, goal_id: str) -> bool:
 
 def _plan(request: dict[str, Any], **facts: Any) -> dict[str, Any]:
     try:
-        result = effect_runtime_result(
-            "scheduler.monitor_batch.replay",
-            {**request, **facts},
-        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(
+                "scheduler.monitor_batch.replay",
+                {**request, **facts},
+            )
     except EffectRuntimeRejected as error:
         raise ValueError(str(error)) from error
     if not isinstance(result, dict) or result.get("schema_version") != "loopx_monitor_batch_plan_result_v0":

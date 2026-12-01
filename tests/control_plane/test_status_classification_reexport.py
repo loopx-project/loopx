@@ -28,3 +28,28 @@ def test_status_classification_membership_is_stable() -> None:
     assert "operator_gate_approved" in status.HANDOFF_READY_CLASSIFICATIONS
     assert "dreaming_refactor_warning" in status.USER_OR_CONTROLLER_CLASSIFICATIONS
     assert "blocked_by_safety" in status.BLOCKING_CLASSIFICATIONS
+
+
+def test_monitor_quiet_stall_observation_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.scheduler import arbitration
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"required": False}
+
+    monkeypatch.setattr(
+        arbitration,
+        "exact_blocked_successor_wait_state",
+        lambda _payload: {"state": "waiting"},
+    )
+    monkeypatch.setattr(arbitration, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    required = arbitration.monitor_quiet_stall_observation_required(
+        {"interaction_contract": {}}
+    )
+    assert required is False
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
