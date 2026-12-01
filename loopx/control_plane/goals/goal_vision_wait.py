@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..todos.contract import normalize_todo_id
 from ..todos.resume_planning import build_referenced_todo_resume_planning_request
 
@@ -45,6 +45,7 @@ def exact_blocked_successor_wait_state(value: Any) -> dict[str, Any]:
     return candidate
 
 
+@effect_runtime_request_scope()
 def build_goal_vision_wait_state(
     *,
     agent_todo_summary: dict[str, Any] | None,

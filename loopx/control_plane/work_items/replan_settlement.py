@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..coordination.coordination_state_contract_generated import (
     REPLAN_SETTLEMENT_LIFECYCLE_REENTRY_REQUEST_SCHEMA,
     REPLAN_SETTLEMENT_LIFECYCLE_REENTRY_RESULT_SCHEMA,
@@ -19,6 +23,7 @@ TODO_LIFECYCLE_REENTRY_REQUEST_SCHEMA = REPLAN_SETTLEMENT_LIFECYCLE_REENTRY_REQU
 TODO_LIFECYCLE_REENTRY_SCHEMA = REPLAN_SETTLEMENT_LIFECYCLE_REENTRY_RESULT_SCHEMA
 
 
+@effect_runtime_request_scope()
 def project_todo_lifecycle_settlement_reentry(
     *,
     goal_id: str,
@@ -106,6 +111,7 @@ def project_todo_lifecycle_settlement_reentry(
     return dict(result)
 
 
+@effect_runtime_request_scope()
 def project_replan_settlement_contract(
     *,
     selected_todo_id: str | None,

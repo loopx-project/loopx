@@ -432,3 +432,30 @@ def test_cli_current_agent_wait_preserves_canonical_blocker_priority(
     assert wait["selected_todo_id"] == "todo_source_a"
     assert wait["selected_todo_priority"] == priority
     assert wait["automatic_resume"] is False
+
+
+def test_build_goal_vision_wait_state_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    seen: list[object] = []
+
+    def _fake_eval(_method: str, _payload: dict, **_kw: object) -> None:
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return None
+
+    monkeypatch.setattr(goal_vision_wait, "effect_runtime_result", _fake_eval)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert (
+        goal_vision_wait.build_goal_vision_wait_state(
+            agent_todo_summary={},
+            agent_id=AGENT,
+            acceptance_gaps=[],
+            selectable_advancement_count=0,
+        )
+        is None
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 1 and seen[0] is not None
