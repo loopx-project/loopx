@@ -2595,6 +2595,106 @@ def test_operation_delivery_reconciles_one_message_after_lost_send_response(
         assert store.load(proposal_id)["operation"]["delivery"] == first_receipt
 
 
+@pytest.mark.parametrize("interrupt_at", ["send_response", "message_readback"])
+def test_operation_delivery_recovers_dispatch_when_history_is_temporarily_empty(
+    tmp_path: Path, interrupt_at: str,
+) -> None:
+    store, registry, runtime, binding, target = _fixture(tmp_path)
+    proposal_id = _prepare(store, registry)["proposal_id"]
+    calls: list[list[str]] = []
+    receiver_cards: dict[str, dict[str, Any]] = {}
+    base_runner = _runner(calls, receiver_cards)
+    interrupted = False
+    history_visible = False
+
+    def runner(args: list[str], cwd: Path | None, timeout: float | None) -> dict[str, Any]:
+        nonlocal interrupted
+        response = base_runner(args, cwd, timeout)
+        if "+chat-messages-list" in args and not history_visible:
+            history = json.loads(response["stdout"])
+            history["messages"] = []
+            response["stdout"] = json.dumps(history)
+        if not interrupted and (
+            interrupt_at == "send_response" and "+messages-send" in args
+            or interrupt_at == "message_readback" and "+messages-mget" in args
+        ):
+            interrupted = True
+            if interrupt_at == "send_response":
+                raise subprocess.TimeoutExpired(cmd="lark-cli", timeout=30)
+            raise RuntimeError("synthetic disconnect")
+        return response
+
+    def deliver() -> dict[str, Any]:
+        return deliver_goal_channel_operation_card(
+            proposal_id=proposal_id,
+            action_store_root=store.root,
+            runtime_root=runtime,
+            binding_path=binding,
+            target_path=target,
+            execute=True,
+            runner=runner,
+            executor_binding_resolver=lambda _parameters, _runtime: {"revision": "simulator-v0"},
+        )
+
+    with pytest.raises(GoalChannelDeliveryStageError) as lost:
+        deliver()
+    assert lost.value.blocker == "delivery_outcome_unknown"
+    (original_message_id,) = receiver_cards
+    assert store.load(proposal_id)["operation"].get("delivery") is None
+
+    if interrupt_at == "send_response":
+        for _ in range(2):
+            with pytest.raises(GoalChannelDeliveryStageError) as held:
+                deliver()
+            assert held.value.blocker == "delivery_outcome_unknown"
+            assert held.value.external_write_performed is None
+            assert store.load(proposal_id)["operation"].get("delivery") is None
+        history_visible = True
+
+    recovered = deliver()
+    assert recovered["readback_verified"] is True
+    assert recovered["external_write_performed"] is False
+    assert store.load(proposal_id)["operation"]["delivery"]["message_id"] == original_message_id
+    assert sum("+messages-send" in args for args in calls) == 1
+
+
+def test_legacy_operation_delivery_waits_for_original_receiver_evidence(tmp_path: Path) -> None:
+    store, registry, runtime, binding, target = _fixture(tmp_path)
+    proposal = _prepare(store, registry)
+    proposal_id = proposal["proposal_id"]
+    saved_actions = json.loads(store.path.read_text())
+    saved_actions["proposals"][proposal_id]["operation"].pop("delivery_dispatch", None)
+    store.path.write_text(json.dumps(saved_actions))
+    calls: list[list[str]] = []
+    receiver_cards: dict[str, dict[str, Any]] = {}
+    runner = _runner(calls, receiver_cards)
+
+    def deliver() -> dict[str, Any]:
+        return deliver_goal_channel_operation_card(
+            proposal_id=proposal_id,
+            action_store_root=store.root,
+            runtime_root=runtime,
+            binding_path=binding,
+            target_path=target,
+            execute=True,
+            runner=runner,
+            executor_binding_resolver=lambda _parameters, _runtime: {"revision": "simulator-v0"},
+        )
+
+    with pytest.raises(GoalChannelDeliveryStageError) as held:
+        deliver()
+    assert held.value.blocker == "delivery_outcome_unknown"
+    assert not receiver_cards
+    assert json.loads(store.path.read_text()) == saved_actions
+
+    original_message_id = "om_legacy_operation_card_fixture"
+    receiver_cards[original_message_id] = build_goal_channel_operation_card(proposal)
+    recovered = deliver()
+    assert recovered["readback_verified"] is True
+    assert store.load(proposal_id)["operation"]["delivery"]["message_id"] == original_message_id
+    assert not any("+messages-send" in args for args in calls)
+
+
 def test_receipt_treats_post_send_failure_as_unknown_write(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

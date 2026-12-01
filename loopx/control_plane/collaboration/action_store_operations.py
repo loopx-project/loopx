@@ -31,15 +31,14 @@ from .action_store_common import (
     validate_safe_object,
 )
 
-_OPERATION_DELIVERY_FIELDS = (
+_OPERATION_DELIVERY_BINDING_FIELDS = (
     "provider",
-    "message_id",
     "chat_id",
     "app_id",
     "binding_digest",
     "card_digest",
-    "delivered_at",
 )
+_OPERATION_DELIVERY_FIELDS = (*_OPERATION_DELIVERY_BINDING_FIELDS, "message_id", "delivered_at")
 _OPERATION_CONFIRMATION_FIELDS = frozenset(
     {
         "provider",
@@ -124,6 +123,7 @@ def arm_operation(store: ActionStoreBackend, proposal_id: str) -> JsonDict:
                 parameters.get("authorized_principals")
             ),
             "delivery": None,
+            "delivery_dispatch": None,
             "confirmation": None,
             "claim": None,
             "outcome": None,
@@ -140,6 +140,65 @@ def arm_operation(store: ActionStoreBackend, proposal_id: str) -> JsonDict:
             "next_action": "Use the bound operation card; ordinary typed-action apply is not confirmation.",
         }
         return commit_proposal_mutation(store, payload, proposal, updated_at=now)
+
+
+def start_operation_delivery(
+    store: ActionStoreBackend, proposal_id: str, *, confirmation_digest: str, binding: Mapping[str, object],
+) -> None:
+    """Reserve the only outbound attempt before the provider may accept it."""
+    safe_binding = validate_safe_object(
+        binding, path="operation.delivery_dispatch", label="operation delivery binding",
+        required_keys=frozenset(_OPERATION_DELIVERY_BINDING_FIELDS),
+        bounded_fields=_OPERATION_DELIVERY_BINDING_FIELDS,
+    )
+    token = _opaque_id(proposal_id, field="proposal_id")
+    with store_lock(store.path, operation="start_operation_delivery"):
+        payload = store._read()
+        proposal, operation = require_operation(payload, token)
+        now = current_utc_now()
+        if (
+            proposal.get("status") != "gated"
+            or operation.get("lifecycle_state") != "awaiting_confirmation"
+            or operation.get("confirmation_digest") != confirmation_digest
+            or parse_utc_timestamp(operation.get("expires_at"), error="invalid operation expiry")
+            <= parse_utc_timestamp(now, error="invalid delivery start time")
+        ):
+            raise ActionConflictError("operation is no longer awaiting delivery")
+        if (
+            operation.get("delivery") is not None
+            or "delivery_dispatch" not in operation
+            or operation["delivery_dispatch"] is not None
+        ):
+            raise ActionConflictError("operation delivery requires reconciliation")
+        operation["delivery_dispatch"] = {**safe_binding, "started_at": now, "message_id": None}
+        commit_proposal_mutation(store, payload, proposal, updated_at=now)
+
+
+def record_operation_delivery_locator(
+    store: ActionStoreBackend, proposal_id: str, *, message_id: str,
+) -> None:
+    """Record the provider locator before attempting to verify the message."""
+    locator = validate_safe_object(
+        {"message_id": message_id}, path="operation.delivery_dispatch",
+        label="operation delivery locator", bounded_fields=("message_id",),
+    )
+    token = _opaque_id(proposal_id, field="proposal_id")
+    with store_lock(store.path, operation="record_operation_delivery_locator"):
+        payload = store._read()
+        proposal, operation = require_operation(payload, token)
+        dispatch = operation.get("delivery_dispatch")
+        if not is_str_dict(dispatch):
+            raise ActionConflictError("operation delivery was not dispatched")
+        existing = operation.get("delivery")
+        if (
+            dispatch.get("message_id") not in (None, message_id)
+            or is_str_dict(existing) and existing.get("message_id") != message_id
+        ):
+            raise ActionConflictError("operation delivery locator conflicts with prior evidence")
+        if dispatch.get("message_id") is None:
+            dispatch["message_id"] = locator["message_id"]
+            dispatch["acknowledged_at"] = current_utc_now()
+            commit_proposal_mutation(store, payload, proposal)
 
 
 def record_operation_delivery(
@@ -172,6 +231,13 @@ def record_operation_delivery(
             raise ActionConflictError("operation is no longer awaiting delivery")
         if existing is not None:
             raise ActionConflictError("operation is already bound to another provider message")
+        dispatch = operation.get("delivery_dispatch")
+        if dispatch is not None and (
+            not is_str_dict(dispatch)
+            or any(dispatch.get(field) != safe_delivery[field] for field in _OPERATION_DELIVERY_BINDING_FIELDS)
+            or dispatch.get("message_id") not in (None, safe_delivery["message_id"])
+        ):
+            raise ActionConflictError("operation delivery conflicts with the original dispatch")
         operation["delivery"] = safe_delivery
         return commit_proposal_mutation(store, payload, proposal)
 

@@ -310,6 +310,16 @@ class ChatActionStore:
         """Turn one provider-neutral preview into the canonical confirmation gate."""
         return _operations.arm_operation(self, proposal_id)
 
+    def start_operation_delivery(
+        self, proposal_id: str, *, confirmation_digest: str, binding: Mapping[str, object],
+    ) -> None:
+        _operations.start_operation_delivery(
+            self, proposal_id, confirmation_digest=confirmation_digest, binding=binding,
+        )
+
+    def record_operation_delivery_locator(self, proposal_id: str, *, message_id: str) -> None:
+        _operations.record_operation_delivery_locator(self, proposal_id, message_id=message_id)
+
     def record_operation_delivery(
         self, proposal_id: str, *, delivery: Mapping[str, object]
     ) -> JsonDict:

@@ -407,6 +407,7 @@ class GoalChannelMessageDeliverySession:
         history_start_at: str,
         resolve_current_binding: Callable[[], Mapping[str, Any]],
         runner: CommandRunner,
+        before_send: Callable[[], None] | None = None,
     ) -> None:
         self.goal_id = goal_id
         self.binding = dict(binding)
@@ -415,6 +416,7 @@ class GoalChannelMessageDeliverySession:
         self.history_start_at = history_start_at
         self.resolve_current_binding = resolve_current_binding
         self.runner = runner
+        self.before_send = before_send
         self.route: dict[str, Any] = {}
         self.expected_cards: dict[str, list[dict[str, Any]]] = {}
 
@@ -568,6 +570,8 @@ class GoalChannelMessageDeliverySession:
                     "semantic_dedupe_status": "existing_exact_message",
                     "external_write_performed": False,
                 }
+            if self.before_send is not None:
+                self.before_send()
             result = call(
                 self.runner,
                 lark_args(

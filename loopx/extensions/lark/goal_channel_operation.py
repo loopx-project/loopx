@@ -535,14 +535,17 @@ def deliver_goal_channel_operation_card(
         "card_digest": card_digest,
     }
     prior_delivery = operation.get("delivery")
+    delivery_evidence = prior_delivery if prior_delivery is not None else operation.get("delivery_dispatch")
     prior_message_id = None
-    if prior_delivery is not None:
-        prior_message_id = prior_delivery.get("message_id") if isinstance(prior_delivery, Mapping) else None
+    if delivery_evidence is not None:
+        prior_message_id = delivery_evidence.get("message_id") if isinstance(delivery_evidence, Mapping) else None
         if (
-            not isinstance(prior_delivery, Mapping)
-            or not isinstance(prior_message_id, str)
-            or not LARK_MESSAGE_ID_SEARCH.fullmatch(prior_message_id)
-            or any(prior_delivery.get(field) != value for field, value in delivery_binding.items())
+            not isinstance(delivery_evidence, Mapping)
+            or prior_delivery is not None and prior_message_id is None
+            or prior_message_id is not None and (
+                not isinstance(prior_message_id, str) or not LARK_MESSAGE_ID_SEARCH.fullmatch(prior_message_id)
+            )
+            or any(delivery_evidence.get(field) != value for field, value in delivery_binding.items())
         ):
             raise GoalChannelDeliveryStageError(
                 "The recorded operation card belongs to a different delivery binding",
@@ -576,6 +579,17 @@ def deliver_goal_channel_operation_card(
             agent_id=agent_id,
         )
 
+    def reserve_dispatch() -> None:
+        try:
+            store.start_operation_delivery(proposal_id, confirmation_digest=key, binding=delivery_binding)
+        except ActionConflictError as exc:
+            raise GoalChannelDeliveryStageError(
+                "Goal Channel operation delivery requires reconciliation before sending",
+                blocker="delivery_outcome_unknown",
+                failure_stage="prepare_delivery_transaction",
+                external_write_performed=None,
+            ) from exc
+
     session = GoalChannelMessageDeliverySession(
         goal_id=goal_id,
         binding=binding,
@@ -584,6 +598,7 @@ def deliver_goal_channel_operation_card(
         history_start_at=str(proposal["created_at"]),
         resolve_current_binding=resolve_current,
         runner=runner,
+        before_send=reserve_dispatch,
     )
     if session.verify(route) is not True:
         raise GoalChannelDeliveryStageError(
@@ -598,6 +613,16 @@ def deliver_goal_channel_operation_card(
     )
     sent = dict(session.send(card, key, route, receipt_message_id=prior_message_id))
     message_id = str(sent.get("message_id") or "")
+    if sent.get("external_write_performed") is True:
+        try:
+            store.record_operation_delivery_locator(proposal_id, message_id=message_id)
+        except (ActionConflictError, KeyError, OSError, ValueError) as exc:
+            raise GoalChannelDeliveryStageError(
+                "Goal Channel accepted the operation card but its locator could not be saved",
+                blocker="delivery_receipt_write_failed",
+                failure_stage="record_delivery_locator",
+                external_write_performed=True,
+            ) from exc
     try:
         observed = dict(session.readback(message_id))
     except Exception as exc:
