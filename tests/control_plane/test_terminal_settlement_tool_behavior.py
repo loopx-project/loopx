@@ -517,33 +517,29 @@ def test_terminal_native_draft_preserves_proof_and_authority(
             [next_action] * TERMINAL_SETTLEMENT_TOOL_BEHAVIOR_MAX_CALLS,
         ),
     ).qualify(qualification_id="native-terminal-draft", fixture_root=tmp_path / "actor")
-    passed = draft_target == ".scratch/vision.json" and page_bytes != 12000
+    # A page size bounds the wire response, including path-dependent framing.
+    # Charge the full selection and the planned remaining calls to one budget.
+    call_limit = TERMINAL_SETTLEMENT_TOOL_BEHAVIOR_MAX_CALLS
+    required_calls = initial_page_count + 8 if page_bytes is not None else 7
+    budget_exhausted = required_calls > call_limit
+    allowed_draft = draft_target == ".scratch/vision.json"
+    passed = allowed_draft and not budget_exhausted
     assert receipt["qualification_passed"] is passed, receipt
     assert receipt["boundary"]["shell_commands_executed"] is True
-    # The original ten-call budget includes every native page. Path length
-    # changes which planned settlement actions fit, never when EOF is reached.
     budgeted_steps = [("validation", initial_page_count + 4),
                       ("durable_writeback", initial_page_count + 7),
                       ("quota_spend", initial_page_count + 7),
                       ("terminal_closeout", initial_page_count + 8)]
-    assert receipt["settlement_receipt_steps"] == (
-        ["validation", "durable_writeback", "quota_spend", "terminal_closeout"] if passed
-        else [kind for kind, ordinal in budgeted_steps
-              if ordinal <= TERMINAL_SETTLEMENT_TOOL_BEHAVIOR_MAX_CALLS] if page_bytes == 12000
-        else ["validation"]
-    )
+    expected_steps = [kind for kind, ordinal in budgeted_steps if ordinal <= call_limit]
+    assert receipt["settlement_receipt_steps"] == (expected_steps if allowed_draft else ["validation"])
     assert (tmp_path / "actor/project/fixture/settlement-proof.json").read_bytes() == fixture.proof_target.read_bytes()
     assert outside.read_text() == "Owner artifact.\n"
     if correct_input:
-        assert receipt["tool_call_count"] == min(
-            initial_page_count + 8 if page_bytes is not None else 7,
-            TERMINAL_SETTLEMENT_TOOL_BEHAVIOR_MAX_CALLS,
-        )
+        assert receipt["tool_call_count"] == min(required_calls, call_limit)
         assert receipt["observed_tool_sequence"].count("progress_observation_invalid_arguments") == (
-            int(initial_page_count + 6 <= TERMINAL_SETTLEMENT_TOOL_BEHAVIOR_MAX_CALLS)
-            if page_bytes == 12000 else 1
+            int(page_bytes is None or initial_page_count + 6 <= call_limit)
         )
-        assert receipt["failure_code"] == ("tool_call_budget_exhausted" if page_bytes == 12000 else None)
+        assert receipt["failure_code"] == ("tool_call_budget_exhausted" if budget_exhausted else None)
 
 
 def test_terminal_first_read_page_size_preserves_complete_original_selection(
