@@ -1120,6 +1120,19 @@ def test_steward_antigravity_report_failure_verification_fails_closed_on_running
             assert reports.current_window(owner)[1]["window_id"] == old["window_id"]
 
         # 2. Running cascade status or running step holds safely without writing durable contradiction.
+        running_snapshot = {"trajectory": {"cascadeId": "ag-guard-1", "steps": [{
+            "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 1}},
+        }]}}
+        for read_index in (1, 2):
+            paged_snapshot.update(snapshot_reads=0, snapshot_fields_by_read={read_index: running_snapshot})
+            ctx["ls_state"]["step_rpc_calls"].clear()
+            assert host.report_window_failure_verified(initial, old) is False
+            assert [call["offset"] for call in ctx["ls_state"]["step_rpc_calls"]] == [0, 1, 0, 1]
+            assert not (old_folder / REPORT_FAILURE_PROOF).exists()
+            assert not contradiction_ledger.exists()
+
         ctx["ls_state"]["trajectories"]["ag-guard-1"] = {
             "status": "CASCADE_RUN_STATUS_RUNNING",
             "numTotalSteps": 1,

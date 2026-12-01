@@ -226,7 +226,7 @@ def _antigravity_trajectory_steps(
     *,
     start: int = 0,
 ) -> list[ProofObject] | None:
-    """Read the report steps, preserving any observed final answer across snapshots."""
+    """Read the report steps without discarding observed activity or answers."""
     from .antigravity_adapter import _read_trajectory_steps, _rpc_post
     from .antigravity_cascade import _require_step_page_identity
     from .antigravity_discovery import _trajectory_has_required_identity
@@ -280,12 +280,10 @@ def _antigravity_trajectory_steps(
 
         if not start:
             inline_report_steps, _ = _report_inline_steps(inline_steps, start, total)
-        observed_answer_steps = None
-        if _antigravity_has_final_response(inline_report_steps):
-            observed_answer_steps = inline_report_steps
+        blocking_steps = inline_report_steps if _steps_block_report_timeout(inline_report_steps) else []
         paged_steps = read_pages()
         if paged_steps is not None:
-            paged_has_answer = _antigravity_has_final_response(paged_steps)
+            page_blocks = _steps_block_report_timeout(paged_steps)
             confirmation: ProofMapping
             try:
                 confirmation = _rpc_post(
@@ -303,20 +301,19 @@ def _antigravity_trajectory_steps(
                 confirmed_steps, _ = _report_inline_steps(
                     _mapping(confirmation.get("trajectory")).get("steps"), start, total
                 )
-                if _antigravity_has_final_response(confirmed_steps):
-                    observed_answer_steps = confirmed_steps
-                if paged_has_answer or observed_answer_steps is None:
-                    return paged_steps
-            elif paged_has_answer:
-                return observed_answer_steps
+                if _steps_block_report_timeout(confirmed_steps):
+                    blocking_steps.extend(confirmed_steps)
+                if page_blocks or not blocking_steps:
+                    return [*blocking_steps, *paged_steps]
+            elif page_blocks:
+                return blocking_steps or None
 
-        if observed_answer_steps is None:
+        if not blocking_steps:
             return None
         reread_steps = read_pages()
-        if reread_steps is not None and _antigravity_has_final_response(reread_steps):
-            return reread_steps
-        # A failed or stale reread cannot erase an answer we already saw.
-        return observed_answer_steps
+        if reread_steps is not None and _steps_block_report_timeout(reread_steps):
+            blocking_steps.extend(reread_steps)
+        return blocking_steps
     if total == 0 or (total is None and isinstance(inline_steps, list) and len(inline_steps) == 0):
         return []
     return None

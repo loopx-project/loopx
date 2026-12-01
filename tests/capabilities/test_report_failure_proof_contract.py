@@ -169,19 +169,22 @@ class _FakeController:
 
 
 @pytest.mark.parametrize(
-    ("start", "answer_source", "reread", "can_recover"),
+    ("start", "evidence_source", "evidence_kind", "reread", "can_recover"),
     [
-        (0, "initial", "restored", False),
-        (2, "initial", "restored", False),
-        (2, "confirmation", "restored", False),
-        (2, "initial", "timeout", False),
-        (2, "confirmation", "still-missing", False),
-        (2, "page", "not-needed", False),
-        (2, "absent", "not-needed", True),
+        (0, "initial", "answer", "restored", False),
+        (2, "initial", "answer", "restored", False),
+        (2, "confirmation", "answer", "restored", False),
+        (2, "initial", "answer", "timeout", False),
+        (2, "confirmation", "answer", "still-missing", False),
+        (2, "page", "answer", "not-needed", False),
+        (2, "initial", "running", "still-missing", False),
+        (2, "confirmation", "running", "still-missing", False),
+        (2, "absent", "answer", "not-needed", True),
     ],
 )
-def test_antigravity_report_rereads_all_pages_when_snapshots_show_a_missing_final_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: int, answer_source: str, reread: str, can_recover: bool,
+def test_antigravity_report_rereads_pages_when_snapshots_show_missing_blocking_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: int, evidence_source: str, evidence_kind: str,
+    reread: str, can_recover: bool,
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter
 
@@ -209,7 +212,11 @@ def test_antigravity_report_rereads_all_pages_when_snapshots_show_a_missing_fina
         }
 
     user_step = step(start, "USER_INPUT")
-    final = step(start + 1, "PLANNER_RESPONSE", plannerResponse={"response": "This report already has an answer."})
+    evidence_step = (
+        step(start + 1, "RUN_COMMAND", status="CORTEX_STEP_STATUS_RUNNING")
+        if evidence_kind == "running"
+        else step(start + 1, "PLANNER_RESPONSE", plannerResponse={"response": "This report already has an answer."})
+    )
     historical_steps = [step(1, "PLANNER_RESPONSE", plannerResponse={"response": "Earlier report."})] if start else []
     missing = step(start + 1, "ERROR_MESSAGE")
     snapshots = 0
@@ -226,7 +233,7 @@ def test_antigravity_report_rereads_all_pages_when_snapshots_show_a_missing_fina
                 "numTotalSteps": start + 2,
                 "trajectory": {
                     "cascadeId": "cascade-1",
-                    "steps": [final] if answer_source == source else historical_steps,
+                    "steps": [evidence_step] if evidence_source == source else historical_steps,
                 },
             }
         assert method == "GetCascadeTrajectorySteps"
@@ -238,14 +245,14 @@ def test_antigravity_report_rereads_all_pages_when_snapshots_show_a_missing_fina
             return {"steps": [user_step]}
         if len(offsets) > 2 and reread == "timeout":
             raise OSError("Synthetic pagination timeout")
-        reread_restored_answer = len(offsets) > 2 and reread == "restored"
-        return {"steps": [final if answer_source == "page" or reread_restored_answer else missing]}
+        reread_restored_step = len(offsets) > 2 and reread == "restored"
+        return {"steps": [evidence_step if evidence_source == "page" or reread_restored_step else missing]}
 
     monkeypatch.setattr(antigravity_adapter, "_rpc_post", rpc)
     assert verify_report_window_failure(_FakeController(tmp_path), store, original, window) is can_recover
     expected_page_offsets = [start, start + 1]
     assert offsets == expected_page_offsets * (1 if reread == "not-needed" else 2)
-    assert is_report_failure_contradicted(tmp_path, original, window) is (not can_recover)
+    assert is_report_failure_contradicted(tmp_path, original, window) is (not can_recover and evidence_kind == "answer")
 
 
 def test_report_failure_split_zero_any_ceilings_and_exports() -> None:
