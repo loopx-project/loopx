@@ -24,6 +24,7 @@ from .control_plane.todos.contract import normalize_required_capabilities
 from .execution_profile import execution_profile_turn_granularity
 from .history import load_registry
 from .paths import global_registry_path, resolve_runtime_root, select_default_runtime_root
+from .presentation.markdown import markdown_scalar
 from .registry import registry_goals, resolve_state_file
 
 Payload = dict[str, object]
@@ -986,7 +987,9 @@ def render_upgrade_plan_markdown(payload: PayloadView) -> str:
     lines = [
         "# LoopX Upgrade Plan",
         "",
-        *_bullet_fields(payload, ("ok", "registry", "runtime_root", "cli_bin")),
+        *_bullet_fields(payload, ("ok",)),
+        *([f"- error: {markdown_scalar(payload.get('error'))}"] if payload.get("error") else []),
+        *_bullet_fields(payload, ("registry", "runtime_root", "cli_bin")),
         f"- prompt_modes: `{', '.join(_str_list(payload.get('prompt_modes')))}`",
         *_bullet_fields(summary, _SUMMARY_MARKDOWN_FIELDS),
         f"- recommended_action: `{payload.get('recommended_action')}`",
