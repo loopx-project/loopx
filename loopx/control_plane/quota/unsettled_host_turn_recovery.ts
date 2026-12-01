@@ -263,7 +263,9 @@ async function preflightPriorHostTurnCloseoutForOwner(
   let settlementSnapshot: Awaited<ReturnType<typeof readQuotaSettlementSnapshot>> | undefined;
   let newestSettledTurn: string | null = null;
   let newestAcceptedCloseout: AcceptedCloseout = "validated_writeback_and_quota_spend";
-  for (const {candidate: selected, requireWritebackForRecovery} of candidates) {
+  const closeoutScope = {runtimeRoot: request.runtime_root, goalId: request.goal_id, agentId: request.agent_id};
+  for (const check of candidates) {
+    const selected = check.candidate;
     settlementSnapshot ??= await readQuotaSettlementSnapshot(
       request.runtime_root, request.goal_id, rolloutSnapshot,
     );
@@ -272,7 +274,7 @@ async function preflightPriorHostTurnCloseoutForOwner(
       settlementSnapshot,
       {includeOriginalPreparedReceipt: true},
     );
-    const missingReceipts = missingCloseoutReceipts(readback, requireWritebackForRecovery);
+    const missingReceipts = missingCloseoutReceipts(readback, check, closeoutScope);
     if (missingReceipts === undefined) continue;
     const currentTurn = selected.prior_turn_instance_id === request.exclude_turn_instance_id;
     if (missingReceipts === null) {

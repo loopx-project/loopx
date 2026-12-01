@@ -65,7 +65,11 @@ def _session_path(
     runtime_root: Path,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    *,
+    ordinary_dsh: bool = False,
 ) -> Path:
+    if ordinary_dsh and session_scope not in {"todo", "agent"}:
+        raise ValueError("ordinary DSH session binding requires Todo or Agent scope")
     fields = session_identity_fields(session_scope)
     identity = (
         dict(lineage)
@@ -84,7 +88,8 @@ def _session_path(
         ).encode("utf-8")
     ).hexdigest()
     goal_id: str = validate_goal_id_path_segment(lineage["goal_id"])
-    return runtime_root / "goals" / goal_id / "turn-sessions" / f"{digest}.json"
+    suffix = ".dsh-sdk.json" if ordinary_dsh else ".json"
+    return runtime_root / "goals" / goal_id / "turn-sessions" / f"{digest}{suffix}"
 
 
 def _valid_session_id(value: Any) -> str | None:
@@ -161,8 +166,9 @@ def _read_codex_cli_session_document(
     *,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    ordinary_dsh: bool = False,
 ) -> dict[str, Any] | None:
-    path = _session_path(runtime_root, lineage, session_scope)
+    path = _session_path(runtime_root, lineage, session_scope, ordinary_dsh=ordinary_dsh)
     if not path.exists():
         return None
     try:
@@ -180,6 +186,7 @@ def codex_cli_session_binding(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     session_scope: str = "todo",
     host: str = "codex-cli",
+    ordinary_dsh: bool = False,
 ) -> dict[str, str] | None:
     """Read the original native session from one complete source.
 
@@ -206,6 +213,7 @@ def codex_cli_session_binding(
         session_scope=session_scope,
         goal_admission=goal_admission,
         host=host,
+        ordinary_dsh=ordinary_dsh,
     )
     if session is None:
         return None
@@ -227,24 +235,32 @@ def _store_codex_cli_session(
     operation_profile_digest: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
+    ordinary_dsh: bool = False,
     require_absent: bool = False,
     checkpoint_artifact_sha256: str | None = None,
     checkpoint_artifact_root: str | None = None,
     checkpoint_model_transition: Mapping[str, str] | None = None,
     expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
 ) -> None:
+    if ordinary_dsh and (
+        host != "dsh" or operation_profile_digest is not None
+        or not BARE_SHA256_PATTERN.fullmatch(session_profile_digest or "")
+    ):
+        raise ValueError("ordinary DSH binding requires its own session profile")
     if checkpoint_artifact_sha256 is not None and not BARE_SHA256_PATTERN.fullmatch(checkpoint_artifact_sha256):
         raise ValueError("checkpoint session source digest is invalid")
     if checkpoint_artifact_root is not None and (
             checkpoint_artifact_sha256 is None or not Path(checkpoint_artifact_root).is_absolute() or
             str(Path(checkpoint_artifact_root).resolve()) != checkpoint_artifact_root):
         raise ValueError("checkpoint session source root must be physical and digest-bound")
-    path = _session_path(runtime_root, lineage, session_scope)
+    path = _session_path(runtime_root, lineage, session_scope, ordinary_dsh=ordinary_dsh)
     with exclusive_file_lock(path):
         if require_absent and (path.exists() or path.is_symlink()):
             raise ValueError("session binding already exists; read back the original admission")
         _host_session_schema(host)
-        current = _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope=session_scope)
+        current = _read_codex_cli_session_document(
+            runtime_root, lineage=lineage, session_scope=session_scope, ordinary_dsh=ordinary_dsh,
+        )
         if expected_document is not _UNCHECKED_SESSION_DOCUMENT and current != expected_document:
             raise ValueError("managed session binding changed during native initialization")
         # Provenance survives ordinary observations of this exact conversation,
@@ -285,6 +301,7 @@ def _store_codex_cli_session(
             operation_profile_digest=operation_profile_digest,
             operation_model=operation_model,
             operation_reasoning_effort=operation_reasoning_effort,
+            ordinary_dsh=ordinary_dsh,
             checkpoint_artifact_sha256=checkpoint_artifact_sha256 or retained_source,
             checkpoint_artifact_root=checkpoint_artifact_root or retained_root,
             checkpoint_context_refresh=retained_refresh,
@@ -419,6 +436,7 @@ def _write_codex_cli_session(
     operation_profile_digest: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
+    ordinary_dsh: bool = False,
     checkpoint_artifact_sha256: str | None = None,
     checkpoint_artifact_root: str | None = None,
     checkpoint_context_refresh: dict[str, Any] | None = None,
@@ -433,7 +451,7 @@ def _write_codex_cli_session(
     normalized_session_id = _valid_session_id(session_id)
     if not normalized_session_id:
         raise ValueError("Codex CLI returned an invalid session id")
-    path = _session_path(runtime_root, lineage, session_scope)
+    path = _session_path(runtime_root, lineage, session_scope, ordinary_dsh=ordinary_dsh)
     path.parent.mkdir(parents=True, exist_ok=True)
     protect_private_path(path.parent, directory=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -509,6 +527,7 @@ def select_codex_cli_session(
     session_scope: str = "todo",
     host: str = "codex-cli",
     goal_admission: FirstPartyHostGoalAdmission | None = None,
+    ordinary_dsh: bool = False,
 ) -> dict[str, Any] | None:
     """Select through the existing Goal lifetime fence, then validate identity.
 
@@ -517,13 +536,22 @@ def select_codex_cli_session(
     """
     session_identity_fields(session_scope)
     _host_session_schema(host)
+    if ordinary_dsh and host != "dsh":
+        raise ValueError("ordinary DSH session binding requires the DSH host")
 
     def read() -> dict[str, Any] | None:
-        return _read_codex_cli_session_document(
+        value = _read_codex_cli_session_document(
             runtime_root,
             lineage=lineage,
             session_scope=session_scope,
+            ordinary_dsh=ordinary_dsh,
         )
+        if ordinary_dsh and value is not None:
+            digest = value.get("session_profile_digest")
+            if (not isinstance(digest, str) or not BARE_SHA256_PATTERN.fullmatch(digest)
+                    or "operation_transport" in value):
+                return {"malformed": True}
+        return value
 
     value = (
         goal_admission.select_state(

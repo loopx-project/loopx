@@ -481,7 +481,32 @@ interface CurrentGoalInstance {
   readonly kind: "legacy" | "absent" | "instance" | "ambiguous" | "unverifiable";
   readonly goalInstanceId?: string;
   readonly active?: boolean;
+  readonly activationActive?: boolean;
   readonly issue?: string;
+}
+
+function isGoalActivationActive(goal: JsonObject): boolean {
+  if (goal.status === "paused" || goal.status === "stopped") return false;
+  if (goal.activation_state != null &&
+      String(goal.activation_state).trim().toLowerCase() !== "active") {
+    return false;
+  }
+  if (goal.activation != null) {
+    if (typeof goal.activation !== "object" || Array.isArray(goal.activation)) return false;
+    return String((goal.activation as JsonObject).state ?? "").trim().toLowerCase() === "active";
+  }
+  return true;
+}
+
+export async function isRegistryGoalActive(
+  registryPath: string,
+  goalId: string,
+): Promise<boolean> {
+  const current = await readCurrentGoalInstance(registryPath, goalId);
+  if (current.kind === "instance" || current.kind === "legacy") {
+    return current.activationActive === true;
+  }
+  return false;
 }
 
 /**
@@ -543,14 +568,16 @@ async function readCurrentGoalInstance(
     };
   }
   const goal = matching[0] as JsonObject;
+  const activationActive = isGoalActivationActive(goal);
   const instanceId = goal.goal_instance_id;
   if (typeof instanceId !== "string" || !/^ginst_[0-9a-f]{32}$/.test(instanceId)) {
-    return { kind: "legacy" };
+    return { kind: "legacy", activationActive };
   }
   return {
     kind: "instance",
     goalInstanceId: instanceId,
     active: (goal as JsonObject).status === "active",
+    activationActive,
   };
 }
 
