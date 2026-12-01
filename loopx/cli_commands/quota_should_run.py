@@ -482,16 +482,12 @@ def execute_quota_should_run(
             execution.heartbeat_receipt_existing_status = "upgraded"
             execution.heartbeat_receipt_existing_appended = True
 
-    context_projector = (
-        turn_context_projector(
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            todo_id=args.todo_id,
-        )
-        if args.goal_id and load_goal_from_registry(registry_path, args.goal_id) is not None
-        else None
+    context_projector = turn_context_projector(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=args.goal_id,
+        agent_id=args.agent_id,
+        todo_id=args.todo_id,
     )
     complete_context = not getattr(args, "scheduler_observation", False)
     outcome_navigation = complete_context and context_delivery_for_arguments(args)["progressive_enabled"]
