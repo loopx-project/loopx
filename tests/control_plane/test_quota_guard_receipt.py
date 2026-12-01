@@ -47,3 +47,28 @@ def test_read_original_quota_receipt_before_and_after_selection(
                         "--agent-id", "peer-agent", "--turn-instance-id", "host-original")
     assert rc == 0 and other["heartbeat_receipt"] is None, other
     assert log.read_bytes() == before and _spend_run_count(runtime) == 0
+
+
+def test_agent_profile_candidate_rank_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.agents import profile
+
+    revisions: list[str | None] = []
+    profile._typed_profile_rank.cache_clear()
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"rank": 2}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    try:
+        rank = profile.agent_profile_candidate_rank(
+            {"action_kind": "code", "task_class": "advancement_task"},
+            agent_profile={"preferred_action_kinds": ["code"]},
+        )
+    finally:
+        profile._typed_profile_rank.cache_clear()
+    assert rank == 2
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
