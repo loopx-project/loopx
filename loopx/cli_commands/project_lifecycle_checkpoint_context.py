@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.first_party_host_admission import (
     capture_first_party_host_goal_ref,
 )
@@ -36,6 +37,7 @@ def configure_checkpoint_context_parser(
     )
 
 
+@effect_runtime_request_scope()
 def handle_checkpoint_context_command(
     args: argparse.Namespace,
     *,

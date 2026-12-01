@@ -139,3 +139,49 @@ def test_quota_navigation_respects_transport_and_original_capture_remains_comple
         runtime_root=str(runtime), todo_id=f"todo_{agent}", context_agent_id=agent, include_work_details=False)
     assert "outcome_context" not in fresh
     assert fresh["goal_acceptance_contract"]["outcome_requirements"]["outcomes"][1]["requirements"][0]["status"] == "stale"
+
+
+def test_handle_goal_acceptance_command_shares_request_scope(tmp_path, monkeypatch, capsys):
+    from canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.cli import main
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
+    state.write_text("# Scope Goal\n\n## Agent Todo\n", encoding="utf-8")
+    write_fixture_registry(
+        project=tmp_path,
+        runtime_root=runtime,
+        registry_path=registry,
+        goal_id="scope-cli",
+        domain="software",
+        adapter_kind="generic_project_goal_v0",
+        state_file=str(state),
+        registered_agents=["author"],
+        quota_allowed_slots=None,
+    )
+    initialize_canonical_authority(
+        runtime,
+        "scope-cli",
+        build_todo_runtime_shadow_projection(goal_id="scope-cli", todos=[], handoff_mode="soft_claim"),
+        state_path=state,
+        provider="sqlite",
+    )
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc = main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "goal-acceptance", "inspect", "--goal-id", "scope-cli",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and seen
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

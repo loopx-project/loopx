@@ -10,6 +10,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.acceptance import (
     GoalAcceptanceRejected,
     configure_goal_acceptance,
@@ -180,6 +181,7 @@ def render_goal_acceptance(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+@effect_runtime_request_scope()
 def handle_goal_acceptance_command(
     args: argparse.Namespace,
     *,
