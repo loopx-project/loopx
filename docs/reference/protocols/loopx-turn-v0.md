@@ -1370,6 +1370,19 @@ an explicit replay or failed-Turn recovery. The context policy controls Host
 memory, while the TurnEnvelope and durable LoopX frontier remain the sole
 authority for work selection and continuation.
 
+On Codex exec resume, `--epoch-prefetch-json` can measure an explicit inline
+replacement. The native session still sends its history. A staged prefetch
+candidate backed only by an external capture returns `KeepRaw` with reason
+`host_input_unmeasurable`.
+An explicit `fresh` still starts a clean session, including when prefetch falls
+back. Callers that require prior facts should verify the handoff before
+requesting a fresh session.
+
+中文：Codex exec 续跑时，`--epoch-prefetch-json` 可计量显式替换的内联内容。
+原生会话仍会发送历史，仅有外部快照支撑的预取候选以 `host_input_unmeasurable`
+返回 `KeepRaw`。显式 `fresh` 会开启新会话，预取回退时也一样。依赖上轮
+事实的调用方应先验证交接，再请求新会话。
+
 `run-once --resume-turn-key` loads that original plan before fresh selection or
 Turn-start context, inbox synchronization and recall. It does not mint a new
 TurnEnvelope for recovery. The existing actor/Goal-lifetime checks, typed

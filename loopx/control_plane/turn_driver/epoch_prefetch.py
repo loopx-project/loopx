@@ -1433,6 +1433,13 @@ def apply_turn_epoch_prefetch_to_request(
     candidate = dict(request)
     candidate["epoch_prefetch"] = epoch_payload
     has_inline_exploratory = "exploratory_context" in request
+    session = request.get("session")
+    native_resume_without_inline = (
+        not has_inline_exploratory
+        and host == "codex-cli"
+        and isinstance(session, Mapping)
+        and session.get("action") == "resume"
+    )
     if replace_exploratory_context and has_inline_exploratory:
         candidate["exploratory_context"] = {
             "replaced_by_epoch_reset": True,
@@ -1443,13 +1450,14 @@ def apply_turn_epoch_prefetch_to_request(
     epoch_prompt = _safe_rendered_prompt(candidate, renderer=active_renderer)
     ext_bytes, ext_tokens = (
         (None, None)
-        if has_inline_exploratory
+        if has_inline_exploratory or native_resume_without_inline
         else _external_verified_baseline(
             verified_source=verified_source, encoding_name=encoding_name, token_counter=token_counter,
         )
     )
     host_input_measurable = (
-        active_renderer is not None
+        not native_resume_without_inline
+        and active_renderer is not None
         and raw_prompt is not None
         and epoch_prompt is not None
         and not (

@@ -1560,6 +1560,7 @@ def test_codex_cli_prompt_single_emission_and_rendered_prompt_net_byte_gate(tmp_
     assert c == 0, plan
 
     base_req = build_loopx_turn_host_request(plan)
+    base_req["session"] = {**base_req["session"], "action": "resume"}
     base_req["exploratory_context"] = [
         {"turn": i, "summary": f"verbose exploratory tool output row {i} " * 5}
         for i in range(40)
@@ -1586,7 +1587,9 @@ def test_codex_cli_prompt_single_emission_and_rendered_prompt_net_byte_gate(tmp_
     }
 
     # 1. Default append mode (replace_exploratory_context=False) MUST NOT grow prompt while claiming savings!
-    appended = apply_turn_epoch_prefetch_to_request(base_req, receipt, replace_exploratory_context=False)
+    appended = apply_turn_epoch_prefetch_to_request(
+        base_req, receipt, replace_exploratory_context=False, host="codex-cli",
+    )
     appended_ep = appended["epoch_prefetch"]
     assert appended_ep["operator"] == "KeepRaw"
     assert appended_ep["fallback_reason"] == "negative_net_savings"
@@ -1598,7 +1601,9 @@ def test_codex_cli_prompt_single_emission_and_rendered_prompt_net_byte_gate(tmp_
     assert appended_prompt.count("earlier test failed") == 1
 
     # 2. Explicit replace_exploratory_context=True shrinks rendered prompt and emits hydrated_text ONCE.
-    replaced = apply_turn_epoch_prefetch_to_request(base_req, receipt, replace_exploratory_context=True)
+    replaced = apply_turn_epoch_prefetch_to_request(
+        base_req, receipt, replace_exploratory_context=True, host="codex-cli",
+    )
     replaced_ep = replaced["epoch_prefetch"]
     replaced_prompt = _prompt(replaced)
     replaced_prompt_bytes = len(replaced_prompt.encode("utf-8"))
@@ -2767,6 +2772,17 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     )
     assert codex_gate["epoch_prefetch"]["operator"] == "EpochReset"
     assert codex_gate["epoch_prefetch"]["amortized_net_savings_tokens"] >= 3241
+
+    resumed_req = {**req_obj, "session": {**req_obj["session"], "action": "resume"}}
+    retained = apply_turn_epoch_prefetch_to_request(
+        resumed_req, epoch_receipt_ce, epoch_prefetch=counterexample_cfg, host="codex-cli",
+    )
+    kept = retained["epoch_prefetch"]
+    assert retained["session"] == resumed_req["session"]
+    assert kept["operator"] == "KeepRaw"
+    assert kept["fallback_reason"] == "host_input_unmeasurable"
+    assert kept["bytes_saved"] == kept["round_trips_saved"] == 0
+    assert "hydrated_text" not in kept
 
     # A staged measurement cannot authorize adoption after its source changes
     # or disappears. Keep the admitted raw input and report zero savings.
