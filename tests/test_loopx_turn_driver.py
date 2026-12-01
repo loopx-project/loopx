@@ -1890,6 +1890,57 @@ def _write_live_fixture(
     return project, runtime, registry
 
 
+def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch):
+    from loopx.cli_commands import turn_dsh_host
+    from loopx.control_plane.turn_driver.codex_sessions import (
+        _session_path,
+        _store_codex_cli_session,
+        load_codex_cli_session,
+    )
+
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    monkeypatch.chdir(project)
+    lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": "todo_fixture0001"}
+    argv = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", lineage["goal_id"], "--agent-id", lineage["agent_id"],
+        "--host", "dsh", "--execution-mode", "isolated-headless", "--include-transaction-detail",
+    ]
+
+    def session_action(*context_flags):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert cli_main([*argv, *context_flags]) == 0
+        plan = json.loads(output.getvalue())
+        assert plan["effects"]["host_invoked"] is False
+        return plan["session"]["action"]
+
+    assert session_action() == "start_new"
+    _store_codex_cli_session(runtime, lineage=lineage, host="dsh", session_id="operation-session",
+                             operation_profile_digest="a" * 64)
+    operation_path = _session_path(runtime, lineage)
+    original_operation = operation_path.read_bytes()
+    assert session_action() == "start_new"
+    monkeypatch.setattr(turn_dsh_host, "version", lambda _distribution: "0.2.2rc2")
+    request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": {"mode": "resume"}}}
+    profile = {
+        "provider": "deepseek-official", "model": "fixture-model", "reasoning_effort": "high",
+        "max_tokens": 16384, "workspace": project, "session_root": tmp_path / "dsh-home", "env": {},
+        "session_id": "ordinary-session",
+    }
+    created = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
+    assert created is not None and created.store_created is not None
+    created.store_created()
+
+    assert session_action() == "resume"
+    request["session"]["action"] = "resume"
+    restored = turn_dsh_host._prepare_dsh_session(runtime, None, request, lineage, profile)
+    assert restored is not None and restored.resume_existing
+    assert session_action("--iteration-context", "fresh") == "start_new"
+    assert operation_path.read_bytes() == original_operation
+    assert load_codex_cli_session(runtime, lineage=lineage, host="dsh")["session_id"] == "operation-session"
+
+
 def _link_fixture_goal_source(tmp_path: Path, source_registry: Path) -> tuple[Path, Path]:
     shared_runtime = tmp_path / "shared"
     shared_runtime.mkdir()

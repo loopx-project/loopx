@@ -818,25 +818,30 @@ def execute_turn_run_once(
 
             session_binding_resolver = resolve_built_in_session_binding
         elif args.host == "dsh":
-            if getattr(args, "dsh_operation_module", None):
+            dsh_operation = bool(getattr(args, "dsh_operation_module", None))
+            if dsh_operation:
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_operation_host_runner")(
                     args, runtime_root=runtime_root, registry_path=registry_path,
                     workspace=project, environ=operator_environ,
                     goal_admission=goal_admission,
                 )
 
-                def resolve_dsh_operation_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
+            else:
+                host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
+                    args, workspace=project, environ=operator_environ,
+                    runtime_root=runtime_root, goal_admission=goal_admission,
+                )
+            if dsh_operation or (not getattr(args, "dsh_runner", None)
+                                 and (payload.get("session") or {}).get("action") == "resume"):
+                def resolve_dsh_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
                     return codex_cli_session_binding(
                         runtime_root, goal_admission=goal_admission, host="dsh",
+                        ordinary_dsh=not dsh_operation,
                         **({"work_contract": payload["work_contract"]} if "work_contract" in payload
                            else {"turn_envelope": envelope}),
                     )
 
-                session_binding_resolver = resolve_dsh_operation_session
-            else:
-                host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
-                    args, workspace=project, environ=operator_environ,
-                )
+                session_binding_resolver = resolve_dsh_session
 
         request_locator = payload.get("delegation_operation_locator")
         settlement_admission = None

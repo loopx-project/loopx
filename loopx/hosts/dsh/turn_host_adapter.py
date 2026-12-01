@@ -250,6 +250,8 @@ def run_dsh_turn(
     runtime_bin: str | None,
     request_timeout_seconds: float | None,
     env: Mapping[str, str] | None = None,
+    resume_existing: bool = False,
+    store_created_session: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run one bounded DeepSeek Harness session through the Python SDK.
 
@@ -284,8 +286,27 @@ def run_dsh_turn(
         env=env,
     )
     with DeepSeekHarness(DeepSeekHarnessConfig(**config)) as harness:
-        result = harness.run(prompt, session_id=session_id)
-    return normalize_runner_outcome(result)
+        if resume_existing:
+            try:
+                session = harness.resume_session(session_id)
+                if session.id != session_id:
+                    raise ValueError("DSH restored a different session")
+            except Exception as exc:  # noqa: BLE001 - never send input after a failed restore
+                raise BuiltInHostError(
+                    "dsh_session_restore_failed", failure_kind="contract_rejected",
+                ) from exc
+            result = session.run(prompt)
+        else:
+            result = harness.run(prompt, session_id=session_id)
+    outcome = normalize_runner_outcome(result)
+    if resume_existing or store_created_session is not None:
+        if getattr(result, "session_id", None) != session_id:
+            raise DshHostResultError("DSH returned a different session")
+    # A proven new SDK session may be bound after the owned runtime has flushed
+    # its history. A failed start must not adopt an unbound historical ID.
+    if store_created_session is not None and terminal_error_reason(outcome) is None:
+        store_created_session()
+    return outcome
 
 
 def terminal_error_reason(outcome: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -419,6 +440,17 @@ class DshHostConfig:
         )
 
 
+@dataclass(frozen=True)
+class DshSession:
+    resume_existing: bool = False
+    store_created: Callable[[], None] | None = None
+
+
+DshSessionPreparer = Callable[
+    [Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]], DshSession | None,
+]
+
+
 def _work_identity(
     request: Mapping[str, Any], *, authority: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -478,11 +510,11 @@ def _execute_turn_host_request(
     *,
     config: DshHostConfig,
     terminal_errors_as_host_failure: bool,
+    prepare_session: DshSessionPreparer | None = None,
     warn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     workspace = config.workspace.expanduser().resolve()
     dsh_home = resolve_dsh_home(workspace, config.dsh_home)
-    dsh_home.mkdir(parents=True, exist_ok=True)
     work_identity = _work_identity(request, authority=authority)
     session_id = _derive_session_id(request, str(request.get("turn_key") or ""),
                                     work_identity=work_identity)
@@ -537,7 +569,15 @@ def _execute_turn_host_request(
                 "LOOPX_TURN_TODO_ID": str(work_identity.get("todo_id") or ""),
                 "LOOPX_TURN_WORKSPACE": str(workspace),
             }
+            if prepare_session is not None:
+                session = prepare_session(request, work_identity, runner_arguments)
+                if session is not None:
+                    runner_arguments["resume_existing"] = session.resume_existing
+                    runner_arguments["store_created_session"] = session.store_created
+        dsh_home.mkdir(parents=True, exist_ok=True)
         outcome = normalize_runner_outcome(runner(**runner_arguments))
+    except BuiltInHostError:
+        raise
     except DshHostResultError as exc:
         raise BuiltInHostError(
             "dsh_host_result_rejected",
@@ -609,6 +649,7 @@ def run_dsh_host(
     request: Mapping[str, Any],
     *,
     config: DshHostConfig,
+    prepare_session: DshSessionPreparer | None = None,
 ) -> dict[str, Any]:
     """Run one bounded dsh attempt as an in-process LoopX host runner.
 
@@ -637,6 +678,7 @@ def run_dsh_host(
         authority,
         config=config,
         terminal_errors_as_host_failure=True,
+        prepare_session=prepare_session,
     )
 
 
