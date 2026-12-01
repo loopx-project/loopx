@@ -694,12 +694,13 @@ unmigrated producer must preserve that boundary. Current Turn planning consumes
 its complete source directly and publishes its own immutable capture; pairing a
 newly composed source with an older executor envelope is rejected.
 
-Native selected-task preparation still adapts the same checked source privately
-for `StewardTurnHost.prepare_native_task` and its existing validation receiver.
-That temporary v0 adapter is neither a second published Host input nor a saved
-alternative decision. Migrating this co-deployed preparation API remains part of
-the parent's active-reader retirement; its lease rules stay with their current
-owner and the normal request/capture uses only the complete source.
+Native selected-task preparation passes the checked Complete Turn source as
+`work_contract` to the existing validation receiver, which resolves the
+selected Todo through `turn_host_lineage`. Historical requests carrying
+`turn_envelope` still use the retained decoder. Current preparation, Host
+input and capture use the complete source. The existing lease owner retains
+claim, refusal and recovery.
+[Native managed-session regression](../../../../tests/test_native_steward_turn_host.py)
 
 Native selected-task execution prepares its ordinary managed lease before the
 kernel delivery guard and reuses that proof during post-model validation. A
