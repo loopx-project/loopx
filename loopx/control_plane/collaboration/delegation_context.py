@@ -189,7 +189,7 @@ def delegated_turn_context(
     return _context_delivery(content, service=service, request_id=source_id or peer["request_id"])
 
 
-def _request_operation(locator: dict, identity, *, registry_path: Path, runtime_root: Path, workspace: Path):
+def _operation_for_turn(locator: dict, identity, *, registry_path: Path, runtime_root: Path, workspace: Path):
     from ...collaboration_mcp import Delegations
 
     if set(locator) != {"requester_agent_id", "execution_config", "operation_id"}:
@@ -198,16 +198,25 @@ def _request_operation(locator: dict, identity, *, registry_path: Path, runtime_
                           Path(locator["execution_config"]))
     path = service.path(locator["operation_id"])
     row = _read(path)
+    binding = row["identity"]["binding"]
     if (row["identity"].get("request_subject") != identity.request_subject
             or service._turn_instance_id(row) != identity.turn_instance_id
-            or row["identity"]["binding"]["agent_id"] != identity.agent_id
-            or Path(row["identity"]["binding"]["workspace"]).resolve() != workspace.resolve()):
+            or binding["agent_id"] != identity.agent_id
+            or (binding.get("todo_id") or None) != identity.todo_id
+            or Path(binding["workspace"]).resolve() != workspace.resolve()):
         raise ValueError("request execution does not match the original Turn")
     return service, path, row
 
 
+def awaiting_delegated_todo_completion(locator: dict, identity, **context) -> bool:
+    _, _, row = _operation_for_turn(locator, identity, **context)
+    # A running worker first returns its validated Turn. After recording
+    # that return, the operation owner completes the Todo and resumes settlement.
+    return row["status"] == "running"
+
+
 def require_current_request_operation(locator: dict, identity, **context) -> None:
-    service, path, row = _request_operation(locator, identity, **context)
+    service, path, row = _operation_for_turn(locator, identity, **context)
     service._raise_if_stop_requested(path)
     service._bound(row, require_active=True)
 
@@ -223,7 +232,7 @@ def request_settlement_lifetime(locator: dict, identity, **context):
     from .inbox import _root
     from .source_policy_fence import source_policy_fence
 
-    service, path, row = _request_operation(locator, identity, **context)
+    service, path, row = _operation_for_turn(locator, identity, **context)
     source_id = row["identity"].get("source_request_id")
     with exclusive_file_lock(service._dispatch_lock(path)), (source_policy_fence(_root(service.root) / "policy.json")
             if source_id else nullcontext()):
