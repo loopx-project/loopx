@@ -1,10 +1,13 @@
 """Origin binding, controlled cancellation and durable return through real owners."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +15,8 @@ from test_issue_fix_maintainer_correction_admission import (
     Harness, GOAL_ID, AGENT_ID, PR_URL, ROOT, _event, _metadata, _correction_v1,
 )
 from loopx.domain_packs.issue_fix import default_issue_fix_domain_state_ledger_path
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.collaboration import request_control_source
 from loopx.control_plane.collaboration.inbox import acknowledge
 from loopx.control_plane.collaboration.peers import request as peer_request
 from loopx.control_plane.collaboration.request_control_source import execute_request_control
@@ -460,3 +465,44 @@ def test_temporary_unreadable_origin_request_preserves_saved_return_delivery(h):
     assert len(h.replies()) == len(h.entries()[0]["returns"]) == 2
     assert [r["head_sha"] for r in h.entries()[0]["returns"]] == ["b" * 40, "c" * 40]
     assert [r["status"] for r in restored["return_delivery"]] == ["queued", "queued"]
+
+
+def test_execute_request_control_enters_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[bool] = []
+
+    @contextmanager
+    def fake_locked_request(**_kwargs: object):
+        yield (
+            SimpleNamespace(goal={"id": "goal-1"}),
+            tmp_path / "entry.json",
+            {"request_id": "a" * 64, "agent_id": "agent-a"},
+        )
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {"changed": False, "view": {"state": "open"}}
+
+    monkeypatch.setattr(request_control_source, "_locked_request", fake_locked_request)
+    monkeypatch.setattr(request_control_source, "_actor", lambda *_args: "receiver")
+    monkeypatch.setattr(request_control_source, "_receipt", lambda *_args: (None, None))
+    monkeypatch.setattr(request_control_source, "goal_accepts_collaboration", lambda _goal: True)
+    monkeypatch.setattr(request_control_source, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    result = execute_request_control(
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path,
+        goal_ref={"goal_id": "goal-1", "goal_instance_id": "inst-1"},
+        receiver_agent_id="agent-a",
+        request_id="a" * 64,
+        actor_agent_id="agent-a",
+        operation="inspect",
+        execute=False,
+    )
+
+    assert result["view"] == {"state": "open"}
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

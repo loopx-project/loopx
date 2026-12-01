@@ -13,7 +13,11 @@ from typing import Any, Iterator, Mapping
 from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle, goal_accepts_collaboration
 from .inbox import _entry, _hash, _now, _read, _receipt, _request_lock, _root, _target, _write
 from .peer_context_observation import require_parent_context_access
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..content_digest import BARE_SHA256_PATTERN
 from ..projects.registry_codec import load_project_registry
 
@@ -82,6 +86,7 @@ def _actor(root: Path, registry: Path, scope: Any, entry: dict[str, Any], actor_
     return "source"
 
 
+@effect_runtime_request_scope()
 def _execute(*, registry_path: Path, runtime_root: Path, goal_ref: Mapping[str, str],
              receiver_agent_id: str, request_id: str, actor_agent_id: str | None,
              operation: str, parameters: Mapping[str, Any], execute: bool,
@@ -119,6 +124,7 @@ def _execute(*, registry_path: Path, runtime_root: Path, goal_ref: Mapping[str, 
                 "_request_reference": plan.get("verified_request_basis")} if include_entry else {})}
 
 
+@effect_runtime_request_scope()
 def request_amendment_snapshot(*, registry_path: Path, runtime_root: Path, goal_ref: Mapping[str, str],
                                receiver_agent_id: str, request_id: str, actor_agent_id: str | None,
                                requested_basis: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -128,6 +134,7 @@ def request_amendment_snapshot(*, registry_path: Path, runtime_root: Path, goal_
         operation="inspect", parameters={}, execute=False, include_entry=True, requested_basis=requested_basis)
 
 
+@effect_runtime_request_scope()
 def execute_request_control(*, registry_path: Path, runtime_root: Path, goal_ref: Mapping[str, str],
                             receiver_agent_id: str, request_id: str, actor_agent_id: str | None,
                             operation: str, parameters: Mapping[str, Any] | None = None,

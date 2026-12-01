@@ -60,3 +60,29 @@ def test_oversized_source_rejects_before_runtime(monkeypatch):
     monkeypatch.setattr(effect_runtime, "effect_runtime_result", lambda *args, **kwargs: pytest.fail("must not dispatch"))
     with pytest.raises(effect_runtime.EffectRuntimeRejected, match="16 MiB"):
         source_effect_runtime_result("coordination.source.project", {"note": "x" * MAX_TRANSFER_BYTES})
+
+
+def test_source_effect_runtime_result_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(method: str, envelope: dict[str, object], **_kwargs: object) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        directory = Path(str(envelope["directory"]))
+        data = b'{"ok":true}'
+        (directory / "result.json").write_bytes(data)
+        return {
+            "schema_version": TRANSFER_RESULT_SCHEMA,
+            "method": method,
+            "request_sha256": envelope["request_sha256"],
+            "result_sha256": hashlib.sha256(data).hexdigest(),
+            "result_bytes": len(data),
+        }
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    assert source_effect_runtime_result("coordination.source.project", {"todos": []}) == {"ok": True}
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
