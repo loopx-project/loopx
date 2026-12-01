@@ -291,6 +291,7 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
 
     monkeypatch.setattr(turn_dsh_host, "run_dsh_host", capture)
     args = SimpleNamespace(
+        goal_id="fixture-goal",
         dsh_provider=None,
         dsh_model=None,
         dsh_reasoning_effort=None,
@@ -304,11 +305,15 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
     runner = turn_dsh_host.build_dsh_host_runner(
         args,
         workspace=tmp_path,
+        runtime_root=tmp_path / "loopx-runtime",
         environ=resolved,
     )
 
     assert runner({}) == {"ok": True}
     assert dict(captured[0].env or {}) == expected
+    assert captured[0].session_binding_root == (
+        tmp_path / "loopx-runtime" / "goals" / "fixture-goal" / "turn-sessions" / "dsh"
+    )
 
 
 def test_dsh_goal_mode_is_a_first_class_subpackage() -> None:

@@ -260,6 +260,7 @@ def run_dsh_turn(
     env: Mapping[str, str] | None = None,
     session: Mapping[str, Any] | None = None,
     session_lineage_id: str | None = None,
+    session_binding_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run one bounded DeepSeek Harness session through the Python SDK.
 
@@ -301,7 +302,7 @@ def run_dsh_turn(
         ):
             if not callable(getattr(harness, "resume_session", None)):
                 raise DshHostResultError("The selected DSH SDK cannot restore a session")
-            binding = _sdk_session_binding(config, session_lineage_id)
+            binding = _sdk_session_binding(config, session_lineage_id, root=session_binding_root)
             result = _run_bound_sdk_session(harness, prompt, session_id, session, binding)
         else:
             result = harness.run(prompt, session_id=session_id)
@@ -349,7 +350,9 @@ def _supports_sdk_session_binding(runtime_bin: str | None) -> bool:
     return installed == _RESTORE_SDK_PAIR
 
 
-def _sdk_session_binding(config: Mapping[str, Any], lineage_id: str) -> _DshSessionBinding:
+def _sdk_session_binding(
+    config: Mapping[str, Any], lineage_id: str, *, root: Path | None = None,
+) -> _DshSessionBinding:
     # Include the current workspace, store and execution profile in the
     # opaque ID. A change must not send the previous history to the new route.
     runtime_env = _mapping(config.get("env"))
@@ -365,11 +368,8 @@ def _sdk_session_binding(config: Mapping[str, Any], lineage_id: str) -> _DshSess
     ]
     scoped_hash = _canonical_hash([lineage_id, _RESTORE_SDK_PAIR, profile]).removeprefix("sha256:")
     scoped_id = "dsh-profile-v1-" + scoped_hash
-    return _DshSessionBinding(
-        Path(str(config["cwd"])),
-        Path(str(config["dsh_home"])) / "loopx-turn-sessions" / scoped_hash,
-        scoped_id,
-    )
+    binding_root = root if root is not None else Path(str(config["dsh_home"])) / "loopx-turn-sessions"
+    return _DshSessionBinding(Path(str(config["cwd"])), binding_root / scoped_hash, scoped_id)
 
 
 def _run_bound_sdk_session(
@@ -541,6 +541,8 @@ class DshHostConfig:
     # Only the resolved operator provider pair belongs in the child runtime;
     # the caller deliberately excludes unrelated service environment values.
     env: Mapping[str, str] | None = None
+    # The built-in CLI keeps its binding if the SDK session store is lost.
+    session_binding_root: Path | None = None
 
     def resolved_profile(self) -> dict[str, Any]:
         """Return the profile fields this attempt would use, with their source."""
@@ -575,7 +577,9 @@ class DshHostConfig:
             cordis=self.cordis, runtime_bin=None,
             request_timeout_seconds=self.request_timeout_seconds, env=self.env,
         )
-        binding = _sdk_session_binding(config, _lineage_session_id(lineage, goal_ref))
+        binding = _sdk_session_binding(
+            config, _lineage_session_id(lineage, goal_ref), root=self.session_binding_root,
+        )
         if binding.read() is None:
             return None
         return {"schema_version": LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION, **lineage}
@@ -706,6 +710,7 @@ def _execute_turn_host_request(
             }
             if "work_contract" in request:
                 runner_arguments["session"] = _mapping(request.get("session"))
+                runner_arguments["session_binding_root"] = config.session_binding_root
                 runner_arguments["session_lineage_id"] = _lineage_session_id(
                     work_identity, _mapping(request.get("goal_ref")), str(request.get("turn_key") or ""),
                 )

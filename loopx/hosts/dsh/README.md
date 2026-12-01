@@ -153,10 +153,13 @@ its own work. A valid final response with no typed JSON candidate becomes a
 conservative `wait`; an invalid runner/result shape is a typed
 `contract_rejected` host failure. Neither path may spend quota.
 
-The adapter derives a stable owner-local session id, but LoopX does not yet
-project or validate a DSH Host Session Binding. The built-in surface therefore
-does not claim managed supervisor recovery, outer wake/timer ownership, or a
-cross-process resume guarantee.
+The built-in `turn plan` and `turn run-once` routes with the qualified
+0.2.2rc2 SDK/runtime pair keep the opaque binding in LoopX Turn session state.
+The native transcript stays in the DSH home. If that home is lost, the
+binding still identifies the expected session and resume returns
+`session_missing` before model input. To start a replacement, explicitly pass
+`--iteration-context fresh`. The pinned 0.1.5rc1 SDK and explicit runtime or
+runner overrides keep their existing behavior.
 
 See `docs/integrations/deepseek-harness-connector.md` for the full connector
 walkthrough, `tests/test_dsh_goal_mode.py` for the adapter contract, and

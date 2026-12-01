@@ -446,7 +446,8 @@ def _handle_turn_command_scoped(
                 from .turn_dsh_host import resolve_dsh_host_config
 
                 config = resolve_dsh_host_config(
-                    args, workspace=Path(args.project or Path.cwd()), environ=operator_environ,
+                    args, workspace=Path(args.project or Path.cwd()),
+                    runtime_root=runtime_root, environ=operator_environ,
                 )
                 session_binding = config.read_session_binding(decision, goal_ref or {})
             if (

@@ -10,6 +10,7 @@ from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalA
 from ..control_plane.turn_driver.execution_profile import managed_execution_profile
 from ..control_plane.turn_driver.host_binding import dsh_output_token_budget
 from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
+from ..paths import validate_goal_id_path_segment
 from ..control_plane.operator_credential import (
     OPERATOR_CREDENTIAL_ENV_VARS,
     OPERATOR_ENDPOINT_ENV_VAR,
@@ -27,6 +28,7 @@ def resolve_dsh_host_config(
     args: argparse.Namespace,
     *,
     workspace: Path,
+    runtime_root: Path,
     environ: Mapping[str, str],
 ) -> DshHostConfig:
     """Use the same CLI options for DSH session lookup and dispatch."""
@@ -39,9 +41,11 @@ def resolve_dsh_host_config(
         if environ and environ.get(name)
     }
     timeout = getattr(args, "timeout_seconds", None)
+    goal_id = validate_goal_id_path_segment(args.goal_id)
     return DshHostConfig(
         workspace=workspace,
         env=credential,
+        session_binding_root=runtime_root / "goals" / goal_id / "turn-sessions" / "dsh",
         **{
             key: value
             for key, value in {
@@ -64,10 +68,13 @@ def build_dsh_host_runner(
     args: argparse.Namespace,
     *,
     workspace: Path,
+    runtime_root: Path,
     environ: Mapping[str, str],
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
-    config = resolve_dsh_host_config(args, workspace=workspace, environ=environ)
+    config = resolve_dsh_host_config(
+        args, workspace=workspace, runtime_root=runtime_root, environ=environ,
+    )
 
     def run(request: Mapping[str, Any]) -> dict[str, Any]:
         return run_dsh_host(request, config=config)
