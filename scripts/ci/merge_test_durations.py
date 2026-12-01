@@ -1,14 +1,18 @@
 """Merge per-shard pytest-split duration subsets into one baseline.
 
-`test-shard` runs with `--store-durations`, so each of the six jobs writes a
-`.test_durations` map that covers only the cases it executed. pytest-split's
+`test-shard` runs with `--ci-durations-out`, so each of the six jobs writes a
+`.test_durations.shard` map covering only the cases it executed. pytest-split's
 `least_duration` split needs one map covering the whole collection, or it
 degrades to equal-weight rotation. This merges the shard subsets back together
 so the next run can split by measured cost.
 
-Duplicate ids are resolved with the larger duration: an optimistic (too small)
-weight would let a slow case pile into a shard that already runs long, which is
-the failure this baseline exists to prevent.
+The baseline those shards split from is passed as `--previous`. A fresh
+measurement replaces the estimate for that case outright, even when it is
+smaller; only cases this run never reached keep the previous estimate.
+
+Duplicate ids within one run are resolved with the larger duration: an
+optimistic (too small) weight would let a slow case pile into a shard that
+already runs long, which is the failure this baseline exists to prevent.
 """
 from __future__ import annotations
 
@@ -56,10 +60,19 @@ def merge_durations(maps: Iterable[dict[str, float]]) -> dict[str, float]:
 
 
 def discover_durations(inputs_dir: Path) -> list[Path]:
-    """Find every `.test_durations` written under a download-artifact tree."""
+    """Find every shard measurement written under a download-artifact tree.
+
+    The shards publish `.test_durations.shard`, not `.test_durations`: the
+    baseline is now a separate `--previous` input, and a name that matched the
+    baseline would let one be mistaken for the other. Matching only the old
+    name found nothing and reported a clean skip, so the feedback never
+    reached the next run. Both names are accepted so a tree produced by an
+    older workflow still merges.
+    """
     if not inputs_dir.is_dir():
         return []
-    return sorted(p for p in inputs_dir.rglob(".test_durations") if p.is_file())
+    names = (".test_durations.shard", ".test_durations")
+    return sorted(p for p in inputs_dir.rglob("*") if p.is_file() and p.name in names)
 
 
 def atomic_write_text(path: Path, content: str) -> None:
