@@ -689,6 +689,7 @@ jobs:
         # and the dynamic job-budget deadline diagnose slow/blocked cases and
         # preserve the upload reserve even when setup steps overrun.
         # Upload the raw coverage partition and render reports after combining all shards.
+        # Anchor coverage to this checkout for subprocesses that change directories.
         run: >-
           python -m scripts.ci.shard_budget
           --job-budget-seconds 3600
@@ -704,7 +705,7 @@ jobs:
           --splitting-algorithm least_duration
           --durations=25 --durations-min=1
           --junitxml=junit.xml
-          --cov=loopx
+          --cov="$PWD/loopx"
           --cov-report=
       - name: Upload full-shard outcomes for selection audit
         if: ${{ !cancelled() }}
