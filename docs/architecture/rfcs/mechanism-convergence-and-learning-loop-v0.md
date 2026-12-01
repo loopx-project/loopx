@@ -606,6 +606,15 @@ session, and settled once. A later Turn resumed that session with the revised
 requirement. Replaying either settled Turn added no model request or quota
 debit.
 
+For new built-in DSH dispatches, the Turn's existing settlement receipt binds
+its journal before sending input. On File and SQLite, interrupting the installed
+CLI after the native response and before the typed result preserved the original
+Turn and blocked a new Turn with zero additional model requests or debits. If the
+result, validation and writeback intent were durable, recovery settled the original
+Turn once. A typed iteration stop with no settlement effects permits a new
+decision. The installed checks used fixed local model responses. Older direct
+dispatch receipts without the journal binding do not gain this admission check.
+
 An SDK-only check of the published macOS arm64 wheel reproduced the v3 worker
 load failure. The v3 file remained byte-identical, with zero model requests and
 no v4 publication. The same wheel reopened persisted v4 in a new process

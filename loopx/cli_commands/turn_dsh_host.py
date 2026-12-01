@@ -120,6 +120,7 @@ def build_dsh_host_runner(
     environ: Mapping[str, str],
     runtime_root: Path | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
+    before_prompt: Callable[[], None] | None = None,
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
     # The Turn planner and this host launch receive the same already-resolved
@@ -159,6 +160,7 @@ def build_dsh_host_runner(
             prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
                 runtime_root, goal_admission, req, identity, arguments,
             ),
+            before_prompt=before_prompt,
         )
 
     return run

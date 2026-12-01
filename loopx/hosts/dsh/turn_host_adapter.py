@@ -252,6 +252,7 @@ def run_dsh_turn(
     env: Mapping[str, str] | None = None,
     resume_existing: bool = False,
     store_created_session: Callable[[], None] | None = None,
+    before_prompt: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run one bounded DeepSeek Harness session through the Python SDK.
 
@@ -295,8 +296,12 @@ def run_dsh_turn(
                 raise BuiltInHostError(
                     "dsh_session_restore_failed", failure_kind="contract_rejected",
                 ) from exc
+            if before_prompt is not None:
+                before_prompt()
             result = session.run(prompt)
         else:
+            if before_prompt is not None:
+                before_prompt()
             result = harness.run(prompt, session_id=session_id)
     outcome = normalize_runner_outcome(result)
     if resume_existing or store_created_session is not None:
@@ -511,6 +516,7 @@ def _execute_turn_host_request(
     config: DshHostConfig,
     terminal_errors_as_host_failure: bool,
     prepare_session: DshSessionPreparer | None = None,
+    before_prompt: Callable[[], None] | None = None,
     warn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     workspace = config.workspace.expanduser().resolve()
@@ -574,6 +580,8 @@ def _execute_turn_host_request(
                 if session is not None:
                     runner_arguments["resume_existing"] = session.resume_existing
                     runner_arguments["store_created_session"] = session.store_created
+            if before_prompt is not None:
+                runner_arguments["before_prompt"] = before_prompt
         dsh_home.mkdir(parents=True, exist_ok=True)
         outcome = normalize_runner_outcome(runner(**runner_arguments))
     except BuiltInHostError:
@@ -650,6 +658,7 @@ def run_dsh_host(
     *,
     config: DshHostConfig,
     prepare_session: DshSessionPreparer | None = None,
+    before_prompt: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run one bounded dsh attempt as an in-process LoopX host runner.
 
@@ -679,6 +688,7 @@ def run_dsh_host(
         config=config,
         terminal_errors_as_host_failure=True,
         prepare_session=prepare_session,
+        before_prompt=before_prompt,
     )
 
 

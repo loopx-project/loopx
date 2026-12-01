@@ -247,6 +247,7 @@ def ensure_turn_heartbeat_settlement_receipt(
     task_lease_proof: Mapping[str, object] | None = None,
     task_lease_epoch: int | None = None,
     prepared_lease_required: bool = False,
+    host_dispatch_turn_key: str | None = None,
     goal_ref: Mapping[str, object] | None = None,
     before_bind: Callable[[], None] | None = None,
 ) -> dict[str, object]:
@@ -256,6 +257,7 @@ def ensure_turn_heartbeat_settlement_receipt(
     obligation was selected.  Persist that explicit empty selection so an
     obligation opened while the host is running cannot retroactively reject
     the admitted Turn.  Old envelopes without the field stay legacy-unscoped.
+    A Todo-bound Host can bind its exact journal when submission begins.
     """
 
     normalized_semantic_replan_obligation_id = (
@@ -277,6 +279,11 @@ def ensure_turn_heartbeat_settlement_receipt(
 
     if quota_spend_source is not None and quota_spend_source not in TURN_SCOPED_SLOT_SPEND_SOURCES:
         raise ValueError("Turn quota spend source must be heartbeat or visible-goal")
+    if host_dispatch_turn_key is not None:
+        from ..turn_driver.journal_store import TURN_KEY_RE
+
+        if identity.todo_id is None or not TURN_KEY_RE.fullmatch(host_dispatch_turn_key):
+            raise ValueError("Host dispatch requires a Todo-bound Turn and its exact journal key")
     log_path = rollout_event_log_path(runtime_root, identity.goal_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_cross_runtime_file_lock(
@@ -336,8 +343,14 @@ def ensure_turn_heartbeat_settlement_receipt(
                     all(effective_details.get(k) == v for k, v in rebound_lease_fields.items())
                     and (task_lease_epoch is not None or "prepared_lease_epoch" not in effective_details)
                 )
+                previous_dispatch = effective_details.get("host_dispatch_turn_key")
+                if host_dispatch_turn_key is not None and previous_dispatch not in (None, host_dispatch_turn_key):
+                    raise HeartbeatReceiptIdentityConflictError(
+                        "Turn heartbeat receipt belongs to another Host dispatch journal"
+                    )
+                dispatch_unchanged = host_dispatch_turn_key in (None, previous_dispatch)
                 if not semantic_replan_guard_scoped:
-                    if lease_unchanged:
+                    if lease_unchanged and dispatch_unchanged:
                         return effective
                 elif "semantic_replan_obligation_id" in effective_details:
                     raw_existing_guard = effective_details.get(
@@ -368,7 +381,7 @@ def ensure_turn_heartbeat_settlement_receipt(
                         raise HeartbeatReceiptIdentityConflictError(
                             "Turn heartbeat receipt belongs to another capability guard"
                         )
-                    if lease_unchanged:
+                    if lease_unchanged and dispatch_unchanged:
                         return effective
 
         details = {
@@ -383,6 +396,8 @@ def ensure_turn_heartbeat_settlement_receipt(
         }
         if identity.todo_id is not None and (prepared_lease_required or task_lease_proof is not None):
             details["prepared_lease_required"] = True
+        if host_dispatch_turn_key is not None:
+            details["host_dispatch_turn_key"] = host_dispatch_turn_key
         if rebound_lease_fields is not None:
             details.update(rebound_lease_fields)
             if task_lease_epoch is None:

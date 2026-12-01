@@ -496,6 +496,11 @@ File 和 SQLite 上的独立 CLI 进程在同一原生会话收到首轮回复�
 或托管绑定。File 和 SQLite 都按原 Turn 显式重试，保留原捕获与原生 ID，初始化会话并结算一次。
 下一轮沿同一会话处理新约束。两个已结算 Turn 重放的新增模型请求和扣额均为零。
 
+内置 DSH 的新派发在提交输入前，把准确的 Turn journal 关联到既有结算回执。File 和 SQLite 的安装版
+均在原生响应返回后、类型化结果落盘前中断，随后保留原 Turn、阻止新 Turn，新增模型请求和扣额均为零。
+原结果、校验和写回意图均已落盘时，恢复沿原 Turn 结算一次。已记录为类型化停止且没有结算效果的迭代
+可以重新决策。安装演练使用本地固定模型响应。缺少 journal 关联的旧派发回执沿用原准入行为。
+
 macOS arm64 的已发布 wheel 在单独的 SDK 演练中复现 v3 迁移 worker 加载失败。原 v3 文件逐字节保留，
 模型请求为零，没有发布 v4。同一 wheel 可在新进程打开已有 v4，打开过程不发模型请求。
 [上游修复](https://github.com/deepseek-ai/deepseek-harness/commit/bebb3fb7d3c7241aa635e50257ad1dd707e28ed9)

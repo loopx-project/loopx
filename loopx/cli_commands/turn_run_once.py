@@ -771,6 +771,12 @@ def execute_turn_run_once(
 
         host_runner: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
         session_binding_resolver = None
+        builtin_dsh_todo = (
+            args.host == "dsh"
+            and not getattr(args, "dsh_operation_module", None)
+            and not getattr(args, "dsh_runner", None)
+            and settlement_identity.todo_id is not None
+        )
 
         def current_launch_decision(current_registry: Path) -> Mapping[str, Any]:
             # Native and stdio transports recheck the original work at launch.
@@ -783,6 +789,30 @@ def execute_turn_run_once(
                 scheduler_execution_context=payload.get("scheduler_execution_context") or {},
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
+            )
+
+        def bind_heartbeat_settlement_receipt(*, host_dispatch_turn_key: str | None = None) -> None:
+            replan_packet = execution_context["replan_action_packet"]
+            capability_guard = (
+                replan_packet.get("capability_guard")
+                if isinstance(replan_packet, Mapping)
+                else None
+            )
+            ensure_turn_heartbeat_settlement_receipt(
+                runtime_root,
+                settlement_identity,
+                semantic_replan_guard_scoped=replan_guard_scoped,
+                semantic_replan_obligation_id=replan_obligation_id,
+                semantic_replan_capability_guard=capability_guard,
+                quota_spend_source=(
+                    quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
+                    if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None
+                    else None
+                ),
+                goal_ref=goal_ref,
+                task_lease_proof=task_lease_proof,
+                task_lease_epoch=task_lease_epoch,
+                host_dispatch_turn_key=host_dispatch_turn_key,
             )
 
         if args.host == "codex-app-server":
@@ -830,6 +860,10 @@ def execute_turn_run_once(
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
+                    before_prompt=(partial(
+                        bind_heartbeat_settlement_receipt,
+                        host_dispatch_turn_key=transaction["turn_key"],
+                    ) if builtin_dsh_todo else None),
                 )
             if dsh_operation or (not getattr(args, "dsh_runner", None)
                                  and (payload.get("session") or {}).get("action") == "resume"):
@@ -868,29 +902,6 @@ def execute_turn_run_once(
 
             settlement_admission = codex_settlement_admission
 
-        def bind_heartbeat_settlement_receipt() -> None:
-            replan_packet = execution_context["replan_action_packet"]
-            capability_guard = (
-                replan_packet.get("capability_guard")
-                if isinstance(replan_packet, Mapping)
-                else None
-            )
-            ensure_turn_heartbeat_settlement_receipt(
-                runtime_root,
-                settlement_identity,
-                semantic_replan_guard_scoped=replan_guard_scoped,
-                semantic_replan_obligation_id=replan_obligation_id,
-                semantic_replan_capability_guard=capability_guard,
-                quota_spend_source=(
-                    quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                    if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None
-                    else None
-                ),
-                goal_ref=goal_ref,
-                task_lease_proof=task_lease_proof,
-                task_lease_epoch=task_lease_epoch,
-            )
-
         def on_managed_start_admitted() -> None:
             if settlement_identity.request_subject is not None:
                 require_current_request_operation(request_locator, settlement_identity,
@@ -914,6 +925,20 @@ def execute_turn_run_once(
                 getattr(args, "validation_command_json", None),
             ) else None,
         )
+
+        def admit_managed_start(identity: Mapping[str, Any]) -> dict[str, Any]:
+            if builtin_dsh_todo and not getattr(args, "resume_turn_key", None):
+                # The plan can predate another Turn's dispatch. Recheck inside
+                # the executing lane before reserving cadence or binding work.
+                admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(
+                    registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref,
+                    agent_id=args.agent_id,
+                )
+                with admission.with_launch_decision(current_launch_decision).launch_lifetime(
+                    operation="dsh_turn_launch",
+                ):
+                    pass
+            return managed_cadence.admit(identity)
 
         quiet_turn_option: bool | dict[str, Any] = False
         if getattr(args, "quiet_turn", False):
@@ -958,7 +983,7 @@ def execute_turn_run_once(
             post_settlement=(configured_post_settlement(
                 payload, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
             ) if args.execute else None),
-            admit_start=managed_cadence.admit if args.execute else None,
+            admit_start=admit_managed_start if args.execute else None,
             confirm_start=managed_cadence.confirm if args.execute else None,
             goal_admission=goal_admission,
             host_launch_guard=(partial(
