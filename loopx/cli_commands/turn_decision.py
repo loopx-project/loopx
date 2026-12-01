@@ -368,6 +368,7 @@ def current_turn_host_launch_decision(
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]],
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     goal_ref: Mapping[str, object] | None = None,
+    fresh_dispatch: bool = False,
 ) -> dict[str, Any]:
     """Re-read the original Turn's eligibility inside its launch lifetime.
 
@@ -380,6 +381,8 @@ def current_turn_host_launch_decision(
     # A replan observation may accompany a Todo-bound Turn. Only the recorded
     # settlement identity can bind admission to an obligation; passing the
     # observed obligation as well would erase the original Todo selection.
+    # A fresh dispatch has no causal cutoff. An earlier observation for its
+    # ID cannot exclude a host attempt that started while the plan waited.
     current = build_live_quota_should_run_decision(
         collect_turn_status_payload(args, registry_path=registry_path,
                                     runtime_root_arg=str(runtime_root)),
@@ -393,7 +396,7 @@ def current_turn_host_launch_decision(
         progress_review_context_reader=external_progress_review_context,
         receipt_bound_todo_id=identity.todo_id or None,
         receipt_bound_replan_obligation_id=identity.replan_obligation_id,
-        turn_instance_id=identity.turn_instance_id,
+        turn_instance_id=None if fresh_dispatch else identity.turn_instance_id,
         turn_start_hook_dispatch=turn_start_hook_dispatch,
         workspace_path=Path(args.project).expanduser().resolve(), goal_ref=goal_ref,
         interaction_projection_hooks=(periodic_report_pending_intent_interaction_hook(
@@ -421,14 +424,23 @@ def current_turn_host_launch_decision(
     # Reuse the existing side-effect-free Host route projection, including
     # delivery, user-gate and protocol checks. No plan/session is persisted.
     host = getattr(args, "host", "generic-cli")
-    session_scope = (
-        getattr(args, "session_scope", None)
-        if host in {"codex-cli", "codex-app-server"}
-        and not getattr(args, "codex_operation_tools", False)
-        else "todo"
+    from ..control_plane.turn_driver.driver import resolve_turn_session_scope
+
+    session_scope = resolve_turn_session_scope(
+        host=host,
+        requested_session_scope=getattr(args, "session_scope", None),
+        codex_operation_tools=bool(getattr(args, "codex_operation_tools", False)),
+        dsh_operation_module=getattr(args, "dsh_operation_module", None),
+        dsh_runner=getattr(args, "dsh_runner", None),
+        delegated_request=identity.request_subject is not None,
+        decision=(
+            current_contract
+            if identity.replan_obligation_id and not identity.todo_id
+            else None
+        ),
+        expected_turn_instance_id=identity.turn_instance_id,
+        expected_replan_obligation_id=identity.replan_obligation_id,
     )
-    if host in {"codex-cli", "codex-app-server"} and identity.request_subject is not None:
-        session_scope = "agent"
     plan = build_loopx_turn_plan(
         current_contract, host=args.host, execution_mode=args.execution_mode,
         scheduler_owner=args.scheduler_owner, turn_instance_id=identity.turn_instance_id,

@@ -463,6 +463,65 @@ M1 报告在源码 `affb2967c1` 上用 Ark 的 `deepseek-v4-1-flash-260910` 跑�
 中断恢复、一次结算和完整成本。
 [M1 题面与评分器](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179)。
 
+### C1 DSH 跨进程会话续接
+
+SQLite 演练用两个独立的 `loopx turn run-once --host dsh` 进程执行同一个普通 Todo。
+首轮结算后通过权威 Todo 写入修改产物必填值。使用已发布的 SDK 和 runtime `0.1.5rc1`，
+第二轮 `resume` 沿用原生会话 ID，运行时以会话已存在拒绝启动，新增模型请求和扣额均为零。
+`fresh` 对照使用两个独立会话，两轮各结算一次。
+[LoopX 源码](https://github.com/loopx-project/loopx/tree/2d47ab9efad0654dc37dbb4994663bb08637b3df)。
+
+修复前的适配器仅换用 `0.2.2rc2` 仍会失败。演练在发出第二轮 prompt 前调用 SDK 的公开
+`resume_session`，固定响应的本地模型端收到首轮回复和新约束，两轮各结算一次。
+原捕获、日志和产物逐字节保持，重放没有再次启动 Host 或扣额。移走原生会话历史后，
+显式恢复在新增模型请求、替代会话和扣额之前拒绝。旧版演练走 Chat Completions，
+新版走 Messages。
+[已发布 SDK 文档](https://pypi.org/project/deepseek-harness-sdk/0.2.2rc2/)。
+
+用打包的 `0.2.2rc2` runtime 恢复 `0.1.5rc1` 会话时，原生持久化 worker 无法加载，恢复失败。
+原 v3 历史保留，新增模型调用和扣额均为零。同一个 SDK 在 macOS arm64 上以 Node 26.0.0
+运行官方 npm `0.2.2-rc.2` runtime，通过 `--dsh-runtime-bin` 选择该 runtime 后显式恢复旧会话。
+File 和 SQLite 都逐字节保留了原 v3 文件，为同一会话发布 v4，并在第二个请求传入首轮回复和新约束。
+两个原 Turn 各结算一次，重放没有再次启动 Host 或扣额。SQLite 负例移走 v3 后，第二个模型请求、
+v4 发布和第二次扣额均未发生。
+[DSH runtime 发行版本](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.2)。
+
+[内置恢复路径](https://github.com/loopx-project/loopx/pull/9730) 已合入 `main`。使用同版
+`0.2.2rc2` SDK 和打包 runtime 时，沿现有 Host Session 契约核对原 Goal、Agent、Todo 和启动配置。
+File 和 SQLite 上的独立 CLI 进程在同一原生会话收到首轮回复和新约束，普通绑定与 operation-tool
+绑定均可独立选择。已绑定会话在发送输入前的传输故障沿原 Turn 重试。已结算 Turn 重放的新增模型请求和扣额均为零。
+演练使用本地固定模型响应。
+
+在已合入源码上的另一项演练中，原生进程确认首轮会话 ID 后、收到首条输入前被终止。此时还没有写入历史
+或托管绑定。File 和 SQLite 都按原 Turn 显式重试，保留原捕获与原生 ID，初始化会话并结算一次。
+下一轮沿同一会话处理新约束。两个已结算 Turn 重放的新增模型请求和扣额均为零。
+
+内置 DSH 派发新 Todo 或自主重规划时，在执行通道内复核前序工作。提交输入前，把准确的 Turn journal
+关联到既有结算回执。File 和 SQLite 的安装版
+均在原生响应返回后、类型化结果落盘前中断，随后保留原 Turn、阻止新 Turn，新增模型请求和扣额均为零。
+原结果、校验和写回意图均已落盘时，恢复沿原 Turn 结算一次。被阻止的新 Turn 保留前序结算以供补读。
+旧计划在执行通道内被拒绝时，返回原实例供 `--resume-turn-instance-id` 使用，并报告本次没有启动 Host
+或扣额。已记录为类型化停止且没有结算效果的迭代可以重新决策。安装演练使用本地固定模型响应。
+缺少 journal 关联的旧派发回执沿用原准入行为。
+
+macOS arm64 的已发布 wheel 在单独的 SDK 演练中复现 v3 迁移 worker 加载失败。原 v3 文件逐字节保留，
+模型请求为零，没有发布 v4。同一 wheel 可在新进程打开已有 v4，打开过程不发模型请求。
+[上游修复](https://github.com/deepseek-ai/deepseek-harness/commit/bebb3fb7d3c7241aa635e50257ad1dd707e28ed9)
+让内嵌文件系统可解析迁移 worker 的路径，并增加 v3 恢复及打包进程重启回归。已发布的 `0.2.2rc2`
+wheel 早于该修复。LoopX 仍固定 `0.1.5rc1`。
+
+从 `main` 构建的 Core 2.4.1 安装版在 File 和 SQLite 上用 `0.1.5rc1` 执行首轮，留下了原生 v3
+历史，普通会话的启动配置绑定缺失。
+装入 `0.2.2rc2` 后，普通第二轮尝试使用原生 ID，因会话已存在而被拒绝。显式调用 SDK 恢复则遇到
+worker 加载失败。两条路径的 v3 历史和原日志都逐字节保留，新增模型请求和扣额均为零，已结算的
+首轮可按原回执重放，宿主启动次数为零。`0.2.2rc2` 同版对照在两个后端均沿同一原生会话续接，
+两轮各结算一次。演练的本地模型端使用固定响应。
+[受测 LoopX 源码](https://github.com/loopx-project/loopx/tree/250932eee1eafd0c926cd2d498f5a11870c78432)。
+
+默认切换需要同版 SDK 和 runtime 的发行包及安装版 v3 迁移证据。恢复前要沿权威记录核对旧会话的
+Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI 跨进程验证原日志保真和一次结算。
+实际模型配置下的普通准入、恢复、同输入验收成果和完整成本仍待对照。
+
 [公开 Runtime 版本往返](controller-executor-unified-contract-v0.zh-CN.md#runtime-release-roundtrip)
 在 File 和 SQLite 上验证了跨版本 CLI 读回与本地切换。
 

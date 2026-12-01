@@ -80,6 +80,12 @@ def dispatch_quota_turn_start_hooks(
     )
 
     dispatch: dict[str, object] = {}
+    reconciled_ids: list[str] = []
+    should_reconcile = (
+        not preview
+        and not getattr(args, "scheduler_observation", False)
+        and bool(getattr(args, "goal_id", None))
+    )
     with capability_hook_request_scope():
         if not preview and lark_turn_start_hook_dispatcher is not None:
             dispatch = lark_turn_start_hook_dispatcher(
@@ -88,14 +94,7 @@ def dispatch_quota_turn_start_hooks(
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
             )
-        if args.agent_id:
-            from ..capabilities.decision_context.turn_start_hook import (
-                extend_turn_start_dispatch as extend_decision_context,
-            )
-            from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
-            from ..capabilities.semantic_preference.agent_preferences import (
-                extend_turn_start_dispatch as extend_preferences,
-            )
+        if args.agent_id or should_reconcile:
             from ..history import load_registry
             from ..paths import resolve_runtime_root
 
@@ -104,6 +103,27 @@ def dispatch_quota_turn_start_hooks(
                 runtime_root_arg,
                 registry_path=registry_path,
             )
+            if should_reconcile:
+                from ..control_plane.turn_driver.replan_successor_publication import (
+                    reconcile_settled_replan_successors,
+                )
+
+                reconciled_ids = reconcile_settled_replan_successors(
+                    registry_path=registry_path,
+                    runtime_root=root,
+                    runtime_root_arg=runtime_root_arg,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                )
+        if args.agent_id:
+            from ..capabilities.decision_context.turn_start_hook import (
+                extend_turn_start_dispatch as extend_decision_context,
+            )
+            from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
+            from ..capabilities.semantic_preference.agent_preferences import (
+                extend_turn_start_dispatch as extend_preferences,
+            )
+
             if not preview:
                 from ..capabilities.turn_start import (
                     extend_turn_start_dispatch as extend_registered_capabilities,
@@ -168,7 +188,7 @@ def dispatch_quota_turn_start_hooks(
                     goal_id=args.goal_id,
                     agent_id=args.agent_id,
                 )
-    local_private_state_mutated = bool(dispatch.get("uncertain_local_effects")) or any(
+    local_private_state_mutated = bool(reconciled_ids) or bool(dispatch.get("uncertain_local_effects")) or any(
         isinstance(result, Mapping)
         and result.get("local_private_state_mutated") is not False
         for result in (dispatch.get("results") or [])

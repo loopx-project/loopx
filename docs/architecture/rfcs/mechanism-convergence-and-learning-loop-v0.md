@@ -556,6 +556,97 @@ ordinary admission, changed constraints in the same session, interrupted
 recovery, once-only settlement, and complete costs on the declared profile.
 [M1 prompt and evaluator](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179).
 
+### C1 DSH session restoration across processes
+
+A SQLite check ran the same ordinary Todo in two independent `loopx turn
+run-once --host dsh` processes. The canonical Todo update changed the required
+artifact value after the first settlement. With the released SDK and runtime
+`0.1.5rc1`, the second `resume` Turn reused the native session ID and the
+runtime refused it as already existing, before a model request or debit. The
+`fresh` control used separate session IDs and settled both Turns once.
+[LoopX source](https://github.com/loopx-project/loopx/tree/2d47ab9efad0654dc37dbb4994663bb08637b3df).
+
+The pre-fix adapter also failed on `0.2.2rc2`. When the test called the SDK's
+public `resume_session` before sending the second prompt, the fixed local
+provider received both the original response and the revised requirement.
+Both Turns settled once. The original capture, journal and artifact remained
+byte-identical, and replay added no Host call or debit. Removing the native
+session history caused explicit restoration to refuse before another model
+request, replacement session or debit. The older run used Chat Completions and
+the newer run used Messages.
+[Released SDK documentation](https://pypi.org/project/deepseek-harness-sdk/0.2.2rc2/).
+
+Restoring a `0.1.5rc1` session with the bundled `0.2.2rc2` runtime failed when
+the native persistence worker could not load. The original v3 history survived
+without additional model calls or debits. The same SDK explicitly restored
+`0.1.5rc1` sessions when tested with the official npm `0.2.2-rc.2` runtime via
+`--dsh-runtime-bin` and Node 26.0.0 on macOS arm64. Both File and SQLite kept the
+original v3 archive byte-identical, published v4 for the same session, and
+delivered the previous response and revised requirement in the second request.
+Each original Turn settled once, and replay added no Host call or debit.
+Removing the v3 archive in the SQLite negative case blocked the second request,
+v4 publication and the second debit.
+[DSH runtime release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.2).
+
+[The built-in restoration path](https://github.com/loopx-project/loopx/pull/9730)
+is on `main`. With the matching `0.2.2rc2` SDK and bundled runtime, it checks
+the original Goal, Agent, Todo and launch profile through the existing Host
+Session contract. On File and SQLite, separate CLI processes continued the
+same native session with the prior response and the revised requirement. The
+ordinary and operation-tool bindings remained independently selectable. On an
+already bound session, a pre-input transport failure retried on the original
+Turn. Committed replay added zero model requests or quota debits. These runs
+used fixed local model responses.
+
+On the merged source, a separate check terminated the native process after it
+acknowledged an initial session ID and before it received its first prompt.
+No history or managed binding had been written. On File and SQLite, explicit
+retry on the original Turn kept its capture and native ID, initialized the
+session, and settled once. A later Turn resumed that session with the revised
+requirement. Replaying either settled Turn added no model request or quota
+debit.
+
+A new built-in DSH dispatch for a Todo or autonomous replan checks prior work
+inside the execution lane. Before sending input, it binds its journal to the
+existing settlement receipt. On File and SQLite, interrupting the installed
+CLI after the native response and before the typed result preserved the original
+Turn and blocked a new Turn with zero additional model requests or debits. If the
+result, validation and writeback intent were durable, recovery settled the original
+Turn once. The blocked Turn exposes the prior settlement for readback. A stale
+plan refused inside the execution lane returns the original instance for
+`--resume-turn-instance-id` and reports zero Host and quota effects for the
+refused invocation. A typed iteration stop with no settlement effects permits
+a new decision. The installed checks used fixed local model responses. Older
+direct dispatch receipts without the journal binding keep their existing admission.
+
+An SDK-only check of the published macOS arm64 wheel reproduced the v3 worker
+load failure. The v3 file remained byte-identical, with zero model requests and
+no v4 publication. The same wheel reopened persisted v4 in a new process
+without a model request. [The upstream fix](https://github.com/deepseek-ai/deepseek-harness/commit/bebb3fb7d3c7241aa635e50257ad1dd707e28ed9)
+makes the migration worker's path usable by the embedded filesystem and adds a
+v3 restore and packaged restart regression. The published `0.2.2rc2` wheels
+predate that fix. LoopX still pins `0.1.5rc1`.
+
+An installed Core 2.4.1 wheel built from `main` ran the first Turn with
+`0.1.5rc1` on File and SQLite. It left native v3 history and no ordinary
+profile binding. After installing `0.2.2rc2`, the
+ordinary second Turn tried the existing native ID and was refused as a
+duplicate. Explicit SDK restoration reached the separate worker load
+failure. Both paths kept the v3 history and original journal byte-identical,
+issued zero additional model requests and debits, and allowed replay of the
+settled first Turn without launching the Host. The same-version `0.2.2rc2`
+control continued one native session and settled both Turns once on each
+backend. These checks used fixed model responses on a local endpoint.
+[Tested LoopX source](https://github.com/loopx-project/loopx/tree/250932eee1eafd0c926cd2d498f5a11870c78432).
+
+Default adoption needs a released matching SDK and runtime pair, proof that
+the installed runtime migrates v3, and an authority-checked way to bind a
+legacy session to its Goal, Agent, Todo and launch profile before resuming
+it. Verify preservation of the original journal and once-only settlement
+through the installed CLI across processes.
+Ordinary DeepSeek admission, recovery, matched accepted outcomes and complete
+costs remain open on the real model profile.
+
 The [published Runtime round trip](controller-executor-unified-contract-v0.md#runtime-release-roundtrip)
 qualifies cross-version CLI readback and local activation on File and SQLite.
 
