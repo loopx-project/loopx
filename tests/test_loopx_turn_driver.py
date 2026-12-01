@@ -1890,17 +1890,10 @@ def _write_live_fixture(
     return project, runtime, registry
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeypatch, provider):
-    from loopx.rollout_event_log import rollout_event_log_path
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    _, source_runtime, source_registry = _write_live_fixture(tmp_path, provider=provider)
+def _link_fixture_goal_source(tmp_path: Path, source_registry: Path) -> tuple[Path, Path]:
     shared_runtime = tmp_path / "shared"
     shared_runtime.mkdir()
     shared_registry = shared_runtime / "registry.global.json"
-    goal_id = "loopx-turn-fixture"
     source = json.loads(source_registry.read_text())
     linked = {
         **source,
@@ -1909,6 +1902,58 @@ def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeyp
         "goals": [{**source["goals"][0], "source_registry": str(source_registry)}],
     }
     shared_registry.write_text(json.dumps(linked))
+    return shared_runtime, shared_registry
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_linked_turn_plan_observes_stop_from_source(tmp_path, monkeypatch, provider):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, _, source_registry = _write_live_fixture(tmp_path, provider=provider)
+    shared_runtime, shared_registry = _link_fixture_goal_source(tmp_path, source_registry)
+    goal_id = "loopx-turn-fixture"
+    stopped_code, stopped = run_json_cli_result(
+        "goal-lifecycle", "--goal-id", goal_id, "--operation", "stop",
+        "--actor-kind", "owner", "--reason", "Fixture owner stopped the source Goal.",
+        "--execute", registry_path=source_registry,
+    )
+    assert stopped_code == 0 and stopped["ok"], stopped
+    plan = ("turn", "plan", "--host", "codex-cli", "--goal-id", goal_id,
+            "--agent-id", "codex-fixture", "--turn-instance-id", "linked-source-stop",
+            "--include-transaction-detail")
+    source_code, source = run_json_cli_result(*plan, registry_path=source_registry)
+    linked_code, linked = run_json_cli_result(*plan, registry_path=shared_registry)
+    assert source_code == linked_code == 0
+    assert source["route"]["effective_action"] == linked["route"]["effective_action"] == "quota_skip"
+    assert source["route"]["would_invoke_host"] is linked["route"]["would_invoke_host"] is False
+    assert source["effects"]["state_written"] is linked["effects"]["state_written"] is False
+
+    override_code, overridden = run_json_cli_result(
+        *plan, registry_path=shared_registry, runtime_root=shared_runtime,
+    )
+    assert override_code == 1 and "Canonical authority is required" in overridden["error"]
+    projection = json.loads(shared_registry.read_text())
+    projection["goals"][0]["source_registry"] = str(tmp_path / "missing-registry.json")
+    shared_registry.write_text(json.dumps(projection))
+    unavailable_code, unavailable = run_json_cli_result(*plan, registry_path=shared_registry)
+    assert unavailable_code == 1 and "source_registry is unavailable" in unavailable["error"]
+    assert unavailable["effects"]["state_written"] is False
+    override_missing_code, overridden_with_missing_source = run_json_cli_result(
+        *plan, registry_path=shared_registry, runtime_root=shared_runtime,
+    )
+    assert override_missing_code == override_code
+    assert overridden_with_missing_source["error"] == overridden["error"]
+    assert not (shared_runtime / "goals" / goal_id).exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeypatch, provider):
+    from loopx.rollout_event_log import rollout_event_log_path
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    _, source_runtime, source_registry = _write_live_fixture(tmp_path, provider=provider)
+    shared_runtime, shared_registry = _link_fixture_goal_source(tmp_path, source_registry)
+    goal_id = "loopx-turn-fixture"
     binding = ("--goal-id", goal_id, "--agent-id", "codex-fixture",
                "--turn-instance-id", "linked-source-admission")
     guard = ("quota", "should-run", *binding, "--codex-app", "--context-delivery", "off")
@@ -1933,6 +1978,7 @@ def test_linked_quota_guard_and_receipt_share_source_authority(tmp_path, monkeyp
 
     source_index = rollout_event_log_path(source_runtime, goal_id)
     original_index = source_index.read_bytes() if source_index.exists() else None
+    linked = json.loads(shared_registry.read_text())
     linked["goals"][0]["source_registry"] = str(tmp_path / "missing-registry.json")
     shared_registry.write_text(json.dumps(linked))
     missing_code, missing = run_json_cli_result(*guard, registry_path=shared_registry)

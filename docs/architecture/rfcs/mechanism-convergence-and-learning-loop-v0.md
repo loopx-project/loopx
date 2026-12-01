@@ -174,6 +174,8 @@ Reshape internal APIs for this target and migrate real callers together rather t
 
 **Route A and C1 context readback.** [Route A](monorepo-distribution-split-v0.md#product-and-benchmark-execution) ships Explore orchestration, branch planning and replay in the matching Research wheel. The small kernel owns the existing `explore turn-context` read, including the bounded evidence projection, source Goal and Agent checks, and revision-bound paging. Both new [C1](controller-executor-unified-contract-v0.md#9-validation-and-acceptance) Turns and saved Turn commands use this reader across installation, removal and reinstallation. Without a ready Research wheel, the reader returns existing scoped evidence and its read commands. Optional planning, full summaries and direct Explore recording remain gated on the matching wheel. Page continuations still check the result revision and restart at the first page when the projection changes. The original capture, admission, authorized settlement and evidence ledger retain their existing owners.
 
+**C9 lease lifecycle requests.** The [Python lifecycle adapter](../../../loopx/control_plane/work_items/task_lease_acquire_adapter.py) sends renew, transfer and release. A promoted Goal continues to select its canonical provider even during provider loss. The [TypeScript lifecycle owner](../../../loopx/control_plane/work_items/task_lease_lifecycle.ts) still replays the original source-backed receipt, releases the exact retained lease and closes a verified historical fence. Those operations preserve the original operation identity and lease generation.
+
 **Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
 
 ### 5.6 Complete example: budget changes should change the method
@@ -227,7 +229,7 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Scenario | Required composition evidence |
 | --- | --- |
 | Same work across entries | Ordinary, wait, replan, Stop, interruption/replay retain obligations, original identity, once-only settlement and no duplicate Host work. Common rules change in one place after migration; native/plain controls remain. |
-| Globally linked Goal | With a separate shared and source runtime, resolve the Goal's source before ordinary quota admission. Pending recovery, execution preparation and exact receipt readback use that source. Honor an explicit runtime override and reject a missing linked source before any guarded work. |
+| Globally linked Goal | With separate shared and source runtimes, resolve the Goal's source before quota admission or a Turn command. Stop checks, execution preparation, pending recovery and original receipt and journal reads use that source. Honor an explicit runtime override and reject a missing linked source before any guarded work. |
 | Changed budget or evidence | Reconsider choice/confirmation for the same state with a different remaining budget. Refuted key expectations affect real work; supporting evidence may justify continuation. |
 | Multiple signals and optional capabilities | Preserve original trigger/discharge rules; full review absorbs local evidence without another mandatory Controller, global user gate or per-tool reflection. |
 | Stale, conflicting, late and unknown evidence | Reject wrong scopes/revisions. Forecasts precede results and revisions retain history; late evidence belongs to the original experiment, pending is not zero, and future facts are not backfilled. |
@@ -274,14 +276,110 @@ execution and validation took about 510 and 651 seconds respectively, with about
 26 seconds of shared setup. Planning also used more uncached input and output
 tokens. Billing and shared human effort remain unmeasured.
 
+The original Host events show about 143 more native seconds for the planning
+arm across the six pairs. About 51 seconds accumulated before the first
+visible check, 22 from that check to the first visible pass, and 70 after it.
+All 12 runs wrote forecasts before that check. Five method descriptions exceeded the collector's
+290-character limit, which the shared task had omitted. The frozen forecast
+analysis retains those five exclusions.
+
 With the same frozen policy, the two held-out pairs scored 26/26 and 46/48 in
 both arms. All four Turns committed through their visible task validator. The
-second task failed the separate held-out acceptance in both arms. This readback
-uses the repeat after machine sleep interrupted the first run. Three of its
+second task failed the separate held-out acceptance in both arms. The evaluator
+supplies `successor-ready` evidence. Both original artifacts looked for
+`successor_ready` and returned wait on the same two successor transitions. The
+visible example exercised only resuming the original Turn. With the event name
+corrected, the planning artifact passed all 48 checks. The current-method
+artifact also required a `successor` field on the evidence row. The task
+supplies that identity in the request. With both corrections, the current-method
+artifact passed all 48 in a separate diagnostic replay. The registered analysis
+uses the original 46/48 scores. This readback uses the repeat after machine
+sleep interrupted the first run. Three of its
 four prior forecasts were usable. One forecast gave 90% probability to an
 all-pass result that did not occur. The two completed outcomes with recorded
 duration forecasts took 159–234 seconds less than predicted. These observations
 leave calibration stability, transfer improvement and policy benefit open.
+[Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
+
+For the next local comparison, keep the current method as the control. Declare
+the forecast limits and exact input vocabulary in the shared task. Freeze a
+visible check that can distinguish feasible actions and retain separate
+held-out checks. Reserve terminal validation first. Compare methods when fresh
+evidence could change which route fits the remaining budget or can reach
+acceptance. Where the task reaches replan, capture the prediction, decisive
+evidence and cost bound through the existing Stride `next_probe`.
+
+A separately frozen local feasibility pair used one native Codex Turn per arm
+with a 180-second limit. The current method ran first in the fixed order.
+Both arms passed all 26 independent checks and settled the original Turn.
+Execution and independent validation took 86.927 and 92.409 seconds, with
+6.341 seconds of shared setup. The selective method used 13,366 fewer uncached
+input tokens, 14,720 more cached input tokens, and 378 more output tokens.
+This fixed-order pair documents local feasibility. Complete cost and cross-task
+benefit remain open.
+
+**Selective planning on new tasks (2026-11-30).** The same selective
+instruction was frozen before four new paired tasks. Two tasks had a valid
+starter. The other two exposed a pagination defect and a missing confirmation
+reserve. Both arms used isolated SQLite, Codex CLI 0.172.0, GPT-5.6-Sol at
+medium effort and one Host Turn per task with a 180-second limit. Arm order was balanced
+within each task type. Both arms passed all 134 independent checks, settled all
+four original Turns, kept both validated starters and repaired both defects.
+[LoopX source revision](https://github.com/loopx-project/loopx/tree/f2bd35df8ec4cd09119260bb8849db3d4c685f48)
+
+Preparation, execution and independent validation took 281.981 seconds for the
+current method and 313.480 seconds for selective planning. Selective planning
+ran six explicit visible checks versus nine and used 27,056 more uncached
+input tokens, 87,168 more cached input tokens and 1,852 more output tokens.
+All eight forecasts preceded the first visible check. Mean absolute duration
+error was 97.9 and 68.6 seconds, respectively. Each arm had four accepted
+outcomes, so the sample gives no calibration evidence for failures.
+Both arms ran without external human intervention. Account billing and
+experiment design effort remain unmeasured. These tasks provide no evidence
+of an outcome or measured cost advantage from selective planning.
+[Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
+
+**Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
+the same synthetic task and accepted incumbent on isolated SQLite. Each Host
+had a 180-second cap. The fixture varied only the remaining evaluator credits.
+With three credits, the Host kept the incumbent unchanged and used zero credits.
+With seven, the probe found four tail violations against a screening prediction
+of zero. The Host repaired the candidate after reading that result. Confirmation
+checked the exact repaired artifact, preserving tail values and improving the
+ordinary rows. The probe and confirmation used six credits.
+
+Both Turns passed all 12 independent checks in the original task postcondition
+and settled once. Replaying either Turn performed no new Host work, writeback,
+or spend. This fixed-order case qualifies the local behavior under changed
+constraints. Policy benefit requires matched budgets and complete costs.
+[LoopX source revision](https://github.com/loopx-project/loopx/tree/1af849a8a45aebe62fa447ae6f73accf21a4ed6c)
+[Trace the forecast, counterevidence, artifact and settlement for each original Turn](https://github.com/loopx-project/loopx/pull/9683#issuecomment-7294469329).
+
+**Handoff to independent validation under a Host limit (2026-12-01).** Two
+frozen local tasks compared current guidance and guidance to hand off earlier
+to the same mandatory postcondition. Each arm used isolated SQLite and native Codex CLI
+0.172.0 with GPT-5.6-Sol at medium effort. Each task used one Host attempt per arm.
+The arm order in the table is the execution order for that task.
+
+| Task and Host limit | Assigned guidance | Prior probability of original Turn acceptance | Original postcondition | Quota debits |
+| --- | --- | --- | --- | --- |
+| Receipt recovery, 75 s | Current | 90% | Host stop unconfirmed, check unrun | 0 |
+| Receipt recovery, 75 s | Earlier handoff | 88% | 80/80, committed | 1 |
+| Research page readback, 120 s | Earlier handoff | 92% | 51/51, committed | 1 |
+| Research page readback, 120 s | Current | 97% | 51/51, committed | 1 |
+
+The first run wrote no durable work or debit. Its exact saved artifact passed
+80/80 in a separate diagnostic rerun after termination. The original
+postcondition remained unrun. All three committed Turns replayed without new
+Host work, writeback or debit. On the page task, the structured final result
+appeared at 55.320 seconds with earlier-handoff guidance and 48.669 with current
+guidance, measured from native start. Preparation through validation took 68.365
+and 62.202 seconds, respectively.
+Final model usage was unavailable for the failed run. Account billing and study
+design effort remain unmeasured. The observed difference in original acceptance
+covers one tight-budget pair. Matched policy benefit and forecast calibration
+remain open. [Read back observed handoff, original validation and replay for each Turn](https://github.com/loopx-project/loopx/pull/9688#issuecomment-7296065904).
+[LoopX source revision](https://github.com/loopx-project/loopx/tree/21c6ddf4782617b2eec4f733010bf8c79ed7e3d2)
 
 ## 10. Success criteria
 
@@ -370,6 +468,9 @@ their existing adapters. An observed Host success is transport confirmation,
 not Turn completion, an ACK or permission to spend. Automatic eligibility stays
 narrower than explicit repaired retry; the invocation-only query marker adds no
 setting or activation, and omission/false retains the existing explicit query.
+The guarded wake validates the existing Host attempt echo through the same typed
+owner. Session adoption and retry eligibility require the matching attempt ID.
+A receipt with an absent or mismatched ID leaves the original attempt pending.
 The [original worker](../../../tests/test_external_scheduler_worker.py),
 [boundary checks](../../../tests/control_plane/test_host_failure_policy_transport.py)
 and [File/SQLite managed CLI](../../../tests/test_loopx_turn_managed_step.py)

@@ -86,13 +86,13 @@ def test_native_observation_keeps_scope_truth_encoding_and_private_receipt_field
     from tests.test_external_scheduler_worker import worker
     from loopx.control_plane import effect_runtime
 
-    receipt = {"ok": False, "timed_out": False, "error_kind": None,
+    attempt = {"attempt": 2, "session_id": "session-a", "scope": "original", "attempt_id": "original-attempt"}
+    receipt = {"ok": False, "timed_out": False, "error_kind": None, "host_attempt_id": attempt["attempt_id"],
         "session": {"binding_scope": "agent", "session_id": "session-a"},
         "host_failure": {"schema_version": "loopx_turn_host_failure_v0", "kind": "provider_capacity",
             "attempt": 1, "retryable": True, "retry": {"strategy": "same_configuration",
                 "max_attempts": 3, "backoff_seconds": 30}},
         "private_diagnostic": "private-provider-sentinel", **change}
-    attempt = {"attempt": 2, "session_id": "session-a", "scope": "original", "attempt_id": "original-attempt"}
     before = deepcopy((receipt, attempt))
     observed = []
     invoke = effect_runtime.effect_runtime_result
@@ -116,6 +116,7 @@ def test_native_observation_keeps_scope_truth_encoding_and_private_receipt_field
 def test_confirmed_native_success_does_not_require_later_failure_facts():
     from tests.test_external_scheduler_worker import worker
 
-    receipt = {"ok": True, "session": {"binding_scope": "agent", "session_id": "session-a"}}
-    attempt = {"attempt": False, "session_id": "session-a"}
+    attempt = {"attempt": False, "session_id": "session-a", "attempt_id": "original-attempt"}
+    receipt = {"ok": True, "host_attempt_id": attempt["attempt_id"],
+        "session": {"binding_scope": "agent", "session_id": "session-a"}}
     assert worker._host_result(worker.CappedProcessResult(0, json.dumps(receipt).encode(), None), attempt, 0) is None

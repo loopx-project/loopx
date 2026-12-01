@@ -373,6 +373,7 @@ def test_native_heartbeat_retry_uses_real_session_owner(tmp_path, monkeypatch, c
 
     env = _sqlite_heartbeat_env(tmp_path, monkeypatch)
     env["LOOPX_ITERATION_CONTEXT"] = context
+    env["LOOPX_HOST_ATTEMPT_ID"] = "a" * 32
     # This fake executable models session retries, not native hook discovery.
     env["LOOPX_CONTEXT_DELIVERY"] = "off"
     monkeypatch.setattr(worker, "heartbeat_body", lambda *a, **kw: "synthetic work")
@@ -389,9 +390,12 @@ sys.stdin.read()
 sys.exit(0 if resuming else 1)
 """)
     first = run_once(env)
+    assert first["host_attempt_id"] == env["LOOPX_HOST_ATTEMPT_ID"]
     assert first["host_failure"]["kind"] == "provider_capacity"
     assert first["session"]["session_id"] == "original-native"
-    second = run_once({**env, "LOOPX_HOST_RETRY_SESSION_ID": "original-native"})
+    retry_env = {**env, "LOOPX_HOST_RETRY_SESSION_ID": "original-native", "LOOPX_HOST_ATTEMPT_ID": "b" * 32}
+    second = run_once(retry_env)
+    assert second["host_attempt_id"] == retry_env["LOOPX_HOST_ATTEMPT_ID"]
     assert second["ok"] and second["session"]["action"] == "resume"
     calls = [json.loads(line) for line in arguments.read_text().splitlines()]
     assert "resume" not in calls[0]
