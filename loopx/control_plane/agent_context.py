@@ -4,10 +4,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .effect_runtime import effect_runtime_result
+from .effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..orchestration import compact_orchestration_policy
 
 
+@effect_runtime_request_scope()
 def project_agent_context(
     *,
     phase: str,
@@ -30,6 +31,7 @@ def project_agent_context(
     )
 
 
+@effect_runtime_request_scope()
 def project_goal_agent_context(
     *,
     phase: str,
@@ -94,6 +96,7 @@ def _signed_delegation_observation(context: Mapping[str, Any]) -> Mapping[str, A
     return None
 
 
+@effect_runtime_request_scope()
 def envelope_agent_context(
     envelope: Mapping[str, Any],
     *,
@@ -117,5 +120,6 @@ def envelope_agent_context(
     )
 
 
+@effect_runtime_request_scope()
 def agent_context_descriptor():
     return effect_runtime_result("capability_hook.agent_context.describe", {})

@@ -11,7 +11,11 @@ from ..coordination.coordination_state_contract_generated import (
     DELIVERY_WORKSPACE_SNAPSHOT_RESULT_SCHEMA as DELIVERY_WORKSPACE_RESULT_SCHEMA,
     DELIVERY_WORKSPACE_SNAPSHOT_SNAPSHOT_SCHEMA as DELIVERY_WORKSPACE_SCHEMA_VERSION,
 )
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 
 LEGACY_DELIVERY_WORKSPACE_SCHEMA_VERSION = (
     DELIVERY_WORKSPACE_SNAPSHOT_LEGACY_SNAPSHOT_SCHEMA
@@ -22,6 +26,7 @@ DELIVERY_WORKSPACE_KINDS = frozenset(
 )
 
 
+@effect_runtime_request_scope()
 def _runtime_result(operation: str, **params: Any) -> Mapping[str, Any]:
     try:
         result = effect_runtime_result(

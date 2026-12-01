@@ -9,6 +9,10 @@ import pytest
 
 from test_goal_amendment_authority import source_goal as source_goal
 from test_goal_amendment_authority import _call as goal_call, _root as goal_root, _basis as goal_basis
+from pathlib import Path
+
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.collaboration import request_amendment
 from loopx.control_plane.collaboration.peers import request as peer_request
 from loopx.control_plane.collaboration.request_control_source import execute_request_control
 from loopx.control_plane.collaboration.request_amendment import recover_request_amendment, control_request
@@ -664,3 +668,55 @@ def test_turn_agenda_follows_current_request_revision_and_cancellation(source_go
     _control(f, rid, "cancel", {"operation_id": "agenda-cancel", **_basis(revised), "reason": "Stop current request"})
     assert agenda("agent-a")["items"] == []
     assert agenda("agent-b")["items"] == []
+
+
+def test_recover_request_amendment_shares_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    seen: list[object | None] = []
+
+    def stub_rpc(method: str, _params: dict[str, object]) -> object:
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if method == "goal.amendment.request_receipt":
+            return {"terminal": None}
+        return {"ok": True, "view": {}}
+
+    monkeypatch.setattr(request_amendment, "_root", lambda *_args, **_kwargs: tmp_path)
+    monkeypatch.setattr(
+        request_amendment,
+        "request_amendment_snapshot",
+        lambda **_kwargs: {
+            "_entry": {"request_id": "req-1"},
+            "_legacy_assessment": {},
+            "_legacy_assessment_unavailable": True,
+            "_legacy_read": {},
+            "_legacy_read_unavailable": True,
+            "view": {
+                "active_reservation": {
+                    "digest": "sha256:abc",
+                    "binding": {"operation_id": "op-1", "request_id": "req-1"},
+                },
+                "recovery_operation": "noop",
+            },
+        },
+    )
+    monkeypatch.setattr(request_amendment, "_goal", lambda *_args, **_kwargs: {"ok": True})
+    monkeypatch.setattr(request_amendment, "effect_runtime_result", stub_rpc)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    out = request_amendment.recover_request_amendment(
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path,
+        goal_ref={"goal_id": "goal-1", "goal_instance_id": "inst-1"},
+        receiver_agent_id="agent-a",
+        request_id="req-1",
+        actor_agent_id="agent-a",
+        execute=False,
+    )
+
+    assert out["ok"] is True
+    assert len(seen) == 2
+    assert all(token is not None for token in seen)
+    assert len({id(token) for token in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

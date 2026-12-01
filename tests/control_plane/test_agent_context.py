@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from loopx.control_plane import agent_context, effect_runtime
 from loopx.control_plane.agent_context import (
     envelope_agent_context,
     project_agent_context,
@@ -493,3 +494,22 @@ def test_native_cli_projects_typed_capacity_exhaustion_without_raw_error(tmp_pat
     assert disabled.returncode == 1
     assert "enabled multi_subagent" in json.loads(disabled.stdout)["error"]
     assert registry.read_bytes() == disabled_before
+
+
+def test_agent_context_entrypoints_enter_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[object | None] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"ok": True}
+
+    monkeypatch.setattr(agent_context, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    assert project_agent_context(phase="before_plan", scope={"goal_id": "goal-1"}, orchestration={}) == {"ok": True}
+    assert agent_context.agent_context_descriptor() == {"ok": True}
+    assert len(seen) == 2
+    assert all(token is not None for token in seen)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
