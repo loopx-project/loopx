@@ -34,6 +34,7 @@ from ..capabilities.progress_review.context import external_progress_review_cont
 from ..control_plane.quota.live_decision import build_live_quota_should_run_decision
 from ..control_plane.capability_hooks import TurnStartContextProjector
 from ..control_plane.quota.effective_action import EffectiveAction
+from ..control_plane.quota.error_codes import TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE
 from ..control_plane.quota.turn_envelope import (
     compose_turn_decision,
 )
@@ -50,6 +51,7 @@ from ..control_plane.scheduler.execution_context import (
 from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
 from ..control_plane.effect_runtime import effect_runtime_result
 from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
+from ..turn_identity import normalize_turn_instance_id
 from .lark_inbox import build_lark_operator_inbox_urgency_projector
 from .quota_action_selection import read_quota_action_selection, require_matching_receipt_todo
 from .turn_selection import turn_controller_advisory_primary
@@ -139,6 +141,7 @@ def _build_turn_decision(
     status_payload: dict[str, Any],
     scheduler_execution_context: Mapping[str, Any] | SchedulerExecutionContextResolution,
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]],
+    turn_instance_id: str | None,
     turn_start_hook_dispatch: Mapping[str, Any] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
     goal_ref: Mapping[str, object] | None = None,
@@ -164,7 +167,6 @@ def _build_turn_decision(
         Path(project).expanduser().resolve()
         if getattr(args, "turn_command", None) == "run-once" and project is not None else None
     )
-    turn_instance_id = getattr(args, "turn_instance_id", None)
     # Once a receipt owns this Turn, project the original settlement lane.
     # An unbound fresh request has no receipt clock for recovery decisions.
     bound_turn = turn_instance_id if receipt_bound_todo_id or receipt_bound_replan_obligation_id else None
@@ -323,6 +325,7 @@ def build_fresh_turn_decision_owner(
     extension state instead of this registry's own.
     """
 
+    turn_instance_id = normalize_turn_instance_id(getattr(args, "turn_instance_id", None))
     status_payload = collect_turn_status_payload(
         args,
         registry_path=registry_path,
@@ -338,11 +341,14 @@ def build_fresh_turn_decision_owner(
     )
     selection = read_quota_action_selection(
         runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
-        turn_instance_id=getattr(args, "turn_instance_id", None), goal_ref=goal_ref,
+        turn_instance_id=turn_instance_id, goal_ref=goal_ref,
         requested_todo_id=getattr(args, "todo_id", None),
     )
     if selection.receipt_bound_todo_id is not None:
-        require_matching_receipt_todo(selection.requested_todo_id, selection.receipt_bound_todo_id)
+        require_matching_receipt_todo(
+            selection.requested_todo_id, selection.receipt_bound_todo_id,
+            conflict_message=TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE,
+        )
     return FreshTurnDecisionOwner(
         status_payload=status_payload,
         scheduler_execution_context=scheduler_execution_context,
@@ -354,6 +360,7 @@ def build_fresh_turn_decision_owner(
             status_payload=status_payload,
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+            turn_instance_id=turn_instance_id,
             turn_start_hook_dispatch=turn_start_hook_dispatch,
             turn_context_projector=turn_context_projector,
             goal_ref=goal_ref, request_subject=request_subject,
@@ -497,7 +504,6 @@ def current_heartbeat_host_launch_decision(
     """
     from ..control_plane.quota.heartbeat_receipt import heartbeat_receipt_view
     from ..control_plane.scheduler.execution_context import scheduler_execution_context_for_runtime_profile
-    from ..turn_identity import normalize_turn_instance_id
 
     original_turn = normalize_turn_instance_id(turn_instance_id)
     if original_turn is None:

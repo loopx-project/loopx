@@ -187,10 +187,11 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
         recovery["scope"] == "current_turn"
         and recovery["repair"] == "blocked_writeback"
     )
-    for selection_args in ((), ("--todo-id", TODO_ID)):
+    padded_turn_args = (*turn_args[:-1], f" {turn_id} ", "--todo-id", TODO_ID)
+    for original_turn_args in (turn_args, padded_turn_args):
         rc, plan = cli(
             "turn", "plan", "--host", "generic-cli", "--execution-mode",
-            "isolated-headless", *turn_args, *selection_args,
+            "isolated-headless", *original_turn_args,
         )
         assert rc == 0, plan
         route = plan["route"]
@@ -202,6 +203,7 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
         "--todo-id", ALTERNATIVE_TODO_ID,
     )
     assert rc == 1 and conflict["error_code"] == "heartbeat_receipt_identity_conflict", conflict
+    assert conflict["error"] == "Turn heartbeat receipt belongs to another settlement identity"
     assert not any(conflict["effects"].values())
     marker = project / "unexpected-host-start"
     rc, execution = cli(

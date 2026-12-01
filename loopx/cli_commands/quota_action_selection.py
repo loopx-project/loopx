@@ -173,12 +173,14 @@ def read_quota_action_selection(
 
 def require_matching_receipt_todo(
     requested_todo_id: str | None, receipt_bound_todo_id: str,
+    *,
+    conflict_message: str = (
+        "heartbeat receipt settlement identity conflicts with the "
+        "current selected Todo: explicitly requested Todo differs"
+    ),
 ) -> None:
     if requested_todo_id and requested_todo_id != receipt_bound_todo_id:
-        raise HeartbeatReceiptIdentityConflictError(
-            "heartbeat receipt settlement identity conflicts with the "
-            "current selected Todo: explicitly requested Todo differs"
-        )
+        raise HeartbeatReceiptIdentityConflictError(conflict_message)
 
 
 def _requested_quota_action_selection_preflight(

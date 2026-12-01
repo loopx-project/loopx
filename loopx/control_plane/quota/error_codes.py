@@ -32,6 +32,11 @@ class QuotaCommandValidationError(ValueError):
     """Public-safe diagnostic for an invalid ``loopx quota`` invocation."""
 
 
+TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE = (
+    "Turn heartbeat receipt belongs to another settlement identity"
+)
+
+
 class HeartbeatReceiptIdentityConflictError(ValueError):
     """Public-safe diagnostic for a same-turn settlement identity conflict."""
 
