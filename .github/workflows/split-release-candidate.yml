@@ -73,17 +73,22 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check twine==6.2.0
           python -m twine check dist/split-release-candidate/packages/*
+      - name: Stage dependency wheels for the isolated installation
+        shell: bash
+        run: |
+          package_dir="$PWD/dist/split-release-candidate/packages"
+          python -m pip download --disable-pip-version-check --only-binary=:all: \
+            --dest "$RUNNER_TEMP/split-release-wheelhouse" "$package_dir"/*.whl
       - name: Qualify an isolated installation of the verified wheels
         shell: bash
         env:
           LOOPX_USAGE_PING: "0"
-          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           package_dir="$PWD/dist/split-release-candidate/packages"
           install_dir="$RUNNER_TEMP/split-release-install"
           python -m venv "$install_dir"
           "$install_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
-            --find-links "$package_dir" "loopx==${RELEASE_TAG#v}"
+            --find-links "$RUNNER_TEMP/split-release-wheelhouse" "$package_dir"/*.whl
           "$install_dir/bin/python" -m pip check
           cd "$RUNNER_TEMP"
           "$install_dir/bin/loopx" --format json doctor --installation-only --deep
