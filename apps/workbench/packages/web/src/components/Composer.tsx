@@ -235,6 +235,18 @@ interface Props {
   disabled?: boolean;
   /** Disables submission without blocking typing (e.g. while draft model preferences are loading). */
   sendDisabled?: boolean;
+  /** Allows sending with an empty text box (e.g. handoff continuation without an extra note). */
+  allowEmptySend?: boolean;
+  /** Custom accessible label and tooltip for the send button. */
+  sendLabel?: (hasContent: boolean) => string;
+  /** Clicking '+' opens the attachment picker directly instead of the command palette. */
+  directAttach?: boolean;
+  /** Focus the textarea on mount on pointer devices so typing or Cmd+V paste works right away. */
+  autoFocus?: boolean;
+  /** Called on Escape when no popup or menu inside the composer consumed it. */
+  onEscape?: () => void;
+  /** Extra class name on the outer `.composer` wrapper. */
+  className?: string;
   placeholder: string;
   mentionOptions?: AgentMention[];
   collaboration?: (select: (mention: AgentMention) => void, selected: AgentMention[], anchorRef: RefObject<HTMLButtonElement>, openSignal: number) => ReactNode;
@@ -342,6 +354,12 @@ export function Composer({
   running,
   disabled,
   sendDisabled,
+  allowEmptySend = false,
+  sendLabel,
+  directAttach = false,
+  autoFocus = false,
+  onEscape,
+  className,
   placeholder,
   onSend,
   onStop,
@@ -1010,7 +1028,11 @@ export function Composer({
   const immediate = !!goalControl && !!goal?.controls.includes(goalControl) && !images.length && !videos.length && !notes.length && !references.length && !mentions.length;
   const queueFull = running && !immediate && queued.length >= MAX_QUEUED;
   const resolvingReference = referencePaste.pending > 0 || pickingReference || attachedReferences(references, notes).some(value => value.pending);
-  const canSend = hasContent && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  const canSend = (hasContent || allowEmptySend) && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  useEffect(() => {
+    if (autoFocus && !isTouch) ref.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoFocus, draftKey]);
   const sendPress = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
   const suppressSendClick = useRef(false);
   const sendClickReset = useRef<number | null>(null);
@@ -1258,6 +1280,11 @@ export function Composer({
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chooseMention(mentionRows[mentionActive] ?? mentionRows[0]); return; }
     }
     if (menuKeyDown(e)) return;
+    if (e.key === 'Escape' && onEscape && !isImeComposing(e)) {
+      e.preventDefault();
+      onEscape();
+      return;
+    }
     // Desktop: Enter sends, Shift+Enter inserts a newline. Touch keyboards get the send button instead.
     const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
     if (fine && e.key === 'Enter' && !e.shiftKey && !isImeComposing(e)) {
@@ -1291,7 +1318,7 @@ export function Composer({
   };
 
   return (
-    <div className={`composer${voiceControls ? ' voice-composer' : ''}`}>
+    <div className={`composer${voiceControls ? ' voice-composer' : ''}${className ? ` ${className}` : ''}`}>
       <div className="composer-anchor">
         {menuOpen && (
           <div className={`command-menu${addOpen && catalog !== 'all' ? ' catalog-menu' : ''}`} ref={paletteRef}>
@@ -1406,6 +1433,13 @@ export function Composer({
             if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
           }}
           onDrop={onDrop}
+          onPaste={(e) => {
+            if (e.defaultPrevented) return;
+            const files = [...e.clipboardData.files];
+            if (!files.length) return;
+            e.preventDefault();
+            void addFiles(files);
+          }}
         >
           <span className="composer-sheen" aria-hidden="true" />
           {header && <div className="composer-context">{header}</div>}
@@ -1591,7 +1625,19 @@ export function Composer({
                 e.target.value = ''; // so picking the same file again fires a change
               }}
             />
-            {narrow ? <Popover
+            {directAttach ? (
+              <button
+                ref={addRef}
+                type="button"
+                className="tool-btn icon-only composer-add"
+                aria-label={t('actions.forkAddImage')}
+                title={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('actions.forkAddImage')}
+                disabled={disabled || menuBusy || busy || Boolean(attachmentsBlocked) || (Boolean(uploadsBlocked) && Boolean(attachBlocked))}
+                onClick={() => fileRef.current?.click()}
+              >
+                <IconPlus size={20} />
+              </button>
+            ) : narrow ? <Popover
               triggerRef={addRef}
               label={t('composer.addAndMode')}
               triggerClassName={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
@@ -1650,8 +1696,8 @@ export function Composer({
                 onPointerCancel={sendPointerCancel}
                 onClick={() => { void submit(); }}
                 disabled={!canSend}
-                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : running && !immediate ? t('composer.queueSend') : t('common.send')}
-                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : undefined}
+                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : running && !immediate ? t('composer.queueSend') : sendLabel ? sendLabel(hasContent) : t('common.send')}
+                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : sendLabel?.(hasContent)}
               >
                 {slow ? <span className="send-spinner" aria-hidden="true" /> : <IconSend size={16} />}
               </button>
