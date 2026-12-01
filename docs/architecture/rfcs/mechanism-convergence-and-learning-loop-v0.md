@@ -412,6 +412,8 @@ pair. Billing and study design effort remain unmeasured.
 still needs evidence for warm continuation, replan, a missing baseline, interrupted
 recovery, the DeepSeek profile, and complete costs.
 
+[Recompute both native Turns and reconstruct the historical transport tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474).
+
 ## 10. Success criteria
 
 **Structure:** common rules have one owner, real callers have migrated, and duplicate normal producers retire. **Behavior:** prior expectations, execution, feedback and next work correspond; supporting and refuting evidence are used without recovery breaking original identity. **Outcomes:** better accepted results at comparable complete budgets, or lower complete cost for equivalent results. Correct structure, complete evidence and more accurate predictions do not individually establish policy benefit.
