@@ -25,7 +25,7 @@ from ...registry import registry_goals
 from ...registry_writability import probe_registry_write_path
 from ..actor_identity import OwnerControllerActorKind, normalize_owner_controller_actor
 from ..content_digest import BARE_SHA256_PATTERN
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..projects.registry_codec import (
     activation_upgrade_registry_transaction,
     project_registry_transaction,
@@ -822,7 +822,8 @@ def upgrade_goal_activation_registries(
                 goals.append(facts)
             snapshots.append({"path": str(path), "payload": {"goals": goals,
                               "profile_id": initial.get("profile_id")}})
-        plan = effect_runtime_result("goal.activation.migrate", {"registries": snapshots})
+        with effect_runtime_request_scope():
+            plan = effect_runtime_result("goal.activation.migrate", {"registries": snapshots})
         rows = plan["registries"]
         if {row["path"] for row in rows} != set(payloads) or len(rows) != len(payloads):
             raise ValueError("Goal activation migration returned different registry routes")

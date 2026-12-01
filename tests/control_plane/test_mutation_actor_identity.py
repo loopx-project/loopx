@@ -55,3 +55,26 @@ def test_owner_controller_actor_is_typed_and_optional_for_read_only_preview() ->
             "reason_summary": "Validated result.",
         }
     )["actor_kind"] == "owner"
+
+
+def test_upgrade_goal_activation_registries_pins_request_runtime_revision(
+    monkeypatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals import activation_service
+
+    revisions = []
+    original = activation_service.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        activation_service, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    migrated = activation_service.upgrade_goal_activation_registries([], execute=False)
+    assert isinstance(migrated, dict)
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

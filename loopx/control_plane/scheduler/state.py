@@ -5,7 +5,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 
 
 SCHEDULER_STATE_SCHEMA_VERSION = "loopx_scheduler_state_v0"
@@ -35,14 +39,15 @@ SchedulerStateReadObserver = Callable[[Mapping[str, Any]], None]
 
 def _operation_result(operation: str, **params: Any) -> Any:
     try:
-        result = effect_runtime_result(
-            "scheduler.state.evaluate",
-            {
-                "schema_version": SCHEDULER_STATE_OPERATION_REQUEST_SCHEMA,
-                "operation": operation,
-                **params,
-            },
-        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(
+                "scheduler.state.evaluate",
+                {
+                    "schema_version": SCHEDULER_STATE_OPERATION_REQUEST_SCHEMA,
+                    "operation": operation,
+                    **params,
+                },
+            )
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if (
@@ -245,7 +250,8 @@ def _store_result(
     if migrate_legacy is not None:
         params["migrate_legacy"] = migrate_legacy
     try:
-        result = effect_runtime_result(f"scheduler.state.{operation}", params)
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(f"scheduler.state.{operation}", params)
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if (

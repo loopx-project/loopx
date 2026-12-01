@@ -131,3 +131,30 @@ def test_scheduler_ack_hint_preserves_public_contract_and_runtime_capabilities()
         IDENTITY_SIGNATURE,
         "--execute",
     ]
+
+
+def test_scheduler_state_pins_request_runtime_revision(
+    tmp_path, monkeypatch
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.scheduler import state as scheduler_state
+
+    revisions = []
+    original = scheduler_state.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        scheduler_state, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    rrule = scheduler_state.normalize_scheduler_rrule("FREQ=MINUTELY;INTERVAL=3")
+    assert rrule == "FREQ=MINUTELY;INTERVAL=3"
+    loaded = scheduler_state.load_scheduler_state(
+        tmp_path / "runtime", goal_id="goal-1", agent_id="agent-1"
+    )
+    assert loaded is None
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
