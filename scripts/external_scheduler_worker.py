@@ -995,14 +995,20 @@ def _run_worker_locked(
                     stop_code = getattr(args, "wake_stop_exit_code", None)
                     expected_stop = (stop_code is not None and wake_failure_kind is None
                                      and wake_rc == stop_code)
-                    failure = (
-                        _host_result(
-                            wake_result, state["host_attempt"], clock(),
-                            handoff_sha256=handoff["sha256"] if handoff is not None else None,
-                        )
-                        if host_guard and not expected_stop else None
-                    )
-                    wake_failed = wake_failure_kind is not None or wake_rc != 0 or failure is not None
+                    failure = None
+                    observation_unavailable = False
+                    if host_guard and not expected_stop:
+                        from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
+
+                        try:
+                            failure = _host_result(
+                                wake_result, state["host_attempt"], clock(),
+                                handoff_sha256=handoff["sha256"] if handoff is not None else None,
+                            )
+                        except EffectRuntimeStartupError:
+                            observation_unavailable = True
+                    wake_failed = (wake_failure_kind is not None or wake_rc != 0
+                                   or failure is not None or observation_unavailable)
                     if attempt is not None:
                         # The transport observation follows the guarded Host check.
                         # Acknowledgement and spend still belong to original settlement.
@@ -1011,6 +1017,11 @@ def _run_worker_locked(
                         _save_state(state_path, state)
                         if attempt["status"] == "unknown":
                             _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")
+                    if observation_unavailable:
+                        # Keep the original started Host and its pending witness for reconciliation.
+                        _log("status=host_failure_hold kind=unknown reason=host_observation_unavailable "
+                             "next=original_host_recovery goal_complete=false new_wake=false")
+                        return 2
                     if expected_stop:
                         _log(f"status=wake_requested_stop wake_rc={wake_rc}")
                         if host_guard:

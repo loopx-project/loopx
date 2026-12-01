@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shlex
 import sys
+import tempfile
 from threading import Thread
 
 import pytest
@@ -204,9 +205,11 @@ def _worker_http_readback(args, *, registry_path=None):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("receipt_case", [
     "current-attempt", "foreign-attempt", "current-handoff", "missing-handoff", "wrong-handoff",
+    "unavailable-observer",
 ])
-def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, provider, receipt_case):
+def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, capsys, provider, receipt_case):
     _, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
+    observer_unavailable = receipt_case == "unavailable-observer"
     calls = tmp_path / "wake-calls"
     wake = tmp_path / "host.py"
     wake.write_text(
@@ -219,7 +222,7 @@ def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, 
         "    attempt = ('0' if attempt[0] != '0' else '1') + attempt[1:]\n"
         "result = {'ok': True, 'host_attempt_id': attempt, "
         "'session': {'binding_scope': 'agent', 'session_id': 'replan-session'}}\n"
-        f"if {receipt_case == 'current-handoff'!r}:\n"
+        f"if {receipt_case in {'current-handoff', 'unavailable-observer'}!r}:\n"
         "    result['recovery_handoff_sha256'] = os.environ['LOOPX_RECOVERY_HANDOFF_SHA256']\n"
         f"if {receipt_case == 'wrong-handoff'!r}:\n"
         "    result['recovery_handoff_sha256'] = '0' * 64\n"
@@ -231,13 +234,25 @@ def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, 
     )
     args.registry, args.runtime_root = str(tmp_path / "registry.json"), str(runtime)
     args.goal_id, args.agent_id, args.wake_host_failure = GOAL, AGENT, True
-    handoff_requested = receipt_case.endswith("-handoff")
+    handoff_requested = receipt_case.endswith("-handoff") or observer_unavailable
     if handoff_requested:
         handoff = tmp_path / "recovery.json"
         handoff.write_text('{"ok":true,"handoff_text":"Read the retained report."}')
         Path(args.state_file).write_text(json.dumps({
             "recovery_handoff": {"path": str(handoff), "sha256": sha256(handoff.read_bytes()).hexdigest()},
         }))
+    if observer_unavailable:
+        observe = worker._host_result
+
+        def unavailable_tempdir():
+            raise FileNotFoundError("isolated observation namespace")
+
+        def observe_with_outage(*args, **kwargs):
+            with monkeypatch.context() as fault:
+                fault.setattr(tempfile, "gettempdir", unavailable_tempdir)
+                return observe(*args, **kwargs)
+
+        monkeypatch.setattr(worker, "_host_result", observe_with_outage)
     before = index.read_bytes()
 
     confirmed = receipt_case in {"current-attempt", "current-handoff"}
@@ -253,7 +268,11 @@ def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, 
     if confirmed:
         assert "host_attempt" not in state
     else:
-        assert state["host_attempt"]["host_failure"]["kind"] == "unknown"
+        if observer_unavailable:
+            assert state["host_attempt"]["status"] == "started"
+            assert "reason=host_observation_unavailable" in capsys.readouterr().out
+        else:
+            assert state["host_attempt"]["host_failure"]["kind"] == "unknown"
         assert state["host_attempt"]["replan_obligation_id"] == original["obligation_id"]
         assert worker._host_pending(Path(args.state_file)) is True
 
