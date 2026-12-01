@@ -726,8 +726,24 @@ route and reject terminal closeout without the original completion validation.
 Readers preserve the original settlement identity and perform no debit. The
 unchanged runtime at the pinned base and author/composition sources supports
 this path; the obsolete test consumer failed before its reader migration.
-This is scripted local execution and caller qualification. Actual model
-adoption, calibration, matched-budget and cross-task benefit remain unproven.
+This scripted exercise qualifies the local caller path. Model adoption on that
+staged path, calibration, matched-budget and cross-task benefit remain open.
+
+**Native feedback on one installed Todo (2026-11-30).** Two native Codex CLI
+0.172.0 Turns with GPT-6.2-Sol ran on SQLite at the [recorded source revision](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b).
+After the first independent six-case check, a confirmed Explore finding was
+released. The second Host received the finding inline, cited it in its saved
+decision and kept the original classifier before using it on seven new records.
+The program bytes match those written by the first Host. Both original Turns
+committed with one debit each. Five model requests per Turn reconcile to the
+native counters.
+
+Offline checks with the original validator reject an unrelated reference and
+modified output. The validator also accepts a contradictory plan carrying the
+genuine reference. The ordered native tool record establishes the observed
+method use, and the validator establishes the artifact result. Actual adoption
+of the captured reader, the current integrated route, matched outcome gains
+and comparable complete costs remain open.
 
 Direct `run-once` recovery now carries that committed replay through both the
 ordinary writeback callback and its resolver. A verified original receipt repair
