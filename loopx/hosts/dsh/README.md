@@ -79,8 +79,8 @@ Against the current SDK config surface the home maps to `dsh_home`, the runtime
 binary maps to `dsh_bin`, and a cordis file rides as one `patches` entry.
 Home precedence is explicit CLI value, then `DSH_HOME`, then
 `<workspace>/.local/.dsh-sessions`; LoopX creates the selected local directory
-before SDK launch. Session persistence still belongs to the selected dsh
-composition, so this mode does not promise cross-turn dsh session continuity.
+before SDK launch. The qualified 0.2.2rc2 pair restores the bound native
+session across processes using the Goal-local marker described below.
 The generic-cli subprocess preserves its legacy contract: an exception-free
 terminal SDK error produces a typed `wait` result, while the in-process host
 turns the same outcome into a retry-aware host failure. Hermetic verification:
@@ -160,6 +160,12 @@ binding still identifies the expected session and resume returns
 `session_missing` before model input. To start a replacement, explicitly pass
 `--iteration-context fresh`. The pinned 0.1.5rc1 SDK and explicit runtime or
 runner overrides keep their existing behavior.
+
+The qualified stdio adapter keeps its own binding inside the DSH home.
+While that binding survives, a missing transcript produces a typed
+`iteration_failed` with the recovery action. Losing the entire DSH home can
+lead default resume to start an empty session. Restore the original home to
+continue its history, or choose an explicit fresh Turn to replace it.
 
 See `docs/integrations/deepseek-harness-connector.md` for the full connector
 walkthrough, `tests/test_dsh_goal_mode.py` for the adapter contract, and

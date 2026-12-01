@@ -126,8 +126,8 @@ above. A durable Agent identity is not a reason to reuse another Todo's task
 packet or chat context. Independent questions should select fresh context;
 continuations must keep the exact task lineage and refresh explicit inputs.
 
-An environment with the published Python SDK and bundled runtime both at
-`0.2.2rc2` can restore persisted history for the ordinary Turn entrypoints.
+The ordinary built-in and stdio routes can restore persisted history with the
+published Python SDK and bundled runtime both at `0.2.2rc2`.
 Install LoopX without the pinned extra in that separate environment, then
 install `deepseek-harness-sdk==0.2.2rc2`. Use the normal
 `loopx turn run-once --host dsh --iteration-context resume` route with the
@@ -144,6 +144,26 @@ new context.
 SDK home 与模型设置时，普通 DSH Turn 可跨进程恢复会话。新版 SDK 使用
 Messages 兼容端点。会话无法读回、被占用或恢复目录超出工作区时停止。
 需要主动开启新上下文时使用 `--iteration-context fresh`。
+
+The built-in `--host dsh` route stores its session binding in the Goal's LoopX
+Turn session state. A missing SDK home or transcript returns `session_missing`
+before a model request, work writeback or quota debit. To continue the existing
+session, restore its native history. To replace it, explicitly select
+`--iteration-context fresh`.
+
+The stdio route via `--host generic-cli` stores the binding inside the SDK home.
+If that binding survives, a missing transcript returns `iteration_failed` with
+the recovery action. Losing the entire SDK home removes the binding too, so
+default resume may create a clean session and settle after validation. Restore
+the original home before resuming work that depends on that history.
+
+内置 `--host dsh` 将会话绑定保存在 LoopX Goal 的 Turn 状态里。SDK home 或历史
+缺失时，在模型请求、写回和扣额前返回 `session_missing`。恢复原历史可继续，
+也可用 `--iteration-context fresh` 显式开始新会话。
+
+通过 `--host generic-cli` 启动的 stdio 入口将绑定保存在 SDK home 内。绑定
+仍在而历史丢失时，返回 `iteration_failed` 和恢复提示。整个 SDK home 缺失时，
+默认续跑可能创建空会话并在验收后结算。继续依赖原历史的任务前，先恢复原目录。
 
 The built-in DSH adapter forwards `LOOPX_TURN_GOAL_ID`,
 `LOOPX_TURN_AGENT_ID`, `LOOPX_TURN_TODO_ID`, and `LOOPX_TURN_WORKSPACE`
@@ -183,9 +203,10 @@ loopx turn run-once \
 Unlike the subprocess mode, provider failures reach the Turn journal as typed
 `loopx_turn_host_failure_v0` kinds (including the SDK's exception-free
 `RunResult.finish_reason == "error"` terminal report), so bounded same-Turn
-retry stays available. This mode does not promise cross-turn dsh session
-continuity or an outer wake/timer. See the adapter README for the home and
-classification precedence, plus the hermetic verification smoke
+retry stays available. The qualified SDK/runtime pair supports cross-process
+resume through the Goal-local binding described above. The outer scheduler
+owns subsequent wakes. See the adapter README for home and classification
+precedence, plus the hermetic verification smoke
 (`examples/loopx-turn-dsh-builtin-host-e2e-smoke.py`).
 
 ## Host Selection And Managed Executor Readback

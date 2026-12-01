@@ -1199,14 +1199,21 @@ session binding as `turn run-once`. Pass the same project and DSH profile
 options to both commands. The binding identifies the most recent native
 session for that Goal lifetime, Agent, Todo, workspace and DSH profile.
 Changing the workspace, store or execution profile selects separate history.
-Planning reads the binding without launching DSH. Execution checks the
-recorded session before sending model input. A missing transcript stops the
-Turn before model input and progress settlement. Restore the history or start
-a new authorized Turn with `--iteration-context fresh`. The DSH stdio adapter checks the
-same binding at dispatch, since a generic plan cannot inspect its private
-provider configuration. It reports a typed `iteration_failed` result with
-the recovery action in the execution readback. A fresh Turn that returns its
-exact native session becomes the binding for subsequent resume attempts.
+Planning reads the binding without launching DSH. Built-in DSH stores that
+binding in the Goal's LoopX Turn session state, outside the SDK home. A missing
+transcript or SDK home yields `session_missing` before model input or progress
+settlement. Restore the original history or start a new authorized Turn with
+`--iteration-context fresh`.
+
+The DSH stdio adapter launched through `--host generic-cli` checks its own
+binding at dispatch. Both its binding and its transcript live in the SDK home.
+If the binding survives and the transcript is missing, the execution readback
+shows a typed `iteration_failed` result with a recovery action. Loss of the
+entire SDK home removes both records. Default resume may then start and settle
+a clean session. Restore the original SDK home before using stdio to continue
+existing work. Use the qualified built-in route when whole-home loss must stop
+continuation. A fresh Turn that returns its exact native session becomes the
+binding for subsequent resume attempts on that route.
 The binding is local lookup metadata. The original Turn remains the authority
 for work, and model-context retention requires separate evidence.
 
