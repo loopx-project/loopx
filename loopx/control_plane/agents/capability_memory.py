@@ -6,7 +6,7 @@ from typing import Any, TYPE_CHECKING, cast
 from pathlib import Path
 
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..todos.contract import normalize_required_capabilities, normalize_todo_claimed_by
 
 
@@ -52,7 +52,8 @@ def agent_capability_memory(
         request["legacy_registries"] = legacy_registries
     if preserve_unavailable:
         request["preserve_unavailable"] = True
-    result = effect_runtime_result("agent.capability_memory", request)
+    with effect_runtime_request_scope():
+        result = effect_runtime_result("agent.capability_memory", request)
     if not isinstance(result, dict) or result.get("schema_version") != "agent_runtime_capabilities_v0":
         raise TypeError("invalid agent runtime capability memory result")
     return result
