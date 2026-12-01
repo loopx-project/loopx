@@ -56,6 +56,32 @@ try {
   assert.equal(events[1].payload.method, "client/reconnect", "the pending reply learns it is reconnecting");
   assert.equal(events[1].event_id, "", "the local reconnect phase never moves the cursor");
 
+  // A replayed delta, a late lower sequence and trailing data in the same packet cannot reopen the Turn.
+  requests.length = 0;
+  const frame = (id: string, kind: string, payload: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    `data: ${JSON.stringify({event_id: id, sequence: Number(id), kind, payload, ...extra})}\n\n`;
+  const runningFrame = frame("10", "agent.phase", {label: "Running"});
+  const delta = frame("11", "answer.delta", {text: "part"});
+  const done = frame("12", "turn.completed", {response: {message: "final"}});
+  serve = url => new Response(url.searchParams.has("after") ? delta + runningFrame + done + done + runningFrame : runningFrame + delta);
+  const delivered: string[] = [];
+  await streamChatTurn(eventsUrl, event => { if (event.event_id) delivered.push(event.event_id); });
+  assert.deepEqual(delivered, ["10", "11", "12"]);
+  assert.deepEqual(requests, ["", "?after=11"]);
+
+  requests.length = 0;
+  const checkpoint = {step_outcomes: [{id: "work", kind: "tool", state: "failed", exit_code: 7, detail: "transient"}]};
+  const response = {response: {schema_version: "loopx_chat_agent_response_v0", message: "verified", proposals: [], gate: null}};
+  serve = url => new Response(url.searchParams.has("after")
+    ? frame("4", "turn.completed", {response: {message: "stale"}}, {replay_after: "other"})
+      + frame("4", "turn.completed", response, {...checkpoint, replay_after: "10"})
+    : runningFrame);
+  const projected: unknown[] = [];
+  const recovered = await resumeChatTurnStreaming("s", "t", {onStepOutcomes: outcomes => projected.push(...outcomes)});
+  assert.equal(recovered.response.message, "verified");
+  assert.deepEqual(projected, [{id: "work", kind: "tool", state: "failed", exit_code: 7}]);
+  assert.deepEqual(requests, ["", "?after=10"]);
+
   // A caller abort from inside a delivered event ends the stream immediately.
   requests.length = 0;
   const inEvent = new AbortController();
