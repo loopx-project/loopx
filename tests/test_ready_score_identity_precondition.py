@@ -41,10 +41,14 @@ def test_unusable_agent_id_is_scored_as_a_quota_gap(tmp_path: Path, registered_a
     assert "quota_state=blocked_health" in quota["detail"] and "reason=" in quota["detail"]
 
 
-def test_goal_without_canonical_authority_is_scored_not_raised(tmp_path: Path) -> None:
+@pytest.mark.parametrize("goal_args", [("--goal-id", "selected"), ()])
+def test_goal_without_canonical_authority_is_scored_not_raised(
+    tmp_path: Path, goal_args: tuple[str, ...],
+) -> None:
     registry, runtime = _goal(tmp_path, canonical=False, registered_agents=("worker",))
-    _code, payload = run_json_cli_result("ready-score", "--goal-id", "selected",
+    _code, payload = run_json_cli_result("ready-score", *goal_args,
                                          registry_path=registry, runtime_root=runtime)
+    assert payload["goal_id"] == "selected"
     assert payload["grade"] == "not_ready"
     status_check = _check(payload, "status_contract")
     assert status_check["status"] == "fail" and "Canonical authority" in status_check["detail"]

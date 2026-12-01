@@ -59,6 +59,7 @@ def handle_ready_score_command(
     limit = max(0, args.limit)
     # Readiness gaps that `status` and `quota should-run` report as typed failures
     # are scored here too, instead of aborting the whole report with a traceback.
+    selected_goal_id = args.goal_id
     try:
         status_payload = collect_status(
             registry_path=registry_path,
@@ -76,7 +77,6 @@ def handle_ready_score_command(
             )
     except LocalCoordinationAuthorityUnavailable as exc:
         status_payload = {"ok": False, "error": str(exc)}
-        selected_goal_id = args.goal_id
     quota_payload = None
     if selected_goal_id and status_payload.get("ok") is not False:
         try:
