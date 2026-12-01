@@ -9,6 +9,7 @@ import pytest
 from canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.history import load_index_snapshot
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
+from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
 from loopx.control_plane.work_items.replan_context_codec import project_todo_stride_meta_goal, read_todo_stride_meta_goal
 from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
@@ -23,6 +24,9 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 12
+    explore_measurements = compact and not no_debit
+    if explore_measurements:
+        config["goals"][0]["explore_graph"] = {"enabled": True}
     registry.write_text(json.dumps(config))
     fixture._initialize_fixture_authority(project, runtime, provider=provider)
     goal, agent, todo = fixture.GOAL_ID, fixture.AGENT_ID, fixture.TODO_ID
@@ -60,6 +64,20 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
         worst = max(times)
         (project / f"{turn}.json").write_text(json.dumps({"samples": times, "worst_seconds": worst}))
         assert (worst >= 30) == expect_gap
+        attachments = []
+        if explore_measurements:
+            ref = f"measurement:{turn}"
+            findings = {"schema_version": "explore_result_attachment_v0", "question": "Measure peak duration",
+                "applicability": "Representative peak workload", "input_revision": "peak-v1", "status": "confirmed",
+                "observation": "Measured two routes", "interpretation": "Compare against the original limit.",
+                "evidence_refs": [ref], "measurements": [
+                    {"candidate_ref": f"candidate:{route}", "value": value, "metric": "peak duration",
+                     "unit": "seconds", "higher_is_better": False, "comparison_scope": "workload:peak",
+                     "input_revision": "peak-v1", "evaluation_ref": "evaluator:peak", "evidence_ref": ref}
+                    for route, value in zip(("incumbent", "proposed"), times, strict=True)]}
+            finding_path = project / f"{turn}-explore.json"
+            finding_path.write_text(json.dumps(findings))
+            attachments = ["--explore-result-json", str(finding_path)]
         cli("refresh-state", *identity, "--todo-id", task, "--turn-instance-id", turn,
             "--classification", "fixture_peak_measurement", "--delivery-batch-scale", "implementation",
             "--delivery-outcome", "outcome_progress",
@@ -67,7 +85,7 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
             "--progress-result-class", "unchanged" if expect_gap else "advanced",
             "--progress-surface-id", turn, "--progress-probe-kind", "peak-measurement",
             "--progress-evidence-id", f"measurement:{turn}", "--recommended-action", f"Worst sample was {worst} seconds.",
-            "--no-global-sync", "--suppress-external-sinks")
+            "--no-global-sync", "--suppress-external-sinks", *attachments)
         if settle:
             spend(turn, task)
 
@@ -188,6 +206,23 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     assert basis["decision_ref"] == previous
     assert len(basis["evidence"]) == (1 if compact else 2)
     tail = next(row for row in basis["evidence"] if row["result_class"] == result_class)
+    if explore_measurements:
+        [finding] = tail["measurement_findings"]
+        assert [(m["candidate_ref"], m["value"], m["comparison_scope"], m["evidence_ref"])
+            for m in finding["measurements"]] == [
+            ("candidate:incumbent", 22, "workload:peak", "measurement:peak-tail"),
+            ("candidate:proposed", 32, "workload:peak", "measurement:peak-tail"),
+        ]
+        captured = guard("review-peak-result", todo)
+        capture = tmp_path / "bound-review.json"
+        capture_hash = write_decision_capture(capture, captured)
+        staged = cli("quota", "replan-view", "--decision-file", str(capture), "--source-hash",
+            captured["contract_binding"]["content_hash"], "--replan-stage", "review")
+        assert staged["todo_meta_goals"] == [basis]
+        first = cli("quota", "context-read", "--capture-file", str(capture), "--capture-sha256", capture_hash,
+            "--initial-read", "--page-bytes", "6200", "--max-page-output-bytes", "12000")
+        assert '"measurement_findings"' in first["content"]
+        assert '"resolution_criterion"' in first["content"]
     stride.update(action="switch", meta_goal={"todo_id": todo, "previous_decision_ref": previous,
         "resolution": resolution})
     next_scope = "Test the streaming mechanism on the same peak workload."

@@ -200,6 +200,8 @@ def explore_turn_context(
             "result_node": result_node,
             "result_revision": result_revision,
             **({"include_finding_digests": True} if include_finding_digests else {}),
+            **({"replan_measurement_todo_id": preferred_yardstick_todo_id}
+               if include_finding_digests and preferred_yardstick_todo_id is not None else {}),
             **({"review_pages": review_pages} if review_pages is not None else {}),
         },
     ))

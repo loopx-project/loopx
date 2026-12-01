@@ -19,6 +19,7 @@ const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
 // Bound distinct observations after repetition reduction, not raw newest runs.
 const MAX_EVIDENCE_ROWS = 24;
+const META_GOAL_MEASUREMENT_BYTES = 2048;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 function identifier(value: unknown, label: string): string {
@@ -406,11 +407,31 @@ function metaGoalCitations(
   return refs;
 }
 
-function metaGoalEvidencePreview(recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined): JsonObject[] {
+function metaGoalEvidencePreview(
+  recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, findings: JsonObject[] = [],
+): JsonObject[] {
   if (recorded.goal.resolution) return [];
-  return metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled).slice(0, 6)
-    .map(({ref, row}) => ({evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
-      result_class: objectOrNull(row.progress_observation)?.result_class ?? null}));
+  let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
+  return metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled).slice(0, 6).map(({ref, row}) => {
+    const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
+      result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
+    const measurements: JsonObject[] = [];
+    if (findings.length) {
+      const [goal, agent, todo, turn] = recordedTodoIdentity(row) ?? [];
+      for (const finding of findings) {
+        const {work_binding, ...details} = finding;
+        const binding = objectOrNull(work_binding);
+        if (!turn || binding?.goal_id !== goal || binding?.agent_id !== agent
+          || binding?.todo_id !== todo || binding?.turn_instance_id !== turn) continue;
+        const bytes = Buffer.byteLength(JSON.stringify(details)) + 1;
+        if (bytes > remainingBytes) continue;
+        remainingBytes -= bytes;
+        measurements.push(details);
+      }
+    }
+    if (measurements.length) preview.measurement_findings = measurements;
+    return preview;
+  });
 }
 
 function metaGoalView(recorded: MetaGoalDecision): JsonObject {
@@ -476,9 +497,12 @@ function projectTodoMetaGoals(
   if (preferred && !preferred.goal.resolution && !displayed.includes(preferred)) {
     displayed[displayed.length - 1] = preferred;
   }
+  const source = objectOrNull(request.explore_context);
+  const graph = source?.ok === true ? objectOrNull(source.graph) : null;
+  const findings = objects(graph?.replan_measurement_findings ?? [], "replan measurement findings");
   return displayed.map(recorded => ({
     ...metaGoalView(recorded),
-    evidence: metaGoalEvidencePreview(recorded, scoped, settled),
+    evidence: metaGoalEvidencePreview(recorded, scoped, settled, findings),
     ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {}),
   }));
 }
@@ -1039,11 +1063,15 @@ export function projectReplanContext(value: unknown, settled?: SettledTodoWork):
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
   const todoMetaGoals = agent && request.todo_items != null
     ? projectTodoMetaGoals(rows, request, goal, agent, settled) : [];
+  // The selected review's source can add compact numerical readback. Keep the
+  // decision identity on its existing question and qualified history refs.
+  const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
+    evidence: (entry.evidence as JsonObject[]).map(({measurement_findings: _delivery, ...evidence}) => evidence)}));
   const contextId = "replan-context-" + digest({goal, agent, obligationId, core, ledger, shown, frontier,
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     stride_strategy: strideStrategy,
     ...(followthrough ? {decision_followthrough: followthrough} : {}),
-    ...(todoMetaGoals.length ? {todo_meta_goals: todoMetaGoals} : {}),
+    ...(metaGoalBasis.length ? {todo_meta_goals: metaGoalBasis} : {}),
     ...(exploreBasis ? {explore_basis: exploreBasis} : {})});
   const context: JsonObject = {
     schema_version: CONTEXT_SCHEMA, context_id: contextId, goal_id: goal, agent_id: agent,
