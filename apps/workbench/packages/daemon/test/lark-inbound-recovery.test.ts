@@ -171,3 +171,39 @@ for (const scenario of cases) test('Lark source to Router and Todo: ' + scenario
     rmSync(dir, { recursive:true, force:true });
   }
 });
+
+for (const phase of ['auto-handover', 'handover-restart', 'manual-rebind', 'rebind-during-fork']) {
+  test(`Router receipt and proposed matter follow only an authorized handover: ${phase}`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'loochat-router-transfer-'));
+    try {
+      feed(dir, A);
+      await run(dir, phase, phase === 'handover-restart' ? 73 : 0);
+      const { source, target } = JSON.parse(readFileSync(join(dir, 'handover.json'), 'utf8'));
+      assert.notEqual(source, target);
+      await run(dir, 'recover');
+      const first = observe(dir);
+      const moved = phase === 'auto-handover' || phase === 'handover-restart';
+      assert.deepEqual(first.host.flat(), moved ? [A] : []);
+      assert.deepEqual(first.todos.map(todo => todo.ref), moved ? [A] : []);
+      assert.deepEqual(first.turns.filter(t => t.refs.includes(A)).map(t => t.threadId), moved ? [target] : []);
+      assert.equal(first.signals[0].outcome, moved ? 'router' : 'unconfirmed');
+      const db = new DatabaseSync(join(dir, 'hub.db'), { readOnly: true });
+      try {
+        const row = db.prepare('SELECT thread_id, todo_id FROM router_signal_receipts WHERE signal_key=?').get('lark-message:' + A);
+        assert.equal(row?.todo_id, moved ? first.todos[0].id : null);
+        if (moved) {
+          assert.equal(row?.thread_id, target);
+          assert.equal(db.prepare('SELECT agent FROM threads WHERE id=?').get(target)?.agent, 'pi-backup');
+        }
+        const settings = db.prepare("SELECT value FROM hub_settings WHERE key='personal'").get();
+        assert.equal(JSON.parse(String(settings?.value)).model, 'fake/plain', 'handover preserves the configured preference');
+      } finally { db.close(); }
+      feed(dir, A, B);
+      await run(dir, 'live');
+      const final = observe(dir);
+      assert.deepEqual(final.host.flat().sort(), moved ? [A, B] : [B]);
+      if (moved) assert.equal(final.todos.find(todo => todo.ref === A)?.id, first.todos[0].id);
+      assert.equal(final.todos.filter(todo => todo.ref === B).length, 1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}

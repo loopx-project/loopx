@@ -2,7 +2,7 @@ import { routerSignalKeys } from './router-signal-receipts.js';
 import type { AgentAdapter } from './adapters/types.js';
 import { HttpError } from './errors.js';
 import { replaceMessageTail, type StoredEvent, type TurnPart } from './events.js';
-import { personalText, type PersonalService } from './personal.js';
+import { personalText, type PersonalService, type PersonalSettings } from './personal.js';
 import type { Store, ThreadRecord } from './store.js';
 import type { ThreadManager } from './threads.js';
 import { batchShape } from './turn-batch.js';
@@ -61,6 +61,8 @@ export interface WorkerReport {
 
 interface RouterState {
   displayVersion?: number;
+  /** The private preferences under which an automatic successor took over. */
+  handoverPreferences?: string;
   threadId: string | null;
   introduced: boolean;
   instructionsVersion?: number;
@@ -146,17 +148,34 @@ export class PersonalRouter {
     } finally { this.archiving = false; }
   }
 
+  private preferenceKey({ directory, agent, model }: PersonalSettings = this.personal.settings()): string {
+    return JSON.stringify([directory, agent, model]);
+  }
+
+  /** Only the active private Router can hand off its receiver identity. Recheck after the asynchronous fork. */
+  handoverBasis(threadId: string): string | null {
+    const state = this.state();
+    if (state.threadId !== threadId) return null;
+    const thread = this.store.getThread(threadId);
+    const settings = this.personal.settings();
+    if (!thread || thread.archivedAt || thread.cwd !== settings.directory) return null;
+    const preferences = this.preferenceKey(settings);
+    if (state.handoverPreferences !== preferences && settings.agent &&
+        (thread.agent !== settings.agent || thread.model !== settings.model)) return null;
+    return preferences;
+  }
+
   /**
    * Makes a thread that took over from hers (an agent switch's handover) her conversation. The old
    * one is archived once it is quiet; the next human message reintroduces her instructions.
    */
-  adopt(threadId: string): void {
+  adopt(threadId: string, handoverPreferences?: string): void {
     const state = this.state();
     if (state.threadId === threadId) return;
     const replaced = state.threadId && state.threadId !== threadId ? state.threadId : null;
-    this.store.saveHubSetting(KEY, { ...state, threadId, introduced: false, lastReply: null, lastReplyAt: null,
+    this.store.saveHubSetting(KEY, { ...state, threadId, handoverPreferences, introduced: false, lastReply: null, lastReplyAt: null,
       retiring: [...(state.retiring ?? []), ...(replaced ? [replaced] : [])] });
-    void this.archiveRetired();
+    queueMicrotask(() => { void this.archiveRetired(); });
   }
 
   private state(): RouterState {
@@ -221,7 +240,8 @@ export class PersonalRouter {
     let thread = state.threadId ? this.store.getThread(state.threadId) : null;
     // Changing private settings takes effect on the next message. The conversation it replaces is
     // archived, not deleted: it stays restorable, but no longer piles up in the sidebar.
-    if (!thread || thread.archivedAt || thread.agent !== settings.agent || thread.cwd !== settings.directory || thread.model !== settings.model) {
+    const configured = thread?.agent === settings.agent && thread?.model === settings.model;
+    if (!thread || thread.archivedAt || thread.cwd !== settings.directory || (!configured && state.handoverPreferences !== this.preferenceKey())) {
       const replaced = thread && !thread.archivedAt ? thread.id : null;
       thread = await this.manager.createThread({ agent: settings.agent!, cwd: settings.directory, title: '助手',
         permissionMode: adapter.capabilities.defaultPermissionMode, ...(settings.model ? { model: settings.model } : {}) });

@@ -3232,6 +3232,7 @@ export class ThreadManager {
    * messages, references, linked todos, and (for collaboration leads/members) the collaboration seat.
    */
   async executeAutoFork(id: string, target: HandoverTarget, failedTurnId?: string): Promise<ThreadView> {
+    const routerBasis = this.personal.router.handoverBasis(id);
     this.quotaResume.drop(id);
     await this.stopBackgroundTurn(id);
     const teamMeta = this.coordination?.metadata(id);
@@ -3253,11 +3254,15 @@ export class ThreadManager {
     if (isTeamLead) this.store.reparentForkGroup(id, fork.id);
     this.autoHandover.inherit(id, fork.id);
     const queue = this.queues.get(id) ?? [];
-    if (queue.length) {
-      this.attachments.copyThread(id, fork.id);
+    if (queue.length) this.attachments.copyThread(id, fork.id);
+    if (routerBasis) {
       this.store.transaction(() => {
+        if (this.personal.router.handoverBasis(id) !== routerBasis || fork.cwd !== this.personal.directory()) return;
         for (const item of queue) if (item.routerSignalKeys) this.store.routerSignals.move(item.routerSignalKeys, id, fork.id, item.id);
+        this.personal.router.adopt(fork.id, routerBasis);
       });
+    }
+    if (queue.length) {
       this.setQueue(id, []);
       this.setQueue(fork.id, [...(this.queues.get(fork.id) ?? []), ...queue]);
       this.startNextQueued(fork.id);

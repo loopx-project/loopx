@@ -16,7 +16,8 @@ const cwd = join(dir, 'personal');
 mkdirSync(cwd, { recursive: true });
 process.env.FAKE_PI_INBOUND_RECEIPTS = join(dir, 'host.jsonl');
 const store = new Store(dir);
-const manager = new ThreadManager(store, new Map([['pi', new PiRpcAdapter([process.execPath, resolve('test/fixtures/fake-pi.mjs')])]]), [dir], new AttachmentStore(dir));
+const pi = new PiRpcAdapter([process.execPath, resolve('test/fixtures/fake-pi.mjs')]);
+const manager = new ThreadManager(store, new Map([['pi', pi], ['pi-backup', pi]]), [dir], new AttachmentStore(dir));
 if (!store.hubSetting('personal', null)) manager.personal.putSettings({ directory: cwd, agent: 'pi', model: 'fake/plain' });
 manager.personal.socket = join(dir, 'sock-' + process.pid);
 const socket = personalServer(manager.personal);
@@ -72,6 +73,16 @@ if (phase === 'effect') {
     process.exit(73);
   };
 }
+const handover = ['auto-handover', 'handover-restart', 'manual-rebind', 'rebind-during-fork'].includes(phase);
+let sourceRouter: string | null = null;
+if (handover) {
+  await manager.personal.router.say({ text: 'router-fixture-hello' });
+  await waitFor(() => manager.personal.router.status().status === 'idle');
+  sourceRouter = manager.personal.router.status().threadId!;
+  const held = manager.autoHandover.held.bind(manager.autoHandover);
+  // Hold the source exactly where a quota handover would pause its queue.
+  manager.autoHandover.held = id => id === sourceRouter || held(id);
+}
 if (phase === 'queue' || phase === 'withdraw') {
   await manager.personal.router.say({ text: 'router-fixture-slow' });
 }
@@ -86,6 +97,35 @@ if (phase === 'initialize') {
   } else {
     const status = await channel.run();
     if (status.lastError) throw new Error(status.lastError);
+  }
+  if (handover && sourceRouter) {
+    if (manager.threadView(sourceRouter).queued.length !== 1) throw new Error('source did not queue A');
+    if (phase === 'rebind-during-fork') {
+      const forkThread = manager.forkThread.bind(manager);
+      manager.forkThread = async (...args) => {
+        const fork = await forkThread(...args);
+        const selected = await manager.createThread({ agent: 'pi', cwd, model: 'fake/plain', title: 'Selected during handover' });
+        manager.personal.router.adopt(selected.id);
+        return fork;
+      };
+    }
+    if (phase === 'handover-restart') {
+      const start = manager.startTurn.bind(manager);
+      manager.startTurn = (...args) => {
+        if (args[0] !== sourceRouter && args[1].channel?.kind === 'lark') {
+          writeFileSync(join(dir, 'handover.json'), JSON.stringify({ source: sourceRouter, target: args[0] }));
+          process.exit(73);
+        }
+        return start(...args);
+      };
+    }
+    const target = phase === 'manual-rebind'
+      ? await manager.createThread({ agent: 'pi', cwd, model: 'fake/plain', title: 'Independent assistant' })
+      : await manager.executeAutoFork(sourceRouter, { agent: 'pi-backup', model: 'fake/loose' });
+    if (phase === 'manual-rebind') manager.personal.router.adopt(target.id);
+    writeFileSync(join(dir, 'handover.json'), JSON.stringify({ source: sourceRouter, target: target.id }));
+    await waitFor(() => !manager.activeTurnId(target.id) && manager.threadView(target.id).queued.length === 0);
+    await channel.run();
   }
   if (phase === 'queue') process.exit(73);
   const thread = manager.personal.router.status().threadId;

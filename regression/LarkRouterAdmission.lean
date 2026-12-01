@@ -29,6 +29,24 @@ theorem rollback_with_witness (n : Nat) (restored : Receipt) :
 
 theorem recover_queue (n : Nat) : start ⟨.queued, false, n⟩ = ⟨.started, true, n+1⟩ := rfl
 
+structure Binding where
+  router : Nat
+  receiver : Nat
+  deriving DecidableEq
+
+def transfer (b : Binding) (source target : Nat) (authorized : Bool) : Binding :=
+  if authorized && b.router == source && b.receiver == source then ⟨target, target⟩ else b
+
+def admit (b : Binding) (s : SourceState) : SourceState :=
+  if b.router == b.receiver then start s else s
+
+theorem automatic_handover (source target n : Nat) :
+    admit (transfer ⟨source, source⟩ source target true) ⟨.queued, false, n⟩ =
+      ⟨.started, true, n + 1⟩ := by simp [transfer, admit, recover_queue]
+
+theorem manual_rebind {source target : Nat} (changed : target ≠ source) (s : SourceState) :
+    admit (transfer ⟨target, source⟩ source target false) s = s := by simp [transfer, admit, changed]
+
 def dispatch (states : Nat → SourceState) (sourceId : Nat) : Nat → SourceState :=
   fun key => if key = sourceId then start (states key) else states key
 

@@ -126,7 +126,10 @@ export class RouterSignalReceipts {
 
   move(keys: readonly string[], from: string, to: string, queueId: string): void {
     const move = this.db.prepare("UPDATE router_signal_receipts SET thread_id=? WHERE signal_key=? AND thread_id=? AND state='queued' AND turn_id=?");
-    for (const key of keys) move.run(to, key, from, queueId);
+    const checkpoint = this.db.prepare("UPDATE signals SET router_intake=json_set(router_intake,'$.threadId',?) WHERE key=? AND json_extract(router_intake,'$.threadId')=? AND json_extract(router_intake,'$.turnId')=?");
+    for (const key of keys) {
+      if (move.run(to, key, from, queueId).changes) checkpoint.run(to, key, from, queueId);
+    }
   }
 
   hasTurn(key: string, receipt: Pick<RouterReceipt, 'threadId' | 'turnId'>): boolean {

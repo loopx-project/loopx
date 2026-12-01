@@ -223,6 +223,7 @@ export function personalFixture(text) {
   if (command === 'personal-wish') { cli(['wish', '--text-file', '-'], 'Optional idea'); cli(['quiet']); return 'Saved an optional idea.'; }
   const list = cli(['todo']);
   const id = list.find(item => text.includes(item.id))?.id;
+  if (forkContinue && !id) return null;
   const todo = cli(['todo', 'show', id]);
   if (command === '由 LoopX 发起的事项跟进。' && process.env.FAKE_PERSONAL_FOLLOW_UP_MODE_FILE) {
     const mode = readFileSync(process.env.FAKE_PERSONAL_FOLLOW_UP_MODE_FILE, 'utf8').trim();
