@@ -407,3 +407,47 @@ def test_app_refresh_rejects_truly_oversized_reflection(
             reflection_json=json.dumps(payload),
             observed_at="2026-09-21T15:02:02+00:00",
         )
+
+
+def test_stage_codex_app_turn_outcome_candidate_shares_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def fake_effect(method: str, _payload: dict) -> dict:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if method == "reward_memory.app_outcome.identity":
+            return {"candidate_id": "cand-1"}
+        if method == "reward_memory.app_outcome.bind":
+            return {"candidate_id": "cand-1", "goal_id": "goal", "agent_id": "pilot"}
+        raise AssertionError(f"unexpected method: {method}")
+
+    monkeypatch.setattr(codex_app_outcome, "effect_runtime_result", fake_effect)
+    monkeypatch.setattr(codex_app_outcome, "_goal_repo", lambda *_a, **_kw: tmp_path)
+    monkeypatch.setattr(codex_app_outcome, "_validation_declaration", lambda *_a, **_kw: None)
+    monkeypatch.setattr(codex_app_outcome, "exclusive_cross_runtime_file_lock", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(codex_app_outcome, "_load_candidate_sidecar", lambda _p: None)
+    monkeypatch.setattr(codex_app_outcome, "_write_sidecar", lambda *_a, **_kw: None)
+
+    out = stage_codex_app_turn_outcome_candidate(
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path / "runtime",
+        goal_id="goal",
+        agent_id="pilot",
+        todo_id="todo_1",
+        turn_instance_id="turn-1",
+        effect_id="effect:1",
+        state_file=tmp_path / "ACTIVE_GOAL_STATE.md",
+        validation_workspace=tmp_path,
+        reflection_json=_reflection(),
+        observed_at="2026-09-21T15:02:02+00:00",
+    )
+    assert out["candidate_id"] == "cand-1"
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

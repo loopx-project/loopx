@@ -317,3 +317,50 @@ def test_pinned_paths_keep_case_sensitive_identity(tmp_path, monkeypatch):
     result = readback(p, receipt, accepted, project=tmp_path, execute=True)
     assert result["downstream_source_refs"] == refs
     assert result["retirement"]["retire_ready"] is True
+
+
+def test_external_research_readback_shares_request_scope(monkeypatch):
+    from loopx.capabilities.external_research import projection
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    adm = {
+        "plan_id": "p1",
+        "admission_id": "a1",
+        "receipt_digest": "d1",
+        "disposition": "admit",
+        "reason": "verified",
+        "admitted_source_refs": [],
+        "downstream_projection": {"sources": []},
+    }
+
+    def fake_effect(method, _payload):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if method == "external_evidence.receipt":
+            return {
+                "receipt": {
+                    "provider_id": "method:public-github",
+                    "status": "succeeded",
+                    "sources": [],
+                    "summary": "ok",
+                    "limitations": [],
+                }
+            }
+        if method == "external_evidence.admit":
+            return adm
+        if method == "external_evidence.retire":
+            return {"status": "retire_ready", "retire_ready": True}
+        raise AssertionError(f"unexpected method: {method}")
+
+    monkeypatch.setattr(projection, "effect_runtime_result", fake_effect)
+    out = projection.readback(
+        {"plan_id": "p1", "request": {"objective": "Verify scope"}},
+        {"status": "succeeded"},
+        adm,
+    )
+    assert out["retirement"]["retire_ready"] is True
+    assert len(revisions) == 3 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
