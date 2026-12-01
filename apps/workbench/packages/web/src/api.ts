@@ -575,7 +575,11 @@ export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router'; reason?: string; pending?: boolean };
+  disposition: {
+    outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'queued' | 'withdrawn'; reason?: string; pending?: boolean;
+    deliveries?: Array<{ matterId: string; threadId: string }>;
+    workerStates?: Array<{ matterId: string; threadId?: string; state: 'unconfirmed' | 'queued' | 'withdrawn' }>;
+  };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;

@@ -26,8 +26,20 @@ const OUTPUT_TAIL_CHARS = 32 * 1024;
 
 export type TitleBy = 'default' | 'user' | 'auto';
 
+/** Only the in-process Lark receiver can attach this identity to a turn. */
+export const subscribedSignal = Symbol('subscribed Lark signal');
+export interface WorkerSignal { key: string; matterId: string; threadId: string; turnId: string; scope: string }
+export interface WorkerReceipt extends WorkerSignal {
+  state: 'queued' | 'started' | 'withdrawn' | 'unconfirmed';
+  completed: boolean;
+}
+
 export interface SignalDisposition {
-  outcome: 'filtered' | 'delivered' | 'router';
+  outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'queued' | 'withdrawn';
+  workerScope?: string;
+  /** Targets already reported to the Router while another target is still queued. */
+  routerMatterIds?: string[];
+  workerStates?: Array<{ matterId: string; threadId?: string; state: 'unconfirmed' | 'queued' | 'withdrawn' }>;
   reason?: string;
   threadId?: string;
   threadIds?: string[];
@@ -478,6 +490,7 @@ function snippetAround(text: string, terms: string[]): string {
 export class Store {
   /** Shared with the services the store hosts (telemetry) and the machine's own metering. */
   readonly db: DatabaseSync;
+  private workerReceiptsDb?: DatabaseSync;
   readonly telemetry: Telemetry;
   readonly activity: Activity;
   readonly history: HistoryStore;
@@ -486,7 +499,7 @@ export class Store {
   /** The event that records an edit and hides what came before it in the current conversation. */
   readonly messageEdits: MessageEdits;
 
-  constructor(dataDir: string) {
+  constructor(private readonly dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, 'hub.db'));
     this.db.exec('PRAGMA journal_mode = WAL;');
@@ -1030,6 +1043,7 @@ export class Store {
   }
 
   close(): void {
+    this.workerReceiptsDb?.close();
     this.history.close();
     this.db.close();
   }
@@ -1367,6 +1381,42 @@ export class Store {
         this.updateSignalDisposition(row.key, { ...row.disposition, matterIds: [...new Set([...(row.disposition.matterIds ?? []), matterId])] });
       }
     });
+  }
+
+  /** A restored hub.db can lose both the sender's ACK and turn history while a native effect survives. */
+  private workerReceipts(): DatabaseSync {
+    if (!this.workerReceiptsDb) {
+      const db = new DatabaseSync(join(this.dataDir, 'lark-worker-receipts.db'));
+      db.exec(`CREATE TABLE IF NOT EXISTS receipts (
+        signal_key TEXT NOT NULL, matter_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL, scope TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (signal_key, matter_id)
+      )`);
+      this.workerReceiptsDb = db;
+    }
+    return this.workerReceiptsDb;
+  }
+
+  signalWorkerReceipts(key: string): WorkerReceipt[] {
+    const rows = this.workerReceipts().prepare(`SELECT signal_key AS key, matter_id AS matterId, thread_id AS threadId,
+      turn_id AS turnId, scope, state FROM receipts WHERE signal_key = ?`).all(key) as unknown as Omit<WorkerReceipt, 'completed'>[];
+    const finished = this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND turn_id = ? AND type IN ('turn.started', 'turn.done')
+      AND (type = 'turn.started' OR json_extract(data, '$.stopReason') = 'end_turn')
+      GROUP BY turn_id HAVING count(DISTINCT type) = 2`);
+    return rows.map(row => ({ ...row, completed: row.state === 'started' && Boolean(finished.get(row.threadId, row.turnId)) }));
+  }
+
+  /** Commit the bound attempt before the native call. A failed local turn commit leaves it for reconciliation. */
+  acceptWorkerSignal(signal: WorkerSignal, state: 'queued' | 'started'): void {
+    const accepted = this.workerReceipts().prepare(`INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(signal_key, matter_id) DO UPDATE SET state = excluded.state
+      WHERE state = 'queued' AND scope = excluded.scope AND thread_id = excluded.thread_id AND turn_id = excluded.turn_id`)
+      .run(signal.key, signal.matterId, signal.threadId, signal.turnId, signal.scope, state);
+    if (!accepted.changes) throw new HttpError(409, 'signal delivery already claimed');
+  }
+
+  stopQueuedWorkerSignal(signal: WorkerSignal, state: 'withdrawn' | 'unconfirmed'): void {
+    this.workerReceipts().prepare("UPDATE receipts SET state = ? WHERE signal_key = ? AND matter_id = ? AND turn_id = ? AND state = 'queued'")
+      .run(state, signal.key, signal.matterId, signal.turnId);
   }
 
   getSignalMaterial(key: string, scope: string, reference: string): SignalMaterialRead | null {

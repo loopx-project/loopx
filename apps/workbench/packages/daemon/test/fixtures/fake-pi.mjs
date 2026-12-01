@@ -261,6 +261,16 @@ rl.on('line', (line) => {
       }
       return reply({ sessionId, isStreaming: running, model: currentModel });
     case 'prompt': {
+      if (process.env.FAKE_LARK_WORKER_WIRE) {
+        const matter = cmd.message.match(/以下是你在跟的事项（([^）]+)）的订阅来源新消息/);
+        const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":') || line.startsWith('{"delivered":'));
+        const entry = { worker: basename(process.cwd()), matter: matter?.[1] ?? null, lines };
+        appendFileSync(process.env.FAKE_LARK_WORKER_WIRE, JSON.stringify(entry) + '\n');
+        if (matter && process.env.FAKE_LARK_HOLD_SOURCE && lines.some(line => JSON.parse(line).source?.ref === process.env.FAKE_LARK_HOLD_SOURCE)) {
+          running = true;
+          return reply({});
+        }
+      }
       if (running) return reply(null, false, 'already streaming');
       // Fixture commands belong to the current ask, not the interrupted request or fork context envelopes.
       if (cmd.message.includes('[Loochat interrupted-turn context]\n')) cmd.message = cmd.message.split('\nCurrent user message:\n').at(-1);

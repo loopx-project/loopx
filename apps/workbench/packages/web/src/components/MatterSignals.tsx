@@ -113,6 +113,7 @@ function MatterSignalList({ api, matterId }: { api: Api; matterId: string }) {
         const line = view?.loading ? { text: t('desk.material.loading'), warn: false }
           : view?.error ? { text: t('desk.material.failed'), warn: true }
           : signalMaterialLine(material, Boolean(view?.result));
+        const destination = signalDestination(signal.disposition, matterId);
         const summary = signal.summary || signal.meeting?.title || t('desk.signal.noSummary');
         const id = `${bodyId}-${encodeURIComponent(signal.key)}`;
         const read = !view?.result && !view?.error;
@@ -120,7 +121,7 @@ function MatterSignalList({ api, matterId }: { api: Api; matterId: string }) {
           <div className="desk-signal-row">
             <time>{formatDateTime(signal.at, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</time>
             <span className="desk-signal-summary" title={summary}>{summary}</span>
-            <span className="desk-signal-where" title={signalDestination(signal.disposition)}>{signalDestination(signal.disposition)}</span>
+            <span className="desk-signal-where" title={destination}>{destination}</span>
             {signal.meeting && <>
               <span className={`desk-material-state${line.warn ? ' problem' : ''}`} role="status" title={view?.error || material?.error}>{line.text}{partial && <span className="desk-material-partial-mark">{t('desk.material.partial')}</span>}</span>
               <button className="desk-signal-material-toggle" aria-expanded={view?.open ?? false} aria-controls={id} aria-label={t(read ? 'desk.material.readFor' : 'desk.material.detailsFor', summary)} onClick={() => toggleMaterial(signal.key)}>{t(read ? 'desk.material.read' : 'desk.material.details')}<IconChevron size={12} open={view?.open ?? false} /></button>

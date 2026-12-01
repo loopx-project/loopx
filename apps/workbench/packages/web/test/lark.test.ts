@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import type { MatterSignal } from '../src/api.js';
 import { larkHealth, larkSourceState, meetingEventCoverage, POST_MEETING_EVENTS, realtimeLine, signalDestination, withPostMeetingEvents } from '../src/lark.js';
 
 const channel = { enabled: true, people: [], chats: [], intervalMin: 30 };
@@ -69,6 +70,12 @@ test('meeting settings edits preserve other keys and the global switch, without 
 });
 
 test('a signal says where it went, and why it was filtered', () => {
+  const mixed: MatterSignal['disposition'] = { outcome: 'unconfirmed', deliveries: [{ matterId: 'one', threadId: 'worker' }],
+    workerStates: [{ matterId: 'two', threadId: 'worker', state: 'unconfirmed' }] };
+  assert.equal(signalDestination(mixed, 'two'), '工作对话投递待核对');
+  assert.equal(signalDestination(mixed, 'one'), '已直投给工作对话');
+  assert.equal(signalDestination({ outcome: 'queued' }), '已在工作对话排队');
+  assert.equal(signalDestination({ outcome: 'withdrawn' }), '已撤回投递');
   assert.equal(signalDestination({ outcome: 'delivered' }), '已直投给工作对话');
   assert.equal(signalDestination({ outcome: 'router', reason: 'legacy-seen' }), '送了助手');
   assert.equal(signalDestination({ outcome: 'filtered', reason: 'not-a-request' }), '被过滤：不是在找你');
