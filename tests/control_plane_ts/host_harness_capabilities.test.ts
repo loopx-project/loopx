@@ -148,7 +148,9 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
   );
 
   assert.equal(DSH_HOST_CAPABILITIES.integration_tier, "in_tree_codesigned");
-  assert.deepEqual(DSH_HOST_CAPABILITIES.supported_capabilities, ["session_identity_binding"]);
+  assert.deepEqual(DSH_HOST_CAPABILITIES.supported_capabilities, [
+    "local_file_pointer_read", "session_identity_binding",
+  ]);
   assert.deepEqual(DSH_HOST_CAPABILITIES.hook_events, []);
   assert.equal(DSH_HOST_CAPABILITIES.native_goal_primitive, false);
   assert.equal(DSH_HOST_CAPABILITIES.native_scheduler_primitive, false);

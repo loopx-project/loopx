@@ -517,13 +517,13 @@ export const DSH_HOST_CAPABILITIES: HostHarnessCapabilities =
     host_id: "dsh",
     integration_tier: "in_tree_codesigned",
     adapter_module: "loopx.hosts.dsh",
-    supported_capabilities: ["session_identity_binding"],
+    supported_capabilities: ["local_file_pointer_read", "session_identity_binding"],
     hook_events: [],
     requires_utf8_stdio: true,
     native_goal_primitive: false,
     native_scheduler_primitive: false,
     description:
-      "DeepSeek Harness in-tree Turn adapter with lineage-bound local sessions, typed failure mapping, and a per-request max_tokens output limit.",
+      "DeepSeek Harness in-tree Turn adapter with native workspace file reads, lineage-bound local sessions, typed failure mapping, and a per-request max_tokens output limit.",
   });
 
 export const TRAE_APP_HOST_CAPABILITIES: HostHarnessCapabilities =

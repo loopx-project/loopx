@@ -224,7 +224,9 @@ def test_flagship_hosts_register_exact_shipped_capabilities() -> None:
     assert CODEX_CLI_HOOKS_HOST_CAPABILITIES.native_scheduler_primitive is False
 
     assert DSH_HOST_CAPABILITIES.integration_tier == "in_tree_codesigned"
-    assert DSH_HOST_CAPABILITIES.supported_capabilities == ("session_identity_binding",)
+    assert DSH_HOST_CAPABILITIES.supported_capabilities == (
+        "local_file_pointer_read", "session_identity_binding",
+    )
     assert DSH_HOST_CAPABILITIES.hook_events == ()
     assert DSH_HOST_CAPABILITIES.native_goal_primitive is False
     assert DSH_HOST_CAPABILITIES.native_scheduler_primitive is False
@@ -1288,7 +1290,8 @@ def test_dsh_output_token_budget_does_not_claim_native_context_budget() -> None:
     assert host_supports_capability("dsh", "native_context_budget") is False
     py_dsh = get_host_capabilities("dsh")
     assert py_dsh is not None
-    assert py_dsh.supported_capabilities == ("session_identity_binding",)
+    assert host_supports_capability("dsh", "local_file_pointer_read") is True
+    assert host_supports_capability("dsh", "delta_captured_file") is False
     assert host_supports_capability("dsh", "in_tree_span_fold") is False
     assert (
         HostCapabilitiesRegistry(builtin_modules=BUILTIN_HOST_ADAPTER_MODULES).supports(
