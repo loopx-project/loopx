@@ -347,7 +347,9 @@ class BenchmarkCodex(CodexOffline):
             timeout_sec=180,
         )
         actual_commit = await self._stage_source(environment, loopx_src)
-        self._tiktoken_cache_staged = await stage_portable_python(environment, _PYTHON)
+        self._tiktoken_cache_dir = await stage_portable_python(
+            environment, _PYTHON, include_tiktoken_cache=self.execution.uses_loopx
+        )
         if self.execution.uses_loopx:
             await environment.upload_dir(node_root, _NODE)
         await self.exec_as_root(
@@ -734,8 +736,8 @@ class BenchmarkCodex(CodexOffline):
                     MODEL_CATALOG_REMOTE if self._model_catalog_staged else ""
                 ),
                 **(
-                    {"TIKTOKEN_CACHE_DIR": f"{_PYTHON}/tiktoken-cache"}
-                    if getattr(self, "_tiktoken_cache_staged", False)
+                    {"TIKTOKEN_CACHE_DIR": str(self._tiktoken_cache_dir)}
+                    if getattr(self, "_tiktoken_cache_dir", None)
                     else {}
                 ),
             }

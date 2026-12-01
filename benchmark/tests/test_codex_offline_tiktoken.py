@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
+from loopx.control_plane.turn_driver import epoch_prefetch
 from loopx.control_plane.turn_driver.epoch_prefetch import (
-    _resolve_bundled_tiktoken_cache_dir,
+    _TIKTOKEN_ENCODING_CACHE_SPECS,
     count_verifiable_tokens,
+    is_valid_tiktoken_cache_dir,
+    tiktoken_cache_filename,
 )
+
+_O200K_SHA256 = _TIKTOKEN_ENCODING_CACHE_SPECS["o200k_base"][1]
 
 
 def _import_codex_offline():
@@ -20,7 +31,6 @@ def _import_codex_offline():
         portable_python_has_tiktoken,
         resolve_tiktoken_cache_dir,
         stage_portable_python,
-        tiktoken_cache_filename,
         verify_portable_python_tokenizer,
     )
 
@@ -28,9 +38,48 @@ def _import_codex_offline():
         portable_python_has_tiktoken,
         resolve_tiktoken_cache_dir,
         stage_portable_python,
-        tiktoken_cache_filename,
         verify_portable_python_tokenizer,
     )
+
+
+def _find_real_o200k_base_file() -> Path | None:
+    fname = tiktoken_cache_filename("o200k_base")
+    candidates: list[Path] = []
+    for env_key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        raw = os.environ.get(env_key)
+        if raw:
+            candidates.append(Path(raw))
+    candidates.extend(
+        [
+            Path(tempfile.gettempdir()) / "data-gym-cache",
+            Path.home() / ".cache" / "tiktoken",
+            Path(sys.prefix) / "tiktoken-cache",
+            Path(sys.prefix) / "share" / "tiktoken-cache",
+        ]
+    )
+    portable = os.environ.get("LOOPX_PORTABLE_PYTHON")
+    if portable:
+        candidates.extend(
+            [
+                Path(portable) / "tiktoken-cache",
+                Path(portable) / "share" / "tiktoken-cache",
+            ]
+        )
+    for directory in candidates:
+        candidate = directory / fname
+        try:
+            if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == _O200K_SHA256:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _require_real_o200k_base_file() -> Path:
+    found = _find_real_o200k_base_file()
+    if found is None:
+        pytest.skip("real cached o200k_base.tiktoken file not available offline")
+    return found
 
 
 def _make_fake_portable_python(root: Path, *, with_tiktoken: bool = True) -> Path:
@@ -45,26 +94,171 @@ def _make_fake_portable_python(root: Path, *, with_tiktoken: bool = True) -> Pat
 
 
 class _FakeUploadEnv:
-    def __init__(self) -> None:
-        self.uploads: list[tuple[Path, str]] = []
+    def __init__(self, remote_root: Path | None = None) -> None:
+        self.uploads: list[tuple[str, Path, str]] = []
+        self.remote_root = remote_root
+
+    def _map_remote(self, target: str) -> Path:
+        assert self.remote_root is not None
+        return self.remote_root / target.lstrip("/")
 
     async def upload_dir(self, source_dir: Path, target_dir: str) -> None:
-        self.uploads.append((Path(source_dir), target_dir))
+        src = Path(source_dir)
+        self.uploads.append(("dir", src, target_dir))
+        if self.remote_root is not None:
+            dst = self._map_remote(target_dir)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+
+    async def upload_file(self, source_path: Path, target_path: str) -> None:
+        src = Path(source_path)
+        self.uploads.append(("file", src, target_path))
+        if self.remote_root is not None:
+            dst = self._map_remote(target_path)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
 
-def test_tiktoken_cache_filename_and_portable_python_has_tiktoken(tmp_path: Path) -> None:
-    (
-        portable_python_has_tiktoken,
-        _resolve_tiktoken_cache_dir,
-        _stage_portable_python,
-        tiktoken_cache_filename,
-        _verify_portable_python_tokenizer,
-    ) = _import_codex_offline()
+def _run_isolated_offline_counter(
+    *,
+    env_updates: dict[str, str | None],
+    sys_prefix: Path | None = None,
+    fake_tempdir: Path | None = None,
+    second_call_env: dict[str, str | None] | None = None,
+) -> dict[str, object]:
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = {k: v for k, v in os.environ.items() if k not in {"TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"}}
+    for key, val in env_updates.items():
+        if val is None:
+            env.pop(key, None)
+        else:
+            env[key] = val
+    env["PYTHONPATH"] = repo_root
+
+    script = """
+import json, os, sys, tempfile
+import tiktoken.load, tiktoken.registry
+from loopx.control_plane.turn_driver.epoch_prefetch import (
+    _resolve_bundled_tiktoken_cache_dir,
+    count_verifiable_tokens,
+)
+
+downloads = 0
+def _blocked_read_file(blobpath: str) -> bytes:
+    global downloads
+    downloads += 1
+    raise RuntimeError(f"offline download blocked: {blobpath}")
+
+tiktoken.load.read_file = _blocked_read_file
+
+sys_prefix_arg = sys.argv[1]
+fake_tmp_arg = sys.argv[2]
+second_env_json = sys.argv[3]
+if sys_prefix_arg:
+    sys.prefix = sys_prefix_arg
+if fake_tmp_arg:
+    tempfile.gettempdir = lambda: fake_tmp_arg
+
+resolved_bundled = _resolve_bundled_tiktoken_cache_dir("o200k_base")
+res1 = count_verifiable_tokens("hello offline fold world")
+out = {
+    "resolved_bundled": str(resolved_bundled) if resolved_bundled is not None else None,
+    "count1": res1[0] if res1 else None,
+    "downloads_after_1": downloads,
+    "tiktoken_env_present_after_1": "TIKTOKEN_CACHE_DIR" in os.environ,
+    "tiktoken_env_after_1": os.environ.get("TIKTOKEN_CACHE_DIR"),
+}
+if second_env_json:
+    updates = json.loads(second_env_json)
+    for k, v in updates.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    tiktoken.registry.ENCODINGS.clear()
+    res2 = count_verifiable_tokens("hello offline fold world")
+    out["count2"] = res2[0] if res2 else None
+    out["downloads_after_2"] = downloads
+    out["tiktoken_env_after_2"] = os.environ.get("TIKTOKEN_CACHE_DIR")
+print(json.dumps(out))
+"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(sys_prefix) if sys_prefix is not None else "",
+            str(fake_tempdir) if fake_tempdir is not None else "",
+            json.dumps(second_call_env) if second_call_env is not None else "",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def test_tiktoken_cache_filename_and_hash_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     o200k = tiktoken_cache_filename("o200k_base")
+    harmony = tiktoken_cache_filename("o200k_harmony")
     cl100k = tiktoken_cache_filename("cl100k_base")
     assert len(o200k) == 40
-    assert int(o200k, 16) >= 0
+    assert o200k == harmony
     assert o200k != cl100k
+    with pytest.raises(ValueError, match="Unsupported tiktoken encoding"):
+        tiktoken_cache_filename("nonexistent_encoding")
+
+    valid_bytes = b"valid-test-bpe"
+    monkeypatch.setitem(
+        epoch_prefetch._TIKTOKEN_ENCODING_CACHE_SPECS,
+        "o200k_base",
+        (
+            _TIKTOKEN_ENCODING_CACHE_SPECS["o200k_base"][0],
+            hashlib.sha256(valid_bytes).hexdigest(),
+        ),
+    )
+
+    incomplete = tmp_path / "incomplete"
+    incomplete.mkdir()
+    (incomplete / "unrelated.txt").write_text("junk", encoding="utf-8")
+    assert is_valid_tiktoken_cache_dir(incomplete, encoding_name="o200k_base") is False
+
+    corrupt = tmp_path / "corrupt"
+    corrupt.mkdir()
+    (corrupt / o200k).write_bytes(b"corrupted-bpe")
+    assert is_valid_tiktoken_cache_dir(corrupt, encoding_name="o200k_base") is False
+
+    valid_dir = tmp_path / "valid"
+    valid_dir.mkdir()
+    (valid_dir / o200k).write_bytes(valid_bytes)
+    assert is_valid_tiktoken_cache_dir(valid_dir, encoding_name="o200k_base") is True
+
+
+def test_portable_python_has_tiktoken_and_verify_skips_incomplete_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (
+        portable_python_has_tiktoken,
+        resolve_tiktoken_cache_dir,
+        _stage_portable_python,
+        verify_portable_python_tokenizer,
+    ) = _import_codex_offline()
+    for key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
+
+    valid_bytes = b"valid-test-bpe"
+    monkeypatch.setitem(
+        epoch_prefetch._TIKTOKEN_ENCODING_CACHE_SPECS,
+        "o200k_base",
+        (
+            _TIKTOKEN_ENCODING_CACHE_SPECS["o200k_base"][0],
+            hashlib.sha256(valid_bytes).hexdigest(),
+        ),
+    )
+    fname = tiktoken_cache_filename("o200k_base")
 
     with_pkg = _make_fake_portable_python(tmp_path / "with", with_tiktoken=True)
     without_pkg = _make_fake_portable_python(tmp_path / "without", with_tiktoken=False)
@@ -72,120 +266,216 @@ def test_tiktoken_cache_filename_and_portable_python_has_tiktoken(tmp_path: Path
     assert portable_python_has_tiktoken(without_pkg) is False
     assert portable_python_has_tiktoken(tmp_path / "missing") is False
 
-
-def test_resolve_and_verify_portable_python_tokenizer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    (
-        _portable_python_has_tiktoken,
-        resolve_tiktoken_cache_dir,
-        _stage_portable_python,
-        tiktoken_cache_filename,
-        verify_portable_python_tokenizer,
-    ) = _import_codex_offline()
-    for key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
-        monkeypatch.delenv(key, raising=False)
-
-    py_root = _make_fake_portable_python(tmp_path / "dist", with_tiktoken=False)
     with pytest.raises(RuntimeError, match="lacks tiktoken"):
-        verify_portable_python_tokenizer(py_root)
+        verify_portable_python_tokenizer(without_pkg)
 
-    py_root = _make_fake_portable_python(tmp_path / "dist-ok", with_tiktoken=True)
-    external_cache = tmp_path / "external-cache"
-    external_cache.mkdir()
-    (external_cache / tiktoken_cache_filename("o200k_base")).write_text("bpe", encoding="utf-8")
-    monkeypatch.setenv("LOOPX_TIKTOKEN_CACHE_DIR", str(external_cache))
-    assert resolve_tiktoken_cache_dir(py_root) == external_cache.resolve()
-    assert verify_portable_python_tokenizer(py_root) == external_cache.resolve()
-
-    bundled_cache = py_root / "tiktoken-cache"
-    bundled_cache.mkdir()
-    (bundled_cache / tiktoken_cache_filename("o200k_base")).write_text("bpe", encoding="utf-8")
-    assert resolve_tiktoken_cache_dir(py_root) == bundled_cache.resolve()
-
-    monkeypatch.delenv("LOOPX_TIKTOKEN_CACHE_DIR", raising=False)
-    missing_py = _make_fake_portable_python(tmp_path / "dist-nocache", with_tiktoken=True)
-    monkeypatch.setattr(
-        "benchmark.runtime.codex_offline.Path",
-        lambda p: (tmp_path / "no-tmp-cache") if p == "/tmp/data-gym-cache" else Path(p),
-    )
-    with pytest.raises(RuntimeError, match="Offline tiktoken cache"):
-        verify_portable_python_tokenizer(missing_py)
+    # Incomplete primary tiktoken-cache must be skipped in favor of valid share/tiktoken-cache.
+    (with_pkg / "tiktoken-cache").mkdir()
+    (with_pkg / "tiktoken-cache" / "other.txt").write_text("not-o200k", encoding="utf-8")
+    share_cache = with_pkg / "share" / "tiktoken-cache"
+    share_cache.mkdir(parents=True)
+    (share_cache / fname).write_bytes(valid_bytes)
+    assert resolve_tiktoken_cache_dir(with_pkg) == share_cache.resolve()
+    assert verify_portable_python_tokenizer(with_pkg) == share_cache.resolve()
 
 
-def test_stage_portable_python_uploads_bundled_or_fallback_cache(
+def test_stage_portable_python_scopes_and_verifies_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (
         _portable_python_has_tiktoken,
         _resolve_tiktoken_cache_dir,
         stage_portable_python,
-        tiktoken_cache_filename,
         _verify_portable_python_tokenizer,
     ) = _import_codex_offline()
+    from benchmark.runtime.harbor import BenchmarkCodex, _PYTHON
+
     for key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
         monkeypatch.delenv(key, raising=False)
 
-    py_bundled = _make_fake_portable_python(tmp_path / "bundled", with_tiktoken=True)
-    (py_bundled / "tiktoken-cache").mkdir()
-    (py_bundled / "tiktoken-cache" / tiktoken_cache_filename("o200k_base")).write_text(
-        "bpe", encoding="utf-8",
+    valid_bytes = b"valid-test-bpe"
+    monkeypatch.setitem(
+        epoch_prefetch._TIKTOKEN_ENCODING_CACHE_SPECS,
+        "o200k_base",
+        (
+            _TIKTOKEN_ENCODING_CACHE_SPECS["o200k_base"][0],
+            hashlib.sha256(valid_bytes).hexdigest(),
+        ),
     )
-    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_bundled))
-    env1 = _FakeUploadEnv()
-    assert asyncio.run(stage_portable_python(env1, "/opt/python")) is True
-    assert env1.uploads == [(py_bundled.resolve(), "/opt/python")]
+    fname = tiktoken_cache_filename("o200k_base")
 
+    # 1) include_tiktoken_cache=False (default / non-LoopX / SForge best-only) does not stage cache.
     py_plain = _make_fake_portable_python(tmp_path / "plain", with_tiktoken=True)
-    fallback = tmp_path / "fallback-cache"
-    fallback.mkdir()
-    (fallback / tiktoken_cache_filename("o200k_base")).write_text("bpe", encoding="utf-8")
+    ext_cache = tmp_path / "ext-cache"
+    ext_cache.mkdir()
+    (ext_cache / fname).write_bytes(valid_bytes)
     monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_plain))
-    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(fallback))
-    env2 = _FakeUploadEnv()
-    assert asyncio.run(stage_portable_python(env2, "/opt/python")) is True
-    assert env2.uploads == [
-        (py_plain.resolve(), "/opt/python"),
-        (fallback.resolve(), "/opt/python/tiktoken-cache"),
-    ]
+    monkeypatch.setenv("LOOPX_TIKTOKEN_CACHE_DIR", str(ext_cache))
+    env_off = _FakeUploadEnv(tmp_path / "remote-off")
+    assert asyncio.run(stage_portable_python(env_off, _PYTHON)) is None
+    assert [op[0] for op in env_off.uploads] == ["dir"]
+
+    # 2) include_tiktoken_cache=True with incomplete primary cache and valid share cache exports share path.
+    py_share = _make_fake_portable_python(tmp_path / "share", with_tiktoken=True)
+    (py_share / "tiktoken-cache").mkdir()
+    (py_share / "tiktoken-cache" / "junk.txt").write_text("junk", encoding="utf-8")
+    (py_share / "share" / "tiktoken-cache").mkdir(parents=True)
+    (py_share / "share" / "tiktoken-cache" / fname).write_bytes(valid_bytes)
+    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_share))
+    env_share = _FakeUploadEnv(tmp_path / "remote-share")
+    staged_share = asyncio.run(
+        stage_portable_python(env_share, _PYTHON, include_tiktoken_cache=True)
+    )
+    assert staged_share == f"{_PYTHON}/share/tiktoken-cache"
+
+    # 3) Incomplete primary cache + valid external cache uploads exact BPE file to remote tiktoken-cache.
+    py_ext = _make_fake_portable_python(tmp_path / "ext-py", with_tiktoken=True)
+    (py_ext / "tiktoken-cache").mkdir()
+    (py_ext / "tiktoken-cache" / fname).write_bytes(b"corrupt")
+    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_ext))
+    env_ext = _FakeUploadEnv(tmp_path / "remote-ext")
+    staged_ext = asyncio.run(
+        stage_portable_python(env_ext, _PYTHON, include_tiktoken_cache=True)
+    )
+    assert staged_ext == f"{_PYTHON}/tiktoken-cache"
+    assert is_valid_tiktoken_cache_dir(
+        (tmp_path / "remote-ext" / _PYTHON.lstrip("/") / "tiktoken-cache"),
+        encoding_name="o200k_base",
+    )
+
+    # 4) No valid cache anywhere -> returns None and BenchmarkCodex does not export TIKTOKEN_CACHE_DIR.
+    monkeypatch.delenv("LOOPX_TIKTOKEN_CACHE_DIR", raising=False)
+    monkeypatch.setattr(
+        "benchmark.runtime.codex_offline.Path",
+        lambda p: (tmp_path / "no-tmp") if p == "/tmp/data-gym-cache" else Path(p),
+    )
+    env_none = _FakeUploadEnv(tmp_path / "remote-none")
+    assert asyncio.run(stage_portable_python(env_none, _PYTHON, include_tiktoken_cache=True)) is None
+
+    agent = BenchmarkCodex(logs_dir=tmp_path / "logs", model_name="fixture")
+    assert "TIKTOKEN_CACHE_DIR" not in agent._worker_env(cwd="/app")
+    agent._tiktoken_cache_dir = staged_share
+    assert agent._worker_env(cwd="/app")["TIKTOKEN_CACHE_DIR"] == staged_share
 
 
-def test_benchmark_codex_worker_env_exports_tiktoken_cache_dir_when_staged(
+def test_real_tiktoken_preserves_explicit_empty_opt_out_without_env_pollution(
     tmp_path: Path,
 ) -> None:
-    pytest.importorskip("harbor")
-    from benchmark.runtime.harbor import BenchmarkCodex, _PYTHON
+    real_bpe = _require_real_o200k_base_file()
+    prefix = tmp_path / "prefix"
+    bundled = prefix / "tiktoken-cache"
+    bundled.mkdir(parents=True)
+    shutil.copy2(real_bpe, bundled / real_bpe.name)
 
-    agent = BenchmarkCodex(logs_dir=tmp_path, model_name="fixture")
-    env_without = agent._worker_env(cwd="/app")
-    assert "TIKTOKEN_CACHE_DIR" not in env_without
+    # Explicit TIKTOKEN_CACHE_DIR="" must stay disabled (attempted download -> fails closed -> None).
+    opt_out = _run_isolated_offline_counter(
+        env_updates={"TIKTOKEN_CACHE_DIR": ""},
+        sys_prefix=prefix,
+    )
+    assert opt_out["count1"] is None
+    assert opt_out["downloads_after_1"] == 1
+    assert opt_out["tiktoken_env_after_1"] == ""
 
-    agent._tiktoken_cache_staged = True
-    env_with = agent._worker_env(cwd="/app")
-    assert env_with["TIKTOKEN_CACHE_DIR"] == f"{_PYTHON}/tiktoken-cache"
+    # Unset env resolves bundled cache with 0 downloads and pops temporary env key afterwards
+    # so a subsequent call with TIKTOKEN_CACHE_DIR="" is not polluted.
+    clean = _run_isolated_offline_counter(
+        env_updates={},
+        sys_prefix=prefix,
+        second_call_env={"TIKTOKEN_CACHE_DIR": ""},
+    )
+    assert clean["count1"] == 4
+    assert clean["downloads_after_1"] == 0
+    assert clean["tiktoken_env_present_after_1"] is False
+    assert clean["count2"] is None
+    assert clean["downloads_after_2"] == 1
+    assert clean["tiktoken_env_after_2"] == ""
 
 
-def test_epoch_prefetch_resolves_bundled_tiktoken_cache_dir(
+def test_real_tiktoken_incomplete_bundled_cache_falls_through_to_default_or_share(
+    tmp_path: Path,
+) -> None:
+    real_bpe = _require_real_o200k_base_file()
+
+    # Case A: incomplete primary cache + valid share/tiktoken-cache -> picks share and counts 4.
+    prefix_share = tmp_path / "prefix-share"
+    (prefix_share / "tiktoken-cache").mkdir(parents=True)
+    (prefix_share / "tiktoken-cache" / "junk.txt").write_text("not-o200k", encoding="utf-8")
+    share_dir = prefix_share / "share" / "tiktoken-cache"
+    share_dir.mkdir(parents=True)
+    shutil.copy2(real_bpe, share_dir / real_bpe.name)
+
+    share_res = _run_isolated_offline_counter(env_updates={}, sys_prefix=prefix_share)
+    assert share_res["resolved_bundled"] == str(share_dir.resolve())
+    assert share_res["count1"] == 4
+    assert share_res["downloads_after_1"] == 0
+
+    # Case B: incomplete bundled cache + valid system default cache -> Core returns None for bundled
+    # so tiktoken reads default data-gym-cache and still counts 4 with 0 downloads.
+    prefix_bad = tmp_path / "prefix-bad"
+    (prefix_bad / "tiktoken-cache").mkdir(parents=True)
+    (prefix_bad / "tiktoken-cache" / real_bpe.name).write_bytes(b"corrupt")
+    fake_tmp = tmp_path / "fake-tmp"
+    default_cache = fake_tmp / "data-gym-cache"
+    default_cache.mkdir(parents=True)
+    shutil.copy2(real_bpe, default_cache / real_bpe.name)
+
+    fallback_res = _run_isolated_offline_counter(
+        env_updates={},
+        sys_prefix=prefix_bad,
+        fake_tempdir=fake_tmp,
+    )
+    assert fallback_res["resolved_bundled"] is None
+    assert fallback_res["count1"] == 4
+    assert fallback_res["downloads_after_1"] == 0
+    assert fallback_res["tiktoken_env_present_after_1"] is False
+
+
+def test_real_tiktoken_harbor_staging_end_to_end_receiver_with_incomplete_primary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
-    monkeypatch.delenv("DATA_GYM_CACHE_DIR", raising=False)
+    (
+        _portable_python_has_tiktoken,
+        _resolve_tiktoken_cache_dir,
+        stage_portable_python,
+        _verify_portable_python_tokenizer,
+    ) = _import_codex_offline()
+    from benchmark.runtime.harbor import BenchmarkCodex, _PYTHON
 
-    prefix_direct = tmp_path / "prefix-direct"
-    cache_direct = prefix_direct / "tiktoken-cache"
-    cache_direct.mkdir(parents=True)
-    monkeypatch.setattr(sys, "prefix", str(prefix_direct))
-    assert _resolve_bundled_tiktoken_cache_dir() is None
-    (cache_direct / "bpe.tiktoken").write_text("bpe", encoding="utf-8")
-    assert _resolve_bundled_tiktoken_cache_dir() == cache_direct.resolve()
+    real_bpe = _require_real_o200k_base_file()
+    for key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        monkeypatch.delenv(key, raising=False)
 
-    prefix_share = tmp_path / "prefix-share"
-    cache_share = prefix_share / "share" / "tiktoken-cache"
-    cache_share.mkdir(parents=True)
-    (cache_share / "bpe.tiktoken").write_text("bpe", encoding="utf-8")
-    monkeypatch.setattr(sys, "prefix", str(prefix_share))
-    assert _resolve_bundled_tiktoken_cache_dir() == cache_share.resolve()
+    # Portable python has non-empty incomplete primary tiktoken-cache; valid BPE lives externally.
+    py_src = _make_fake_portable_python(tmp_path / "src-py", with_tiktoken=True)
+    (py_src / "tiktoken-cache").mkdir()
+    (py_src / "tiktoken-cache" / "other.bin").write_bytes(b"wrong-encoding")
+    ext_cache = tmp_path / "host-ext-cache"
+    ext_cache.mkdir()
+    shutil.copy2(real_bpe, ext_cache / real_bpe.name)
 
+    monkeypatch.setenv("LOOPX_PORTABLE_PYTHON", str(py_src))
+    monkeypatch.setenv("LOOPX_TIKTOKEN_CACHE_DIR", str(ext_cache))
+
+    remote_root = tmp_path / "container-fs"
+    env = _FakeUploadEnv(remote_root)
+    staged_dir = asyncio.run(stage_portable_python(env, _PYTHON, include_tiktoken_cache=True))
+    assert staged_dir == f"{_PYTHON}/tiktoken-cache"
+
+    agent = BenchmarkCodex(logs_dir=tmp_path / "logs", model_name="fixture")
+    agent._tiktoken_cache_dir = staged_dir
+    worker_env = agent._worker_env(cwd="/app")
+    assert worker_env["TIKTOKEN_CACHE_DIR"] == staged_dir
+
+    remote_cache_path = remote_root / staged_dir.lstrip("/")
+    res = _run_isolated_offline_counter(
+        env_updates={"TIKTOKEN_CACHE_DIR": str(remote_cache_path)},
+        sys_prefix=tmp_path / "empty-prefix",
+    )
+    assert res["count1"] == 4
+    assert res["downloads_after_1"] == 0
+
+
+def test_epoch_prefetch_count_verifiable_tokens_configured_counter() -> None:
     tokens, meta = count_verifiable_tokens(
         "hello offline fold world",
         token_counter=lambda text: len(text.split()),

@@ -1,6 +1,5 @@
 """Offline Codex staging shared by Harbor benchmark adapters."""
 
-import hashlib
 import os
 import shlex
 from pathlib import Path
@@ -8,13 +7,11 @@ from pathlib import Path
 from harbor.agents.installed.codex import Codex
 from harbor.environments.base import BaseEnvironment
 
-_TIKTOKEN_ENCODING_URLS = {
-    "o200k_base": "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
-    "cl100k_base": "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
-    "o200k_harmony": "https://openaipublic.blob.core.windows.net/encodings/o200k_harmony.tiktoken",
-    "p50k_base": "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
-    "r50k_base": "https://openaipublic.blob.core.windows.net/encodings/r50k_base.tiktoken",
-}
+from loopx.control_plane.turn_driver.epoch_prefetch import (
+    DEFAULT_TOKENIZER_ENCODING,
+    is_valid_tiktoken_cache_dir,
+    tiktoken_cache_filename,
+)
 
 _DEFAULT_OFFLINE_DIR = str(
     Path(__file__).resolve().parents[1] / "swe-marathon" / "codex"
@@ -35,14 +32,6 @@ _RETRY_FLAGS = (
 )
 
 
-def tiktoken_cache_filename(encoding_name: str) -> str:
-    """Return tiktoken's deterministic SHA-1 cache filename for a supported encoding."""
-    url = _TIKTOKEN_ENCODING_URLS.get(encoding_name)
-    if url is None:
-        raise ValueError(f"Unsupported tiktoken encoding: {encoding_name}")
-    return hashlib.sha1(url.encode("utf-8")).hexdigest()
-
-
 def portable_python_has_tiktoken(portable_python: Path) -> bool:
     """Return True if the staged portable Python distribution includes tiktoken."""
     lib_dir = portable_python / "lib"
@@ -54,10 +43,10 @@ def portable_python_has_tiktoken(portable_python: Path) -> bool:
 def resolve_tiktoken_cache_dir(
     portable_python: Path | None = None,
     *,
-    encoding_name: str = "o200k_base",
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
 ) -> Path | None:
-    """Locate an offline tiktoken BPE cache dir containing `encoding_name`."""
-    target_name = tiktoken_cache_filename(encoding_name)
+    """Locate an offline tiktoken BPE cache dir with hash-verified `encoding_name`."""
+    tiktoken_cache_filename(encoding_name)
     candidates: list[Path] = []
     if portable_python is not None:
         candidates.extend(
@@ -74,7 +63,7 @@ def resolve_tiktoken_cache_dir(
     for candidate in candidates:
         try:
             resolved = candidate.resolve()
-            if (resolved / target_name).is_file():
+            if is_valid_tiktoken_cache_dir(resolved, encoding_name=encoding_name):
                 return resolved
         except OSError:
             continue
@@ -84,7 +73,7 @@ def resolve_tiktoken_cache_dir(
 def verify_portable_python_tokenizer(
     portable_python: Path,
     *,
-    encoding_name: str = "o200k_base",
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
 ) -> Path:
     """Ensure offline portable Python has both `tiktoken` and cached `encoding_name`."""
     resolved = portable_python.resolve()
@@ -102,22 +91,41 @@ def verify_portable_python_tokenizer(
     return cache_dir
 
 
-async def stage_portable_python(environment: BaseEnvironment, destination: str) -> bool:
+async def stage_portable_python(
+    environment: BaseEnvironment,
+    destination: str,
+    *,
+    include_tiktoken_cache: bool = False,
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> str | None:
     """Stage the configured runner interpreter without using the task PATH.
 
-    Returns True when an offline tiktoken BPE cache directory is present at
-    `<destination>/tiktoken-cache`.
+    When `include_tiktoken_cache` is True, verifies `tiktoken` availability plus a
+    hash-verified BPE cache for `encoding_name`, stages an external fallback cache if
+    needed, and returns the verified remote cache directory (or None if unavailable).
     """
     source = Path(os.environ["LOOPX_PORTABLE_PYTHON"]).resolve()
     await environment.upload_dir(source, destination)
-    bundled = source / "tiktoken-cache"
-    if bundled.is_dir() and any(bundled.iterdir()):
-        return True
-    fallback_cache = resolve_tiktoken_cache_dir(source)
-    if fallback_cache is not None and not fallback_cache.is_relative_to(source):
-        await environment.upload_dir(fallback_cache, f"{destination}/tiktoken-cache")
-        return True
-    return False
+    if not include_tiktoken_cache:
+        return None
+    try:
+        cache_dir = verify_portable_python_tokenizer(source, encoding_name=encoding_name)
+    except RuntimeError:
+        return None
+    bundled = (source / "tiktoken-cache").resolve()
+    if cache_dir == bundled:
+        return f"{destination}/tiktoken-cache"
+    bundled_share = (source / "share" / "tiktoken-cache").resolve()
+    if cache_dir == bundled_share:
+        return f"{destination}/share/tiktoken-cache"
+    target_name = tiktoken_cache_filename(encoding_name)
+    if (source / "tiktoken-cache").exists():
+        await environment.upload_file(
+            cache_dir / target_name, f"{destination}/tiktoken-cache/{target_name}"
+        )
+    else:
+        await environment.upload_dir(cache_dir, f"{destination}/tiktoken-cache")
+    return f"{destination}/tiktoken-cache"
 
 
 class CodexOffline(Codex):

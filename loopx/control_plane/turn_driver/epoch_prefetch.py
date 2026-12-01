@@ -48,17 +48,73 @@ _HARD_WIRE_DRAIN_MULTIPLIER = 4
 _MIN_HARD_WIRE_DRAIN_BYTES = 262_144
 _MAX_VERIFIED_SOURCE_BYTES = 10 * 1024 * 1024
 DEFAULT_TOKENIZER_ENCODING = "o200k_base"
+_TIKTOKEN_ENCODING_CACHE_SPECS: dict[str, tuple[str, str]] = {
+    "o200k_base": (
+        "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+        "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
+    ),
+    "o200k_harmony": (
+        "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+        "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
+    ),
+    "cl100k_base": (
+        "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
+        "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
+    ),
+    "p50k_base": (
+        "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
+        "94b5ca7dff4d00767bc256fdd1b27e5b17361d7b8a5f968547f9f23eb70d2069",
+    ),
+    "p50k_edit": (
+        "https://openaipublic.blob.core.windows.net/encodings/p50k_base.tiktoken",
+        "94b5ca7dff4d00767bc256fdd1b27e5b17361d7b8a5f968547f9f23eb70d2069",
+    ),
+    "r50k_base": (
+        "https://openaipublic.blob.core.windows.net/encodings/r50k_base.tiktoken",
+        "306cd27f03c1a714eca7108e03d66b7dc042abe8c258b44c199a7ed9838dd930",
+    ),
+}
 
 
-def _resolve_bundled_tiktoken_cache_dir() -> Path | None:
-    """Return a bundled tiktoken cache directory under `sys.prefix`, if present."""
+def tiktoken_cache_filename(encoding_name: str) -> str:
+    """Return tiktoken's deterministic SHA-1 cache filename for `encoding_name`."""
+    spec = _TIKTOKEN_ENCODING_CACHE_SPECS.get(encoding_name)
+    if spec is None:
+        raise ValueError(f"Unsupported tiktoken encoding: {encoding_name}")
+    return hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
+
+
+def is_valid_tiktoken_cache_dir(
+    cache_dir: Path,
+    *,
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> bool:
+    """Return True when `cache_dir` contains a hash-verified BPE file for `encoding_name`."""
+    spec = _TIKTOKEN_ENCODING_CACHE_SPECS.get(encoding_name)
+    if spec is None:
+        return False
+    target = cache_dir / hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
+    try:
+        if not target.is_file():
+            return False
+        data = target.read_bytes()
+    except OSError:
+        return False
+    return bool(data) and hashlib.sha256(data).hexdigest() == spec[1]
+
+
+def _resolve_bundled_tiktoken_cache_dir(
+    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
+) -> Path | None:
+    """Return a bundled tiktoken cache dir under `sys.prefix` with valid `encoding_name`."""
     for candidate in (
         Path(sys.prefix) / "tiktoken-cache",
         Path(sys.prefix) / "share" / "tiktoken-cache",
     ):
         try:
-            if candidate.is_dir() and any(candidate.iterdir()):
-                return candidate
+            resolved = candidate.resolve()
+            if is_valid_tiktoken_cache_dir(resolved, encoding_name=encoding_name):
+                return resolved
         except OSError:
             continue
     return None
@@ -79,12 +135,15 @@ def count_verifiable_tokens(
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             return None
         return count, {"name": "configured_tokenizer", "encoding": encoding_name}
+    injected_cache_env = False
     try:
         from importlib.metadata import version
-        if not os.environ.get("TIKTOKEN_CACHE_DIR") and not os.environ.get("DATA_GYM_CACHE_DIR"):
-            bundled_cache = _resolve_bundled_tiktoken_cache_dir()
+
+        if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+            bundled_cache = _resolve_bundled_tiktoken_cache_dir(encoding_name)
             if bundled_cache is not None:
                 os.environ["TIKTOKEN_CACHE_DIR"] = str(bundled_cache)
+                injected_cache_env = True
         import tiktoken
 
         encoding = tiktoken.get_encoding(encoding_name)
@@ -96,6 +155,9 @@ def count_verifiable_tokens(
         return count, {"name": "tiktoken", "version": pkg_version, "encoding": encoding_name}
     except Exception:  # noqa: BLE001 - missing/unavailable tokenizer fails closed
         return None
+    finally:
+        if injected_cache_env:
+            os.environ.pop("TIKTOKEN_CACHE_DIR", None)
 
 
 def _measure_verified_source_ref_tokens(
