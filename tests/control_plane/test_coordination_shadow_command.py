@@ -580,3 +580,71 @@ def test_coordination_shadow_rejects_goal_without_exact_opt_in(
         "reason_code": "configuration_absent",
     }
     assert captured["decision_read_from_shadow"] is False
+
+
+def test_handle_coordination_shadow_command_enters_effect_runtime_request_scope(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import json
+    from loopx.control_plane import effect_runtime
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    state = project / "STATE.md"
+    state.write_text("# Goal\n\n## Agent Todo\n\n- [ ] Task\n  <!-- loopx:todo todo_id=todo_1 role=agent -->\n", encoding="utf-8")
+    registry = project / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": "goal-a",
+                        "repo": str(project),
+                        "state_file": str(state),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    captured: dict[str, object] = {}
+    args = Namespace(
+        command="coordination-shadow",
+        coordination_shadow_command="inspect-source",
+        goal_id="goal-a",
+        project=project,
+        state_file=state,
+        execute=False,
+        format="json",
+    )
+    result = command.handle_coordination_shadow_command(
+        args,
+        registry_path=registry,
+        runtime_root_arg=None,
+        output_format=lambda _args: "json",
+        print_payload=lambda payload, *_args: captured.update(payload),
+    )
+
+    assert result == 0, captured
+    assert captured["ok"] is True
+    assert [m for m, _ in seen] == [
+        "coordination.source.project",
+        "coordination.source.inspect",
+    ]
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

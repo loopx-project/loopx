@@ -39,7 +39,7 @@ def register_research_checkpoint(subparsers, add_subcommand_format) -> None:
 
 def handle_research_checkpoint(args: argparse.Namespace, *, registry_path: Path,
                                print_payload, output_format) -> int:
-    from ..control_plane.effect_runtime import effect_runtime_result
+    from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
     from ..history import load_registry
     from ..paths import resolve_runtime_root
 
@@ -89,38 +89,39 @@ def handle_research_checkpoint(args: argparse.Namespace, *, registry_path: Path,
         if args.operation == "adopt-context":
             required("goal_id", "agent_id", "sandbox", "source_todo_id", "todo_id",
                      "operation_id", "expected_revision", "lease_key", "lease_version")
-        if args.operation == "verify":
-            from ..hosts.checkpoint_retention import checkpoint_bank_use
-            with checkpoint_bank_use(args.root):
-                result = effect_runtime_result("runtime.checkpoint_artifacts", {
-                    "action": "verify", "root": str(args.root), "expected_sha256": args.expected_sha256}, large_local_snapshot=True)
-        elif not args.execute:
-            result = {"dry_run": True, "operation": args.operation, "execution_authority_granted": False,
-                "next_action": "Review the explicit source/destination and use --execute for this operation."}
-        else:
-            root = Path(args.runtime_root).expanduser() if args.runtime_root else resolve_runtime_root(load_registry(registry_path))
-            env = {**os.environ, "LOOPX_REGISTRY": str(registry_path), "LOOPX_RUNTIME_ROOT": str(root),
-                "LOOPX_PROJECT": str(Path(args.project).resolve()), "LOOPX_GOAL_ID": args.goal_id,
-                "LOOPX_AGENT_ID": args.agent_id, "LOOPX_CODEX_SANDBOX": args.sandbox}
-            missing = [key for key in ("CODEX_BIN", "CODEX_HOME", "MODEL_NAME", "REASONING_EFFORT") if not env.get(key)]
-            if missing:
-                raise ValueError("Explicit Codex Host environment is missing: " + ", ".join(missing))
-            from ..hosts.research_checkpoint import capture_research_checkpoint, adopt_todo_context
-            if args.operation == "capture":
-                result = capture_research_checkpoint(env, json.loads(args.request_file.read_bytes()),
-                    turn_instance_id=args.turn_instance_id, timeout=args.timeout_seconds)
-            elif args.operation == "admit-session":
-                from ..hosts.codex_checkpoint import admit_native_checkpoint_session
+        with effect_runtime_request_scope():
+            if args.operation == "verify":
                 from ..hosts.checkpoint_retention import checkpoint_bank_use
                 with checkpoint_bank_use(args.root):
-                    result = admit_native_checkpoint_session(env, args.root, args.expected_sha256,
-                        args.config_path, sandbox=args.sandbox, timeout=args.timeout_seconds)
+                    result = effect_runtime_result("runtime.checkpoint_artifacts", {
+                        "action": "verify", "root": str(args.root), "expected_sha256": args.expected_sha256}, large_local_snapshot=True)
+            elif not args.execute:
+                result = {"dry_run": True, "operation": args.operation, "execution_authority_granted": False,
+                    "next_action": "Review the explicit source/destination and use --execute for this operation."}
             else:
-                from ..hosts.checkpoint_retention import checkpoint_bank_use
-                with checkpoint_bank_use(args.root):
-                    result = adopt_todo_context(env, args.root, args.expected_sha256,
-                        source_todo_id=args.source_todo_id, todo_id=args.todo_id, operation_id=args.operation_id,
-                        expected_revision=args.expected_revision, lease_key=args.lease_key, lease_version=args.lease_version)
+                root = Path(args.runtime_root).expanduser() if args.runtime_root else resolve_runtime_root(load_registry(registry_path))
+                env = {**os.environ, "LOOPX_REGISTRY": str(registry_path), "LOOPX_RUNTIME_ROOT": str(root),
+                    "LOOPX_PROJECT": str(Path(args.project).resolve()), "LOOPX_GOAL_ID": args.goal_id,
+                    "LOOPX_AGENT_ID": args.agent_id, "LOOPX_CODEX_SANDBOX": args.sandbox}
+                missing = [key for key in ("CODEX_BIN", "CODEX_HOME", "MODEL_NAME", "REASONING_EFFORT") if not env.get(key)]
+                if missing:
+                    raise ValueError("Explicit Codex Host environment is missing: " + ", ".join(missing))
+                from ..hosts.research_checkpoint import capture_research_checkpoint, adopt_todo_context
+                if args.operation == "capture":
+                    result = capture_research_checkpoint(env, json.loads(args.request_file.read_bytes()),
+                        turn_instance_id=args.turn_instance_id, timeout=args.timeout_seconds)
+                elif args.operation == "admit-session":
+                    from ..hosts.codex_checkpoint import admit_native_checkpoint_session
+                    from ..hosts.checkpoint_retention import checkpoint_bank_use
+                    with checkpoint_bank_use(args.root):
+                        result = admit_native_checkpoint_session(env, args.root, args.expected_sha256,
+                            args.config_path, sandbox=args.sandbox, timeout=args.timeout_seconds)
+                else:
+                    from ..hosts.checkpoint_retention import checkpoint_bank_use
+                    with checkpoint_bank_use(args.root):
+                        result = adopt_todo_context(env, args.root, args.expected_sha256,
+                            source_todo_id=args.source_todo_id, todo_id=args.todo_id, operation_id=args.operation_id,
+                            expected_revision=args.expected_revision, lease_key=args.lease_key, lease_version=args.lease_version)
         payload = {"ok": True, **result}
     except (ValueError, OSError, RuntimeError) as error:
         payload = {"ok": False, "error": str(error), "execution_authority_granted": False,

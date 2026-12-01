@@ -270,3 +270,42 @@ def test_restore_transport_loss_points_to_read_only_observation_without_retry(tm
             "--destination", str(args.destination), "--provider", "sqlite", "--archive-sha256", "a" * 64]
     else:
         assert result["status"] == "failed" and "recovery_command" not in result
+
+
+def test_handle_authority_archive_command_enters_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from argparse import Namespace
+    from loopx.cli_commands import authority_archive
+    from loopx.control_plane import effect_runtime
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    outputs: list[dict[str, object]] = []
+    args = Namespace(
+        command="authority-archive",
+        authority_archive_action="restore-receipt",
+        goal_id="example",
+        destination=tmp_path / "missing-restore",
+        provider="sqlite",
+        archive_sha256="a" * 64,
+    )
+    status = authority_archive.handle_authority_archive_command(
+        args,
+        registry_path=tmp_path / "unused-registry.json",
+        runtime_root_arg=None,
+        print_payload=lambda payload, *_: outputs.append(payload),
+        output_format=lambda _: "json",
+    )
+    assert status == 0
+    assert outputs[0]["status"] == "receipt_missing"
+    assert [m for m, _ in seen] == ["coordination.authority_archive.manage"]
+    assert seen[0][1] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
