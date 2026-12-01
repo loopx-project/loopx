@@ -89,10 +89,8 @@ def read_delegation_facts(
 
 
 def delegated_turn_context_arguments(service, row: dict) -> list[str]:
-    """Fresh input only; historical operations keep their recorded profile."""
-    if "work_context_required" not in row:
-        return []
-    if row["work_context_required"] is not True:
+    """Carry the original operation into a fresh Turn."""
+    if row.get("work_context_required", True) is not True:
         raise ValueError("unsupported delegation work-context profile")
     return ["--delegation-context-json", json.dumps({
         "requester_agent_id": service.agent_id, "execution_config": str(service.config),
@@ -159,6 +157,14 @@ def delegated_turn_context(
     binding = service._bound(row, require_active=True)
     if workspace.resolve() != Path(binding["workspace"]).resolve():
         raise ValueError("delegation context workspace changed")
+    if "work_context_required" not in row:
+        if (agent_id, todo_id, turn_instance_id) != (
+            binding["agent_id"], binding["todo_id"], service._turn_instance_id(row),
+        ):
+            raise ValueError("delegation context does not match the original Turn")
+        # Legacy Hosts consume their existing bootstrap file. The Turn only
+        # needs the operation locator to return validated work for settlement.
+        return {}
     with collaboration_goal_scope(registry_path, goal_id=goal_id, agents=(service.agent_id, agent_id),
             caller_goal_ref=service._caller_goal_ref(), require_active=True) as scope:
         peer = _entry(runtime_root, goal_id, agent_id, row["identity"]["request_id"], scope=scope)
