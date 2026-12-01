@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -45,6 +45,7 @@ class FakeCliAdapter implements AgentAdapter {
   constructor(
     private readonly sessions: AgentSessionSummary[],
     private readonly histories: Record<string, HistoryTurn[]>,
+    private readonly historyLoader?: (sessionId: string) => Promise<HistoryTurn[]> | HistoryTurn[],
   ) {}
 
   async available(): Promise<boolean> {
@@ -66,6 +67,7 @@ class FakeCliAdapter implements AgentAdapter {
     return this.sessions;
   }
   async loadHistory(sessionId: string): Promise<HistoryTurn[]> {
+    if (this.historyLoader) return this.historyLoader(sessionId);
     return this.histories[sessionId] ?? [];
   }
   async start(): Promise<AgentSession> {
@@ -105,7 +107,10 @@ function callUnixSocket(
   });
 }
 
-async function createHarness(opts: { localScanEnabled?: boolean } = {}) {
+async function createHarness(opts: {
+  localScanEnabled?: boolean;
+  historyLoader?: (sessionId: string, fallback: Record<string, HistoryTurn[]>) => Promise<HistoryTurn[]> | HistoryTurn[];
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-ledger-'));
   const cwd = join(dir, 'repo-alpha');
   mkdirSync(cwd, { recursive: true });
@@ -145,7 +150,11 @@ async function createHarness(opts: { localScanEnabled?: boolean } = {}) {
     ],
   };
 
-  const adapter = new FakeCliAdapter(externalSessions, externalHistories);
+  const adapter = new FakeCliAdapter(
+    externalSessions,
+    externalHistories,
+    opts.historyLoader ? (sessionId) => opts.historyLoader!(sessionId, externalHistories) : undefined,
+  );
   const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const store = new Store(dir);
   const dirs = new Workdirs([cwd], join(dir, 'dirs.json'), join(dir, 'scratch'));
@@ -458,5 +467,102 @@ test('LOOCHAT_LOCAL_SCAN=off reports explicit unavailable coverage gap, and ledg
     assert.equal(existsSync(join(h.dir, '.search')), false, 'clears .search cache when ledgerCapture=false');
   } finally {
     await h.close();
+  }
+});
+
+test('warm HTTP search and session read observe equal-size external history rewrites with unchanged metadata and surface read failures', async () => {
+  const transcriptDir = mkdtempSync(join(tmpdir(), 'steward-ext-transcript-'));
+  const transcriptPath = join(transcriptDir, 'ext-cli-cat.json');
+  const initialBody = JSON.stringify([
+    {
+      text: '帮我看一下黑猫服务的 alpha旧词 日志',
+      images: [],
+      events: [{ type: 'message.delta', data: { text: '定位到 alpha旧词 缓存未释放，准备修 patch' } }],
+    },
+  ]);
+  const rewrittenBody = JSON.stringify([
+    {
+      text: '帮我看一下黑猫服务的 omega新词 日志',
+      images: [],
+      events: [{ type: 'message.delta', data: { text: '定位到 omega新词 缓存未释放，准备修 patch' } }],
+    },
+  ]);
+  assert.equal(Buffer.byteLength(rewrittenBody, 'utf8'), Buffer.byteLength(initialBody, 'utf8'));
+  writeFileSync(transcriptPath, initialBody, 'utf8');
+  const beforeStat = statSync(transcriptPath, { bigint: true });
+
+  let failExternalRead = false;
+  const h = await createHarness({
+    historyLoader: (sessionId, fallback) => {
+      if (sessionId !== 'ext-cli-cat') return fallback[sessionId] ?? [];
+      if (failExternalRead) throw new Error('EACCES: external transcript unreadable');
+      return JSON.parse(readFileSync(transcriptPath, 'utf8')) as HistoryTurn[];
+    },
+  });
+
+  try {
+    const headers = { Authorization: 'Bearer owner-http-token-1234' };
+    const threadCountBefore = h.store.listThreads().length;
+
+    // 1. Warm the running HTTP server with the initial transcript.
+    const warmOld = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=${encodeURIComponent('alpha旧词')}`, { headers }).then((r) => r.json());
+    assert.equal(warmOld.sourceHealth.localSessions.status, 'ok');
+    assert.equal(warmOld.hits.length, 1);
+    assert.equal(warmOld.hits[0].id, 'local:codex:ext-cli-cat');
+
+    const warmReadBefore = await fetch(
+      `${h.baseUrl}/api/steward/sessions/read?kind=local_session&id=ext-cli-cat&agent=codex&mode=recent_turns`,
+      { headers },
+    ).then((r) => r.json());
+    assert.equal(warmReadBefore.imported, false);
+    assert.match(warmReadBefore.chunks[0].text, /alpha旧词/);
+
+    // 2. Rewrite the external transcript with identical byte length, path, mtime, updatedAt, and title.
+    writeFileSync(transcriptPath, rewrittenBody, 'utf8');
+    utimesSync(transcriptPath, Number(beforeStat.atimeMs) / 1000, Number(beforeStat.mtimeMs) / 1000);
+    const afterStat = statSync(transcriptPath, { bigint: true });
+    assert.equal(afterStat.size, beforeStat.size);
+    assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
+
+    // 3. On the SAME warm HTTP server: new term matches, old term no longer matches, detail reflects new body, 0 imports.
+    const findNew = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=${encodeURIComponent('omega新词')}`, { headers }).then((r) => r.json());
+    assert.equal(findNew.sourceHealth.localSessions.status, 'ok');
+    assert.equal(findNew.hits.length, 1);
+    assert.equal(findNew.hits[0].id, 'local:codex:ext-cli-cat');
+
+    const findOld = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=${encodeURIComponent('alpha旧词')}`, { headers }).then((r) => r.json());
+    assert.equal(findOld.sourceHealth.localSessions.status, 'ok');
+    assert.equal(findOld.hits.length, 0);
+
+    const readAfter = await fetch(
+      `${h.baseUrl}/api/steward/sessions/read?kind=local_session&id=ext-cli-cat&agent=codex&mode=recent_turns`,
+      { headers },
+    ).then((r) => r.json());
+    assert.equal(readAfter.imported, false);
+    assert.match(readAfter.chunks[0].text, /omega新词/);
+    assert.match(readAfter.chunks[1].text, /omega新词/);
+    assert.doesNotMatch(readAfter.chunks[0].text, /alpha旧词/);
+    assert.equal(h.store.listThreads().length, threadCountBefore, 'zero threads silently imported');
+
+    // 4. When external history read fails, surface explicit degraded source health / 503 instead of stale ok/empty content.
+    failExternalRead = true;
+    const failedFind = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=${encodeURIComponent('omega新词')}`, { headers }).then((r) => r.json());
+    assert.equal(failedFind.sourceHealth.localSessions.status, 'stale');
+    assert.equal(failedFind.sourceHealth.localSessions.reason, 'external_history_read_failed');
+
+    const failedReadRes = await fetch(
+      `${h.baseUrl}/api/steward/sessions/read?kind=local_session&id=ext-cli-cat&agent=codex&mode=recent_turns`,
+      { headers },
+    );
+    assert.equal(failedReadRes.status, 503);
+
+    // 5. Once readable again, the same warm server recovers cleanly.
+    failExternalRead = false;
+    const recoveredFind = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=${encodeURIComponent('omega新词')}`, { headers }).then((r) => r.json());
+    assert.equal(recoveredFind.sourceHealth.localSessions.status, 'ok');
+    assert.equal(recoveredFind.hits.length, 1);
+  } finally {
+    await h.close();
+    rmSync(transcriptDir, { recursive: true, force: true });
   }
 });

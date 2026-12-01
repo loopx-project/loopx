@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     capture_first_party_host_goal_ref,
@@ -13,6 +14,7 @@ from ..control_plane.goals.first_party_host_admission import (
 from ..control_plane.operator_provider import operator_provider_environ
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.turn_envelope import compose_turn_decision
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.runtime.status_projection_cache import (
     resolve_status_projection_cache_runtime_root,
 )
@@ -55,6 +57,34 @@ def handle_turn_command(
 ) -> int | None:
     if args.command != "turn":
         return None
+    with effect_runtime_request_scope():
+        return _handle_turn_command_scoped(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=runtime_root_arg,
+            output_format=output_format,
+            print_payload=print_payload,
+            native_host_runner=native_host_runner,
+            native_session_binding_resolver=native_session_binding_resolver,
+            native_execution_preparer=native_execution_preparer,
+            native_completion_lease_resolver=native_completion_lease_resolver,
+            native_task_validator=native_task_validator,
+        )
+
+
+def _handle_turn_command_scoped(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    runtime_root_arg: str | None,
+    output_format: FormatSelector,
+    print_payload: PrintPayload,
+    native_host_runner: Callable[..., dict[str, Any]] | None = None,
+    native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
+    native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
+    native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
+) -> int | None:
     inspection_result = handle_turn_journal_inspection(
         args,
         registry_path=registry_path,
@@ -90,6 +120,9 @@ def handle_turn_command(
             raise ValueError("a native task validator requires its original host connection")
         if native_execution_preparer is not None and native_host_runner is None:
             raise ValueError("native task preparation requires its original host connection")
+        registry_path, runtime_root_arg = resolve_goal_command_source(
+            registry_path, runtime_root_arg, args.goal_id,
+        )
         runtime_root = resolve_status_projection_cache_runtime_root(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,

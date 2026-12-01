@@ -1008,3 +1008,56 @@ def test_an_operation_that_may_propose_a_team_plan_binds_the_basis_before_its_pr
     replay = start_governed_external_capability(**arguments, execute=True)
     assert replay["transition_receipts"] == started["transition_receipts"]
     assert _journal(tmp_path, started["invocation_id"])["team_plan_state_basis"] == before
+
+
+def test_governed_capability_execution_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    start_revisions: list[str | None] = []
+    reconcile_revisions: list[str | None] = []
+    active: list[str | None] = start_revisions
+
+    reduce_orig = governed_execution._reduce_governed_capability_journal
+    settle_orig = governed_execution._settle_journal_transition_proposals
+
+    def spy_reduce(*args, **kwargs):
+        active.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return reduce_orig(*args, **kwargs)
+
+    def spy_settle(*args, **kwargs):
+        active.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return settle_orig(*args, **kwargs)
+
+    monkeypatch.setattr(governed_execution, "_reduce_governed_capability_journal", spy_reduce)
+    monkeypatch.setattr(governed_execution, "_settle_journal_transition_proposals", spy_settle)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    args = _start_arguments(tmp_path)
+    started = start_governed_external_capability(**args, execute=True)
+    assert len(start_revisions) >= 2
+    assert start_revisions[0] is not None and len(set(start_revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    active = reconcile_revisions
+    reconciled = reconcile_governed_external_capability(
+        run_dir=args["run_dir"],
+        invocation_id=started["invocation_id"],
+        writeback=lambda ctx: {
+            "ok": True,
+            "appended": True,
+            "settlement_identity": ctx["settlement_identity"],
+            "effect_receipt_digest": ctx["effect_receipt_digest"],
+        },
+        spend=lambda ctx: {
+            "ok": True,
+            "appended": True,
+            "settlement_identity": ctx["settlement_identity"],
+        },
+    )
+    assert reconciled["status"] == "committed"
+    assert len(reconcile_revisions) >= 2
+    assert reconcile_revisions[0] is not None and len(set(reconcile_revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

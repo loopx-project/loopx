@@ -26,6 +26,7 @@ from ...capabilities.native_chat.steward_turn_common import (
     as_dict_list,
     as_mapping,
     as_optional_dict,
+    has_committed_steward_result,
 )
 from ...capabilities.periodic_report.cadence_journal import read_cadence_journal
 from ...capabilities.periodic_report.incremental import commit_periodic_report_publication_cursor
@@ -170,16 +171,7 @@ class LarkStewardReports:
             or request.get("report_subscription_revision") != window["subscription_revision"]
         ):
             raise ValueError("the original report Turn changed identity")
-        native = as_mapping(as_mapping(turn.get("response")).get("native_loopx"))
-        if native.get("status") == "committed":
-            return turn
-        # A host response can be lost after native settlement. The original
-        # immutable result event is also sufficient; no second model is run.
-        events = self.controller.store.events_after(str(actor["session_id"]), str(turn["turn_id"]), None)
-        if any(
-            row.get("kind") == "native_loopx.result" and as_mapping(row.get("payload")).get("status") == "committed"
-            for row in events
-        ):
+        if has_committed_steward_result(self.controller.store, turn, runtime_root=self.reports.root, include_response=True):
             return turn
         return None
 
@@ -215,14 +207,9 @@ class LarkStewardReports:
                         or req.get("actor") != actor
                     ):
                         raise ValueError("the monitor report Turn changed identity")
-                    native = as_mapping(as_mapping(turn.get("response")).get("native_loopx"))
-                    committed = native.get("status") == "committed" or any(
-                        row.get("kind") == "native_loopx.result"
-                        and isinstance(row.get("payload"), dict)
-                        and as_mapping(row.get("payload")).get("status") == "committed"
-                        for row in self.controller.store.events_after(session_id, turn_id, None)
-                    )
-                    if not committed:
+                    if not has_committed_steward_result(
+                        self.controller.store, turn, runtime_root=self.reports.root, include_response=True,
+                    ):
                         continue
 
                     def current(b_id: str = binding_id, expected_actor: dict[str, object] = actor) -> bool:

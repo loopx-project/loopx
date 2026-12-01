@@ -1789,3 +1789,33 @@ def test_bound_steward_survives_repeated_sync_timestamp_churn_but_rejects_semant
     else:
         assert result["goals"] == []
         assert result["warnings"] == ["external_authorization_changed"]
+
+
+def test_collect_manager_turn_context_shares_single_effect_runtime_request_scope(
+    monkeypatch, tmp_path
+):
+    from loopx.control_plane import effect_runtime
+
+    revisions = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def spy_cache_enabled(**_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return False
+
+    def spy_manager_turn_context(*_args, **_kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"goals": [], "warnings": []}
+
+    monkeypatch.setattr(context, "is_manager_turn_context_cache_enabled", spy_cache_enabled)
+    monkeypatch.setattr(context, "manager_turn_context", spy_manager_turn_context)
+
+    result = context.collect_manager_turn_context(
+        None,
+        {"channel_id": "manager", "goal_id": "anchor"},
+        tmp_path,
+    )
+    assert result == {"goals": [], "warnings": []}
+    assert len(revisions) == 2
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

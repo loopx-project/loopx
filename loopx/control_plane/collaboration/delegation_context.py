@@ -13,7 +13,7 @@ import shlex
 from typing import Any
 
 from ...agent_registry import registered_agent_ids_for_goal
-from ..effect_runtime import EffectRuntimeRemoteError
+from ..effect_runtime import EffectRuntimeRemoteError, effect_runtime_request_scope
 from ..operator_provider import operator_provider_environ
 from ..projects.registry_codec import load_registry
 from ..turn_driver.host_binding import managed_executor_binding_from_host_args
@@ -99,6 +99,7 @@ def delegated_turn_context_arguments(service, row: dict) -> list[str]:
         "operation_id": row["identity"]["operation_id"]})]
 
 
+@effect_runtime_request_scope()
 def delegated_turn_context(
     locator_json: str, *, registry_path: Path, runtime_root: Path,
     goal_id: str, agent_id: str, todo_id: str | None, turn_instance_id: str | None,

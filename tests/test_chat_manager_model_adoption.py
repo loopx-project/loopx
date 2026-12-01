@@ -604,6 +604,8 @@ def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(m
         manager_executor_allocation=manager_executor_allocation(runtime, environ={}))
     sid = original["session_id"]
     store.update_session(sid, agent_model_id="gemini-4-argon-high")
+    for i in range(30):
+        store.append_message(sid, role="agent", text=f"Long historical response {i} " + "x" * 6000)
     store.append_message(sid, role="user", text="Keep the original audience and outstanding work.")
     turn, _ = store.create_turn(sid, client_turn_id=client, message="New work.")
     store.update_turn(sid, turn["turn_id"], status=status)
@@ -636,7 +638,9 @@ def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(m
         assert current["upstream_context_history"][-1]["thread_id"] == original["upstream_thread_id"]
         assert current["upstream_context_history"][-1]["agent_id"] == "antigravity"
         assert starts[-1][0]["agent_id"] == "codex" and starts[-1][0]["resume_thread_id"] is None
-        assert starts[-1][0]["history"] == [{"role": "user", "content": "Keep the original audience and outstanding work."}]
+        assert starts[-1][0]["history"][-1] == {"role": "user", "content": "Keep the original audience and outstanding work."}
+        assert len(starts[-1][0]["history"]) < 24
+        assert "Long historical response 0 " in store.messages(sid)[0]["text"]
     else:
         assert observed == [] and len(starts) == 1 and current["agent_id"] == "antigravity"
     recorded = store.load_turn(sid, turn["turn_id"])
@@ -644,7 +648,7 @@ def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(m
     assert recorded == before
     if status == "queued" and client == "new-input":
         assert preparation["source_thread_id"] == original["upstream_thread_id"]
-        assert preparation["planned_method"] == "thread/start" and preparation["history_message_count"] == 1
+        assert preparation["planned_method"] == "thread/start" and preparation["history_message_count"] == len(starts[-1][0]["history"])
     else:
         assert preparation is None
 

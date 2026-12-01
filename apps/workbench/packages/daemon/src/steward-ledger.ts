@@ -191,10 +191,6 @@ export class StewardLedgerService {
     string,
     { updatedAt: string; title: string; priorKey: string; eventCount: number; text: string; sha256: string }
   >();
-  private cachedExternalDocs = new Map<
-    string,
-    { updatedAt: string | null; title: string; text: string; sha256: string; chunks: StewardSessionReadChunk[] }
-  >();
 
   constructor(private readonly deps: StewardLedgerDeps) {
     this.gramIndex = new GramExclusionIndex(deps.dataDir);
@@ -614,14 +610,11 @@ export class StewardLedgerService {
     return docs;
   }
 
-  private async loadExternalDoc(ext: ExternalSession): Promise<{ text: string; sha256: string; chunks: StewardSessionReadChunk[] }> {
-    const key = `${ext.agent}:${ext.sessionId}`;
-    const cached = this.cachedExternalDocs.get(key);
-    if (cached && cached.updatedAt === ext.updatedAt && cached.title === ext.title) {
-      return cached;
-    }
-
+  private async loadExternalDoc(
+    ext: ExternalSession,
+  ): Promise<{ text: string; sha256: string; chunks: StewardSessionReadChunk[]; historyReadFailed: boolean }> {
     const chunks: StewardSessionReadChunk[] = [];
+    let historyReadFailed = false;
     const adapter = this.deps.adapters?.get(ext.agent);
     if (adapter?.loadHistory) {
       try {
@@ -640,7 +633,7 @@ export class StewardLedgerService {
           }
         }
       } catch {
-        // Read-only best effort: if a CLI file is unreadable, title/cwd metadata still indexes.
+        historyReadFailed = true;
       }
     }
 
@@ -653,10 +646,7 @@ export class StewardLedgerService {
     ]
       .filter(Boolean)
       .join('\n');
-    const sha256 = sha256Text(text);
-    const entry = { updatedAt: ext.updatedAt, title: ext.title, text, sha256, chunks };
-    this.cachedExternalDocs.set(key, entry);
-    return entry;
+    return { text, sha256: sha256Text(text), chunks, historyReadFailed };
   }
 
   async sessionsFind(opts: {
@@ -699,6 +689,11 @@ export class StewardLedgerService {
     const externalDocs = await Promise.all(
       externalSessions.map(async (ext) => ({ ext, doc: await this.loadExternalDoc(ext) })),
     );
+    const hasExternalHistoryFailure = externalDocs.some(({ doc }) => doc.historyReadFailed);
+    const effectiveLocalHealth: StewardSourceHealthEntry =
+      hasExternalHistoryFailure && lsHealth.status === 'ok'
+        ? { ...lsHealth, status: 'stale', reason: 'external_history_read_failed' }
+        : lsHealth;
 
     const indexedInputs = [
       ...threadDocs.map((d) => ({
@@ -706,11 +701,13 @@ export class StewardLedgerService {
         text: d.docText,
         contentSha256: d.contentSha256,
       })),
-      ...externalDocs.map(({ ext, doc }) => ({
-        docId: `local:${ext.agent}:${ext.sessionId}`,
-        text: doc.text,
-        contentSha256: doc.sha256,
-      })),
+      ...externalDocs
+        .filter(({ doc }) => !doc.historyReadFailed)
+        .map(({ ext, doc }) => ({
+          docId: `local:${ext.agent}:${ext.sessionId}`,
+          text: doc.text,
+          contentSha256: doc.sha256,
+        })),
     ];
 
     if (!existsSync(this.gramIndex.searchDir)) {
@@ -827,14 +824,14 @@ export class StewardLedgerService {
       return a.hit.id.localeCompare(b.hit.id);
     });
 
-    const revision = this.buildRevisionKey(true, allThreads, externalSessions, lsHealth, Math.floor(nowMs / 60_000));
+    const revision = this.buildRevisionKey(true, allThreads, externalSessions, effectiveLocalHealth, Math.floor(nowMs / 60_000));
     return {
       query: rawQuery,
       revision,
       indexStatus: 'ready',
       sourceHealth: {
         workbenchThreads: { status: 'ok', scannedAt: nowIso, itemCount: folded.length },
-        localSessions: lsHealth,
+        localSessions: effectiveLocalHealth,
       },
       hits: scored.slice(0, limit).map((s) => s.hit),
     };
@@ -902,6 +899,9 @@ export class StewardLedgerService {
         throw new HttpError(404, 'session_not_found');
       }
       const doc = await this.loadExternalDoc(found);
+      if (doc.historyReadFailed) {
+        throw new HttpError(503, 'external_history_unavailable');
+      }
       const { chunks, nextCursor } = this.boundChunks(doc.chunks, mode, opts.cursor ?? null, maxChars);
       return {
         id: `local:${found.agent}:${found.sessionId}`,

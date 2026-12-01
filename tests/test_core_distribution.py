@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,24 @@ def _prepare_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
+    from loopx import __version__
+
+    staged = _prepare_module().prepare_meta_source(tmp_path / "meta-source")
+    assert (staged / "VERSION").read_text(encoding="utf-8").strip() == __version__
+    dependencies = (staged / "requires-release.txt").read_text(encoding="utf-8").splitlines()
+    assert dependencies == [
+        f"loopx-core=={__version__}",
+        f"loopx-workspace=={__version__}",
+        f"loopx-capability-agent-turn-recall=={__version__}",
+        f"loopx-capability-benchmark-toolkit=={__version__}",
+        f"loopx-capability-issue-fix=={__version__}",
+        f"loopx-capability-pull-request-review=={__version__}",
+        f"loopx-capability-research=={__version__}",
+    ]
+    assert not (staged / "loopx").exists()
 
 
 def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
@@ -298,6 +317,28 @@ def _resume_without_adapter(arguments, turn_key, *, needs_validator):
         argument for index, argument in enumerate(arguments)
         if argument not in omit and (index == 0 or arguments[index - 1] not in omit)
     ] + ["--resume-turn-key", turn_key]
+
+
+def test_installed_core_preserves_published_console_scripts(core_python, tmp_path, without_node):
+    published = tomllib.loads((REPOSITORY / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
+    probe = """import json
+from importlib.metadata import distribution
+print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core").entry_points
+                  if entry.group == "console_scripts"}))
+"""
+    environment = _environment(core_python, without_node)
+    scripts = subprocess.run([core_python, "-I", "-c", probe], cwd=tmp_path, env=environment,
+                             capture_output=True, text=True, check=True, timeout=30)
+    assert json.loads(scripts.stdout) == published
+
+    for command in published:
+        launcher = Path(core_python).with_name(f"{command}.exe" if os.name == "nt" else command)
+        arguments = ["--doctor"] if command == "loopx-lark-provider" else ["--help"]
+        result = subprocess.run([launcher, *arguments], cwd=tmp_path, env=environment,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (command, result.stdout, result.stderr)
+        if arguments == ["--help"]:
+            assert "usage:" in result.stdout.lower(), (command, result.stdout)
 
 
 def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp_path):
