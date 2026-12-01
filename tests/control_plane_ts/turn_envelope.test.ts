@@ -540,6 +540,33 @@ test("complete recovery keeps request and replan identity qualification with the
   }
 });
 
+test("a blocked prior replan keeps its settlement readback without binding the new Turn", () => {
+  const source = payload();
+  source.selected_todo = null;
+  source.effective_action = "unsettled_host_turn_recovery";
+  const interaction = source.interaction_contract as JsonObject;
+  const agent = interaction.agent_channel as JsonObject;
+  agent.delivery_allowed = false;
+  const identity = settlementIdentityPayload({
+    goal_id: "goal-turn-envelope", agent_id: "agent-ts",
+    replan_obligation_id: "replan-original", turn_instance_id: "original-turn",
+  });
+  const settlement = {schema_version: "quota_settlement_plan_v1", identity, ordered_steps: []};
+  (interaction.cli_channel as JsonObject).settlement_plan = settlement;
+  const compose = () => evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const plan = (payload: JsonObject) => evaluateTurnEnvelope({
+    operation: "planning_facts", payload, turn_instance_id: "fresh-turn",
+  });
+  const facts = plan(compose());
+  assert.equal(facts.route, "blocked");
+  assert.equal(facts.scoped_settlement_identity, null);
+  assert.equal(facts.scoped_identity_error, null);
+  assert.deepEqual(((facts.work as JsonObject).writeback as JsonObject).settlement_plan, settlement);
+
+  agent.delivery_allowed = true;
+  assert.throws(() => plan(compose()), /settlement identity does not match/);
+});
+
 test("complete validation and replan reads preserve the original shared source", () => {
   const source = payload(), interaction = source.interaction_contract as JsonObject;
   const authoring = {instruction: "Preserve every original requirement and stop. ".repeat(40),

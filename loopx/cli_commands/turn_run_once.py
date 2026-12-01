@@ -15,9 +15,12 @@ from ..capabilities.explore.composition_frontier import (
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
 from ..control_plane.agents.workspace_guard import capture_delivery_workspace
+from ..control_plane.effect_program import SettlementBindingKind
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
+    FirstPartyHostRuntimeRejected,
 )
+from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.execution_preparation import (
     prepared_lease_receipt_fields,
     read_active_task_lease_epoch,
@@ -113,6 +116,7 @@ def execute_turn_run_once(
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
+    prior_launch_recovery: Mapping[str, Any] | None = None
     try:
         if args.execute and goal_admission is None:
             # Cached-result recovery still requires the current Goal lifetime.
@@ -746,11 +750,20 @@ def execute_turn_run_once(
 
         host_runner: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
         session_binding_resolver = None
+        native_dsh_dispatch = (
+            args.host == "dsh"
+            and not getattr(args, "dsh_operation_module", None)
+            and not getattr(args, "dsh_runner", None)
+            and settlement_identity.binding_kind in (
+                SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN,
+            )
+        )
 
         def current_launch_decision(current_registry: Path) -> Mapping[str, Any]:
+            nonlocal prior_launch_recovery
             # Native and stdio transports recheck the original work at launch.
             # A global route checks its source even if the mirror is unchanged.
-            return current_turn_host_launch_decision(
+            launch = current_turn_host_launch_decision(
                 args, registry_path=current_registry, runtime_root=runtime_root,
                 identity=settlement_identity,
                 planned_effective_action=execution_context["effective_action"],
@@ -758,6 +771,38 @@ def execute_turn_run_once(
                 scheduler_execution_context=payload.get("scheduler_execution_context") or {},
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
+                fresh_dispatch=native_dsh_dispatch,
+            )
+            if native_dsh_dispatch:
+                current = launch["current"]
+                recovery = current.get("unsettled_host_turn_recovery")
+                if (current.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
+                        and isinstance(recovery, Mapping)):
+                    prior_launch_recovery = recovery
+            return launch
+
+        def bind_heartbeat_settlement_receipt(*, host_dispatch_turn_key: str | None = None) -> None:
+            replan_packet = execution_context["replan_action_packet"]
+            capability_guard = (
+                replan_packet.get("capability_guard")
+                if isinstance(replan_packet, Mapping)
+                else None
+            )
+            ensure_turn_heartbeat_settlement_receipt(
+                runtime_root,
+                settlement_identity,
+                semantic_replan_guard_scoped=replan_guard_scoped,
+                semantic_replan_obligation_id=replan_obligation_id,
+                semantic_replan_capability_guard=capability_guard,
+                quota_spend_source=(
+                    quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
+                    if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None
+                    else None
+                ),
+                goal_ref=goal_ref,
+                task_lease_proof=task_lease_proof,
+                task_lease_epoch=task_lease_epoch,
+                host_dispatch_turn_key=host_dispatch_turn_key,
             )
 
         if args.host == "codex-app-server":
@@ -805,6 +850,10 @@ def execute_turn_run_once(
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
+                    before_prompt=(partial(
+                        bind_heartbeat_settlement_receipt,
+                        host_dispatch_turn_key=transaction["turn_key"],
+                    ) if native_dsh_dispatch else None),
                 )
             if dsh_operation or (not getattr(args, "dsh_runner", None)
                                  and (payload.get("session") or {}).get("action") == "resume"):
@@ -845,29 +894,6 @@ def execute_turn_run_once(
 
             settlement_admission = codex_settlement_admission
 
-        def bind_heartbeat_settlement_receipt() -> None:
-            replan_packet = execution_context["replan_action_packet"]
-            capability_guard = (
-                replan_packet.get("capability_guard")
-                if isinstance(replan_packet, Mapping)
-                else None
-            )
-            ensure_turn_heartbeat_settlement_receipt(
-                runtime_root,
-                settlement_identity,
-                semantic_replan_guard_scoped=replan_guard_scoped,
-                semantic_replan_obligation_id=replan_obligation_id,
-                semantic_replan_capability_guard=capability_guard,
-                quota_spend_source=(
-                    quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                    if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None
-                    else None
-                ),
-                goal_ref=goal_ref,
-                task_lease_proof=task_lease_proof,
-                task_lease_epoch=task_lease_epoch,
-            )
-
         def on_managed_start_admitted() -> None:
             if settlement_identity.request_subject is not None:
                 require_current_request_operation(request_locator, settlement_identity,
@@ -891,6 +917,20 @@ def execute_turn_run_once(
                 getattr(args, "validation_command_json", None),
             ) else None,
         )
+
+        def admit_managed_start(identity: Mapping[str, Any]) -> dict[str, Any]:
+            if native_dsh_dispatch and not getattr(args, "resume_turn_key", None):
+                # The plan can predate another Turn's dispatch. Recheck inside
+                # the executing lane before reserving cadence or binding work.
+                admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(
+                    registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref,
+                    agent_id=args.agent_id,
+                )
+                with admission.with_launch_decision(current_launch_decision).launch_lifetime(
+                    operation="dsh_turn_launch",
+                ):
+                    pass
+            return managed_cadence.admit(identity)
 
         quiet_turn_option: bool | dict[str, Any] = False
         if getattr(args, "quiet_turn", False):
@@ -935,7 +975,7 @@ def execute_turn_run_once(
             post_settlement=(configured_post_settlement(
                 payload, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
             ) if args.execute else None),
-            admit_start=managed_cadence.admit if args.execute else None,
+            admit_start=admit_managed_start if args.execute else None,
             confirm_start=managed_cadence.confirm if args.execute else None,
             goal_admission=goal_admission,
             host_launch_guard=(partial(
@@ -970,6 +1010,13 @@ def execute_turn_run_once(
             result["error"] = result["reason"]
         return result
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
+        if (isinstance(exc, FirstPartyHostRuntimeRejected) and exc.code == "goal_launch_not_allowed"
+                and prior_launch_recovery is not None):
+            # The launch check runs before cadence reservation, journal
+            # publication, and submission. The prior Turn carries the debt.
+            return build_turn_error_payload(
+                payload, exc, turn_command="run-once", prior_recovery=prior_launch_recovery,
+            )
         from ..usage_ping import capture_failure
 
         capture_failure(exc)
