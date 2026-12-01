@@ -14,7 +14,7 @@ from ..control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     local_authority_is_promoted,
 )
-from ..control_plane.effect_runtime import effect_runtime_result
+from ..control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..control_plane.quota.effect_program import SettlementBindingKind
 from ..control_plane.quota.settlement import (
     SettlementFailureKind,
@@ -158,6 +158,7 @@ def _thin_claim_projection(payload: dict[str, object], route: Sequence[str]) -> 
     }
 
 
+@effect_runtime_request_scope()
 def handle_todo_command(
     args: argparse.Namespace,
     *,

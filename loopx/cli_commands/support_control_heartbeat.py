@@ -10,6 +10,7 @@ from ..agent_registry import (
     registered_agent_ids_from_registry,
     require_registered_agent_id,
 )
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -18,6 +19,7 @@ PrintPayload = Callable[
 FormatSelector = Callable[..., str]
 
 
+@effect_runtime_request_scope()
 def handle_heartbeat_prequota_command(
     args: argparse.Namespace,
     *,
@@ -61,6 +63,7 @@ def handle_heartbeat_prequota_command(
     return 0
 
 
+@effect_runtime_request_scope()
 def handle_heartbeat_prompt_command(
     args: argparse.Namespace,
     *,

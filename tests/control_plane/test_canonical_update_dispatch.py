@@ -407,3 +407,28 @@ def test_unpromoted_facade_rejects_create_and_update_without_writes(
         }
     assert state.read_bytes() == before
     assert not (tmp_path / "runtime" / "authority").exists()
+
+
+def test_handle_todo_command_shares_request_scope(tmp_path, monkeypatch, capsys):
+    from loopx.control_plane import effect_runtime
+
+    registry, runtime, _state = promoted_create_fixture(tmp_path, provider="sqlite")
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc = main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "todo", "add", "--goal-id", "goal-a", "--role", "agent",
+        "--claimed-by", "agent-a", "--text", "Verify handle_todo_command request scope",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and seen
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

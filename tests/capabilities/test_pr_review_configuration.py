@@ -167,3 +167,38 @@ def test_goal_editor_save_clear_and_cli_observe_the_same_policy(
     )
     assert cleared["written"] is True
     assert configuration_summary(json.loads(registry.read_text())["goals"][0]) is None
+
+
+def test_handle_pr_review_command_shares_request_scope(tmp_path, monkeypatch, capsys) -> None:
+    from canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({
+        "common_runtime_root": str(tmp_path / "runtime"),
+        "goals": [{"id": "review-goal", "repo": str(tmp_path), "status": "active"}],
+    }))
+    fixtures = runpy.run_path(str(Path(__file__).parents[1] / "test_pr_review_github_scan.py"))
+    pr = fixtures["_merge_ready_pr"]()
+    fixture = tmp_path / "prs.json"
+    fixture.write_text(json.dumps({"repository": "owner/repo", "pull_requests": [pr]}))
+
+    seen: list[tuple[str, object]] = []
+    original = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    code = main([
+        "--registry", str(registry), "--format", "json",
+        "pr-review", "--fixture", str(fixture), "--goal-id", "review-goal",
+    ])
+    capsys.readouterr()
+    assert code == 0 and len(seen) >= 2
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
