@@ -7,6 +7,7 @@ import type { ReceiptLogStat } from "../runtime/receipt_log_snapshot.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { monitorScopeGeneration, normalizeMonitorChangeScope } from "./monitor_scope.ts";
 import {
+  jsonObject,
   optionalNonEmptyString,
   requireInteger,
   requireJsonObject,
@@ -677,14 +678,37 @@ function diagnosedCondition(condition: JsonObject, waitingTodoId: string): JsonO
   };
 }
 
+function matchingResumeCondition(condition: JsonObject, waitingTodo: JsonObject): ResumeSpec | null {
+  const spec = parseResumeWhen(waitingTodo.resume_when);
+  return spec && condition.schema_version === "todo_resume_condition_v0"
+    && condition.resume_when === spec.normalized && condition.kind === spec.kind
+    && (condition.target === undefined || condition.target === spec.target) ? spec : null;
+}
+
+function runtimeResumeClock(condition: JsonObject, target: string) {
+  const scheduled = resumeTimestamp(target);
+  const evaluated = resumeTimestamp(String(condition.evaluated_at ?? ""));
+  return scheduled && evaluated && condition.clock_provider === "runtime_clock"
+    && condition.scheduled_for === scheduled.iso ? {scheduled, evaluated} : null;
+}
+
+/** The same clock deadline still identifies an earlier observation after it becomes due. */
+export function todoResumeClockDeadline(todo: JsonObject): bigint | null {
+  const condition = jsonObject(todo.resume_condition);
+  const spec = condition && matchingResumeCondition(condition, todo);
+  if (!condition || spec?.kind !== "resume_at"
+      || diagnoseTodoResumeCondition(condition, String(todo.todo_id)).state === "invalid") return null;
+  const clock = runtimeResumeClock(condition, spec.target);
+  return clock && condition.satisfied === (clock.evaluated.microseconds >= clock.scheduled.microseconds)
+    ? clock.scheduled.microseconds : null;
+}
+
 /** Validate the pending dependency facts used by a Turn's blocked receipt. */
 export function resumeConditionHasRegisteredPendingTarget(
   condition: JsonObject, waitingTodo: JsonObject,
 ): boolean {
-  const spec = parseResumeWhen(waitingTodo.resume_when);
-  if (!spec || condition.resume_when !== spec.normalized || condition.kind !== spec.kind
-    || (condition.target !== undefined && condition.target !== spec.target)) return false;
-  if (condition.schema_version !== "todo_resume_condition_v0" || condition.satisfied !== false
+  const spec = matchingResumeCondition(condition, waitingTodo);
+  if (!spec || condition.satisfied !== false
     || diagnoseTodoResumeCondition(condition, String(waitingTodo.todo_id)).state !== "pending") return false;
   if ((spec.kind === "todo_done" || spec.kind === "monitor_changed")
     && (condition.target_todo_id !== spec.target || spec.target === waitingTodo.todo_id)) return false;
@@ -713,15 +737,11 @@ export function resumeConditionHasRegisteredPendingTarget(
       return false;
     }
     case "resume_at": {
-      const scheduled = resumeTimestamp(spec.target);
-      const evaluated = resumeTimestamp(String(condition.evaluated_at ?? ""));
-      return scheduled !== null && evaluated !== null
-        && condition.clock_provider === "runtime_clock"
-        && condition.scheduled_for === scheduled.iso
+      const clock = runtimeResumeClock(condition, spec.target);
+      return clock !== null && clock.evaluated.microseconds < clock.scheduled.microseconds
         && condition.material_change === false
         && condition.material_change_generation === 0
-        && condition.resume_receipt === null
-        && evaluated.microseconds < scheduled.microseconds;
+        && condition.resume_receipt === null;
     }
     default: return false;
   }
