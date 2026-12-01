@@ -14,22 +14,40 @@ from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, 
 from importlib.util import find_spec
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shlex
 from typing import Any
 
 
 def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
-    """Select the existing distribution, or the standalone core when absent.
+    """Select the runtime distribution recorded by the installation.
 
-    Callers still verify that its RECORD owns their actual imported file.
-    Missing metadata, redirected records and content checks keep their original
-    failure behavior.
+    A dependency-only loopx wheel delegates ownership to its exact Core
+    release. Callers still verify that the selected RECORD owns their files.
     """
     try:
-        return lookup("loopx")
+        installed = lookup("loopx")
     except PackageNotFoundError:
         return lookup("loopx-core")
+
+    requirements = getattr(installed, "requires", None)
+    if not requirements or f"loopx-core=={installed.version}" not in requirements:
+        return installed
+
+    records = distribution_recorded_files(installed)
+    if not records:
+        return installed
+    metadata_dir = PurePosixPath(f"loopx-{installed.version}.dist-info")
+    for name, _ in records:
+        path = PurePosixPath(name)
+        if not path.is_relative_to(metadata_dir) or path == metadata_dir or ".." in path.parts:
+            return installed
+
+    try:
+        core = lookup("loopx-core")
+    except PackageNotFoundError:
+        return installed
+    return core if core.version == installed.version else installed
 
 
 def distribution_record_path(item: PackagePath) -> Path:
@@ -256,6 +274,13 @@ class PythonInstallOwner:
     environment: str | None = None
 
 
+SPLIT_UPDATE_GUIDANCE = (
+    "Install the intended split release in a separate environment and run "
+    "`loopx doctor --installation-only --deep` there. Reconcile outstanding work "
+    "before switching to that environment's executable."
+)
+
+
 def _powershell_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
@@ -315,6 +340,10 @@ def python_distribution_upgrade_command(
     doctor_command: str,
     distribution_name: str = "loopx",
 ) -> str | None:
+    if distribution_name == "loopx-core":
+        # Core may share its version with installed peers that pin it exactly.
+        # An unqualified package upgrade can break that composition.
+        return None
     if owner.manager == "pipx":
         package_command = f"pipx upgrade {shlex.quote(owner.environment or distribution_name)}"
     elif owner.manager == "pip":
