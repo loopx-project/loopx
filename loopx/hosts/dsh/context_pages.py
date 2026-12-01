@@ -3,26 +3,33 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import stat
 from collections.abc import Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
+from itertools import islice
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
 from ...control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
 from ...control_plane.runtime.document_io import atomic_write_state_text
 from ...control_plane.turn_driver.decision_capture import (
     context_selection_view,
     decision_capture_sha256,
+    private_capture_uid,
     read_context_capture_file,
 )
 from ...control_plane.turn_driver.journal_store import TURN_KEY_RE
+from ...file_lock import _open_lock_descriptor, _try_acquire_kernel_lock, try_exclusive_file_lock
 
 
 # The native SDK clips long individual lines. A 768-byte window leaves room
 # for JSON escaping (including backslashes in the source) and line numbers.
 _SOURCE_BYTES_PER_LINE = 768
 _LINES_PER_READ = 4
+_MAX_REAP_ENTRIES = 48
 
 DSH_CAPTURE_READ_INSTRUCTION = (
     "For required additional detail, use DSH read with detail_ref.dsh_read.file_path. "
@@ -73,6 +80,54 @@ def _write_pages(
     }
 
 
+def _remove_attempt(directory: Path, lock: Path) -> None:
+    try:
+        shutil.rmtree(directory)
+    except FileNotFoundError:
+        if directory.exists():
+            return  # A child disappeared, but the attempt still needs cleanup.
+    except OSError:
+        return  # Keep the lock marker so a later attempt can retry cleanup.
+    with suppress(OSError):
+        lock.unlink(missing_ok=True)
+
+
+def _reap_abandoned_attempts(root: Path) -> None:
+    with os.scandir(root) as entries:
+        for entry in islice(entries, _MAX_REAP_ENTRIES):
+            name, suffix = os.path.splitext(entry.name)
+            if (suffix != ".lock" or len(name) != 32
+                    or any(character not in "0123456789abcdef" for character in name)):
+                continue
+            with suppress(OSError):
+                lock = root / entry.name
+                descriptor = _open_lock_descriptor(lock, flags=os.O_RDWR)
+                with os.fdopen(descriptor, "r+", encoding="utf-8") as owner:
+                    if _try_acquire_kernel_lock(owner):
+                        _remove_attempt(root / name, lock)
+
+
+@contextmanager
+def _attempt_directory(capture_dir: Path) -> Iterator[Path]:
+    root = capture_dir / ".dsh-context"
+    root.mkdir(mode=0o700, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != private_capture_uid() or info.st_mode & 0o077:
+        raise ValueError("DSH pages require a private staging directory")
+    _reap_abandoned_attempts(root)
+    directory = root / uuid4().hex
+    # Acquire the sibling lock before publishing the directory. Only this
+    # projection depends on the attempt lifetime; the source stays separate.
+    with try_exclusive_file_lock(directory, preserve_holder=True) as lock:
+        if lock is None:
+            raise RuntimeError("DSH context staging is busy")
+        directory.mkdir(mode=0o700)
+        try:
+            yield directory
+        finally:
+            _remove_attempt(directory, lock)
+
+
 @contextmanager
 def dsh_context_pages(
     request: Mapping[str, Any], *, capture_dir: Path,
@@ -114,7 +169,5 @@ def _prepare_pages(
         return None
     digest = decision_capture_sha256(observation)
     path, raw, document = read_context_capture_file(str(path), digest, private=True)
-    directory = cleanup.enter_context(TemporaryDirectory(
-        prefix=".dsh-context-", dir=path.parent, ignore_cleanup_errors=True,
-    ))
-    return _write_pages(Path(directory), raw, digest, document)
+    directory = cleanup.enter_context(_attempt_directory(path.parent))
+    return _write_pages(directory, raw, digest, document)

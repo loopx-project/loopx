@@ -96,7 +96,9 @@ Add `--dsh-context-pages` to an ordinary `loopx turn run-once --host dsh`
 invocation to read saved context with DSH's native `read` tool. The host supplies
 the shared first-read selection and the full original in a private, line-addressed
 view. Read the range needed for the current task. The view is available for the
-attempt and carries the original Turn identity. A missing or unverifiable view
+attempt and carries the original Turn identity. A later opted-in attempt reclaims
+abandoned page directories in bounded batches while other attached attempts retain
+their pages. Cleanup is limited to these temporary copies. A missing or unverifiable view
 leaves the checked inline task and existing recovery reference available. Omit
 the flag to return to the existing reader. The original contract governs Turn
 and tool authority.
@@ -107,7 +109,8 @@ attempt creates its page reference after the preflight measurement.
 在普通的 `loopx turn run-once --host dsh` 调用中加入
 `--dsh-context-pages`，可通过 DSH 的原生 `read` 逐行读取共享的首读选段
 和完整的原始观察，按当前任务选择所需段落。分页文件为本次执行临时生成，
-引用绑定原 Turn。分页不可用时，仍可使用已校验的内联任务和原有恢复引用。
+引用绑定原 Turn。后续启用分页的尝试会分批回收已中断尝试的分页目录，保留仍在运行的
+尝试所用分页。清理范围仅限临时副本。分页不可用时，仍可使用已校验的内联任务和原有恢复引用。
 省略开关即可恢复原读取方式。读取只提供证据，执行权限仍由原契约约束。
 原生分页在预检计量之后才创建引用。同时启用 EpochReset 时会选择 KeepRaw。
 
