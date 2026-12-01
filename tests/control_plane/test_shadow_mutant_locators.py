@@ -26,3 +26,21 @@ def test_mutation_targets_current_production_source(case) -> None:
         original = (ROOT / relative_path).read_text(encoding="utf-8")
         mutated = edit(original)
         assert mutated != original, f"{case.name}: mutation did not change {relative_path}"
+
+
+def test_project_ssh_host_catalog_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.status import ssh_host_catalog
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"ok": True, "schema_version": "ssh_host_catalog_v0", "hosts": []}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = ssh_host_catalog.project_ssh_host_catalog(["devbox"])
+    assert result["ok"] is True
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

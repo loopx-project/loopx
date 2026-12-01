@@ -84,19 +84,24 @@ def project_ssh_host_catalog(
 ) -> dict[str, object]:
     """Project `ssh_host_catalog_v0` with optional L0 SSH observations via the TypeScript owner."""
 
-    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ..effect_runtime import (
+        EffectRuntimeRejected,
+        effect_runtime_request_scope,
+        effect_runtime_result,
+    )
 
     try:
-        return cast(
-            dict[str, object],
-            effect_runtime_result(
-                "collaboration.session_fabric.project_ssh_host_catalog",
-                {
-                    "configured_aliases": list(configured_aliases),
-                    "observations": [dict(item) for item in (observations or ())],
-                },
-            ),
-        )
+        with effect_runtime_request_scope():
+            return cast(
+                dict[str, object],
+                effect_runtime_result(
+                    "collaboration.session_fabric.project_ssh_host_catalog",
+                    {
+                        "configured_aliases": list(configured_aliases),
+                        "observations": [dict(item) for item in (observations or ())],
+                    },
+                ),
+            )
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from exc
 
