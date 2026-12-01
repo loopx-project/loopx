@@ -496,6 +496,10 @@ Use the same private capture root across Turns.
 LoopX defaults to the runtime's `context-delivery` directory. Use the returned
 navigation's `quota context-read` commands for the current capture and any exact
 baseline. The file Delta includes the corresponding paths and SHA-256 digests.
+The opt-in Antigravity route defaults to 10,000 bytes per serialized reader
+page so the host can deliver the JSON and cursor together. Follow `next_command`
+through EOF. When a tool cuts a page short, read that range again from the same
+capture with a smaller reader limit.
 A different or missing `ANTIGRAVITY_CONVERSATION_ID` or an unavailable baseline
 returns the current full view. A file baseline does not establish retained
 model input or authorize work. Pass `--context-delivery off` to return to full

@@ -12,9 +12,14 @@ from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
 )
+from ..control_plane.scheduler.execution_context import HostSurface
 from ..control_plane.turn_driver.decision_capture import (
     context_capture_read_command,
     project_captured_context,
+)
+from ..control_plane.turn_driver.native_context_profile import (
+    ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES,
+    native_context_page_budget,
 )
 from .context_delivery_retention import maybe_prune_context_delivery_root
 from .quota_capture import (
@@ -376,6 +381,12 @@ def _publish_quota_result(
         )
     assert activation is not None
     context_delivery_enabled = activation["enabled"]
+    if (
+        activation.get("scenario") == HostSurface.ANTIGRAVITY_APP.value
+        and args.format == "json"
+        and getattr(args, "max_page_output_bytes", None) is None
+    ):
+        args.max_page_output_bytes = ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES
     bind_capture_selection_transport(payload, args, capture_directory=capture_directory)
     delivery_request = None
     if capture_directory is not None and payload.get("replan_action_packet"):
@@ -412,9 +423,11 @@ def _publish_quota_result(
             if isinstance(existing_detail_ref, Mapping)
             else {}
         )
+        page_bytes, output_bytes = native_context_page_budget(getattr(args, "max_page_output_bytes", None))
         payload = {**payload, "detail_ref": {
             **detail_ref,
             "full_decision": context_capture_read_command(source, "",
+                page_bytes=page_bytes, max_page_output_bytes=output_bytes,
                 reference_file=source.with_suffix(".reader.json"), reader_argv=reader_argv),
         }}
     pre_contract_decision = payload

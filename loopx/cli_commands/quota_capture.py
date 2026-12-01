@@ -80,10 +80,7 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
 
     if max_page_output_bytes is not None and max_page_output_bytes <= 0:
         raise QuotaDecisionTransportError("Native context output limit must be positive.")
-    page_bytes, output_bytes = native_context_page_budget()
-    if max_page_output_bytes is not None:
-        output_bytes = min(output_bytes, max_page_output_bytes)
-        page_bytes = min(page_bytes, output_bytes)
+    page_bytes, output_bytes = native_context_page_budget(max_page_output_bytes)
     # The generated opening crosses a tool boundary even when returned as a
     # command. Keep its inferred budget out of bulk and selection recovery.
     first_output_bytes = (output_bytes if max_page_output_bytes is not None

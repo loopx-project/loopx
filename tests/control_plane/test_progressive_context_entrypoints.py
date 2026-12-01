@@ -111,14 +111,15 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
         assert response.returncode == 0 and result["ok"] is True, result
         return result
 
-    def guard(turn):
-        return invoke("quota", "should-run", *route, *transport, "--turn-instance-id", turn)
+    def guard(turn, *options):
+        return invoke("quota", "should-run", *route, *transport, "--turn-instance-id", turn, *options)
 
-    def read(command):
+    def read(command, *, output_limit=10000):
         parts, offset = [], 0
         while True:
             response = subprocess.run(shlex.split(command), cwd=project, check=True,
                 capture_output=True, encoding="utf-8", timeout=12)
+            assert len(response.stdout.encode()) <= output_limit
             page = json.loads(response.stdout)
             assert page["ok"] and page["offset"] == offset
             parts.append(page["content"])
@@ -148,6 +149,8 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     quota_index = emitted_guard.index("quota")
     first = invoke(*emitted_guard[quota_index:], global_args=emitted_guard[1:quota_index])
     assert first["mode"] == "full"
+    assert first["first_read_command"].endswith("--max-page-output-bytes 10000")
+    assert read(first["first_read_command"])["selections"]
     second = guard("capture-next")
     assert second["mode"] == "delta" and second["continuity_basis"] == "captured_file", second
     assert second["baseline_reference"]["reference_file"] == first["recovery"]["reference_file"]
@@ -166,6 +169,8 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     assert "capture-next" == current["heartbeat_receipt"]["turn_instance_id"]
     assert delivery["target"]["session_id"] == "conversation-one"
     assert requirement in json.dumps(current)
+    detail = second["recovery"]["command"] + " --select /goal_id"
+    assert read(detail)["selections"] == [{"pointer": "/goal_id", "value": "goal-acceptance"}]
 
     for key in ("recovery", "baseline_reference"):
         _, published_reference = read_context_read_reference(second[key]["reference_file"])
@@ -200,9 +205,12 @@ def test_antigravity_goal_reads_and_reuses_a_capture_without_hooks(acceptance_go
     assert switched["mode"] == "full" and "baseline_reference" not in switched
     assert read(switched["command"])["heartbeat_receipt"]["turn_instance_id"] == "capture-switch"
     monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
-    missing = guard("capture-missing")
+    missing = guard("capture-missing", "--max-page-output-bytes", "7000")
     assert missing["mode"] == "full" and "baseline_reference" not in missing
-    assert read(missing["command"])["heartbeat_receipt"]["turn_instance_id"] == "capture-missing"
+    assert read(missing["command"], output_limit=7000)["heartbeat_receipt"]["turn_instance_id"] == "capture-missing"
+    detail = missing["recovery"]["command"] + " --select /goal_id"
+    assert shlex.split(missing["recovery"]["command"])[-2:] == ["--max-page-output-bytes", "7000"]
+    assert read(detail, output_limit=7000)["selections"][0]["value"] == "goal-acceptance"
 
 
 @pytest.mark.parametrize("host", [(), ("--runtime-profile", "generic_cli"), ("--trae_app",), ("--antigravity_app",)])

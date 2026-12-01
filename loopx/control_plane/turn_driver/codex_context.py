@@ -1139,6 +1139,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
             surface=surface,
             selection_command_args_template=selection_command_args_template,
             captured_decision=captured_decision,
+            max_page_output_bytes=max_page_output_bytes,
             include_goal_acceptance_detail=include_goal_acceptance_detail,
             include_agent_todos_detail=include_agent_todos_detail,
         )[0])
@@ -1188,10 +1189,11 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                     _retire_native_recovery_lookup(root, state, goal_id=goal_id, agent_id=agent_id,
                         capture_sha256=capture_id)
                 recovery = capture_context_projection(
-                    payload, directory=capture_directory, read_guidance=CONTEXT_CAPTURE_PAGE_GUIDANCE)
+                    payload, directory=capture_directory, read_guidance=CONTEXT_CAPTURE_PAGE_GUIDANCE,
+                    max_page_output_bytes=max_page_output_bytes)
                 source_recovery = {key: recovery[key] for key in ("path", "sha256")}
                 state.pop("section_reads", None)  # partial reads of an older source are not current coverage
-                page_bytes, output_bytes = native_context_page_budget()
+                page_bytes, output_bytes = native_context_page_budget(max_page_output_bytes)
 
                 def publish_recovery(reference: dict[str, Any]) -> None:
                     nonlocal recovery_committed
@@ -1208,7 +1210,7 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 progressive = progressive_enabled is not False
                 presentation = progressive or selection_command_args_template is not None
                 first_read_output_bytes = (
-                    min(output_bytes, max_page_output_bytes)
+                    output_bytes
                     if max_page_output_bytes is not None and max_page_output_bytes > 0
                     else min(output_bytes, NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES)
                 )
@@ -1242,7 +1244,8 @@ def prepare_codex_context(payload: dict[str, Any], *, directory: str | None, cap
                 projected = presentation and transaction["projected"]
                 if projected:
                     recovery = capture_context_projection(transaction["context"], directory=capture_directory,
-                        filename="required-context.json", read_guidance=CONTEXT_CAPTURE_PAGE_GUIDANCE)
+                        filename="required-context.json", read_guidance=CONTEXT_CAPTURE_PAGE_GUIDANCE,
+                        max_page_output_bytes=max_page_output_bytes)
                 if check_saved_source:
                     state.pop("candidate", None)
                 result: dict[str, Any] = transaction["delivery"] if presentation else transaction
