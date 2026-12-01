@@ -461,6 +461,9 @@ M1 报告在源码 `affb2967c1` 上用 Ark 的 `deepseek-v4-1-flash-260910` 跑�
 中断恢复、一次结算和完整成本。
 [M1 题面与评分器](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179)。
 
+[公开 Runtime 版本往返](controller-executor-unified-contract-v0.zh-CN.md#runtime-release-roundtrip)
+在 File 和 SQLite 上验证了跨版本 CLI 读回与本地切换。
+
 ## 10. 成功标准
 
 **结构：** 共同规则一处维护，真实调用方已迁移，重复正常 producer 退役。**行为：** 事前预期、执行、反馈和下一工作对应，支持/反证均能被使用，恢复不破坏原身份。**结果：** 可比完整预算下验收成果更好，或同等成果的完整成本更低。结构正确、证据完整与预测更准都不单独证明策略收益。
