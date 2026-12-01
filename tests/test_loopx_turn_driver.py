@@ -3350,7 +3350,7 @@ def run_dsh_turn(**kwargs):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
-@pytest.mark.parametrize("mode", ["off", "active", "epoch", "missing", "changed", "wrong_turn"])
+@pytest.mark.parametrize("mode", ["off", "active", "epoch", "missing", "changed", "wrong_turn", "marker_reclaimed"])
 def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypatch, capsys, mode):
     from hashlib import sha256
     from loopx.cli_commands import turn_dsh_host
@@ -3379,6 +3379,20 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
             source.unlink()
         elif mode == "changed":
             source.write_bytes(checked["original"] + b" ")
+        elif mode == "marker_reclaimed":
+            from loopx import file_lock
+            from loopx.hosts.dsh.context_pages import reclaim_abandoned_context_pages
+
+            original_open = file_lock._open_lock_descriptor
+
+            def open_before_reclaim(path, *, flags):
+                descriptor = original_open(path, flags=flags)
+                if path.parent == source.parent / ".dsh-context" and flags & os.O_CREAT:
+                    reclaim_abandoned_context_pages(source.parent)
+                    checked["marker_reclaimed"] = not path.exists()
+                return descriptor
+
+            monkeypatch.setattr(file_lock, "_open_lock_descriptor", open_before_reclaim)
         try:
             return original_host(
                 request, config=config, prepare_session=prepare_session, before_prompt=before_prompt,
@@ -3462,6 +3476,10 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
         return
     assert code == 0 and result["status"] == "stopped", json.dumps(result, ensure_ascii=False)
     assert result["effects"]["quota_spent"] is False
+    if mode == "marker_reclaimed":
+        assert checked["marker_reclaimed"]
+        staging = runtime / "goals" / "loopx-turn-fixture" / "turns" / "decisions" / ".dsh-context"
+        assert not list(staging.iterdir())
     if mode in {"active", "epoch"}:
         assert not checked["pages"].exists()
     if mode == "epoch":
