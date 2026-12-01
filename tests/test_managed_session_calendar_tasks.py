@@ -1146,8 +1146,17 @@ def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, 
         # writeback. Partial model work is retained at that gate, not treated
         # as a completed calendar period or permission to invoke it again.
         native = completed["response"]["native_loopx"]
-        assert native["ok"] is False and native.get("status") != "committed", completed
-        assert native["journal_observation"]["recorded_effects"]["quota_spent"] is False
+        assert native["ok"] is False and native["result_kind"] == "writeback_failed", completed
+        observation = cli(
+            runtime, "turn", "inspect-journal",
+            "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
+            "--turn-key", native["resume_turn_key"],
+        )
+        assert observation["journal_consistent"] is True and observation["journal_status"] == "failed"
+        assert observation["completed_phases"] == ["host_execute", "typed_result", "validation"]
+        effects = observation["recorded_effects"]
+        assert effects["host_invoked"] is True
+        assert effects["state_written"] is False and effects["quota_spent"] is False
         service = SessionCalendarTasks(runtime)
         assert not service.health(session["session_id"])["completion_verified"]
         calls = capture.read_bytes()
