@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, type TestContext } from 'vitest'
 
 import { coreRouteBin, LoopXCliError, runFile, runJsonCommand } from '../src/cli.ts'
 import type { FileRunner } from '../src/cli.ts'
@@ -118,7 +118,10 @@ async function setAllowedSlots(testFixture: Fixture, allowedSlots: number): Prom
   await writeFile(testFixture.registry, JSON.stringify(registry))
 }
 
-async function fixture(provider: 'file' | 'sqlite' = 'file'): Promise<Fixture> {
+async function fixture(
+  onTestFinished: TestContext['onTestFinished'],
+  provider: 'file' | 'sqlite' = 'file',
+): Promise<Fixture> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-loopx-closeout-'))
   onTestFinished(() => rm(root, { recursive: true, force: true }))
   const project = join(root, 'project')
@@ -300,8 +303,8 @@ function executablePlanArgs(
 }
 
 describe('DSH admission-to-closeout integration', () => {
-  it.skipIf(process.platform === 'win32')('keeps managed Core across a different agent PATH', async () => {
-    const f = await fixture()
+  it.skipIf(process.platform === 'win32')('keeps managed Core across a different agent PATH', async ({ onTestFinished }) => {
+    const f = await fixture(onTestFinished)
     const managed = join(f.runtime, "managed 'runtime")
     const otherPath = join(f.runtime, 'other-bin')
     const invocations = join(f.runtime, 'managed-invocations')
@@ -371,9 +374,11 @@ describe('DSH admission-to-closeout integration', () => {
     )
   }, 30_000)
 
-  it.skipIf(process.platform === 'win32').each(['file', 'sqlite'] as const)(
-    'fences an escaped old Pause after a newer Start on real %s authority', async provider => {
-      const f = await fixture(provider)
+  it.skipIf(process.platform === 'win32').for(['file', 'sqlite'] as const)(
+    'fences an escaped old Pause after a newer Start on real %s authority',
+    { timeout: 30_000 },
+    async (provider, { onTestFinished }) => {
+      const f = await fixture(onTestFinished, provider)
       const release = join(f.project, 'release-old-pause')
       const resultPath = join(f.project, 'old-pause-result.json')
       const python = await integrationPython
@@ -439,10 +444,12 @@ describe('DSH admission-to-closeout integration', () => {
         await writeFile(release, '')
         await service.dispose()
       }
-    }, 30_000,
+    },
   )
 
-  it.each([
+  // Each admission scenario owns its registry, runtime directory and driver.
+  // Run them concurrently while keeping the timing-sensitive Pause tests serial.
+  it.concurrent.for([
     { route: 'compatibility', version: 'loopx 1.2.4', setting: 'on', readerCalls: 0 },
     { route: 'progressive', version: 'loopx 2.3.0', setting: 'on', readerCalls: 4 },
     { route: 'configured off', version: 'loopx 2.3.0', setting: 'off', readerCalls: 0 },
@@ -452,10 +459,10 @@ describe('DSH admission-to-closeout integration', () => {
       readOnlyFromGuard: 3, readOnlyPageBytes: '256' },
     { route: 'lost response on a later page', version: 'loopx 2.3.0', setting: 'on', readerCalls: 4,
       readOnlyFromGuard: 3, readOnlyPageBytes: '256', loseReaderResponse: true },
-  ])('settles the queued exact receipt once through $route admission', async ({
+  ])('settles the queued exact receipt once through $route admission', { timeout: 90_000 }, async ({
     route, version, setting, readerCalls, readOnlyFromGuard, readOnlyPageBytes, loseReaderResponse,
-  }) => {
-    const testFixture = await fixture()
+  }, { expect, onTestFinished }) => {
+    const testFixture = await fixture(onTestFinished)
     const warnings: string[] = []
     let guardCalls = 0
     let reads = 0
@@ -694,10 +701,10 @@ describe('DSH admission-to-closeout integration', () => {
     expect(runs.filter(run => run.settlement_identity !== undefined).every(run => (
       record(run.settlement_identity).effect_id === effectId
     ))).toBe(true)
-  }, 90_000)
+  })
 
-  it('rejects queued work when quota closes during the next pre-step hook', async () => {
-    const testFixture = await fixture()
+  it.concurrent('rejects queued work when quota closes during the next pre-step hook', async ({ expect, onTestFinished }) => {
+    const testFixture = await fixture(onTestFinished)
     const warnings: string[] = []
     let guards = 0
     const runner: FileRunner = (file, args, options) => {
@@ -745,10 +752,11 @@ describe('DSH admission-to-closeout integration', () => {
     }
   }, 45_000)
 
-  it.each(['held', 'digest mismatch', 'inline digest mismatch', 'paged', 'transport exhausted'] as const)(
+  it.concurrent.for(['held', 'digest mismatch', 'inline digest mismatch', 'paged', 'transport exhausted'] as const)(
     'keeps one guard when the progressive capture is %s',
-    async scenario => {
-      const testFixture = await fixture()
+    { timeout: 45_000 },
+    async (scenario, { expect, onTestFinished }) => {
+      const testFixture = await fixture(onTestFinished)
       if (scenario === 'held') await setAllowedSlots(testFixture, 0)
       let finishEvaluation: () => void = () => {}
       const evaluated = new Promise<void>(resolveWait => { finishEvaluation = resolveWait })
@@ -845,6 +853,6 @@ describe('DSH admission-to-closeout integration', () => {
       } finally {
         await driver.dispose()
       }
-    }, 45_000,
+    },
   )
 })
