@@ -770,6 +770,28 @@ def _spends(runtime):
                for line in index.read_text().splitlines()) if index.exists() else 0
 
 
+def test_installed_core_inspects_goal_capabilities_without_writes(core_python, task):
+    workspace, runtime, registry, _ = task
+    arguments = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "capability", "inspect", "--goal-id", GOAL,
+    ]
+    before = registry.read_bytes(), _spends(runtime)
+
+    observed = json.loads(_run(core_python, arguments, workspace).stdout)
+    assert observed["schema_version"] == "loopx_goal_capability_inspection_v0"
+    assert observed["read_only"] is True
+    assert observed["configuration"]["goal_id"] == GOAL
+    assert observed["agent_context_status"] == "not_requested"
+    assert observed["agent_context"] is None
+
+    invalid = json.loads(_run(
+        core_python, [*arguments, "--phase", "before_plan"], workspace, expected=2,
+    ).stdout)
+    assert invalid == {"ok": False, "read_only": True, "error": "--agent-id and --phase must be provided together"}
+    assert (registry.read_bytes(), _spends(runtime)) == before
+
+
 def test_installed_core_ordinary_turn_defers_explore_evaluation(core_python, task, tmp_path, monkeypatch):
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
