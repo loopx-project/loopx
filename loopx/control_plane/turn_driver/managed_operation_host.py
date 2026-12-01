@@ -185,7 +185,7 @@ def operation_tool_handler(
                     raise ValueError("operation tool prepares only typed operations")
                 request["normalized_parameters"] = terms
                 service = ChatActionService(
-                    store=ChatActionStore(runtime_root / "chat" / "actions"),
+                    store=ChatActionStore.for_runtime(runtime_root),
                     registry_path=registry_path,
                 )
                 return {

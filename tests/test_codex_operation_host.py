@@ -615,6 +615,7 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
         service,
     )
     from loopx.chat_agent import CodexChatAgentSession
+    from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
     from loopx.control_plane.turn_driver.managed_operation_host import OPERATION_TOOL, operation_tool_handler
     from loopx.thread_agent_binding import (
         bind_thread_agent_in_registry,
@@ -720,6 +721,12 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
             replay["proposal"]["proposal_id"] == persisted["proposal_id"]
             and len(store.list()) == 1
         )
+        journal = OperationDeliveryJournal(store.root.parent.parent)
+        (entry,) = journal.root.glob("*.json")
+        retained = json.loads(entry.read_text())
+        assert retained["proposal_id"] == persisted["proposal_id"]
+        assert retained["request_digest"] == persisted["request_digest"]
+        assert retained["dispatch"] is None
         assert refused["ok"] is False
 
 

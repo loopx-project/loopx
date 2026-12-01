@@ -1695,7 +1695,7 @@ def serve_chat(
         ),
     )
     server.chat_store = ChatSessionStore(runtime_root, compact_on_init=False)
-    server.action_store = ChatActionStore(runtime_root / "chat" / "actions")
+    server.action_store = ChatActionStore.for_runtime(runtime_root)
     from .presentation.request_control_api import bound_steward_inventory_scope
     from .chat.lark_api import manager_source_scope_resolver
     manager_scope = manager_source_scope_resolver(server,

@@ -231,6 +231,7 @@ def test_real_chat_entrypoint_composes_one_store_controller_and_return_service(t
     import loopx.chat.endpoint_catalog as endpoints
     from loopx.cli import build_parser
     from loopx.cli_commands.support_control_chat import chat_server_options
+    from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     home = tmp_path / "home"
     registry = home / ".loopx" / "registry.json"
@@ -329,6 +330,9 @@ def test_real_chat_entrypoint_composes_one_store_controller_and_return_service(t
             assert isinstance(server.manager_return_service.args[3], LarkManagerReturnTransport)
         assert server.lark_private_conversations.core.controller is server.runtime_controller
         assert server.lark_private_conversations.core.actions is server.action_service
+        assert server.action_service.store is server.action_store
+        journal = server.action_store.operation_delivery_journal
+        assert journal is not None and journal.root == OperationDeliveryJournal(server.runtime_root).root
     finally:
         if captured:
             captured[0].shutdown()

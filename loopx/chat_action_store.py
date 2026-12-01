@@ -106,6 +106,14 @@ class ChatActionStore:
                     atomic_write_json(self.path, self._empty_payload())
         os.chmod(self.path, 0o600)
 
+    @classmethod
+    def for_runtime(cls, runtime_root: Path) -> ChatActionStore:
+        """Open a runtime's action store with its independently retained delivery journal."""
+        return cls(
+            runtime_root / "chat" / "actions",
+            operation_delivery_journal=OperationDeliveryJournal(runtime_root),
+        )
+
     @staticmethod
     def _empty_payload() -> JsonDict:
         return {
