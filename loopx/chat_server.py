@@ -54,7 +54,7 @@ from .chat_manager import (
 )
 from .chat.session_open import open_chat_session
 from .chat.ssh_source_api import SshSourceRequestMixin
-from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, ChatSessionStore
+from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
 from .capabilities.native_chat.model_settings import normalize_agent_reasoning_effort, normalize_agent_model_id
 from .extensions.lark.private_conversation_api import PrivateConversationRequestMixin, PRIVATE_CONVERSATIONS_PATH
 from .extensions.lark.conversation_identity import observe_lark_conversation_identity
@@ -848,6 +848,7 @@ class ChatRequestHandler(
         query = parse_qs(urlparse(self.path).query)
         if not last_event_id:
             last_event_id = (query.get("after") or [""])[0] or None
+        awaiting_terminal = bool(last_event_id) and query.get("recover") == ["terminal"]
         if str(last_event_id or "0") != "0":
             self.server.chat_store.update_turn(
                 session_id,
@@ -869,7 +870,9 @@ class ChatRequestHandler(
         try:
             while True:
                 terminal_kind = TERMINAL_EVENT_BY_TURN_STATE.get(turn.get("status"))
-                events = self.server.chat_store.events_after(session_id, turn_id, cursor, terminal_kind=terminal_kind)
+                events = self.server.chat_store.events_after(
+                    session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
+                )
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)
@@ -878,6 +881,9 @@ class ChatRequestHandler(
                         f"id: {cursor}\nevent: {event['kind']}\ndata: {data}\n\n".encode("utf-8")
                     )
                     self.wfile.flush()
+                    if awaiting_terminal and event["kind"] in TERMINAL_EVENT_KINDS:
+                        self.close_connection = True
+                        return
                 if terminal_kind and not events:
                     self.close_connection = True
                     break

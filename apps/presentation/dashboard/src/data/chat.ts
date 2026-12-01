@@ -1665,7 +1665,10 @@ export async function streamChatTurn(
     const origin = typeof window === "undefined" ? "http://127.0.0.1" : window.location.origin;
     const url = new URL(chatApiUrl(eventsUrl), origin);
     const requestedCursor = cursor;
-    if (requestedCursor) url.searchParams.set("after", requestedCursor);
+    if (requestedCursor) {
+      url.searchParams.set("after", requestedCursor);
+      url.searchParams.set("recover", "terminal");
+    }
     const attempt = new AbortController();
     const abortAttempt = () => attempt.abort();
     signal?.addEventListener("abort", abortAttempt, { once: true });
@@ -1702,8 +1705,10 @@ export async function streamChatTurn(
           const event = parseSseBlock(block);
           if (event) {
             const endsTurn = isTerminalChatEvent(event.kind);
-            const recovered = endsTurn && requestedCursor !== "" && event.replay_after === requestedCursor && cursor === requestedCursor;
-            if (recovered || !deliveredEvent(event.event_id, cursor)) {
+            const accept = event.replay_after === undefined
+              ? !deliveredEvent(event.event_id, cursor)
+              : endsTurn && requestedCursor !== "" && event.replay_after === cursor;
+            if (accept) {
               onEvent(event);
               signal?.throwIfAborted();
               if (event.event_id) cursor = event.event_id;

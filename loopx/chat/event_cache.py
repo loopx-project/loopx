@@ -230,7 +230,9 @@ class ChatEventStreamMixin:
 
     def events_after(
         self, session_id: str, turn_id: str, event_id: str | None, *, terminal_kind: str | None = None,
+        awaiting_terminal: bool = False,
     ) -> EventRows:
+        """Read the suffix; a pending reader may recover the verified terminal covered by its cursor."""
         from .. import chat_store as _store
 
         try:
@@ -248,15 +250,22 @@ class ChatEventStreamMixin:
         # Relies on the sequence ordering maintained by flush_events and compaction;
         # gaps are valid, but inserting or rewriting rows must preserve that order.
         start = bisect_right(rows, after, key=lambda row: int(row.get("sequence") or 0))
-        result = rows[start:]
+        recovered = None
         if rows and rows[-1].get("kind") in _store.TERMINAL_EVENT_KINDS:
             self._event_cache.retain_terminal(key, rows)
-        if rows and not result and after > int(rows[-1]["sequence"]) and terminal_kind in _store.TERMINAL_EVENT_KINDS:
-            # A restored journal can end below the read cursor, with diagnostics after its terminal event.
-            end = next((row for row in reversed(rows) if row.get("kind") in _store.TERMINAL_EVENT_KINDS), None)
-            if (end is not None and end.get("kind") == terminal_kind
-                    and end.get("event_id") == str(end.get("sequence")) and isinstance(end.get("payload"), dict)):
-                result = [{**end, "replay_after": event_id}]
+        if rows and after > 0 and terminal_kind in _store.TERMINAL_EVENT_KINDS and (
+            awaiting_terminal or after > int(rows[-1]["sequence"])
+        ):
+            # A restored terminal can be behind the cursor even when later diagnostics are ahead of it.
+            terminal_index = next(
+                (i for i in reversed(range(len(rows))) if rows[i].get("kind") in _store.TERMINAL_EVENT_KINDS), None
+            )
+            if terminal_index is not None and terminal_index < start:
+                end = rows[terminal_index]
+                if (end.get("kind") == terminal_kind and end.get("event_id") == str(end.get("sequence"))
+                        and isinstance(end.get("payload"), dict)):
+                    recovered = {**end, "replay_after": event_id}
+        result = [recovered] if recovered is not None else rows[start:]
         return [
             {field: value for field, value in row.items() if field != "_append_id"}
             for row in result

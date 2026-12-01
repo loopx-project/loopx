@@ -51,7 +51,7 @@ try {
   const started = Date.now();
   await streamChatTurn(eventsUrl, (event) => events.push(event), undefined, { stallTimeoutMs: 100 });
   assert.ok(Date.now() - started < 5_000, "a stalled stream is abandoned after the stall timeout");
-  assert.deepEqual(requests, ["", "?after=event-1"], "the reader resumes from the last delivered event");
+  assert.deepEqual(requests, ["", "?after=event-1&recover=terminal"], "the reader resumes from the last delivered event");
   assert.deepEqual(events.map((event) => event.kind), ["turn.started", "agent.phase", "turn.completed"]);
   assert.equal(events[1].payload.method, "client/reconnect", "the pending reply learns it is reconnecting");
   assert.equal(events[1].event_id, "", "the local reconnect phase never moves the cursor");
@@ -67,7 +67,7 @@ try {
   const delivered: string[] = [];
   await streamChatTurn(eventsUrl, event => { if (event.event_id) delivered.push(event.event_id); });
   assert.deepEqual(delivered, ["10", "11", "12"]);
-  assert.deepEqual(requests, ["", "?after=11"]);
+  assert.deepEqual(requests, ["", "?after=11&recover=terminal"]);
 
   requests.length = 0;
   const checkpoint = {step_outcomes: [{id: "work", kind: "tool", state: "failed", exit_code: 7, detail: "transient"}]};
@@ -80,7 +80,21 @@ try {
   const recovered = await resumeChatTurnStreaming("s", "t", {onStepOutcomes: outcomes => projected.push(...outcomes)});
   assert.equal(recovered.response.message, "verified");
   assert.deepEqual(projected, [{id: "work", kind: "tool", state: "failed", exit_code: 7}]);
-  assert.deepEqual(requests, ["", "?after=10"]);
+  assert.deepEqual(requests, ["", "?after=10&recover=terminal"]);
+
+  // If the server sees the durable terminal after sending live progress, its echo must match
+  // the last frame consumed on this connection. A stale echo cannot replace that progress.
+  requests.length = 0;
+  serve = url => new Response(url.searchParams.has("after")
+    ? frame("12", "agent.phase", {label: "diagnostic"})
+      + frame("8", "turn.completed", {response: {message: "stale"}}, {replay_after: "10"})
+      + frame("15", "turn.completed", {response: {message: "wrong echo"}}, {replay_after: "10"})
+      + frame("8", "turn.completed", response, {...checkpoint, replay_after: "12"})
+      + frame("13", "agent.phase", {label: "late"})
+    : runningFrame);
+  const settled = await resumeChatTurnStreaming("s", "t", {});
+  assert.equal(settled.response.message, "verified");
+  assert.deepEqual(requests, ["", "?after=10&recover=terminal"]);
 
   // A caller abort from inside a delivered event ends the stream immediately.
   requests.length = 0;
@@ -164,7 +178,7 @@ try {
   const restarted = await resumeChatTurnStreaming("s", "t").then(() => null, (error: unknown) => error);
   assert.ok(restarted instanceof ChatApiError);
   assert.equal(restarted.payload.error_code, "server_restarted", "the stored outcome survives the listener outage");
-  assert.deepEqual(requests, ["", ...Array(5).fill("?after=before-exit")], "EOF and refused reads retain the original event cursor");
+  assert.deepEqual(requests, ["", ...Array(5).fill("?after=before-exit&recover=terminal")], "EOF and refused reads retain the original event cursor");
 
   // A longer outage remains bounded and offers the existing read-only recovery
   // route, even when the browser throws an untyped network exception.

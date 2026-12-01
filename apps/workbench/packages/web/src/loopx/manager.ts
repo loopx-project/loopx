@@ -19,6 +19,7 @@ export interface ManagerEvent {
   id: string;
   kind: string;
   payload: Record<string, unknown>;
+  replayAfter?: string;
 }
 
 export type ManagerTurnState = 'idle' | 'sending' | 'streaming' | 'stopping';
@@ -253,13 +254,14 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const text = typeof payload.text === 'string' ? payload.text : '';
       return { ...turn, answer: turn.answer + text };
     }
-    case 'answer.final': {
+    case 'answer.final':
+    case 'turn.completed': {
       const response = payload.response as { message?: unknown } | undefined;
-      const message = response && typeof response.message === 'string' ? response.message : '';
-      return { ...turn, answer: message || turn.answer };
+      const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
+      return event.kind === 'turn.completed' ? { ...turn, state: 'idle', steps: [], answer } : { ...turn, answer };
     }
-    case 'turn.completed':
-      return { ...turn, state: 'idle', steps: [], answer: turn.answer };
+    case 'turn.interrupted':
+      return { ...turn, state: 'idle', steps: [] };
     case 'turn.failed':
       return { ...turn, state: 'idle', steps: [], error: errorMessage(payload) ?? 'turn failed' };
     default:
@@ -275,7 +277,7 @@ function errorMessage(payload: Record<string, unknown>): string | null {
 }
 
 /** The turn statuses after which the core closes the event stream. */
-const TERMINAL_KINDS = new Set(['turn.completed', 'turn.failed']);
+const TERMINAL_KINDS = new Set(['turn.completed', 'turn.failed', 'turn.interrupted']);
 
 /**
  * Read one turn's SSE stream with fetch (EventSource cannot send the proxy's Bearer token).
@@ -287,11 +289,15 @@ export async function streamManagerEvents(token: string | undefined, path: strin
   onEvent: ManagerEventListener;
 }): Promise<void> {
   const url = new URL(path, location.origin);
-  if (options.after) url.searchParams.set('after', options.after);
+  if (options.after) {
+    url.searchParams.set('after', options.after);
+    url.searchParams.set('recover', 'terminal');
+  }
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token ?? ''}`, Accept: 'text/event-stream' }, signal: options.signal });
   if (!res.ok || !res.body) throw new ManagerError(res.status, res.ok ? 'no_stream_body' : 'stream_http_error', `the event stream answered ${res.status}`);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
+  let cursor = options.after;
   let buffer = '';
   for (;;) {
     const { done, value } = await reader.read();
@@ -304,8 +310,11 @@ export async function streamManagerEvents(token: string | undefined, path: strin
       boundary = buffer.indexOf('\n\n');
       const event = parseSseFrame(frame);
       if (event) {
+        const terminal = TERMINAL_KINDS.has(event.kind);
+        if (event.replayAfter !== undefined && (!terminal || !options.after || event.replayAfter !== cursor)) continue;
+        if (event.id) cursor = event.id;
         options.onEvent(event);
-        if (TERMINAL_KINDS.has(event.kind)) return;
+        if (terminal) return;
       }
     }
   }
@@ -323,10 +332,12 @@ export function parseSseFrame(frame: string): ManagerEvent | null {
   }
   if (!kind || kind === 'heartbeat') return null;
   let payload: Record<string, unknown> = {};
+  let replayAfter: string | undefined;
   if (data) {
     try {
       const parsed = JSON.parse(data);
       if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.replay_after === 'string') replayAfter = parsed.replay_after;
         // The data frame carries the whole event envelope; its payload field is the event's own.
         const inner = (parsed as { payload?: unknown }).payload;
         payload = inner && typeof inner === 'object' ? inner as Record<string, unknown> : parsed as Record<string, unknown>;
@@ -334,5 +345,5 @@ export function parseSseFrame(frame: string): ManagerEvent | null {
     } catch { /* the core's frames are JSON; a stray frame stays empty rather than failing the stream */ }
   }
   // The frame's own event field is the kind; the payload's copy of it stays in the payload.
-  return { id, kind, payload };
+  return { id, kind, payload, ...(replayAfter === undefined ? {} : { replayAfter }) };
 }
