@@ -13,8 +13,11 @@ from pathlib import Path
 
 import pytest
 
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.quota import settlement_validation
 from loopx.control_plane.quota.settlement_validation import (
     completion_validation_spend_error,
+    qualified_open_todo_semantic_checkpoint,
 )
 from loopx.control_plane.todos.completion_validation_accountability import (
     require_accountable_completion_validation,
@@ -266,3 +269,28 @@ def test_unqualified_primary_outcome_keeps_completion_and_spend_fences() -> None
             selected_todo=_validation_todo(),
             delivery_run=delivery_run,
         ) == expected
+
+
+def test_qualified_open_todo_semantic_checkpoint_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return True
+
+    monkeypatch.setattr(settlement_validation, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    assert (
+        qualified_open_todo_semantic_checkpoint(
+            {"settlement_identity": {"turn_instance_id": "turn-1"}},
+            goal_id=GOAL_ID,
+            todo_id=TODO_ID,
+            agent_id=AGENT_ID,
+        )
+        is True
+    )
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
