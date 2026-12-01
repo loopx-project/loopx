@@ -130,8 +130,11 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
             # metadata is optional and never a read/authority receipt.
             pass
 
+    # An explicit detail read can use the exact capture before a native
+    # session has an initial plan to offer.
     stateless_navigation = (
-        progressive_enabled and initial_read_plan is None and context_directory is None and not page_attached
+        progressive_enabled and initial_read_plan is None and not page_attached
+        and (context_directory is None or include_vision_detail)
     )
     if stateless_navigation:
         try:

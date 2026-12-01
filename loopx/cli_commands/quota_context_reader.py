@@ -600,7 +600,9 @@ def _native_context_reference(projected: dict[str, Any], reference: dict[str, An
         if first_read_requested and not include_vision_detail:
             instruction = ("If the initial selection names a Vision authoring step, select the complete vision_authoring object "
                 "at that step before composing a Vision. " + instruction)
-        elif any(pointer.endswith("/vision_authoring/rule") for pointer in (initial_read_pointers or ())):
+        elif not include_vision_detail and any(
+            pointer.endswith("/vision_authoring/rule") for pointer in (initial_read_pointers or ())
+        ):
             instruction = ("Before composing a Vision, read this step's full vision_authoring from this capture, "
                 "or reuse it if the exact field is in previously_delivered_fields and its full text is available. "
                 + instruction)

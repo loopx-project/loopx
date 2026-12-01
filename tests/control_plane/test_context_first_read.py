@@ -72,8 +72,8 @@ def test_cold_ready_reader_keeps_full_authoring_when_navigation_costs_more(tmp_p
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("native", [False, True])
-def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkeypatch, provider, native):
+@pytest.mark.parametrize("journal_mode", ["absent", "initialized", "uninitialized"])
+def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkeypatch, provider, journal_mode):
     from test_codex_context_lifecycle import setup
     from test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
@@ -91,8 +91,9 @@ def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkey
     registry.write_text(json.dumps(configuration))
     _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
     captures, journal = tmp_path / "captures", tmp_path / "journal"
-    if native:
+    if journal_mode != "absent":
         journal.mkdir(mode=0o700)
+    if journal_mode == "initialized":
         setup(journal, monkeypatch)
 
     def cli(*args):
@@ -106,7 +107,7 @@ def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkey
     view = cli("quota", "should-run", "--codex-app", "--context-delivery", "on", "--include-detail", "vision",
         *lane, "--todo-id", TODO_ID, "--turn-instance-id", turn,
         "--decision-output-dir", str(captures),
-        *(("--codex-context-dir", str(journal)) if native else ()))
+        *(("--codex-context-dir", str(journal)) if journal_mode != "absent" else ()))
     original = json.loads((captures / "decision.json").read_bytes())
     interaction = original["interaction_contract"]
     steps = interaction["cli_channel"]["settlement_plan"]["ordered_steps"]
