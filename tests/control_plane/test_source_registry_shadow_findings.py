@@ -40,3 +40,29 @@ def test_status_shares_the_single_definition() -> None:
 def test_status_defines_no_second_copy() -> None:
     """A literal reintroduced into `loopx.status` would fork the vocabulary again."""
     assert "stale_source_registry" not in inspect.getsource(status)
+
+
+def test_advancement_frontier_projection_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import todo_semantics
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "groups": {
+                key: {"source": "executable_backlog_items", "indices": []}
+                for key in todo_semantics._FRONTIER_GROUP_KEYS
+            },
+            "counts": {key: 0 for key in todo_semantics._FRONTIER_COUNT_KEYS},
+        }
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    grouped = todo_semantics.todo_advancement_frontier_items(
+        {"executable_backlog_items": []}, agent_id="antigravity"
+    )
+    assert set(grouped) == set(todo_semantics._FRONTIER_GROUP_KEYS)
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

@@ -33,3 +33,30 @@ def test_capture_rejects_ambiguous_or_unbounded_file_selections(tmp_path):
     for paths in ([], [path, path], [tmp_path]):
         with pytest.raises(ValueError):
             candidate_snapshot(paths, tmp_path)
+
+
+def test_archive_completed_todo_lines_pins_request_runtime_revision(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import completed_archive
+
+    revisions: list[object] = []
+
+    def _spy(method: str, params: dict, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "schema_version": "loopx_coordination_todo_archive_selection_v0",
+            "moved_todo_ids": [],
+            "active_done_before": 0,
+            "active_done_after": 0,
+            "moved_count": 0,
+            "retained_standing_decision_count": 0,
+        }
+
+    monkeypatch.setattr(completed_archive, "effect_runtime_result", _spy)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = completed_archive.archive_completed_todo_lines(
+        [f"## {completed_archive.TODO_SECTION_HEADINGS['agent']}", "- [x] Ship fix"]
+    )
+    assert result["moved_count"] == 0
+    assert len(revisions) == 1 and revisions[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
