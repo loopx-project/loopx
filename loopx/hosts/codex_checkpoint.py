@@ -24,6 +24,7 @@ from contextlib import contextmanager, nullcontext, redirect_stdout, redirect_st
 from typing import Any
 
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport, native_checkpoint_reader
 
 
@@ -634,6 +635,7 @@ def checkpoint_destination_config(config_path: Path, source_sha256: str,
     }
 
 
+@effect_runtime_request_scope()
 def fork_native_checkpoint(env: dict[str, str], unit: Path, expected_sha256: str,
                            config_path: Path, *, timeout: float,
                            destination_config: Path | None = None,
@@ -815,6 +817,7 @@ def _fork_native_checkpoint(env: dict[str, str], unit: Path, expected_sha256: st
             "model_calls": 0, "execution_authority_granted": False, "continuation_qualified": False}
 
 
+@effect_runtime_request_scope()
 def admit_native_checkpoint_session(env: dict[str, str], unit: Path, expected_sha256: str,
                                     config_path: Path, *, sandbox: str, timeout: float,
                                     destination_config: Path | None = None,

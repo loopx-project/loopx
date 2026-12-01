@@ -469,3 +469,65 @@ def test_recreate_goal_instance_shares_effect_runtime_request_scope_and_unwind(
             )
         )
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_drain_releasable_source_turn_effects_shares_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals import source_session_turn_effects
+    from loopx.control_plane.turn_driver import journal_store
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    registry_path = tmp_path / "project" / ".loopx" / "registry.json"
+    _write_source_registry(registry_path)
+    runtime_root = (tmp_path / "common-runtime").resolve()
+    runtime_root.mkdir(parents=True)
+    goal_ref = {"goal_id": GOAL_ID, "goal_instance_id": INSTANCE_A}
+    adm_dir = source_session_turn_effects._admission_directory(registry_path, GOAL_ID)
+    adm_dir.mkdir(parents=True, exist_ok=True)
+    for idx in (1, 2):
+        (adm_dir / f"adm-{idx}.json").write_text(json.dumps({
+            "goal_ref": goal_ref,
+            "turn_key": f"turn-{idx}",
+            "step_kind": "host_execute",
+            "effect_ref": f"eff-{idx}",
+        }), encoding="utf-8")
+
+    monkeypatch.setattr(
+        source_session_turn_effects,
+        "load_project_registry",
+        lambda _p: {"common_runtime_root": str(runtime_root)},
+    )
+    monkeypatch.setattr(
+        source_session_turn_effects,
+        "_source_state",
+        lambda _r, _g: ({}, goal_ref),
+    )
+    monkeypatch.setattr(
+        journal_store,
+        "turn_journal_path",
+        lambda _root, *, goal_id, turn_key: tmp_path / f"{goal_id}-{turn_key}.json",
+    )
+    monkeypatch.setattr(journal_store, "load_turn_journal", lambda _p: None)
+
+    def fake_decision(method: str, _payload: dict) -> dict[str, Any]:
+        assert method == "goal.source_session.turn_effect.release"
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"kind": "commit"}
+
+    monkeypatch.setattr(source_session_turn_effects, "_decision", fake_decision)
+
+    result = source_session_turn_effects.drain_releasable_source_turn_effects(
+        registry_path=registry_path,
+        goal_id=GOAL_ID,
+        requested_goal_ref=goal_ref,
+    )
+    assert result.released_count == 2 and result.pending_effects == []
+    assert len(revisions) == 2 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

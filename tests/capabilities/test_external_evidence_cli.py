@@ -748,3 +748,45 @@ def test_zero_flag_discover_and_plan_auto_detect_local_evidence_capabilities(
         assert planned["selected_provider"]["provider_id"] == "method:public-github"
     finally:
         restart_effect_runtime()
+
+
+def test_handle_external_evidence_execute_shares_request_scope(tmp_path: Path, monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({
+        "plan_id": "p1",
+        "request": {"request_id": "r1"},
+        "selected_provider": {"provider_id": "method:public-github", "provider_kind": "method"},
+    }), encoding="utf-8")
+
+    def spy_validate(_plan, _receipt):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"ok": True, "plan_id": "p1"}
+
+    def spy_execute(_plan):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {"receipt": {"status": "succeeded"}}
+
+    monkeypatch.setattr(cli, "validate_receipt", spy_validate)
+    monkeypatch.setattr(cli, "execute_public_github", spy_execute)
+
+    payloads: list[dict] = []
+    args = argparse.Namespace(
+        command="external-evidence",
+        external_evidence_action="execute",
+        plan_json=str(plan_path),
+        execute=True,
+    )
+    rc = cli.handle_external_evidence_command(
+        args,
+        output_format=lambda _: "json",
+        print_payload=lambda payload, *_: payloads.append(payload),
+    )
+    assert rc == 0 and payloads[0]["observation"]["plan_id"] == "p1"
+    assert len(revisions) == 3 and revisions[0] is not None
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
