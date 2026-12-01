@@ -5,7 +5,9 @@ import {
   jsonObject, requireJsonObject, requireBoolean, requireNonEmptyString,
   requireStringArray, requireStringLiteral, optionalNonEmptyString,
 } from "../runtime_decode.ts";
-import { projectTodoResumePlanning } from "../todos/resume_planning.ts";
+import { blockedSuccessorDeadlines, projectTodoResumePlanning } from "../todos/resume_planning.ts";
+import { blockedFrontierIdentity } from "../quota/monitor_poll_codec.ts";
+import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { monitorIsActive } from "../todos/summary_lanes.ts";
 import { authorityUnicodeCompare } from "../coordination/authority_store_codec.ts";
 import { qualifySettlementHistory } from "../quota/settlement_phase.ts";
@@ -305,6 +307,16 @@ function futureBlockingMonitor(request: Request, signals: readonly Run[]): boole
   }
   return false;
 }
+function pollsPredateBlockedSuccessorDeadline(request: Request, signals: readonly Run[], frontier: string): boolean {
+  const agent = signals[0]!.monitorAgent;
+  if (!agent || !request.todos.resume || signals.some(run => run.monitorAgent !== agent ||
+      run.monitor.targetSchema !== MONITOR_TARGET_SCHEMA)) return false;
+  const observations = signals.map(run => parseTodoTimestampMicros(run.generatedAt));
+  return blockedSuccessorDeadlines(request.todos.resume, agent).some(({todoId, resumeWhen, deadline}) =>
+    observations.every(at => at !== null && at < deadline) &&
+    blockedFrontierIdentity(agent, todoId, resumeWhen) === frontier);
+}
+
 function monitorTrigger(runs: readonly Run[], request: Request): Trigger | null {
   const signals: Run[] = [];
   for (const run of distinctTurns(runs)) {
@@ -318,7 +330,7 @@ function monitorTrigger(runs: readonly Run[], request: Request): Trigger | null 
     if (futureBlockingMonitor(request, blocked)) return null;
     const target = sole(blocked.map(run => run.monitor.target));
     const frontier = sole(blocked.map(run => run.monitor.frontier));
-    if (!target || !frontier) return null;
+    if (!target || !frontier || pollsPredateBlockedSuccessorDeadline(request, blocked, frontier)) return null;
     return {
       kind: "blocked_successor_no_progress_repeat", section: "run_history",
       run_count: blocked.length, threshold: request.stall, monitor_target_id: target,

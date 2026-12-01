@@ -1217,7 +1217,9 @@ function owedPriorTurnFromSnapshot(
     turnInstanceId,
     options,
   );
-  for (const {candidate: selected, requireWritebackForRecovery} of candidates) {
+  const closeoutScope = {runtimeRoot: request.runtime_root, goalId: request.goal_id, agentId};
+  for (const check of candidates) {
+    const selected = check.candidate;
     // A committed monitor poll is its own exact no-spend closeout. This is the
     // same acceptance rule the next-Turn preflight applies; using only the
     // advancement writeback/spend chain here incorrectly made every later
@@ -1245,7 +1247,7 @@ function owedPriorTurnFromSnapshot(
         },
         snapshot,
         false,
-      ), requireWritebackForRecovery)
+      ), check, closeoutScope)
       : null;
     if (missingReceipts != null) {
       return { ...selected, missing_receipts: missingReceipts };
