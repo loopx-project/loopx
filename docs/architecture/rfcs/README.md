@@ -590,6 +590,12 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Experiment-board rows and benchmark-native scores
     remain authoritative; the study manifest, upload/readback envelope, and
     campaign-to-run dashboard projection are proposed but not implemented.
+- [Offline Evaluation of Human Attention Feedback v0](human-attention-feedback-evaluation-v0.md)
+  ([中文版](human-attention-feedback-evaluation-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only.
+  - **Current boundary:** Reviewed interventions become private decision tests.
+    A held-out comparison against a simple Goal check gates the proposed
+    scoped trial for net human attention savings.
 - [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.md)
   ([中文版](long-horizon-harness-benchmark-research-program-v0.zh-CN.md))
   - **Delivery on `main`:** Active research and engineering program.
