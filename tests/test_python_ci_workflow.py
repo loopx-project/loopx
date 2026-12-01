@@ -274,7 +274,10 @@ def test_merge_gate_runs_on_all_prs_and_checks_every_core_aggregate() -> None:
             ) in job
             assert "if: always() && needs.changes.outputs.core_tests == 'true'" in job
         elif name == "test-shard":
-            assert "needs: [changes, chat-bundle]" in job
+            # One addition over the original admission: the shared duration
+            # snapshot, so all six shards split from one input. changes and
+            # chat-bundle still gate the job exactly as before.
+            assert "needs: [changes, chat-bundle, test-durations-snapshot]" in job
             assert f"needs.changes.outputs.{output} == 'true'" in job
         else:
             assert "needs: [changes, chat-bundle]" in job
@@ -632,15 +635,182 @@ def test_python_shards_use_three_workers_and_preserve_deadline_diagnostics() -> 
     assert diag_upload["with"]["if-no-files-found"] == "warn"
 
 
+def test_every_shard_must_fetch_the_shared_snapshot() -> None:
+    # A shard that silently falls back to equal weights while the other five
+    # split by measured cost produces overlapping partitions: duplicated and
+    # dropped cases with all six shards exiting 0. The fetch must therefore be
+    # a hard requirement, and the producer must always publish an artifact.
+    shard_job = yaml.safe_load(WORKFLOW)["jobs"]["test-shard"]
+    snapshot_step = next(
+        step for step in shard_job["steps"]
+        if step.get("with", {}).get("name") == "python-durations-baseline"
+    )
+    assert snapshot_step.get("continue-on-error") is not True
+    snapshot_job = yaml.safe_load(WORKFLOW)["jobs"]["test-durations-snapshot"]
+    publish = next(
+        step for step in snapshot_job["steps"]
+        if step.get("with", {}).get("name") == "python-durations-baseline"
+    )
+    assert publish["with"]["if-no-files-found"] == "error"
+    pin = next(
+        step for step in snapshot_job["steps"]
+        if step.get("name") == "Pin an empty baseline when no history exists"
+    )
+    # The heredoc/printf text in YAML keeps a literal backslash-n.
+    assert "printf '{}\\n' > .test_durations" in pin["run"]
+
+
+def test_a_shard_rejects_a_snapshot_the_producer_did_not_publish() -> None:
+    """Every shard must prove it split from the same map as the other five.
+
+    Hashing what the shard downloaded proves nothing on its own: two different
+    but valid maps would each hash cleanly and both proceed, which is precisely
+    the divergent-partition failure. The check therefore compares against the
+    digest the producer exported, and it has to fail on a missing, empty,
+    malformed or non-object snapshot as well.
+    """
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    producer = jobs["test-durations-snapshot"]
+    digest_step = next(
+        step for step in producer["steps"]
+        if step.get("id") == "digest"
+    )
+    # The producer has to derive the digest with a real hash and export it, or
+    # the shard has nothing trustworthy to compare against.
+    assert "hashlib.sha256" in digest_step["run"]
+    assert "$GITHUB_OUTPUT" in digest_step["run"]
+    assert "snapshot_sha256" in {key for key in producer.get("outputs", {})}
+    assert "${{ steps.digest.outputs.sha256 }}" in producer["outputs"]["snapshot_sha256"]
+    # The digest must describe the bytes that are then uploaded, not a different
+    # intermediate file.
+    publish = next(
+        step for step in producer["steps"]
+        if step.get("with", {}).get("name") == "python-durations-baseline"
+    )
+    assert publish["with"]["path"] == ".test_durations"
+    assert ".test_durations" in digest_step["run"]
+
+    shard_job = jobs["test-shard"]
+    verify = next(
+        step for step in shard_job["steps"]
+        if step.get("name") == "Verify the shared snapshot identity"
+    )
+    run = verify["run"]
+    assert "hashlib.sha256" in run
+    assert "GITHUB_STEP_SUMMARY" in run
+    assert "continue-on-error" not in verify
+    for guard in (
+        "shared duration snapshot is missing or empty",
+        "shared duration snapshot is not valid JSON",
+        "shared duration snapshot must be a JSON object",
+    ):
+        assert guard in run, f"identity check lost its {guard!r} guard"
+    # The comparison is the point of the step: it must read the producer's
+    # output and exit non-zero on a mismatch.
+    assert "EXPECTED_SNAPSHOT_SHA256" in verify["env"]
+    assert "needs.test-durations-snapshot.outputs.snapshot_sha256" in verify["env"]["EXPECTED_SNAPSHOT_SHA256"]
+    assert "producer did not publish a snapshot digest" in run
+    assert "differs from the published one" in run
+    # It has to sit between the download and the run, or the shard would split
+    # before the identity was ever checked.
+    names = [step.get("name") for step in shard_job["steps"]]
+    assert names.index("Take the shared duration snapshot") < names.index(
+        "Verify the shared snapshot identity"
+    ) < names.index("Run test shard")
+
+
+def test_the_snapshot_job_does_not_run_without_python_selection() -> None:
+    """The producer exists only to feed the shard matrix.
+
+    Starting it on a docs-only or frontend-only change checks out the tree and
+    restores a cache to publish an artifact nothing downloads. Sharing the
+    shards' admission keeps the two from disagreeing: a snapshot that runs
+    while the matrix is skipped is wasted work, and a matrix that runs while
+    the producer is skipped would fail at the download step.
+    """
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    producer = jobs["test-durations-snapshot"]
+    shard = jobs["test-shard"]
+    assert "needs.changes.outputs.python_tests == 'true'" in producer["if"]
+    assert "needs.changes.result == 'success'" in producer["if"]
+    assert producer["needs"] == ["changes"]
+    assert "needs.changes.outputs.python_tests == 'true'" in shard["if"]
+    # The shard still waits on the producer, so a skipped producer cannot leave
+    # a shard downloading a nonexistent artifact.
+    assert "test-durations-snapshot" in shard["needs"]
+
+
+def test_the_snapshot_outlives_the_shard_rerun_window() -> None:
+    """A retried shard reuses the successful producer job, not a fresh one.
+
+    Re-running a failed shard keeps the upstream snapshot job from the original
+    attempt, so the shard downloads the artifact that was published hours
+    earlier. With a one-day retention a retry the next day failed at the
+    download step, and the only recovery left was a whole new run. The artifact
+    has to live at least as long as the shard measurement artifacts it feeds.
+    """
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    publish = next(
+        step for step in jobs["test-durations-snapshot"]["steps"]
+        if step.get("with", {}).get("name") == "python-durations-baseline"
+    )
+    shard_measurement = next(
+        step for step in jobs["test-shard"]["steps"]
+        if step.get("with", {}).get("name", "").startswith("python-durations-shard-")
+    )
+    retention = int(publish["with"]["retention-days"])
+    assert retention >= int(shard_measurement["with"]["retention-days"]), (
+        "the shared snapshot expires before the measurements it feeds"
+    )
+    assert retention >= 7, f"snapshot retention too short for a rerun: {retention}d"
+
+
+def test_a_rerun_can_save_its_own_measurement() -> None:
+    """A saved cache key is immutable, so the key has to distinguish attempts.
+
+    `run_id` is stable across re-run attempts. A key built from it alone is
+    always already taken on the second attempt, and `actions/cache/save` refuses
+    to overwrite — the rerun reports success while its fresh measurement is
+    discarded, so the next run still splits on the failed attempt's weights.
+    """
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    save = next(
+        step for step in jobs["test-durations-merge"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/cache/save")
+    )
+    key = save["with"]["key"]
+    assert "github.run_id" in key
+    assert "github.run_attempt" in key, f"cache key cannot distinguish attempts: {key}"
+    restore = next(
+        step for step in jobs["test-durations-snapshot"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/cache/restore")
+    )
+    # The save key must stay reachable through the restore prefix, or the
+    # written measurement is never read back.
+    assert "github.run_id" not in restore["with"]["key"]
+    assert any(
+        prefix in key
+        for prefix in restore["with"]["restore-keys"].split()
+    ), f"save key {key} is not restorable by {restore['with']['restore-keys']!r}"
+
+
 def test_backend_and_mixed_prs_require_the_browser_qualified_artifact() -> None:
     producer = WORKFLOW.split("  chat-bundle:\n", 1)[1].split("  chat-bundle-browser:\n", 1)[0]
     assert "needs.changes.outputs.core_tests == 'true'" in producer
     aggregate = WORKFLOW.split("  checks:\n", 1)[1].split("    steps:", 1)[0]
     assert "chat-bundle-browser" in aggregate
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
     for name in ("chat-bundle-browser", "kernel-contracts", "typescript-core", "dashboard-browser", "test-shard", "stage2c-suite", "windows-powershell", "presentation"):
         job = WORKFLOW.split(f"  {name}:\n", 1)[1].split("      - uses: actions/setup-", 1)[0]
-        assert "needs: [changes, chat-bundle]" in job
         assert "name: chat-bundle-${{ github.sha }}" in job
+        # The original admission still holds; test-shard additionally waits for
+        # the shared duration snapshot. Checked as a set so the assertion states
+        # which dependency was added rather than matching one exact string.
+        needs = jobs[name]["needs"]
+        assert {"changes", "chat-bundle"} <= set(needs), f"{name} lost original admission: {needs}"
+        extra = set(needs) - {"changes", "chat-bundle"}
+        expected = {"test-durations-snapshot"} if name == "test-shard" else set()
+        assert extra == expected, f"{name} gained unexpected needs: {extra}"
 
 
 def test_typescript_shards_select_every_test_file_exactly_once() -> None:
