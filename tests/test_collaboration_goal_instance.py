@@ -1712,3 +1712,71 @@ print(drain(root, Path(sys.argv[2]), ChatSessionStore(root), None,
                  now=(deadline + timedelta(seconds=1)).astimezone(caller_zone)) == 0
     assert state_path.read_bytes() == saved
     assert store.messages(session["session_id"]) == messages
+
+
+def test_collaboration_goal_scope_and_lifecycle_enter_effect_runtime_request_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration import goal_instance_scope as scope_mod
+
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {
+                        "id": "delivery",
+                        "repo": str(tmp_path),
+                        "status": "active",
+                        "coordination": {"registered_agents": ["builder", "reviewer"]},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen: list[object] = []
+
+    def _fake_decide(op: str, _req: dict) -> dict:
+        seen.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        if op == "collaboration.goal_instance.inspect_original_requests":
+            return {"items": [{"kind": "legacy"}]}
+        return {"kind": "legacy"}
+
+    monkeypatch.setattr(scope_mod, "effect_runtime_result", _fake_decide)
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    with scope_mod.collaboration_goal_scope(
+        registry, goal_id="delivery", agents=("builder", "reviewer"),
+    ) as scope:
+        outer_rev = effect_runtime._REQUEST_RUNTIME_REVISION.get()
+        assert outer_rev is not None
+        assert scope_mod.decide_collaboration_lifecycle(
+            scope, operation="original_request_inspect",
+        ) == {"kind": "legacy"}
+        assert scope_mod.inspect_original_request_batch(
+            scope, [{"request": {}, "route": {}}],
+        ) == [{"kind": "legacy"}]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert seen == [outer_rev, outer_rev]
+
+    seen.clear()
+    standalone_scope = scope_mod.CollaborationGoalScope(
+        registry_path=registry,
+        goal_id="delivery",
+        goal={"id": "delivery"},
+        profile_id=None,
+        caller_goal_ref=None,
+        current_goal_ref=None,
+    )
+    assert scope_mod.decide_collaboration_lifecycle(
+        standalone_scope, operation="original_request_inspect",
+    ) == {"kind": "legacy"}
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert scope_mod.inspect_original_request_batch(
+        standalone_scope, [{"request": {}, "route": {}}],
+    ) == [{"kind": "legacy"}]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert len(seen) == 2 and all(rev is not None for rev in seen) and seen[0] is not seen[1]

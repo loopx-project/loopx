@@ -12,7 +12,12 @@ from __future__ import annotations
 from .inbox import _write
 from ..coordination.local_authority import local_authority_is_promoted
 from ..coordination.coordination_state_contract_generated import LOCAL_COORDINATION_TODO_READ_REQUEST_SCHEMA
-from ..effect_runtime import CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, EffectRuntimeRemoteError, effect_runtime_result
+from ..effect_runtime import (
+    CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
+    EffectRuntimeRemoteError,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..work_items.task_lease import inspect_task_lease, release_task_lease
 
 _AUTHORITY_ERRORS = (ValueError, OSError, RuntimeError, EffectRuntimeRemoteError)
@@ -24,6 +29,7 @@ LEASE_RELEASE_UNPROVEN = "release_unproven"
 LEASE_OBLIGATION_UNPROVEN = "obligation_unproven"
 
 
+@effect_runtime_request_scope()
 def obligation(service, row):
     """The execution identity canonical authority must be asked about, or None.
 
@@ -67,6 +73,7 @@ def obligation(service, row):
             "lease_epoch": epoch if type(epoch) is int and epoch > 0 else None}
 
 
+@effect_runtime_request_scope()
 def release(service, row, binding):
     """Release the lease only while this execution still holds it, at its current version.
 
@@ -120,6 +127,7 @@ def release(service, row, binding):
     return {"state": state, "idempotency_key": key, "version": held.get("version")}
 
 
+@effect_runtime_request_scope()
 def settle(service, path, row, binding, stop):
     """Resolve the lease once and record what it proved on the stop receipt.
 

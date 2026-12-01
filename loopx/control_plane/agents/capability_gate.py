@@ -4,6 +4,7 @@ from typing import Any, cast
 
 from functools import lru_cache
 
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..todos.contract import (
     TODO_TASK_CLASS_ADVANCEMENT,
     normalize_required_capabilities,
@@ -38,8 +39,6 @@ def runtime_capabilities_for_cli_projection(value: Any) -> list[str]:
 
 
 def _evaluate(operation: str, **facts: Any) -> Any:
-    from ..effect_runtime import effect_runtime_result
-
     response = effect_runtime_result("agent.capability_gate.evaluate", {
         "schema_version": "capability_gate_request_v0", "operation": operation, **facts,
     })
@@ -52,8 +51,9 @@ def _evaluate(operation: str, **facts: Any) -> Any:
 def _missing(required: tuple[str, ...], targets: tuple[str, ...],
              available: tuple[str, ...]) -> tuple[str, ...]:
     # Cache pure normalized requirement values, never Todo identity/state or authority.
-    result = _evaluate("missing", items=[{"required": list(required), "targets": list(targets)}],
-                       available=list(available))
+    with effect_runtime_request_scope():
+        result = _evaluate("missing", items=[{"required": list(required), "targets": list(targets)}],
+                           available=list(available))
     return tuple(result[0])
 
 
@@ -176,6 +176,7 @@ def _collect_capability_gate_candidates(
     )
 
 
+@effect_runtime_request_scope()
 def build_capability_gate(
     agent_todo_summary: dict[str, Any] | None, *,
     available_capabilities: list[str], agent_identity: dict[str, Any] | None = None,

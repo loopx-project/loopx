@@ -471,3 +471,76 @@ if (result.status !== "applied") throw new Error(JSON.stringify(result));
     assert not list(root.rglob("host-invocations")), "an old no-lease record must not start its model Host"
     assert read_canonical_todos_if_promoted(runtime_root=runner.root, goal_id=runner.goal_id, include_leases=True) == before
     assert _read(path)["status"] == status
+
+
+def test_delegation_stop_lease_enters_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.control_plane import effect_runtime
+
+    seen_release: list[tuple[str, object]] = []
+    seen_obligation: list[object] = []
+
+    service = SimpleNamespace(
+        root=tmp_path,
+        registry=tmp_path / "registry.json",
+        goal_id="goal-scope",
+        _turn_instance_id=lambda _row: "turn-scope-1",
+    )
+    row = {
+        "identity": {"binding": {"todo_id": "todo_1"}},
+        "task_lease": {"required": True, "lease": {"lease_epoch": 2}},
+    }
+    binding = {"agent_id": "analyst", "todo_id": "todo_1"}
+
+    monkeypatch.setattr(stop_lease, "local_authority_is_promoted", lambda **_kw: True)
+    monkeypatch.setattr(
+        stop_lease,
+        "inspect_task_lease",
+        lambda **_kw: (
+            seen_release.append(("inspect", effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+            or {
+                "ok": True,
+                "lease": {
+                    "owner": "analyst",
+                    "idempotency_key": "turn-scope-1",
+                    "lease_epoch": 2,
+                    "status": "active",
+                    "version": 4,
+                },
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        stop_lease,
+        "release_task_lease",
+        lambda **_kw: (
+            seen_release.append(("release", effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+            or {"released": True}
+        ),
+    )
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    result = stop_lease.release(service, row, binding)
+    assert result["state"] == stop_lease.LEASE_RELEASED
+    assert len(seen_release) == 2
+    assert seen_release[0][1] is not None and seen_release[0][1] is seen_release[1][1]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    monkeypatch.setattr(stop_lease, "local_authority_is_promoted", lambda **_kw: False)
+    monkeypatch.setattr(
+        stop_lease,
+        "effect_runtime_result",
+        lambda _op, _req, **_kw: (
+            seen_obligation.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+            or {
+                "status": "missing",
+                "provider_revision": None,
+                "decision_read_from_provider": True,
+                "legacy_fallback_used": False,
+            }
+        ),
+    )
+    unpromoted = {"identity": {"binding": {"todo_id": "todo_2"}}, "task_lease": {"required": False}}
+    assert stop_lease.obligation(service, unpromoted) is None
+    assert len(seen_obligation) == 1 and seen_obligation[0] is not None
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
