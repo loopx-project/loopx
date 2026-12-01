@@ -7,7 +7,11 @@ from datetime import datetime, timezone
 from typing import Any
 from pathlib import Path
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..runtime.time import now_utc_iso
 from ..coordination.coordination_state_contract_generated import (
     TODO_RESUME_EVALUATION_REQUEST_SCHEMA,
@@ -369,13 +373,14 @@ def normalize_todo_resume_when_via_runtime(value: Any) -> str | None:
     """Normalize new resume authoring through the Todo-domain TS contract."""
 
     try:
-        result = effect_runtime_result(
-            "todo.resume_condition.normalize",
-            {
-                "schema_version": TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
-                "resume_when": value,
-            },
-        )
+        with effect_runtime_request_scope():
+            result = effect_runtime_result(
+                "todo.resume_condition.normalize",
+                {
+                    "schema_version": TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
+                    "resume_when": value,
+                },
+            )
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if result is None:
@@ -438,7 +443,8 @@ def evaluate_todo_resume_conditions(
         available_capabilities=available_capabilities, kinds=kinds, evaluated_at=evaluated_at,
     )
     try:
-        result = effect_runtime_result("todo.resume_condition.evaluate", request)
+        with effect_runtime_request_scope():
+            result = effect_runtime_result("todo.resume_condition.evaluate", request)
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping) or (

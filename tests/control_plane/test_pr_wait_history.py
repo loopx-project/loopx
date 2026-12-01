@@ -87,3 +87,28 @@ def test_merged_wait_stays_ready_after_history_growth_and_restart(tmp_path, monk
         assert rows, payload
         assert all(row["resume_ready"] is True for row in rows)
     assert count.read_text().splitlines() == ["read"]
+
+
+def test_resume_condition_pins_request_runtime_revision(monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.todos import resume_condition
+
+    revisions = []
+    original = resume_condition.effect_runtime_result
+
+    def spy_effect_runtime_result(method, payload, **kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return original(method, payload, **kwargs)
+
+    monkeypatch.setattr(
+        resume_condition, "effect_runtime_result", spy_effect_runtime_result
+    )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    normalized = resume_condition.normalize_todo_resume_when_via_runtime(
+        "resume_at:2026-12-03T00:00:00Z"
+    )
+    assert normalized == "resume_at:2026-12-03T00:00:00Z"
+    conditions = resume_condition.evaluate_todo_resume_conditions([], source_items=[])
+    assert conditions == {}
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
