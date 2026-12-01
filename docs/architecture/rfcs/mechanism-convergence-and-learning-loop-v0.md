@@ -409,8 +409,7 @@ Turn performed runtime-owned spend and made an additional capture read that
 returned 52,018 bytes. The observed time and model token counts increased in this
 pair. Billing and study design effort remain unmeasured.
 [C1 adoption](controller-executor-unified-contract-v0.md#default-adoption-and-retirement-qualification)
-still needs evidence for warm continuation, replan, a missing baseline, interrupted
-recovery, the DeepSeek profile, and complete costs.
+uses the recovery and warm-continuation observations below within their stated scope.
 
 [Recompute both native Turns and reconstruct the historical transport tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474).
 
@@ -433,10 +432,40 @@ one debit. Each recovered from one rejected detail read during continuation.
 
 Complete Turn used less measured time and fewer model tokens in this recovery
 pair. The cold pair above measured higher time and token use. These are
-fixed-order observations. Ordinary warm continuation on new work, missing
-baselines, later interruption after writeback, DeepSeek and complete costs
-still require evidence.
+fixed-order observations. Interruption after writeback remains a separate case.
 [Recompute both interrupted runs, original receipts and usage](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121).
+
+### C1 same-session warm continuation
+
+Four File arms used the native Codex App server 0.172.0 with GPT-5.6-Sol at
+medium effort. Each attempt admitted two original wakes in one session. The
+per-wake cap was 150 seconds, and each wake used the same synthetic input
+across arms. The fixture initialized lifecycle state by calling the production
+handler with the actual App session ID.
+Independent checks required the second proof to use the first proof's label
+and verified each original receipt and debit. Capture read bytes count returned
+UTF-8 output from successful reader calls.
+
+| Arm | Wake 2 delivery | Wakes with reader digest and EOF | Accepted and settled original wakes | Wake 2 capture read bytes | Wake 2 native time |
+| --- | --- | --- | ---: | ---: | ---: |
+| Original quota packet | Inline | N/A | 2/2 | 0 | 57.439 s |
+| Complete Turn, baseline retained | Delta | Wake 2 | 2/2 | 41,745 | 80.718 s |
+| Complete Turn, delta off | Full | Neither | 2/2 | 25,836 | 69.875 s |
+| Complete Turn, baseline removed (retry) | Full | Wake 2 | 2/2 | 31,693 | 83.894 s |
+
+In the missing-baseline arm, the fixture removed the verified rendered baseline
+after wake 1 settled. The first attempt emitted a full reference on wake 2
+before the runner disconnected. It stopped with only the first proof and debit.
+A separate retry observed the full reader's digest and EOF on wake 2 and
+verified both original outcomes. All completed arms preserved the original
+captures and previously accepted proof, with one admission and debit per
+original wake.
+
+The three Complete Turn arms each lacked the assigned digest and EOF on at
+least one wake, so the preregistered strict wire comparison had no eligible
+pair. This fixed-order sample records the observed reads, usage and outcomes.
+Replan, interruption after writeback, DeepSeek and complete cost still require
+qualification. [Source-bound counts and retry readback](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733).
 
 ## 10. Success criteria
 
