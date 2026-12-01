@@ -785,8 +785,9 @@ class TimingObserver:
                 pass
         # A subtest is nested within its collected item's call phase. Its
         # duration is already included there; it is not another selected item
-        # or another call phase. Keep pytest's own subtest result reporting.
-        if isinstance(report, SubtestReport):
+        # or another call phase. Worker crash reports also have no test phase.
+        # Pytest still reports both failures through its normal result path.
+        if isinstance(report, SubtestReport) or report.when not in self.phase_seconds:
             return
         duration = report.duration
         valid_duration = duration if math.isfinite(duration) and duration >= 0 else None
@@ -802,7 +803,7 @@ class TimingObserver:
             if entry is None:
                 entry = {"display_nodeid": display, "phases": {}, "measured_seconds": 0.0, "finished": False}
                 self.cases[test_id] = entry
-            if report.when in self.phase_seconds and report.when not in entry["phases"]:
+            if report.when not in entry["phases"]:
                 entry["phases"][report.when] = report.outcome
                 if valid_duration is None:
                     self.invalid_duration_count += 1
