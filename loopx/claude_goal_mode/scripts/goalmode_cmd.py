@@ -75,7 +75,7 @@ def loop_execution_content(goal_id, agent_id) -> str:
         f"loopx tick — advance goal `{goal_id}` (agent `{agent_id}`). Use the wired loopx MCP\n"
         f"tools; do NOT run `loopx --help` or guess ids.\n\n"
         f"{HOST_LOOP_SAFETY_RULE}\n{RUNTIME_REPAIR_ROUTING_RULE}\n"
-        "Read complete successful `should_run()` JSON each work iteration. Follow its\n"
+        'Call `should_run(context_delivery="auto")` and read its current decision each iteration. Follow its\n'
         "current `interaction_contract`: selection/re-entry before admitted work,\n"
         "then validation and settlement. Never infer completion from an empty Todo list.\n"
         f"{SCOPE_BOUNDED_WORK_RULE}\n"

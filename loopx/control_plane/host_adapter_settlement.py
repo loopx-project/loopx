@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from .effect_program import SettlementIdentity
 from .effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from .goals.vision_checkpoint import prepare_vision_refresh
+from .turn_driver.native_context_profile import NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
 
 
 HOST_ADAPTER_SETTLEMENT_SCHEMA_VERSION = "host_adapter_todo_settlement_v0"
@@ -151,7 +152,7 @@ def refresh_host_todo_vision(request: HostTodoSettlementRequest, *, run_cli: Hos
     return run_cli(args)
 
 
-def project_host_interaction(output: str) -> str:
+def project_host_interaction(output: str, *, replan_reader_argv: list[str] | None = None) -> str:
     """Keep admission facts; let the typed host lens choose the transport instructions."""
     try:
         packet = json.loads(output)
@@ -162,10 +163,36 @@ def project_host_interaction(output: str) -> str:
     projection = _runtime_reduction({
         "schema_version": "loopx_host_todo_completion_transaction_v1",
         "phase": "project_guard", "packet": packet,
+        **({"include_replan_opening": True} if replan_reader_argv is not None else {}),
     }, phase="project_guard")
-    if not isinstance(projection.get("packet"), dict):
+    full = projection.get("packet")
+    if not isinstance(full, dict):
         raise RuntimeError("TypeScript host interaction projection shape mismatch")
-    return json.dumps(projection["packet"], ensure_ascii=False)
+    raw = json.dumps(full, ensure_ascii=False)
+    opening = projection.get("replan_opening")
+    root = full.get("runtime_root")
+    budget = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
+    if not isinstance(opening, dict) or len(raw.encode()) <= budget or not isinstance(root, str):
+        return raw
+    from ..cli_commands.context_machine import capture_context_recovery
+    from .turn_driver.decision_capture import context_capture_read_command
+
+    runtime_root = Path(root)
+    if not runtime_root.is_absolute():
+        return raw
+    reference = capture_context_recovery(full, runtime_root=runtime_root, index_and_select=False)
+    if reference.get("available") is False:
+        return raw
+    command = context_capture_read_command(
+        Path(reference["path"]), reference["sha256"], reader_argv=replan_reader_argv,
+        page_bytes=budget, max_page_output_bytes=budget,
+    )
+    view = json.dumps({**opening, "result_details": {"command": command},
+        "instruction": "Use the current binding action to obtain the bound replan contract. "
+        "Read the matching bound context before deciding, working or writing back. "
+        "The original guard is available through result_details; reading it never binds or settles a Turn."},
+        ensure_ascii=False, separators=(",", ":"))
+    return view if len(view.encode()) <= budget else raw
 
 
 def _runtime_reduction(params: Mapping[str, Any], *, phase: str) -> dict[str, Any]:

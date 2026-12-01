@@ -9,7 +9,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .control_plane.host_adapter_settlement import (
     HostTodoSettlementRequest,
@@ -146,12 +146,15 @@ class GoalModeMCPControlPlane:
             ],
         )
 
-    def should_run(self) -> str:
+    def should_run(self, context_delivery: Literal["off", "auto"] = "off") -> str:
         goal_id, _ = self.context()
         if not goal_id:
             return self.no_goal_message()
         args, legacy_args = self.should_run_args(goal_id, self.bound_agent_id())
-        return project_host_interaction(self.run_cli(args, legacy_args=legacy_args))
+        output = self.run_cli(args, legacy_args=legacy_args)
+        reader = (self.command_prefix() if context_delivery == "auto" and
+                  os.environ.get("LOOPX_CONTEXT_DELIVERY") != "off" else None)
+        return project_host_interaction(output, replan_reader_argv=reader)
 
     def list_todos(self) -> str:
         return self.should_run()
@@ -312,10 +315,15 @@ def create_fastmcp_server(
             """Read current Claude Goal execution rules for this server's bound identity."""
             return control.host_prompt()
 
-    @server.tool()
-    def should_run() -> str:
-        """Whether the bound goal and agent should run now."""
-        return control.should_run()
+        @server.tool(name="should_run")
+        def claude_should_run(context_delivery: Literal["off", "auto"] = "off") -> str:
+            """Read the current Goal/Agent guard. Auto can present a bounded replan opening."""
+            return control.should_run(context_delivery)
+    else:
+        @server.tool()
+        def should_run() -> str:
+            """Whether the bound goal and agent should run now."""
+            return control.should_run()
 
     @server.tool()
     def list_todos() -> str:
