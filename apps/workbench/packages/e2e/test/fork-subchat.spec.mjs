@@ -54,17 +54,26 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
   await page.keyboard.press('Escape');
   await page.keyboard.press('Escape');
 
-  // Reply-footer (...) menu contains "接力继续" right beside the thumb.
+  // Record settled main composer width right before entering inline handoff mode to assert parity.
+  const mainBox = await page.locator('.composer-box').boundingBox();
+  assert.ok(mainBox && mainBox.width >= 600, `expected wide main composer, got ${mainBox?.width}`);
+
+  // Reply-footer (...) menu enters inline handoff composer directly at the bottom (zero modal scrim).
   await page.locator('.message-actions button[aria-label="更多消息操作"]').last().click();
   await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
-  const card = page.locator('.fork-subchat-dialog');
-  await card.waitFor();
+  const box = page.locator('.handoff-composer');
+  await box.waitFor();
+  assert.equal(await page.locator('.dialog-scrim').count(), 0, 'inline handoff stays without a modal scrim');
 
-  // Codex composer sheet: clean "接力继续" heading, no jargon, 2 buttons.
-  assert.equal((await card.locator('#fork-card-title').innerText()).trim(), '接力继续');
-  assert.equal(await card.getByText(/轻量|省 Token/).count(), 0);
-  await card.getByRole('button', { name: '接力继续' }).waitFor();
-  await card.getByRole('button', { name: '取消' }).waitFor();
+  // Reuses exact New Thread Composer width, top AgentPicker + exit, and native bottom-right ModelPicker + circular send.
+  const handoffRect = await box.locator('.composer-box').boundingBox();
+  assert.ok(handoffRect && Math.abs(handoffRect.width - mainBox.width) <= 4, `handoff width ${handoffRect?.width} should match main composer ${mainBox.width}`);
+  await box.locator('.composer-context .agent-btn').waitFor();
+  await box.locator('.composer-bar .model-control-trigger').waitFor();
+  assert.equal(await box.locator('.composer-permission').count(), 0);
+  assert.equal(await box.getByText(/轻量|省 Token/).count(), 0);
+  await box.getByRole('button', { name: '接力继续' }).waitFor();
+  await box.getByRole('button', { name: '取消' }).waitFor();
 
   const shotDir = process.env.LOOCHAT_FORK_SHOTS;
   if (shotDir) {
@@ -77,10 +86,10 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
     await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
   }
 
-  // Typing a note inside the composer switches the primary button to "接力并发送".
-  await card.locator('.fork-composer textarea').fill('子话题讨论');
-  await card.getByRole('button', { name: '接力并发送' }).click();
-  await card.waitFor({ state: 'detached', timeout: 10_000 });
+  // Typing a note inside the inline composer switches the circular send label to "接力并发送".
+  await box.locator('textarea').fill('子话题讨论');
+  await box.getByRole('button', { name: '接力并发送' }).click();
+  await box.waitFor({ state: 'detached', timeout: 10_000 });
 
   // Opens new handoff thread nested under parent topic with 12px handoff icon; anchor never leaks.
   await page.locator('.markdown').filter({ hasText: '子话题讨论' }).last().waitFor({ timeout: 10_000 });
@@ -88,15 +97,15 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
   assert.equal(await page.locator('.row.user').filter({ hasText: '<loochat-fork-anchor>' }).count(), 0);
   await page.locator('.sidebar-inner .handover-member .fork-kind-ico[aria-label="接力继续"]').first().waitFor({ timeout: 10_000 });
 
-  // Reopen from root via topbar ... -> 接力继续, switch Agent to agy, and click "接力继续".
+  // Reopen from root via topbar ... -> 接力继续, switch Agent to agy, and click empty circular send ("接力继续").
   await page.locator('.sidebar-inner').getByText('主线重构').first().click();
   await page.locator('.topbar-more').click();
   await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
-  await card.waitFor();
-  await card.locator('.fork-composer-bar .agent-btn').click();
+  await box.waitFor();
+  await box.locator('.composer-context .agent-btn').click();
   await page.locator('.pop-panel .pop-item', { hasText: /Antigravity|agy/i }).first().click();
-  await card.getByRole('button', { name: '接力继续' }).click();
-  await card.waitFor({ state: 'detached', timeout: 10_000 });
+  await box.getByRole('button', { name: '接力继续' }).click();
+  await box.waitFor({ state: 'detached', timeout: 10_000 });
 
   // Continues immediately on the switched agent (agy) with 0-token anchor + paired loochat history.
   await page.locator('.topbar-title', { hasText: '主线重构（继续）' }).waitFor({ timeout: 10_000 });
@@ -130,8 +139,8 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
     await pPage.locator('.sidebar-inner').getByText('主线重构').first().click();
     await pPage.locator('.topbar-more').click();
     await pPage.getByRole('menuitem', { name: '接力继续', exact: true }).click();
-    await pPage.locator('.fork-subchat-dialog').waitFor();
-    assert.equal(await pPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, 'no horizontal overflow on phone card');
+    await pPage.locator('.handoff-composer').waitFor();
+    assert.equal(await pPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, 'no horizontal overflow on phone handoff composer');
     if (shotDir) {
       await pPage.waitForTimeout(300);
       await pPage.screenshot({ path: `${shotDir}/phone-card-light.png`, animations: 'disabled' });
@@ -163,9 +172,18 @@ test('reply-footer fork icon does Codex 1-click native fork and nests under pare
   await page.locator('.sidebar-inner').getByText('两轮对话').first().click();
   await page.getByText('hi there 第一轮问题').waitFor({ timeout: 10_000 });
 
-  // Clicking reply-footer fork icon performs 1-click native fork with zero modal, grouped under parent topic.
+  // Inside a git repo, opening handoff exposes the native WorkspacePicker ("当前目录" / "新建 worktree") on the top bar.
+  await page.locator('.topbar-more').click();
+  await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+  const hbox = page.locator('.handoff-composer');
+  await hbox.waitFor();
+  await hbox.locator('.composer-context .workspace-btn').waitFor();
+  await page.keyboard.press('Escape');
+  await hbox.waitFor({ state: 'detached', timeout: 5_000 });
+
+  // Clicking reply-footer fork icon performs 1-click native fork with zero handoff bar, grouped under parent topic.
   await page.locator('.message-actions button[aria-label="分叉"]').last().click();
-  assert.equal(await page.locator('.fork-subchat-dialog').count(), 0);
+  assert.equal(await page.locator('.handoff-composer').count(), 0);
   await page.locator('.topbar-title', { hasText: '两轮对话（分叉）' }).waitFor({ timeout: 10_000 });
   await page.getByText('hi there 第一轮问题').waitFor({ timeout: 5_000 });
   const topicToggle = page.locator('.sidebar-inner .handover-group', { hasText: '两轮对话' }).locator('.handover-toggle').first();
@@ -234,20 +252,21 @@ test('handoff works while running and fork is disabled in menu', { timeout: 120_
     assert.equal(await handoffMenu.isDisabled(), false);
     await handoffMenu.click();
 
-    const card = page.locator('.fork-subchat-dialog');
-    await card.waitFor();
-    await card.locator('.fork-composer textarea').fill('运行中子话题');
-    await card.getByRole('button', { name: '接力并发送' }).click();
-    await card.waitFor({ state: 'detached', timeout: 10_000 });
+    const box = page.locator('.handoff-composer');
+    await box.waitFor();
+    await box.locator('textarea').fill('运行中子话题');
+    await box.getByRole('button', { name: '接力并发送' }).click();
+    await box.waitFor({ state: 'detached', timeout: 10_000 });
     await page.locator('.markdown').filter({ hasText: '运行中子话题' }).last().waitFor({ timeout: 10_000 });
 
-    // Sidebar context menu opens "接力继续" while source is running.
+    // Sidebar context menu opens target thread and activates inline handoff composer while source is running.
     const rootRow = page.locator('.sidebar-inner .thread-row', { hasText: '长任务主线' }).first();
     await rootRow.click({ button: 'right' });
     await page.locator('.menu-float').getByRole('menuitem', { name: '接力继续', exact: true }).click();
-    await card.waitFor({ timeout: 5_000 });
-    await card.getByRole('button', { name: '取消' }).click();
-    await card.waitFor({ state: 'detached', timeout: 5_000 });
+    await page.locator('.topbar-title', { hasText: '长任务主线' }).waitFor({ timeout: 5_000 });
+    await box.waitFor({ timeout: 5_000 });
+    await box.getByRole('button', { name: '取消' }).click();
+    await box.waitFor({ state: 'detached', timeout: 5_000 });
   } finally {
     await api(daemon, `/api/threads/${runningThread.id}/cancel`, { method: 'POST' }).catch(() => undefined);
   }
@@ -486,5 +505,235 @@ test('packaged v1 upgrade clears v1-grouped custom assistants and preserves prom
     await boot1?.stop().catch(() => undefined);
     await boot2?.stop().catch(() => undefined);
     rmSync(upgradeRoot, { recursive: true, force: true });
+  }
+});
+
+test('inline handoff composer supports pasting and picking images, blocks text-only models via native ModelPicker, and sends image-only handoffs', async () => {
+  const PNG_1X1_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const root = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '接力贴图主线' }) })).json();
+  await api(daemon, `/api/threads/${root.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '主线先分析截图上下文' }) });
+  await waitTurnDone(root.id, 1);
+
+  await openUi(page, daemon);
+  await page.locator('.sidebar-inner').getByText('接力贴图主线').first().click();
+  await page.getByText('hi there 主线先分析截图上下文').waitFor({ timeout: 10_000 });
+
+  await page.locator('.topbar-more').click();
+  await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+  const box = page.locator('.handoff-composer');
+  await box.waitFor();
+
+  await box.locator('.model-control-trigger').click();
+  const effortSwitch = page.locator('.pop-panel .effort-model');
+  if (await effortSwitch.count()) await effortSwitch.click();
+  await page.getByRole('menuitemradio', { name: /^Plain\b/ }).waitFor({ timeout: 5_000 });
+  await page.keyboard.press('Escape');
+
+  await box.locator('.composer-box').evaluate((el, b64) => {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const file = new File([bytes], 'pasted.png', { type: 'image/png' });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, PNG_1X1_B64);
+
+  await box.locator('.attachments .attachment img').first().waitFor({ timeout: 5_000 });
+  await box.getByRole('button', { name: '接力并发送' }).waitFor({ timeout: 5_000 });
+
+  await box.locator('.model-control-trigger').click();
+  if (await page.locator('.pop-panel .effort-model').count()) await page.locator('.pop-panel .effort-model').click();
+  await page.getByRole('menuitemradio', { name: /^Plain\b/ }).click();
+  await page.keyboard.press('Escape');
+  assert.equal(await box.locator('.composer-add').isDisabled(), true);
+  await box.getByRole('button', { name: '接力并发送' }).click();
+  await page.getByText('Plain 不能读图片，请换一个模型', { exact: true }).waitFor({ timeout: 5_000 });
+
+  await box.locator('.model-control-trigger').click();
+  if (await page.locator('.pop-panel .effort-model').count()) await page.locator('.pop-panel .effort-model').click();
+  await page.getByRole('menuitemradio', { name: /^Think\b/ }).click();
+  await page.keyboard.press('Escape');
+  assert.equal(await box.locator('.composer-add').isDisabled(), false);
+
+  await box.locator('.attachment-remove').first().click();
+  assert.equal(await box.locator('.attachment').count(), 0);
+  await box.getByRole('button', { name: '接力继续' }).waitFor({ timeout: 5_000 });
+
+  await box.locator('input[type="file"]').setInputFiles({
+    name: 'picked.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(PNG_1X1_B64, 'base64'),
+  });
+  await box.locator('.attachments .attachment img').first().waitFor({ timeout: 5_000 });
+  const sendBtn = box.getByRole('button', { name: '接力并发送' });
+  await sendBtn.waitFor({ timeout: 5_000 });
+  await sendBtn.click();
+  await box.waitFor({ state: 'detached', timeout: 10_000 });
+
+  await page.locator('.topbar-title', { hasText: '接力贴图主线（继续）' }).waitFor({ timeout: 10_000 });
+  await page.locator('.row.user .sent-images img').first().waitFor({ timeout: 10_000 });
+  assert.equal(await page.locator('.row.user').filter({ hasText: '<loochat-fork-anchor>' }).count(), 0);
+
+  const created = (await (await api(daemon, '/api/threads')).json()).find((t) => t.title === '接力贴图主线（继续）');
+  assert.ok(created, 'image-only handoff thread exists');
+  await waitTurnDone(created.id, 1);
+  const events = await (await api(daemon, `/api/threads/${created.id}/events`)).json();
+  const start = events.find((e) => e.type === 'turn.started');
+  assert.equal(start?.data?.images?.length, 1);
+  assert.match(String(start?.data?.text ?? ''), /<loochat-fork-anchor>/);
+});
+
+test('inline handoff composer discards delayed model refresh from the previous agent after switching agents', async () => {
+  const root = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '切换竞态主线' }) })).json();
+  await api(daemon, `/api/threads/${root.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '验证切 Agent 时延迟模型刷新' }) });
+  await waitTurnDone(root.id, 1);
+
+  await openUi(page, daemon);
+  await page.locator('.sidebar-inner').getByText('切换竞态主线').first().click();
+  await page.getByText('hi there 验证切 Agent 时延迟模型刷新').waitFor({ timeout: 10_000 });
+
+  await page.locator('.topbar-more').click();
+  await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+  const box = page.locator('.handoff-composer');
+  await box.waitFor();
+
+  // Hold the real pi refresh response so it resolves AFTER switching to Antigravity (agy).
+  let releasePiRefresh = null;
+  let piRefreshCaptured = null;
+  const piCaptured = new Promise((resolve) => { piRefreshCaptured = resolve; });
+  const piGate = new Promise((resolve) => { releasePiRefresh = resolve; });
+
+  const routePattern = '**/api/agents/pi/models?refresh=1';
+  await page.route(routePattern, async (route) => {
+    const response = await route.fetch();
+    const body = await response.body();
+    piRefreshCaptured?.();
+    await piGate;
+    await route.fulfill({ response, body });
+  });
+
+  try {
+    // Open pi's model picker to trigger the delayed refresh, then close it and switch to Antigravity.
+    await box.locator('.model-control-trigger').click();
+    await piCaptured;
+    await page.keyboard.press('Escape');
+
+    await box.locator('.composer-context .agent-btn').click();
+    await page.locator('.pop-panel .pop-item', { hasText: /Antigravity|agy/i }).first().click();
+
+    // Wait for Antigravity's own catalog ("Fast") to load and appear on the picker trigger.
+    await box.locator('.model-control-trigger', { hasText: /Fast/ }).waitFor({ timeout: 10_000 });
+
+    // Release the stale pi refresh response and verify Antigravity's model stays intact.
+    releasePiRefresh?.();
+    await page.waitForTimeout(300);
+
+    const agentLabel = (await box.locator('.composer-context .agent-btn').innerText()).trim();
+    assert.match(agentLabel, /Antigravity|agy/i);
+    const triggerText = (await box.locator('.model-control-trigger').innerText()).trim();
+    assert.match(triggerText, /Fast/, `expected Antigravity model Fast to stay selected, got "${triggerText}"`);
+    assert.doesNotMatch(triggerText, /Think/, `stale pi model Think must not overwrite Antigravity, got "${triggerText}"`);
+
+    // Open the picker once more (with fresh agy catalog) and verify pi's Think is absent while Fast is present.
+    await box.locator('.model-control-trigger').click();
+    if (await page.locator('.pop-panel .effort-model').count()) await page.locator('.pop-panel .effort-model').click();
+    await page.getByRole('menuitemradio', { name: /^Fast\b/ }).waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByRole('menuitemradio', { name: /^Think\b/ }).count(), 0);
+    await page.keyboard.press('Escape');
+    await box.getByRole('button', { name: '取消' }).click();
+    await box.waitFor({ state: 'detached', timeout: 5_000 });
+  } finally {
+    releasePiRefresh?.();
+    await page.unroute(routePattern);
+  }
+});
+
+test('inline handoff composer accepts the initial catalog load when a newer refresh for the same agent fails', async () => {
+  const root = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '同Agent刷新失败主线' }) })).json();
+  await api(daemon, `/api/threads/${root.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '验证同 Agent 刷新失败后保留首读' }) });
+  await waitTurnDone(root.id, 1);
+
+  // Use a fresh browser context so localStorage does not carry a cached agy catalog from earlier tests.
+  const freshCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const freshPage = await freshCtx.newPage();
+
+  let armed = false;
+  let releaseAgyInit = null;
+  let agyInitCaptured = null;
+  let agyRefreshFailed = null;
+  const initCaptured = new Promise((resolve) => { agyInitCaptured = resolve; });
+  const initGate = new Promise((resolve) => { releaseAgyInit = resolve; });
+  const refreshFailed = new Promise((resolve) => { agyRefreshFailed = resolve; });
+  let failNextRefresh = true;
+  let initHeld = false;
+  let initSettled = Promise.resolve();
+
+  const routePattern = '**/api/agents/agy/models*';
+  await freshPage.route(routePattern, async (route) => {
+    const url = new URL(route.request().url());
+    if (!armed) {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+      return;
+    }
+    if (url.searchParams.get('refresh') === '1' && failNextRefresh) {
+      failNextRefresh = false;
+      agyRefreshFailed?.();
+      await route.abort('failed');
+      return;
+    }
+    if (!url.searchParams.has('refresh') && !initHeld) {
+      initHeld = true;
+      let done = null;
+      initSettled = new Promise((resolve) => { done = resolve; });
+      try {
+        const response = await route.fetch();
+        const body = await response.body();
+        agyInitCaptured?.();
+        await initGate;
+        await route.fulfill({ response, body }).catch(() => undefined);
+      } finally {
+        done?.();
+      }
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    await openUi(freshPage, daemon);
+    await freshPage.locator('.sidebar-inner').getByText('同Agent刷新失败主线').first().click();
+    await freshPage.getByText('hi there 验证同 Agent 刷新失败后保留首读').waitFor({ timeout: 10_000 });
+
+    await freshPage.locator('.topbar-more').click();
+    await freshPage.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+    const box = freshPage.locator('.handoff-composer');
+    await box.waitFor();
+
+    armed = true;
+    await box.locator('.composer-context .agent-btn').click();
+    await freshPage.locator('.pop-panel .pop-item', { hasText: /Antigravity|agy/i }).first().click();
+    await initCaptured;
+
+    // Open the model picker while initial load is still pending, causing refresh=1 to fail.
+    await box.locator('.model-control-trigger').click();
+    await refreshFailed;
+    await freshPage.keyboard.press('Escape');
+    await freshPage.waitForTimeout(150);
+    assert.doesNotMatch((await box.locator('.model-control-trigger').innerText()).trim(), /Fast/);
+
+    // Release the earlier HTTP 200 initial load; Fast must appear instead of staying on default model.
+    releaseAgyInit?.();
+    await initSettled;
+    await box.locator('.model-control-trigger', { hasText: /Fast/ }).waitFor({ timeout: 10_000 });
+
+    const triggerText = (await box.locator('.model-control-trigger').innerText()).trim();
+    assert.match(triggerText, /Fast/, `expected initial agy catalog Fast to commit after failed refresh, got "${triggerText}"`);
+
+    await box.getByRole('button', { name: '取消' }).click();
+    await box.waitFor({ state: 'detached', timeout: 5_000 });
+  } finally {
+    releaseAgyInit?.();
+    await initSettled;
+    await freshPage.unroute(routePattern).catch(() => undefined);
+    await freshCtx.close();
   }
 });

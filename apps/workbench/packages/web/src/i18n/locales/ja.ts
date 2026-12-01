@@ -126,6 +126,8 @@ export const ja: Messages = {
   'actions.forkFullUnsupported': 'この Agent では全履歴の複製を利用できません',
   'actions.forkTagLabel': '用途タグ（任意）',
   'actions.forkFirstMessageLabel': '最初のメッセージ（任意）',
+  'actions.forkAddImage': '画像を追加',
+  'actions.forkImagesOnly': '最初のメッセージには画像を添付できます。その他のファイルは新しいチャットが開いてから送信してください。',
   'actions.editForkTag': '用途タグを編集',
   'actions.editForkTagTitle': '用途タグを編集',
   'sidebar.parallel': (n: number) => `並行 ${n}`,
