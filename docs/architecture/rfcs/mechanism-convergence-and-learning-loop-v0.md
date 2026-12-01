@@ -464,8 +464,32 @@ original wake.
 The three Complete Turn arms each lacked the assigned digest and EOF on at
 least one wake, so the preregistered strict wire comparison had no eligible
 pair. This fixed-order sample records the observed reads, usage and outcomes.
-Replan, interruption after writeback, DeepSeek and complete cost still require
-qualification. [Source-bound counts and retry readback](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733).
+[Source-bound counts and retry readback](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733).
+
+### C1 staged replan on the native App
+
+The earlier File attempt used an explicit capture directory with Progressive
+on and Delta off. It exercised stateless full presentation. A CLI diagnostic
+reproduced three first-read pages on that route. The native attempt reached
+its 180-second limit before durable writeback, with no debit.
+[Original timeout observation](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7300798469).
+
+The staged fixture initialized the production lifecycle handler with the
+actual App session ID. Delta was enabled and the session had no predecessor,
+so the guard emitted a full reference. File and SQLite CLI checks followed
+one initial page, the pinned review, and the writeback view. Both rejected
+an incorrect capture digest, settled the original once through the combined
+command, and returned the same settlement on replay.
+
+One native File attempt used Codex App server 0.172.0 with GPT-5.6-Sol at
+medium effort. The model read the staged review and writer and executed the
+combined command. App server interrupted the caller after durable writeback
+and one debit, at 119.958 seconds. In the same session, a second native Turn
+read the original settlement through a fixture wrapper for the typed readback
+owner, completing in 13.427 seconds. The original capture and Vision stayed
+unchanged. The next guard kept the future monitor quiet. This observation
+covers the direct replan path in File. Paired costs and DeepSeek qualification
+remain open. [Staged route and readback evidence](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7301065257).
 
 ## 10. Success criteria
 
