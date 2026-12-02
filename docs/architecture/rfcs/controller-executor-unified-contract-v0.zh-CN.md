@@ -810,6 +810,18 @@ C1 的主要对照是**同一单会话产品路径中的原 quota packet 与融�
 传输复用掩盖语义退步。Controller/executor 分离是之后独立的对照，不能用来解释或
 抵消 C1 回归。
 
+[机制 RFC 的共用验收记录](mechanism-convergence-and-learning-loop-v0.zh-CN.md#9-组合验证与验收)
+记录了 File、SQLite 上的实装检查，覆盖卸载和重装同版 Research wheel 前后的新旧
+Turn 补读。
+
+File、SQLite 的本地检查覆盖 Worker 采用请求、独立校验和恢复结算后回到原会话。
+候选实现等 Todo 完成持久化后续接原校验通过的 Turn，Host 调用一次。精确来源检查
+可在 `source_session_v1` 下准备和重放原请求，该 profile 拒绝原生启动。Router 仍需
+第一方 Host 激活，并验证执行期间直接投递和转发只采用同一修订一次，重启后回到原受众。
+[Worker 恢复](https://github.com/loopx-project/loopx/pull/9970) ·
+[精确来源检查](../../../tests/control_plane/test_delegation_request_subject.py#L107) ·
+[Host 激活](https://github.com/loopx-project/loopx/issues/5206)
+
 ### 默认采用与退役资格
 
 [上下文交付指南](../../guides/context-delivery.zh-CN.md#默认化与退役的验收) 把此比较落实为
