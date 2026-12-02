@@ -66,3 +66,18 @@ acceptance, leases, and settlement.
 Run `loopx extension disable loopx-byoc-operator-example --execute` to
 disable the operator. Keep the external executable path available while the
 revision is in use. Re-run Extension Doctor after changing deployment inputs.
+
+## Qualify the offline verifier and context fold
+
+From a LoopX Git checkout with pytest, the test dependencies, Node.js with
+native TypeScript support and a local Docker engine, run:
+
+```sh
+LOOPX_BYOC_TEST_IMAGE=python:3.12-slim ./scripts/qualify-byoc-verifier-fold.sh
+```
+
+The qualification requires a cached image and fails if the image is missing.
+Docker uses `--pull never`. The test installs and runs the committed example in
+two isolated containers, checks both store-binding verdicts, and renders the
+resulting next request with the Codex CLI and generic CLI serializers. The
+snapshot provider and VerifiedClose reader are reference implementations.
