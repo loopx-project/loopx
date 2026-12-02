@@ -1268,6 +1268,7 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     decision_path.unlink()
     read_inbox(root, registry, "delivery", "builder", turn_instance_id="first-turn")
     consume_return(root, "delivery", "builder", rid, turn_instance_id="first-turn", disposition="accepted")
+    (_root(root) / "replies" / rid / "conclusion.consumed.json").unlink()
     owner = _root(root)
     original = owner.with_name("original")
     owner.rename(original)
@@ -1295,6 +1296,62 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     with pytest.raises(ValueError, match="return route"):
         convert(legacy, blocked, "sqlite")
     assert not blocked.exists() and route.read_text() == "{}"
+
+
+@pytest.mark.parametrize("damage", ["receiver_entry", "result_recipient", "consumption_requester"])
+def test_cold_file_export_rejects_misattributed_sqlite_records(scenario, damage):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import return_result
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, *_ = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "rollback-scope", brief)["request_id"]
+    owner = _root(root)
+    database = owner / peer_mailbox.DATABASE
+    if damage == "receiver_entry":
+        entry_path = next((owner / "entries").glob(f"*/{rid}.json"))
+        entry = peer_mailbox.receiver_entry(entry_path)
+        assert entry is not None
+        entry_path.unlink()
+    else:
+        acknowledge(root, "delivery", "reviewer", rid, "adopt", "Check the artifact")
+        return_result(root, "delivery", "reviewer", rid, "Verified", registry=registry)
+    if damage == "consumption_requester":
+        read_inbox(root, registry, "delivery", "builder", turn_instance_id="rollback-turn")
+        consume_return(root, "delivery", "builder", rid, turn_instance_id="rollback-turn", disposition="accepted")
+        # Simulate a terminal transaction whose File projection was interrupted.
+        (owner / "replies" / rid / "conclusion.consumed.json").unlink()
+
+    with closing(sqlite3.connect(database)) as db, db:
+        if damage == "receiver_entry":
+            entry["agent_id"] = "analyst"
+            db.execute("UPDATE requests SET receiver_override=? WHERE request_id=?", (json.dumps(entry), rid))
+            failure = "peer receiver entry identity"
+        elif damage == "result_recipient":
+            body, = db.execute("SELECT body FROM results WHERE request_id=?", (rid,)).fetchone()
+            result = json.loads(body)
+            result["agent_id"] = "analyst"
+            db.execute("UPDATE results SET body=? WHERE request_id=?", (json.dumps(result), rid))
+            failure = "peer result.*identity"
+        else:
+            consumed, = db.execute("SELECT consumed FROM results WHERE request_id=?", (rid,)).fetchone()
+            receipt = json.loads(consumed)
+            receipt["agent_id"] = "analyst"
+            db.execute("UPDATE results SET consumed=? WHERE request_id=?", (json.dumps(receipt), rid))
+            failure = "peer consumption identity"
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+    before = database.read_bytes()
+    output = root / "converted"
+    with pytest.raises(ValueError, match=failure):
+        convert(owner, output, "file")
+    assert not output.exists()
+    assert database.read_bytes() == before
 
 
 def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):

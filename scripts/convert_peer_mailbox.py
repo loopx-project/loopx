@@ -61,6 +61,35 @@ def _addresses(owner: Path, sender: str, operation: str, row: dict):
     return owner / "entries" / _hash(target) / (rid + ".json"), owner / "peer-operations" / sender / (operation + ".json")
 
 
+def _require_entry_identity(entry: dict, request: dict) -> None:
+    if any(entry.get(field) != request.get(field) for field in (
+            "request_id", "source_id", "source_kind", "source_agent_id", "agent_id", "goal_id", "goal_ref"
+    )):
+        raise ValueError("peer receiver entry identity conflict")
+
+
+def _require_result_identity(value: dict, request: dict, key: str) -> None:
+    if (value.get("phase") != "conclusion" or value.get("result_key", "conclusion") != key or any(
+            value.get(field) != request.get(field)
+            for field in ("request_id", "source_id", "agent_id", "goal_id", "goal_ref")
+    )):
+        raise ValueError("peer result identity conflict")
+
+
+def _require_consumption_identity(receipt: dict, request: dict, result_key: str) -> None:
+    if (receipt.get("request_id") != request["request_id"]
+            or receipt.get("agent_id") != request["source_agent_id"]
+            or receipt.get("goal_id") != request["goal_id"]
+            or receipt.get("goal_ref") != request.get("goal_ref")
+            or receipt.get("result_key", "conclusion") != result_key):
+        raise ValueError("peer consumption identity conflict")
+    if "turn_instance_id" in receipt or "disposition" in receipt:
+        turn = receipt.get("turn_instance_id")
+        if (not isinstance(turn, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", turn)
+                or receipt.get("disposition") not in {"accepted", "rejected"}):
+            raise ValueError("invalid terminal consumption receipt")
+
+
 def _import(owner: Path) -> tuple[int, int]:
     from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
 
@@ -73,17 +102,15 @@ def _import(owner: Path) -> tuple[int, int]:
             continue
         entry_path, _ = _addresses(owner, path.parent.name, path.stem, row)
         entry = _record(entry_path)
-        if any(entry.get(k) != row.get(k) for k in ("request_id", "source_id", "source_kind", "source_agent_id", "agent_id", "goal_id", "goal_ref")):
-            raise ValueError("receiver entry identity conflict")
+        _require_entry_identity(entry, row)
         replies = owner / "replies" / row["request_id"]
         publications = []
         for result_path in result_paths(replies, include_peer=False):
             if result_path.stem.startswith("decision"):
                 continue
             value = _record(result_path)
-            if (value.get("phase") != "conclusion" or any(
-                    value.get(k) != entry.get(k) for k in ("request_id", "source_id", "agent_id", "goal_id", "goal_ref")
-            ) or not result_identity_matches(value, entry, result_path)):
+            _require_result_identity(value, row, result_path.stem)
+            if not result_identity_matches(value, entry, result_path):
                 raise ValueError("unverified peer result in source snapshot")
             publications.append((result_path, value))
         peer_mailbox.publish(path, row, entry_path.parent.name, entry)
@@ -93,15 +120,7 @@ def _import(owner: Path) -> tuple[int, int]:
             consumed = result_path.with_name(result_path.stem + ".consumed.json")
             if consumed.exists():
                 receipt = _record(consumed)
-                if (receipt.get("request_id") != row["request_id"] or receipt.get("agent_id") != row["source_agent_id"]
-                        or receipt.get("goal_id") != row["goal_id"] or receipt.get("goal_ref") != row.get("goal_ref")
-                        or receipt.get("result_key", "conclusion") != result_path.stem):
-                    raise ValueError("peer consumption identity conflict")
-                if "turn_instance_id" in receipt or "disposition" in receipt:
-                    turn = receipt.get("turn_instance_id")
-                    if (not isinstance(turn, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", turn)
-                            or receipt.get("disposition") not in {"accepted", "rejected"}):
-                        raise ValueError("invalid terminal consumption receipt")
+                _require_consumption_identity(receipt, row, result_path.stem)
                 peer_mailbox.consume(consumed, receipt)
                 if peer_mailbox.consumption(consumed) != receipt:
                     raise ValueError("consumption receipt import readback failed")
@@ -141,18 +160,23 @@ def _export(owner: Path) -> tuple[int, int]:
             entry = peer_mailbox.receiver_entry(entry_path)
             if entry is None:
                 raise ValueError("SQLite receiver entry is unavailable")
+            _require_entry_identity(entry, row)
             _project_peer_entry(entry_path, entry)
             _store(path, row)
             replies = owner / "replies" / rid
             for result_key in peer_mailbox.result_keys(replies):
                 result_path = replies / (result_key + ".json")
                 value = peer_mailbox.result(result_path)
-                if value is None or value.get("request_id") != rid or value.get("source_id") != row["source_id"]:
-                    raise ValueError("SQLite result identity conflict")
+                if value is None:
+                    raise ValueError("SQLite peer result is unavailable")
+                _require_result_identity(value, row, result_key)
                 _store(result_path, value)
                 consumed = result_path.with_name(result_key + ".consumed.json")
                 receipt = peer_mailbox.consumption(consumed)
+                if receipt is None and consumed.exists():
+                    receipt = _record(consumed)
                 if receipt is not None:
+                    _require_consumption_identity(receipt, row, result_key)
                     _store(consumed, receipt)
                 results += 1
             decision_path = owner / "decisions" / (rid + ".json")
