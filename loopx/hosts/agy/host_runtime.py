@@ -34,7 +34,9 @@ from .launchd_watchdog import (
 )
 
 DEFAULT_STALL_COOLDOWN_SECONDS = MIN_STALL_COOLDOWN_SECONDS
+MIN_INBOX_WAKE_COOLDOWN_SECONDS = 60
 LS_RESTART_SKEW_SECONDS = 5.0
+_ADMISSION_PROBE_TIMEOUT_SECONDS = 30
 _NATIVE_INPUT_RPC_TIMEOUT_SECONDS = 8.0
 _CONVERSATION_SERVICE_TIMEOUT_SECONDS = 2.5
 _CASCADE_SUMMARY_TIMEOUT_SECONDS = 5.0
@@ -93,11 +95,24 @@ def _admitted(args: argparse.Namespace) -> bool:
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=10,
+        timeout=_ADMISSION_PROBE_TIMEOUT_SECONDS,
         check=True,
         env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
     )
     return json.loads(read.stdout).get("should_run") is True
+
+
+def _pending_inbox_digest(args: argparse.Namespace) -> str | None:
+    if not getattr(args, "runtime_root", None) or not getattr(args, "registry", None):
+        return None
+    from .thread_activity import pending_inbox_attention_digest
+
+    return pending_inbox_attention_digest(
+        runtime_root=Path(str(args.runtime_root)).expanduser(),
+        registry_path=Path(str(args.registry)).expanduser(),
+        goal_id=str(args.goal_id),
+        agent_id=str(args.agent_id),
+    )
 
 
 def bootstrap_prompt(args: argparse.Namespace) -> str:
@@ -108,7 +123,12 @@ def bootstrap_prompt(args: argparse.Namespace) -> str:
         "Run this command and read its complete fresh JSON result:\n"
         + shlex.join(_core_args(args, ["heartbeat-prompt", "--thin"]))
         + "\nFollow task_body only when ok=true, including current scope, stop, "
-        "settlement and scheduler backoff. Do not replay the failed user request, "
+        "settlement and scheduler backoff. After quota should-run, run "
+        "first_read_command (or select /interaction_contract/agent_channel/required_reads) "
+        "and execute every before_work required_read — including manager-inbox read "
+        "--attention-only (record adopt/defer/reject via manager-inbox acknowledge "
+        "and return conclusions via manager-inbox report) — before Todo work. "
+        "Do not replay the failed user request, "
         "create another Goal/Agent, or reuse an old Turn receipt. Remain quiet "
         "when the fresh user_channel requests no notification. Before ending the "
         "recovered turn (unless stopped), re-arm in-session "
@@ -452,6 +472,7 @@ def _wake_reason(
     ls_start_epoch: float | None,
     long_idle_seconds: int,
     cooldown_seconds: int,
+    pending_inbox_digest: str | None = None,
 ) -> str | None:
     # A newly started Language Server older turns never saw proves an OS reboot
     # or LS restart; active swarm_wait / schedule sleeps keep the same LS PID.
@@ -470,6 +491,21 @@ def _wake_reason(
         if not same_ls_instance:
             return "ls_restarted_since_last_turn"
 
+    if (
+        isinstance(pending_inbox_digest, str)
+        and pending_inbox_digest
+        and state.get("last_woken_inbox_digest") != pending_inbox_digest
+    ):
+        prior_inbox_wake = state.get("last_inbox_woken_at")
+        since_inbox_wake = (
+            now - float(prior_inbox_wake)
+            if isinstance(prior_inbox_wake, (int, float))
+            and not isinstance(prior_inbox_wake, bool)
+            else float("inf")
+        )
+        if since_inbox_wake >= MIN_INBOX_WAKE_COOLDOWN_SECONDS:
+            return "pending_inbox_attention"
+
     effective_long_idle = max(60, int(long_idle_seconds))
     effective_cooldown = max(MIN_STALL_COOLDOWN_SECONDS, int(cooldown_seconds))
     prior_wake = state.get("last_woken_at")
@@ -484,7 +520,7 @@ def _wake_reason(
 
 
 def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
-    """Wake an idle Antigravity conversation only after LS restart or long stall."""
+    """Wake an idle Antigravity conversation on LS restart, new Inbox attention, or stall."""
     from ...chat_agent import CodexChatAgentError
 
     endpoint = _discover_endpoint()
@@ -503,9 +539,23 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     ls_start_epoch = _process_start_epoch(ls_pid) if ls_pid is not None else None
     long_idle = int(getattr(args, "long_idle_seconds", DEFAULT_LONG_IDLE_SECONDS))
     cooldown = int(getattr(args, "cooldown_seconds", DEFAULT_STALL_COOLDOWN_SECONDS))
+    inbox_digest = _pending_inbox_digest(args)
+    prior_state = _read_state(args)
+    if inbox_digest is None and prior_state.get("last_woken_inbox_digest"):
+        with _state(args) as state:
+            if _pending_inbox_digest(args) is None:
+                state.pop("last_woken_inbox_digest", None)
+        prior_state = _read_state(args)
+
     if _wake_reason(
-        state=_read_state(args), now=time.time(), last_modified_epoch=last_modified_epoch,
-        ls_pid=ls_pid, ls_start_epoch=ls_start_epoch, long_idle_seconds=long_idle, cooldown_seconds=cooldown,
+        state=prior_state,
+        now=time.time(),
+        last_modified_epoch=last_modified_epoch,
+        ls_pid=ls_pid,
+        ls_start_epoch=ls_start_epoch,
+        long_idle_seconds=long_idle,
+        cooldown_seconds=cooldown,
+        pending_inbox_digest=inbox_digest,
     ) is None:
         return {"ok": True, "action": "skipped", "reason": "active_wait_or_cooldown", "status": status}
 
@@ -524,15 +574,25 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     reserved_reason: str | None = None
     with _state(args) as state:
         locked_now = time.time()
+        locked_inbox_digest = _pending_inbox_digest(args) if inbox_digest is not None else None
         reserved_reason = _wake_reason(
-            state=state, now=locked_now, last_modified_epoch=last_modified_epoch,
-            ls_pid=ls_pid, ls_start_epoch=ls_start_epoch, long_idle_seconds=long_idle, cooldown_seconds=cooldown,
+            state=state,
+            now=locked_now,
+            last_modified_epoch=last_modified_epoch,
+            ls_pid=ls_pid,
+            ls_start_epoch=ls_start_epoch,
+            long_idle_seconds=long_idle,
+            cooldown_seconds=cooldown,
+            pending_inbox_digest=locked_inbox_digest,
         )
         if reserved_reason is None:
             return {"ok": True, "action": "skipped", "reason": "cooldown_or_dedup_under_lock", "status": status}
         state["last_woken_at"] = locked_now
         state["last_wake_reason"] = reserved_reason
         state["last_woken_modified_at"] = last_modified_epoch
+        if reserved_reason == "pending_inbox_attention" and locked_inbox_digest is not None:
+            state["last_woken_inbox_digest"] = locked_inbox_digest
+            state["last_inbox_woken_at"] = locked_now
         if reserved_reason == "ls_restarted_since_last_turn" and ls_pid is not None and ls_start_epoch is not None:
             state["last_woken_ls_pid"] = ls_pid
             state["last_woken_ls_start_epoch"] = ls_start_epoch
