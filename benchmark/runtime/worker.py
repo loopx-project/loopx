@@ -19,6 +19,7 @@ from collections.abc import Mapping
 
 from benchmark.runtime.codex import (
     Execution,
+    LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
     claim_ttl_seconds_from_env,
     reject_retired_turn_display,
     prepare_codex_home,
@@ -318,13 +319,20 @@ def pending_turn(path: Path, turn_id: str, execution: Execution) -> dict:
     from loopx.control_plane.runtime.document_io import atomic_write_private_json
 
     validator = execution.validation_receipt()
+    expected_mode = execution.context_strategy_mode if execution.context_strategy_mode != "off" else None
     if not path.exists():
-        pending = {"turn_instance_id": turn_id, **validator}
+        pending = {
+            "turn_instance_id": turn_id,
+            **validator,
+            **({"context_strategy_mode": expected_mode} if expected_mode is not None else {}),
+        }
         atomic_write_private_json(path, pending)
         return pending
     pending = read_json(path.read_text())
     if pending.get("validation_argv_sha256") != validator["validation_argv_sha256"]:
         raise ValueError("Pending Turn requires its original validation command")
+    if pending.get("context_strategy_mode") != expected_mode:
+        raise ValueError("Pending Turn requires its original context_strategy_mode")
     return pending
 
 
@@ -373,6 +381,8 @@ def turn_command(
         "--validation-command-json",
         json.dumps(execution.validation_command),
         *(["--validation-command-scope", "selected_todo"] if execution.validation_command else []),
+        *(["--context-strategy-mode", execution.context_strategy_mode]
+          if execution.context_strategy_mode != "off" else []),
         "--available-capability",
         "shell",
         "--available-capability",
@@ -602,6 +612,9 @@ def run_once(env: dict[str, str]) -> dict:
                             if env.get("LOOPX_NATIVE_CHILD_LIMIT") else None),
         official_stop_hook=stop_hook == "1",
         official_stop_hook_mode=stop_hook_mode,
+        context_strategy_mode=(
+            env.get(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV, "off").strip() or "off"
+        ),
     )
     request_admission = False
     if env.get("LOOPX_PROVIDER_REQUEST_ADMISSION", "off") != "off":
@@ -653,6 +666,8 @@ def run_once(env: dict[str, str]) -> dict:
            if observation_producer is not None else {}),
         **({"context_delivery": "on"} if execution.context_delivery != "off" else {}),
         **({"official_stop_hook": True} if execution.official_stop_hook else {}),
+        **({"context_strategy_mode": execution.context_strategy_mode}
+           if execution.context_strategy_mode != "off" else {}),
         **({"official_stop_hook_mode": execution.official_stop_hook_mode}
            if execution.official_stop_hook_mode is not None else {}),
         **({"native_child_limit": execution.native_child_limit}

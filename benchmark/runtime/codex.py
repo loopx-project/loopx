@@ -15,6 +15,8 @@ from typing import Any
 # New benchmark runs and the product both default to six settled work Turns.
 DEFAULT_REPLAN_AFTER_TURNS = 6
 LOOPX_BENCHMARK_CLAIM_TTL_ENV = "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS"
+LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV = "LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE"
+CONTEXT_STRATEGY_MODES = ("off", "auto")
 _MAX_CLAIM_TTL_SECONDS = 86400
 
 
@@ -151,8 +153,13 @@ class Execution:
     complete_turn: bool = False
     official_stop_hook: bool = False
     official_stop_hook_mode: str | None = None
+    context_strategy_mode: str = "off"
 
     def __post_init__(self) -> None:
+        if type(self.context_strategy_mode) is not str or self.context_strategy_mode not in CONTEXT_STRATEGY_MODES:
+            raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")
+        if self.context_strategy_mode != "off" and self.mode != "turn":
+            raise ValueError("context_strategy_mode=auto requires mode=turn")
         if self.native_child_limit is not None and (
             type(self.native_child_limit) is not int or self.native_child_limit < 1
         ):

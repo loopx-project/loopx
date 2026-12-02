@@ -28,6 +28,11 @@ import {
   recordSemanticUnitAnchor,
 } from "./stage_then_swap.ts";
 import {
+  adjudicateContextStrategyAdoption,
+  parseContextStrategyProposal,
+  resolveHostContextStrategyExecution,
+} from "./context_strategy_decision.ts";
+import {
   contextProjectionChanges, contextSourceIdentity, omitEmptyTaskTodoLanes, projectQuotaDiagnostics,
   referenceQuotaSummaryLanes, resolveQuotaSummaryLanes,
 } from "./diagnostic_projection.ts";
@@ -1941,6 +1946,9 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "semantic_unit_fold_swap") return buildSemanticUnitFoldSwap(request);
   if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);
   if (operation === "quiet_turn_state_digest") return computeQuietTurnStateDigest(request);
+  if (operation === "context_strategy_parse_proposal") return parseContextStrategyProposal(request);
+  if (operation === "context_strategy_host_execution") return resolveHostContextStrategyExecution(request);
+  if (operation === "context_strategy_adjudicate") return adjudicateContextStrategyAdoption(request);
   if (operation === "context_recovery") return restoreContextDelivery(request, LEGACY_QUOTA_CONTEXT_FIELDS);
   if (operation === "bind_capture") return bindTurnDecisionCapture(request);
   if (operation === "scoped_settlement_identity") return {identity: turnEnvelopeScopedSettlementIdentity(

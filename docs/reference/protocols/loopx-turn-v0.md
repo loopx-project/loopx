@@ -1238,6 +1238,31 @@ Host invocation. Use a fresh instance ID for a new admission.
 `--resume-turn-instance-id ID` 按原 Goal、Agent 和轮次定位唯一 journal，再进入相同
 恢复流程。历史缺失、不可读或不唯一时停在 Host 调用前。新准入使用新轮次 ID。
 
+When opted in with `--context-strategy-mode auto` (default `off`; an explicit `off`
+overrides any Goal-level policy), the continuation/settlement Turn piggybacks an
+optional `context_strategy_proposal_json` field onto the existing host result
+without an extra model call. The Agent may leave the field empty (`KeepRaw`,
+preserving live prefix KV-cache reuse) or propose `KeepRaw`, `FoldToReceipt`, or
+`EpochReset` with bounded failure facts, open obligations, and an optional
+read-only `next_command`. LoopX records the Agent's proposal, the selected
+host's physical `HostCapabilities` carrier, and Core's verified adoption
+separately: active raw-trace dependencies, unsettled or repair outcomes, native
+resumes that retain prior history without replacement, unsafe/failed prefetch
+probes, or net token savings below cold-prefix amortization deterministically
+retain `KeepRaw`. Staged `EpochReset` switches the next Turn to a fresh session
+after current settlement succeeds and preserves the prior session binding if the
+fresh candidate fails validation.
+
+中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且显式 `off` 优先于 Goal
+级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
+`context_strategy_proposal_json`，不增加独立模型调用。Agent 可留空以维持
+`KeepRaw`（保持当前前缀与 KV cache 复用），或在边界处提议 `KeepRaw`、
+`FoldToReceipt` 或 `EpochReset`，附带受界失败事实、未结义务与可选只读
+`next_command`。LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式与
+Core 核验采用结果：凡存在原始反例依赖、未结算或待修复结果、原生续跑仍保留旧历史、
+预取探测不安全／失败，或扣减冷前缀摊销后的净 token 节省不足时，一律回退 `KeepRaw`；
+经结算核验的 `EpochReset` 才会在下一轮切换新会话，且若新会话校验失败仍保留原会话绑定。
+
 ## Adapter Requirements
 
 An external host adapter must provide:

@@ -962,6 +962,18 @@ def execute_turn_run_once(
                 or bool(getattr(args, "dsh_context_pages", False))
             ))
         )
+        from ..capabilities.context_strategy import (
+            resolve_context_strategy_config,
+            restore_session_binding_on_unsettled_epoch_reset,
+        )
+
+        strategy_config = resolve_context_strategy_config(
+            cli_mode=getattr(args, "context_strategy_mode", None),
+            cli_json=getattr(args, "context_strategy_json", None),
+            registry_path=registry_path,
+            goal_id=args.goal_id,
+            decision=decision if isinstance(decision, Mapping) else None,
+        )
         result = run_loopx_turn_once(
             payload,
             decision_capture_payload=decision,
@@ -993,6 +1005,7 @@ def execute_turn_run_once(
             scheduler=scheduler if args.execute else None,
             post_settlement=(configured_post_settlement(
                 payload, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
+                runtime_root=runtime_root, project=project, context_strategy_config=strategy_config,
             ) if args.execute else None),
             admit_start=admit_managed_start if args.execute else None,
             confirm_start=managed_cadence.confirm if args.execute else None,
@@ -1005,6 +1018,17 @@ def execute_turn_run_once(
             quiet_turn=quiet_turn_option,
             **({"host_input_renderer": None} if unmeasurable_host_input else {}),
         )
+        if args.execute and strategy_config.get("mode") == "auto":
+            planned_session = payload.get("session") if isinstance(payload.get("session"), Mapping) else {}
+            planned_policy = planned_session.get("context_policy") if isinstance(planned_session.get("context_policy"), Mapping) else {}
+            restore_session_binding_on_unsettled_epoch_reset(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                session_scope=str(planned_policy.get("binding_scope") or getattr(args, "session_scope", "agent")),
+                strategy_config=strategy_config,
+                turn_result=result,
+            )
         if args.execute:
             if result.get("status") == "committed":
                 publish_settled_replan_successor(

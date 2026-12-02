@@ -453,6 +453,32 @@ def _handle_turn_command_scoped(
                 ),
                 decision=decision,
             )
+            from ..capabilities.context_strategy import (
+                prepare_planned_iteration_context_for_strategy,
+                resolve_context_strategy_config,
+            )
+
+            strategy_config = resolve_context_strategy_config(
+                cli_mode=getattr(args, "context_strategy_mode", None),
+                cli_json=getattr(args, "context_strategy_json", None),
+                registry_path=registry_path,
+                goal_id=args.goal_id,
+                decision=decision,
+            )
+            selected_todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
+            effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                todo_id=selected_todo_id,
+                host=args.host,
+                requested_iteration_context=args.iteration_context,
+                session_scope=session_scope,
+                strategy_config=strategy_config,
+                resume_requested=resume_requested,
+                resume_turn_key=getattr(args, "resume_turn_key", None),
+                persist_backup=bool(args.turn_command == "run-once" and getattr(args, "execute", False)),
+            )
             if native_session_binding_resolver is not None:
                 session_binding = native_session_binding_resolver(decision)
             if (
@@ -460,7 +486,7 @@ def _handle_turn_command_scoped(
                  or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent")))
                 and not resume_requested
                 and not getattr(args, "resume_turn_key", None)
-                and args.iteration_context != "fresh"
+                and effective_iteration_context != "fresh"
                 and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value
             ):
                 from ..control_plane.turn_driver.codex_cli import codex_cli_session_binding
@@ -478,7 +504,7 @@ def _handle_turn_command_scoped(
                 scheduler_owner=args.scheduler_owner,
                 session_binding=session_binding,
                 turn_instance_id=args.turn_instance_id,
-                iteration_context_policy=args.iteration_context,
+                iteration_context_policy=effective_iteration_context,
                 session_scope=session_scope,
                 goal_ref=goal_ref,
                 inspect_plan=(args.turn_command == "plan" and not args.include_transaction_detail
@@ -509,6 +535,7 @@ def _handle_turn_command_scoped(
                 attach_turn_context(
                     payload, registry_path=registry_path, goal_id=args.goal_id,
                     agent_id=args.agent_id, decision=decision, turn_instance_id=turn_instance_id,
+                    runtime_root=runtime_root, context_strategy_config=strategy_config,
                 )
             capability_action = payload.get("capability_action")
             if isinstance(capability_action, dict):
