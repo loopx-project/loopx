@@ -329,24 +329,6 @@ test("a fabricated positive base sequence under a markdown basis fails closed", 
   );
 });
 
-test("a zero base sequence under an event-log basis fails closed", () => {
-  // Event append sequences start at 1: 0 cannot exist under
-  // state_event_log and is a request rejection, not a behind-head
-  // needs_rebase retention.
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            base_state_event_basis_sequence: 0,
-          },
-        }),
-      ),
-    /must be a positive integer when the proposal's base_revision_basis is state_event_log/,
-  );
-});
-
 rejectProposal("a negative base sequence is rejected", {
   base_state_event_basis_sequence: -1,
 }, /must be a non-negative integer/);

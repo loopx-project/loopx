@@ -535,8 +535,9 @@ def test_matching_lease_owner_is_not_a_conflict(
     assert "lease_owner_mismatch" not in projection["conflict_facts"]
 
 
+@pytest.mark.parametrize("epoch", [0, "two"])
 def test_corrupt_lease_epoch_fails_closed(
-    tmp_path: Path,
+    tmp_path: Path, epoch: int | str,
 ) -> None:
     paths = _write_fixture(
         tmp_path,
@@ -547,7 +548,7 @@ def test_corrupt_lease_epoch_fails_closed(
                 "status": "active",
                 "expires_at": "2099-01-01T00:00:00Z",
                 "owner": "agent-a",
-                "lease_epoch": 0,
+                "lease_epoch": epoch,
                 "version": 1,
             },
         },
@@ -646,32 +647,6 @@ def test_unknown_goal_fails_closed(tmp_path: Path) -> None:
 
 
 
-
-
-def test_non_numeric_lease_epoch_fails_closed(
-    tmp_path: Path,
-) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-        leases={
-            "todo_lane_a": {
-                "schema_version": "task_lease_v0",
-                "status": "active",
-                "expires_at": "2099-01-01T00:00:00Z",
-                "owner": "agent-a",
-                "lease_epoch": "two",
-                "version": 1,
-            },
-        },
-    )
-
-    with pytest.raises(ValueError, match="lease epoch"):
-        project_shared_goal_alignment(
-            goal_id=GOAL_ID,
-            agent_id="agent-a",
-            project=paths["project"],
-        )
 
 
 @pytest.mark.parametrize(

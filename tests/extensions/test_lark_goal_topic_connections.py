@@ -832,8 +832,15 @@ def test_two_goals_share_one_connection_with_distinct_topics(tmp_path: Path) -> 
     assert "om_" not in json.dumps(rows)
 
 
-def test_listening_connection_without_received_events_is_not_reply_ready(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("status", "expected_error"),
+    [
+        ("listening", "lark_event_delivery_unverified"),
+        ("starting", "lark_event_listener_starting"),
+    ],
+)
+def test_listener_without_verified_delivery_is_not_reply_ready(
+    tmp_path: Path, status: str, expected_error: str,
 ) -> None:
     state: dict[str, Any] = {}
     runner = _runner(state)
@@ -861,7 +868,7 @@ def test_listening_connection_without_received_events_is_not_reply_ready(
         cli_bin="fake-lark",
         runtime_health={
             "mew": {
-                "status": "listening",
+                "status": status,
                 "error_code": None,
                 "event_count": 0,
                 "replied_count": 0,
@@ -870,50 +877,9 @@ def test_listening_connection_without_received_events_is_not_reply_ready(
         },
     )
 
-    assert rows[0]["listener_status"] == "listening"
+    assert rows[0]["listener_status"] == status
     assert rows[0]["reply_ready"] is False
-    assert rows[0]["health_error_code"] == "lark_event_delivery_unverified"
-
-
-def test_starting_listener_is_not_presented_as_reply_ready(tmp_path: Path) -> None:
-    state: dict[str, Any] = {}
-    runner = _runner(state)
-    target_path = tmp_path / "goal-channel-targets.json"
-    binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
-    assert connected["ok"] is True
-
-    rows = list_lark_connections(
-        registry=_registry(tmp_path),
-        target_path=target_path,
-        binding_paths={"goal-alpha": binding_path},
-        runner=runner,
-        cli_bin="fake-lark",
-        runtime_health={
-            "mew": {
-                "status": "starting",
-                "error_code": None,
-                "event_count": 0,
-                "replied_count": 0,
-                "last_event_status": None,
-            }
-        },
-    )
-
-    assert rows[0]["listener_status"] == "starting"
-    assert rows[0]["reply_ready"] is False
-    assert rows[0]["health_error_code"] == "lark_event_listener_starting"
+    assert rows[0]["health_error_code"] == expected_error
 
 
 def test_profile_alias_uses_the_same_app_listener_health(tmp_path: Path) -> None:

@@ -316,33 +316,23 @@ def test_manifest_rejects_unbounded_transition_contract_authority(
         )
 
 
-def test_manifest_rejects_external_write_without_todo_contract(
+@pytest.mark.parametrize(
+    ("effect_class", "error"),
+    [("external_write", "requires todo_contract"), ("unknown_effect", "effect_class must be one of")],
+)
+def test_manifest_rejects_invalid_external_effect(
     tmp_path: Path,
+    effect_class: str,
+    error: str,
 ) -> None:
     provider = _provider(tmp_path / "provider")
     profile = _profile(tmp_path / "profile.json")
     profile.write_text(
-        profile.read_text(encoding="utf-8").replace("read_only", "external_write"),
+        profile.read_text(encoding="utf-8").replace("read_only", effect_class),
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="requires todo_contract"):
-        load_extension_manifest(
-            _manifest(tmp_path / "extension.toml", provider=provider)
-        )
-
-
-def test_manifest_rejects_unknown_external_capability_effect_class(
-    tmp_path: Path,
-) -> None:
-    provider = _provider(tmp_path / "provider")
-    profile = _profile(tmp_path / "profile.json")
-    profile.write_text(
-        profile.read_text(encoding="utf-8").replace("read_only", "unknown_effect"),
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="effect_class must be one of"):
+    with pytest.raises(ValueError, match=error):
         load_extension_manifest(
             _manifest(tmp_path / "extension.toml", provider=provider)
         )

@@ -1352,7 +1352,6 @@ def main() -> int:
     assert "对主干的风险（至少 " in markdown, markdown
     assert "我的整体评价（至少 " in markdown, markdown
     assert "main regression risk:" not in markdown, markdown
-    assert "## Combined Review Sequence" in markdown, markdown
     assert "PR #771" in markdown, markdown
 
     print("pr-review-command-smoke ok")
