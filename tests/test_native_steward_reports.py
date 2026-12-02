@@ -220,15 +220,27 @@ def test_local_agent_report_before_first_deadline_is_effect_free(steward, tmp_pa
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("lost_after_commit", [False, True])
-def test_local_report_restart_reads_back_unknown_publication_without_model_or_duplicate(steward, tmp_path, monkeypatch, provider, lost_after_commit):
+@pytest.mark.parametrize("linked", [False, True])
+def test_local_report_restart_reads_back_unknown_publication_without_model_or_duplicate(
+    steward, tmp_path, monkeypatch, provider, lost_after_commit, linked, request,
+):
     from loopx.capabilities.periodic_report import incremental
     from loopx.chat_store import ChatSessionStore
     from loopx.chat_runtime import ChatRuntimeController
+    from test_native_steward_turn_host import linked_goal_registry
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
     session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch, provider)
     store, runtime, bot, *_ = steward
     sid = session["session_id"]
     install_model(steward, tmp_path, sid)
     runtime.project_contexts.conversation_bindings = None
+    spend = _spend_run_count(reports.root, goal_id=session["goal_id"])
+    before_calls = steward[5].read_bytes()
+    if linked:
+        registry = linked_goal_registry(runtime, tmp_path)
+        runtime = ChatRuntimeController(store=store, codex_bin=runtime.codex_bin,
+            registry_path=registry, project_contexts=runtime.project_contexts)
+        request.addfinalizer(runtime.close)
     commit = incremental.commit_periodic_report_publication_cursor
     def interrupted_commit(**kwargs):
         if lost_after_commit:
@@ -238,6 +250,9 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
         failure.setattr(incremental, "commit_periodic_report_publication_cursor", interrupted_commit)
         first = finish(runtime, pump_steward_monitors(runtime)[0])
     assert first["status"] == "failed"
+    requests = steward[5].read_bytes()[len(before_calls):].splitlines()
+    assert sum(json.loads(line)["method"] == "turn/start" for line in requests) == 1
+    assert _spend_run_count(reports.root, goal_id=session["goal_id"]) == spend + 1
     window = read_cadence_journal(runtime_root=reports.root, goal_id=session["goal_id"])["window"]
     folder = attempt_directory(reports.root, window)
     body = (folder / "report.md").read_text()
@@ -255,6 +270,9 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
             goal_id=session["goal_id"], agent_id=session["managed_agent_id"])
         assert cursor["generation_id"] == validate_private_generation(folder)["generation_id"]
         assert steward[5].read_bytes() == calls and bot.writes == writes
+        assert _spend_run_count(reports.root, goal_id=session["goal_id"]) == spend + 1
+        if linked:
+            assert not (registry.parent / "goals" / session["goal_id"]).exists()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
