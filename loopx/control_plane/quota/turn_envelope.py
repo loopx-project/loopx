@@ -9,7 +9,8 @@ import json
 from typing import Any, cast
 import zlib
 
-from ..effect_runtime import _encode_rpc_json, effect_runtime_projection_result, source_number_tokens
+from ..effect_runtime import effect_runtime_projection_result
+from ..runtime.tcp_pool import encode_rpc_json, source_number_tokens
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
     render_scheduler_execution_args,
@@ -78,7 +79,7 @@ def pack_turn_source(
     source: Mapping[str, Any], *, max_encoded_fraction: float = 1.0,
 ) -> dict[str, str] | None:
     """Use the lossless wire for bounded sources that compress well."""
-    raw = _encode_rpc_json(source)
+    raw = encode_rpc_json(source)
     if 16 * 1024 <= len(raw) <= 16 * 1024 * 1024:
         data = base64.b64encode(zlib.compress(raw, level=1)).decode("ascii")
         if len(data) <= 2 * 1024 * 1024 and len(data) + 128 < len(raw) * max_encoded_fraction:

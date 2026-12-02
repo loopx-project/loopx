@@ -188,6 +188,13 @@ replay, expired lease release and verified fence close passed their existing che
 [Tested source](https://github.com/loopx-project/loopx/tree/66ab11110755cc3c5901b6a79025840232d1c956) ·
 [Reviewed provider cutover](../../reference/file-authority-state-log.md#reviewed-filesqlite-cutover)
 
+The `task-lease` CLI resolves a globally linked Goal's registered source before
+using that lifecycle. An explicit runtime still takes precedence. Source loss
+refuses readback and release until the link can be resolved. The File and SQLite
+regression switches providers after settlement and replays the original
+lifecycle receipts while a later lease retains its own generation.
+[Linked lease recovery](../../../tests/control_plane/test_task_lease_argument_recovery.py)
+
 **Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
 
 ### 5.6 Complete example: budget changes should change the method
