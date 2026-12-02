@@ -8,11 +8,26 @@ import sys
 import pytest
 
 from loopx.cli_commands.quota_capture import model_context_reference, native_context_capture_view, read_context_capture
+from loopx.cli_commands.quota_context_reader import _contains_complete_selection_rows
 from loopx.control_plane.turn_driver.codex_context import _context_pages, _verified_context_pages
 from loopx.control_plane.turn_driver.decision_capture import (
     capture_page_range, read_context_read_reference, write_context_read_reference,
 )
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+
+def test_probe_advice_requires_complete_top_level_evidence_rows():
+    decision = {"pointer": "/normal_delivery_allowed", "value": True}
+    sample = {"pointer": "/example/qualified_probe", "value": {"label": "next-build"}}
+    required = {decision["pointer"], sample["pointer"]}
+    doc = json.dumps({"schema_version": "context_capture_selection_v1",
+        "selections": [decision, {"pointer": "/earlier", "value": sample}, sample]},
+        sort_keys=True, separators=(",", ":"))
+    first_sample_end = doc.index('{"pointer":"/example/qualified_probe"') + len(
+        json.dumps(sample, sort_keys=True, separators=(",", ":")))
+    assert not _contains_complete_selection_rows(doc[:first_sample_end], required)
+    assert not _contains_complete_selection_rows(doc[:-3], required)
+    assert _contains_complete_selection_rows(doc[:-2], required)
 
 
 def read(command, **overrides):

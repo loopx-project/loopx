@@ -166,6 +166,31 @@ def _page_output_size(page: dict[str, Any]) -> int:
     return len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + len(os.linesep)
 
 
+def _contains_complete_selection_rows(content: str, required: set[str]) -> bool:
+    # A page can end inside a row. Decode top-level rows from the complete
+    # prefix so quoted or nested detail cannot stand in for delivered evidence.
+    header = '{"schema_version":"context_capture_selection_v1","selections":['
+    if not content.startswith(header):
+        return False
+    decoder = json.JSONDecoder()
+    missing = set(required)
+    offset = len(header)
+    while offset < len(content):
+        try:
+            row, offset = decoder.raw_decode(content, offset)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(row, dict) or not isinstance(row.get("pointer"), str):
+            return False
+        missing.discard(row["pointer"])
+        if not missing:
+            return True
+        if content[offset:offset + 1] != ",":
+            return False
+        offset += 1
+    return False
+
+
 def _with_next_probe_instruction(page: dict[str, Any], capture: dict[str, Any],
                                  selections: list[dict[str, Any]], output_limit: int | None) -> dict[str, Any]:
     if page["offset"] != 0 or capture.get("normal_delivery_allowed") is not True:
@@ -178,14 +203,8 @@ def _with_next_probe_instruction(page: dict[str, Any], capture: dict[str, Any],
             or not isinstance(probe.get("text"), str)):
         return page
     required = {"/normal_delivery_allowed", probe["source_pointer"]}
-    selected = [row for row in selections if row["pointer"] in required]
-    if {row["pointer"] for row in selected} != required:
-        return page
-    # Compare complete captured rows. A small page may end before the selected
-    # evidence even when its output budget has room for the advice itself.
-    rendered, _ = initial_context_selection_bytes(capture, selected)
-    if any(json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":")) not in page["content"]
-           for row in json.loads(rendered)["selections"]):
+    if (not required.issubset(row["pointer"] for row in selections)
+            or not _contains_complete_selection_rows(page["content"], required)):
         return page
     opening = {**page, "next_probe_instruction": probe["text"]}
     return opening if output_limit is None or _page_output_size(opening) <= output_limit else page
