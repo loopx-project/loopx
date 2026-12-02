@@ -107,6 +107,8 @@ Two further trials with one installed build interleaved 250 ms and 5 s waits at 
 
 The large-history writer rehearsal used cold copies of one SQLite snapshot containing 100,000 settled requests and 100 pending requests. Three trials per revision sent 384 requests each through eight bound MCP writers. With the original 5 s wait, all 1,152 calls committed. With 250 ms waits before publication retries, 22 calls returned `SQLITE_BUSY`. A second three-run comparison reproduced 17 busy failures on that revision. The snapshot contains SQLite historical rows and measures the local write path. File-backend write timing and full rollout acceptance remain separate.
 
+With bounded publication retry and verification inside the transaction, another three runs acknowledged all 1,152 requests. Twenty requests retried a failed write statement. Independent readback found one row per acknowledged request and the historical row digest and initial pending IDs matched. Per-run MCP p99 ranged from 614 to 942 ms. In a separate run holding a real SQLite writer lock for 700 ms from the first attempted write, the retrying build completed 32/32 calls. The prior 250 ms build returned busy for 20/32 calls. A retried request then passed receiver adoption, result return, and idempotent requester consumption through CLI and bound MCP.
+
 A paired CLI comparison kept 100 pending requests at the tail of the same settled history and verified identical first-page IDs before and after offline indexing. The table reports p50 and nearest-rank p95 in milliseconds across six warm reads per layout on one local temporary volume. Each call started a fresh CLI and reused a running Effect worker.
 
 | Settled requests before 100 pending | Without index p50 / p95 | With index p50 / p95 |
