@@ -142,7 +142,7 @@ class ChatProjectContexts:
         steward = session.get("steward_context")
         if not steward:
             return session
-        from ...chat_manager_context import manager_authorization_scope_id
+        from ...chat.manager_context import manager_authorization_scope_id
         return store.update_session(session["session_id"], manager_authorization_scope_id=manager_authorization_scope_id(
             steward["goal_ids"], runtime_root=runtime_root or store.root.parent, channel_id=session["channel_id"]))
 

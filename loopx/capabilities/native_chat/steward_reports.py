@@ -527,7 +527,7 @@ class StewardReports(_StewardReportsBase):
 
     def delivery_current(self, binding_id: str, window: dict[str, object]) -> bool:
         """Recheck the exact original read grant before every outbound part."""
-        from ...chat_manager_context import manager_authorization_scope_id_for_registry
+        from ...chat.manager_context import manager_authorization_scope_id_for_registry
         from ..periodic_report.pending_intent import _canonical_digest
 
         subscription, current = self.current_window(binding_id)
@@ -650,7 +650,7 @@ class StewardReports(_StewardReportsBase):
         session = self.controller.store.load_session(str(request_actor["session_id"]))
         if session is None:
             raise ValueError("the original steward Session is unavailable")
-        from ...chat_manager_context import manager_authorization_scope_id_for_registry
+        from ...chat.manager_context import manager_authorization_scope_id_for_registry
 
         authority_ids = self.bindings.steward_scope(session)
         if (

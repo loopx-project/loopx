@@ -188,6 +188,19 @@ def test_handoff_mode_set_on_quiescent_goal_updates_provider(
     assert show_payload["source"] == "canonical_provider"
 
 
+def _set_soft_claim(capsys, registry):
+    return _run_cli(
+        capsys,
+        registry,
+        "handoff-mode",
+        "set",
+        "--goal-id",
+        GOAL_ID,
+        "--mode",
+        HANDOFF_MODE_SOFT_CLAIM,
+    )
+
+
 def test_handoff_mode_set_refused_when_open_claimed_todo_exists(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -199,16 +212,7 @@ def test_handoff_mode_set_refused_when_open_claimed_todo_exists(
     todo = _add_todo(registry, claimed_by=AGENT_A)
     before = state.read_text(encoding="utf-8")
 
-    exit_code, payload = _run_cli(
-        capsys,
-        registry,
-        "handoff-mode",
-        "set",
-        "--goal-id",
-        GOAL_ID,
-        "--mode",
-        HANDOFF_MODE_SOFT_CLAIM,
-    )
+    exit_code, payload = _set_soft_claim(capsys, registry)
 
     assert exit_code == 1
     assert payload["ok"] is False
@@ -238,16 +242,7 @@ def test_handoff_mode_set_refused_when_time_active_lease_exists(
         ttl_seconds=600,
     )
 
-    exit_code, payload = _run_cli(
-        capsys,
-        registry,
-        "handoff-mode",
-        "set",
-        "--goal-id",
-        GOAL_ID,
-        "--mode",
-        HANDOFF_MODE_SOFT_CLAIM,
-    )
+    exit_code, payload = _set_soft_claim(capsys, registry)
 
     assert exit_code == 1
     assert payload["error_code"] == "handoff_mode_not_quiescent"
@@ -265,16 +260,7 @@ def test_handoff_mode_set_same_value_is_idempotent(
         handoff_mode=HANDOFF_MODE_SOFT_CLAIM,
     )
 
-    exit_code, payload = _run_cli(
-        capsys,
-        registry,
-        "handoff-mode",
-        "set",
-        "--goal-id",
-        GOAL_ID,
-        "--mode",
-        HANDOFF_MODE_SOFT_CLAIM,
-    )
+    exit_code, payload = _set_soft_claim(capsys, registry)
 
     assert exit_code == 0
     assert payload["ok"] is True

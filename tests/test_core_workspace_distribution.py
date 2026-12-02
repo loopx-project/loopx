@@ -56,6 +56,9 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert all(sha256(workspace_zip.read(prefix + name)).hexdigest() == digest
                    for name, digest in manifest["files"].items())
         assert "loopx/chat_server.py" in workspace_zip.namelist()
+        assert "loopx/chat/manager_context.py" in workspace_zip.namelist()
+        assert "loopx/chat_manager_context.py" not in workspace_zip.namelist()
+        assert "loopx/chat_manager_context.py" not in core_zip.namelist()
         assert "loopx/chat_store.py" not in core_zip.namelist()
         assert "loopx/chat_action_store.py" in core_zip.namelist()
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
