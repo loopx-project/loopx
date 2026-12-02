@@ -7,8 +7,10 @@ from .turn_hooks import (
     context_strategy_turn_registration,
     prepare_planned_iteration_context_for_strategy,
     read_context_strategy_state,
+    record_candidate_session_binding_for_epoch_reset,
     resolve_context_strategy_config,
     restore_session_binding_on_unsettled_epoch_reset,
+    verify_staged_handoff_provenance,
 )
 
 __all__ = [
@@ -18,6 +20,8 @@ __all__ = [
     "context_strategy_turn_registration",
     "prepare_planned_iteration_context_for_strategy",
     "read_context_strategy_state",
+    "record_candidate_session_binding_for_epoch_reset",
     "resolve_context_strategy_config",
     "restore_session_binding_on_unsettled_epoch_reset",
+    "verify_staged_handoff_provenance",
 ]

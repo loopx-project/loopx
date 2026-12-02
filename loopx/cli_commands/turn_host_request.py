@@ -100,6 +100,7 @@ def build_codex_cli_host_runner(
     goal_admission: FirstPartyHostGoalAdmission | None,
     current_launch_decision: Callable[[Path], Mapping[str, Any]],
     run_codex_cli_host: Callable[..., dict[str, Any]],
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Bind the existing Codex adapter; resolve options/admission only at launch."""
     def run_built_in_host(
@@ -142,6 +143,18 @@ def build_codex_cli_host_runner(
             )
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
+        if on_session_stored is not None:
+            import inspect
+
+            try:
+                params = inspect.signature(run_codex_cli_host).parameters
+                accepts = "on_session_stored" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts = False
+            if accepts:
+                options["on_session_stored"] = on_session_stored
         return run_codex_cli_host(request, registry_path=registry_path, **options)
 
     return run_built_in_host

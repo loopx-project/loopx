@@ -12,6 +12,7 @@ import pytest
 from loopx.capabilities.context_strategy import (
     prepare_planned_iteration_context_for_strategy,
     read_context_strategy_state,
+    record_candidate_session_binding_for_epoch_reset,
     resolve_context_strategy_config,
     restore_session_binding_on_unsettled_epoch_reset,
 )
@@ -383,7 +384,7 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
 
     # Simulate candidate Turn 2 writing a new session ID and then FAILING task validation:
     # `restore_session_binding_on_unsettled_epoch_reset` restores `sess-turn-1-original`.
-    _store_codex_cli_session(
+    candidate_doc = _store_codex_cli_session(
         runtime_root,
         lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_2"},
         session_id="sess-turn-2-unverified",
@@ -391,6 +392,13 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
         session_profile_digest="prof-1",
         goal_ref={"goal_id": goal_id},
     )
+    assert record_candidate_session_binding_for_epoch_reset(
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        session_scope="agent",
+        candidate_document=candidate_doc,
+    ) is True
     restored = restore_session_binding_on_unsettled_epoch_reset(
         runtime_root=runtime_root,
         goal_id=goal_id,
@@ -664,3 +672,477 @@ print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=T
     ]
     assert auto_runs[1]["has_handoff_receipt"] is True
     assert auto_runs[1]["effective_input_tokens"] < keepraw_runs[1]["effective_input_tokens"] - 2500
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_turn_plan_detail_does_not_initialize_legacy_prefetch_sqlite_table(
+    tmp_path: Path,
+    provider: str,
+) -> None:
+    """Detailed `turn plan --context-strategy-mode auto` must keep legacy SQLite DBs byte-identical."""
+    import contextlib
+    import hashlib
+    import io
+    import sqlite3
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.turn_driver.quiet_turn_store import init_turn_prefetch_sqlite_db
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(tmp_path / provider, provider=provider)
+    legacy_db = runtime / "goals" / "loopx-turn-fixture" / "turn_prefetch_state.sqlite"
+    legacy_db.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(str(legacy_db))) as conn:
+        init_turn_prefetch_sqlite_db(conn)
+        conn.commit()
+        tables_before = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            ).fetchall()
+        ]
+    assert "context_strategy_state" not in tables_before
+    digest_before = hashlib.sha256(legacy_db.read_bytes()).hexdigest()
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = cli_main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                "turn",
+                "plan",
+                "--host",
+                "codex-cli",
+                "--goal-id",
+                "loopx-turn-fixture",
+                "--agent-id",
+                "codex-fixture",
+                "--context-strategy-mode",
+                "auto",
+                "--include-transaction-detail",
+            ]
+        )
+    planned = json.loads(buf.getvalue())
+    assert code == 0 and planned["ok"] is True, planned
+    assert planned["effects"]["state_written"] is False
+    assert hashlib.sha256(legacy_db.read_bytes()).hexdigest() == digest_before
+    with contextlib.closing(sqlite3.connect(f"{legacy_db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        tables_after = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            ).fetchall()
+        ]
+    assert tables_after == tables_before
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_stale_rollout_rejects_staged_epoch_reset_and_omits_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Out-of-band native rollout changes must retain `resume` and omit rejected handoffs."""
+    import contextlib
+    import io
+    from loopx.cli import main as cli_main
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(
+        tmp_path / provider,
+        provider=provider,
+        extra_agent_todo_lines=(
+            "- [ ] [P1] Implement Todo 2 after Todo 1 settles.",
+            "  <!-- loopx:todo todo_id=todo_fixture0002 status=open "
+            "task_class=advancement_task action_kind=fixture claimed_by=codex-fixture priority=P1 -->",
+        ),
+    )
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    codex_home = tmp_path / provider / "codex-home"
+    (codex_home / "sessions").mkdir(parents=True)
+    invocations_log = tmp_path / provider / "invocations.jsonl"
+    fake_codex = tmp_path / provider / "fake-codex"
+    fake_codex.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+codex_home = Path(os.environ["CODEX_HOME"])
+log_path = Path({str(invocations_log)!r})
+turn_idx = (len(log_path.read_text(encoding="utf-8").splitlines()) if log_path.exists() else 0) + 1
+is_resume = "resume" in args
+session_id = args[-2] if is_resume else f"sess-native-{{turn_idx}}"
+out_path = Path(args[args.index("--output-last-message") + 1])
+
+rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
+prior = rollout_path.read_text(encoding="utf-8") if rollout_path.exists() else ""
+blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx == 1 else "done"
+rollout_path.write_text(prior + json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
+
+turn_key = ""
+for line in prompt.splitlines():
+    if line.startswith('{{"'):
+        turn_key = json.loads(line).get("turn_key") or ""
+        break
+
+proposal = ""
+if turn_idx == 1:
+    proposal = json.dumps({{
+        "schema_version": "turn_context_strategy_proposal_v0",
+        "proposed_operator": "EpochReset",
+        "boundary_kind": "todo_settled",
+        "rationale": "Todo 1 complete",
+        "failure_facts": ["stale-handoff-marker-fact"],
+        "open_obligations": ["todo-2-obligation"],
+        "next_command": ["git", "status", "--short"],
+    }}, separators=(",", ":"))
+
+out_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": "validated_completion",
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": f"turn_{{turn_idx}}_done",
+    "recommended_action": "continue",
+    "next_action": "advance",
+    "delivery_batch_scale": "single_surface",
+    "delivery_outcome": "outcome_progress",
+    "vision_unchanged_reason": "aligned",
+    "path_delta_mode": "unchanged",
+    "agent_vision_json": "",
+    "progress_observation_json": "",
+    "replan_successor_json": "",
+    "summary": f"Turn {{turn_idx}} finished",
+    "work_evidence": ["ok"],
+    "validation_evidence": ["ok"],
+    "context_strategy_proposal_json": proposal,
+}}), encoding="utf-8")
+
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "turn_idx": turn_idx,
+        "is_resume": is_resume,
+        "session_id": session_id,
+        "injected_stale_handoff": "stale-handoff-marker-fact" in prompt,
+    }}) + "\\n")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    def _run_turn(instance_id: str) -> dict[str, object]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(
+                [
+                    "--registry",
+                    str(registry),
+                    "--runtime-root",
+                    str(runtime),
+                    "--format",
+                    "json",
+                    "turn",
+                    "run-once",
+                    "--host",
+                    "codex-cli",
+                    "--goal-id",
+                    "loopx-turn-fixture",
+                    "--agent-id",
+                    "codex-fixture",
+                    "--scheduler-owner",
+                    "outer_controller",
+                    "--session-scope",
+                    "agent",
+                    "--iteration-context",
+                    "resume",
+                    "--turn-instance-id",
+                    instance_id,
+                    "--project",
+                    str(project),
+                    "--codex-bin",
+                    str(fake_codex),
+                    "--validation-command-json",
+                    json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+                    "--validation-command-scope",
+                    "selected_todo",
+                    "--context-strategy-mode",
+                    "auto",
+                    "--no-global-sync",
+                    "--execute",
+                ]
+            )
+        out = json.loads(buf.getvalue())
+        assert rc == 0 and out["ok"] is True, out
+        return out
+
+    _run_turn("stale-t1")
+    staged_state = read_context_strategy_state(
+        runtime, goal_id="loopx-turn-fixture", agent_id="codex-fixture", session_scope="agent",
+    )
+    assert staged_state["pending_handoff"]["status"] == "staged_for_next_turn"
+
+    # Mutate native rollout out-of-band before Turn 2 dispatches!
+    rollout_1 = codex_home / "sessions" / "rollout-sess-native-1.jsonl"
+    with rollout_1.open("a", encoding="utf-8") as fh:
+        fh.write('{"type":"event_msg","payload":{"text":"out-of-band manual turn"}}\n')
+
+    # Both `turn plan` and `turn run-once` must reject the invalidated EpochReset, keep `resume`, and omit handoff.
+    plan_buf = io.StringIO()
+    with contextlib.redirect_stdout(plan_buf):
+        rc_plan = cli_main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                "turn",
+                "plan",
+                "--host",
+                "codex-cli",
+                "--goal-id",
+                "loopx-turn-fixture",
+                "--agent-id",
+                "codex-fixture",
+                "--session-scope",
+                "agent",
+                "--iteration-context",
+                "resume",
+                "--context-strategy-mode",
+                "auto",
+                "--include-transaction-detail",
+            ]
+        )
+    plan_t2 = json.loads(plan_buf.getvalue())
+    assert rc_plan == 0
+    assert plan_t2["session"]["context_policy"]["mode"] == "resume"
+
+    _run_turn("stale-t2")
+    rows = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
+    assert rows[1]["is_resume"] is True
+    assert rows[1]["session_id"] == "sess-native-1"
+    assert rows[1]["injected_stale_handoff"] is False
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_failed_epoch_reset_rollback_preserves_newer_concurrent_session_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Failed candidate rollback must CAS against the candidate binding and preserve newer bindings."""
+    import contextlib
+    import io
+    from loopx.cli import main as cli_main
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(
+        tmp_path / provider,
+        provider=provider,
+        extra_agent_todo_lines=(
+            "- [ ] [P1] Implement Todo 2 after Todo 1 settles.",
+            "  <!-- loopx:todo todo_id=todo_fixture0002 status=open "
+            "task_class=advancement_task action_kind=fixture claimed_by=codex-fixture priority=P1 -->",
+        ),
+    )
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    codex_home = tmp_path / provider / "codex-home"
+    (codex_home / "sessions").mkdir(parents=True)
+    fake_codex = tmp_path / provider / "fake-codex"
+    count_file = tmp_path / provider / "count.txt"
+    fake_codex.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+codex_home = Path(os.environ["CODEX_HOME"])
+cnt_path = Path({str(count_file)!r})
+turn_idx = int(cnt_path.read_text()) + 1 if cnt_path.exists() else 1
+cnt_path.write_text(str(turn_idx))
+
+is_resume = "resume" in args
+session_id = args[-2] if is_resume else f"sess-candidate-{{turn_idx}}"
+out_path = Path(args[args.index("--output-last-message") + 1])
+
+rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
+blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx == 1 else "candidate"
+rollout_path.write_text(json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
+
+turn_key = ""
+for line in prompt.splitlines():
+    if line.startswith('{{"'):
+        turn_key = json.loads(line).get("turn_key") or ""
+        break
+
+proposal = ""
+if turn_idx == 1:
+    proposal = json.dumps({{
+        "schema_version": "turn_context_strategy_proposal_v0",
+        "proposed_operator": "EpochReset",
+        "boundary_kind": "todo_settled",
+        "rationale": "Todo 1 complete",
+        "next_command": ["git", "status", "--short"],
+    }}, separators=(",", ":"))
+
+out_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": "validated_completion",
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": f"turn_{{turn_idx}}_done",
+    "recommended_action": "continue",
+    "next_action": "advance",
+    "delivery_batch_scale": "single_surface",
+    "delivery_outcome": "outcome_progress",
+    "vision_unchanged_reason": "aligned",
+    "path_delta_mode": "unchanged",
+    "agent_vision_json": "",
+    "progress_observation_json": "",
+    "replan_successor_json": "",
+    "summary": f"Turn {{turn_idx}} finished",
+    "work_evidence": ["ok"],
+    "validation_evidence": ["ok"],
+    "context_strategy_proposal_json": proposal,
+}}), encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    # Turn 1 succeeds on `sess-candidate-1` and stages EpochReset.
+    buf1 = io.StringIO()
+    with contextlib.redirect_stdout(buf1):
+        rc1 = cli_main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                "turn",
+                "run-once",
+                "--host",
+                "codex-cli",
+                "--goal-id",
+                "loopx-turn-fixture",
+                "--agent-id",
+                "codex-fixture",
+                "--scheduler-owner",
+                "outer_controller",
+                "--session-scope",
+                "agent",
+                "--iteration-context",
+                "resume",
+                "--turn-instance-id",
+                "cas-t1",
+                "--project",
+                str(project),
+                "--codex-bin",
+                str(fake_codex),
+                "--validation-command-json",
+                json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+                "--validation-command-scope",
+                "selected_todo",
+                "--context-strategy-mode",
+                "auto",
+                "--no-global-sync",
+                "--execute",
+            ]
+        )
+    assert rc1 == 0
+
+    # Turn 2 validator commits a valid newer session binding under the native session lock
+    # BEFORE exiting non-zero!
+    repo_root = Path(__file__).resolve().parents[2]
+    validator_script = tmp_path / provider / "concurrent_validator.py"
+    validator_script.write_text(
+        f"""import sys
+from pathlib import Path
+sys.path.insert(0, {str(repo_root)!r})
+from loopx.control_plane.turn_driver.codex_sessions import (
+    _read_codex_cli_session_document,
+    _store_codex_cli_session,
+)
+
+runtime = Path({str(runtime)!r})
+lineage = {{"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": "todo_fixture0002"}}
+current = _read_codex_cli_session_document(runtime, lineage=lineage, session_scope="agent")
+assert current is not None and current["session_id"] == "sess-candidate-2"
+_store_codex_cli_session(
+    runtime,
+    lineage=lineage,
+    session_scope="agent",
+    session_id="sess-newer-concurrent",
+    session_profile_digest=current.get("session_profile_digest"),
+    goal_ref=current.get("goal_ref"),
+    expected_document=current,
+)
+raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        rc2 = cli_main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                "turn",
+                "run-once",
+                "--host",
+                "codex-cli",
+                "--goal-id",
+                "loopx-turn-fixture",
+                "--agent-id",
+                "codex-fixture",
+                "--scheduler-owner",
+                "outer_controller",
+                "--session-scope",
+                "agent",
+                "--iteration-context",
+                "resume",
+                "--turn-instance-id",
+                "cas-t2",
+                "--project",
+                str(project),
+                "--codex-bin",
+                str(fake_codex),
+                "--validation-command-json",
+                json.dumps([sys.executable, str(validator_script)]),
+                "--validation-command-scope",
+                "selected_todo",
+                "--context-strategy-mode",
+                "auto",
+                "--no-global-sync",
+                "--execute",
+            ]
+        )
+    out2 = json.loads(buf2.getvalue())
+    assert rc2 == 1 and out2["ok"] is False
+
+    persisted_after = _read_codex_cli_session_document(
+        runtime,
+        lineage={"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": "todo_fixture0002"},
+        session_scope="agent",
+    )
+    assert persisted_after is not None
+    assert persisted_after["session_id"] == "sess-newer-concurrent"

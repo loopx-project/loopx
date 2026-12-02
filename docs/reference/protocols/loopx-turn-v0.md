@@ -1252,9 +1252,12 @@ Host invocation. Use a fresh instance ID for a new admission.
 恢复流程。历史缺失、不可读或不唯一时停在 Host 调用前。新准入使用新轮次 ID。
 
 When opted in with `--context-strategy-mode auto` (default `off`; an explicit `off`
-overrides any Goal-level policy), the continuation/settlement Turn piggybacks an
-optional `context_strategy_proposal_json` field onto the existing host result
-without an extra model call. The Agent may leave the field empty (`KeepRaw`,
+from the CLI or benchmark worker overrides any Goal-level policy), the
+continuation/settlement Turn piggybacks an optional
+`context_strategy_proposal_json` field onto the existing host result without an
+extra model call. Read-only planning (`turn plan --include-transaction-detail`)
+opens existing SQLite stores in read-only mode without creating tables or
+mutating database bytes. The Agent may leave the field empty (`KeepRaw`,
 preserving live prefix KV-cache reuse) or propose `KeepRaw`, `FoldToReceipt`, or
 `EpochReset` with bounded failure facts, open obligations, and an optional
 read-only `next_command`. LoopX records the Agent's proposal, the selected
@@ -1262,19 +1265,24 @@ host's physical `HostCapabilities` carrier, and Core's verified adoption
 separately: active raw-trace dependencies, unsettled or repair outcomes, native
 resumes that retain prior history without replacement, unsafe/failed prefetch
 probes, or net token savings below cold-prefix amortization deterministically
-retain `KeepRaw`. Staged `EpochReset` switches the next Turn to a fresh session
-after current settlement succeeds and preserves the prior session binding if the
-fresh candidate fails validation.
+retain `KeepRaw`. Before dispatching a staged `EpochReset`, both planning and
+`run-once` revalidate the current scope, staged source digest, and native
+session/rollout provenance—retaining `resume` and omitting the rejected handoff
+if the source moved—and failed-candidate rollback restores the backed-up
+binding under the native session lock only if the persisted binding is still
+that candidate.
 
-中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且显式 `off` 优先于 Goal
-级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
-`context_strategy_proposal_json`，不增加独立模型调用。Agent 可留空以维持
-`KeepRaw`（保持当前前缀与 KV cache 复用），或在边界处提议 `KeepRaw`、
-`FoldToReceipt` 或 `EpochReset`，附带受界失败事实、未结义务与可选只读
-`next_command`。LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式与
-Core 核验采用结果：凡存在原始反例依赖、未结算或待修复结果、原生续跑仍保留旧历史、
-预取探测不安全／失败，或扣减冷前缀摊销后的净 token 节省不足时，一律回退 `KeepRaw`；
-经结算核验的 `EpochReset` 才会在下一轮切换新会话，且若新会话校验失败仍保留原会话绑定。
+中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
+显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
+`context_strategy_proposal_json`，不增加独立模型调用；只读规划预览（`turn plan
+--include-transaction-detail`）以只读连接访问既有 SQLite 库，不建表、不改数据库字节。Agent
+可留空以维持 `KeepRaw`（保持当前前缀与 KV cache 复用），或在边界处提议 `KeepRaw`、
+`FoldToReceipt` 或 `EpochReset`，附带受界失败事实、未结义务与可选只读 `next_command`。
+LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式与 Core 核验采用结果：凡存在
+原始反例依赖、未结算或待修复结果、原生续跑仍保留旧历史、预取探测不安全／失败，或扣减冷前缀摊销后的净
+token 节省不足时，一律回退 `KeepRaw`。在投递已暂存 `EpochReset` 前，规划与 `run-once` 共用来源
+核验（校验当前作用域、来源摘要及原生会话／rollout 一致性），来源失效时续用原会话并省去已拒交接；新会话
+候选若校验失败，仅在原生会话锁下确认当前绑定仍为本次候选时才恢复备份，保留并发提交的较新绑定。
 
 ## Adapter Requirements
 

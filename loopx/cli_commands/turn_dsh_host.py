@@ -66,6 +66,8 @@ def _prepare_dsh_session(
     request: Mapping[str, Any],
     identity: Mapping[str, Any],
     arguments: Mapping[str, Any],
+    *,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> DshSession | None:
     plan = request.get("session") or {}
     action = plan.get("action")
@@ -116,8 +118,11 @@ def _prepare_dsh_session(
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
     def store_created() -> None:
+        written_doc: dict[str, Any] | None = None
+
         def store() -> None:
-            _store_codex_cli_session(
+            nonlocal written_doc
+            written_doc = _store_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
                 session_id=native_id, goal_ref=request.get("goal_ref"),
                 session_profile_digest=profile_digest, ordinary_dsh=True, require_absent=True,
@@ -127,6 +132,8 @@ def _prepare_dsh_session(
             store()
         else:
             goal_admission.accept_result(store)
+        if written_doc is not None and on_session_stored is not None:
+            on_session_stored(written_doc)
 
     return DshSession(store_created=store_created)
 
@@ -139,6 +146,7 @@ def build_dsh_host_runner(
     runtime_root: Path,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     before_prompt: Callable[[], None] | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
     # The Turn planner and this host launch receive the same already-resolved
@@ -179,6 +187,7 @@ def build_dsh_host_runner(
             config=config,
             prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
                 runtime_root, goal_admission, req, identity, arguments,
+                on_session_stored=on_session_stored,
             ),
             before_prompt=before_prompt,
         )

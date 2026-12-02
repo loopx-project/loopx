@@ -239,9 +239,10 @@ def _store_codex_cli_session(
     require_absent: bool = False,
     checkpoint_artifact_sha256: str | None = None,
     checkpoint_artifact_root: str | None = None,
+    checkpoint_context_refresh: dict[str, Any] | None = None,
     checkpoint_model_transition: Mapping[str, str] | None = None,
     expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
-) -> None:
+) -> dict[str, Any]:
     if ordinary_dsh and (
         host != "dsh" or operation_profile_digest is not None
         or not BARE_SHA256_PATTERN.fullmatch(session_profile_digest or "")
@@ -290,7 +291,12 @@ def _store_codex_cli_session(
             if retained_transition is not None and checkpoint_model_transition not in (None, retained_transition):
                 raise ValueError("checkpoint model transition cannot change")
         transition = checkpoint_model_transition if checkpoint_model_transition is not None else retained_transition
-        _write_codex_cli_session(
+        refresh_value = (
+            dict(checkpoint_context_refresh)
+            if checkpoint_context_refresh is not None
+            else retained_refresh
+        )
+        return _write_codex_cli_session(
             runtime_root,
             lineage=lineage,
             session_scope=session_scope,
@@ -304,9 +310,51 @@ def _store_codex_cli_session(
             ordinary_dsh=ordinary_dsh,
             checkpoint_artifact_sha256=checkpoint_artifact_sha256 or retained_source,
             checkpoint_artifact_root=checkpoint_artifact_root or retained_root,
-            checkpoint_context_refresh=retained_refresh,
+            checkpoint_context_refresh=refresh_value,
             checkpoint_model_transition=transition,
         )
+
+
+def restore_codex_cli_session_if_current(
+    runtime_root: Path,
+    *,
+    lineage: Mapping[str, str],
+    session_scope: str = "todo",
+    host: str = "codex-cli",
+    ordinary_dsh: bool = False,
+    restored_document: Mapping[str, Any],
+    expected_current_document: Mapping[str, Any],
+) -> bool:
+    """Restore ``restored_document`` under the native session lock iff current still equals ``expected_current_document``."""
+    _host_session_schema(host)
+    checked_lineage = _checked_session_lineage(dict(lineage), session_scope)
+    valid_prior = _session_document_value(
+        dict(restored_document), lineage=checked_lineage, session_scope=session_scope, host=host,
+    )
+    if valid_prior is None:
+        return False
+    try:
+        _store_codex_cli_session(
+            runtime_root,
+            lineage=checked_lineage,
+            session_scope=session_scope,
+            host=host,
+            session_id=valid_prior["session_id"],
+            goal_ref=valid_prior.get("goal_ref"),
+            session_profile_digest=valid_prior.get("session_profile_digest"),
+            operation_profile_digest=valid_prior.get("operation_profile_digest"),
+            operation_model=valid_prior.get("operation_model"),
+            operation_reasoning_effort=valid_prior.get("operation_reasoning_effort"),
+            ordinary_dsh=ordinary_dsh,
+            checkpoint_artifact_sha256=valid_prior.get("checkpoint_artifact_sha256"),
+            checkpoint_artifact_root=valid_prior.get("checkpoint_artifact_root"),
+            checkpoint_context_refresh=valid_prior.get("checkpoint_context_refresh"),
+            checkpoint_model_transition=valid_prior.get("checkpoint_model_transition"),
+            expected_document=dict(expected_current_document),
+        )
+        return True
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -441,7 +489,7 @@ def _write_codex_cli_session(
     checkpoint_artifact_root: str | None = None,
     checkpoint_context_refresh: dict[str, Any] | None = None,
     checkpoint_model_transition: Mapping[str, str] | None = None,
-) -> None:
+) -> dict[str, Any]:
     schema = _host_session_schema(host)
     if checkpoint_model_transition is not None:
         validate_checkpoint_model_transition(checkpoint_model_transition)
@@ -503,6 +551,7 @@ def _write_codex_cli_session(
                 handle.flush()
                 os.fsync(handle.fileno())
         os.replace(temporary, path)
+        return payload
     finally:
         if descriptor >= 0:
             os.close(descriptor)

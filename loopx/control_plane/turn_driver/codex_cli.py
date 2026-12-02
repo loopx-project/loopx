@@ -1008,6 +1008,7 @@ def run_codex_cli_host(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     registry_path: Path | None = None,
     write_directory: Path | None = None,
+    on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
@@ -1080,8 +1081,11 @@ def run_codex_cli_host(
     exact_goal_ref = dict(goal_ref) if isinstance(goal_ref, Mapping) else None
 
     def store_session(observed_session_id: str) -> None:
+        written_doc: dict[str, Any] | None = None
+
         def commit() -> None:
-            _store_codex_cli_session(
+            nonlocal written_doc
+            written_doc = _store_codex_cli_session(
                 runtime_root,
                 lineage=lineage,
                 session_id=observed_session_id,
@@ -1094,6 +1098,8 @@ def run_codex_cli_host(
             commit()
         else:
             goal_admission.accept_result(commit)
+        if written_doc is not None and on_session_stored is not None:
+            on_session_stored(written_doc)
 
     def discard_session() -> None:
         def commit() -> None:

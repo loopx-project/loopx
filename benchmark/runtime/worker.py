@@ -415,8 +415,8 @@ def turn_command(
         json.dumps(execution.validation_command),
         *(["--validation-command-scope", "selected_todo"] if execution.validation_command else []),
         *(["--semantic-unit-fold-json", fold_json] if fold_json is not None else []),
-        *(["--context-strategy-mode", execution.context_strategy_mode]
-          if execution.context_strategy_mode != "off" else []),
+        "--context-strategy-mode",
+        execution.context_strategy_mode,
         "--available-capability",
         "shell",
         "--available-capability",
@@ -648,7 +648,9 @@ def run_once(env: dict[str, str]) -> dict:
         official_stop_hook_mode=stop_hook_mode,
         semantic_unit_fold_json=(env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None),
         context_strategy_mode=(
-            env.get(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV, "off").strip() or "off"
+            "off"
+            if env.get(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV) is None
+            else env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV].strip()
         ),
     )
     request_admission = False
@@ -674,6 +676,7 @@ def run_once(env: dict[str, str]) -> dict:
         home,
         base=env,
         semantic_unit_fold_json=execution.semantic_unit_fold_json,
+        context_strategy_mode=execution.context_strategy_mode,
     )
     if env.get("LOOPX_RUNTIME_ROOT"):
         env["LOOPX_RUNTIME_ROOT"] = _normalize_runtime_root(

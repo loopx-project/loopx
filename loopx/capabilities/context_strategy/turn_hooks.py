@@ -30,6 +30,7 @@ from ...paths import validate_goal_id_path_segment
 from ...control_plane.turn_driver.codex_sessions import (
     _read_codex_cli_session_document,
     _session_path,
+    restore_codex_cli_session_if_current,
 )
 from ...control_plane.turn_driver.driver import selected_turn_todo
 from ...control_plane.turn_driver.epoch_prefetch import (
@@ -183,8 +184,8 @@ def _read_sqlite_state(sqlite_path: Path, scope_key: str) -> dict[str, Any] | No
     if not sqlite_path.is_file():
         return None
     try:
-        with closing(sqlite3.connect(str(sqlite_path), timeout=5.0)) as conn:
-            _init_cs_sqlite_table(conn)
+        uri = f"{sqlite_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
             row = conn.execute(
                 "SELECT payload_json FROM context_strategy_state WHERE scope_key = ?",
                 (scope_key,),
@@ -335,6 +336,128 @@ def _session_lineage_for_backup(
     return {"goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id}
 
 
+def _verify_source_file_digest(ref: Mapping[str, Any] | None) -> bool:
+    """Verify a staged `{path, sha256}` file reference exists and matches its exact digest."""
+    if not isinstance(ref, Mapping):
+        return False
+    raw_path = ref.get("path")
+    expected_sha = ref.get("sha256")
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or not isinstance(expected_sha, str)
+        or len(expected_sha) != 64
+    ):
+        return False
+    path = Path(raw_path)
+    try:
+        if not path.is_file():
+            return False
+        if path.stat().st_size > _MAX_ROLLOUT_INSPECT_BYTES:
+            return False
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return False
+    return hashlib.sha256(raw_bytes).hexdigest() == expected_sha
+
+
+def verify_staged_handoff_provenance(
+    pending: Mapping[str, Any] | None,
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    todo_id: str = "",
+    session_scope: str = "agent",
+    host_id: str = "codex-cli",
+    check_live_native_binding: bool = True,
+) -> tuple[bool, str | None]:
+    """Revalidate staged handoff scope, source digest, and native session/rollout provenance."""
+    if not isinstance(pending, Mapping) or not pending:
+        return False, "missing_pending_handoff"
+    operator = pending.get("adopted_operator")
+    status = pending.get("status")
+    if (operator, status) not in {
+        ("EpochReset", "staged_for_next_turn"),
+        ("FoldToReceipt", "adopted_span_fold"),
+    }:
+        return False, "unsupported_pending_status"
+
+    expected_scope = _scope_key(goal_id, agent_id, session_scope)
+    prov = _as_dict(pending.get("staged_provenance"))
+    if prov.get("scope_key") not in (None, expected_scope):
+        return False, "scope_key_mismatch"
+    if prov.get("goal_id") not in (None, goal_id):
+        return False, "goal_id_mismatch"
+    if prov.get("agent_id") not in (None, agent_id):
+        return False, "agent_id_mismatch"
+    if prov.get("session_scope") not in (None, session_scope):
+        return False, "session_scope_mismatch"
+    if prov.get("host_id") not in (None, host_id):
+        return False, "host_id_mismatch"
+
+    epoch_prefix = f"epoch:{goal_id}:"
+    active_epoch = str(pending.get("active_epoch") or "")
+    prior_epoch = str(pending.get("prior_epoch") or "")
+    if not active_epoch.startswith(epoch_prefix) or (
+        prior_epoch and not prior_epoch.startswith(epoch_prefix)
+    ):
+        return False, "epoch_goal_mismatch"
+
+    source_ref = _as_dict(pending.get("source_ref")) or _as_dict(prov.get("source_ref"))
+    if not _verify_source_file_digest(source_ref):
+        return False, "source_ref_digest_mismatch"
+
+    rollout_ref = _as_dict(prov.get("native_rollout_ref")) or None
+    if rollout_ref is not None and not _verify_source_file_digest(rollout_ref):
+        return False, "native_rollout_digest_mismatch"
+
+    if check_live_native_binding and host_id in {"codex-cli", "dsh"} and (
+        session_scope != "todo" or bool(todo_id)
+    ):
+        try:
+            current_doc = _read_codex_cli_session_document(
+                runtime_root,
+                lineage=_session_lineage_for_backup(
+                    goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
+                ),
+                session_scope=session_scope,
+                ordinary_dsh=(host_id == "dsh"),
+            )
+        except Exception:  # noqa: BLE001
+            return False, "native_session_read_failed"
+        if isinstance(current_doc, Mapping) and current_doc.get("malformed"):
+            return False, "native_session_malformed"
+        current_session_id = (
+            current_doc.get("session_id")
+            if isinstance(current_doc, Mapping) and isinstance(current_doc.get("session_id"), str)
+            else None
+        )
+        if "had_native_session" in prov:
+            if current_session_id != prov.get("native_session_id"):
+                return False, "native_session_binding_changed"
+        if host_id == "codex-cli" and current_session_id is not None:
+            live_rollout = _find_codex_rollout_metrics(current_session_id)
+            if prov.get("native_rollout_present") is False and live_rollout is not None:
+                return False, "unexpected_native_rollout_appeared"
+            if prov.get("native_rollout_present") is True:
+                if (
+                    live_rollout is None
+                    or rollout_ref is None
+                    or live_rollout.get("rollout_sha256") != rollout_ref.get("sha256")
+                    or live_rollout.get("rollout_path") != rollout_ref.get("path")
+                ):
+                    return False, "native_rollout_changed"
+            elif (
+                live_rollout is not None
+                and source_ref.get("path") == live_rollout.get("rollout_path")
+                and source_ref.get("sha256") != live_rollout.get("rollout_sha256")
+            ):
+                return False, "native_rollout_changed"
+
+    return True, None
+
+
 def prepare_planned_iteration_context_for_strategy(
     *,
     runtime_root: Path,
@@ -348,12 +471,13 @@ def prepare_planned_iteration_context_for_strategy(
     resume_requested: bool = False,
     resume_turn_key: str | None = None,
     persist_backup: bool = True,
+    candidate_turn_key: str | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Adjust `iteration_context` before Turn planning when a verified EpochReset is staged.
 
     Snapshots the existing host session document before switching to ``fresh`` when
-    ``persist_backup`` is True so an unsettled candidate Turn can restore the prior
-    conversation, while keeping preview-only planning free of disk/lock writes.
+    ``persist_backup`` is True so an unsettled candidate Turn can conditionally restore
+    the prior conversation, while keeping preview-only planning free of disk/lock writes.
     """
     if (
         strategy_config.get("mode") != "auto"
@@ -367,12 +491,25 @@ def prepare_planned_iteration_context_for_strategy(
         state = read_context_strategy_state(
             runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
         )
+        if state.get("state_conflict") is True:
+            return requested_iteration_context, None
         pending = _as_dict(state.get("pending_handoff"))
         if (
             not pending
             or pending.get("adopted_operator") != "EpochReset"
             or pending.get("status") != "staged_for_next_turn"
         ):
+            return requested_iteration_context, None
+        valid, _reason = verify_staged_handoff_provenance(
+            pending,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            session_scope=session_scope,
+            host_id=host,
+        )
+        if not valid:
             return requested_iteration_context, None
         return "fresh", pending
 
@@ -382,6 +519,8 @@ def prepare_planned_iteration_context_for_strategy(
         state = read_context_strategy_state(
             runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
         )
+        if state.get("state_conflict") is True:
+            return requested_iteration_context, None
         pending = _as_dict(state.get("pending_handoff"))
         if (
             not pending
@@ -390,34 +529,103 @@ def prepare_planned_iteration_context_for_strategy(
         ):
             return requested_iteration_context, None
 
-        # Snapshot existing native session binding before launching fresh candidate (#9717 safety).
-        if host in {"codex-cli", "dsh"} and "prior_session_binding_backup" not in state:
+        valid, reason = verify_staged_handoff_provenance(
+            pending,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            session_scope=session_scope,
+            host_id=host,
+        )
+        if not valid:
+            state["last_invalidated_epoch_reset"] = {
+                **pending,
+                "status": "discarded_stale_source",
+                "discard_reason": reason,
+                "discarded_at": _now_iso(),
+            }
+            state["pending_handoff"] = None
+            state.pop("prior_session_binding_backup", None)
+            _save_context_strategy_state(
+                runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
+            )
+            return requested_iteration_context, None
+
+        # Snapshot existing native session binding under the native session lock before
+        # launching a fresh candidate (#9717 safety + conditional CAS rollback).
+        if host in {"codex-cli", "dsh"}:
             try:
                 lineage = _session_lineage_for_backup(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
                 )
                 ordinary_dsh = host == "dsh"
-                existing_doc = _read_codex_cli_session_document(
-                    runtime_root,
-                    lineage=lineage,
-                    session_scope=session_scope,
-                    ordinary_dsh=ordinary_dsh,
+                sess_file = _session_path(
+                    runtime_root, lineage, session_scope, ordinary_dsh=ordinary_dsh,
                 )
-                if isinstance(existing_doc, dict) and not existing_doc.get("malformed"):
-                    sess_file = _session_path(
-                        runtime_root, lineage, session_scope, ordinary_dsh=ordinary_dsh,
+                with exclusive_file_lock(sess_file):
+                    existing_doc = _read_codex_cli_session_document(
+                        runtime_root,
+                        lineage=lineage,
+                        session_scope=session_scope,
+                        ordinary_dsh=ordinary_dsh,
                     )
+                if isinstance(existing_doc, dict) and not existing_doc.get("malformed"):
                     state["prior_session_binding_backup"] = {
                         "session_file_path": str(sess_file),
+                        "host": host,
+                        "ordinary_dsh": ordinary_dsh,
+                        "session_scope": session_scope,
+                        "lineage": dict(lineage),
                         "document": existing_doc,
+                        "candidate_turn_key": candidate_turn_key,
+                        "candidate_document": None,
                     }
-                    _save_context_strategy_state(
-                        runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
-                    )
+                else:
+                    state.pop("prior_session_binding_backup", None)
+                _save_context_strategy_state(
+                    runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
+                )
             except Exception:  # noqa: BLE001 - non-fatal if no prior session exists
                 pass
 
         return "fresh", pending
+
+
+def record_candidate_session_binding_for_epoch_reset(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    session_scope: str,
+    candidate_document: Mapping[str, Any],
+    candidate_turn_key: str | None = None,
+) -> bool:
+    """Bind the newly created candidate native session document to the active backup."""
+    scope_key = _scope_key(goal_id, agent_id, session_scope)
+    _cs_dir, file_path, _sqlite_path = _state_paths(runtime_root, goal_id, scope_key)
+    with exclusive_file_lock(file_path, operation="context_strategy_record_candidate"):
+        state = read_context_strategy_state(
+            runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
+        )
+        backup = _as_dict(state.get("prior_session_binding_backup"))
+        if not backup or not isinstance(backup.get("document"), Mapping):
+            return False
+        recorded_turn_key = backup.get("candidate_turn_key")
+        if (
+            candidate_turn_key is not None
+            and recorded_turn_key is not None
+            and recorded_turn_key != candidate_turn_key
+        ):
+            return False
+        backup["candidate_document"] = dict(candidate_document)
+        if candidate_turn_key is not None:
+            backup["candidate_turn_key"] = candidate_turn_key
+        state["prior_session_binding_backup"] = backup
+        _save_context_strategy_state(
+            runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
+        )
+        return True
 
 
 def restore_session_binding_on_unsettled_epoch_reset(
@@ -428,8 +636,9 @@ def restore_session_binding_on_unsettled_epoch_reset(
     session_scope: str,
     strategy_config: Mapping[str, Any],
     turn_result: Mapping[str, Any],
+    candidate_turn_key: str | None = None,
 ) -> bool:
-    """Restore the backed-up native session if a staged EpochReset candidate Turn failed."""
+    """Conditionally restore the backed-up native session iff current binding is still this candidate."""
     if strategy_config.get("mode") != "auto":
         return False
     if turn_result.get("ok") is True and turn_result.get("status") in {
@@ -445,13 +654,58 @@ def restore_session_binding_on_unsettled_epoch_reset(
             runtime_root, goal_id=goal_id, agent_id=agent_id, session_scope=session_scope,
         )
         backup = _as_dict(state.get("prior_session_binding_backup"))
-        raw_target = backup.get("session_file_path")
-        doc = backup.get("document")
-        if not isinstance(raw_target, str) or not isinstance(doc, Mapping):
+        if not backup:
             return False
-        target_path = Path(raw_target)
-        atomic_write_private_json(target_path, dict(doc))
-        return True
+        recorded_turn_key = backup.get("candidate_turn_key")
+        if (
+            candidate_turn_key is not None
+            and recorded_turn_key is not None
+            and recorded_turn_key != candidate_turn_key
+        ):
+            return False
+        doc = backup.get("document")
+        expected_candidate = backup.get("candidate_document")
+        if not isinstance(doc, Mapping) or not isinstance(expected_candidate, Mapping):
+            return False
+        host = str(backup.get("host") or doc.get("host") or "codex-cli")
+        ordinary_dsh = bool(backup.get("ordinary_dsh", False))
+        b_scope = str(backup.get("session_scope") or doc.get("session_scope") or session_scope)
+        lineage = _as_dict(backup.get("lineage")) or {
+            key: str(doc.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")
+        }
+        restored_ok = restore_codex_cli_session_if_current(
+            runtime_root,
+            lineage=lineage,
+            session_scope=b_scope,
+            host=host,
+            ordinary_dsh=ordinary_dsh,
+            restored_document=doc,
+            expected_current_document=expected_candidate,
+        )
+        if restored_ok:
+            backup["candidate_document"] = None
+            backup["candidate_turn_key"] = None
+            state["prior_session_binding_backup"] = backup
+            _save_context_strategy_state(
+                runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
+            )
+            return True
+
+        # A newer valid binding superseded `expected_candidate` under the native session lock;
+        # preserve the newer binding and retire the stale backup + pending handoff.
+        state.pop("prior_session_binding_backup", None)
+        pending = _as_dict(state.get("pending_handoff"))
+        if pending.get("status") == "staged_for_next_turn":
+            state["last_invalidated_epoch_reset"] = {
+                **pending,
+                "status": "superseded_by_newer_session_binding",
+                "discarded_at": _now_iso(),
+            }
+            state["pending_handoff"] = None
+        _save_context_strategy_state(
+            runtime_root, goal_id=goal_id, scope_key=scope_key, state=state,
+        )
+        return False
 
 
 def _public_safe_handoff_view(handoff: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -526,6 +780,29 @@ def context_strategy_turn_registration(
             session_scope=session_scope,
         )
         pending = _as_dict(state.get("pending_handoff")) or None
+        route = _as_dict(payload.get("route"))
+        selected_todo = _as_dict(route.get("selected_todo"))
+        todo_id = str(selected_todo.get("todo_id") or "")
+        planned_mode = context_policy.get("mode")
+        if pending is not None:
+            if (
+                pending.get("adopted_operator") == "EpochReset"
+                and planned_mode is not None
+                and planned_mode != "fresh"
+            ):
+                pending = None
+            else:
+                valid, _reason = verify_staged_handoff_provenance(
+                    pending,
+                    runtime_root=runtime_root,
+                    goal_id=goal_id,
+                    agent_id=agent_id,
+                    todo_id=todo_id,
+                    session_scope=session_scope,
+                    host_id=host_id,
+                )
+                if not valid:
+                    pending = None
         public_handoff = _public_safe_handoff_view(pending)
         contract = {
             "schema_version": CONTEXT_STRATEGY_CONTRACT_SCHEMA,
@@ -691,18 +968,28 @@ def evaluate_and_commit_turn_context_strategy(
 
         # If this Turn itself settled a previously staged EpochReset fresh candidate,
         # finalize adoption and clear the old-session rollback backup (#9717 alignment).
+        # If this Turn ran in resume mode (e.g. stale source rejected), retire the stale pending handoff.
         pending_prior = _as_dict(state.get("pending_handoff"))
+        planned_mode = context_policy.get("mode")
         if (
             turn_settled
             and pending_prior.get("status") == "staged_for_next_turn"
             and pending_prior.get("adopted_operator") == "EpochReset"
         ):
-            state["last_settled_epoch_reset"] = {
-                **pending_prior,
-                "status": "adopted_and_settled",
-                "settled_by_turn_key": turn_key,
-                "settled_at": _now_iso(),
-            }
+            if planned_mode == "fresh" or planned_mode is None:
+                state["last_settled_epoch_reset"] = {
+                    **pending_prior,
+                    "status": "adopted_and_settled",
+                    "settled_by_turn_key": turn_key,
+                    "settled_at": _now_iso(),
+                }
+            else:
+                state["last_invalidated_epoch_reset"] = {
+                    **pending_prior,
+                    "status": "discarded_stale_source",
+                    "discarded_by_turn_key": turn_key,
+                    "discarded_at": _now_iso(),
+                }
             state["pending_handoff"] = None
             state.pop("prior_session_binding_backup", None)
 
@@ -825,17 +1112,42 @@ def evaluate_and_commit_turn_context_strategy(
         adopted_op = str(core_adoption.get("adopted_operator") or "KeepRaw")
         handoff_receipt = _as_dict(decision_record.get("handoff_receipt")) or None
 
+        rollout_meta = _as_dict(io_telemetry.get("codex_rollout")) or None
+        staged_provenance: dict[str, Any] = {
+            "scope_key": scope_key,
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "session_scope": session_scope,
+            "host_id": host_id,
+            "source_ref": dict(source_ref),
+            "had_native_session": active_session_id is not None,
+            "native_session_id": active_session_id,
+            "native_rollout_present": rollout_meta is not None,
+            "native_rollout_ref": (
+                {
+                    "path": str(rollout_meta["rollout_path"]),
+                    "sha256": str(rollout_meta["rollout_sha256"]),
+                }
+                if rollout_meta is not None
+                and isinstance(rollout_meta.get("rollout_path"), str)
+                and isinstance(rollout_meta.get("rollout_sha256"), str)
+                else None
+            ),
+        }
+
         if adopted_op == "EpochReset" and handoff_receipt is not None:
             state["epoch_index"] = epoch_index + 1
             state["active_epoch"] = next_epoch
             state["pending_handoff"] = {
                 **handoff_receipt,
                 "status": "staged_for_next_turn",
+                "staged_provenance": staged_provenance,
             }
         elif adopted_op == "FoldToReceipt" and handoff_receipt is not None:
             state["pending_handoff"] = {
                 **handoff_receipt,
                 "status": "adopted_span_fold",
+                "staged_provenance": staged_provenance,
             }
 
         public_receipt = {

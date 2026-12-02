@@ -479,39 +479,69 @@ def _handle_turn_command_scoped(
                 strategy_config=strategy_config,
                 resume_requested=resume_requested,
                 resume_turn_key=getattr(args, "resume_turn_key", None),
-                persist_backup=bool(args.turn_command == "run-once" and getattr(args, "execute", False)),
+                persist_backup=False,
             )
-            if native_session_binding_resolver is not None:
-                session_binding = native_session_binding_resolver(decision)
-            if (
-                ((args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
-                 or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent")))
-                and not resume_requested
-                and not getattr(args, "resume_turn_key", None)
-                and effective_iteration_context != "fresh"
-                and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value
-            ):
-                from ..control_plane.turn_driver.codex_cli import codex_cli_session_binding
 
-                session_binding = codex_cli_session_binding(
-                    runtime_root, work_contract=decision,
-                    goal_admission=strict_goal_admission,
-                    session_scope=session_scope, host=args.host,
-                    ordinary_dsh=builtin_dsh_session,
+            def _resolve_plan_for_iteration_context(iter_ctx: str) -> dict[str, Any]:
+                resolved_binding = session_binding
+                if native_session_binding_resolver is not None:
+                    resolved_binding = native_session_binding_resolver(decision)
+                if (
+                    ((args.turn_command == "run-once" and (args.host == "codex-cli" or dsh_operation_module))
+                     or (builtin_dsh_session and (decision.get("selected_todo") or session_scope == "agent")))
+                    and not resume_requested
+                    and not getattr(args, "resume_turn_key", None)
+                    and iter_ctx != "fresh"
+                    and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value
+                ):
+                    from ..control_plane.turn_driver.codex_cli import codex_cli_session_binding
+
+                    resolved_binding = codex_cli_session_binding(
+                        runtime_root, work_contract=decision,
+                        goal_admission=strict_goal_admission,
+                        session_scope=session_scope, host=args.host,
+                        ordinary_dsh=builtin_dsh_session,
+                    )
+                return build_loopx_turn_plan(
+                    decision,
+                    host=args.host,
+                    execution_mode=args.execution_mode,
+                    scheduler_owner=args.scheduler_owner,
+                    session_binding=resolved_binding,
+                    turn_instance_id=args.turn_instance_id,
+                    iteration_context_policy=iter_ctx,
+                    session_scope=session_scope,
+                    goal_ref=goal_ref,
+                    inspect_plan=(args.turn_command == "plan" and not args.include_transaction_detail
+                                  and output_format(args) == "json"),
                 )
-            payload = build_loopx_turn_plan(
-                decision,
-                host=args.host,
-                execution_mode=args.execution_mode,
-                scheduler_owner=args.scheduler_owner,
-                session_binding=session_binding,
-                turn_instance_id=args.turn_instance_id,
-                iteration_context_policy=effective_iteration_context,
-                session_scope=session_scope,
-                goal_ref=goal_ref,
-                inspect_plan=(args.turn_command == "plan" and not args.include_transaction_detail
-                              and output_format(args) == "json"),
-            )
+
+            payload = _resolve_plan_for_iteration_context(effective_iteration_context)
+            if (
+                args.turn_command == "run-once"
+                and getattr(args, "execute", False)
+                and _staged_handoff is not None
+                and effective_iteration_context == "fresh"
+            ):
+                planned_tx = payload.get("transaction") if isinstance(payload.get("transaction"), Mapping) else {}
+                planned_turn_key = str(planned_tx.get("turn_key") or "") or None
+                reverified_ctx, _ = prepare_planned_iteration_context_for_strategy(
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    todo_id=selected_todo_id,
+                    host=args.host,
+                    requested_iteration_context=args.iteration_context,
+                    session_scope=session_scope,
+                    strategy_config=strategy_config,
+                    resume_requested=resume_requested,
+                    resume_turn_key=getattr(args, "resume_turn_key", None),
+                    persist_backup=True,
+                    candidate_turn_key=planned_turn_key,
+                )
+                if reverified_ctx != effective_iteration_context:
+                    effective_iteration_context = reverified_ctx
+                    payload = _resolve_plan_for_iteration_context(effective_iteration_context)
             if delegated_context and delegated_context.get("request_subject") is not None:
                 import json
                 # Private operation metadata stays outside model input. A resumed
