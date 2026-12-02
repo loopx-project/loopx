@@ -38,6 +38,33 @@ def recoverable_registration(tmp_path, monkeypatch, request):
             "provider": request.param, "handoff_mode": "hard_lease"})
 
 
+def _atlas_registration_args(registry_path: Path, knowledge_root: Path) -> list[str]:
+    return [
+        "--format",
+        "json",
+        "--registry",
+        str(registry_path),
+        "project",
+        "register",
+        "--project-id",
+        "atlas",
+        "--project-kind",
+        "work",
+        "--knowledge-root",
+        str(knowledge_root),
+        "--goal-id",
+        "atlas-import",
+        "--objective",
+        "Deliver the Atlas import pipeline.",
+        "--acceptance",
+        "A verified import report is produced.",
+        "--next-effect",
+        "Inspect Atlas.",
+        "--stop-condition",
+        "Stop while Atlas is unavailable.",
+    ]
+
+
 def test_completed_registration_replays_after_later_work_and_preserves_display(recoverable_registration):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo
@@ -671,30 +698,7 @@ def test_project_register_rejects_duplicate_registry_records(
 ) -> None:
     knowledge_root = tmp_path / "atlas"
     registry_path = knowledge_root / ".loopx" / "registry.json"
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     assert main(arguments) == 0
     capsys.readouterr()
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
@@ -793,30 +797,7 @@ def test_project_register_removes_new_state_when_registry_write_fails(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     original_write = registry_codec.ProjectRegistryTransaction.commit
 
     def fail_write(
@@ -859,30 +840,7 @@ def test_project_register_removes_partial_state_when_state_write_fails(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     original_write = project_registry._atomic_write_text
 
     def fail_state_write(path: Path, data: str) -> None:
@@ -915,30 +873,7 @@ def test_project_register_recovers_exact_state_after_interruption(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     original_write = registry_codec.ProjectRegistryTransaction.commit
 
     def interrupt_after_state(
@@ -997,30 +932,7 @@ def test_project_register_repairs_missing_state_for_matching_records(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     assert main(arguments) == 0
     created = json.loads(capsys.readouterr().out)
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
@@ -1055,30 +967,7 @@ def test_pending_project_registration_rejects_changed_source(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     initialize = project_registry.initialize_goal_storage_target
 
     def interrupt(*_args, **_kwargs):
@@ -1111,30 +1000,7 @@ def test_project_register_rejects_second_goal_for_existing_project(
 ) -> None:
     knowledge_root = tmp_path / "atlas"
     registry_path = knowledge_root / ".loopx" / "registry.json"
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     assert main(arguments) == 0
     capsys.readouterr()
     registry_before = registry_path.read_bytes()
@@ -1284,17 +1150,31 @@ def test_project_bind_session_selects_one_active_foreground_goal(
     ]
 
 
+def _completed_import(*, id, project_id, status):
+    return {
+        "id": id,
+        "project_id": project_id,
+        "status": status,
+    }
+
+
+def _atlas_project(tmp_path):
+    return {
+        "project_id": "atlas",
+        "project_kind": "work",
+        "knowledge_root": str(tmp_path / "atlas"),
+        "repository_bindings": [],
+        "external_locator_bindings": [],
+    }
+
+
 @pytest.mark.parametrize(
     ("goals", "error"),
     [
         ([], "goal_id is not registered"),
         (
             [
-                {
-                    "id": "atlas-import",
-                    "project_id": "atlas",
-                    "status": "complete",
-                }
+                _completed_import(id="atlas-import", project_id="atlas", status="complete")
             ],
             "foreground goal is not active",
         ),
@@ -1315,13 +1195,7 @@ def test_project_bind_session_rejects_invalid_foreground_goal_without_writing(
         "schema_version": "0.1",
         "registry_role": "global-local",
         "projects": [
-            {
-                "project_id": "atlas",
-                "project_kind": "work",
-                "knowledge_root": str(tmp_path / "atlas"),
-                "repository_bindings": [],
-                "external_locator_bindings": [],
-            }
+            _atlas_project(tmp_path)
         ],
         "goals": goals,
     }
@@ -1360,20 +1234,10 @@ def test_project_unbind_session_removes_only_the_expected_session(
         json.dumps(
             {
                 "projects": [
-                    {
-                        "project_id": "atlas",
-                        "project_kind": "work",
-                        "knowledge_root": str(tmp_path / "atlas"),
-                        "repository_bindings": [],
-                        "external_locator_bindings": [],
-                    }
+                    _atlas_project(tmp_path)
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "complete",
-                    }
+                    _completed_import(id="atlas-import", project_id="atlas", status="complete")
                 ],
                 "session_bindings": [
                     {
@@ -1433,25 +1297,11 @@ def test_project_unbind_session_is_idempotent_and_rejects_stale_goal(
         json.dumps(
             {
                 "projects": [
-                    {
-                        "project_id": "atlas",
-                        "project_kind": "work",
-                        "knowledge_root": str(tmp_path / "atlas"),
-                        "repository_bindings": [],
-                        "external_locator_bindings": [],
-                    }
+                    _atlas_project(tmp_path)
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "active",
-                    },
-                    {
-                        "id": "atlas-other",
-                        "project_id": "atlas",
-                        "status": "active",
-                    },
+                    _completed_import(id="atlas-import", project_id="atlas", status="active"),
+                    _completed_import(id="atlas-other", project_id="atlas", status="active"),
                 ],
                 "session_bindings": [
                     {
@@ -1524,11 +1374,7 @@ def test_project_commands_reject_malformed_session_bindings(
                     }
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "active",
-                    }
+                    _completed_import(id="atlas-import", project_id="atlas", status="active")
                 ],
                 "session_bindings": {},
             }
@@ -1587,25 +1433,11 @@ def test_project_resolve_uses_session_binding_and_goal_project_id(
         json.dumps(
             {
                 "projects": [
-                    {
-                        "project_id": "atlas",
-                        "project_kind": "work",
-                        "knowledge_root": str(tmp_path / "atlas"),
-                        "repository_bindings": [],
-                        "external_locator_bindings": [],
-                    }
+                    _atlas_project(tmp_path)
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "active",
-                    },
-                    {
-                        "id": "other-active-goal",
-                        "project_id": "atlas",
-                        "status": "active",
-                    },
+                    _completed_import(id="atlas-import", project_id="atlas", status="active"),
+                    _completed_import(id="other-active-goal", project_id="atlas", status="active"),
                 ],
                 "session_bindings": [
                     {
@@ -1701,11 +1533,7 @@ def test_project_resolve_stale_session_does_not_fall_through_to_repository(
                     }
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "inactive",
-                    }
+                    _completed_import(id="atlas-import", project_id="atlas", status="inactive")
                 ],
                 "session_bindings": [
                     {
@@ -2104,11 +1932,7 @@ def test_project_resolve_uses_fixed_evidence_precedence(
                     },
                 ],
                 "goals": [
-                    {
-                        "id": "goal-session",
-                        "project_id": "project-session",
-                        "status": "active",
-                    }
+                    _completed_import(id="goal-session", project_id="project-session", status="active")
                 ],
                 "session_bindings": [
                     {

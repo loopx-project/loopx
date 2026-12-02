@@ -3,6 +3,7 @@ import {execFileSync} from "node:child_process";
 import {mkdtemp, readFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {resolve} from "node:path";
+import {setTimeout as delay} from "node:timers/promises";
 import {resolveTestPython} from "../../scripts/test-python.mjs";
 import {outputDir, packaged, repoRoot} from "./fixture.mjs";
 import {startHistoryOwner} from "./research-history.mjs";
@@ -90,18 +91,27 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       const search = history.getByRole("searchbox", {name: "Search research records"});
       const results = history.locator(".research-record-search");
       const downloadButton = results.getByRole("button", {name: "Download matches (JSON)", exact: true});
+      // Chromium admits ten rapid downloads per frame in a one-second burst.
+      // Pace actual test inputs so recovery exercises the same document and
+      // every export still crosses the real browser download boundary.
+      const minimumDownloadIntervalMs = 110;
+      let lastDownloadAt = -Infinity;
+      const downloadAfter = async trigger => {
+        const remaining = Math.ceil(lastDownloadAt + minimumDownloadIntervalMs - performance.now());
+        if (remaining > 0) await delay(remaining);
+        const [file] = await Promise.all([page.waitForEvent("download"), trigger()]);
+        lastDownloadAt = performance.now();
+        return file;
+      };
       const download = async () => {
-        const received = page.waitForEvent("download");
-        await downloadButton.click();
-        const file = await received;
+        const file = await downloadAfter(() => downloadButton.click());
         assert.match(file.suggestedFilename(), /^report-research-synthetic-[a-z-]+-readback\.json$/);
         return JSON.parse(await readFile(await file.path(), "utf8"));
       };
       const report = async () => {
         await results.getByRole("combobox", {name: "Download format"}).selectOption("md");
-        const received = page.waitForEvent("download");
-        await results.getByRole("button", {name: "Download reading report", exact: true}).click();
-        const file = await received;
+        const button = results.getByRole("button", {name: "Download reading report", exact: true});
+        const file = await downloadAfter(() => button.click());
         assert.match(file.suggestedFilename(), /-readback\.md$/);
         const text = await readFile(await file.path(), "utf8");
         await results.getByRole("combobox", {name: "Download format"}).selectOption("json");
@@ -251,9 +261,8 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.deepEqual(await comparison.locator(".explore-measurement-reading strong").allTextContents(), ["Not measured", "0"]);
       const versionSelect = comparison.getByRole("combobox", {name: "Compare with"});
       const comparisonDownload = async (format = "json") => {
-        const received = page.waitForEvent("download");
-        await comparison.getByRole("button", {name: format === "json" ? "Download comparison (JSON)" : "Download comparison report (Markdown)", exact: true}).click();
-        const file = await received;
+        const button = comparison.getByRole("button", {name: format === "json" ? "Download comparison (JSON)" : "Download comparison report (Markdown)", exact: true});
+        const file = await downloadAfter(() => button.click());
         assert.match(file.suggestedFilename(), /research-comparison-.*-readback\.(json|md)$/);
         const text = await readFile(await file.path(), "utf8");
         return format === "json" ? JSON.parse(text) : text;
@@ -550,15 +559,13 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       await page.screenshot({path: resolve(outputDir, "research-record-sources-390.png"), animations: "disabled"});
       await results.getByRole("button", {name: "清除筛选"}).click();
       const chineseDownload = results.getByRole("button", {name: "下载匹配记录（JSON）", exact: true});
-      const received = page.waitForEvent("download");
       await chineseDownload.focus();
-      await page.keyboard.press("Enter");
-      assert.equal(JSON.parse(await readFile(await (await received).path(), "utf8")).records.length, 79);
+      const chineseFile = await downloadAfter(() => page.keyboard.press("Enter"));
+      assert.equal(JSON.parse(await readFile(await chineseFile.path(), "utf8")).records.length, 79);
       await results.getByRole("combobox", {name: "下载格式"}).selectOption("md");
-      const chineseReport = page.waitForEvent("download");
       await results.getByRole("button", {name: "下载阅读报告", exact: true}).focus();
-      await page.keyboard.press("Enter");
-      const reportText = await readFile(await (await chineseReport).path(), "utf8");
+      const chineseReport = await downloadAfter(() => page.keyboard.press("Enter"));
+      const reportText = await readFile(await chineseReport.path(), "utf8");
       assert.match(reportText, /^# 研究记录报告/);
       assert.match(reportText, /\*\*数值:\*\* 未知/);
       assert.match(reportText, /\*\*数值:\*\* 0/);
