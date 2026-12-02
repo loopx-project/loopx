@@ -19,7 +19,9 @@ import { isOptimisticThreadId, mergeOptimisticEvents, mergeServerThreads, runOpt
 import { cachedRouterThreadId, rememberRouterThreadId } from './history-cache';
 import { useReadingPosition } from './use-reading-position';
 import type { WorkMode, WritingStage } from './api';
-import { forkBlocked, useThreadActions } from './components/ThreadActions';import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ComponentProps, type ReactNode } from 'react';
+import { forkBlocked, useThreadActions } from './components/ThreadActions';
+import { HandoffComposer, type HandoffTarget } from './components/HandoffComposer';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ComponentProps, type ReactNode } from 'react';
 import type { Theme } from './appearance';
 import {
   Api,
@@ -105,6 +107,7 @@ import { AccessSettings } from './components/AccessSettings';
 import { PwaInstallPromotion, PwaInstallSettings } from './components/PwaInstall';
 import { LinkLoginNotice, useAuthKind } from './components/LinkLoginNotice';
 import { StewardPage } from './components/StewardPage';
+import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { useLoopxStatus } from './loopx/use-status';
 import { needsYouGoalIds, sortGoalTree } from './loopx/status';
@@ -871,7 +874,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // Text handed back to the composer: messages that were waiting when the user pressed stop.
   const [restore, setRestore] = useState<{ text: string; nonce: number; mentions?: AgentMention[] } | null>(null);
   // Text quoted out of a message by selecting it.
-  const composerDraftKey = hostId ? `host:${hostId}:${selectedId ?? (draftTeam ? `new:team:${draftTeam}` : 'new')}` : selectedId ?? (draftTeam ? `new:team:${draftTeam}` : 'new');
+  const [handoffTarget, setHandoffTarget] = useState<HandoffTarget | null>(null);
+  const handoffActive = Boolean(selectedId && handoffTarget?.thread.id === selectedId);
+  const composerDraftKey = handoffActive ? (hostId ? `host:${hostId}:handoff:${selectedId}` : `handoff:${selectedId}`) : (hostId ? `host:${hostId}:${selectedId ?? (draftTeam ? `new:team:${draftTeam}` : 'new')}` : selectedId ?? (draftTeam ? `new:team:${draftTeam}` : 'new'));
   const draftKeys = useDraftKeys();
   const [draftGeneration, setDraftGeneration] = useState(0);
   const draftGenerationRef = useRef(0);
@@ -1014,6 +1019,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 ? (extOpen?.view.title[locale()] ?? '')
                 : null;
   const onPage = viewTitle !== null;
+  useEffect(() => { if (handoffTarget && (onPage || selectedId !== handoffTarget.thread.id)) setHandoffTarget(null); }, [handoffTarget, onPage, selectedId]);
   // What an extension view is handed: the summaries of the threads the page holds, and how fresh they are.
   const connectionShown: ConnectionState = api.demo || (host && !hostUp) ? 'offline' : connection;
   const workSources = useWorkSources(api, extensions, (Boolean(selectedId) && !isOptimisticThreadId(selectedId)) || onExt, onExt ? extOpen?.extensionId : undefined, selectedId && !isOptimisticThreadId(selectedId) ? selectedId : undefined);
@@ -2045,6 +2051,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     todos,
     onTodosChange: reloadTodos,
     onThreadOpen: openThread,
+    onOpenHandoff: (target) => {
+      setHandoffTarget(target);
+      if (target.thread.id !== selectedId || onPage) openThread(target.thread);
+    },
     onMarkedUnread: (thread) => {
       if (thread.id === selectedId) setSelectedId(null);
     },
@@ -3283,6 +3293,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
         {/* Rows that wait for a decision, in the flow of the page rather than over it: a newer
             build to load, a just-archived thread to bring back. */}
+        {api && !api.demo && hostUp && !showcase && (onSteward || (view === 'thread' && !selectedId && !threadPending)) && (
+          <StewardSignalReview key={hostId ?? 'local'} api={api} refreshKey={todosKey} />
+        )}
         {newVersion && (
           <div className="notice-row" role="status">
             <span>{t('app.newVersion')}</span>
@@ -3590,7 +3603,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }} />}
         {showcase ? showcase.composer(selectedId) : <>
         {selected?.coordination?.team && selected.coordination.rootId === selected.id && ['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) && <div className="team-task-notice">{selected.coordination.team.status === 'needs_attention' && <span>{selected.coordination.team.error}</span>}{selected.coordination.team.status === 'awaiting_confirm' && <button className="ghost" onClick={() => void api.configureCoordination(selected.id, { action: 'confirm' }).then(value => { setCoordination(value); void refreshThreads(); }).catch(handleError)}>{t('teams.confirm')}</button>}</div>}
-        {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : <Composer
+        {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : handoffActive && selected && handoffTarget ? <HandoffComposer
+          key={`handoff:${handoffTarget.thread.id}:${handoffTarget.mode}`}
+          api={api} agents={agents} target={handoffTarget} draftKey={composerDraftKey} modelsByAgent={modelsByAgent}
+          modelPreferences={modelPreferences.preferences} accounts={accounts} onAddAccount={addAccount}
+          onDiagnose={(agentId) => openObservability('diagnostics', agentId)}
+          referenceSource={!demo ? { api, cwd: handoffTarget.thread.cwd, threadId: handoffTarget.thread.id, sourceId: handoffTarget.thread.forkedFrom ?? handoffTarget.thread.handover?.sourceId } : undefined}
+          reference={messageReference?.scope === composerScope ? messageReference : null}
+          onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
+          note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
+          onNoteConsumed={consumeNote} onNotesChange={onNotesChange}
+          quoteSource={(threadId, turnId) => threadId !== selectedId && threads.some(x => x.id === threadId) ? { threadId, turnId, elsewhere: true } : undefined}
+          onError={setError} onCancel={() => setHandoffTarget(null)}
+          onConfirm={async (choice) => { await threadActions.submitHandoff(handoffTarget.thread, choice); setHandoffTarget(null); }}
+        /> : <Composer
           draftKey={composerDraftKey}
           draftGeneration={draftGeneration}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}

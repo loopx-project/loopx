@@ -1181,7 +1181,12 @@ test('the matter overview counts only its unresolved deliveries and keeps old on
     assert.equal(todos.find(t => t.id === second)?.unconfirmedWorkerDeliveries, undefined);
     assert.doesNotMatch(JSON.stringify(todos), /Synthetic delivery details/);
     const signals = async (id: string) => (await (await h.api('/api/personal/signals?matterId=' + id)).json()).signals;
-    assert.equal((await signals(first))[0].key, 'lark-message:old');
+    const [firstSignal] = await signals(first);
+    assert.equal(firstSignal.key, 'lark-message:old');
+    assert.equal(firstSignal.review, undefined);
+    const routerQueue = '/api/personal/signals?outcome=unconfirmed';
+    assert.deepEqual((await (await h.api(routerQueue)).json()).signals, []);
+    assert.equal((await (await h.api(routerQueue + '&view=count')).json()).count, 0);
     assert.notEqual((await signals(second))[0].key, 'lark-message:old');
     h.store.updateSignalDisposition('lark-message:old', { ...held, outcome: 'delivered', workerStates: [] });
     assert.equal((await list()).find(t => t.id === first)?.unconfirmedWorkerDeliveries, undefined);

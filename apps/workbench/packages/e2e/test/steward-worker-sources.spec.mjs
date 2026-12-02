@@ -16,14 +16,16 @@ test('the shipped Steward exposes pending Worker sources per matter and reaches 
     const suffix = String(n).padStart(3, '0'), ref = 'om_example_' + suffix;
     store.insertSignal('lark-message:' + ref, {
       summary: '材料记录 ' + suffix, source: { type: 'lark-message', ref, ...(n === 51 ? {} : { url: 'https://example.invalid/message/' + ref }) },
-    }, { outcome: 'unconfirmed', matterIds: [matter, sibling], workerStates: [
-      { matterId: matter, state: 'unconfirmed' }, { matterId: sibling, state: 'delivered' },
-    ] }, stamp);
+    }, { outcome: 'unconfirmed', matterIds: [matter, sibling],
+      workerStates: [{ matterId: matter, state: 'unconfirmed' }],
+      deliveries: [{ matterId: sibling, threadId: 'sibling-worker' }] }, stamp);
   };
   try {
     store.createTodo(matter, '核对季度材料', null, {});
     store.createTodo(sibling, '已确认的兄弟事项', null, {});
     addSource(1);
+    store.insertSignal('lark-message:router-only', { summary: '助手待核对', source: { type: 'lark-message', ref: 'router-only' } },
+      { outcome: 'unconfirmed', reason: 'original-turn-missing' }, stamp);
     if (shots) await mkdir(shots, { recursive: true });
     for (const [route, width, height, theme, paged] of [
       ['/', 1440, 900, 'light', false], ['/#/steward', 1440, 900, 'dark', false],
@@ -44,7 +46,7 @@ test('the shipped Steward exposes pending Worker sources per matter and reaches 
         const reads = [];
         page.on('request', req => {
           const url = new URL(req.url());
-          if (url.pathname.startsWith('/api/personal/signals')) reads.push(url);
+          if (url.pathname.startsWith('/api/personal/signals') && url.searchParams.get('view') !== 'count') reads.push(url);
         });
         let indexRecovery;
         if (paged) await page.route('**/api/todos', async r => {
@@ -65,6 +67,7 @@ test('the shipped Steward exposes pending Worker sources per matter and reaches 
         }
         const entry = page.getByRole('button', { name: (paged ? '51' : '1') + ' 条投递待核对', exact: true });
         await entry.waitFor();
+        await page.getByRole('button', { name: '1 条飞书消息待核对', exact: true }).waitFor();
         if (route !== '/') await page.locator('.steward-composer textarea:not([disabled])').waitFor();
         assert.equal(reads.length, 0);
         await page.evaluate(() => document.fonts.ready);

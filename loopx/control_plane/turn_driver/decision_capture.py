@@ -43,6 +43,11 @@ def _decision_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
 
 
+def decision_capture_sha256(payload: Mapping[str, Any]) -> str:
+    """Digest the exact original-capture encoding of a checked observation."""
+    return hashlib.sha256(_decision_json(payload).encode("utf-8")).hexdigest()
+
+
 def write_decision_capture(
     path: Path, payload: Mapping[str, Any], *, publish: Callable[[str, Path], None] = os.link,
 ) -> str:
@@ -520,7 +525,8 @@ def capture_page_range(page: dict[str, Any], *, raw: bytes, digest: str) -> tupl
 
 def capture_context_projection(payload: dict[str, Any], *, directory: Path,
                                read_guidance: str = CONTEXT_CAPTURE_READ_GUIDANCE,
-                               filename: str = "projection.json") -> dict[str, Any]:
+                               filename: str = "projection.json",
+                               max_page_output_bytes: int | None = None) -> dict[str, Any]:
     """Save the full projection independently of the optional presentation codec."""
     from ...command_invocation import current_loopx_cli_argv
 
@@ -528,12 +534,14 @@ def capture_context_projection(payload: dict[str, Any], *, directory: Path,
         raise ValueError("unsupported captured context filename")
     projection = directory / filename
     digest = write_decision_capture(projection, payload)
+    page_bytes, output_bytes = native_context_page_budget(max_page_output_bytes)
     return {
         "path": str(projection), "sha256": digest,
         "instruction": "Complete JSON for this captured view. Use it when required content is missing or uncertain; "
             "compaction alone does not require replay within an existing work Turn. "
             + read_guidance,
-        "command": context_capture_read_command(projection, digest, reader_argv=current_loopx_cli_argv()),
+        "command": context_capture_read_command(projection, digest,
+            page_bytes=page_bytes, max_page_output_bytes=output_bytes, reader_argv=current_loopx_cli_argv()),
     }
 
 
@@ -542,6 +550,8 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
                                 selection_command_args_template: str | None = None,
                                 captured_decision: dict[str, str] | None = None,
                                 replan_reader_argv: list[str] | None = None,
+                                max_page_output_bytes: int | None = None,
+                                include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
                                 include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Publish the complete current source before optional stateless presentation.
@@ -552,7 +562,7 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
     """
     from ..quota.turn_envelope import prepare_progressive_context
 
-    source = capture_context_projection(payload, directory=directory)
+    source = capture_context_projection(payload, directory=directory, max_page_output_bytes=max_page_output_bytes)
     transaction = prepare_progressive_context(payload, surface=surface, source_reference={
         **{key: source[key] for key in ("path", "sha256")},
         **({"selection_command_args_template": selection_command_args_template}
@@ -561,18 +571,21 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
         **({"replan_reader_argv": replan_reader_argv} if replan_reader_argv is not None else {}),
         "source_path": source["path"],
         "command_template": source["command"] + " --select '<pointer>'",
-    }, include_goal_acceptance_detail=include_goal_acceptance_detail,
+    }, include_vision_detail=include_vision_detail,
+        include_goal_acceptance_detail=include_goal_acceptance_detail,
         include_agent_todos_detail=include_agent_todos_detail)
     if not transaction["projected"]:
         return payload, source
     required = transaction["context"]
-    return required, capture_context_projection(required, directory=directory, filename="required-context.json")
+    return required, capture_context_projection(required, directory=directory, filename="required-context.json",
+        max_page_output_bytes=max_page_output_bytes)
 
 
 def project_captured_context(
     payload: dict[str, Any], *, directory: Path | None, request: dict[str, Any] | None,
     goal_id: str, agent_id: str, surface: str, capture_id: str,
     captured_recovery: dict[str, Any] | None = None,
+    include_vision_detail: bool = False,
     include_goal_acceptance_detail: bool = False,
     include_agent_todos_detail: bool = False,
 ) -> dict[str, Any]:
@@ -616,6 +629,7 @@ def project_captured_context(
         delivery = prepare_context_delivery(payload, scope=scope,
             capture_id=capture_id, surface=surface,
             baseline=request.get("baseline"), retained=retained, continuity=continuity,
+            include_vision_detail=include_vision_detail,
             include_goal_acceptance_detail=include_goal_acceptance_detail,
             include_agent_todos_detail=include_agent_todos_detail)
         delivery["recovery"] = recovery

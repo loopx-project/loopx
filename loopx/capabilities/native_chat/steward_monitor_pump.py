@@ -18,6 +18,7 @@ from ...chat_store import scheduled_task_completion_request
 from ...control_plane.projects.registry_codec import load_registry
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
+from .steward_commands import native_goal_source
 from .steward_monitor_turns import (
     FOLLOWUP_TARGET_PREFIX,
     StewardControllerProtocol,
@@ -53,9 +54,7 @@ _RegistryCacheEntry = tuple[_StatVersion | None, dict[str, str], str | None]
 _V = TypeVar("_V")
 
 
-def _ensure_dict_cache(
-    controller: StewardControllerProtocol, attr: str
-) -> dict[str, _V]:
+def _ensure_dict_cache(controller: StewardControllerProtocol, attr: str) -> dict[str, _V]:
     cache = getattr(controller, attr, None)
     if not isinstance(cache, dict):
         cache = {}
@@ -342,7 +341,8 @@ def clear_steward_monitor_check_hints(
 
 
 def _report_config_for_goal(controller: StewardControllerProtocol, goal_id: str) -> Mapping[str, object]:
-    goal = load_goal_from_registry(controller.registry_path, goal_id)
+    registry_path, _ = native_goal_source(controller, goal_id)
+    goal = load_goal_from_registry(registry_path, goal_id)
     control_plane = goal.get("control_plane") if isinstance(goal, Mapping) else None
     report_config = control_plane.get("periodic_report") if isinstance(control_plane, Mapping) else None
     return report_config if isinstance(report_config, Mapping) else {}
@@ -540,10 +540,7 @@ def _process_managed_session(
     session_id = str(session["session_id"])
     managed_agent_id = session.get("managed_agent_id")
     active_turn_id = session.get("active_turn_id")
-    if (
-        not managed_agent_id
-        or session.get("status") == "closed"
-    ):
+    if not managed_agent_id or session.get("status") == "closed":
         return
     if isinstance(active_turn_id, str) and active_turn_id:
         turn = controller.store.load_turn(session_id, active_turn_id)
@@ -570,11 +567,9 @@ def _process_managed_session(
         and not _failure_active(cache, calendar_fail_key, now_mono)
     ):
         from .session_calendar_tasks import SessionCalendarTasks
-        from .steward_reports import ManagedSessionReports
 
         try:
-            calendar_tasks: ManagedSessionReports = SessionCalendarTasks(controller)
-            accepted, created = calendar_tasks.frontier(session_id)
+            accepted, created = SessionCalendarTasks(controller).frontier(session_id)
             _clear_failure(cache, failures, calendar_fail_key)
             if created:
                 changed.append(_coerce_dict(accepted))

@@ -14,6 +14,7 @@ import type { ProgressReport } from './progress-report.js';
 import type { WritingState } from './writing.js';
 import { HistoryStore } from './history.js';
 import type { Answer, DiffEvent } from './outputs.js';
+import { RouterSignalReceipts } from './router-signal-receipts.js';
 import { ToolJobs } from './tool-jobs.js';
 import { MessageEdits } from './message-edits.js';
 import { ToolHistory } from './tool-history.js';
@@ -54,9 +55,17 @@ export interface SignalRecord {
   key: string; at: string; payload: unknown; disposition: SignalDisposition; updatedAt: string;
   material?: SignalMaterial;
 }
+export function needsRouterReview(disposition: SignalDisposition): boolean {
+  return disposition.outcome === 'unconfirmed' && (Boolean(disposition.reason && disposition.reason !== 'legacy-seen')
+    || !disposition.workerStates?.some(worker => worker.state === 'unconfirmed'));
+}
 type SignalRow = { key: string; at: string; payload: string; disposition: string; updated_at: string; material?: string | null };
-type SignalQuery = { matterId?: string; pending?: boolean; limit?: number; materialScope?: string };
+type SignalQuery = { matterId?: string; pending?: boolean; unconfirmed?: boolean;
+  after?: { at: string; key: string }; limit?: number; materialScope?: string };
 type MatterSignalCursor = { matterId: string; priority: number; at: string; key: string };
+const routerReviewFilter = `json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND (
+  COALESCE(NULLIF(json_extract(s.disposition, '$.reason'), ''), 'legacy-seen') != 'legacy-seen'
+  OR NOT EXISTS (SELECT 1 FROM json_each(s.disposition, '$.workerStates') w WHERE json_extract(w.value, '$.state') = 'unconfirmed'))`;
 
 function matterSignalCursor(value: string, matterId: string): MatterSignalCursor {
   if (value.length <= 8192 && /^[\w-]+$/.test(value)) {
@@ -505,6 +514,7 @@ function snippetAround(text: string, terms: string[]): string {
 export class Store {
   /** Shared with the services the store hosts (telemetry) and the machine's own metering. */
   readonly db: DatabaseSync;
+  readonly routerSignals: RouterSignalReceipts;
   private workerReceiptsDb?: DatabaseSync;
   readonly telemetry: Telemetry;
   readonly activity: Activity;
@@ -519,6 +529,7 @@ export class Store {
     this.db = new DatabaseSync(join(dataDir, 'hub.db'));
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
+    this.routerSignals = new RouterSignalReceipts(this.db);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS hub_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS signals (
@@ -526,7 +537,7 @@ export class Store {
         disposition TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS signals_at ON signals(at);
-      CREATE INDEX IF NOT EXISTS signals_worker_review ON signals(key) WHERE json_extract(disposition, '$.outcome') = 'unconfirmed';
+      CREATE INDEX IF NOT EXISTS signals_unconfirmed_at_key ON signals(at, key) WHERE json_extract(disposition, '$.outcome') = 'unconfirmed';
       CREATE INDEX IF NOT EXISTS signals_meeting ON signals(json_extract(payload, '$.meeting.meetingId'));
       CREATE TABLE IF NOT EXISTS signal_materials (
         signal_key TEXT PRIMARY KEY REFERENCES signals(key) ON DELETE CASCADE,
@@ -680,12 +691,19 @@ export class Store {
       CREATE INDEX idx_todo_runs ON schedule_runs(todo_id, started_at DESC);
     `));
     if (!runColumns.some(c => c.name === 'note_before_hash')) this.db.exec('ALTER TABLE schedule_runs ADD COLUMN note_before_hash TEXT');
+    if (!(this.db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>).some(column => column.name === 'router_intake'))
+      this.db.exec('ALTER TABLE signals ADD COLUMN router_intake TEXT');
+    if (!this.hubSetting('migration.routerInterruptedDeliveries', false)) this.transaction(() => {
+      this.routerSignals.recoverInterrupted();
+      this.saveHubSetting('migration.routerInterruptedDeliveries', true);
+    });
     const todoColumns = new Set((this.db.prepare('PRAGMA table_info(todos)').all() as Array<{ name: string }>).map(c => c.name));
     for (const [column, definition] of Object.entries({ owner: "TEXT NOT NULL DEFAULT 'me'", state: "TEXT NOT NULL DEFAULT 'open'", lane: 'TEXT', importance: 'TEXT', urgent_until: 'TEXT', source: 'TEXT', subscriptions: "TEXT NOT NULL DEFAULT '[]'", waiting_on: 'TEXT', horizon: 'TEXT', due_at: 'TEXT', follow_up_at: 'TEXT', follow_up_no_progress: 'INTEGER NOT NULL DEFAULT 0', follow_up_paused: 'INTEGER NOT NULL DEFAULT 0', rev: 'INTEGER NOT NULL DEFAULT 1', proposed: 'INTEGER NOT NULL DEFAULT 0', has_note: 'INTEGER NOT NULL DEFAULT 0', note_preview: 'TEXT', note_updated_at: 'TEXT', updated_at: 'TEXT' })) {
       if (!todoColumns.has(column)) this.db.exec(`ALTER TABLE todos ADD COLUMN ${column} ${definition}`);
     }
     // Old items were last touched when they were created; every writer stamps from now on.
     this.db.exec('UPDATE todos SET updated_at = created_at WHERE updated_at IS NULL');
+    this.db.exec("CREATE INDEX IF NOT EXISTS todos_source_ref ON todos(json_extract(source,'$.ref')) WHERE parent_id IS NULL AND json_valid(source)");
     if (!todoColumns.has('state')) this.db.exec("UPDATE todos SET state = CASE WHEN done = 1 THEN 'done' ELSE 'open' END");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS todo_notes (todo_id TEXT PRIMARY KEY REFERENCES todos(id) ON DELETE CASCADE, text TEXT NOT NULL, updated_at TEXT NOT NULL, thread_id TEXT);
@@ -1339,9 +1357,9 @@ export class Store {
     return (this.db.prepare('SELECT * FROM todos ORDER BY position ASC, created_at ASC').all() as unknown as TodoRow[]).map(toTodo);
   }
 
-  insertSignal(key: string, payload: unknown, disposition: SignalDisposition, at = new Date().toISOString()): boolean {
-    return this.db.prepare('INSERT OR IGNORE INTO signals (key, at, payload, disposition, updated_at) VALUES (?, ?, ?, ?, ?)')
-      .run(key, at, JSON.stringify(payload), JSON.stringify(disposition), at).changes > 0;
+  insertSignal(key: string, payload: unknown, disposition: SignalDisposition, at = new Date().toISOString(), routerScope?: string): boolean {
+    return this.db.prepare('INSERT OR IGNORE INTO signals (key, at, payload, disposition, updated_at, router_intake) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(key, at, JSON.stringify(payload), JSON.stringify(disposition), at, routerScope ? JSON.stringify({ scope: routerScope }) : null).changes > 0;
   }
 
   getSignal(key: string, materialScope?: string): SignalRecord | null {
@@ -1357,6 +1375,11 @@ export class Store {
     const matterIds = [...new Set([...(previous?.matterIds ?? []), ...(disposition.matterIds ?? [])])];
     this.db.prepare('UPDATE signals SET disposition = ?, updated_at = ? WHERE key = ?')
       .run(JSON.stringify({ ...disposition, ...(matterIds.length ? { matterIds } : {}) }), at, key);
+  }
+
+  unconfirmedSignalCount(): number {
+    const row = this.db.prepare(`SELECT count(*) AS count FROM signals s WHERE ${routerReviewFilter}`).get();
+    return Number(row!.count);
   }
 
   unconfirmedWorkerCounts(): Map<string, number> {
@@ -1384,18 +1407,21 @@ export class Store {
   }
 
   private signalRows(options: SignalQuery, after?: MatterSignalCursor) {
-    const priority = options.matterId ? `CASE WHEN json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND EXISTS (
+    const reviewAfter = options.unconfirmed ? options.after : undefined;
+    const prioritizeWorker = Boolean(options.matterId && !options.unconfirmed);
+    const priority = prioritizeWorker ? `CASE WHEN json_extract(s.disposition, '$.outcome') = 'unconfirmed' AND EXISTS (
       SELECT 1 FROM json_each(s.disposition, '$.workerStates') w WHERE json_extract(w.value, '$.matterId') = $matter
       AND json_extract(w.value, '$.state') = 'unconfirmed') THEN 1 ELSE 0 END` : '0';
     return this.db.prepare(`WITH matching AS (
       SELECT s.*, ${priority} AS priority FROM signals s
       WHERE ($matter IS NULL OR EXISTS (SELECT 1 FROM json_each(s.disposition, '$.matterIds') WHERE value = $matter))
         AND ($pending = 0 OR json_extract(s.disposition, '$.pending') = 1)
+        ${options.unconfirmed ? 'AND ' + routerReviewFilter : ''}
       ) SELECT s.*, m.material FROM matching s LEFT JOIN signal_materials m ON m.signal_key = s.key AND m.scope = $scope
-      ${after ? 'WHERE s.priority < $priority OR (s.priority = $priority AND (s.at < $at OR (s.at = $at AND s.key > $key)))' : ''}
-      ORDER BY ${options.matterId ? 's.priority DESC,' : ''} s.at DESC, s.key LIMIT $limit`).all({
+      ${after ? 'WHERE s.priority < $priority OR (s.priority = $priority AND (s.at < $at OR (s.at = $at AND s.key > $key)))' : reviewAfter ? 'WHERE (s.at, s.key) > ($at, $key)' : ''}
+      ORDER BY ${prioritizeWorker ? 's.priority DESC,' : ''} s.at ${options.unconfirmed ? 'ASC' : 'DESC'}, s.key LIMIT $limit`).all({
         $scope: options.materialScope ?? null, $matter: options.matterId ?? null, $pending: options.pending ? 1 : 0,
-        ...(after ? { $priority: after.priority, $at: after.at, $key: after.key } : {}),
+        ...(after ? { $priority: after.priority, $at: after.at, $key: after.key } : reviewAfter ? { $at: reviewAfter.at, $key: reviewAfter.key } : {}),
         $limit: Math.max(1, Math.min(options.limit ?? 100, 1000)),
       }) as Array<SignalRow & { priority: number }>;
   }
@@ -1482,7 +1508,7 @@ export class Store {
   clearSignalMaterials(): void { this.db.prepare('DELETE FROM signal_materials').run(); }
 
   pruneSignals(now = new Date()): void {
-    this.db.prepare('DELETE FROM signals WHERE at < ?').run(new Date(now.getTime() - 90 * 86400000).toISOString());
+    this.db.prepare("DELETE FROM signals WHERE at < ? AND COALESCE(json_extract(disposition,'$.pending'),0)=0 AND json_extract(disposition,'$.outcome') != 'unconfirmed'").run(new Date(now.getTime() - 90 * 86400000).toISOString());
   }
 
   activeSubscriptionThreads(): TodoThread[] {
@@ -1583,7 +1609,10 @@ export class Store {
   }
 
   deleteTodo(id: string): void {
-    this.db.prepare('DELETE FROM todos WHERE id = ?').run(id);
+    this.transaction(() => {
+      this.routerSignals.withdrewProposal(id);
+      this.db.prepare('DELETE FROM todos WHERE id = ?').run(id);
+    });
   }
 
   /**
@@ -1763,6 +1792,9 @@ export class Store {
       this.db
         .prepare('INSERT INTO events (thread_id, seq, turn_id, type, ts, data) VALUES (?, ?, ?, ?, ?, ?)')
         .run(threadId, seq, turnId, type, ts, JSON.stringify(data));
+      if (turnId && (type === 'turn.error' || (type === 'turn.done' && data.stopReason === 'cancelled'))) {
+        this.routerSignals.markInterrupted(threadId, turnId);
+      }
       this.db.prepare('INSERT INTO event_sequences VALUES (?, ?) ON CONFLICT(thread_id) DO UPDATE SET last_seq=excluded.last_seq').run(threadId, seq);
       if (turnId && type === 'turn.started') {
         this.turnStarts.set(turnId, seq);

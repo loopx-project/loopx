@@ -7,6 +7,20 @@ import stat
 import sys
 
 
+def prepare_private_snapshot_file(path: Path, data: bytes | None = None) -> None:
+    """Exclusively create a caller-owned snapshot and apply native permissions."""
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    if data is None:
+        try:
+            protect_private_path(path)
+        finally:
+            os.close(descriptor)
+        return
+    with os.fdopen(descriptor, "wb") as file:
+        protect_private_path(path)
+        file.write(data)
+
+
 def protect_private_path(path: Path, *, directory: bool = False) -> None:
     """Restrict an existing private leaf to its current account and OS admins.
 

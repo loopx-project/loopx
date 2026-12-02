@@ -243,6 +243,21 @@ def test_launchd_program_arguments_match_worker_entrypoint(tmp_path: Path) -> No
     assert worker.main(program_arguments[3:]) == 0
 
 
+def _generic_heartbeat_args(fake_cli, registry, state_file):
+    return argparse.Namespace(
+        cli_bin=str(fake_cli),
+        registry=str(registry),
+        runtime_root=None,
+        runtime_profile="generic_cli",
+        goal_id="g",
+        agent_id="a",
+        state_file=str(state_file),
+        wake_cmd=None,
+        once=False,
+        error_backoff_seconds=5.0,
+    )
+
+
 def test_end_to_end_loop_stops_after_limit(tmp_path: Path) -> None:
     """Drives run_worker with a fake CLI; proves CLI call, state file, and stop."""
 
@@ -261,18 +276,7 @@ def test_end_to_end_loop_stops_after_limit(tmp_path: Path) -> None:
     _write_fake_cli(fake_cli, [waiting("tok-a"), waiting("tok-a"), waiting("tok-a")])
 
     slept: list[float] = []
-    args = argparse.Namespace(
-        cli_bin=str(fake_cli),
-        registry=str(registry),
-        runtime_root=None,
-        runtime_profile="generic_cli",
-        goal_id="g",
-        agent_id="a",
-        state_file=str(state_file),
-        wake_cmd=None,
-        once=False,
-        error_backoff_seconds=5.0,
-    )
+    args = _generic_heartbeat_args(fake_cli, registry, state_file)
     rc = run_worker(args, sleep=slept.append)
 
     assert rc == 0
@@ -303,18 +307,7 @@ def test_end_to_end_token_change_resets_count(tmp_path: Path) -> None:
     )
 
     slept: list[float] = []
-    args = argparse.Namespace(
-        cli_bin=str(fake_cli),
-        registry=str(registry),
-        runtime_root=None,
-        runtime_profile="generic_cli",
-        goal_id="g",
-        agent_id="a",
-        state_file=str(state_file),
-        wake_cmd=None,
-        once=False,
-        error_backoff_seconds=5.0,
-    )
+    args = _generic_heartbeat_args(fake_cli, registry, state_file)
     # Stop after 4 real ticks by raising once sleep budget is exhausted.
     def stop_after_four(seconds: float) -> None:
         slept.append(seconds)
@@ -350,18 +343,7 @@ def test_end_to_end_terminal_stops_immediately(tmp_path: Path) -> None:
         _write_fake_cli(fake_cli, [terminal])
 
         slept: list[float] = []
-        args = argparse.Namespace(
-            cli_bin=str(fake_cli),
-            registry=str(registry),
-            runtime_root=None,
-            runtime_profile="generic_cli",
-            goal_id="g",
-            agent_id="a",
-            state_file=str(state_file),
-            wake_cmd=None,
-            once=False,
-            error_backoff_seconds=5.0,
-        )
+        args = _generic_heartbeat_args(fake_cli, registry, state_file)
         rc = run_worker(args, sleep=slept.append)
 
         assert rc == 0

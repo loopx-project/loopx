@@ -81,6 +81,8 @@ test('restoring the hub before intake holds A without any new host calls and sti
   h.run('replay');
   assert.deepEqual(h.calls(), received, 'neither the Worker nor the Router received another prompt');
   assert.equal(h.outcome(a), 'unconfirmed');
+  const key = 'lark-message:' + a;
+  const unresolved = h.db(db => JSON.parse(String(db.prepare('SELECT disposition FROM signals WHERE key = ?').get(key)?.disposition)));
   h.db(db => {
     db.prepare('ATTACH DATABASE ? AS recovered').run(after);
     db.prepare('INSERT INTO events SELECT * FROM recovered.events WHERE thread_id = ?').run(workerOne);
@@ -88,6 +90,15 @@ test('restoring the hub before intake holds A without any new host calls and sti
   h.run('replay');
   assert.deepEqual(h.calls(), received, 'returning evidence is reconciled without another host call');
   assert.equal(h.outcome(a), 'delivered');
+  // The same restored Worker evidence cannot clear an independent missing Router receipt.
+  h.db(db => db.prepare('UPDATE signals SET disposition = ?, router_intake = NULL WHERE key = ?')
+    .run(JSON.stringify({ ...unresolved, reason: 'router-receipt-missing' }), key));
+  h.run('replay');
+  const mixed = h.db(db => JSON.parse(String(db.prepare('SELECT disposition FROM signals WHERE key = ?').get(key)?.disposition)));
+  assert.equal(mixed.outcome, 'unconfirmed');
+  assert.equal(mixed.reason, 'router-receipt-missing');
+  assert.deepEqual(mixed.deliveries, [{ matterId: 'matter-one', threadId: workerOne }]);
+  assert.deepEqual(h.calls(), received);
   h.messages(a, b);
   h.run('normal');
   assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a, 'worker-one/matter-one/' + b]);
@@ -136,7 +147,7 @@ for (const original of ['queue-cut', 'normal'] as const) {
     copyFileSync(before, h.dbPath);
     if (original === 'normal') {
       // An earlier collector may already have materialized the cursor-only archive row.
-      h.db(db => db.prepare('INSERT INTO signals VALUES (?, ?, ?, ?, ?)').run(
+      h.db(db => db.prepare('INSERT INTO signals (key, at, payload, disposition, updated_at) VALUES (?, ?, ?, ?, ?)').run(
         source, archived.at, archived.payload, JSON.stringify({ outcome: 'router', reason: 'legacy-seen' }), archived.updated_at));
     }
     h.run('new-subscription');

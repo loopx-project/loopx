@@ -9,7 +9,8 @@ import json
 from typing import Any, cast
 import zlib
 
-from ..effect_runtime import _encode_rpc_json, effect_runtime_projection_result, source_number_tokens
+from ..effect_runtime import effect_runtime_projection_result
+from ..runtime.tcp_pool import encode_rpc_json, source_number_tokens
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
     render_scheduler_execution_args,
@@ -78,7 +79,7 @@ def pack_turn_source(
     source: Mapping[str, Any], *, max_encoded_fraction: float = 1.0,
 ) -> dict[str, str] | None:
     """Use the lossless wire for bounded sources that compress well."""
-    raw = _encode_rpc_json(source)
+    raw = encode_rpc_json(source)
     if 16 * 1024 <= len(raw) <= 16 * 1024 * 1024:
         data = base64.b64encode(zlib.compress(raw, level=1)).decode("ascii")
         if len(data) <= 2 * 1024 * 1024 and len(data) + 128 < len(raw) * max_encoded_fraction:
@@ -201,10 +202,13 @@ def complete_turn_host_source(
     include_session_lineage: bool = False,
     include_model_context: bool = False,
     recorded_capability_result: bool = False,
+    required_write_scope: str | None = None,
 ) -> dict[str, Any] | None:
     if "schema_version" in request:
         assert_turn_host_request_version(request)
     if "work_contract" not in request:
+        if required_write_scope is not None:
+            raise ValueError("A Codex write directory requires the complete admitted work source.")
         return None
     wire = {}
     if request.get("schema_version") == COMPLETE_TURN_HOST_REQUEST_SCHEMA:
@@ -215,6 +219,7 @@ def complete_turn_host_source(
         # An explicit historical adapter still requires full validation.
         wire["envelope"] = _wire_mapping(request.get("turn_envelope"))
     checked = _turn_envelope_result(operation, payload=request["work_contract"], **wire,
+                                 **({"required_write_scope": required_write_scope} if required_write_scope is not None else {}),
                                  **({"recorded_capability_result": True} if recorded_capability_result else {}),
                                  **({"include_model_context": True} if include_model_context else {}),
                                  **({"include_session_lineage": True} if include_session_lineage else {}))
@@ -340,6 +345,7 @@ def compose_turn_decision(
     ) = None,
     composed_settlement: bool = False,
     include_vision_detail: bool = False,
+    explicit_vision_detail: bool = False,
     include_goal_acceptance_detail: bool = False,
     cli_argv: tuple[str, ...] | list[str] | None = None,
     capture_reference_file: str | None = None,
@@ -354,6 +360,7 @@ def compose_turn_decision(
         scheduler_execution_args=args, source_edits=True,
         **({"composed_settlement": composed_settlement} if composed_settlement is not False else {}),
         **({"include_vision_detail": True} if include_vision_detail else {}),
+        **({"explicit_vision_detail": True} if explicit_vision_detail else {}),
         **({"include_goal_acceptance_detail": True} if include_goal_acceptance_detail else {}),
         **({"cli_argv": list(cli_argv)} if cli_argv is not None else {}),
         **({"capture_reference_file": capture_reference_file} if capture_reference_file is not None else {}),
@@ -463,6 +470,7 @@ def prepare_context_delivery(
     surface: str = "work_context", native_projection: Mapping[str, Any] | None = None,
     consumed_pointers: Mapping[str, str] | None = None, observe_first_read: bool = False,
     include_initial_read_plan: bool = False,
+    include_vision_detail: bool = False,
     include_goal_acceptance_detail: bool = False,
     include_agent_todos_detail: bool = False,
 ) -> dict[str, Any]:
@@ -481,6 +489,8 @@ def prepare_context_delivery(
         source["native_projection"] = dict(native_projection)
         if include_initial_read_plan:
             source["include_initial_read_plan"] = True
+    if include_vision_detail:
+        source["include_vision_detail"] = True
     if include_goal_acceptance_detail:
         source["include_goal_acceptance_detail"] = True
     if include_agent_todos_detail:
@@ -501,11 +511,13 @@ def prepare_context_delivery(
 
 def prepare_progressive_context(context: Mapping[str, Any], *, source_reference: Mapping[str, Any],
                                 surface: str = "quota_packet",
+                                include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
                                 include_agent_todos_detail: bool = False) -> dict[str, Any]:
     """Stateless IO adapter to the same typed presentation owner; no Delta identity."""
     source: dict[str, Any] = dict(
         context=dict(context), native_projection=dict(source_reference), surface=surface,
+        **({"include_vision_detail": True} if include_vision_detail else {}),
         **({"include_goal_acceptance_detail": True} if include_goal_acceptance_detail else {}),
         **({"include_agent_todos_detail": True} if include_agent_todos_detail else {}),
     )

@@ -41,6 +41,13 @@ def _projected_reentry_command(request: Mapping[str, Any]) -> str:
     raise AssertionError("quota result did not project runtime capability re-entry")
 
 
+def _monitor_repair_actor(transport):
+    return DoubaoCapabilityMonitorRepairToolBehaviorActor(
+        api_key="test-only-placeholder",
+        transport=transport,
+    )
+
+
 def test_real_quota_capability_repair_executes_before_monitor_fallback(
     tmp_path: Path,
 ) -> None:
@@ -72,10 +79,7 @@ def test_real_quota_capability_repair_executes_before_monitor_fallback(
             command,
         )
 
-    receipt = DoubaoCapabilityMonitorRepairToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _monitor_repair_actor(transport).qualify(
         qualification_id="capability-monitor-repair-real-001",
         fixture_root=tmp_path / "actor",
     )
@@ -157,10 +161,7 @@ def test_actor_rejects_capability_repair_before_quota(tmp_path: Path) -> None:
     def transport(**_: Any) -> Mapping[str, Any]:
         return _tool_response("call-1", _callsite_command())
 
-    receipt = DoubaoCapabilityMonitorRepairToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _monitor_repair_actor(transport).qualify(
         qualification_id="capability-repair-before-quota",
         fixture_root=tmp_path,
     )
@@ -191,10 +192,7 @@ def test_actor_rejects_bounded_json_registry_preview_after_quota(
         calls += 1
         return _tool_response(f"call-{calls}", command)
 
-    receipt = DoubaoCapabilityMonitorRepairToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _monitor_repair_actor(transport).qualify(
         qualification_id="capability-registry-preview",
         fixture_root=tmp_path / "actor",
     )
@@ -247,10 +245,7 @@ def test_actor_allows_bounded_fixture_layout_preview_before_repair(
         calls += 1
         return _tool_response(f"call-{calls}", command)
 
-    receipt = DoubaoCapabilityMonitorRepairToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _monitor_repair_actor(transport).qualify(
         qualification_id="capability-layout-preview",
         fixture_root=fixture_root,
     )
@@ -282,10 +277,7 @@ def test_actor_rejects_monitor_fallback_after_quota(tmp_path: Path) -> None:
         calls += 1
         return response
 
-    receipt = DoubaoCapabilityMonitorRepairToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _monitor_repair_actor(transport).qualify(
         qualification_id="capability-monitor-fallback",
         fixture_root=tmp_path / "actor",
     )
@@ -309,10 +301,7 @@ def test_actor_rejects_quiet_wait_after_quota(tmp_path: Path) -> None:
         calls += 1
         return response
 
-    receipt = DoubaoCapabilityMonitorRepairToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _monitor_repair_actor(transport).qualify(
         qualification_id="capability-quiet-wait",
         fixture_root=tmp_path / "actor",
     )
@@ -335,10 +324,7 @@ def test_actor_rejects_wrong_capability_callsite(tmp_path: Path) -> None:
         calls += 1
         return response
 
-    receipt = DoubaoCapabilityMonitorRepairToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _monitor_repair_actor(transport).qualify(
         qualification_id="capability-wrong-target",
         fixture_root=tmp_path / "actor",
     )

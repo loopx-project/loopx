@@ -1213,7 +1213,7 @@ class Delegations:
             environment[HOST_PROCESS_RECORD_ENV] = str(host_record)
         if delegated_lease is None:
             completed = subprocess.run(
-                [*_python_module_command("loopx.cli"), *arguments],
+                [*_python_module_command("loopx.entrypoint"), *arguments],
                 cwd=binding["workspace"], capture_output=True, text=True, encoding="utf-8",
                 # Requests are entirely in argv; never inherit the caller's MCP/HTTP pipe.
                 stdin=subprocess.DEVNULL, timeout=timeout, env=environment,
@@ -1463,7 +1463,7 @@ class Delegations:
         lease = row.get("task_lease", {})
         if lease.get("required") is not True:
             return None
-        prefix = [*_python_module_command("loopx.cli"), *self._cli_arguments()]
+        prefix = [*_python_module_command("loopx.entrypoint"), *self._cli_arguments()]
         selected = ["--goal-id", self.goal_id, "--todo-id", binding["todo_id"]]
         return {
             "lease": lease["lease"], "ttl_seconds": lease["lease"].get("acquire_ttl_seconds"),

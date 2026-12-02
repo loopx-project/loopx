@@ -75,7 +75,10 @@ test('a signal says where it went, and why it was filtered', () => {
   assert.equal(signalDestination(mixed, 'two'), '工作对话投递待核对');
   assert.equal(signalDestination(mixed, 'one'), '已直投给工作对话');
   assert.equal(signalDestination({ outcome: 'queued' }), '已在工作对话排队');
-  assert.equal(signalDestination({ outcome: 'withdrawn' }), '已撤回投递');
+  assert.equal(signalDestination({ outcome: 'withdrawn', workerStates: [{ matterId: 'two', state: 'withdrawn' }] }, 'two'), '已撤回投递');
+  assert.equal(signalDestination({ outcome: 'withdrawn' }), '已撤回');
+  assert.equal(signalDestination({ outcome: 'unconfirmed' }), '待核对助手的处理结果');
+  assert.equal(signalDestination({ outcome: 'router', pending: true }), '等待助手处理');
   assert.equal(signalDestination({ outcome: 'delivered' }), '已直投给工作对话');
   assert.equal(signalDestination({ outcome: 'router', reason: 'legacy-seen' }), '送了助手');
   assert.equal(signalDestination({ outcome: 'filtered', reason: 'not-a-request' }), '被过滤：不是在找你');

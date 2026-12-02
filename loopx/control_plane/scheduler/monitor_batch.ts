@@ -70,15 +70,17 @@ function planWriteback(input: MonitorBatchInput) {
     }
   }
   input.admit_monitor?.(monitor);
-  const successorPlan = planMonitorSuccessor({schema_version: MONITOR_SUCCESSOR_REQUEST_SCHEMA,
-    todo_id: monitor.todo_id, result_hash: observation.result_hash, source_task_repository: monitor.task_repository ?? null,
-    intent: {...input.intent, material_change: observation.material_change}});
-  const intent = canonicalAuthorityObject(successorPlan.intent, "Monitor successor intent");
-  const route = canonicalAuthorityObject(successorPlan.agent_route, "Monitor successor route");
   const monitorPlan = planMonitorMetadata({schema_version: TODO_MONITOR_METADATA_REQUEST_SCHEMA,
     existing: monitor, role: "agent", task_class: "continuous_monitor", enforce_boundedness: false,
     observation: {...observation, monitor_effect_id: input.operation_id}});
   const transition = canonicalAuthorityObject(monitorPlan.transition, "Monitor transition");
+  const scopedEffectId = transition.material_change_scope == null ? null : input.operation_id;
+  const successorPlan = planMonitorSuccessor({schema_version: MONITOR_SUCCESSOR_REQUEST_SCHEMA,
+    todo_id: monitor.todo_id, result_hash: observation.result_hash, source_task_repository: monitor.task_repository ?? null,
+    scoped_effect_id: scopedEffectId,
+    intent: {...input.intent, material_change: observation.material_change}});
+  const intent = canonicalAuthorityObject(successorPlan.intent, "Monitor successor intent");
+  const route = canonicalAuthorityObject(successorPlan.agent_route, "Monitor successor route");
   if ((intent.next_agent_todo || intent.next_user_todo) && transition.material_change_applied !== true) {
     throw new EffectRuntimeRequestError("successor authoring requires a new material-change generation; poll without successor options for unchanged evidence");
   }
@@ -134,7 +136,7 @@ function planWriteback(input: MonitorBatchInput) {
       actor_agent_id: actor, registered_agents: input.registered_agents, dry_run: input.dry_run,
       now: new Date(observedAt), observed_at: observedAt, todo}, plannedTodos,
       input.read_model_schema ?? TODO_DOMAIN_READ_RECORD_SCHEMA,
-      role === "agent" && intent.next_target_key ? "role_target" : "role_text", "actor_owned");
+      role === "agent" && (intent.next_target_key || scopedEffectId) ? "role_target" : "role_text", "actor_owned");
     if (created.status !== "planned" && created.status !== "no_change") throw new EffectRuntimeRequestError(String(created.reason));
     const record = canonicalAuthorityObject(created.todo, "successor Todo");
     nextTodos.push({...record, todo: record.text, ok: true, dry_run: input.dry_run});

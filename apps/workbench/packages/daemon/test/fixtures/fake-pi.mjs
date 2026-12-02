@@ -261,6 +261,10 @@ rl.on('line', (line) => {
       }
       return reply({ sessionId, isStreaming: running, model: currentModel });
     case 'prompt': {
+      if (process.env.FAKE_PI_INBOUND_RECEIPTS && cmd.message.includes('<loochat-lark-signals>')) {
+        const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":'));
+        appendFileSync(process.env.FAKE_PI_INBOUND_RECEIPTS, JSON.stringify({ method: 'prompt', lines }) + '\n');
+      }
       if (process.env.FAKE_LARK_WORKER_WIRE) {
         const matter = cmd.message.match(/以下是你在跟的事项（([^）]+)）的订阅来源新消息/);
         const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":') || line.startsWith('{"delivered":'));

@@ -20,6 +20,7 @@ import type { HostRegistry } from './hosts.js';
 import { PREVIEW_PICKER } from './preview-picker.js';
 import { checkGrant, cookieValue, LEGACY_PREVIEW_COOKIE, makeGrant, PREVIEW_COOKIE, readPreviewFile } from './preview.js';
 import type { Scheduler } from './scheduler.js';
+import { needsRouterReview, type SignalRecord } from './store.js';
 import type { TerminalEvent, TerminalManager } from './terminals.js';
 import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
@@ -110,6 +111,9 @@ const MIME: Record<string, string> = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
 };
 
 /** Constant-time check of a bearer token. Hashing first makes the length comparison safe. */
@@ -421,15 +425,42 @@ export function createHttpServer(deps: HttpDeps): Server {
     // What has reached a matter: the archive the channel keeps of every signal and where it went.
     if (path === '/api/personal/signals' && method === 'GET') {
       const matterId = url.searchParams.get('matterId') ?? undefined;
+      const outcome = url.searchParams.get('outcome');
+      if (outcome !== null && outcome !== 'unconfirmed') throw new HttpError(400, 'unsupported signal outcome filter');
+      const review = outcome === 'unconfirmed';
+      if (url.searchParams.get('view') === 'count') {
+        if (!review || matterId) throw new HttpError(400, 'the review count is global');
+        return sendJson(res, 200, { count: manager.personal.store.unconfirmedSignalCount() });
+      }
+      const at = url.searchParams.get('afterAt'), key = url.searchParams.get('afterKey');
+      if ((at !== null || key !== null) && (!review || !at || at.length > 64 || !Number.isFinite(Date.parse(at)) || !key || key.length > 240)) {
+        throw new HttpError(400, 'invalid signal review cursor');
+      }
       const cursor = url.searchParams.get('cursor');
-      if (cursor !== null && !matterId) throw new HttpError(400, 'a signal cursor requires its matter');
+      if (cursor !== null && (!matterId || review)) throw new HttpError(400, 'a signal cursor requires its matter');
       const scope = manager.lark.materialScope();
-      const page = matterId ? manager.personal.store.matterSignalPage(matterId, scope, cursor)
-        : { signals: manager.personal.store.listSignals({ limit: 50, materialScope: scope }) };
+      let page: { signals: SignalRecord[]; nextCursor?: { at: string; key: string } | string | null };
+      if (review) {
+        const rows = manager.personal.store.listSignals({ matterId, unconfirmed: true,
+          after: at && key ? { at, key } : undefined, limit: 51, materialScope: scope });
+        const last = rows[49];
+        page = { signals: rows.slice(0, 50), nextCursor: rows.length > 50 ? { at: last.at, key: last.key } : null };
+      } else {
+        page = matterId ? manager.personal.store.matterSignalPage(matterId, scope, cursor)
+          : { signals: manager.personal.store.listSignals({ limit: 50, materialScope: scope }) };
+      }
       return sendJson(res, 200, { ...page, signals: page.signals.map(({ payload, disposition, ...rest }) => {
         const signal = payload as { summary?: unknown; source?: unknown; meeting?: unknown };
-        return { ...rest, summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
+        return { ...rest, ...(needsRouterReview(disposition) ? {
+          review: { owner: 'me', route: 'personal-router', since: rest.at, ageMs: Math.max(0, Date.now() - Date.parse(rest.at)) },
+        } : {}), summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
       }) });
+    }
+    if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'reconcile' && parts.length === 5 && method === 'POST') {
+      let key: string;
+      try { key = decodeURIComponent(parts[3]); } catch { throw new HttpError(400, 'invalid signal key'); }
+      const record = manager.lark.reconcileSignal(key);
+      return sendJson(res, 200, { key: record.key, disposition: record.disposition, routerNeedsReview: needsRouterReview(record.disposition) });
     }
     if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'material' && parts.length === 5 && method === 'GET') {
       let key: string;
@@ -1577,7 +1608,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'POST' && sub === 'fork') {
         // An empty body copies the whole thread; `turnId` names the turn the copy ends with;
         // `lightweight: true` opens a fresh session on any agent/model with a 0-token progress anchor.
-        const body = await readJson(req);
+        const body = await readJson(req, MAX_TURN_BODY);
         return sendJson(
           res,
           201,
@@ -1585,6 +1616,8 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(typeof body?.turnId === 'string' ? { turnId: body.turnId } : {}),
             ...(typeof body?.agent === 'string' && body.agent.trim() ? { agent: body.agent.trim() } : {}),
             ...(typeof body?.model === 'string' && body.model ? { model: body.model } : body?.model === null ? { model: null } : {}),
+            ...(typeof body?.effort === 'string' && body.effort ? { effort: body.effort } : body?.effort === null ? { effort: null } : {}),
+            ...(typeof body?.speed === 'string' && body.speed ? { speed: body.speed } : body?.speed === null ? { speed: null } : {}),
             worktree: body?.worktree === true,
             ...(body?.grouped === true ? { grouped: true } : {}),
             ...(body?.lightweight === true ? { lightweight: true } : {}),
@@ -1592,6 +1625,8 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(body?.forkKind === 'fork' || body?.forkKind === 'handoff' || body?.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
             ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
             ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
+            ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
+            ...(Array.isArray(body?.references) && body.references.length ? { references: body.references } : {}),
           }),
         );
       }

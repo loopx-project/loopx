@@ -60,14 +60,18 @@ const FILTER_REASONS = ['deleted', 'outside-watch-scope', 'not-a-request'] as co
 
 /** Where a kept signal went, in words. */
 export function signalDestination(disposition: MatterSignal['disposition'], matterId?: string): string {
-  const { reason, workerStates } = disposition;
+  const { reason, pending, workerStates } = disposition;
   let outcome = disposition.outcome;
   if (matterId && workerStates?.length) {
     const worker = workerStates.find(w => w.matterId === matterId);
-    outcome = worker?.state ?? (disposition.deliveries?.some(d => d.matterId === matterId) ? 'delivered' : 'router');
+    if (worker) return t(`desk.signal.worker.${worker.state}`);
+    outcome = disposition.deliveries?.some(d => d.matterId === matterId) ? 'delivered' : 'router';
   }
-  if (outcome === 'unconfirmed' || outcome === 'queued' || outcome === 'withdrawn') return t(`desk.signal.${outcome}`);
+  if (outcome === 'queued') return t('desk.signal.worker.queued');
   if (outcome === 'delivered') return t('desk.signal.delivered');
+  if (outcome === 'unconfirmed') return t('desk.signal.unconfirmed');
+  if (outcome === 'withdrawn') return t('desk.signal.withdrawn');
+  if (outcome === 'router' && pending) return t('desk.signal.queued');
   if (outcome === 'router') return t('desk.signal.router');
   const known = FILTER_REASONS.find((item) => item === reason);
   return known ? t('desk.signal.filteredBecause', t(`desk.signal.reason.${known}`)) : reason ? t('desk.signal.filteredBecause', reason) : t('desk.signal.filtered');

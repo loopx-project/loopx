@@ -29,8 +29,27 @@ function fixture(t: TestContext) {
     store = new Store(directory);
   };
   reopen();
-  return { get store() { assert.ok(store); return store; }, database, reopen };
+  return { get store() { assert.ok(store); return store; }, directory, database, reopen };
 }
+
+test('Router receipt transitions preserve pending Workers and independent review counts', t => {
+  const { store, directory } = fixture(t);
+  const keys = ['cancelled-queue', 'withdrawn-proposal', 'interrupted-turn'];
+  const disposition: SignalDisposition = { outcome: 'unconfirmed', pending: true, matterIds: ['held', 'waiting'],
+    workerStates: [{ matterId: 'held', state: 'unconfirmed' }, { matterId: 'waiting', state: 'queued' }] };
+  for (const key of keys) store.insertSignal(key, {}, disposition, at, 'router-scope');
+  store.routerSignals.record(keys, 'router', 'queue-id', 'queued', directory);
+  store.routerSignals.withdraw([keys[0]], 'router', directory, 'queue-id');
+  store.routerSignals.record(keys.slice(1), 'router', 'turn-id', 'started', directory);
+  assert.equal(store.listSignals({ pending: true }).length, 3);
+  store.routerSignals.saveProposal(keys[1], 'proposal', 'original');
+  store.routerSignals.withdrewProposal('proposal');
+  store.routerSignals.markInterrupted('router', 'turn-id');
+  assert.equal(store.listSignals({ pending: true }).length, 3);
+  assert.deepEqual([...store.unconfirmedWorkerCounts()], [['held', 3]]);
+  assert.deepEqual(store.listSignals({ unconfirmed: true }).map(signal => signal.key), [keys[2]]);
+  assert.equal(store.unconfirmedSignalCount(), 1);
+});
 
 test('signals deduplicate, persist updated destinations, query matters and prune after ninety days', () => {
   const directory = mkdtempSync(join(tmpdir(), 'loochat-signals-'));
@@ -183,13 +202,14 @@ test('legacy signals reopen without material schema and gain the meeting index a
   f.store.insertSignal('legacy-meeting', { summary: 'Existing meeting', meeting: { event: 'ended', meetingId: 'meeting-a' } }, { outcome: 'router', pending: true }, at);
   f.store.insertSignal('legacy-message', { summary: 'Existing message', source: { type: 'lark-message', ref: 'message-a' } }, { outcome: 'filtered', reason: 'outside-watch-scope' }, at);
   const signals = f.store.listSignals();
-  f.reopen(db => db.exec('DROP TABLE signal_materials; DROP INDEX signals_meeting;'));
+  f.reopen(db => db.exec('DROP TABLE signal_materials; DROP INDEX signals_meeting; ALTER TABLE signals DROP COLUMN router_intake;'));
   assert.deepEqual(f.store.listSignals({ materialScope: 'scope' }), signals);
   assert.deepEqual(f.store.meetingSignals('meeting-a'), [f.store.getSignal('legacy-meeting')]);
   assert.equal(f.store.getSignalMaterial('legacy-meeting', 'scope', 'reference'), null);
   f.database(db => {
-    assert.deepEqual((db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>).map(column => column.name), ['key', 'at', 'payload', 'disposition', 'updated_at']);
+    assert.deepEqual((db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>).map(column => column.name), ['key', 'at', 'payload', 'disposition', 'updated_at', 'router_intake']);
     assert.equal((db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'signals_meeting'").get() as { name: string }).name, 'signals_meeting');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM signals WHERE router_intake IS NULL').get()?.n, 2);
     const foreignKeys = db.prepare('PRAGMA foreign_key_list(signal_materials)').all() as Array<{ table: string; from: string; to: string; on_delete: string }>;
     assert.deepEqual(foreignKeys.map(row => ({ table: row.table, from: row.from, to: row.to, on_delete: row.on_delete })), [
       { table: 'signals', from: 'signal_key', to: 'key', on_delete: 'CASCADE' },

@@ -1,3 +1,4 @@
+import { acceptRouterBatch } from './fixtures/router-signal-receiver.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -29,7 +30,7 @@ function setup(initial: object = {}, missing = false) {
     return todo;
   };
   const sent: string[] = []; let clock = new Date('2026-11-01T02:00:00Z'); let failSend = false;
-  const personal = { directory: () => directory, manager: { startTurn: async (id: string, input: any) => { if (failures.has(id)) throw failures.get(id); deliveries.push({ id, input }); return { turnId: 'accepted' }; } }, router: { status: () => ({ threadId: 'router' }), receiveSignals: async (text: string) => { if (failSend) throw new Error('failed'); sent.push(text); return { threadId: 'router' }; } } } as unknown as Pick<PersonalService, 'directory' | 'router' | 'manager'>;
+  const personal = { directory: () => directory, manager: { broadcastTodo() {}, startTurn: async (id: string, input: any) => { if (failures.has(id)) throw failures.get(id); deliveries.push({ id, input }); return { turnId: 'accepted' }; } }, router: { status: () => ({ threadId: 'router' }), receiveSignals: async (text: string, keys: string[]) => { if (failSend) throw new Error('failed'); acceptRouterBatch(store, directory, keys); sent.push(text); return { threadId: 'router' }; } } } as unknown as Pick<PersonalService, 'directory' | 'router' | 'manager'>;
   const opts = { executable: missing ? join(directory, 'absent-cli') : resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, FAKE_LARK_DATA: data, FAKE_LARK_LOG: log }, now: () => clock };
   const channel = new LarkChannel(store, personal, opts);
   return { channel, sent, deliveries, failures, worker, subscribe, store, personal, opts, directory, config: (v: object) => writeFileSync(data, JSON.stringify(v)), calls: () => readFileSync(log, 'utf8').trim().split('\n').map(v => JSON.parse(v) as string[]), cursor: () => JSON.parse(readFileSync(join(directory, '.loochat/lark-cursors.json'), 'utf8')), time: (v: string) => { clock = new Date(v); }, fail: (v: boolean) => { failSend = v; }, async close() { await channel.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); } };
@@ -287,19 +288,28 @@ test('topic catch-up pages all replies from untracked senders and isolates broke
   } finally { await h.close(); }
 });
 
-test('a legacy cursor without a Worker receipt authorizes no new delivery', async () => {
+test('a legacy cursor recovers only proven Router delivery and never wakes a newly subscribed Worker', async () => {
   const h = setup(discussion('legacy', '请看这条消息'));
   try {
     h.channel.save(settings);
     await h.channel.run();
     const key = 'lark-message:legacy';
-    assert.ok(h.cursor().seen.includes(key));
+    const missing = 'lark-message:no-receipt';
+    const cursor = h.cursor();
+    assert.ok(cursor.seen.includes(key));
+    cursor.seen.push(missing);
+    writeFileSync(join(h.directory, '.loochat/lark-cursors.json'), JSON.stringify(cursor));
+    h.config({ tasks: [], messages: [...discussion('legacy', '请看这条消息').messages, ...discussion('no-receipt').messages] });
     h.store.db.prepare('DELETE FROM signals WHERE key = ?').run(key);
     h.subscribe('later', topic, [h.worker('new-worker')]);
     const originalNotices = h.sent.length;
-    await h.channel.run();
-    assert.deepEqual(h.store.getSignal(key)?.disposition, { outcome: 'router', reason: 'legacy-seen' });
-    assert.equal(await h.channel.receive([h.store.getSignal(key)!.payload as LarkSignal]), 0);
+    assert.equal((await h.channel.run()).lastError, null);
+    for (const source of [key, missing]) {
+      const archived = h.store.getSignal(source)!;
+      assert.equal(await h.channel.receive([archived.payload as LarkSignal]), 0);
+    }
+    assert.equal(h.store.getSignal(key)?.disposition.outcome, 'router');
+    assert.equal(h.store.getSignal(missing)?.disposition.outcome, 'unconfirmed');
     assert.equal(h.deliveries.length, 0);
     assert.equal(h.sent.length, originalNotices);
   } finally { await h.close(); }

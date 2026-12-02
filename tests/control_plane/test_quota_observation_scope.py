@@ -89,6 +89,18 @@ def test_unmigrated_selected_goal_retains_authority_recovery(goals, mode):
     assert not list((runtime / "goals" / "selected" / "runs").glob("*.json*"))
 
 
+@pytest.mark.parametrize("agent_args", [(), ("--agent-id", "agent-unknown")])
+def test_should_run_reports_an_unknown_goal_instead_of_a_collection_failure(goals, agent_args):
+    registry, runtime, _project = goals
+    # Optional turn-start hooks (Lark inbox, Explore context) must not turn an
+    # unregistered Goal into quota_unexpected_collection_error.
+    code, payload = run_json_cli_result("quota", "should-run", "--goal-id", "missing", *agent_args,
+                                        registry_path=registry, runtime_root=runtime)
+    assert code == 1
+    assert payload["status"] == "goal_not_found"
+    assert payload.get("error_code") != "quota_unexpected_collection_error"
+
+
 def test_unknown_goal_does_not_become_a_successful_empty_or_global_plan(goals):
     registry, runtime, project = goals
     code, payload = run_json_cli_result("quota", "status", "--goal-id", "missing",

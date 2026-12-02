@@ -159,7 +159,7 @@ def _todo_facts(value: Any, *, include_resume: bool, frontier: bool = False) -> 
                     or condition.get("target_todo_id") or condition.get("target"))
                 payload["successor_todo_ids"] = normalize_todo_id_list(payload.get("successor_todo_ids"))
                 entry["payload"] = {key: payload[key] for key in (
-                    "index", "text", "task_class", "todo_id", "claimed_by",
+                    "index", "text", "task_class", "todo_id", "claimed_by", "archive_state",
                     "resume_when", "resume_ready", "resume_condition",
                     "blocking_monitor_todo_id", "successor_todo_ids",
                 ) if key in payload}

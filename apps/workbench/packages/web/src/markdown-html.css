@@ -88,3 +88,26 @@
 .markdown dd {
   margin: 0.15em 0 0.35em 1.2em;
 }
+
+/* KaTeX math formulas: balanced inline scale and horizontally scrollable display blocks. */
+.markdown .katex {
+  font-size: 1.05em;
+}
+
+.markdown .katex-display {
+  margin: 0.75em 0;
+  padding: 0.15em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+}
+
+.markdown .katex-display > .katex {
+  font-size: 1.1em;
+}
+
+.markdown .katex-error {
+  color: var(--danger);
+  font-family: var(--mono);
+  font-size: 0.9em;
+}

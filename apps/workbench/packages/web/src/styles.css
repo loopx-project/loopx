@@ -15421,6 +15421,14 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .access-links .ghost { min-height: 28px; padding: 0 10px; font-size: 12px; }
 .access-links .ghost.danger { color: var(--danger); }
 
+.steward-signal-entry { align-self: center; flex: none; margin: 6px 12px; }
+.steward-signal-dialog .dialog-title-row, .steward-signal-list li > div { display: flex; align-items: center; gap: 12px; }
+.steward-signal-dialog .dialog-title-row { justify-content: space-between; }
+.steward-signal-list { list-style: none; padding: 0; margin: 0; max-height: 52vh; overflow: auto; }
+.steward-signal-list li { display: grid; gap: 6px; padding: 12px 0; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); }
+.steward-signal-list small { color: var(--muted); }
+.steward-signal-list a { color: var(--text); }
+
 /* The steward page is the chat: it owns the viewport height the scroller gives it. */
 .steward-page.is-chat {
   position: relative;

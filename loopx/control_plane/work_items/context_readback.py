@@ -178,17 +178,57 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
                 goal_id=goal_id, agent_id=agent_id)
         except (OSError, ValueError, RuntimeError):
             users = {"error_code": "context_source_unavailable"}
-    projected = effect_runtime_result("work_item.context.project", {
+    project_request = {
         "required_reads": reads, "source_results": results,
         "selected_todo": plan.get("selected_todo"), "user_todos": users,
         "hook_dispatch": hook_dispatch,
         "source_context": {"runtime_root": str(runtime_root.expanduser().resolve(strict=False)), "goal_id": goal_id},
         **({"require_full_goal_source": True} if inline_goal_source else {}),
-    }, large_local_snapshot=True, timeout=(
+    }
+    project_timeout = (
         LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS
         if any(read.get("source") == "selected_todo" for read in reads)
         else DEFAULT_REQUEST_TIMEOUT_SECONDS
-    ))
+    )
+    projected = effect_runtime_result(
+        "work_item.context.project", project_request, large_local_snapshot=True, timeout=project_timeout,
+    )
+    if (
+        not projected["work_context"]["complete"]
+        and registry_path is not None
+        and isinstance(plan.get("selected_todo"), dict)
+        and any(
+            isinstance(failure, dict) and failure.get("source") == "selected_todo"
+            for failure in (projected["work_context"].get("failures") or [])
+        )
+    ):
+        from ..turn_driver.replan_successor_publication import (
+            projected_settled_unpublished_selected_todo_context_result,
+        )
+
+        projected_selected = projected_settled_unpublished_selected_todo_context_result(
+            registry_path=registry_path,
+            runtime_root=runtime_root.expanduser().resolve(strict=False),
+            goal_id=goal_id,
+            todo_id=str(plan["selected_todo"].get("todo_id") or ""),
+        )
+        if projected_selected is not None:
+            reprojected_results = [
+                *results,
+                *[
+                    {"command": read["command"], "content": projected_selected}
+                    for read in reads
+                    if read.get("source") == "selected_todo"
+                ],
+            ]
+            reprojected_request = {k: v for k, v in project_request.items() if k != "source_context"}
+            reprojected_request["source_results"] = reprojected_results
+            projected = effect_runtime_result(
+                "work_item.context.project",
+                reprojected_request,
+                large_local_snapshot=True,
+                timeout=project_timeout,
+            )
     # An older runtime must not silently ignore the requested delivery profile.
     profile = projected.pop("source_delivery_profile", None)
     if inline_goal_source and profile != "complete_goal_v1":
