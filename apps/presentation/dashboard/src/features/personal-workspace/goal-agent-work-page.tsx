@@ -1,7 +1,7 @@
 import {CircleHelp} from "lucide-react";
 import {ContextHelp} from "./context-help";
 import {useEffect, useRef, useState, type ReactNode} from "react";
-import {AttachedConversation, request, retryableRead, readFailureMessage, type Binding} from "./attached-agent-conversations";
+import {AttachedConversation, request, retryableRead, readFailureMessage, type AttachedFeedback, type Binding} from "./attached-agent-conversations";
 import {fetchManagedAgentSessions, type ChatSessionSummary} from "../../data/chat";
 import {useWorkspaceI18n} from "./i18n";
 import type {WorkspaceGoal} from "./personal-workspace-model";
@@ -9,9 +9,10 @@ import {deriveGoalWorkerRoster} from "./collaboration-status";
 import {WorkerNowLine, WorkerProgressBadge, WorkerScopeTag, WorkerStateBadge} from "./worker-roster";
 
 /** Navigation uses the Goal directory; only the native provider can authorize a conversation. */
-export function GoalAgentWorkPage({goal, agentId, readOnly, sessionId, onSession, onRetryManagedSession, children, onSelect, onClose}: {
+export function GoalAgentWorkPage({goal, agentId, readOnly, sessionId, requireSessionChoice, attachedFeedback, onSession, onRetryManagedSession, children, onSelect, onClose}: {
   goal: WorkspaceGoal; agentId: string; readOnly: boolean;
   sessionId?: string; onSession: (sessionId: string, replace?: boolean) => void; children?: ReactNode;
+  requireSessionChoice?: boolean; attachedFeedback?: AttachedFeedback;
   onRetryManagedSession?: () => void;
   onSelect: (agentId: string) => void; onClose: () => void;
 }) {
@@ -54,14 +55,15 @@ export function GoalAgentWorkPage({goal, agentId, readOnly, sessionId, onSession
     </div> : readOnly ? <ContextHelp label={zh ? "来源仅有状态快照" : "Source contains a status snapshot only"} icon={CircleHelp}><p className="agent-work-unavailable" role="status">{zh ? "此来源仅提供状态快照，无法在这里读取或回复原会话。" : "This source provides a status snapshot; original conversations cannot be read or replied to here."}</p></ContextHelp>
       : !registered ? <p className="agent-work-unavailable" role="status">{zh ? "此 Agent 不在当前 Goal 的已注册列表中，请选择列表中的 Agent。" : "This Agent is not registered in the current Goal. Choose an Agent from its directory."}</p>
       : <AgentSessions key={`${goal.goalId}:${agentId}`} goalId={goal.goalId} agentId={agentId} agentLabel={lane?.label} hosts={hosts} attached={hosts.includes("codex-app")}
-        zh={zh} sessionId={sessionId} onSession={onSession} onRetryManagedSession={onRetryManagedSession}>{children}</AgentSessions>}
+        zh={zh} sessionId={sessionId} requireSessionChoice={requireSessionChoice} attachedFeedback={attachedFeedback} onSession={onSession} onRetryManagedSession={onRetryManagedSession}>{children}</AgentSessions>}
   </section>;
 }
 
 /** Both providers stay under the registered Agent; the reader retains its original owner. */
-function AgentSessions({goalId, agentId, agentLabel, hosts, attached, zh, sessionId, onSession, onRetryManagedSession, children}: {
+function AgentSessions({goalId, agentId, agentLabel, hosts, attached, zh, sessionId, requireSessionChoice, attachedFeedback, onSession, onRetryManagedSession, children}: {
   goalId: string; agentId: string; agentLabel?: string; hosts: string[]; attached: boolean; zh: boolean; sessionId?: string;
   onSession: (sessionId: string, replace?: boolean) => void; children?: ReactNode;
+  requireSessionChoice?: boolean; attachedFeedback?: AttachedFeedback;
   onRetryManagedSession?: () => void;
 }) {
   const selectionKey = `loopx-attached-selection:${goalId}:${agentId}`;
@@ -75,8 +77,10 @@ function AgentSessions({goalId, agentId, agentLabel, hosts, attached, zh, sessio
     setRevision(value => value + 1);
     if (sessionId?.startsWith("managed:")) onRetryManagedSession?.();
   };
+  const explicitChoice = useRef(requireSessionChoice);
+  explicitChoice.current = requireSessionChoice;
   const previousRoute = useRef(sessionId);
-  const selectedValue = sessionId !== undefined ? sessionId : previousRoute.current !== sessionId ? "" : selected;
+  const selectedValue = requireSessionChoice ? "" : sessionId !== undefined ? sessionId : previousRoute.current !== sessionId ? "" : selected;
   useEffect(() => {
     if (previousRoute.current !== sessionId) {previousRoute.current = sessionId; setSelected(sessionId ?? "");}
   }, [sessionId]);
@@ -95,6 +99,7 @@ function AgentSessions({goalId, agentId, agentLabel, hosts, attached, zh, sessio
       const bindings = host.status === "fulfilled" && Array.isArray(host.value.agents) ? host.value.agents.filter(row => row.agent_id === agentId) : [];
       const managed = native.status === "fulfilled" ? native.value.sessions : [];
       setDirectory({bindings, managed, errors});
+      if (explicitChoice.current) return;
       // A revoked saved choice never silently substitutes another Session.
       if (!selected && bindings.length + managed.length === 1) {
         const value = bindings[0]?.binding_ref ?? `managed:${managed[0].session_id}`;
@@ -110,7 +115,7 @@ function AgentSessions({goalId, agentId, agentLabel, hosts, attached, zh, sessio
   const count = (directory?.bindings.length ?? 0) + (directory?.managed.length ?? 0);
   const selectedUnavailable = Boolean(directory && selectedValue && !binding && !managed);
   return <>
-    {directory && count > 0 && (count > 1 || selectedValue && !binding && !managed) ? <label className="attached-session-selection">
+    {directory && count > 0 && (requireSessionChoice || count > 1 || selectedValue && !binding && !managed) ? <label className="attached-session-selection">
       <span>{zh ? "工作会话" : "Conversation"}</span>
       <select aria-label={zh ? "工作会话" : "Conversation"} value={binding || managed ? selectedValue : ""} onChange={event => {
         const value = event.target.value; setSelected(value); onSession(value);
@@ -136,6 +141,6 @@ function AgentSessions({goalId, agentId, agentLabel, hosts, attached, zh, sessio
     </ContextHelp> : null}
     {managed ? <><div className="agent-work-session-source"><span>LoopX · {managed.agent_id}</span>
       <ContextHelp label={zh ? "原会话身份" : "Original Session identity"}><p>{managed.session_id}</p><p>{managed.agent_model_id ?? (zh ? "模型未读取" : "Model not observed")} · {managed.agent_reasoning_effort ?? "—"}</p></ContextHelp>
-    </div>{children}</> : binding ? <AttachedConversation key={binding.binding_ref} goalId={goalId} binding={binding} agentLabel={agentLabel} hostSurfaces={hosts} zh={zh} reconnect={reconnect}/> : null}
+    </div>{children}</> : binding ? <AttachedConversation key={binding.binding_ref} goalId={goalId} binding={binding} feedback={attachedFeedback} agentLabel={agentLabel} hostSurfaces={hosts} zh={zh} reconnect={reconnect}/> : null}
   </>;
 }

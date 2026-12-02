@@ -1149,17 +1149,23 @@ export function PersonalWorkspacePage({
   }
   // A draft for another Goal waits until that Goal's composer is the visible one.
   const [composerPrefill, setComposerPrefill] = useState<{ goalId: string; text: string; workAgentId?: string; workSessionId?: string; statusUrl?: string } | null>(null);
+  const reportFeedback = agentWorkActive && composerPrefill?.workAgentId && composerPrefill.workAgentId === selectedWorkAgentId
+    && composerPrefill.goalId === selectedGoalId && composerPrefill.statusUrl === (statusSourceControl?.activeSource.statusUrl ?? "/status.json")
+    ? composerPrefill : null;
+  const previousReportFeedback = useRef(reportFeedback);
   useEffect(() => {
+    const leftFeedbackDirectory = previousReportFeedback.current && previousReportFeedback.current === composerPrefill && !reportFeedback;
+    previousReportFeedback.current = reportFeedback;
+    if (leftFeedbackDirectory) {setComposerPrefill(null); return;}
     if (!composerPrefill || composerPrefill.goalId !== selectedGoalId) return;
     if (composerPrefill.statusUrl && composerPrefill.statusUrl !== (statusSourceControl?.activeSource.statusUrl ?? "/status.json")) {
       setComposerPrefill(null); return;
     }
-    if (composerPrefill.workAgentId && (selectedWorkAgentId !== composerPrefill.workAgentId || !selectedWorkSessionId)) return;
-    if (composerPrefill.workSessionId && (selectedWorkSessionId !== composerPrefill.workSessionId
-        || !workspaceConversations?.managed || `managed:${workspaceConversations.managed.target.sessionId}` !== composerPrefill.workSessionId)) return;
+    if (composerPrefill.workAgentId && (!reportFeedback?.workSessionId || selectedWorkSessionId !== reportFeedback.workSessionId
+        || !workspaceConversations?.managed || `managed:${workspaceConversations.managed.target.sessionId}` !== reportFeedback.workSessionId)) return;
     setComposerPrefill(null);
     suggestReply(composerPrefill.text);
-  }, [composerPrefill, selectedGoalId, selectedWorkAgentId, selectedWorkSessionId, conversationKey, statusSourceControl?.activeSource.statusUrl]);
+  }, [composerPrefill, reportFeedback, selectedGoalId, selectedWorkSessionId, workspaceConversations?.managed?.target.sessionId, conversationKey, statusSourceControl?.activeSource.statusUrl]);
   function draftAttentionMessage(attention: WorkspaceAttention, intent: "reply" | "explain") {
     // A display summary is not a usable reply context: it may cut through a URL.
     const task = attention.details?.requestText ?? attention.text;
@@ -3139,7 +3145,15 @@ export function PersonalWorkspacePage({
                   research: researchPanel,
                   files: goalResults(selectedGoalTab === "files" && !settingsOpen),
                   chat: agentWorkActive ? <GoalAgentWorkPage key={`${selectionScope}:${selectedWorkAgentId}`} goal={selectedGoal} agentId={selectedWorkAgentId!} readOnly={readOnly}
-                    sessionId={selectedWorkSessionId} onSession={(id, replace) => callbacks.onSelectWorkSession?.(id, replace)}
+                    sessionId={selectedWorkSessionId} requireSessionChoice={Boolean(reportFeedback && !reportFeedback.workSessionId)}
+                    attachedFeedback={reportFeedback && selectedWorkSessionId && selectedWorkSessionId === reportFeedback.workSessionId
+                      ? {sessionId: selectedWorkSessionId, text: reportFeedback.text, onApplied: () => setComposerPrefill(null)} : undefined}
+                    onSession={(id, replace) => {
+                      if (reportFeedback && !replace && id !== reportFeedback.workSessionId) {
+                        setComposerPrefill(reportFeedback.workSessionId ? null : {...reportFeedback, workSessionId: id});
+                      }
+                      callbacks.onSelectWorkSession?.(id, replace);
+                    }}
                     onRetryManagedSession={workspaceConversations?.managed?.retry}
                     onSelect={id => callbacks.onSelectWorkAgent?.(id)} onClose={() => callbacks.onSelectWorkAgent?.(null)}>
                     {workspaceConversations?.managed?.error ? <p role="alert">{workspaceConversations.managed.error} <button type="button" onClick={workspaceConversations.managed.retry}>{t("history.retry")}</button></p> : null}
