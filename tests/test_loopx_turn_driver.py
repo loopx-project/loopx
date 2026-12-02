@@ -1915,6 +1915,10 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch)
             assert cli_main([*argv, *context_flags]) == 0
         plan = json.loads(output.getvalue())
         assert plan["effects"]["host_invoked"] is False
+        assert plan["host"]["kind"] == "dsh"
+        assert set(plan["host"]["supported_capabilities"]) == {
+            "local_file_pointer_read", "session_identity_binding",
+        }
         return plan["session"]["action"]
 
     assert session_action() == "start_new"
@@ -1957,14 +1961,30 @@ def test_receipt_only_original_turn_keeps_its_quota_recovery_route(tmp_path, pro
     journal_dir = runtime / "goals" / "loopx-turn-fixture" / "turns"
     assert not list(journal_dir.glob("*.json"))
 
+    host_started = tmp_path / "unexpected-host-start"
+    codex = tmp_path / "codex"
+    codex.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\n"
+        f"Path({str(host_started)!r}).touch()\nraise SystemExit(2)\n"
+    )
+    codex.chmod(0o700)
     execute = ("turn", "run-once", "--host", "codex-cli", *scope,
-               "--project", str(project), "--no-global-sync", "--execute")
+               "--project", str(project), "--codex-bin", str(codex), "--no-global-sync", "--execute")
     code, blocked = run_json_cli_result(*execute, "--turn-instance-id", prior, **location)
     assert code == 1
+    assert not host_started.exists()
     assert blocked["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == prior
     assert blocked["effects"] == dict.fromkeys(("host_invoked", "state_written", "scheduler_acknowledged", "quota_spent"), False)
     assert "resume_turn_instance_id" not in blocked and "resume_turn_key" not in blocked
     assert "--resume-turn-instance-id" not in render_loopx_turn_execution_markdown(blocked)
+
+    code, planned = run_json_cli_result(
+        "turn", "plan", "--host", "generic-cli", "--execution-mode", "isolated-headless",
+        *scope, "--turn-instance-id", prior, **location,
+    )
+    assert code == 0
+    assert planned["route"]["effective_action"] == "unsettled_host_turn_recovery"
+    assert planned["route"]["would_invoke_host"] is False
 
     command = next(action for action in blocked["next_cli_actions"] if f"--turn-instance-id {prior}" in action)
     argv = shlex.split(command)
@@ -2503,6 +2523,54 @@ def test_turn_cli_consumes_live_state_without_writes(
     assert before == after
 
 
+@pytest.mark.parametrize(
+    ("configured_host", "selected_host", "execution_mode"),
+    [
+        ("dsh", "claude-code", "interactive-visible"),
+        ("dsh", "codex-cli", "interactive-visible"),
+        ("codex-cli", "dsh", "isolated-headless"),
+        ("codex-cli", "generic-cli", "isolated-headless"),
+    ],
+)
+def test_turn_plan_defaults_follow_selected_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    configured_host: str, selected_host: str, execution_mode: str,
+) -> None:
+    monkeypatch.setenv("LOOPX_TURN_HOST", configured_host)
+    _, runtime, registry = _write_live_fixture(tmp_path)
+    code = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", selected_host, "--include-transaction-detail",
+    ])
+    plan = json.loads(capsys.readouterr().out)
+    assert code == 0, plan
+    assert plan["host"]["kind"] == selected_host
+    assert plan["host"]["execution_mode"] == execution_mode
+    assert not any(plan["effects"].values())
+
+
+@pytest.mark.parametrize("command", ["plan", "run-once"])
+def test_turn_cli_guides_unsupported_headless_claude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    monkeypatch.setenv("LOOPX_TURN_HOST", "claude-code")
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    tail = (["--host", "claude-code", "--include-transaction-detail"] if command == "plan"
+            else ["--project", str(project)])
+    code = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", command, "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--execution-mode", "isolated-headless", *tail,
+    ])
+    refused = json.loads(capsys.readouterr().out)
+    assert code == 1 and refused["ok"] is False
+    assert "--host generic-cli" in refused["error"]
+    assert "--host-adapter-command-json" in refused["error"]
+    assert not any(refused["effects"].values())
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("transaction_detail", [False, True])
 def test_turn_cli_inspection_cannot_become_execution(
@@ -2549,6 +2617,8 @@ def test_turn_cli_inspection_cannot_become_execution(
         body, _, _ = read_pinned_cli_body(inspection["detail_ref"]["command"])
         recovered = json.loads(body)
         assert "future_fixture_observation" not in inspection["work_contract"]
+    if not transaction_detail:
+        assert "supported_capabilities" not in inspection["host"]
     assert json.dumps(recovered, sort_keys=True) == json.dumps(
         original_plans[0]["work_contract"], sort_keys=True)
     assert recovered["future_fixture_observation"]["numbers"][-1] == 2**60 + 1

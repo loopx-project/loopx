@@ -15,7 +15,7 @@
 
 [English](STATUS.md) 与本文互为语义镜像。
 
-## 已接受 (55)
+## 已接受 (56)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
@@ -46,6 +46,7 @@
 | [DSH / Pi：L1 观察与 Managed Runtime 选型](harness-selection-dsh-pi-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：长程 Agent 分层步幅控制 v0](hierarchical-agent-stride-control-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC: 参考 billion-context 的可回读历史工作集与上下文策略插件化（v0）](history-working-set-context-policy-v0.zh-CN.md) | 已接受 | 无 | — |
+| [RFC：人工注意力反馈的离线评测 v0](human-attention-feedback-evaluation-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Human Attention Wishlist v0](human-attention-wishlist-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：用户确认的垂域操作（v0）](human-confirmed-domain-operations-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：智能化审阅与动态展示面 v0](intelligent-review-presentation-surfaces-v0.zh-CN.md) | 已接受 | 无 | — |
@@ -71,6 +72,7 @@
 | [RFC：共享 Goal 对齐与受治理 Amendment 协议（v0）](shared-goal-alignment-and-governed-amendment-v0.zh-CN.md) | 已接受 | 无 | [2 条](ledger/shared-goal-alignment-and-governed-amendment-v0/) |
 | [RFC：LoopX 共享控制面权威与可插拔状态 Provider（v0）](shared-goal-authority-state-provider-v0.zh-CN.md) | 已接受 | 无 | [24 条](ledger/shared-goal-authority-state-provider-v0/) |
 | [RFC: Single-Owner Local Daemon (v0)](single-owner-local-daemon-v0.md) | 已接受 | none | — |
+| [RFC：管家统一入口——让既有管家同时管住所有会话与 LoopX Goal（v0）](steward-unified-entry-v0.zh-CN.md) | 已接受 | none | — |
 | [RFC：Target、Yardstick 与 Stride 联合决策（v0）](target-yardstick-stride-decisions-v0.zh-CN.md) | 已接受 | none | — |
 | [RFC：LoopX 控制面 TypeScript 渐进迁移方向 v0](typescript-control-plane-migration-v0.zh-CN.md) | 已接受 | 无 | [27 条](ledger/typescript-control-plane-migration-v0/) |
 | [RFC：面向独立验证的 Hook 协同契约（v0）](verifier-hook-co-design-v0.zh-CN.md) | 已接受 | 无 | — |

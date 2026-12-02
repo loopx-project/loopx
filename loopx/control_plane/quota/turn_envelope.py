@@ -344,6 +344,7 @@ def compose_turn_decision(
     ) = None,
     composed_settlement: bool = False,
     include_vision_detail: bool = False,
+    explicit_vision_detail: bool = False,
     include_goal_acceptance_detail: bool = False,
     cli_argv: tuple[str, ...] | list[str] | None = None,
     capture_reference_file: str | None = None,
@@ -358,6 +359,7 @@ def compose_turn_decision(
         scheduler_execution_args=args, source_edits=True,
         **({"composed_settlement": composed_settlement} if composed_settlement is not False else {}),
         **({"include_vision_detail": True} if include_vision_detail else {}),
+        **({"explicit_vision_detail": True} if explicit_vision_detail else {}),
         **({"include_goal_acceptance_detail": True} if include_goal_acceptance_detail else {}),
         **({"cli_argv": list(cli_argv)} if cli_argv is not None else {}),
         **({"capture_reference_file": capture_reference_file} if capture_reference_file is not None else {}),
@@ -508,11 +510,13 @@ def prepare_context_delivery(
 
 def prepare_progressive_context(context: Mapping[str, Any], *, source_reference: Mapping[str, Any],
                                 surface: str = "quota_packet",
+                                include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
                                 include_agent_todos_detail: bool = False) -> dict[str, Any]:
     """Stateless IO adapter to the same typed presentation owner; no Delta identity."""
     source: dict[str, Any] = dict(
         context=dict(context), native_projection=dict(source_reference), surface=surface,
+        **({"include_vision_detail": True} if include_vision_detail else {}),
         **({"include_goal_acceptance_detail": True} if include_goal_acceptance_detail else {}),
         **({"include_agent_todos_detail": True} if include_agent_todos_detail else {}),
     )

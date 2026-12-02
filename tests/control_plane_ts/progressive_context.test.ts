@@ -304,6 +304,61 @@ test("ready work defers exact settlement authoring to the original capture", () 
   assert.deepEqual(progressiveContextPlan({
     surface: "quota_packet", payload: shared, include_vision_detail: true,
   }).deferred, []);
+
+  const completeBase = {
+    ok: true, goal_id: "goal-1", agent_id: "agent-1", agent_identity: {agent_id: "agent-1"},
+    should_run: true, effective_action: "normal_run", normal_delivery_allowed: true,
+    decision: "run", recommended_action: "advance", reason: "Ready.", state: "eligible", status: "ok",
+    waiting_on: null, open_count: 1, action_required: true, requires_user_action: false,
+    execution_obligation: {must_attempt_work: true},
+    work_lane_contract: {schema_version: "work_lane_contract_v0", must_attempt_work: true},
+    goal_boundary: {rule: "stay_in_scope_or_stop", write_scope: []},
+    selected_todo: {todo_id: "todo-1", status: "open", text: "Ship fix.", required_capabilities: []},
+    heartbeat_receipt: {turn_instance_id: "turn-1", status: "committed", settlement_identity: identity},
+    user_todo_summary: {open_count: 0, all_open_count: 0},
+    agent_lane_next_action: {next_step: "Ship fix.", next_action_basis: "todo"},
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0", mode: "bounded_delivery",
+      user_channel: {notify: "DONT_NOTIFY", action_required: false},
+      agent_channel: {delivery_allowed: true, must_attempt: true, quiet_noop_allowed: false,
+        primary_action: "Ship fix.", required_reads: [],
+        work_context: {instruction: "Read required sources.", sources: [{
+          source: "selected_todo", content: {todo: {todo_id: "todo-1", text: "Ship fix."}},
+        }]}},
+      cli_channel: {spend_allowed_now: false, spend_after_validation: true,
+        spend_policy: "spend once after validated writeback", next_cli_actions: ["settle"],
+        execution_preparation: {state: "ready", todo_id: "todo-1"},
+        settlement_plan: {schema_version: "quota_settlement_plan_v1", identity, ordered_steps: [step]}},
+    },
+  };
+  const offComposed = evaluateTurnEnvelope({
+    operation: "compose_complete", payload: completeBase, scheduler_execution_args: "--codex-app",
+    include_vision_detail: true,
+  });
+  assert.equal((offComposed.contract_binding as Record<string, unknown>).include_vision_detail, undefined);
+
+  const explicitComposed = evaluateTurnEnvelope({
+    operation: "compose_complete", payload: completeBase, scheduler_execution_args: "--codex-app",
+    include_vision_detail: true, explicit_vision_detail: true,
+  });
+  assert.equal((explicitComposed.contract_binding as Record<string, unknown>).include_vision_detail, true);
+  const attached = evaluateTurnEnvelope({
+    operation: "attach_complete_turn_context", payload: explicitComposed,
+    context_additions: {turn_context_contributions: []},
+  });
+  assert.equal((attached.contract_binding as Record<string, unknown>).include_vision_detail, true);
+  const selected = evaluateTurnEnvelope({
+    operation: "context_select", context: attached, initial_read: true, normal_work_initial_read: true,
+  });
+  const authoringPointer = "/interaction_contract/cli_channel/settlement_plan/ordered_steps/0/vision_authoring";
+  assert.ok((selected.selections as {pointer: string}[]).some(row =>
+    authoringPointer === row.pointer || authoringPointer.startsWith(row.pointer + "/")));
+  assert.equal((selected.selections as {pointer: string}[]).some(row =>
+    row.pointer.startsWith(authoringPointer + "/")), false);
+  assert.throws(() => evaluateTurnEnvelope({
+    operation: "complete_consumer",
+    payload: {...attached, contract_binding: {...(attached.contract_binding as object), include_vision_detail: "yes"}},
+  }), /include_vision_detail/);
 });
 
 test("bounded ready opening discloses omitted suggested outcome parents before dependent work", () => {

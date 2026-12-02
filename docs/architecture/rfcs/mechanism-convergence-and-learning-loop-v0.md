@@ -176,6 +176,18 @@ Reshape internal APIs for this target and migrate real callers together rather t
 
 **C9 lease lifecycle requests.** The [Python lifecycle adapter](../../../loopx/control_plane/work_items/task_lease_acquire_adapter.py) sends renew, transfer and release. A promoted Goal continues to select its canonical provider even during provider loss. The [TypeScript lifecycle owner](../../../loopx/control_plane/work_items/task_lease_lifecycle.ts) still replays the original source-backed receipt, releases the exact retained lease and closes a verified historical fence. Those operations preserve the original operation identity and lease generation.
 
+An isolated Goal using the Core 2.4.1 wheel completed File → SQLite → File
+through `task-lease` and `authority-archive`. Transfer, renewal and release
+replayed their original receipts and lease generations on both providers. An
+isolated archive restore passed the history and receipt-index audit. An active
+lease and an incorrect plan digest blocked migration. A stale version or a
+missing selected SQLite store blocked the lease command. Restoring SQLite made
+the original release receipt readable again. A new lease acquired and released
+on SQLite kept its release receipt after returning to File. Historical receipt
+replay, expired lease release and verified fence close passed their existing checks.
+[Tested source](https://github.com/loopx-project/loopx/tree/66ab11110755cc3c5901b6a79025840232d1c956) ·
+[Reviewed provider cutover](../../reference/file-authority-state-log.md#reviewed-filesqlite-cutover)
+
 **Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
 
 ### 5.6 Complete example: budget changes should change the method
@@ -238,6 +250,8 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Research wheel removal during C1 work | In the [shared installed regression](../../../tests/test_core_research_distribution.py), record evidence on an enabled Goal with matching Core and Research wheels. After removal, execute both the saved Turn’s original read command and the newly emitted command against the same Goal. Check scoped evidence, revision paging, read-only behavior and rejection of companion-only commands. Reinstall the matching wheel and verify the original read and normal Research workflow. This evidence applies to C1 context continuity and small-kernel installation and rollback. |
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
+
+For an existing Todo-bound Turn, `turn plan` and `turn run-once` read the original heartbeat receipt through the same selection owner as `quota should-run`. A pending dependency keeps the original Todo's closeout command and blocks Host dispatch. An admitted attached heartbeat without a Host journal retains its original quota recovery command. An explicit replacement Todo produces `heartbeat_receipt_identity_conflict`. After closeout, the original Turn stays closed and a fresh Turn can select the successor. [File and SQLite regression](../../../tests/test_quota_bound_wait_recovery.py)
 
 App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.
 
@@ -726,8 +740,41 @@ route and reject terminal closeout without the original completion validation.
 Readers preserve the original settlement identity and perform no debit. The
 unchanged runtime at the pinned base and author/composition sources supports
 this path; the obsolete test consumer failed before its reader migration.
-This is scripted local execution and caller qualification. Actual model
-adoption, calibration, matched-budget and cross-task benefit remain unproven.
+This scripted exercise qualifies the local caller path.
+
+**Author readback of native feedback on one installed Todo (2026-11-30).** Two native Codex CLI
+0.172.0 Turns with GPT-6.2-Sol ran on SQLite at the [recorded source revision](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b).
+After the first independent six-case check, a confirmed Explore finding was
+released. The second Host received the finding inline, cited it in its saved
+decision and kept the original classifier before using it on seven new records.
+The program bytes match those written by the first Host. Both original Turns
+committed with one debit each. Five model requests per Turn reconcile to the
+native counters.
+
+Offline checks with the original validator reject an unrelated reference and
+modified output. The validator also accepts a contradictory plan carrying the
+genuine reference. The ordered native tool record establishes the observed
+method use, and the validator establishes the artifact result.
+[Run observations and validator replay](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
+
+**Author observation of captured feedback in the native Codex App route.** The route-comparison fixture
+started from one settled result in isolated SQLite with a hard lease. Two native
+Turns used Codex App server 0.172.0 and GPT-5.6-Sol at medium effort, with 180
+seconds per Turn. The first Host followed the selected Turn's captured review,
+Explore and writeback commands. It saved a decision naming the original finding
+and revision before settling the review with one debit. The next Host read the
+new Turn capture and ran the recorded comparison on the same Todo. The original
+captures and released result were preserved. Independent enumeration checked all
+three allowed routes and accepted cost one. It also verified that the proposed
+route matched the executed candidate.
+
+The two native Turns took 153.904 and 50.350 seconds. The fixture stopped at
+independent artifact acceptance for the second Turn, before its terminal
+writeback. The single example establishes captured-reader use and subsequent
+work on this route. Comparable complete costs, matched benefit, forecast
+calibration and transfer remain open.
+[LoopX source revision](https://github.com/loopx-project/loopx/commit/27ff8373a06a6ecc07c25a5070025d2df7528205) ·
+[Ordered capture and acceptance observations](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
 
 Direct `run-once` recovery now carries that committed replay through both the
 ordinary writeback callback and its resolver. A verified original receipt repair
