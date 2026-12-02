@@ -350,7 +350,7 @@ export async function executeColdSourceImport(value: unknown,
       const store = opened.provider === "file" && dependencies.createStore === undefined
         ? new FileAuthorityStore(localAuthorityProviderPaths(root, goal).file, goal, {expectedIdentity: targetIdentity.store_identity})
         : opened.store;
-      const complete = async (backupAlreadyVerified = false) => {
+      const complete = async () => {
         const original = await readPromotionReceipt(store, identity);
         if (original.matched) {
           if (completed === null) await durableWriteJson(`${path}.completed.json`, marker);
@@ -358,9 +358,7 @@ export async function executeColdSourceImport(value: unknown,
         }
         if (completed !== null) reject("cold_import_completed_authority_missing");
         if ((await store.loadAuthority()).status !== "missing") reject(original.reason_code);
-        if (!backupAlreadyVerified) {
-          await verifySourceBackup(plan.source_backup, root, plan.source_witness as JsonObject[]);
-        }
+        await verifySourceBackup(plan.source_backup, root, plan.source_witness as JsonObject[]);
         targetCapacityPreflight = await requireTargetCapacity(root, plan, projection);
         attempted = true;
         const result = await commitPromotionAndReadBack(store, identity, projection,
@@ -372,23 +370,21 @@ export async function executeColdSourceImport(value: unknown,
       let result: JsonObject;
       if (action === "recover") {
         if (prior.status !== "loaded") reject("cold_import_recovery_requires_fence");
-        result = await complete(false);
+        result = await complete();
       } else {
         if (input.writers_stopped !== true) reject("cold_import_operator_stop_confirmation_required");
         result = await withShadowSourceLocks(source, async () => {
-          let backupVerifiedUnderLocks = false;
           if (prior.status === "missing") {
             await requireStoppedSource(source);
             if (!same(await sourceWitness(source), plan.source_witness)) reject("source_changed_retry");
             await verifySourceBackup(plan.source_backup, root, plan.source_witness as JsonObject[]);
-            backupVerifiedUnderLocks = true;
             if ((await store.loadAuthority()).status !== "missing") reject("cold_import_target_not_empty");
             const applied = await engageLegacyCoordinationWriterFenceUnderLocks(root, goal,
               String(source.source_snapshot.state_path), fence);
             if (applied.status !== "applied" && applied.status !== "replayed") reject("cold_import_fence_unverified");
             fenced = true;
           }
-          return await complete(backupVerifiedUnderLocks);
+          return await complete();
         });
       }
       return {schema_version: RESULT_SCHEMA, ok: true, ...result, operation_id: operation,
