@@ -555,6 +555,7 @@ function contradictsBinding(record: JsonObject | null, identity: SettlementIdent
 /** A legacy row can omit its binding, but a claimed effect cannot name two different Turns. */
 function conflictingRunBinding(snapshot: QuotaSettlementReadbackSnapshot, identity: SettlementIdentity,
   owner: QuotaProjectionScope, turnRuns: readonly JsonObject[]): boolean {
+  const writebacks = new Set(snapshot.runsByEffectRef.get(`${identity.effect_id}#durable_writeback`) ?? []);
   const candidates = new Set(turnRuns.filter(run => runMatchesBinding(run, identity)));
   for (const step of ["durable_writeback", "quota_spend"]) {
     for (const run of snapshot.runsByEffectRef.get(`${identity.effect_id}#${step}`) ?? []) candidates.add(run);
@@ -562,7 +563,13 @@ function conflictingRunBinding(snapshot: QuotaSettlementReadbackSnapshot, identi
   for (const run of candidates) {
     if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
     const spend = run.classification === "quota_slot_spent";
-    if (!spend && !isTurnScopedSettlementOutcome(run.delivery_outcome, run.progress_observation, identity.binding_id)) continue;
+    if (!spend && !isTurnScopedSettlementOutcome(run.delivery_outcome, run.progress_observation, identity.binding_id)) {
+      const observedWorkItem = optionalString(jsonObject(run.progress_observation)?.work_item_id);
+      if (writebacks.has(run) && isTurnScopedSettlementOutcome(
+        run.delivery_outcome, run.progress_observation, observedWorkItem,
+      )) return true;
+      continue;
+    }
     if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return true;
     if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return true;
   }

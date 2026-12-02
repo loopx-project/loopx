@@ -67,6 +67,7 @@ RESTORE_AT = {
     "writeback_wrong_turn_no_receipt": "writeback_run_only",
     "spend_wrong_turn_no_receipt": "spend_run_only",
     "writeback_wrong_ref_no_receipt": "writeback_run_only",
+    "writeback_wrong_work_item_no_receipt": "writeback_run_only",
     "spend_wrong_ref_no_receipt": "spend_run_only",
 }
 BOUNDARIES = (*CUTS, *RESTORE_AT)
@@ -107,6 +108,15 @@ def partial_business_record(runtime: Path, goal: str, step: str, boundary: str):
         if "_wrong_ref" in boundary:
             suffix = "quota_spend" if step == "spend" else "durable_writeback"
             partial["effect_ref"] = "synthetic-other#" + suffix
+        elif "_wrong_work_item" in boundary:
+            partial["delivery_outcome"] = "outcome_gap"
+            partial["progress_observation"] = {
+                "schema_version": "typed_progress_observation_v0",
+                "result_class": "blocked",
+                "work_item_id": "synthetic-other",
+                "blocker_id": "synthetic-blocker",
+                "evidence_ids": ["synthetic-evidence"],
+            }
         elif step == "writeback":
             partial["settlement_identity"]["turn_instance_id"] = "synthetic-other"
         else:
