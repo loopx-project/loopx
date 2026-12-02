@@ -69,7 +69,8 @@ def read_inbox_transaction(root: Path, request: dict, *, scope=None) -> dict:
         # The native owner reports filesystem failures as typed runtime errors.
         # Callers and the CLI still classify them as IO failures; keep the
         # retryable/permanent diagnostic instead of leaking a runtime traceback.
-        raise OSError(f"{exc.diagnostic_code}: {exc}") from exc
+        error_type = peer_mailbox.PeerMailboxBusyError if exc.diagnostic_code == "io_busy" else OSError
+        raise error_type(f"{exc.diagnostic_code}: {exc}") from exc
     if not isinstance(result, dict):
         raise RuntimeError("native Inbox read must return an object")
     return result

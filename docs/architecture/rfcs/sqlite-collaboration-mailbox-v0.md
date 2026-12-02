@@ -108,6 +108,8 @@ If SQLite returns `BUSY` while preparing or writing the local peer request, publ
 
 The ordinary CLI and MCP paths for returning a local peer conclusion and acknowledging it use the same bounded retry for SQLite contention. Every attempt keeps the original request, result and Turn inputs, rechecks the Goal lifetime and caller registration, and releases its Goal and request fences before backoff. The requester still needs the original read token when one was issued. Exhausted retries return the SQLite diagnostic. Other storage errors and external delivery attempts follow their existing recovery rules.
 
+The shared Effect worker reports mailbox contention immediately as `io_busy`. Normal CLI and bound MCP Inbox reads retry that typed failure outside the Goal guard within the same bounded retry policy. Retrying receipt recording uses the already selected page and its original Turn inputs. Response loss or an unknown outcome still follows the existing reconciliation path.
+
 An isolated local comparison used installed Core and eight bound MCP writers from independent Goals sharing one SQLite database. Three alternating trials per revision sent 384 requests each with FULL synchronization and a rollback journal. Every request committed once and receiver readback and integrity checks passed. Timing covered the actual SQL calls. The write window ran from the start of `INSERT` through `COMMIT`, including any lock wait inside `INSERT`.
 
 | Timing, p99 in ms | Median across trials, before → after | All 1,152 requests per revision, before → after |

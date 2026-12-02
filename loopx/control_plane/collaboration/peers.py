@@ -392,11 +392,11 @@ def read_turn_peer_returns(root, registry, goal_id, agent_id, *,
     from ..effect_runtime import EffectRuntimeResponseAmbiguous
 
     try:
-        with collaboration_goal_scope(
+        return retry_mailbox_operation(
+            lambda scope: returns(root, goal_id, agent_id, mark_read=True, scope=scope,
+                                  turn_instance_id=turn_instance_id, cursor=cursor),
             registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
-        ) as scope:
-            return returns(root, goal_id, agent_id, mark_read=True, scope=scope,
-                           turn_instance_id=turn_instance_id, cursor=cursor)
+        )
     except EffectRuntimeResponseAmbiguous as exc:
         raise ValueError(
             "Peer result delivery is uncertain. Repeat the same peer result read in this work Turn "
@@ -758,9 +758,8 @@ def read_inbox(
         **({"turn_instance_id": turn_instance_id} if turn_instance_id else {})}
     if attention_only:
         read_arguments["attention_only"] = True
-    with collaboration_goal_scope(
-        registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
-    ) as goal_scope:
+
+    def observe(goal_scope):
         read_scope = {"goal_id": goal_id, "agent_id": agent_id,
             "goal_ref": dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None}
         try:
@@ -774,8 +773,13 @@ def read_inbox(
                 read_arguments=read_arguments) from exc
         snapshot.update(goal_id=goal_id, agent_id=agent_id)
         result = _pending_result(root, snapshot, goal_scope, operation_cursor)
-        observed_goal = dict(goal_scope.goal)
-        observed_goal_ref = dict(goal_scope.caller_goal_ref or {}) if goal_scope.exact else None
+        return snapshot, result, read_scope, goal_scope
+
+    snapshot, result, read_scope, observed_scope = retry_mailbox_operation(
+        observe, registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=caller_goal_ref,
+    )
+    observed_goal = dict(observed_scope.goal)
+    observed_goal_ref = read_scope["goal_ref"]
 
     native_continuation = snapshot.get("native_child_continuation") is True
     outgoing_continuation = snapshot.get("outgoing_continuation") is True
@@ -798,11 +802,9 @@ def read_inbox(
                 item["input_readiness"] = _input_readiness_for_goal(
                     registry, goal_id, observed_goal, item["brief"], workspace=workspace,
                 )
-        with collaboration_goal_scope(
-            registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
-        ) as goal_scope:
+        def record(goal_scope):
             try:
-                final = read_inbox_transaction(root, {
+                return read_inbox_transaction(root, {
                     "operation": "record_read", "goal_id": goal_id, "agent_id": agent_id,
                     "items": result["items"],
                     "deliveries": snapshot["deliveries"], "work_observations": work,
@@ -814,6 +816,9 @@ def read_inbox(
                 raise InboxReadResponseAmbiguous(exc, stage="record_read", scope=read_scope,
                     read_arguments=read_arguments, items=result["items"], deliveries=snapshot["deliveries"],
                     native_child_result_ids=snapshot.get("native_child_result_ids", [])) from exc
+        final = retry_mailbox_operation(
+            record, registry, goal_id=goal_id, agents=(agent_id,), caller_goal_ref=observed_goal_ref,
+        )
     else:
         final = snapshot
         for item in result["items"]:

@@ -1322,6 +1322,77 @@ def test_inbox_propagates_sqlite_contention_and_recovers(scenario):
     assert receipt.is_file()
 
 
+@pytest.mark.parametrize("stage", ["receiver_read", "record_read", "returns"])
+@pytest.mark.parametrize("rebind", [False, True])
+def test_busy_inbox_retries_same_stage_outside_goal_fence(scenario, monkeypatch, stage, rebind):
+    import sqlite3
+    from collections import Counter
+    from contextlib import closing
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration import inbox, peer_mailbox
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "busy-read-stage", brief)["request_id"]
+    turn = "sha256:" + "b" * 64
+    if stage == "returns":
+        acknowledge(root, "delivery", "reviewer", rid, "adopt", "Verify the source", registry=registry)
+        report(root, "delivery", "reviewer", rid, "conclusion", "Verified the source", registry=registry)
+
+        def read():
+            return read_turn_peer_returns(root, registry, "delivery", "builder", turn_instance_id=turn,
+                                          caller_goal_ref=None, cursor=None)
+    else:
+        def read():
+            return read_inbox(root, registry, "delivery", "reviewer")
+
+    native_read = inbox.read_inbox_transaction
+    calls = Counter()
+    delays = []
+    with closing(sqlite3.connect(_root(root) / peer_mailbox.DATABASE)) as blocker:
+        def contend(root_path, payload, *, scope):
+            operation = payload["operation"]
+            if stage == "record_read" and operation == "receiver_read":
+                payload = {**payload, "defer_recording": True}
+            calls[operation] += 1
+            if operation == stage and calls[operation] == 1:
+                blocker.execute("BEGIN EXCLUSIVE")
+            return native_read(root_path, payload, scope=scope)
+
+        def release(delay):
+            delays.append(delay)
+            with exclusive_cross_runtime_file_lock(guard_path(registry, "delivery"), timeout_seconds=0):
+                if rebind:
+                    document["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                blocker.rollback()
+
+        monkeypatch.setattr(inbox, "read_inbox_transaction", contend)
+        monkeypatch.setattr(peer_mailbox, "sleep", release)
+        if rebind:
+            with pytest.raises(ValueError, match="Goal changed"):
+                read()
+            assert calls[stage] == 1
+        else:
+            result = read()
+            assert [item["request_id"] for item in result["items"]] == [rid]
+            assert calls[stage] == 2
+            if stage == "returns":
+                assert read()["items"][0]["read_token"] == result["items"][0]["read_token"]
+        assert len(delays) == 1
+        if stage == "record_read":
+            assert calls["receiver_read"] == 1
+
+
 @pytest.mark.parametrize("during_backoff", ["release", "read_busy", "stop", "rebind", "keep_busy"])
 def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, monkeypatch, during_backoff):
     import sqlite3
