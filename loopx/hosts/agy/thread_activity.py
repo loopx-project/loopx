@@ -11,6 +11,7 @@ projecting private prompt/message text.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,7 +20,7 @@ import os
 from pathlib import Path
 import plistlib
 import sys
-from typing import Any, cast
+from typing import Any, Literal, cast
 import urllib.error
 import urllib.request
 
@@ -194,18 +195,30 @@ def _read_tail_lines(path: Path, *, root: Path, max_bytes: int) -> tuple[str, li
 
 def _inspect_transcript_tail(
     conv_dir: Path, *, brain_root: Path
-) -> tuple[HostThreadActivity, str | None]:
-    """Derive ``(activity, latest_model)`` from ``transcript.jsonl`` tail."""
+) -> tuple[HostThreadActivity, str | None, str | None]:
+    """Derive ``(activity, latest_model, current_turn_model)`` from ``transcript.jsonl`` tail."""
     transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
     status, lines = _read_tail_lines(
         transcript, root=brain_root, max_bytes=_TRANSCRIPT_TAIL_BYTES
     )
     if status == "missing" or status == "empty":
-        return HostThreadActivity.unknown(HostThreadUnknownReason.NO_TURN_MARKER), None
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.NO_TURN_MARKER),
+            None,
+            None,
+        )
     if status == "unavailable":
-        return HostThreadActivity.unknown(HostThreadUnknownReason.STORE_UNAVAILABLE), None
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.STORE_UNAVAILABLE),
+            None,
+            None,
+        )
     if status != "ok" or not lines:
-        return HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED), None
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED),
+            None,
+            None,
+        )
 
     parsed_any = False
     turn_open: bool | None = None
@@ -213,6 +226,7 @@ def _inspect_transcript_tail(
     last_turn_ended_at: str | None = None
     last_event_at: str | None = None
     latest_model: str | None = None
+    current_turn_model: str | None = None
 
     for line in lines:
         try:
@@ -230,22 +244,34 @@ def _inspect_transcript_tail(
         parsed_any = True
         if created_at is not None:
             last_event_at = _max_iso_timestamp(last_event_at, created_at)
-        raw_model = record.get("model")
-        if isinstance(raw_model, str) and raw_model.strip():
-            latest_model = raw_model.strip()
 
-        if source in {"USER_EXPLICIT", "USER", "SYSTEM"}:
+        if source in {"USER_EXPLICIT", "USER"} or rec_type == "USER_INPUT":
+            turn_open = True
+            turn_started_at = created_at
+            current_turn_model = None
+        elif source == "SYSTEM":
             if turn_open is not True:
                 turn_open = True
                 turn_started_at = created_at
-        elif source == "MODEL" and rec_type == "PLANNER_RESPONSE":
-            tool_calls = record.get("tool_calls")
-            has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
-            if rec_status == "DONE" and not has_tools:
-                turn_open = False
-                last_turn_ended_at = created_at or last_event_at
-                turn_started_at = None
-            else:
+                current_turn_model = None
+        elif source == "MODEL":
+            raw_model = record.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                latest_model = raw_model.strip()
+                current_turn_model = latest_model
+            if rec_type == "PLANNER_RESPONSE":
+                tool_calls = record.get("tool_calls")
+                has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+                if rec_status == "DONE" and not has_tools:
+                    turn_open = False
+                    last_turn_ended_at = created_at or last_event_at
+                    turn_started_at = None
+                    current_turn_model = None
+                else:
+                    if turn_open is not True:
+                        turn_started_at = created_at
+                    turn_open = True
+            elif rec_status == "RUNNING":
                 if turn_open is not True:
                     turn_started_at = created_at
                 turn_open = True
@@ -255,9 +281,17 @@ def _inspect_transcript_tail(
             turn_open = True
 
     if not parsed_any:
-        return HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED), None
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED),
+            None,
+            None,
+        )
     if turn_open is None:
-        return HostThreadActivity.unknown(HostThreadUnknownReason.NO_TURN_MARKER), latest_model
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.NO_TURN_MARKER),
+            latest_model,
+            None,
+        )
     if turn_open:
         return (
             HostThreadActivity(
@@ -267,6 +301,7 @@ def _inspect_transcript_tail(
                 last_event_at=last_event_at,
             ),
             latest_model,
+            current_turn_model,
         )
     return (
         HostThreadActivity(
@@ -275,6 +310,7 @@ def _inspect_transcript_tail(
             last_event_at=last_event_at,
         ),
         latest_model,
+        None,
     )
 
 
@@ -398,7 +434,7 @@ def observe_antigravity_threads(
 
         transcript_activity: HostThreadActivity | None = None
         if conv_dir is not None and conv_dir.is_dir():
-            transcript_activity, _ = _inspect_transcript_tail(
+            transcript_activity, _, _ = _inspect_transcript_tail(
                 conv_dir, brain_root=resolved_brain
             )
 
@@ -492,18 +528,32 @@ def observe_antigravity_thread_execution_identity(
     conv_dir = _safe_conversation_dir(resolved_brain, normalized)
     if conv_dir is None or not conv_dir.is_dir():
         return {"status": "unavailable", "reason": "session_not_found"}
-    transcript_activity, latest_model = _inspect_transcript_tail(
+    transcript_activity, latest_model, current_turn_model = _inspect_transcript_tail(
         conv_dir, brain_root=resolved_brain
     )
     effective_activity = activity if activity is not None else transcript_activity
-    if not latest_model:
+    if effective_activity.state is HostThreadState.ARCHIVED:
         return {"status": "unavailable", "reason": "session_record_unavailable"}
+    selected_model = (
+        current_turn_model
+        if effective_activity.state is HostThreadState.TURN_OPEN
+        and current_turn_model is not None
+        else latest_model
+    )
+    if not selected_model:
+        return {"status": "unavailable", "reason": "session_record_unavailable"}
+    active_verified = (
+        effective_activity.state is HostThreadState.TURN_OPEN
+        and transcript_activity.state is HostThreadState.TURN_OPEN
+        and current_turn_model is not None
+    )
     observation_id = hashlib.sha256(
         json.dumps(
             [
                 "antigravity",
                 normalized,
-                latest_model,
+                selected_model,
+                active_verified,
                 effective_activity.last_event_at,
                 effective_activity.state.value,
             ],
@@ -512,10 +562,10 @@ def observe_antigravity_thread_execution_identity(
     ).hexdigest()
     return {
         "status": "runtime_reported",
-        "model": latest_model,
+        "model": selected_model,
         "provider": "Google",
         "observation_id": observation_id,
-        "active_turn_verified": effective_activity.state is HostThreadState.TURN_OPEN,
+        "active_turn_verified": active_verified,
     }
 
 
@@ -599,6 +649,9 @@ def installed_antigravity_watchdogs(
     if directory is None or not directory.is_dir() or directory.is_symlink():
         return {}
 
+    effective_home = Path.home() if user_home is None else user_home
+    default_state_dir = str((effective_home.expanduser() / ".loopx/host-state/antigravity").resolve())
+
     placements: dict[tuple[str, str, str], dict[str, Any]] = {}
     for plist_path in sorted(directory.glob("com.loopx.agy-watchdog.*.plist")):
         if plist_path.is_symlink() or not plist_path.is_file():
@@ -624,6 +677,12 @@ def installed_antigravity_watchdogs(
         conv_id = _extract_flag(tokens, "--conversation-id")
         if not goal_id or not agent_id or not conv_id:
             continue
+        raw_state_dir = _extract_flag(tokens, "--state-dir")
+        resolved_state_dir = (
+            str(Path(raw_state_dir).expanduser().resolve())
+            if raw_state_dir
+            else default_state_dir
+        )
         start_interval = _parse_positive_int(payload.get("StartInterval")) or 300
         long_idle = _parse_positive_int(_extract_flag(tokens, "--long-idle-seconds")) or 2400
         cadence_seconds = max(start_interval, long_idle)
@@ -631,6 +690,7 @@ def installed_antigravity_watchdogs(
         placements[(goal_id, agent_id, conv_id)] = {
             "expected_interval_minutes": expected_minutes,
             "label": str(payload.get("Label") or plist_path.stem),
+            "state_dir": resolved_state_dir,
         }
     return placements
 
@@ -665,6 +725,120 @@ def antigravity_delivery_expectations(
     return expectations
 
 
+def _iso_to_epoch(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _read_watchdog_confirmed_deliveries(
+    state_dir: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+    conversation_id: str,
+) -> list[tuple[float, str]]:
+    """Read host-recorded watchdog sends bound to ``(goal_id, agent_id, conversation_id)``."""
+    if not state_dir.is_dir() or state_dir.is_symlink():
+        return []
+    key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()
+    state_file = state_dir / f"{key}.json"
+    status, lines = _read_tail_lines(
+        state_file, root=state_dir, max_bytes=256 * 1024
+    )
+    if status != "ok" or not lines:
+        return []
+    try:
+        payload = json.loads("\n".join(lines))
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+
+    raw_items: list[Any] = []
+    if isinstance(payload.get("confirmed_deliveries"), list):
+        raw_items.extend(payload["confirmed_deliveries"])
+    if isinstance(payload.get("last_confirmed_delivery"), dict):
+        raw_items.append(payload["last_confirmed_delivery"])
+
+    deliveries: list[tuple[float, str]] = []
+    seen: set[tuple[float, str]] = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        if (
+            item.get("goal_id") != goal_id
+            or item.get("agent_id") != agent_id
+            or item.get("conversation_id") != conversation_id
+        ):
+            continue
+        sent_epoch = item.get("sent_at_epoch")
+        digest = item.get("prompt_sha256")
+        if (
+            isinstance(sent_epoch, (int, float))
+            and not isinstance(sent_epoch, bool)
+            and isinstance(digest, str)
+            and len(digest) == 64
+        ):
+            pair = (float(sent_epoch), digest)
+            if pair not in seen:
+                seen.add(pair)
+                deliveries.append(pair)
+    return deliveries
+
+
+def find_transcript_prompt_receipt(
+    *,
+    conv_dir: Path,
+    brain_root: Path,
+    prompt_sha256: str,
+    min_epoch: float,
+    max_epoch: float | None = None,
+) -> str | None:
+    """Return the latest transcript timestamp matching ``prompt_sha256`` within the send window."""
+    if not prompt_sha256 or not conv_dir.is_dir():
+        return None
+    transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+    status, lines = _read_tail_lines(
+        transcript, root=brain_root, max_bytes=_EVIDENCE_TAIL_BYTES
+    )
+    if status != "ok":
+        return None
+
+    matched_ts: str | None = None
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("source") not in {"USER_EXPLICIT", "USER", "SYSTEM"}:
+            continue
+        content = record.get("content")
+        if not isinstance(content, str) or not content.startswith(_HEARTBEAT_BOOTSTRAP_MARKER):
+            continue
+        if hashlib.sha256(content.encode("utf-8")).hexdigest() != prompt_sha256:
+            continue
+        ts = _normalize_iso_timestamp(record.get("created_at"))
+        ts_epoch = _iso_to_epoch(ts)
+        if ts is None or ts_epoch is None:
+            continue
+        if ts_epoch < min_epoch:
+            continue
+        if max_epoch is not None and ts_epoch > max_epoch:
+            continue
+        matched_ts = _max_iso_timestamp(matched_ts, ts)
+    return matched_ts
+
+
 def antigravity_delivery_evidence(
     scopes: Iterable[HostDeliveryScope],
     *,
@@ -673,7 +847,15 @@ def antigravity_delivery_evidence(
     env: Mapping[str, str] | None = None,
     user_home: Path | None = None,
 ) -> dict[HostDeliveryScope, str | None]:
-    """Resolve when each watchdog-backed Antigravity lane last received a LoopX bootstrap wake."""
+    """Resolve when each watchdog-backed Antigravity lane last received a confirmed watchdog wake.
+
+    Text matching alone in ``transcript.jsonl`` is only an unverified hint (an
+    ordinary user question quoting the bootstrap header must never count as a
+    watchdog delivery). A delivery is confirmed only when the installed
+    watchdog's host state record for ``(goal_id, agent_id, conversation_id)``
+    records a send whose exact prompt digest and send window match the
+    conversation transcript.
+    """
     wanted = [
         scope
         for scope in scopes
@@ -697,32 +879,32 @@ def antigravity_delivery_evidence(
     evidence: dict[HostDeliveryScope, str | None] = {}
     for scope in wanted:
         thread_id = scope.thread_id or ""
-        if (scope.goal_id, scope.agent_id, thread_id) not in watchdogs:
+        entry = watchdogs.get((scope.goal_id, scope.agent_id, thread_id))
+        if entry is None:
             continue
         conv_dir = _safe_conversation_dir(resolved_brain, thread_id)
         if conv_dir is None or not conv_dir.is_dir():
             continue
-        transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
-        status, lines = _read_tail_lines(
-            transcript, root=resolved_brain, max_bytes=_EVIDENCE_TAIL_BYTES
+        deliveries = _read_watchdog_confirmed_deliveries(
+            Path(str(entry["state_dir"])),
+            goal_id=scope.goal_id,
+            agent_id=scope.agent_id,
+            conversation_id=thread_id,
         )
-        if status != "ok":
+        if not deliveries:
+            evidence[scope] = None
             continue
         latest_wake: str | None = None
-        for line in lines:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            if record.get("source") not in {"USER_EXPLICIT", "USER", "SYSTEM"}:
-                continue
-            content = record.get("content")
-            if isinstance(content, str) and _HEARTBEAT_BOOTSTRAP_MARKER in content:
-                ts = _normalize_iso_timestamp(record.get("created_at"))
-                if ts is not None:
-                    latest_wake = _max_iso_timestamp(latest_wake, ts)
+        for sent_epoch, prompt_sha256 in deliveries:
+            matched = find_transcript_prompt_receipt(
+                conv_dir=conv_dir,
+                brain_root=resolved_brain,
+                prompt_sha256=prompt_sha256,
+                min_epoch=sent_epoch - 5.0,
+                max_epoch=sent_epoch + 300.0,
+            )
+            if matched is not None:
+                latest_wake = _max_iso_timestamp(latest_wake, matched)
         evidence[scope] = latest_wake
     return evidence
 
@@ -961,14 +1143,22 @@ def antigravity_inbox_read_turn(
         return None
 
 
-def pending_inbox_attention_digest(
+@dataclass(frozen=True)
+class PendingInboxAttentionProbe:
+    """Typed read-only inbox attention result distinguishing empty vs unavailable."""
+
+    status: Literal["pending", "empty", "unavailable"]
+    digest: str | None = None
+
+
+def probe_pending_inbox_attention(
     *,
     runtime_root: Path,
     registry_path: Path,
     goal_id: str,
     agent_id: str,
-) -> str | None:
-    """Return a deterministic digest of unassessed delegations or unconsumed returns, or ``None``."""
+) -> PendingInboxAttentionProbe:
+    """Inspect unassessed delegations/returns without conflating read errors with empty state."""
     from ...control_plane.collaboration.goal_instance_scope import (
         collaboration_goal_scope,
     )
@@ -996,8 +1186,8 @@ def pending_inbox_attention_digest(
             inbox = cast(Callable[..., dict[str, Any]], _pending_result)(
                 runtime_root, observed, goal_scope, None
             )
-    except Exception:  # noqa: BLE001 - unreadable inbox fails closed without waking.
-        return None
+    except Exception:  # noqa: BLE001 - unreadable inbox is unavailable, never empty.
+        return PendingInboxAttentionProbe(status="unavailable", digest=None)
 
     signals: list[str] = []
     for item in inbox.get("items", []):
@@ -1048,7 +1238,25 @@ def pending_inbox_attention_digest(
             signals.append(f"op:{op['operation_id']}")
 
     if not signals:
-        return None
-    return hashlib.sha256(
+        return PendingInboxAttentionProbe(status="empty", digest=None)
+    digest_hex = hashlib.sha256(
         json.dumps(sorted(set(signals)), separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    return PendingInboxAttentionProbe(status="pending", digest=digest_hex)
+
+
+def pending_inbox_attention_digest(
+    *,
+    runtime_root: Path,
+    registry_path: Path,
+    goal_id: str,
+    agent_id: str,
+) -> str | None:
+    """Return a deterministic digest of unassessed delegations or unconsumed returns, or ``None``."""
+    probe = probe_pending_inbox_attention(
+        runtime_root=runtime_root,
+        registry_path=registry_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+    )
+    return probe.digest if probe.status == "pending" else None

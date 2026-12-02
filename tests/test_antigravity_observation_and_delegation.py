@@ -34,11 +34,13 @@ from loopx.hosts.agy import host_runtime
 from loopx.hosts.agy.thread_activity import (
     ANTIGRAVITY_BRAIN_ROOT_ENV,
     ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV,
+    PendingInboxAttentionProbe,
     antigravity_delivery_evidence,
     antigravity_delivery_expectations,
     observe_antigravity_thread_execution_identity,
     observe_antigravity_threads,
     pending_inbox_attention_digest,
+    probe_pending_inbox_attention,
 )
 from loopx.thread_agent_binding import (
     antigravity_conversation_deep_link_locator,
@@ -145,6 +147,71 @@ def test_observe_antigravity_threads_local_transcript_and_ls_override(
     )
     assert identity_idle["model"] == "gemini-4-carbon-high"
     assert identity_idle["active_turn_verified"] is False
+
+    # Turn-boundary verification: when a new USER_INPUT opens Turn 2 after Turn 1's
+    # completed PLANNER_RESPONSE, historical model is retained with active_turn_verified=False
+    # until Turn 2 records its own MODEL event.
+    new_turn_records = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-02T09:20:00Z",
+            "content": "Turn 1 prompt",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-02T09:21:00Z",
+            "model": "gemini-4-argon-high",
+            "tool_calls": [],
+            "content": "Turn 1 answer",
+        },
+        {
+            "step_index": 2,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-02T09:25:00Z",
+            "content": "Turn 2 prompt before any model event",
+        },
+    ]
+    _write_transcript(brain, "conv-new-turn", new_turn_records)
+    obs_before_model = observe_antigravity_threads(["conv-new-turn"], brain_root=brain)
+    assert obs_before_model["conv-new-turn"].state is HostThreadState.TURN_OPEN
+    id_before_model = observe_antigravity_thread_execution_identity(
+        "conv-new-turn",
+        brain_root=brain,
+        activity=obs_before_model["conv-new-turn"],
+    )
+    assert id_before_model["status"] == "runtime_reported"
+    assert id_before_model["model"] == "gemini-4-argon-high"
+    assert id_before_model["active_turn_verified"] is False
+
+    new_turn_records.append(
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-02T09:25:04Z",
+            "model": "gemini-4-neon-high",
+            "tool_calls": [{"name": "read_file", "args": {}}],
+        }
+    )
+    _write_transcript(brain, "conv-new-turn", new_turn_records)
+    obs_after_model = observe_antigravity_threads(["conv-new-turn"], brain_root=brain)
+    assert obs_after_model["conv-new-turn"].state is HostThreadState.TURN_OPEN
+    id_after_model = observe_antigravity_thread_execution_identity(
+        "conv-new-turn",
+        brain_root=brain,
+        activity=obs_after_model["conv-new-turn"],
+    )
+    assert id_after_model["model"] == "gemini-4-neon-high"
+    assert id_after_model["active_turn_verified"] is True
 
     # Symlink escape outside brain_root is rejected as RECORD_UNRECOGNIZED.
     outside = tmp_path / "outside-conv"
@@ -334,6 +401,7 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
     brain = tmp_path / "brain"
     launch_dir = tmp_path / "LaunchAgents"
     codex_home = tmp_path / "codex-home"
+    watchdog_state_dir = tmp_path / "watchdog-state"
     brain.mkdir()
     launch_dir.mkdir()
     codex_home.mkdir()
@@ -342,30 +410,10 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
     monkeypatch.setenv("LOOPX_CODEX_HOMES", str(codex_home))
 
     now = datetime.now(timezone.utc)
+    now_epoch = now.timestamp()
+    recent_epoch = now_epoch - 300.0
     recent_iso = (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
-    _write_transcript(
-        brain,
-        "agy-watched",
-        [
-            {
-                "step_index": 0,
-                "source": "USER_EXPLICIT",
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "created_at": recent_iso,
-                "content": "LoopX managed heartbeat bootstrap v2\nRun heartbeat-prompt",
-            },
-            {
-                "step_index": 1,
-                "source": "MODEL",
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "created_at": recent_iso,
-                "model": "gemini-4-carbon-high",
-                "tool_calls": [],
-            },
-        ],
-    )
+
     plist_payload = {
         "Label": "com.loopx.agy-watchdog.test1234",
         "StartInterval": 180,
@@ -380,6 +428,8 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
             "antigravity",
             "--conversation-id",
             "agy-watched",
+            "--state-dir",
+            str(watchdog_state_dir),
             "--long-idle-seconds",
             "1200",
         ],
@@ -387,6 +437,29 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
     (launch_dir / "com.loopx.agy-watchdog.test1234.plist").write_bytes(
         plistlib.dumps(plist_payload)
     )
+
+    # 1. Counterfactual: ordinary user question quoting the bootstrap header with ZERO
+    # watchdog sends must NOT be counted as confirmed delivery evidence!
+    transcript_rows: list[dict[str, Any]] = [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": recent_iso,
+            "content": "LoopX managed heartbeat bootstrap v2\nWhy does the doc mention this header?",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": recent_iso,
+            "model": "gemini-4-carbon-high",
+            "tool_calls": [],
+        },
+    ]
+    _write_transcript(brain, "agy-watched", transcript_rows)
 
     scope = HostDeliveryScope(
         goal_id="goal-doc",
@@ -397,8 +470,6 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
     expectations = antigravity_delivery_expectations([scope])
     assert expectations[scope].expected_interval_minutes == 20
     assert expectations[scope].source == "antigravity_launchd_watchdog"
-    evidence = antigravity_delivery_evidence([scope])
-    assert evidence[scope] == recent_iso
 
     registry = tmp_path / "registry.json"
     registry.write_text(
@@ -430,6 +501,77 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
         ),
         encoding="utf-8",
     )
+
+    unverified_evidence = antigravity_delivery_evidence([scope])
+    assert unverified_evidence[scope] is None
+    unverified_diag = collect_registry_host_delivery_diagnosis(registry_path=registry)
+    assert unverified_diag["status"] == "unverified"
+    assert unverified_diag["counts"]["fresh"] == 0
+    assert unverified_diag["counts"]["unknown"] == 1
+
+    # 2. Real watchdog send records host state bound to (goal_id, agent_id, conversation_id)
+    # and appends the bootstrap prompt to transcript -> confirmed fresh delivery!
+    monkeypatch.setattr(time, "time", lambda: recent_epoch)
+    monkeypatch.setattr(
+        host_runtime,
+        "_discover_endpoint",
+        lambda: ("http://127.0.0.1:4100", "csrf-doc", 9100),
+    )
+    monkeypatch.setattr(
+        host_runtime, "_process_start_epoch", lambda _pid: recent_epoch - 3600.0
+    )
+    monkeypatch.setattr(
+        host_runtime,
+        "_probe_cascade_summary",
+        lambda _u, _t, _c: ("CASCADE_RUN_STATUS_IDLE", recent_epoch - 1500.0),
+    )
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _a: True)
+
+    def deliver_to_transcript(_url: str, _tok: str, cid: str, prompt: str) -> None:
+        assert cid == "agy-watched"
+        transcript_rows.extend(
+            [
+                {
+                    "step_index": len(transcript_rows),
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": recent_iso,
+                    "content": prompt,
+                },
+                {
+                    "step_index": len(transcript_rows) + 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": recent_iso,
+                    "model": "gemini-4-carbon-high",
+                    "tool_calls": [],
+                },
+            ]
+        )
+        _write_transcript(brain, cid, transcript_rows)
+
+    monkeypatch.setattr(host_runtime, "_send_wake_message", deliver_to_transcript)
+    tick_res = host_runtime.heartbeat_tick(
+        Namespace(
+            cli_bin="loopx",
+            registry=None,
+            runtime_root=None,
+            goal_id="goal-doc",
+            agent_id="antigravity",
+            conversation_id="agy-watched",
+            state_dir=str(watchdog_state_dir),
+            long_idle_seconds=1200,
+            cooldown_seconds=1800,
+            dry_run=False,
+        )
+    )
+    assert tick_res["action"] == "woken"
+
+    evidence = antigravity_delivery_evidence([scope])
+    assert evidence[scope] == recent_iso
+
     diagnosis = collect_registry_host_delivery_diagnosis(registry_path=registry)
     assert diagnosis["status"] == "fresh"
     assert diagnosis["counts"]["fresh"] == 1
@@ -447,7 +589,10 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
         now=now,
     )
     attach_host_delivery_windows(
-        projection, expectations=antigravity_delivery_expectations, now=now
+        projection,
+        expectations=antigravity_delivery_expectations,
+        evidence=antigravity_delivery_evidence,
+        now=now,
     )
     threads = projection["run_history"]["goals"][0]["host_thread_activity"]["threads"]
     assert threads[0]["agent_id"] == "antigravity"
@@ -458,12 +603,21 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
 def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from loopx.chat_agent import CodexChatAgentError
+
     _isolate_env(tmp_path, monkeypatch)
+    brain = tmp_path / "brain"
+    brain.mkdir()
+    monkeypatch.setenv(ANTIGRAVITY_BRAIN_ROOT_ENV, str(brain))
+
     sent: list[dict[str, object]] = []
     ls_started = 1_764_100_000.0
     last_turn = ls_started + 600.0
     clock = [last_turn + 120.0]  # Only 2 minutes idle (< 2400s long_idle_seconds!)
-    digest_holder: list[str | None] = ["digest-req-1"]
+    probe_holder: list[PendingInboxAttentionProbe] = [
+        PendingInboxAttentionProbe(status="pending", digest="digest-req-1")
+    ]
+    send_error: list[BaseException | None] = [None]
 
     monkeypatch.setattr(time, "time", lambda: clock[0])
     monkeypatch.setattr(
@@ -479,29 +633,44 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     )
     monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
     monkeypatch.setattr(
-        host_runtime, "_pending_inbox_digest", lambda _args: digest_holder[0]
-    )
-    monkeypatch.setattr(
-        host_runtime,
-        "_send_wake_message",
-        lambda url, token, cid, prompt: sent.append(
-            {"url": url, "token": token, "cid": cid, "prompt": prompt}
-        ),
+        host_runtime, "_probe_pending_inbox_attention", lambda _args: probe_holder[0]
     )
 
-    args = Namespace(
-        cli_bin="loopx",
-        registry=str(tmp_path / "registry.json"),
-        runtime_root=str(tmp_path / "runtime"),
-        goal_id="goal-agy",
-        agent_id="antigravity",
-        conversation_id="conv-agy-1",
-        state_dir=str(tmp_path / "state"),
-        long_idle_seconds=2400,
-        cooldown_seconds=1800,
-        dry_run=False,
-    )
+    def fake_send(url: str, token: str, cid: str, prompt: str) -> None:
+        if send_error[0] is not None:
+            raise send_error[0]
+        sent.append({"url": url, "token": token, "cid": cid, "prompt": prompt})
 
+    monkeypatch.setattr(host_runtime, "_send_wake_message", fake_send)
+
+    def make_args(*, dry_run: bool = False) -> Namespace:
+        return Namespace(
+            cli_bin="loopx",
+            registry=str(tmp_path / "registry.json"),
+            runtime_root=str(tmp_path / "runtime"),
+            goal_id="goal-agy",
+            agent_id="antigravity",
+            conversation_id="conv-agy-1",
+            state_dir=str(tmp_path / "state"),
+            long_idle_seconds=2400,
+            cooldown_seconds=1800,
+            dry_run=dry_run,
+        )
+
+    args = make_args()
+
+    # 1. Pre-send failure (ConnectionRefusedError wrapped in CodexChatAgentError) releases
+    # reservation without committing last_woken_inbox_digest, so 180s later it retries!
+    refused = CodexChatAgentError("transport_failed", gate=None)
+    refused.__cause__ = ConnectionRefusedError("connection refused")
+    send_error[0] = refused
+    pre_send_fail = host_runtime.heartbeat_tick(args)
+    assert pre_send_fail["ok"] is False
+    assert pre_send_fail["action"] == "send_failed"
+    assert len(sent) == 0
+
+    send_error[0] = None
+    clock[0] += 180.0
     first = host_runtime.heartbeat_tick(args)
     assert first == {
         "ok": True,
@@ -513,28 +682,104 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     assert len(sent) == 1
     assert "manager-inbox read --attention-only" in str(sent[0]["prompt"])
 
-    # Same unassessed digest on next 3m tick does NOT spam-wake.
+    # 2. Successful delivery deduplicates on next 3m tick.
     clock[0] += 180.0
     second = host_runtime.heartbeat_tick(args)
     assert second["action"] == "skipped"
     assert second["reason"] == "active_wait_or_cooldown"
     assert len(sent) == 1
 
-    # New delegation arrives -> digest changes -> wakes after 60s min inbox cooldown!
-    digest_holder[0] = "digest-req-2"
-    third = host_runtime.heartbeat_tick(args)
-    assert third["action"] == "woken"
-    assert third["reason"] == "pending_inbox_attention"
-    assert len(sent) == 2
+    # 3. Preview (--dry-run) when inbox appears empty does NOT touch state file bytes,
+    # and restoring the same digest does NOT trigger a second delivery!
+    state_files = list((tmp_path / "state").glob("*.json"))
+    assert len(state_files) == 1
+    state_file = state_files[0]
+    bytes_before_preview = state_file.read_bytes()
 
-    # Once all delegations are assessed (digest=None), state clears last_woken_inbox_digest.
-    digest_holder[0] = None
+    probe_holder[0] = PendingInboxAttentionProbe(status="empty", digest=None)
+    preview_empty = host_runtime.heartbeat_tick(make_args(dry_run=True))
+    assert preview_empty["action"] == "skipped"
+    assert state_file.read_bytes() == bytes_before_preview
+
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-1")
+    after_preview_restore = host_runtime.heartbeat_tick(args)
+    assert after_preview_restore["action"] == "skipped"
+    assert len(sent) == 1
+
+    # 4. Transient unavailable inbox read (both real probe on missing registry and mocked
+    # unavailable status) preserves last_woken_inbox_digest so deduplication survives!
+    real_unavail = probe_pending_inbox_attention(
+        runtime_root=tmp_path / "missing-rt",
+        registry_path=tmp_path / "missing-reg.json",
+        goal_id="goal-agy",
+        agent_id="antigravity",
+    )
+    assert real_unavail.status == "unavailable"
+
+    probe_holder[0] = real_unavail
+    clock[0] += 180.0
+    during_unavail = host_runtime.heartbeat_tick(args)
+    assert during_unavail["action"] == "skipped"
+    assert json.loads(state_file.read_text(encoding="utf-8")).get("last_woken_inbox_digest") == "digest-req-1"
+
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-1")
+    clock[0] += 180.0
+    after_unavail_restore = host_runtime.heartbeat_tick(args)
+    assert after_unavail_restore["action"] == "skipped"
+    assert len(sent) == 1
+
+    # 5. Ambiguous post-dispatch timeout does NOT blindly resend while receipt is unverified,
+    # and promotes to committed once the conversation transcript shows receipt!
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-2")
+    send_error[0] = CodexChatAgentError("rpc_timeout", gate=None)
+    ambig_fail = host_runtime.heartbeat_tick(args)
+    assert ambig_fail["ok"] is False
+    assert ambig_fail["action"] == "send_failed"
+    assert len(sent) == 1
+
+    send_error[0] = None
+    clock[0] += 180.0
+    held_unverified = host_runtime.heartbeat_tick(args)
+    assert held_unverified["action"] == "skipped"
+    assert held_unverified["reason"] == "ambiguous_wake_unverified"
+    assert len(sent) == 1
+
+    # Simulate host actually having recorded the sent prompt in transcript.jsonl ->
+    # next tick verifies receipt and promotes digest-req-2 to committed without resending!
+    receipt_iso = (
+        datetime.fromtimestamp(clock[0] - 170.0, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    _write_transcript(
+        brain,
+        "conv-agy-1",
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": receipt_iso,
+                "content": host_runtime.bootstrap_prompt(args),
+            }
+        ],
+    )
+    clock[0] += 180.0
+    reconciled = host_runtime.heartbeat_tick(args)
+    assert reconciled["action"] == "skipped"
+    assert reconciled["reason"] == "active_wait_or_cooldown"
+    assert len(sent) == 1
+    promoted_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert promoted_state["last_woken_inbox_digest"] == "digest-req-2"
+    assert "inflight_inbox_wake" not in promoted_state
+
+    # 6. Confirmed empty inbox (status='empty') on real tick clears last_woken_inbox_digest.
+    probe_holder[0] = PendingInboxAttentionProbe(status="empty", digest=None)
     clock[0] += 180.0
     cleared = host_runtime.heartbeat_tick(args)
     assert cleared["action"] == "skipped"
-    state_files = list((tmp_path / "state").glob("*.json"))
-    assert len(state_files) == 1
-    saved_state = json.loads(state_files[0].read_text(encoding="utf-8"))
+    saved_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert "last_woken_inbox_digest" not in saved_state
 
 
