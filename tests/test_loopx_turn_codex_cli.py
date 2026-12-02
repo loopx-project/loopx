@@ -1736,6 +1736,98 @@ def test_native_input_observation_is_opt_in_and_does_not_change_host_result(tmp_
     assert fields["prior_bundles"] == {"trace-old"}
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_codex_cli_restores_raw_context_when_prefetch_source_disappears_at_launch(
+    tmp_path, monkeypatch, capsys, provider,
+):
+    from contextlib import contextmanager
+
+    from loopx.cli import main as cli_main
+    from loopx.control_plane.turn_driver import codex_cli, codex_input_trace
+    from loopx.control_plane.turn_driver.decision_capture import (
+        StagedTurnDecisionCapture, write_decision_capture,
+    )
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    executable, host_calls = _fake_codex(tmp_path)
+    prompt_path = tmp_path / "prompt.txt"
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_calls))
+    monkeypatch.setenv("FAKE_CODEX_PROMPT_CAPTURE", str(prompt_path))
+    monkeypatch.setenv("CODEX_ROLLOUT_TRACE_ROOT", str(tmp_path / "trace"))
+    trace_inputs: list[str] = []
+    monkeypatch.setattr(codex_input_trace, "record_codex_input_source",
+                        lambda _root, **fields: trace_inputs.append(fields["text"]))
+
+    raw_history = [{"log": f"original exploration event and result {i} " * 6} for i in range(90)]
+    staged_marker = "staged content from the removed capture"
+    capture = tmp_path / "prefetch-source.json"
+    digest = write_decision_capture(capture, {"summary": staged_marker, "history": raw_history})
+    original_publish = StagedTurnDecisionCapture.publish_for_host
+
+    def publish(self, request):
+        plan, bound = original_publish(self, request)
+        return plan, {**bound, "exploratory_context": raw_history}
+
+    original_transport = codex_cli.run_host_process
+
+    def remove_source_at_launch(*args, launch_guard, **kwargs):
+        @contextmanager
+        def remove_before_delivery():
+            with launch_guard():
+                capture.unlink()
+                yield
+
+        return original_transport(*args, launch_guard=remove_before_delivery, **kwargs)
+
+    monkeypatch.setattr(StagedTurnDecisionCapture, "publish_for_host", publish)
+    monkeypatch.setattr(codex_cli, "run_host_process", remove_source_at_launch)
+    prefetch = {
+        "enabled": True, "initiator": "turn_driver", "context_epoch": "fixture-native-launch",
+        "prefetch_command": [sys.executable, "-m", "loopx.cli", "--format", "json",
+            "quota", "context-read", "--capture-file", str(capture),
+            "--capture-sha256", digest, "--select", "/summary"],
+        "timeout_ms": 10000, "max_output_bytes": 4096,
+        "reclaimed_turns": 18, "dropped_failures": 1,
+        "failure_facts": ["previous fixture failed"], "open_obligations": ["check the original work"],
+        "source_ref": {"path": str(capture), "sha256": digest},
+        "baseline_bytes": capture.stat().st_size, "replace_exploratory_context": True,
+    }
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "codex-cli", "--execution-mode", "isolated-headless", "--project", str(project),
+        "--codex-bin", str(executable), "--no-global-sync", "--execute"]
+    code = cli_main([
+        *route, "--turn-instance-id", "native-epoch-launch", "--epoch-prefetch-json", json.dumps(prefetch),
+        "--validation-command-json", json.dumps([sys.executable, "-c", "import sys; sys.stdin.read()"]),
+    ])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0 and result["status"] == "committed", result
+    prompt = prompt_path.read_text(encoding="utf-8")
+    delivered = json.loads(prompt.split("Turn request:\n", 1)[1])
+    assert delivered["exploratory_context"] == raw_history
+    assert delivered["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert staged_marker not in prompt
+    assert trace_inputs == [prompt]
+    receipt = result["epoch_prefetch"]
+    assert receipt["fallback_reason"] == "source_digest_mismatch"
+    assert receipt["net_savings_bytes"] == receipt["round_trips_saved"] == 0
+    journal = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=result["resume_turn_key"])
+    original_journal = journal.read_bytes()
+    assert json.loads(original_journal)["epoch_prefetch"] == receipt
+
+    code = cli_main([*route, "--resume-turn-instance-id", "native-epoch-launch"])
+    replay = json.loads(capsys.readouterr().out)
+    assert code == 0 and replay["replayed"], replay
+    assert replay["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert len(host_calls.read_text(encoding="utf-8").splitlines()) == 1
+    assert trace_inputs == [prompt] and journal.read_bytes() == original_journal
+
+
 def test_public_e2e_smoke_runs_n_transactions_on_one_session() -> None:
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(

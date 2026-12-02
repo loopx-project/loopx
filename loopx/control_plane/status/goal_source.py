@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..content_digest import BARE_SHA256_PATTERN
+from ..effect_runtime import effect_runtime_request_scope
 from ..quota.ledger_readback import _copied_goal_run_file_name
 from ..runtime.time import parse_timestamp
 from ...chat.completed_todos import CompletedTodoPages
@@ -508,6 +509,7 @@ class GoalSourceReader:
         return {"ok": True, "goal_id": goal_id, "source": source.describe(),
                 "execution_ref": execution_ref, **detail}
 
+    @effect_runtime_request_scope()
     def document(self, goal_id):
         from ..effect_runtime import effect_runtime_result
 
@@ -606,6 +608,7 @@ class GoalSourceCatalog:
             reader = self._readers[source.namespace]
         return row, reader
 
+    @effect_runtime_request_scope()
     def status(self, goal_id, registry=None):
         resolved = self.resolve(goal_id, registry)
         if resolved is None:

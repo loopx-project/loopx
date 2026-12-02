@@ -109,7 +109,10 @@ def test_real_unresolved_replan_dispatches_once_across_return_and_restart(tmp_pa
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_replan(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("linked_after_ack", [False, True])
+def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_replan(
+    tmp_path, monkeypatch, provider, linked_after_ack,
+):
     call, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
     args = _args(fake_cli=Path(sys.executable).parent / "loopx", state_file=tmp_path / "worker-state.json",
                  wake_cmd="controlled-original-turn", quota_timeout_seconds=90)
@@ -145,6 +148,13 @@ def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_rep
     assert readback["read_status"] == "read"
     assert readback["rows"][0]["status"] == "replan_outcome_unknown"
     assert readback["rows"][0]["turn_instance_id"] == TURN
+    if linked_after_ack:
+        from loopx.global_registry import sync_project_registry_to_global
+
+        projection = sync_project_registry_to_global(registry_path=Path(args.registry),
+            runtime_root_override=str(tmp_path / "shared-runtime"), goal_id=GOAL)
+        assert projection["ok"], projection
+        args.registry, args.runtime_root = projection["global_registry"], None
     current_turn[0] = "current-work-after-lost-ack"
     # A changed current Turn / frontier cannot resolve the original debt.
     assert worker.run_worker(args) != 0
@@ -164,6 +174,7 @@ def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_rep
     assert state["replan_attempts"][0]["settlement_identity"] == recovery["identity"]
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
+    args.runtime_root = str(runtime)
     assert _worker_readback(args) is None
 
 
@@ -353,6 +364,7 @@ def test_settled_replan_host_failure_allows_only_verified_next_work(tmp_path, mo
     args.registry, args.runtime_root = str(tmp_path / "registry.json"), str(runtime)
     args.goal_id, args.agent_id, args.quota_timeout_seconds, args.once = GOAL, AGENT, 90, True
     real_quota = worker.run_quota_should_run
+    real_wake = worker._run_wake
     turn, decisions, requests, original = [TURN], [], [], {}
 
     def quota(command, **kwargs):
@@ -360,10 +372,8 @@ def test_settled_replan_host_failure_allows_only_verified_next_work(tmp_path, mo
         decisions.append(packet)
         return packet
 
-    session = {"binding_scope": "agent", "session_id": "session-a"}
-
     def host(*command, **kwargs):
-        requests.append(kwargs.get("environment", {}).get("LOOPX_HOST_RETRY_SESSION_ID"))
+        requests.append(kwargs["environment"]["LOOPX_HOST_RETRY_SESSION_ID"])
         if len(requests) == 1:
             identity = decisions[-1]["heartbeat_receipt"]["settlement_identity"]
             successor = _add(call, identity["replan_obligation_id"])
@@ -373,13 +383,10 @@ def test_settled_replan_host_failure_allows_only_verified_next_work(tmp_path, mo
             spent = call(*shlex.split(actions[1])[1:])
             assert spent["appended"] is True and spent["settlement_progress"]["state"] == "settled"
             original.update(identity=identity, successor=successor["todo_id"], spend=actions[1])
-            receipt = {"ok": False, "session": session, "host_failure": {
-                "schema_version": "loopx_turn_host_failure_v0", "kind": "provider_capacity",
-                "attempt": 1, "retryable": True, "retry": {
-                    "strategy": "same_configuration", "max_attempts": 3, "backoff_seconds": 30}}}
-            return CappedProcessResult(returncode=1, stdout=json.dumps(receipt).encode())
-        assert decisions[-1]["selected_todo"]["todo_id"] == original["successor"]
-        return CappedProcessResult(returncode=0, stdout=json.dumps({"ok": True, "session": session}).encode())
+        else:
+            assert decisions[-1]["selected_todo"]["todo_id"] == original["successor"]
+        # Exercise the guarded Host process that echoes the dispatched attempt ID.
+        return real_wake(*command, **kwargs)
 
     monkeypatch.setattr(worker, "run_quota_should_run", quota)
     monkeypatch.setattr(worker, "_run_wake", host)

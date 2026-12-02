@@ -334,11 +334,35 @@ def _admission_scope(payload: dict[str, Any], args: argparse.Namespace) -> dict[
 
 def _same_replan_scope(left: dict[str, Any], right: dict[str, Any]) -> bool:
     a, b = _attempt_scope(left), _attempt_scope(right)
-    if any(a[key] != b[key] for key in ("registry", "runtime_root", "goal_id", "agent_id")):
+    if any(a[key] != b[key] for key in ("runtime_root", "goal_id", "agent_id")):
         return False
     # Losing or gaining an exact identity is not proof that old work ended.
     # Only two different, positively known lifetimes can separate this route.
-    return a["goal_ref"] is None or b["goal_ref"] is None or a["goal_ref"] == b["goal_ref"]
+    if a["goal_ref"] is not None and b["goal_ref"] is not None and a["goal_ref"] != b["goal_ref"]:
+        return False
+    if a["registry"] == b["registry"]:
+        return True
+
+    from loopx.control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+
+    # Compare the registered source without changing either recorded route.
+    # Inability to verify two names for the same runtime does not end old work.
+    try:
+        original_route = resolve_goal_source_runtime_route(
+            registry_path=Path(a["registry"]), goal_id=a["goal_id"],
+        )
+        current_route = resolve_goal_source_runtime_route(
+            registry_path=Path(b["registry"]), goal_id=b["goal_id"],
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("worker replan source is unavailable; preserve the original attempt") from exc
+    if (
+        original_route["source_runtime_root"] != a["runtime_root"]
+        or current_route["source_runtime_root"] != b["runtime_root"]
+        or original_route["source_registry"] != current_route["source_registry"]
+    ):
+        raise ValueError("worker replan routes do not verify the same Goal source; preserve the original attempt")
+    return True
 
 
 def _attempt_settlement_identity(attempt: dict[str, Any]) -> SettlementIdentity:
@@ -373,15 +397,17 @@ def _replan_attempt(payload: dict[str, Any], args: argparse.Namespace) -> dict[s
     return attempt
 
 
-def _pending_replan_attempt(state: dict[str, Any], payload: dict[str, Any], args: argparse.Namespace) -> bool:
+def _pending_replan_attempt(
+    state: dict[str, Any], payload: dict[str, Any], args: argparse.Namespace,
+) -> dict[str, Any] | None:
     """Unknown original effects cannot acquire another wake under a new id."""
     unresolved = [attempt for attempt in state.get("replan_attempts", [])
                   if attempt["status"] in {"started", "unknown"}]
     if not unresolved:
-        return False
+        return None
     # Absence of a fresh lifecycle is not evidence that the old one ended.
     scope = _admission_scope(payload, args)
-    return any(_same_replan_scope(attempt, scope) for attempt in unresolved)
+    return next((attempt for attempt in unresolved if _same_replan_scope(attempt, scope)), None)
 
 
 def _host_retry_replan(state: dict[str, Any], payload: dict[str, Any],
@@ -925,11 +951,8 @@ def _run_worker_locked(
                             _log("status=host_failure_hold reason=original_replan_not_retryable "
                                  "next=original_host_recovery goal_complete=false new_wake=false")
                             return 2
-                    if _pending_replan_attempt(state, payload, args) and retry_replan is None:
-                        replan_scope = _admission_scope(payload, args)
-                        original = next(previous for previous in state["replan_attempts"]
-                                        if previous["status"] in {"started", "unknown"}
-                                        and _same_replan_scope(previous, replan_scope))
+                    original = _pending_replan_attempt(state, payload, args) if retry_replan is None else None
+                    if original is not None:
                         _observe_worker_replan(payload, args, original, "replan_outcome_unknown")
                         _log("status=replan_outcome_unknown next=use_original_host_recovery "
                              "goal_complete=false new_wake=false")
@@ -938,8 +961,8 @@ def _run_worker_locked(
                     if attempt is not None:
                         attempts = state.setdefault("replan_attempts", [])
                         original = next((previous for previous in attempts
-                                         if _same_replan_scope(previous, attempt)
-                                         and previous["obligation_id"] == attempt["obligation_id"]), None)
+                                         if previous["obligation_id"] == attempt["obligation_id"]
+                                         and _same_replan_scope(previous, attempt)), None)
                         if original is not None and original is not retry_replan:
                             _observe_worker_replan(payload, args, original, "replan_paused")
                             _log("status=replan_paused reason=unresolved_original_obligation "
