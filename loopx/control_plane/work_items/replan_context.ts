@@ -12,7 +12,8 @@ import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
 import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
-import {passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
+import {passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMeasurementBasis,
+  type MetaGoalVerification} from "./meta_goal_measurements.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
@@ -368,6 +369,7 @@ function hydrateMetaGoal(scoped: JsonObject[], index: number, current: MetaGoalD
 }
 
 type MetaGoalWork = {ref: string; row: JsonObject; writeback: JsonObject; position: number};
+type MetaGoalWorkVerification = {item: MetaGoalWork; result: MetaGoalVerification};
 
 function* metaGoalWorkEvidence(
   scoped: JsonObject[], todoId: unknown, after: JsonObject, settled: SettledTodoWork | undefined,
@@ -386,17 +388,34 @@ function* metaGoalWorkEvidence(
   }
 }
 
-/** Read in append order, newest first, for the lifetime of this question. */
-function* currentCandidateVerifications(
-  work: Iterable<MetaGoalWork>, questionRef: string, basis: MetaGoalMeasurementBasis,
+/** A candidate result retains the position of its first qualified work receipt. */
+function settledQuestionVerifications(
+  recorded: MetaGoalDecision, scoped: JsonObject[],
   settled: SettledTodoWork | undefined,
-) {
+): ReadonlyMap<string, MetaGoalWorkVerification> {
+  const {question} = recorded;
+  const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
+  if (recorded.goal.resolution || !question || !basis?.verification || !settled?.readExecutedMeasurements) return new Map();
+  const byResult = new Map<string, MetaGoalWorkVerification>();
+  for (const item of metaGoalWorkEvidence(scoped, recorded.goal.todo_id, question.row, settled)) {
+    const result = settledMetaGoalVerification(item.writeback, question.ref, basis, settled.readExecutedMeasurements);
+    if (!result) continue;
+    const key = JSON.stringify([result.candidate_ref, result.result_ref]);
+    // The iterator is newest first. Replacing a repeated result with the
+    // earlier receipt also moves it behind the independent retests we passed.
+    byResult.delete(key);
+    byResult.set(key, {item, result});
+  }
+  return new Map([...byResult.values()].map(verification => [verification.item.ref, verification]));
+}
+
+function* currentCandidateVerifications(verifications: Iterable<MetaGoalWorkVerification>) {
   const seen = new Set<string>();
-  for (const item of work) {
-    const result = settledMetaGoalVerification(item.writeback, questionRef, basis, settled?.readExecutedMeasurements);
-    if (!result || seen.has(result.candidate_ref)) continue;
+  for (const verification of verifications) {
+    const {result} = verification;
+    if (seen.has(result.candidate_ref)) continue;
     seen.add(result.candidate_ref);
-    yield {item, result};
+    yield verification;
   }
 }
 
@@ -419,8 +438,8 @@ function metaGoalCitations(
   const passing = new Set<string>();
   if (question && basis && (refs?.length ?? shared.length)) {
     const requested = new Set(refs ?? shared);
-    const candidates = metaGoalWorkEvidence(scoped, goal.todo_id, question.row, settled);
-    for (const {item, result} of currentCandidateVerifications(candidates, question.ref, basis, settled)) {
+    const verifications = settledQuestionVerifications(prior, scoped, settled);
+    for (const {item, result} of currentCandidateVerifications(verifications.values())) {
       if (!(requested.has(item.ref) || !refs && requested.has(workEvidenceRef(item.row))) ||
           !passesMetaGoalVerification(result, basis)) continue;
       passing.add(item.ref);
@@ -488,6 +507,7 @@ function settledMeasurementPreview(
 
 function metaGoalEvidencePreview(
   recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
+  verifications = settledQuestionVerifications(recorded, scoped, settled),
 ): JsonObject[] {
   if (recorded.goal.resolution) return [];
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
@@ -498,11 +518,9 @@ function metaGoalEvidencePreview(
     if (visible.length === limit) break;
   }
   const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
-  const question = basis?.verification ? recorded.question : undefined;
-  if (question && basis) {
+  if (basis && verifications.size) {
     const selected = new Map<string, MetaGoalWork>();
-    const work = metaGoalWorkEvidence(scoped, recorded.goal.todo_id, question.row, settled);
-    for (const {item, result} of currentCandidateVerifications(work, question.ref, basis, settled)) {
+    for (const {item, result} of currentCandidateVerifications(verifications.values())) {
       if (selected.size === 0) selected.set(item.ref, item);
       if (passesMetaGoalVerification(result, basis)) {
         selected.set(item.ref, item);
@@ -519,8 +537,7 @@ function metaGoalEvidencePreview(
   return visible.map(({ref, row, writeback, position}) => {
     const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
       result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
-    const result = question && basis
-      ? settledMetaGoalVerification(writeback, question.ref, basis, settled?.readExecutedMeasurements) : undefined;
+    const result = verifications.get(ref)?.result;
     if (result) preview.verification_result = result;
     // Only the writeback returned by the settlement owner can supply values.
     // A later standalone Explore finding can reuse its Turn ID.
@@ -553,14 +570,13 @@ function todoMetaGoal(
     const current = metaGoalView(previous);
     const basis = previous.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
     const showVerification = request.include_evidence === "latest_verification" || request.include_evidence === true;
+    const verifications = showVerification && !previous.goal.resolution
+      ? settledQuestionVerifications(previous, scoped, settled) : new Map<string, MetaGoalWorkVerification>();
     if (showVerification && !previous.goal.resolution && previous.question && basis?.verification) {
       if (!settled) current.evidence_unavailable = true;
-      for (const {ref, writeback} of metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled)) {
-        const result = settledMetaGoalVerification(writeback, previous.question.ref, basis, settled?.readExecutedMeasurements);
-        if (result) {
-          current.latest_verification = {evidence_ref: ref, verification_result: result};
-          break;
-        }
+      for (const {item, result} of verifications.values()) {
+        current.latest_verification = {evidence_ref: item.ref, verification_result: result};
+        break;
       }
     }
     if (request.include_evidence === true) {
@@ -575,11 +591,14 @@ function todoMetaGoal(
         }
         const writeback = basis?.verification ? settled?.read(row) : null;
         if (basis?.verification && !writeback) current.evidence_unavailable = true;
-        const verification = writeback && basis && questionRef ? settledMetaGoalVerification(writeback, questionRef, basis, settled?.readExecutedMeasurements) : undefined;
+        // A resolved question retains the exact citations it originally accepted.
+        const verification = previous.goal.resolution && writeback && basis && questionRef
+          ? settledMetaGoalVerification(writeback, questionRef, basis, settled?.readExecutedMeasurements)
+          : verifications.get(ref)?.result;
         return {evidence_ref: ref, generated_at: row.generated_at, summary: row.recommended_action ?? row.health_check ?? row.classification ?? null,
           ...(verification ? {verification_result: verification} : {})};
       });
-      current.subsequent_evidence = metaGoalEvidencePreview(previous, scoped, settled);
+      current.subsequent_evidence = metaGoalEvidencePreview(previous, scoped, settled, undefined, verifications);
       if (!settled && !previous.goal.resolution) current.evidence_unavailable = true;
     }
     return {current};

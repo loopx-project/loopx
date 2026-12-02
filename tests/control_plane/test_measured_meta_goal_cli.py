@@ -149,10 +149,10 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
             change_reason="Read peak RSS from the completed batch.", elapsed_seconds=None, limit_seconds=None,
             search_iterations=1, stop_reason="completed", exit_code=replay.returncode, evidence_refs=[result],
             result_ref=result, result_candidate_sha256=digest)
-        work(turn, dict(execution_observation=execution, evidence_refs=[question_ref, result], measurements=[
-            {**profile, "evaluation_ref": "evaluator:independent", "candidate_ref": f"sha256:{digest}", "evidence_ref": result, "value": peak}]),
-            expected_reversal, previous_result)
-        return peak
+        attachment = dict(execution_observation=execution, evidence_refs=[question_ref, result], measurements=[
+            {**profile, "evaluation_ref": "evaluator:independent", "candidate_ref": f"sha256:{digest}", "evidence_ref": result, "value": peak}])
+        work(turn, attachment, expected_reversal, previous_result)
+        return attachment
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
     cold = {**profile, "metric": "cold start", "unit": "ms"}
@@ -201,7 +201,8 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     save("formal-link", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "2", "--execute")
     verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], expected_reversal=True, previous_result=("second-over-budget", 125))
-    verified("earlier-pass", question, [89, 96], build="retested-build", previous_result=("qualifying-build", 95))
+    earlier_proof = verified("earlier-pass", question, [89, 96], build="retested-build",
+                             previous_result=("qualifying-build", 95))
     packet, view, page = review("compare-builds")
     [entry] = view["todo_meta_goals"]
     by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"]}
@@ -218,10 +219,17 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "6", "--execute")
     verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("earlier-pass", 96))
-    for probe in range(5):
+    for probe in range(3):
         verified(f"other-{probe}", "acceptance:different-question", [70 + probe])
+    # A later, settled writeback can carry the exact old proof without executing the candidate.
+    work("repeat-earlier-pass", earlier_proof)
+    verified("other-3", "acceptance:different-question", [73], previous_result=("failed-retest", 114))
     packet, view, page = review("resolve")
     [entry] = view["todo_meta_goals"]
+    repeated = entry["evidence"][1]
+    repeated_readback = cli("history", "--goal-id", g, "--agent-id", a, "--evidence-ref", repeated["evidence_ref"])
+    assert repeated_readback["evidence"]["progress_observation"]["evidence_ids"] == ["check:repeat-earlier-pass"]
+    assert "verification_result" not in repeated
     by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"] if "verification_result" in row}
     later = by_result["result:failed-retest"]
     assert later["verification_result"]["candidate_ref"] == earlier["verification_result"]["candidate_ref"]
@@ -237,7 +245,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert [row["evidence_ref"] for row in current["subsequent_evidence"]] == [row["evidence_ref"] for row in entry["evidence"]]
     continuation = dict(todo_id=todo, previous_decision_ref=entry["decision_ref"])
     save("resolve", packet, {**continuation, "evidence_refs": [passed["evidence_ref"]]}, "subsequent settled work")
-    for citations in ([earlier["evidence_ref"]], [earlier["evidence_ref"], later["evidence_ref"]],
+    for citations in ([repeated["evidence_ref"]], [earlier["evidence_ref"]], [earlier["evidence_ref"], later["evidence_ref"]],
                       [earlier["evidence_ref"], passed["evidence_ref"]]):
         save("resolve", packet, {**continuation, "evidence_refs": citations,
             "resolution": "Adopt the retested build."}, "original threshold")
@@ -266,10 +274,11 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     save("separate-questions", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"],
         evidence_refs=[unrelated["evidence_ref"]], resolution="Use the previous verification."), "original threshold")
     save("separate-questions", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
-    verified("current-build", entry["question_ref"], [90, 93], expected_reversal=False)
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "4", "--execute")
+    current_proof = verified("current-build", entry["question_ref"], [90, 93], expected_reversal=False)
     verified("current-retest", entry["question_ref"], [104], build="current-build", expected_reversal=False, previous_result=("current-build", 93))
     cli("configure-goal", "--goal-id", g, "--no-execution-yardstick-enabled", "--execute")
+    work("repeat-current-build", current_proof)
     guard = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", "after-retest")
     assert guard["effective_action"] == "normal_run"
     _, page = opening("after-retest", guard)

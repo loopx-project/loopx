@@ -857,9 +857,11 @@ keeps the newest applicable verification since the question opened and, when
 available, the most recent candidate verification that still meets the
 threshold. The remaining slots show settled work since the last decision.
 To resolve the question, cite a candidate's latest settled verification under
-the original criterion that meets the threshold. A later settled verification
-of that candidate under the same criterion supersedes its earlier result across
-reviews. When every candidate fails, keep the question open. A question about
+the original criterion that meets the threshold. Each candidate and result
+reference keeps the position and evidence reference of its first qualifying
+settled work. Repeated references remain in work history. A retest under the
+same criterion supersedes the earlier verification when it supplies a distinct
+candidate-bound result reference. When every candidate fails, keep the question open. A question about
 *whether* any candidate qualifies may use a textual criterion that allows a
 negative conclusion.
 
@@ -878,7 +880,9 @@ negative conclusion.
 可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。六条预览中保留本次提问以来最近
 一次适用核验，以及仍然达标的候选中最近的一次核验。其余位置展示上次决定后的已结算工作。
 收口须引用某个候选在原验收条件下最近一次已结算的达标核验。该候选在同一验收条件下
-后来结算的复测可跨复盘替代旧结果。所有候选都未达标时，问题保持未决。若问题允许以
+后来结算的复测提供独立的候选结果引用后，可跨复盘替代旧结果。每个候选和结果引用
+沿用首次满足条件的已结算工作顺序和证据引用；重复引用仍保留在工作历史中。
+所有候选都未达标时，问题保持未决。若问题允许以
 “没有候选达标”作结，可使用文字验收条件。
 
 Keep new questions brief. Put actions and probes in their existing Stride
