@@ -107,6 +107,7 @@ export interface OpenOarSessionParams {
     readonly toolCall?: { readonly name: string; readonly input: string };
     readonly mcpCall?: { readonly name: string; readonly arguments?: Readonly<Record<string, unknown>> };
     readonly mcpCalls?: readonly { readonly name: string; readonly arguments?: Readonly<Record<string, unknown>> }[];
+    readonly nativeChildItems?: readonly Readonly<Record<string, unknown>>[];
     readonly failure?: string;
     readonly exitCode?: number;
     readonly delayMs?: number;
@@ -251,6 +252,56 @@ function serializeLiveEvent(event: Event): Record<string, unknown> {
   return { ...(event as unknown as Record<string, unknown>) };
 }
 
+const NATIVE_CHILD_ITEM_TYPES = new Set(["collabAgentToolCall", "collab_tool_call"]);
+const NATIVE_CHILD_ALLOWED_KEYS = [
+  "type",
+  "id",
+  "tool",
+  "status",
+  "senderThreadId",
+  "sender_thread_id",
+  "receiverThreadIds",
+  "receiver_thread_ids",
+  "agentsStates",
+  "agents_states",
+] as const;
+
+/**
+ * Extract and sanitize a Codex native child collaboration item from an OAR raw
+ * frame. Only opaque identities and completion states are forwarded; private
+ * prompts and arbitrary raw fields are stripped at the OAR Session Host seam.
+ */
+export function extractSanitizedNativeChildItem(
+  record: RawEvent,
+): Record<string, unknown> | null {
+  if (record.kind !== "frame") return null;
+  const native = record.body.native;
+  if (typeof native !== "object" || native === null || Array.isArray(native)) {
+    return null;
+  }
+  const nativeRecord = native as Record<string, unknown>;
+  let candidate: unknown = null;
+  if (record.body.type === "item/completed" || record.body.type === "item.completed") {
+    candidate = nativeRecord.item ?? nativeRecord;
+  } else if (record.body.type === "scripted/tool_end") {
+    candidate = nativeRecord.output;
+  }
+  if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+    return null;
+  }
+  const item = candidate as Record<string, unknown>;
+  if (typeof item.type !== "string" || !NATIVE_CHILD_ITEM_TYPES.has(item.type)) {
+    return null;
+  }
+  const sanitized: Record<string, unknown> = {};
+  for (const key of NATIVE_CHILD_ALLOWED_KEYS) {
+    if (key in item && item[key] !== undefined) {
+      sanitized[key] = item[key];
+    }
+  }
+  return sanitized;
+}
+
 async function callAttachedHttpMcp(
   mcpServers: readonly McpServer[] | undefined,
   toolName: string,
@@ -338,6 +389,11 @@ async function buildScriptedRuntimeForTest(
               turn.signal,
             ),
         );
+      }
+      if (Array.isArray(item.nativeChildItems)) {
+        for (const childItem of item.nativeChildItems) {
+          await turn.tool("__loopx_native_child__", "", async () => childItem);
+        }
       }
       if (Array.isArray(item.chunks) && item.chunks.length > 0) {
         for (const chunk of item.chunks) {
@@ -646,6 +702,22 @@ export class OarSessionHub {
     entry.activeTurnAbort = turnAbort;
     const normalizedInputId = normalizeOarInputId(params.inputId);
     const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
+    const nativeChildItems: Record<string, unknown>[] = [];
+    const unsubscribeRaw = entry.session.rawEvents(
+      (record: RawEvent) => {
+        const childItem = extractSanitizedNativeChildItem(record);
+        if (!childItem) return;
+        nativeChildItems.push(childItem);
+        if (onEvent) {
+          try {
+            onEvent({ kind: "native_child_item", item: childItem });
+          } catch {
+            // Sink write errors must not tear down the session fold.
+          }
+        }
+      },
+      { sessionId: entry.session.id, afterSeq: startSeq },
+    );
     const unsubscribeEvents = onEvent
       ? entry.session.events(
           (event: Event) => {
@@ -672,11 +744,13 @@ export class OarSessionHub {
         session_key: entry.sessionKey,
         native_session_id: entry.session.id,
         grant_id: grant?.grantId ?? null,
+        native_child_items: nativeChildItems,
         ...serializePromptRun(run, entry.session),
       };
     } catch (error) {
       throw normalizeOarError(error);
     } finally {
+      unsubscribeRaw();
       unsubscribeEvents?.();
       if (entry.activeTurnAbort === turnAbort) {
         entry.activeTurnAbort = null;

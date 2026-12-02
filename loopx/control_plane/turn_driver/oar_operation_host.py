@@ -17,6 +17,7 @@ import threading
 from typing import Any
 import uuid
 
+from ...extensions.codex_native_child import native_child_observer
 from ...hosts.dsh.turn_host_adapter import (
     build_oar_dsh_session_params,
     build_result,
@@ -307,21 +308,65 @@ def run_oar_operation_host(
             + json.dumps(continuations, sort_keys=True)
             + request_reference_instruction(request_source is not None)
         )
-        try:
-            prompt_result = client.prompt(
-                {
-                    "sessionKey": session_key,
-                    "input": prompt,
-                    "timeoutMs": int(max(1.0, timeout_seconds) * 1000),
-                    "grant": {
-                        "goalId": lineage["goal_id"],
-                        "turnId": str(request["turn_key"]),
-                        "actorId": lineage["agent_id"],
-                        "allowWrite": sandbox != "read-only",
-                    },
-                },
-                timeout=timeout_seconds + 15.0,
+        child_observer = (
+            native_child_observer(
+                request,
+                runtime_root=runtime_root,
+                lineage=lineage,
+                registry_path=goal_admission.registry_path if goal_admission is not None else None,
             )
+            if host == "codex-cli"
+            else None
+        )
+        observed_child_count = 0
+
+        def _record_native_child(item: Mapping[str, Any]) -> None:
+            if child_observer is None:
+                return
+
+            def _commit() -> None:
+                child_observer.observe(item, session_id=session_id, invocation_id=host_turn_id)
+
+            if goal_admission is None:
+                _commit()
+            else:
+                goal_admission.accept_result(_commit)
+
+        def _on_oar_event(event: Mapping[str, Any]) -> None:
+            nonlocal observed_child_count
+            if event.get("kind") == "native_child_item" and isinstance(event.get("item"), Mapping):
+                observed_child_count += 1
+                _record_native_child(event["item"])
+
+        try:
+            prompt_payload: dict[str, object] = {
+                "sessionKey": session_key,
+                "input": prompt,
+                "timeoutMs": int(max(1.0, timeout_seconds) * 1000),
+                "grant": {
+                    "goalId": lineage["goal_id"],
+                    "turnId": str(request["turn_key"]),
+                    "actorId": lineage["agent_id"],
+                    "allowWrite": sandbox != "read-only",
+                },
+            }
+            if child_observer is not None:
+                prompt_result = client.prompt_stream(
+                    prompt_payload,
+                    on_event=_on_oar_event,
+                    timeout=timeout_seconds + 15.0,
+                )
+                if observed_child_count == 0:
+                    raw_children = prompt_result.get("native_child_items")
+                    if isinstance(raw_children, list):
+                        for item in raw_children:
+                            if isinstance(item, Mapping):
+                                _record_native_child(item)
+            else:
+                prompt_result = client.prompt(
+                    prompt_payload,
+                    timeout=timeout_seconds + 15.0,
+                )
         except FirstPartyHostRuntimeRejected:
             try:
                 client.abort(session_key)
