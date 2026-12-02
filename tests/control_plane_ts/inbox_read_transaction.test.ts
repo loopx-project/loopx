@@ -266,6 +266,23 @@ test("peer-return transport reads remain pending until a concrete model Turn rec
   assert.equal(JSON.parse(readFileSync(delivery, "utf8")).model_turn.turn_instance_id, "turn-b");
 });
 
+test("an incoming scan yields when its work interval expires before the item limit", async t => {
+  const f = fixture(t);
+  const original = f.publish(1);
+  let now = 0;
+  t.mock.method(performance, "now", () => now += 3);
+
+  // Observe work already waiting for the event loop without using wall-clock speed.
+  const nextMessage = "Visible after another ready callback";
+  const update = new Promise<void>(resolve => setImmediate(() => {
+    writeFileSync(join(f.folder, original.request_id + ".json"), JSON.stringify({...original, message: nextMessage}));
+    resolve();
+  }));
+  const page = (await f.call("pending")).result as JsonObject;
+  await update;
+  assert.equal((page.items as JsonObject[])[0].message, nextMessage);
+});
+
 test("a large private agenda lets another runtime request finish before the scan completes", async t => {
   const large = fixture(t), other = fixture(t);
   for (let n = 1; n <= 256; n++) large.publish(n);
