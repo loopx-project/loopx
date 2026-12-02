@@ -834,8 +834,10 @@ def _dispatch_common_command(
 			build_command_reference_payload, render_command_reference_markdown,
 		)
 
+		from .python_install_owner import split_cli_compatibility_ready
+
 		available_commands: frozenset[str] | None = None
-		if _standalone_core():
+		if _standalone_core() and not split_cli_compatibility_ready():
 			selected = set(_available_selected_commands())
 			if _workspace_installed():
 				selected |= _WORKSPACE_COMMANDS
@@ -1014,7 +1016,7 @@ def dispatch_common_command(
 
 
 def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
-	if args.command not in _WORKSPACE_COMMANDS and args.command != "workbench":
+	if args.command not in _WORKSPACE_COMMANDS and args.command not in {"version", "workbench"}:
 		from .control_plane.effect_runtime import effect_runtime_request_scope
 
 		with effect_runtime_request_scope():
@@ -1184,23 +1186,9 @@ def _available_selected_commands() -> frozenset[str]:
 
 
 def _standalone_core() -> bool:
-	if sys.modules.get("loopx.cli") is not None:
-		return False
-	from importlib.machinery import PathFinder
+	from .python_install_owner import active_core_distribution
 
-	package = sys.modules.get(__package__ or "loopx")
-	search_path = list(getattr(package, "__path__", ())) or [
-		str(Path(__file__).resolve().parent)
-	]
-	if PathFinder.find_spec("loopx.cli", search_path) is not None:
-		return False
-	from importlib.metadata import PackageNotFoundError, distribution
-	from .python_install_owner import installed_loopx_distribution
-
-	try:
-		return installed_loopx_distribution(distribution).name == "loopx-core"
-	except PackageNotFoundError:
-		return False
+	return active_core_distribution() is not None
 
 
 def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -> dict[str, Any]:
@@ -1245,17 +1233,16 @@ def _workspace_installed() -> bool:
 
 
 def _run_full_cli(raw_argv: list[str]) -> int:
-	try:
-		from .cli import main as cli_main
-	except ModuleNotFoundError as exc:
-		if exc.name != "loopx.cli" or not _standalone_core():
-			raise
-		# Only the omitted full CLI is optional; never hide a broken dependency.
+	from .python_install_owner import split_cli_compatibility_ready
+
+	if _standalone_core() and not split_cli_compatibility_ready():
 		parser, _ = build_cli_parser()
 		parser.error(
 			"this command or argument is unavailable in the standalone core; "
 			"use its supported CLI options or the ordinary LoopX installation"
 		)
+	from .cli import main as cli_main
+
 	return cli_main(raw_argv)
 
 
@@ -1268,7 +1255,9 @@ def main(argv: list[str] | None = None) -> int:
 	from .help_surface import render_concise_help, top_level_help_requested
 
 	if top_level_help_requested(raw_argv):
-		standalone = _standalone_core()
+		from .python_install_owner import split_cli_compatibility_ready
+
+		standalone = _standalone_core() and not split_cli_compatibility_ready()
 		print(render_concise_help(sys.argv[0] if argv is None else "loopx",
 			standalone_core=standalone, workspace_installed=standalone and _workspace_installed()), end="")
 		return 0

@@ -387,7 +387,6 @@ def test_runtime_projection_diagnostics_bound_one_stalled_source_and_retry(
 def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import importlib.util
     from types import SimpleNamespace
 
     from loopx import release_candidate, release_manifest
@@ -396,14 +395,9 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     from loopx.capabilities.deep_research import catalog_entry as research_catalog
     from loopx.capabilities.issue_fix import catalog_entry as issue_fix_catalog
     from loopx.capabilities.pr_review_queue import catalog_entry as pr_review_catalog
-    from loopx import cli_runtime
+    from loopx import cli_runtime, python_install_owner
 
-    real_find_spec = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, *args, **kwargs: None if name == "loopx.cli" else real_find_spec(name, *args, **kwargs),
-    )
+    monkeypatch.setattr(python_install_owner, "monolithic_cli_available", lambda: False)
     monkeypatch.setattr(
         release_candidate,
         "installed_loopx_distribution",
@@ -453,6 +447,7 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
         (pr_review_catalog, "inspect_pull_request_review_distribution", "loopx-capability-pull-request-review"),
         (issue_fix_catalog, "inspect_issue_fix_workflow_distribution", "loopx-capability-issue-fix"),
         (research_catalog, "inspect_research_workflow_distribution", "loopx-capability-research"),
+        (python_install_owner, "inspect_cli_compatibility_distribution", "loopx-cli-compat"),
     )
     assert tuple(dist for _, _, dist in bindings) == release_manifest._CORE_COMPANION_DISTRIBUTIONS
     for module, attr, dist in bindings:
