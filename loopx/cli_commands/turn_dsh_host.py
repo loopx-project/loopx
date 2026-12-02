@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 import hashlib
+from importlib.metadata import version as version
 import json
 import os
 from pathlib import Path

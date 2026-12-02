@@ -52,6 +52,7 @@ import {
   mapOarTurnOutcomeToLoopxFailure,
   normalizeOarError,
 } from "./error_mapping.ts";
+import { postLoopbackJson } from "./loopback_http.ts";
 import {
   canAttachHttpMcp,
   listOarRuntimeCatalog,
@@ -268,31 +269,29 @@ async function callAttachedHttpMcp(
     accept: "application/json, text/event-stream",
     ...(httpServer.headers ?? {}),
   };
-  const initRes = await fetch(httpServer.url, {
-    method: "POST",
+  const initRes = await postLoopbackJson(httpServer.url, {
     headers,
-    body: JSON.stringify({
+    body: {
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
       params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "scripted", version: "1" } },
-    }),
+    },
     signal,
   });
-  const sessionId = initRes.headers.get("mcp-session-id");
+  const sessionId = initRes.headers["mcp-session-id"];
   const callHeaders = sessionId ? { ...headers, "mcp-session-id": sessionId } : headers;
-  const callRes = await fetch(httpServer.url, {
-    method: "POST",
+  const callRes = await postLoopbackJson(httpServer.url, {
     headers: callHeaders,
-    body: JSON.stringify({
+    body: {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
       params: { name: toolName, arguments: args },
-    }),
+    },
     signal,
   });
-  return callRes.text();
+  return callRes.text;
 }
 
 async function buildScriptedRuntimeForTest(

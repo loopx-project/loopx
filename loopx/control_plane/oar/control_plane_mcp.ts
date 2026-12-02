@@ -22,6 +22,7 @@ import { randomUUID } from "node:crypto";
 import type { HostTool, HostToolResult, McpServer, ServedMcpTools } from "@botiverse/oar";
 
 import { SqliteAuthorityStore } from "../coordination/sqlite_authority_store.ts";
+import { assertLoopbackHttpUrl, postLoopbackJson } from "./loopback_http.ts";
 
 export interface TurnCapabilityGrantInput {
   readonly goalId: string;
@@ -71,8 +72,8 @@ function jsonToolResult(payload: unknown, isError = false): HostToolResult {
  * Only loopback URLs (`http://127.0.0.1:<port>/...`) are accepted.
  */
 export function createLoopbackCallbackTool(config: LoopbackCallbackToolConfig): HostTool {
-  const parsed = new URL(config.callbackUrl);
-  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") {
+  const parsed = assertLoopbackHttpUrl(config.callbackUrl);
+  if (parsed.hostname !== "127.0.0.1") {
     throw new Error("Loopback callback tool URL must target http://127.0.0.1");
   }
   const timeoutMs = Math.max(1_000, Math.min(120_000, config.timeoutMs ?? 30_000));
@@ -90,16 +91,13 @@ export function createLoopbackCallbackTool(config: LoopbackCallbackToolConfig): 
       const timer = setTimeout(() => controller.abort(new Error("callback_timeout")), timeoutMs);
       const linked = AbortSignal.any([signal, controller.signal]);
       try {
-        const response = await fetch(parsed, {
-          method: "POST",
+        const response = await postLoopbackJson(parsed, {
           headers: {
-            "content-type": "application/json",
             "x-loopx-callback-token": config.callbackToken,
           },
-          body: JSON.stringify({ tool: config.name, arguments: input }),
+          body: { tool: config.name, arguments: input },
           signal: linked,
         });
-        const text = await response.text();
         if (!response.ok) {
           return jsonToolResult(
             { ok: false, error: "operation_callback_failed", status: response.status },
@@ -107,7 +105,7 @@ export function createLoopbackCallbackTool(config: LoopbackCallbackToolConfig): 
           );
         }
         return {
-          content: [{ type: "text", text }],
+          content: [{ type: "text", text: response.text }],
         };
       } catch {
         return jsonToolResult(
