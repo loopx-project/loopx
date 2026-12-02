@@ -87,6 +87,15 @@ continue independent validation and settlement on the same attempt. An open or
 ambiguous native attempt stays unresolved. Cross-Turn role continuity and
 same-budget product qualification remain open.
 
+The [existing benchmark worker](../../../benchmark/README.md#c1-controllerworker-conformance)
+can select the same C1 preview and carry its original Turn identity through
+recovery. A local Codex run with fixed model responses on File and SQLite
+verified independent rejection, one debit on success, and receipt replay
+without new model requests. On SQLite, after Core exited before recording the
+result, the worker found the original Turn by its instance ID and resumed at
+validation without a new model request. This qualifies the shared entrypoint.
+Matched accepted outcomes and complete costs remain to be measured.
+
 ### 4.4 Composition this design adds
 
 Execution convergence belongs to C1/C4/C9. Stride already has `next_probe` predictions/adoption conditions and `previous_review`; local choices, execution observations and followthrough also exist. The gap cannot simply be described as having no loop. Inspect real callers to establish whether prior expectations inform work, feedback tests them, the next decision consumes the result, and multiple modules still interpret the same rule.

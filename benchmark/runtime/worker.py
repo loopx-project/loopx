@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -347,6 +348,9 @@ def pending_turn(
     validator = execution.validation_receipt()
     fold_json, fold_sha256 = _resolved_semantic_unit_fold(execution, env)
     expected_mode = execution.context_strategy_mode if execution.context_strategy_mode != "off" else None
+    preview = execution.codex_controller_worker_preview
+    if preview is not None and fold_json is not None:
+        raise ValueError("Controller/Worker preview cannot combine with semantic-unit fold")
     if not path.exists():
         pending = {
             "turn_instance_id": turn_id,
@@ -355,6 +359,11 @@ def pending_turn(
             **({"semantic_unit_fold_json": fold_json} if fold_json is not None else {}),
             **({"context_strategy_mode": expected_mode} if expected_mode is not None else {}),
         }
+        if preview is not None:
+            if execution.timeout_seconds is None:
+                raise ValueError("Controller/Worker preview requires one finite Turn deadline")
+            pending["codex_controller_worker_preview"] = preview
+            pending["codex_role_timeout_seconds"] = execution.timeout_seconds
         atomic_write_private_json(path, pending)
         return pending
     pending = read_json(path.read_text())
@@ -365,6 +374,13 @@ def pending_turn(
         raise ValueError("Pending Turn requires its original semantic_unit_fold configuration")
     if pending.get("context_strategy_mode") != expected_mode:
         raise ValueError("Pending Turn requires its original context_strategy_mode")
+    if pending.get("codex_controller_worker_preview") != preview:
+        raise ValueError("Pending Turn requires its original Controller/Worker selection")
+    if preview is not None:
+        original_timeout = pending.get("codex_role_timeout_seconds")
+        if (type(original_timeout) not in (int, float) or not math.isfinite(original_timeout)
+                or original_timeout <= 0):
+            raise ValueError("Pending Controller/Worker Turn has no original deadline")
     return pending
 
 
@@ -381,6 +397,7 @@ def turn_command(
     elif recover_instance:
         address = ["--resume-turn-instance-id", turn_id, "--retry-failed-turn"]
     fold_json, _ = _resolved_semantic_unit_fold(execution, env)
+    preview = execution.codex_controller_worker_preview
     return loopx_command(env) + [
         "turn",
         "run-once",
@@ -409,6 +426,7 @@ def turn_command(
         env["MODEL_NAME"],
         "--codex-sandbox",
         execution.sandbox,
+        *(["--codex-controller-worker-preview", preview] if preview is not None else []),
         *(["--timeout-seconds", str(execution.timeout_seconds)]
           if execution.timeout_seconds is not None else []),
         "--validation-command-json",
@@ -625,7 +643,7 @@ def _phase_timeout(timeout: float | None, deadline: float | None) -> tuple[float
     return timeout, False
 
 
-def run_once(env: dict[str, str]) -> dict:
+def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None = None) -> dict:
     if env.get("LOOPX_CONTEXT_DELIVERY", "off") not in {"off", "on"}:
         raise ValueError("LOOPX_CONTEXT_DELIVERY supports only off or on")
     stop_hook = env.get("LOOPX_OFFICIAL_STOP_HOOK", "0")
@@ -652,6 +670,7 @@ def run_once(env: dict[str, str]) -> dict:
             if env.get(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV) is None
             else env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV].strip()
         ),
+        codex_controller_worker_preview=codex_controller_worker_preview,
     )
     request_admission = False
     if env.get("LOOPX_PROVIDER_REQUEST_ADMISSION", "off") != "off":
@@ -661,6 +680,8 @@ def run_once(env: dict[str, str]) -> dict:
     stage = env.get("LOOPX_TASK_STAGE", "execute")
     if stage not in {"plan", "execute"} or (stage == "plan" and execution.task_entry != "loopx-planned"):
         raise ValueError("invalid task-entry stage")
+    if codex_controller_worker_preview is not None and stage != "execute":
+        raise ValueError("Controller/Worker preview applies to an admitted execution wake")
     from .research_probe import execution_observation_from_env
 
     observation_producer = execution_observation_from_env(env)
@@ -754,7 +775,7 @@ def run_once(env: dict[str, str]) -> dict:
             if remaining <= reserve:
                 receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
                 return receipt
-            if execution.mode == "heartbeat" or execution.official_stop_hook:
+            if execution.mode == "heartbeat" or execution.official_stop_hook or codex_controller_worker_preview is not None:
                 phase_work_deadline = phase_deadline - reserve
             execution = replace(
                 execution, timeout_seconds=(remaining - reserve if execution.timeout_seconds is None
@@ -889,6 +910,7 @@ def run_once(env: dict[str, str]) -> dict:
                     work_wall_seconds += max(0.0, time.monotonic() - work_started)
             else:
                 pending = {}
+                command_execution = execution
                 if execution.mode == "turn" and stage == "execute":
                     from loopx.file_lock import try_exclusive_file_lock
 
@@ -897,10 +919,14 @@ def run_once(env: dict[str, str]) -> dict:
                         raise RuntimeError("Another benchmark wake owns the pending Turn")
                     pending = pending_turn(pending_path, turn_id, execution, env=env)
                     receipt["turn_instance_id"] = pending["turn_instance_id"]
+                    if codex_controller_worker_preview is not None:
+                        # The product pins this setting to the original Host
+                        # profile. The outer worker still enforces its live phase deadline.
+                        command_execution = replace(execution, timeout_seconds=pending["codex_role_timeout_seconds"])
                 command = (
                     turn_command(
                         env,
-                        execution,
+                        command_execution,
                         pending["turn_instance_id"],
                         pending.get("resume_turn_key"),
                         recover_instance=pending["turn_instance_id"] != turn_id,
@@ -1041,7 +1067,12 @@ def run_once(env: dict[str, str]) -> dict:
     return receipt
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--codex-controller-worker-preview", metavar="SUBDIR",
+        help="Forward the scoped preview to the product Turn on this execution wake.")
+    args = parser.parse_args(argv)
+
     def cancelled(signum, frame):
         raise KeyboardInterrupt("worker cancelled")
 
@@ -1055,7 +1086,10 @@ def main() -> int:
 
         _, hard = resource.getrlimit(resource.RLIMIT_CORE)
         resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
-    receipt = run_once(dict(os.environ))
+    options = {}
+    if args.codex_controller_worker_preview is not None:
+        options["codex_controller_worker_preview"] = args.codex_controller_worker_preview
+    receipt = run_once(dict(os.environ), **options)
     print(json.dumps(receipt))
     if receipt.get("native_goal_outcome") == "cancelled":
         return 130
