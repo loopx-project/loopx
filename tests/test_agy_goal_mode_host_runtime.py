@@ -2958,7 +2958,7 @@ def test_archive_rollback_to_pre_consolidation_release_preserves_saved_commands(
             check=False,
         )
         assert tick_help.returncode == 0, (label, tick_help.stderr)
-        assert "loopx.agy_goal_mode.host_runtime" in tick_help.stdout
+        assert "--cli-bin" in tick_help.stdout
 
     # Incomplete pre-#9510 snapshot missing host_runtime.py must still fail closed.
     (prev_release / "loopx" / "agy_goal_mode" / "host_runtime.py").unlink()
