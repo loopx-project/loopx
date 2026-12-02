@@ -366,6 +366,6 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     work("repeat-current-build", current_proof)
     guard = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", "after-retest")
     assert guard["effective_action"] == "normal_run"
-    _, page = opening("after-retest", guard)
-    check_latest(guard, page, ("current-retest", 104))
-    assert "proxy_order_reversed" not in page
+    _, read = opening("after-retest", guard)
+    check_latest(guard, read["content"], ("current-retest", 104))
+    assert "proxy_order_reversed" not in read["content"] and "next_probe_instruction" not in read
