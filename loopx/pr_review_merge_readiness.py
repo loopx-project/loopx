@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .capabilities.pr_review_queue import build_merge_readiness
+from .capabilities.pr_review_queue.github_source import attach_actions_workflow_ids
 from .pr_review import (
     _as_dict,
     _as_list,
@@ -39,6 +40,8 @@ def fetch_github_pull_request(
     )
     if not isinstance(payload, dict) or payload.get("number") != number:
         raise RuntimeError("GitHub returned an invalid pull-request readback")
+    if wait_for_ci:
+        attach_actions_workflow_ids(payload, repository=repo, cwd=cwd, run_gh_json=_run_gh_json)
     return payload
 
 

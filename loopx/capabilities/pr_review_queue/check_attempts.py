@@ -14,9 +14,25 @@ _SHARD_NAME = re.compile(
     r"/(?P<total>[1-9][0-9]*)\)"
 )
 _ACTIONS_JOB_URL = re.compile(
-    r"https://(?P<repository>[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
+    r"https://github\.com/(?P<repository>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
     r"/actions/runs/(?P<run>[1-9][0-9]*)/job/[1-9][0-9]*(?:\?[^#]*)?"
 )
+
+
+def _matrix_name(item: Mapping[str, Any]) -> re.Match[str] | None:
+    if item.get("__typename") != "CheckRun":
+        return None
+    return _SHARD_NAME.fullmatch(str(item.get("name") or "").strip())
+
+
+def actions_matrix_run(item: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Extract a repository and run ID from an Actions matrix check."""
+    if not _matrix_name(item):
+        return None
+    run = _ACTIONS_JOB_URL.fullmatch(str(item.get("detailsUrl") or "").strip())
+    if run is None:
+        return None
+    return run["repository"].casefold(), run["run"]
 
 
 def _attempt_timestamp(item: Mapping[str, Any]) -> float:
@@ -31,7 +47,16 @@ def _attempt_timestamp(item: Mapping[str, Any]) -> float:
     return 0.0
 
 
-def _attempt_identity(item: Mapping[str, Any]) -> tuple[str, ...] | None:
+def _attempt_identity(
+    item: Mapping[str, Any],
+    matrix: tuple[tuple[str, int, str, int], str, int | None] | None,
+) -> tuple[str, ...] | None:
+    if _matrix_name(item):
+        if matrix is None or matrix[2] is None:
+            # The display name alone cannot fold an Actions matrix check.
+            return None
+        (repository, workflow_id, job, total), _, shard = matrix
+        return ("actions-matrix", repository, str(workflow_id), job, str(total), str(shard))
     name = str(
         item.get("name")
         or item.get("context")
@@ -54,13 +79,15 @@ def _attempt_identity(item: Mapping[str, Any]) -> tuple[str, ...] | None:
 
 def _matrix_check_identity(
     item: Mapping[str, Any],
-) -> tuple[tuple[str, str, str, int], str, int | None] | None:
-    workflow = str(item.get("workflowName") or "").strip().casefold()
-    if item.get("__typename") != "CheckRun" or not workflow:
-        return None
-    name = _SHARD_NAME.fullmatch(str(item.get("name") or "").strip())
-    run = _ACTIONS_JOB_URL.fullmatch(str(item.get("detailsUrl") or "").strip())
+    workflow_ids: Mapping[str, int],
+) -> tuple[tuple[str, int, str, int], str, int | None] | None:
+    name = _matrix_name(item)
+    run = actions_matrix_run(item)
     if not name or not run:
+        return None
+    repository, run_id = run
+    workflow_id = workflow_ids.get(f"{repository}/{run_id}")
+    if type(workflow_id) is not int or workflow_id <= 0:
         return None
     try:
         total = int(name["total"])
@@ -69,21 +96,22 @@ def _matrix_check_identity(
         return None
     if shard is not None and shard > total:
         return None
-    family = (run["repository"].casefold(), workflow, name["job"].casefold(), total)
-    return family, run["run"], shard
+    family = (repository, workflow_id, name["job"].casefold(), total)
+    return family, run_id, shard
 
 
 def _remove_superseded_matrix_placeholders(
     items: list[dict[str, Any]],
+    workflow_ids: Mapping[str, int],
 ) -> list[dict[str, Any]]:
     """Recognize a cancelled Actions job name that never expanded into shards."""
 
-    runs: dict[tuple[str, str, str, int], dict[str, list[tuple[int, float, bool]]]] = defaultdict(
+    runs: dict[tuple[str, int, str, int], dict[str, list[tuple[int, float, bool]]]] = defaultdict(
         lambda: defaultdict(list)
     )
-    cancelled: list[tuple[int, tuple[str, str, str, int], str, float]] = []
+    cancelled: list[tuple[int, tuple[str, int, str, int], str, float]] = []
     for index, item in enumerate(items):
-        identity = _matrix_check_identity(item)
+        identity = _matrix_check_identity(item, workflow_ids)
         started_at = _attempt_timestamp(item) if identity else 0.0
         if identity is None:
             continue
@@ -111,17 +139,18 @@ def _remove_superseded_matrix_placeholders(
 
 def latest_check_attempts(
     items: Sequence[dict[str, Any]],
+    workflow_ids: Mapping[str, int],
 ) -> tuple[list[dict[str, Any]], int]:
     """Drop provably superseded attempts while retaining ambiguous rows."""
 
     original_count = len(items)
     # Inspect the entire run before ordinary name-based retry folding.
-    items = _remove_superseded_matrix_placeholders(list(items))
-    matrix_identities = [_matrix_check_identity(item) for item in items]
+    items = _remove_superseded_matrix_placeholders(list(items), workflow_ids)
+    matrix_identities = [_matrix_check_identity(item, workflow_ids) for item in items]
     occurrences = Counter(identity for identity in matrix_identities if identity is not None)
+    identities = [_attempt_identity(item, matrix) for item, matrix in zip(items, matrix_identities, strict=True)]
     latest_by_identity: dict[tuple[str, ...], float] = {}
-    for item in items:
-        identity = _attempt_identity(item)
+    for item, identity in zip(items, identities, strict=True):
         timestamp = _attempt_timestamp(item)
         if identity is not None and timestamp:
             latest_by_identity[identity] = max(
@@ -129,8 +158,7 @@ def latest_check_attempts(
             )
 
     effective: list[dict[str, Any]] = []
-    for item, matrix_identity in zip(items, matrix_identities, strict=True):
-        identity = _attempt_identity(item)
+    for item, matrix_identity, identity in zip(items, matrix_identities, identities, strict=True):
         timestamp = _attempt_timestamp(item)
         if (
             (matrix_identity is not None and occurrences[matrix_identity] > 1)

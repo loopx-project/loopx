@@ -1314,7 +1314,8 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
         pytest.param({"status": "IN_PROGRESS", "conclusion": ""}, False, id="pending-shard"),
         pytest.param({"conclusion": "FAILURE"}, False, id="failed-shard"),
         pytest.param({"name": "typescript-core (2/3)"}, False, id="duplicate-shard"),
-        pytest.param({"workflowName": "Other Workflow"}, False, id="different-workflow"),
+        pytest.param({"workflowName": "Other Workflow", "detailsUrl":
+                     "https://github.com/owner/repo/actions/runs/103/job/1003"}, False, id="different-workflow"),
         pytest.param({"detailsUrl": "https://github.com/owner/repo/actions/runs/103/job/1003"},
                      False, id="different-run"),
         pytest.param({"detailsUrl": "https://github.com/other/repo/actions/runs/102/job/1003"},
@@ -1344,6 +1345,7 @@ def test_merge_readiness_retires_cancelled_unexpanded_matrix_after_complete_reru
         for shard in range(1, 4)
     ]
     pr["statusCheckRollup"] = [cancelled, *shards[:2]]
+    pr["actions_workflow_ids"] = {"owner/repo/101": 201, "owner/repo/102": 201, "owner/repo/103": 202}
     if last_shard is not None:
         pr["statusCheckRollup"].append({**shards[2], **last_shard})
     if extra_shard_status is not None:
@@ -1370,6 +1372,61 @@ def test_merge_readiness_retires_cancelled_unexpanded_matrix_after_complete_reru
         assert packet["checks"]["superseded"] == 1
     else:
         assert cancelled["name"] in packet["checks"]["failures"]
+
+
+@pytest.mark.parametrize(
+    "proof", ["same", "different-workflow", "wrong-head", "wrong-repo", "duplicate", "missing", "denied"],
+)
+def test_github_matrix_supersession_uses_verified_workflow_identity(monkeypatch, proof):
+    import subprocess
+
+    pr = _merge_ready_pr()
+    failed = {
+        "__typename": "CheckRun", "workflowName": "CI",
+        "name": "checks (${{ matrix.shard }}/1)", "status": "COMPLETED", "conclusion": "CANCELLED",
+        "startedAt": "2026-09-09T11:00:00Z",
+        "detailsUrl": "https://github.com/owner/repo/actions/runs/101/job/1001",
+    }
+    pr["statusCheckRollup"] = [failed, {
+        **failed, "name": "checks (1/1)", "conclusion": "SUCCESS", "startedAt": "2026-09-09T11:05:00Z",
+        "detailsUrl": "https://github.com/owner/repo/actions/runs/102/job/1002",
+    }]
+    runs = [
+        {"id": 101, "head_sha": HEAD_1, "repository": {"full_name": "Owner/Repo"}, "workflow_id": 201},
+        {"id": 102, "head_sha": HEAD_1, "repository": {"full_name": "Owner/Repo"}, "workflow_id": 201},
+    ]
+    if proof == "different-workflow":
+        runs[1]["workflow_id"] = 202
+    elif proof == "wrong-head":
+        runs[1]["head_sha"] = "f" * 40
+    elif proof == "wrong-repo":
+        runs[1]["repository"] = {"full_name": "unrelated/repo"}
+    elif proof == "duplicate":
+        runs.append({**runs[1], "workflow_id": 202})
+    elif proof == "missing":
+        runs.pop()
+
+    reads = []
+
+    def github(args, *, cwd=None):
+        if args[0] == "pr":
+            return dict(pr)
+        assert args == ["api", "--hostname", "github.com", "--method", "GET", "repos/owner/repo/actions/runs",
+                        "-f", f"head_sha={HEAD_1}", "-F", "per_page=100"]
+        reads.append(args)
+        if proof == "denied":
+            raise subprocess.CalledProcessError(1, args)
+        return {"workflow_runs": runs}
+
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", github)
+    scanned = merge_readiness_module.fetch_github_pull_request(repo="owner/repo", number=4110)
+    assert len(reads) == 1
+    packet = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=scanned, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
+        reviewer_login="maintainer", review_threads=_complete_review_threads(), source="github_cli",
+    )
+    assert packet["ready"] is (proof == "same"), packet
+    assert packet["checks"]["superseded"] == int(proof == "same")
 
 
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (
