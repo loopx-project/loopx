@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,7 @@ from loopx.canary import runner
 from loopx.canary.planner import REPO_ROOT
 from loopx.canary.premerge import _gate_status, _run_gate_check, downgrade_inherited_baseline_failures
 from loopx.canary.runner import run_canary_smoke_check
+from loopx.extensions import process_runtime
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX subprocess partial timeout capture")
@@ -63,15 +65,15 @@ def test_timeout_retains_evidence_when_group_exit_is_unconfirmed(
         encoding="utf-8",
     )
     monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_path))
-    terminate = runner.terminate_process_tree
+    terminate = runner.force_terminate_process
 
-    def unconfirmed(process, grace_seconds):
+    def unconfirmed(process, *, process_tree_owned):
         # Retire the actual test process before simulating an unavailable
         # observation, so the retained fixture is safe for pytest to remove.
-        terminate(process, grace_seconds)
+        terminate(process, process_tree_owned=process_tree_owned)
         raise TimeoutError("process group exit could not be confirmed")
 
-    monkeypatch.setattr(runner, "terminate_process_tree", unconfirmed)
+    monkeypatch.setattr(runner, "force_terminate_process", unconfirmed)
     result = run_canary_smoke_check(
         {"command": "python3 examples/timeout.py"}, repo_root=tmp_path, timeout_seconds=2,
     )
@@ -83,6 +85,37 @@ def test_timeout_retains_evidence_when_group_exit_is_unconfirmed(
     assert fixture_root.is_dir()
     assert str(fixture_root) in result["reason"]
     assert "process group exit could not be confirmed" in result["reason"]
+
+
+def test_timeout_preserves_fixture_when_windows_leader_exited_but_pipes_are_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = tmp_path / "examples" / "timeout.py"
+    script.parent.mkdir()
+    script.touch()
+    monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(process_runtime, "os", SimpleNamespace(name="nt"))
+
+    def close():
+        pytest.fail("a descendant can still own the output pipe")
+
+    def communicate(*, timeout):
+        raise subprocess.TimeoutExpired(str(script), timeout, output=b"partial output")
+
+    pipe = SimpleNamespace(close=close)
+    exited_leader = SimpleNamespace(
+        stdout=pipe, stderr=pipe, communicate=communicate, poll=lambda: 0, wait=lambda *, timeout: 0,
+    )
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: exited_leader)
+    result = run_canary_smoke_check(
+        {"command": "python3 examples/timeout.py"}, repo_root=tmp_path, timeout_seconds=2,
+    )
+
+    assert result["status"] == "timed_out"
+    assert result["stdout_tail"] == "partial output"
+    fixture_root, = tmp_path.glob("loopx-smoke-*")
+    assert str(fixture_root) in result["reason"]
+    assert "cleanup unconfirmed after leader exit" in result["reason"]
 
 
 @pytest.mark.parametrize(

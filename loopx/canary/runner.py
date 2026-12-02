@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
-from ..extensions.process_runtime import remove_owned_tree, terminate_process_tree
+from ..extensions.process_runtime import force_terminate_process, remove_owned_tree
 from .planner import (
     REPO_ROOT,
     build_catalog_canary_plan,
@@ -542,8 +542,8 @@ def _run_check(
                     # available to any children whose exit is still uncertain.
                     retain_fixture = True
                     try:
-                        terminate_process_tree(process, grace_seconds=0)
-                    except (OSError, RuntimeError) as error:
+                        force_terminate_process(process, process_tree_owned=True)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                         cleanup_error = f"command cleanup failed; retained {root}: {error}"
                         interrupted.add_note(cleanup_error)
                     else:
