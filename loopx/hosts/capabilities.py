@@ -328,6 +328,18 @@ def _validate_descriptor_fields(
 
 
 @dataclass(frozen=True)
+class NativeSessionFile:
+    """Built-in adapter choice of filename and profile-bound host."""
+
+    suffix: str
+    profile_host: str | None = None
+
+    def require_host(self, host: str) -> None:
+        if self.profile_host is not None and self.profile_host != host:
+            raise ValueError("native session file does not match the selected host")
+
+
+@dataclass(frozen=True)
 class HostHarnessCapabilities:
     """Canonical capability descriptor for a LoopX host harness adapter."""
 

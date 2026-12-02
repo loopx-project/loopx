@@ -5420,3 +5420,42 @@ def test_uses_effect_bound_start_identity_requires_validator_for_generic_cli() -
     assert uses_effect_bound_start_identity(
         "generic-cli", COMPLETE_TURN_HOST_REQUEST_SCHEMA, '["python3", "-c", "pass"]',
     ) is True
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_ordinary_dsh_plan_rejects_operation_transport_in_sdk_file(tmp_path, monkeypatch, provider):
+    import hashlib
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    monkeypatch.chdir(project)
+    lineage = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": "todo_fixture0001"}
+    basename = hashlib.sha256(json.dumps(
+        lineage, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    path = runtime / "goals" / lineage["goal_id"] / "turn-sessions" / f"{basename}.dsh-sdk.json"
+    path.parent.mkdir(parents=True)
+    legacy_sdk = {
+        **lineage,
+        "schema_version": "loopx_managed_cli_session_v1",
+        "host": "dsh",
+        "session_id": "saved-sdk-session",
+        "session_profile_digest": "a" * 64,
+    }
+
+    def plan_action(document):
+        path.write_text(json.dumps(document), encoding="utf-8")
+        before = path.read_bytes()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            assert cli_main([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "turn", "plan", "--goal-id", lineage["goal_id"], "--agent-id", lineage["agent_id"],
+                "--host", "dsh", "--execution-mode", "isolated-headless", "--include-transaction-detail",
+            ]) == 0
+        result = json.loads(output.getvalue())
+        assert result["effects"]["host_invoked"] is False
+        assert path.read_bytes() == before
+        return result["session"]["action"]
+
+    assert plan_action(legacy_sdk) == "resume"
+    assert plan_action({**legacy_sdk, "operation_transport": "dsh-native-operation-tools-v0"}) == "start_new"
