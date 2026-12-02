@@ -93,7 +93,7 @@ def test_operation_preflight_uses_one_checked_source_before_native_boundary(
         def run():
             return dsh_operation_host.run_dsh_operation_host(
                 request, **options, dsh_home=tmp_path / 'dsh-home',
-                operation_module=executable, provider='fixture-provider', max_tokens=128)
+                operation_module=None, provider='fixture-provider', max_tokens=128)
 
     if state == 'valid':
         with pytest.raises(PreflightObserved):

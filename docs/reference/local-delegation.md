@@ -1562,6 +1562,14 @@ official source `2fbf4359` plus explicit npm runtime
 `@deepseek-ai/dsh@0.2.1-alpha.3`; it is not a published Python runtime release.
 SDK/bundled runtime `0.1.5rc1` cannot resume across processes. Do not substitute
 `--dsh-runner`, a replacement home/session, or a changed provider endpoint.
+For built-in OAR tools use `--dsh-operation-module oar` with the OAR-compatible runtime.
+This selection uses OAR MCP and rejects custom Cordis patches before opening a session.
+Keep the original transport on confirmed wake. A saved OAR binding created by an earlier
+migration candidate needs the explicit `oar` selector to continue on OAR.
+
+中文：使用 OAR 内置工具时传入 `--dsh-operation-module oar` 和对应的运行时。
+该入口在启动前拒绝自定义 Cordis 补丁。确认后须沿用原传输；早期迁移候选创建的 OAR 会话须显式选择 `oar`。
+
 The native module, SDK/runtime closure, effective profile, patch and endpoint
 hash are compared again before model input. Missing/corrupt history refuses.
 

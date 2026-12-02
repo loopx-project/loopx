@@ -485,9 +485,10 @@ or whole-plugin compatibility claim.
 The explicit `turn run-once --host dsh --dsh-operation-module /absolute/native-operation.js`
 entry now shares this owner, the existing Todo session planner and the
 operator-granted delegation callback. The module flag is default-off and
-cannot be combined with `--dsh-runner` or another host. The SDK path reported
-`owned_native_sdk`. Its OAR successor reports `owned_oar_mcp` and defers
-runtime qualification until session open. Both report `runtime_qualified: false` at inspection.
+cannot be combined with `--dsh-runner` or another host. An absolute module path selects `owned_native_sdk` and loads that module and any
+`--dsh-cordis` patch on each process start. Select `--dsh-operation-module oar`
+for the built-in MCP tools. This route reports `owned_oar_mcp`, rejects custom
+Cordis patches and defers runtime qualification until session open. Both report `runtime_qualified: false` at inspection.
 File/SQLite qualification uses the actual CLI, SDK and detached callback to
 resume the original persisted session/profile, consume once, reject repetition
 and record `not_executed`; the typed wait remains a rejected delegation rather

@@ -18,7 +18,7 @@ from ..control_plane.turn_driver.codex_sessions import (
     select_codex_cli_session,
 )
 from ..control_plane.turn_driver.execution_profile import managed_execution_profile
-from ..control_plane.turn_driver.host_binding import dsh_output_token_budget
+from ..control_plane.turn_driver.host_binding import dsh_operation_module_path, dsh_output_token_budget
 from ..control_plane.turn_driver.host_failure import BuiltInHostError
 from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
 from ..control_plane.operator_credential import (
@@ -214,7 +214,7 @@ def build_dsh_operation_host_runner(
         "runtime_root": runtime_root, "registry_path": registry_path,
         "project": workspace,
         "dsh_home": resolve_dsh_home(workspace, Path(args.dsh_home) if args.dsh_home else None),
-        "operation_module": Path(args.dsh_operation_module),
+        "operation_module": dsh_operation_module_path(args.dsh_operation_module, args.dsh_cordis),
         "provider": profile["provider"], "model": profile["model"],
         "reasoning_effort": profile["reasoning_effort"],
         "max_tokens": dsh_output_token_budget(args.dsh_max_tokens, operation=True)["max_tokens"],

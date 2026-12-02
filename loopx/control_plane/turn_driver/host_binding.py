@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+from pathlib import Path
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
@@ -62,6 +63,7 @@ MANAGED_EXECUTOR_BINDING_SCHEMA_VERSION = "managed_executor_binding_v0"
 DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION = "dsh_output_token_budget_v0"
 DEFAULT_DSH_OUTPUT_TOKEN_LIMIT = 16_384
 MAX_DSH_OPERATION_OUTPUT_TOKENS = 32_768
+OAR_OPERATION_SELECTOR = "oar"
 OUTPUT_TOKEN_LIMIT_SCOPE = "per_model_request"
 INVALID_OUTPUT_TOKEN_LIMIT = "invalid_output_token_limit"
 # Executor kinds name where a Turn's model work is billed and bounded rather
@@ -163,6 +165,18 @@ def _managed_unavailable_remediation(reason: str | None) -> list[str]:
     ]
 
 
+def dsh_operation_module_path(selector: str, cordis: str | None = None) -> Path | None:
+    """Resolve the CLI selector without treating a module path as built-in tools."""
+    if selector == OAR_OPERATION_SELECTOR:
+        if cordis:
+            raise ValueError("--dsh-cordis requires an absolute native DSH operation module")
+        return None
+    path = Path(selector)
+    if not path.is_absolute():
+        raise ValueError("--dsh-operation-module must be an absolute compiled module path or 'oar'")
+    return path
+
+
 def dsh_output_token_budget(max_tokens: int | None = None, *, operation: bool = False) -> dict[str, Any]:
     """Resolve the per-request limit shared by execution and its readback."""
     limit = DEFAULT_DSH_OUTPUT_TOKEN_LIMIT if max_tokens is None else max_tokens
@@ -190,6 +204,8 @@ def _with_operation_transport(
     model: str | None,
     reasoning_effort: str | None,
     dsh_operation_module_configured: bool = False,
+    dsh_oar_tools: bool = False,
+    dsh_module_valid: bool = True,
 ) -> dict[str, Any]:
     if enabled:
         from ..effect_runtime import effect_runtime_result
@@ -198,6 +214,7 @@ def _with_operation_transport(
             "operation.managed_transport.project",
             {"host": host, "sandbox": sandbox,
              "dsh_operation_module_configured": dsh_operation_module_configured,
+             "dsh_oar_tools": dsh_oar_tools, "dsh_module_valid": dsh_module_valid,
              "model": model, "reasoning_effort": reasoning_effort},
         )
         binding["operation_transport"] = observed["transport"]
@@ -220,6 +237,8 @@ def managed_executor_binding(
     max_tokens: int | None = None,
     codex_operation_tools: bool = False,
     dsh_operation_module_configured: bool = False,
+    dsh_operation_module: str | None = None,
+    dsh_cordis: str | None = None,
     codex_sandbox: str = "read-only",
 ) -> dict[str, Any]:
     """Project the executor one planned Turn would run on.
@@ -240,11 +259,19 @@ def managed_executor_binding(
     machine-level fact.
     """
 
+    dsh_oar_tools = dsh_operation_module == OAR_OPERATION_SELECTOR
+    dsh_module_valid = True
+    if dsh_operation_module:
+        dsh_operation_module_configured = True
+        try:
+            dsh_operation_module_path(dsh_operation_module, dsh_cordis)
+        except ValueError:
+            dsh_module_valid = False
     if host == MANAGED_HOST:
         credential_env = configured_operator_credential(environ)
         # OAR checks its executable when opening a session. A passive plan
         # cannot infer its availability from the legacy Python SDK.
-        runtime_available = None if dsh_operation_module_configured else (
+        runtime_available = None if dsh_oar_tools else (
             dsh_runner_configured or dsh_runtime_importable(module_probe)
         )
         operator_credential_bound = bool(credential_env or dsh_runner_configured)
@@ -292,6 +319,7 @@ def managed_executor_binding(
             binding, enabled=codex_operation_tools or dsh_operation_module_configured, host=host,
             sandbox=codex_sandbox, model=profile["model"], reasoning_effort=profile["reasoning_effort"],
             dsh_operation_module_configured=dsh_operation_module_configured,
+            dsh_oar_tools=dsh_oar_tools, dsh_module_valid=dsh_module_valid,
         )
     individual_profile: str | None = None
     if host == INDIVIDUAL_TURN_HOST and (model or reasoning_effort):
@@ -321,28 +349,27 @@ def managed_executor_binding(
         binding, enabled=codex_operation_tools or dsh_operation_module_configured, host=host,
         sandbox=codex_sandbox, model=model, reasoning_effort=reasoning_effort,
         dsh_operation_module_configured=dsh_operation_module_configured,
+        dsh_oar_tools=dsh_oar_tools, dsh_module_valid=dsh_module_valid,
     )
 
 
-def turn_host_arg_option(host_args: Sequence[str], name: str) -> str | None:
+def turn_host_arg_option(host_args: Sequence[str], name: str, *, strip: bool = True) -> str | None:
     """Return the value the Turn CLI will use for one repeatable argv option."""
     args = [str(value) for value in host_args]
     selected: str | None = None
     for index, value in enumerate(args):
-        if value.startswith(f"{name}="):
-            candidate = value.partition("=")[2].strip()
-            if not candidate:
-                return None
-            selected = candidate
         if value == name:
             if index + 1 >= len(args):
                 return None
-            candidate = args[index + 1].strip()
-            # argparse treats another option token as a missing value for this
-            # option. Keep the read model fail-closed in the same case.
-            if not candidate or candidate.startswith("--"):
-                return None
-            selected = candidate
+            raw = args[index + 1]
+        elif value.startswith(f"{name}="):
+            raw = value.partition("=")[2]
+        else:
+            continue
+        candidate = raw.strip() if strip else raw
+        if (strip and not candidate) or (value == name and candidate.startswith("--")):
+            return None
+        selected = candidate or None
     return selected
 
 
@@ -361,7 +388,7 @@ def managed_executor_binding_from_host_args(
     """
 
     host = turn_host_arg_option(host_args, "--host") or "unknown"
-    operation_module = bool(turn_host_arg_option(host_args, "--dsh-operation-module"))
+    operation_module = turn_host_arg_option(host_args, "--dsh-operation-module", strip=False)
     max_tokens = None
     if host == MANAGED_HOST and operation_module:
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -395,7 +422,8 @@ def managed_executor_binding_from_host_args(
             else None
         ),
         codex_operation_tools="--codex-operation-tools" in host_args,
-        dsh_operation_module_configured=operation_module,
+        dsh_operation_module=operation_module,
+        dsh_cordis=turn_host_arg_option(host_args, "--dsh-cordis", strip=False),
         max_tokens=max_tokens,
         codex_sandbox=turn_host_arg_option(host_args, "--codex-sandbox") or "read-only",
     )

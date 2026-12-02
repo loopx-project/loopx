@@ -126,6 +126,7 @@ def managed_executor_cli_binding(
             else None
         ),
         codex_operation_tools=bool(getattr(args, "codex_operation_tools", False)),
-        dsh_operation_module_configured=bool(getattr(args, "dsh_operation_module", None)),
+        dsh_operation_module=getattr(args, "dsh_operation_module", None),
+        dsh_cordis=getattr(args, "dsh_cordis", None),
         codex_sandbox=getattr(args, "codex_sandbox", "read-only"),
     )

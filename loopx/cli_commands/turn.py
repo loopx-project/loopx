@@ -23,6 +23,7 @@ from ..control_plane.turn_driver import (
     load_loopx_turn_plan_from_journal,
     resolve_turn_session_scope,
 )
+from ..control_plane.turn_driver.host_binding import dsh_operation_module_path
 from .turn_inspection import handle_turn_journal_inspection
 from .turn_registration import register_turn_commands as register_turn_commands
 from .turn_rendering import (
@@ -255,8 +256,8 @@ def _handle_turn_command_scoped(
             args.host != "dsh" or getattr(args, "dsh_runner", None)
         ):
             raise ValueError("--dsh-operation-module requires the dsh SDK host without --dsh-runner")
-        if dsh_operation_module and not Path(dsh_operation_module).is_absolute():
-            raise ValueError("--dsh-operation-module must be an absolute compiled module path")
+        if dsh_operation_module:
+            dsh_operation_module_path(dsh_operation_module, getattr(args, "dsh_cordis", None))
         operation_tools = bool(getattr(args, "codex_operation_tools", False) or dsh_operation_module)
         request_file = getattr(args, "operation_request_file", None)
         request_sha256 = getattr(args, "operation_request_sha256", None)

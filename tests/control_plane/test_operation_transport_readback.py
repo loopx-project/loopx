@@ -119,7 +119,7 @@ def test_dsh_operation_budget_matches_cli_inspection(service, monkeypatch, limit
 
     root, runner = service
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-token")
-    argv = ["--host=dsh", "--dsh-operation-module", str(root / "operation.js"),
+    argv = ["--host=dsh", "--dsh-operation-module", "oar",
             "--dsh-max-tokens", str(limit)]
     config = json.loads(runner.config.read_text())
     config["bindings"][0]["host_args"] = argv

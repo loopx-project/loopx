@@ -69,20 +69,24 @@ export function resolveOperationSourceRoute(input: JsonObject): JsonObject {
  * remains a host qualification, not something this preflight can establish. */
 export function projectManagedOperationTransport(input: JsonObject): JsonObject {
   const dshTransport = input.host === "dsh" && input.dsh_operation_module_configured === true;
+  const oarTools = dshTransport && input.dsh_oar_tools === true;
   const supportedHosts = input.dsh_operation_module_configured === true ? ["codex-cli", "dsh"] : ["codex-cli"];
   const supportedSandboxes = dshTransport ? [] : ["read-only", "workspace-write"];
   const reason = typeof input.host !== "string" || !supportedHosts.includes(input.host) ? "operation_transport_host_unsupported"
+    : dshTransport && input.dsh_module_valid === false
+      ? (oarTools ? "operation_transport_cordis_unsupported" : "operation_transport_module_path_relative")
     : !dshTransport && (typeof input.sandbox !== "string" || !supportedSandboxes.includes(input.sandbox)) ? "operation_transport_sandbox_unsupported"
     : typeof input.model !== "string" || !ID.test(input.model)
       || typeof input.reasoning_effort !== "string"
       || !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(input.reasoning_effort)
       ? "operation_transport_profile_required" : null;
   const remediation = reason === "operation_transport_host_unsupported" ? ["select_supported_operation_host"]
+    : reason === "operation_transport_cordis_unsupported" || reason === "operation_transport_module_path_relative" ? ["use_absolute_dsh_operation_module"]
     : reason === "operation_transport_sandbox_unsupported" ? ["select_supported_operation_sandbox"]
     : reason === "operation_transport_profile_required" ? ["correct_execution_profile"] : [];
   return {reason, remediation, transport: {schema_version: "loopx_operation_transport_v0",
-    kind: dshTransport ? "owned_oar_mcp" : "owned_app_server",
-    revision: dshTransport ? OAR_DSH_OPERATION_TRANSPORT : "app-server-operation-tools-v0",
+    kind: oarTools ? "owned_oar_mcp" : dshTransport ? "owned_native_sdk" : "owned_app_server",
+    revision: oarTools ? OAR_DSH_OPERATION_TRANSPORT : dshTransport ? "dsh-native-operation-tools-v0" : "app-server-operation-tools-v0",
     supported_hosts: supportedHosts, supported_sandboxes: supportedSandboxes,
     configuration_valid: reason === null, runtime_qualified: false,
     identity_source: "native_thread_turn_metadata", human_confirmation_required: true,
