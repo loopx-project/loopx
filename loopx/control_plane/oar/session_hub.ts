@@ -2,9 +2,11 @@
  * Persistent TypeScript OAR Session Hub (`OarSessionHub`).
  *
  * Co-located with LoopX's TypeScript control plane (Node 24+), this hub owns
- * long-lived OAR `Session` handles, per-turn capability grant fences, bounded
- * `RawEvent` observation streams, and `reduceSessionView` / `reduceConversation`
- * projections across all OAR runtimes.
+ * long-lived OAR `Session` handles, per-turn capability grant fences, real-time
+ * event streaming, redacted `RawEvent` observation, full session control
+ * (`deliver`, `steerOrQueue`, `withdraw`, `abort`, `compact`, `stopTask`,
+ * `answerQuestion`, `syncGoal`, telemetry), and `reduceSessionView` /
+ * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
 import type {
@@ -15,15 +17,22 @@ import {
   failureAdvice,
   initialConversation,
   initialSessionView,
+  initialTaskState,
   promptAndWait,
+  redactRecord,
   reduceConversation,
   reduceSessionView,
+  reduceTaskState,
   type ConversationState,
   type PromptRun,
   type SessionView,
+  type TaskState,
 } from "@botiverse/oar/observe";
 import type {
+  CompactionOutcome,
   ControlOutcome,
+  DeliverOptions,
+  Event,
   McpServer,
   RawEvent,
   Session,
@@ -34,15 +43,24 @@ import type {
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
+  createLoopbackCallbackTool,
   LoopxControlPlaneMcpBridge,
+  type LoopbackCallbackToolConfig,
   type TurnCapabilityGrantInput,
 } from "./control_plane_mcp.ts";
 import {
+  mapOarTurnOutcomeToLoopxFailure,
+  normalizeOarError,
+} from "./error_mapping.ts";
+import {
   canAttachHttpMcp,
+  listOarRuntimeCatalog,
   loadOarRuntime,
   loadedOarRuntimeIds,
+  probeAllOarRuntimes,
   probeOarRuntime,
   resolveOarRuntimeId,
+  resolveRuntimeInstallation,
   type OarBuiltinRuntimeId,
 } from "./runtime_loader.ts";
 import {
@@ -55,6 +73,7 @@ export interface OpenOarSessionParams {
   readonly runtimeId: string;
   readonly cwd: string;
   readonly permissionMode?: LoopxPermissionMode;
+  readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
   readonly serviceTier?: string;
@@ -66,14 +85,31 @@ export interface OpenOarSessionParams {
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly additionalDirectories?: readonly string[];
   readonly disallowedTools?: readonly string[];
+  readonly toolScope?: "read_only" | "disabled" | "default";
+  readonly writeDirectory?: string;
+  readonly executablePath?: string;
   readonly env?: Readonly<Record<string, string | null>>;
   readonly launchArgs?: readonly string[];
   readonly mcpServers?: readonly McpServer[];
   readonly attachControlPlaneMcp?: boolean;
+  readonly callbackTools?: readonly LoopbackCallbackToolConfig[];
   readonly retainedBytes?: number;
   readonly goals?: boolean;
   readonly userQuestions?: "host";
   readonly endTurnProcessesOnAbort?: boolean;
+  readonly sessionLogUpload?: "off";
+  readonly nativeMemoryDefault?: "off";
+  readonly scriptedTurns?: readonly {
+    readonly text?: string;
+    readonly chunks?: readonly string[];
+    readonly thought?: string;
+    readonly toolCall?: { readonly name: string; readonly input: string };
+    readonly mcpCall?: { readonly name: string; readonly arguments?: Readonly<Record<string, unknown>> };
+    readonly mcpCalls?: readonly { readonly name: string; readonly arguments?: Readonly<Record<string, unknown>> }[];
+    readonly failure?: string;
+    readonly exitCode?: number;
+    readonly delayMs?: number;
+  }[];
 }
 
 export interface SendPromptParams {
@@ -82,6 +118,14 @@ export interface SendPromptParams {
   readonly inputId?: string;
   readonly timeoutMs?: number;
   readonly grant?: TurnCapabilityGrantInput;
+}
+
+export interface DeliverPromptParams {
+  readonly sessionKey: string;
+  readonly input: string;
+  readonly inputId?: string;
+  readonly when?: DeliverOptions["when"];
+  readonly maxWaitMs?: number;
 }
 
 export interface SteerOrQueueParams {
@@ -95,6 +139,8 @@ export interface ReadRecordsParams {
   readonly afterSeq?: number;
   readonly limit?: number;
   readonly includeView?: boolean;
+  readonly includeConversation?: boolean;
+  readonly includeTasks?: boolean;
 }
 
 export interface SyncGoalParams {
@@ -110,6 +156,11 @@ export interface AnswerQuestionParams {
   readonly answer: UserQuestionAnswer;
 }
 
+export interface CompactSessionParams {
+  readonly sessionKey: string;
+  readonly timeoutMs?: number;
+}
+
 interface ManagedSessionEntry {
   readonly sessionKey: string;
   readonly runtimeId: string;
@@ -121,12 +172,14 @@ interface ManagedSessionEntry {
   readonly maxBufferedRecords: number;
   view: SessionView;
   conversation: ConversationState;
+  tasks: TaskState;
   readonly openedAtMs: number;
   lastActivityMs: number;
   activeTurnAbort: AbortController | null;
 }
 
 export type RuntimeResolver = (runtimeId: string) => Promise<Runtime>;
+export type StreamEventSink = (event: Record<string, unknown>) => void;
 
 const DEFAULT_MAX_BUFFERED_RECORDS = 4_096;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -158,11 +211,13 @@ function failureAdviceSummary(outcome: TurnOutcome): unknown {
 function serializePromptRun(run: PromptRun, session: Session): Record<string, unknown> {
   const usage = session.usage();
   const status = session.status();
+  const contextUsage = session.contextUsage();
   const base = {
     kind: run.kind,
     seq: usage.seq,
     status: status.value,
     usage: usage.value,
+    context_usage: contextUsage.value,
     model: session.model().value,
     effort: session.effort().value,
   };
@@ -171,12 +226,14 @@ function serializePromptRun(run: PromptRun, session: Session): Record<string, un
       ...base,
       code: run.code,
       reason: run.reason,
+      loopx_failure: null,
     };
   }
   if (run.kind === "handled") {
     return {
       ...base,
       disposition: run.disposition,
+      loopx_failure: null,
     };
   }
   return {
@@ -185,7 +242,120 @@ function serializePromptRun(run: PromptRun, session: Session): Record<string, un
     text: run.text,
     outcome: run.outcome,
     failure_advice: failureAdviceSummary(run.outcome),
+    loopx_failure: mapOarTurnOutcomeToLoopxFailure(run.outcome),
   };
+}
+
+function serializeLiveEvent(event: Event): Record<string, unknown> {
+  return { ...(event as unknown as Record<string, unknown>) };
+}
+
+async function callAttachedHttpMcp(
+  mcpServers: readonly McpServer[] | undefined,
+  toolName: string,
+  args: Readonly<Record<string, unknown>>,
+  signal: AbortSignal,
+): Promise<string> {
+  const httpServer = (mcpServers ?? []).find(
+    (entry): entry is Extract<McpServer, { readonly type: "http" }> =>
+      "type" in entry && entry.type === "http",
+  );
+  if (!httpServer) {
+    throw new Error("no HTTP MCP server attached to scripted session");
+  }
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    ...(httpServer.headers ?? {}),
+  };
+  const initRes = await fetch(httpServer.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "scripted", version: "1" } },
+    }),
+    signal,
+  });
+  const sessionId = initRes.headers.get("mcp-session-id");
+  const callHeaders = sessionId ? { ...headers, "mcp-session-id": sessionId } : headers;
+  const callRes = await fetch(httpServer.url, {
+    method: "POST",
+    headers: callHeaders,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: toolName, arguments: args },
+    }),
+    signal,
+  });
+  return callRes.text();
+}
+
+async function buildScriptedRuntimeForTest(
+  turns: OpenOarSessionParams["scriptedTurns"],
+): Promise<Runtime> {
+  const { scriptedRuntime } = await import("@botiverse/oar/testing");
+  const items = turns && turns.length > 0 ? turns : [{ text: "ok" }];
+  let cursor = 0;
+  return scriptedRuntime({
+    id: "scripted",
+    turn: async (turn) => {
+      const item = items[Math.min(cursor, items.length - 1)]!;
+      cursor += 1;
+      if (typeof item.delayMs === "number" && item.delayMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, item.delayMs);
+          turn.signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve();
+          }, { once: true });
+        });
+        if (turn.signal.aborted) return;
+      }
+      if (typeof item.thought === "string" && item.thought.length > 0) {
+        turn.think(item.thought);
+      }
+      if (item.toolCall) {
+        await turn.tool(item.toolCall.name, item.toolCall.input);
+      }
+      const mcpInvocations = [
+        ...(item.mcpCall ? [item.mcpCall] : []),
+        ...(Array.isArray(item.mcpCalls) ? item.mcpCalls : []),
+      ];
+      for (const invocation of mcpInvocations) {
+        const invocationArgs = invocation.arguments ?? {};
+        await turn.tool(
+          invocation.name,
+          JSON.stringify(invocationArgs),
+          async () =>
+            callAttachedHttpMcp(
+              turn.options.mcpServers,
+              invocation.name,
+              invocationArgs,
+              turn.signal,
+            ),
+        );
+      }
+      if (Array.isArray(item.chunks) && item.chunks.length > 0) {
+        for (const chunk of item.chunks) {
+          turn.say(chunk);
+        }
+      } else if (typeof item.text === "string" && item.text.length > 0) {
+        turn.say(item.text);
+      }
+      if (typeof item.exitCode === "number") {
+        turn.exit(item.exitCode);
+        return;
+      }
+      if (typeof item.failure === "string" && item.failure.length > 0) {
+        throw new Error(item.failure);
+      }
+    },
+  });
 }
 
 export class OarSessionHub {
@@ -241,15 +411,75 @@ export class OarSessionHub {
     };
   }
 
+  listRuntimes(): Record<string, unknown> {
+    return {
+      schema_version: "loopx_oar_runtime_catalog_v0",
+      runtimes: listOarRuntimeCatalog(),
+      loaded_runtimes: loadedOarRuntimeIds(),
+    };
+  }
+
+  listSessions(): Record<string, unknown> {
+    const items = [...this.sessions.values()].map((entry) => ({
+      session_key: entry.sessionKey,
+      runtime_id: entry.runtimeId,
+      native_session_id: entry.session.id,
+      placement: entry.session.placement,
+      status: entry.session.status().value,
+      model: entry.session.model().value,
+      effort: entry.session.effort().value,
+      mcp_attached: entry.mcpAttached,
+      opened_at_ms: entry.openedAtMs,
+      last_activity_ms: entry.lastActivityMs,
+      buffered_records: entry.records.length,
+    }));
+    return {
+      schema_version: "loopx_oar_session_list_v0",
+      active_sessions: items.length,
+      sessions: items,
+    };
+  }
+
   async probeRuntime(
     runtimeId: string,
-    options: { readonly cwd?: string; readonly includeModels?: boolean } = {},
+    options: {
+      readonly cwd?: string;
+      readonly includeModels?: boolean;
+      readonly executablePath?: string;
+    } = {},
   ): Promise<Record<string, unknown>> {
-    const runtime = await this.resolveRuntime(runtimeId);
-    const result = await probeOarRuntime(runtime, options);
+    try {
+      const runtime = await this.resolveRuntime(runtimeId);
+      const result = await probeOarRuntime(runtime, options);
+      return {
+        ...result.probe,
+        ...(result.models !== undefined ? { models: result.models } : {}),
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async probeAllRuntimes(options: {
+    readonly runtimeIds?: readonly string[];
+    readonly cwd?: string;
+    readonly includeModels?: boolean;
+  } = {}): Promise<Record<string, unknown>> {
+    const resolvedIds = options.runtimeIds
+      ?.map((raw) => resolveOarRuntimeId(raw))
+      .filter((id): id is OarBuiltinRuntimeId => id !== null);
+    const probes = await probeAllOarRuntimes({
+      runtimeIds: resolvedIds,
+      cwd: options.cwd,
+      includeModels: options.includeModels,
+    });
     return {
-      ...result.probe,
-      ...(result.models !== undefined ? { models: result.models } : {}),
+      schema_version: "loopx_oar_runtime_probe_all_v0",
+      count: probes.length,
+      runtimes: probes.map((item) => ({
+        ...item.probe,
+        ...(item.models !== undefined ? { models: item.models } : {}),
+      })),
     };
   }
 
@@ -265,10 +495,21 @@ export class OarSessionHub {
       );
     }
 
-    const runtime = await this.resolveRuntime(params.runtimeId);
-    const installation = runtime.installation
-      ? await runtime.installation()
-      : ({ kind: "available", via: "bundled" } as AvailableInstallation);
+    const isScripted =
+      params.runtimeId === "scripted" &&
+      process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME === "1";
+
+    let runtime: Runtime;
+    let installation: Awaited<ReturnType<typeof resolveRuntimeInstallation>>;
+    try {
+      runtime = isScripted
+        ? await buildScriptedRuntimeForTest(params.scriptedTurns)
+        : await this.resolveRuntime(params.runtimeId);
+      installation = await resolveRuntimeInstallation(runtime, params.executablePath);
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+
     if (installation.kind !== "available") {
       throw new EffectRuntimeRequestError(
         `OAR runtime '${runtime.id}' is not available (${installation.kind})`,
@@ -279,13 +520,21 @@ export class OarSessionHub {
     let mcpBridge: LoopxControlPlaneMcpBridge | null = null;
     let mcpAttached = false;
     const mcpServers: McpServer[] = [...(params.mcpServers ?? [])];
+    const callbackHostTools = (params.callbackTools ?? []).map((spec) =>
+      createLoopbackCallbackTool(spec),
+    );
 
-    if (params.attachControlPlaneMcp === true) {
-      if (canAttachHttpMcp(runtime, installation)) {
-        mcpBridge = new LoopxControlPlaneMcpBridge();
+    if (params.attachControlPlaneMcp === true || callbackHostTools.length > 0) {
+      if (isScripted || canAttachHttpMcp(runtime, installation)) {
+        mcpBridge = new LoopxControlPlaneMcpBridge({ extraTools: callbackHostTools });
         const served = await mcpBridge.start();
         mcpServers.push(served.server);
         mcpAttached = true;
+      } else if (callbackHostTools.length > 0) {
+        throw new EffectRuntimeRequestError(
+          `OAR runtime '${runtime.id}' cannot attach HTTP MCP callback tools`,
+          "oar_mcp_unavailable",
+        );
       }
     }
 
@@ -295,8 +544,9 @@ export class OarSessionHub {
         {
           cwd: params.cwd,
           permissionMode: params.permissionMode ?? "workspace_write",
+          provider: params.provider,
           model: params.model,
-          effort: params.effort,
+          effort: isScripted ? undefined : params.effort,
           serviceTier: params.serviceTier,
           resume: params.resume,
           fork: params.fork,
@@ -306,6 +556,8 @@ export class OarSessionHub {
           outputSchema: params.outputSchema,
           additionalDirectories: params.additionalDirectories,
           disallowedTools: params.disallowedTools,
+          toolScope: params.toolScope,
+          writeDirectory: params.writeDirectory,
           env: params.env,
           launchArgs: params.launchArgs,
           mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
@@ -313,11 +565,22 @@ export class OarSessionHub {
           goals: params.goals,
           userQuestions: params.userQuestions,
           endTurnProcessesOnAbort: params.endTurnProcessesOnAbort,
+          sessionLogUpload: params.sessionLogUpload,
+          nativeMemoryDefault: params.nativeMemoryDefault,
         },
         installation,
       );
 
       const session = await runtime.session(installation, built.sessionOptions);
+      if (mcpBridge) {
+        mcpBridge.setUsageProvider(() => ({
+          usage: session.usage().value,
+          context_usage: session.contextUsage().value,
+          model: session.model().value,
+          effort: session.effort().value,
+        }));
+      }
+
       const records: RawEvent[] = [];
       const entry: ManagedSessionEntry = {
         sessionKey,
@@ -330,6 +593,7 @@ export class OarSessionHub {
         maxBufferedRecords: this.maxBufferedRecords,
         view: initialSessionView(session.id),
         conversation: initialConversation(),
+        tasks: initialTaskState(),
         openedAtMs: Date.now(),
         lastActivityMs: Date.now(),
         activeTurnAbort: null,
@@ -338,12 +602,14 @@ export class OarSessionHub {
       const unsub = session.rawEvents(
         (record: RawEvent) => {
           entry.lastActivityMs = Date.now();
-          entry.records.push(record);
+          const sanitized = redactRecord(record);
+          entry.records.push(sanitized);
           if (entry.records.length > entry.maxBufferedRecords) {
             entry.records.splice(0, entry.records.length - entry.maxBufferedRecords);
           }
-          entry.view = reduceSessionView(entry.view, record, session.id);
-          entry.conversation = reduceConversation(entry.conversation, record, session.id);
+          entry.view = reduceSessionView(entry.view, sanitized, session.id);
+          entry.conversation = reduceConversation(entry.conversation, sanitized, session.id);
+          entry.tasks = reduceTaskState(entry.tasks, sanitized);
         },
         { sessionId: session.id, afterSeq: -1 },
       );
@@ -364,11 +630,14 @@ export class OarSessionHub {
       if (mcpBridge) {
         await mcpBridge.close();
       }
-      throw error;
+      throw normalizeOarError(error);
     }
   }
 
-  async sendPrompt(params: SendPromptParams): Promise<Record<string, unknown>> {
+  async sendPrompt(
+    params: SendPromptParams,
+    onEvent?: StreamEventSink,
+  ): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(params.sessionKey);
     entry.lastActivityMs = Date.now();
     const grant = params.grant && entry.mcpBridge
@@ -377,6 +646,22 @@ export class OarSessionHub {
     const turnAbort = new AbortController();
     entry.activeTurnAbort = turnAbort;
     const normalizedInputId = normalizeOarInputId(params.inputId);
+    const startSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
+    const unsubscribeEvents = onEvent
+      ? entry.session.events(
+          (event: Event) => {
+            try {
+              onEvent(serializeLiveEvent(event));
+            } catch {
+              // Sink write errors must not tear down the session fold.
+            }
+          },
+          {
+            cursor: { sessionId: entry.session.id, afterSeq: startSeq },
+            coalesceText: { maxHoldMs: 40 },
+          },
+        )
+      : null;
     try {
       const run = await promptAndWait(entry.session, params.input, {
         ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
@@ -390,7 +675,10 @@ export class OarSessionHub {
         grant_id: grant?.grantId ?? null,
         ...serializePromptRun(run, entry.session),
       };
+    } catch (error) {
+      throw normalizeOarError(error);
     } finally {
+      unsubscribeEvents?.();
       if (entry.activeTurnAbort === turnAbort) {
         entry.activeTurnAbort = null;
       }
@@ -401,19 +689,73 @@ export class OarSessionHub {
     }
   }
 
+  async deliver(params: DeliverPromptParams): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(params.sessionKey);
+    entry.lastActivityMs = Date.now();
+    const normalizedInputId = normalizeOarInputId(params.inputId);
+    try {
+      const deliverOptions: DeliverOptions =
+        params.when === "interrupt"
+          ? {
+              ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+              when: "interrupt",
+              maxWaitMs: params.maxWaitMs ?? 5_000,
+            }
+          : {
+              ...(normalizedInputId !== undefined ? { inputId: normalizedInputId } : {}),
+              ...(params.when !== undefined ? { when: params.when } : {}),
+            };
+      const result = await entry.session.deliver(params.input, deliverOptions);
+      return {
+        schema_version: "loopx_oar_deliver_result_v0",
+        session_key: entry.sessionKey,
+        result,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
   async steerOrQueue(params: SteerOrQueueParams): Promise<Record<string, unknown>> {
     const entry = this.requireEntry(params.sessionKey);
     entry.lastActivityMs = Date.now();
     const normalizedInputId = normalizeOarInputId(params.inputId);
-    const result = await entry.session.steerOrQueue(
-      params.input,
-      normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
-    );
-    return {
-      schema_version: "loopx_oar_steer_result_v0",
-      session_key: entry.sessionKey,
-      result,
-    };
+    try {
+      const result = await entry.session.steerOrQueue(
+        params.input,
+        normalizedInputId !== undefined ? { inputId: normalizedInputId } : undefined,
+      );
+      return {
+        schema_version: "loopx_oar_steer_result_v0",
+        session_key: entry.sessionKey,
+        result,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async withdraw(sessionKey: string, inputId: string): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(sessionKey);
+    entry.lastActivityMs = Date.now();
+    if (typeof entry.session.withdraw !== "function") {
+      throw new EffectRuntimeRequestError(
+        `Session '${entry.sessionKey}' does not support queue withdraw`,
+        "oar_withdraw_unavailable",
+      );
+    }
+    const normalizedInputId = normalizeOarInputId(inputId) ?? inputId;
+    try {
+      const outcome = await entry.session.withdraw(normalizedInputId);
+      return {
+        schema_version: "loopx_oar_withdraw_result_v0",
+        session_key: entry.sessionKey,
+        input_id: normalizedInputId,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
   }
 
   async abortTurn(sessionKey: string): Promise<Record<string, unknown>> {
@@ -423,13 +765,62 @@ export class OarSessionHub {
     // tool call can commit while cancellation propagates.
     const grantRevoked = entry.mcpBridge?.revokeActiveGrant("turn_aborted") ?? false;
     entry.activeTurnAbort?.abort(new Error("turn_aborted"));
-    const outcome: ControlOutcome = await entry.session.abort();
-    return {
-      schema_version: "loopx_oar_abort_result_v0",
-      session_key: entry.sessionKey,
-      grant_revoked: grantRevoked,
-      outcome,
-    };
+    try {
+      const outcome: ControlOutcome = await entry.session.abort();
+      return {
+        schema_version: "loopx_oar_abort_result_v0",
+        session_key: entry.sessionKey,
+        grant_revoked: grantRevoked,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async stopTask(sessionKey: string, taskId: string): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(sessionKey);
+    entry.lastActivityMs = Date.now();
+    if (typeof entry.session.stopTask !== "function") {
+      throw new EffectRuntimeRequestError(
+        `Session '${entry.sessionKey}' does not support single-task stop`,
+        "oar_stop_task_unavailable",
+      );
+    }
+    try {
+      const outcome = await entry.session.stopTask(taskId);
+      return {
+        schema_version: "loopx_oar_stop_task_result_v0",
+        session_key: entry.sessionKey,
+        task_id: taskId,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async compactSession(params: CompactSessionParams): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(params.sessionKey);
+    entry.lastActivityMs = Date.now();
+    if (typeof entry.session.compact !== "function") {
+      throw new EffectRuntimeRequestError(
+        `Session '${entry.sessionKey}' does not support manual compaction`,
+        "oar_compaction_unavailable",
+      );
+    }
+    try {
+      const outcome: CompactionOutcome = await entry.session.compact(
+        params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : undefined,
+      );
+      return {
+        schema_version: "loopx_oar_compact_result_v0",
+        session_key: entry.sessionKey,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
   }
 
   async answerQuestion(params: AnswerQuestionParams): Promise<Record<string, unknown>> {
@@ -441,12 +832,16 @@ export class OarSessionHub {
         "oar_user_questions_unavailable",
       );
     }
-    const outcome = await entry.session.answerQuestion(params.requestId, params.answer);
-    return {
-      schema_version: "loopx_oar_answer_question_result_v0",
-      session_key: entry.sessionKey,
-      outcome,
-    };
+    try {
+      const outcome = await entry.session.answerQuestion(params.requestId, params.answer);
+      return {
+        schema_version: "loopx_oar_answer_question_result_v0",
+        session_key: entry.sessionKey,
+        outcome,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
   }
 
   async syncGoal(params: SyncGoalParams): Promise<Record<string, unknown>> {
@@ -454,39 +849,79 @@ export class OarSessionHub {
     entry.lastActivityMs = Date.now();
     if (!entry.session.goal) {
       throw new EffectRuntimeRequestError(
-        `Session '${entry.sessionKey}' does not expose native goal control`,
-        "oar_goal_control_unavailable",
+        `Session '${entry.sessionKey}' was not opened with native goals enabled`,
+        "oar_goals_unavailable",
       );
     }
-    const outcome = await entry.session.goal.set({
-      objective: params.objective,
-      ...(params.status !== undefined ? { status: params.status } : {}),
-      ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
-    });
+    try {
+      const outcome = await entry.session.goal.set({
+        objective: params.objective,
+        ...(params.status !== undefined ? { status: params.status } : {}),
+        ...(params.tokenBudget !== undefined ? { tokenBudget: params.tokenBudget } : {}),
+      });
+      const goal = await entry.session.goal.read();
+      return {
+        schema_version: "loopx_oar_sync_goal_result_v0",
+        session_key: entry.sessionKey,
+        outcome,
+        goal,
+      };
+    } catch (error) {
+      throw normalizeOarError(error);
+    }
+  }
+
+  async sessionTelemetry(sessionKey: string): Promise<Record<string, unknown>> {
+    const entry = this.requireEntry(sessionKey);
+    entry.lastActivityMs = Date.now();
+    const resources = typeof entry.session.resources === "function"
+      ? await entry.session.resources().catch(() => null)
+      : null;
+    const nativeSessionFile = typeof entry.session.nativeSessionFile === "function"
+      ? await entry.session.nativeSessionFile().catch(() => null)
+      : null;
     return {
-      schema_version: "loopx_oar_goal_sync_result_v0",
+      schema_version: "loopx_oar_session_telemetry_v0",
       session_key: entry.sessionKey,
-      outcome,
+      runtime_id: entry.runtimeId,
+      native_session_id: entry.session.id,
+      status: entry.session.status().value,
+      model: entry.session.model().value,
+      effort: entry.session.effort().value,
+      service_tier: entry.session.serviceTier().value,
+      usage: entry.session.usage().value,
+      context_usage: entry.session.contextUsage().value,
+      resources,
+      native_session_file: nativeSessionFile,
+      graph: entry.session.graph(),
+      tasks: entry.tasks,
     };
   }
 
   readRecords(params: ReadRecordsParams): Record<string, unknown> {
     const entry = this.requireEntry(params.sessionKey);
+    entry.lastActivityMs = Date.now();
     const afterSeq = params.afterSeq ?? -1;
     const limit = Math.max(1, Math.min(2_000, params.limit ?? 500));
-    const filtered = entry.records.filter((r) => r.seq > afterSeq);
-    const slice = filtered.slice(0, limit);
+    const filtered = entry.records.filter((record) => record.seq > afterSeq).slice(0, limit);
     const lastSeq = entry.records.length > 0 ? entry.records[entry.records.length - 1]!.seq : -1;
     return {
       schema_version: "loopx_oar_records_v0",
       session_key: entry.sessionKey,
       native_session_id: entry.session.id,
-      last_seq: lastSeq,
-      has_more: filtered.length > slice.length,
       status: entry.session.status().value,
       usage: entry.session.usage().value,
-      records: slice,
-      ...(params.includeView === true ? { view: entry.view, conversation: entry.conversation } : {}),
+      context_usage: entry.session.contextUsage().value,
+      last_seq: lastSeq,
+      records: filtered,
+      ...(params.includeView
+        ? {
+            view: entry.view,
+            conversation: entry.conversation,
+          }
+        : {}),
+      ...(params.includeConversation ? { conversation: entry.conversation } : {}),
+      ...(params.includeTasks ? { tasks: entry.tasks } : {}),
     };
   }
 
@@ -502,11 +937,7 @@ export class OarSessionHub {
     this.sessions.delete(sessionKey);
     entry.mcpBridge?.revokeActiveGrant("session_closed");
     entry.activeTurnAbort?.abort(new Error("session_closed"));
-    try {
-      entry.unsubscribe();
-    } catch {
-      // ignore
-    }
+    entry.unsubscribe();
     try {
       await entry.session.dispose();
     } finally {
@@ -524,11 +955,7 @@ export class OarSessionHub {
   async disposeAll(): Promise<number> {
     const keys = [...this.sessions.keys()];
     for (const key of keys) {
-      try {
-        await this.closeSession(key);
-      } catch {
-        // continue cleaning remaining sessions
-      }
+      await this.closeSession(key).catch(() => {});
     }
     return keys.length;
   }

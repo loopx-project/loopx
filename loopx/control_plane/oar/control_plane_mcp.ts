@@ -2,8 +2,16 @@
  * In-process LoopX Control Plane MCP server backed by OAR's `serveMcpTools`.
  *
  * Exposes session/turn-scoped control-plane tools directly over loopback HTTP
- * MCP (authenticated by OAR) and calls LoopX's TypeScript authority
- * stores directly in-process — eliminating per-tool CLI forks and Python hops.
+ * MCP (authenticated by OAR) and calls LoopX's TypeScript authority stores
+ * directly in-process — eliminating per-tool CLI forks, custom AF_UNIX sockets
+ * (`DshOperationConnection`), and Python-side JSON-RPC hops.
+ *
+ * Also supports:
+ * - Dynamic per-session callback tools (such as `loopx_operation` bridged over
+ *   loopback HTTP to the owning Turn driver's `operation_tool_handler`)
+ * - Live `setTools(...)` updates when a turn changes scope
+ * - A stdio MCP server spec builder for runtimes that refuse HTTP MCP headers
+ *   (`refusedSessionOptions.mcpServerCredentials`, e.g. `antigravity`, `devin`).
  *
  * Security invariant: reusing a persistent OAR Session NEVER reuses a previous
  * turn's authorization. Every turn issues a fresh `TurnCapabilityGrant` that is
@@ -11,7 +19,7 @@
  * is cancelled.
  */
 import { randomUUID } from "node:crypto";
-import type { HostTool, HostToolResult, ServedMcpTools } from "@botiverse/oar";
+import type { HostTool, HostToolResult, McpServer, ServedMcpTools } from "@botiverse/oar";
 
 import { SqliteAuthorityStore } from "../coordination/sqlite_authority_store.ts";
 
@@ -38,10 +46,96 @@ export interface ActiveTurnGrant {
   readonly controller: AbortController;
 }
 
+export interface LoopbackCallbackToolConfig {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+  readonly callbackUrl: string;
+  readonly callbackToken: string;
+  readonly timeoutMs?: number;
+  readonly readOnlyHint?: boolean;
+}
+
 function jsonToolResult(payload: unknown, isError = false): HostToolResult {
   return {
     content: [{ type: "text", text: JSON.stringify(payload) }],
     ...(isError ? { isError: true } : {}),
+  };
+}
+
+/**
+ * Create an OAR `HostTool` that forwards validated tool calls over loopback
+ * HTTP (authenticated by a per-turn single-use secret header) to an in-process
+ * LoopX operation handler (e.g. `managed_operation_host.operation_tool_handler`).
+ *
+ * Only loopback URLs (`http://127.0.0.1:<port>/...`) are accepted.
+ */
+export function createLoopbackCallbackTool(config: LoopbackCallbackToolConfig): HostTool {
+  const parsed = new URL(config.callbackUrl);
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") {
+    throw new Error("Loopback callback tool URL must target http://127.0.0.1");
+  }
+  const timeoutMs = Math.max(1_000, Math.min(120_000, config.timeoutMs ?? 30_000));
+  return {
+    name: config.name,
+    description: config.description,
+    inputSchema: config.inputSchema,
+    annotations: {
+      title: config.name,
+      readOnlyHint: config.readOnlyHint ?? false,
+      openWorldHint: false,
+    },
+    handler: async (input, { signal }) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error("callback_timeout")), timeoutMs);
+      const linked = AbortSignal.any([signal, controller.signal]);
+      try {
+        const response = await fetch(parsed, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-loopx-callback-token": config.callbackToken,
+          },
+          body: JSON.stringify({ tool: config.name, arguments: input }),
+          signal: linked,
+        });
+        const text = await response.text();
+        if (!response.ok) {
+          return jsonToolResult(
+            { ok: false, error: "operation_callback_failed", status: response.status },
+            true,
+          );
+        }
+        return {
+          content: [{ type: "text", text }],
+        };
+      } catch {
+        return jsonToolResult(
+          { ok: false, error: "operation_admission_rejected", execution_allowed: false },
+          true,
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
+
+/**
+ * Build an OAR stdio `McpServer` entry for runtimes that refuse HTTP MCP
+ * headers (`refusedSessionOptions.mcpServerCredentials`).
+ */
+export function buildStdioMcpServerSpec(options: {
+  readonly name: string;
+  readonly command: string;
+  readonly args?: readonly string[];
+  readonly env?: Readonly<Record<string, string>>;
+}): McpServer {
+  return {
+    name: options.name,
+    command: options.command,
+    args: [...(options.args ?? [])],
+    ...(options.env && Object.keys(options.env).length > 0 ? { env: { ...options.env } } : {}),
   };
 }
 
@@ -53,16 +147,34 @@ export class LoopxControlPlaneMcpBridge {
   private activeGrant: ActiveTurnGrant | null = null;
   private served: ServedMcpTools | null = null;
   private readonly extraTools: HostTool[] = [];
+  private usageProvider: (() => Record<string, unknown>) | null = null;
 
-  constructor(options: { readonly serverName?: string; readonly extraTools?: readonly HostTool[] } = {}) {
+  constructor(options: {
+    readonly serverName?: string;
+    readonly extraTools?: readonly HostTool[];
+    readonly usageProvider?: () => Record<string, unknown>;
+  } = {}) {
     this.serverName = options.serverName ?? "loopx_control_plane";
     if (options.extraTools) {
       this.extraTools.push(...options.extraTools);
     }
+    this.usageProvider = options.usageProvider ?? null;
   }
 
   get currentGrant(): ActiveTurnGrant | null {
     return this.activeGrant;
+  }
+
+  setUsageProvider(provider: () => Record<string, unknown>): void {
+    this.usageProvider = provider;
+  }
+
+  setExtraTools(tools: readonly HostTool[]): void {
+    this.extraTools.length = 0;
+    this.extraTools.push(...tools);
+    if (this.served) {
+      this.served.setTools(this.buildTools());
+    }
   }
 
   issueTurnGrant(input: TurnCapabilityGrantInput): ActiveTurnGrant {
@@ -205,6 +317,29 @@ export class LoopxControlPlaneMcpBridge {
             provider_revision: snapshot.authority.provider_revision,
             cursor: snapshot.authority.cursor,
             todo_count: todos.length,
+          });
+        },
+      },
+      {
+        name: "loopx_session_usage",
+        description: "Inspect live OAR session token totals and context fullness for the current session.",
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+        annotations: {
+          title: "LoopX Live Session Usage",
+          readOnlyHint: true,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        handler: async (_input, { signal }) => {
+          const check = this.requireActiveGrant(signal);
+          if (!check.ok) return check.denied;
+          return jsonToolResult({
+            ok: true,
+            ...(this.usageProvider ? this.usageProvider() : { usage: null, context_usage: null }),
           });
         },
       },

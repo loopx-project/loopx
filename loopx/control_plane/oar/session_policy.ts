@@ -1,11 +1,17 @@
 /**
  * Single security gateway constructing OAR `SessionOptions` for LoopX.
  *
- * OAR sessions default to unattended YOLO execution (bypassing native approval
- * and sandbox gates). Every LoopX caller MUST route through
- * `buildLoopxSessionOptions()` so sandbox restrictions, `nativePermissions`,
- * `retainedBytes`, and refusal checks are enforced consistently.
+ * OAR sessions default to unattended YOLO execution across runtimes:
+ * - Codex defaults to `danger-full-access` / `approvalPolicy: never`
+ * - Claude defaults to `--dangerously-skip-permissions`
+ * - DSH defaults to `DSH_PERMISSION_MODE="danger-full-access"`
+ *
+ * Every LoopX caller MUST route through `buildLoopxSessionOptions()` so
+ * sandbox restrictions, `nativePermissions`, `DSH_PERMISSION_MODE`, Claude
+ * `--permission-mode`, `sessionLogUpload: "off"`, `retainedBytes`, and refusal
+ * checks are enforced consistently in one auditable gate.
  */
+import { randomBytes } from "node:crypto";
 import type {
   AvailableInstallation,
   RefusedSessionOptions,
@@ -25,6 +31,7 @@ export type LoopxPermissionMode =
 export interface LoopxOarSessionRequest {
   readonly cwd: string;
   readonly permissionMode: LoopxPermissionMode;
+  readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
   readonly serviceTier?: string;
@@ -36,6 +43,8 @@ export interface LoopxOarSessionRequest {
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly additionalDirectories?: readonly string[];
   readonly disallowedTools?: readonly string[];
+  readonly toolScope?: "read_only" | "disabled" | "default";
+  readonly writeDirectory?: string;
   readonly env?: Readonly<Record<string, string | null>>;
   readonly launchArgs?: readonly string[];
   readonly mcpServers?: readonly McpServer[];
@@ -43,11 +52,19 @@ export interface LoopxOarSessionRequest {
   readonly goals?: boolean;
   readonly userQuestions?: "host";
   readonly endTurnProcessesOnAbort?: boolean;
+  readonly sessionLogUpload?: "off";
+  readonly nativeMemoryDefault?: "off";
   readonly userConfiguration?: SessionOptions["userConfiguration"];
 }
 
 export const DEFAULT_RETAINED_BYTES = 8 * 1024 * 1024;
 const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
+const CLAUDE_READ_ONLY_DISALLOWED_TOOLS = [
+  "Edit",
+  "Write",
+  "Bash",
+  "NotebookEdit",
+] as const;
 
 function mergedRefusals(
   runtime: Runtime,
@@ -76,12 +93,42 @@ function rejectIfRefused(
   }
 }
 
+function normalizeModelForRuntime(
+  runtimeId: string,
+  provider: string | undefined,
+  model: string | undefined,
+): string | undefined {
+  if (model === undefined) return undefined;
+  const trimmedModel = model.trim();
+  if (!trimmedModel) return undefined;
+  // OAR's dshRuntime requires `provider/model` routing format.
+  if (runtimeId === "dsh" && !trimmedModel.includes("/")) {
+    const trimmedProvider = provider?.trim();
+    if (!trimmedProvider) {
+      throw new EffectRuntimeRequestError(
+        `DSH runtime requires provider/model format (got bare model '${trimmedModel}' without provider)`,
+        "invalid_request",
+      );
+    }
+    return `${trimmedProvider}/${trimmedModel}`;
+  }
+  return trimmedModel;
+}
+
+function hasFlag(args: readonly string[], flag: string): boolean {
+  return args.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+}
+
 export interface BuiltLoopxSessionOptions {
   readonly sessionOptions: SessionOptions;
   readonly securityBoundary: {
     readonly permission_mode: LoopxPermissionMode;
     readonly yolo_overridden: boolean;
     readonly native_permissions_inherited: boolean;
+    readonly dsh_permission_mode: string | null;
+    readonly claude_permission_mode: string | null;
+    readonly codex_sandbox_mode: string | null;
+    readonly session_log_upload_disabled: boolean;
     readonly end_turn_processes_on_abort: boolean;
     readonly retained_bytes: number;
   };
@@ -104,26 +151,95 @@ export function buildLoopxSessionOptions(
   const env: Record<string, string | null> = { ...(request.env ?? {}) };
   const launchArgs: string[] = [...(request.launchArgs ?? [])];
   const disallowedTools: string[] = [...(request.disallowedTools ?? [])];
+  const model = normalizeModelForRuntime(runtime.id, request.provider, request.model);
 
   let nativePermissionsInherited = false;
   let yoloOverridden = false;
+  let dshPermissionMode: string | null = null;
+  let claudePermissionMode: string | null = null;
+  let codexSandboxMode: string | null = null;
 
   if (request.permissionMode !== "unrestricted_explicit") {
     yoloOverridden = true;
     if (!refused.nativePermissions) {
       nativePermissionsInherited = true;
     }
+
     if (runtime.id === "codex" && !refused.launchArgs) {
-      const sandboxValue = request.permissionMode === "read_only"
-        ? "read-only"
-        : "workspace-write";
-      if (!launchArgs.some((arg) => arg.includes("sandbox_mode="))) {
-        launchArgs.push("-c", `sandbox_mode="${sandboxValue}"`);
+      if (request.writeDirectory) {
+        const profile = `loopx_${randomBytes(16).toString("hex")}`;
+        const rule = `{${JSON.stringify(request.writeDirectory)}="write"}`;
+        codexSandboxMode = `directory:${request.writeDirectory}`;
+        launchArgs.push(
+          "--strict-config",
+          "--ignore-rules",
+          "-c",
+          `permissions.${profile}={extends=":read-only",filesystem=${rule},network={enabled=false}}`,
+          "-c",
+          `default_permissions="${profile}"`,
+          "-c",
+          'approval_policy="never"',
+        );
+      } else {
+        const sandboxValue = request.permissionMode === "read_only"
+          ? "read-only"
+          : "workspace-write";
+        codexSandboxMode = sandboxValue;
+        if (!launchArgs.some((arg) => arg.includes("sandbox_mode="))) {
+          launchArgs.push("-c", `sandbox_mode="${sandboxValue}"`);
+        }
+        if (!launchArgs.some((arg) => arg.includes("approval_policy="))) {
+          launchArgs.push("-c", 'approval_policy="never"');
+        }
       }
     }
-    if (runtime.id === "dsh" && request.permissionMode === "read_only") {
-      if (env.DSH_PERMISSION_MODE === undefined) {
-        env.DSH_PERMISSION_MODE = "plan";
+
+    if (runtime.id === "dsh") {
+      // OAR's dshEnvironment defaults DSH_PERMISSION_MODE to "danger-full-access"
+      // unless explicitly set. In read_only mode, pin "read-only" unconditionally
+      // so caller credentials/env can NEVER widen authority.
+      if (request.permissionMode === "read_only") {
+        env.DSH_PERMISSION_MODE = "read-only";
+        dshPermissionMode = "read-only";
+      } else if (request.permissionMode === "workspace_write") {
+        const requested = typeof env.DSH_PERMISSION_MODE === "string"
+          ? env.DSH_PERMISSION_MODE.trim()
+          : "";
+        dshPermissionMode = requested === "read-only" || requested === "plan"
+          ? requested
+          : "workspace-write";
+        env.DSH_PERMISSION_MODE = dshPermissionMode;
+      } else if (typeof env.DSH_PERMISSION_MODE === "string") {
+        dshPermissionMode = env.DSH_PERMISSION_MODE;
+      }
+    }
+
+    if (runtime.id === "claude" && !refused.launchArgs) {
+      // OAR's claudePermissionArgs switches off `--dangerously-skip-permissions`
+      // only when `--permission-mode <default|dontAsk|acceptEdits|plan>` is set.
+      const mode = request.permissionMode === "read_only" ? "plan" : "acceptEdits";
+      claudePermissionMode = mode;
+      if (!hasFlag(launchArgs, "--permission-mode")) {
+        launchArgs.push("--permission-mode", mode);
+      }
+      if (request.permissionMode === "read_only") {
+        if (!hasFlag(launchArgs, "--disable-slash-commands")) {
+          launchArgs.push("--disable-slash-commands");
+        }
+        if (request.toolScope === "disabled") {
+          if (!hasFlag(launchArgs, "--tools")) {
+            launchArgs.push("--tools", "");
+          }
+        } else if (request.toolScope === "read_only" && !hasFlag(launchArgs, "--tools")) {
+          launchArgs.push("--tools", "Read,Glob,Grep");
+        }
+        if (!refused.disallowedTools) {
+          for (const toolName of CLAUDE_READ_ONLY_DISALLOWED_TOOLS) {
+            if (!disallowedTools.includes(toolName)) {
+              disallowedTools.push(toolName);
+            }
+          }
+        }
       }
     }
   }
@@ -149,6 +265,18 @@ export function buildLoopxSessionOptions(
     rejectIfRefused(refused, "launchArgs", runtime.id);
   }
 
+  // Default sessionLogUpload to "off" whenever the runtime verifies that switch
+  // (e.g. DSH >=0.2.1-rc.5) so local transcripts are not uploaded unexpectedly.
+  const disableSessionLogUpload =
+    request.sessionLogUpload === "off"
+      ? (rejectIfRefused(refused, "sessionLogUpload", runtime.id), true)
+      : !refused.sessionLogUpload && runtime.id === "dsh";
+
+  const disableNativeMemory =
+    request.nativeMemoryDefault === "off"
+      ? (rejectIfRefused(refused, "nativeMemoryDefault", runtime.id), true)
+      : false;
+
   const wantsEndTurnProcesses =
     request.endTurnProcessesOnAbort ??
     (process.platform !== "win32" &&
@@ -161,7 +289,7 @@ export function buildLoopxSessionOptions(
   const options: SessionOptions = {
     cwd,
     retainedBytes,
-    ...(request.model !== undefined ? { model: request.model } : {}),
+    ...(model !== undefined ? { model } : {}),
     ...(request.effort !== undefined ? { effort: request.effort } : {}),
     ...(request.serviceTier !== undefined ? { serviceTier: request.serviceTier } : {}),
     ...(request.resume !== undefined ? { resume: request.resume } : {}),
@@ -181,6 +309,8 @@ export function buildLoopxSessionOptions(
     ...(request.userQuestions === "host" ? { userQuestions: "host" } : {}),
     ...(wantsEndTurnProcesses ? { endTurnProcessesOnAbort: true } : {}),
     ...(nativePermissionsInherited ? { nativePermissions: "inherit" } : {}),
+    ...(disableSessionLogUpload ? { sessionLogUpload: "off" as const } : {}),
+    ...(disableNativeMemory ? { nativeMemoryDefault: "off" as const } : {}),
     ...(request.userConfiguration !== undefined ? { userConfiguration: request.userConfiguration } : {}),
   };
 
@@ -190,6 +320,10 @@ export function buildLoopxSessionOptions(
       permission_mode: request.permissionMode,
       yolo_overridden: yoloOverridden,
       native_permissions_inherited: nativePermissionsInherited,
+      dsh_permission_mode: dshPermissionMode,
+      claude_permission_mode: claudePermissionMode,
+      codex_sandbox_mode: codexSandboxMode,
+      session_log_upload_disabled: disableSessionLogUpload,
       end_turn_processes_on_abort: wantsEndTurnProcesses,
       retained_bytes: retainedBytes,
     },

@@ -5,6 +5,10 @@
  * agent sessions survive short-RPC control-plane restarts and idle shutdowns,
  * while living in the same TypeScript codebase and sharing LoopX's in-process
  * authority stores and `serveMcpTools` bridge.
+ *
+ * Supports both unary NDJSON RPCs and live streaming RPCs (`oar.prompt_stream`),
+ * flushing `{"stream":true,"request_id":...,"event":...}\n` frames in real time
+ * before the terminal `{"ok":true,"request_id":...,"result":...}\n` frame.
  */
 import { writeSync } from "node:fs";
 import { realpath } from "node:fs/promises";
@@ -16,7 +20,14 @@ import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
 import { retireRuntime } from "../effect_runtime_compile_cache.ts";
 import { isSupportedNodeVersion } from "../runtime/node_version.ts";
 import { requireNonEmptyString } from "../runtime_decode.ts";
-import { OarSessionHub, type OpenOarSessionParams, type SendPromptParams } from "./session_hub.ts";
+import {
+  OarSessionHub,
+  type AnswerQuestionParams,
+  type DeliverPromptParams,
+  type OpenOarSessionParams,
+  type SendPromptParams,
+  type StreamEventSink,
+} from "./session_hub.ts";
 
 export const OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0";
 const STARTUP_ERROR_SCHEMA = "loopx_oar_session_host_startup_error_v0";
@@ -98,12 +109,29 @@ function resetIdleTimer(server: ReturnType<typeof createServer>): void {
   idleTimer.unref();
 }
 
-async function handleMethod(method: string, params: JsonObject): Promise<Record<string, unknown>> {
+async function handleMethod(
+  method: string,
+  params: JsonObject,
+  streamSink?: StreamEventSink,
+): Promise<Record<string, unknown>> {
   switch (method) {
     case "oar.health":
       return hub.health();
+    case "oar.list_runtimes":
+      return hub.listRuntimes();
+    case "oar.list_sessions":
+      return hub.listSessions();
     case "oar.probe_runtime":
       return hub.probeRuntime(requireNonEmptyString(params.runtime_id, "runtime_id"), {
+        ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
+        ...(params.include_models === true ? { includeModels: true } : {}),
+        ...(typeof params.executable_path === "string" ? { executablePath: params.executable_path } : {}),
+      });
+    case "oar.probe_all_runtimes":
+      return hub.probeAllRuntimes({
+        ...(Array.isArray(params.runtime_ids)
+          ? { runtimeIds: params.runtime_ids.filter((v): v is string => typeof v === "string") }
+          : {}),
         ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
         ...(params.include_models === true ? { includeModels: true } : {}),
       });
@@ -111,21 +139,56 @@ async function handleMethod(method: string, params: JsonObject): Promise<Record<
       return hub.openSession(params as unknown as OpenOarSessionParams);
     case "oar.prompt":
       return hub.sendPrompt(params as unknown as SendPromptParams);
+    case "oar.prompt_stream":
+      return hub.sendPrompt(params as unknown as SendPromptParams, streamSink);
+    case "oar.deliver":
+      return hub.deliver({
+        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
+        input: requireNonEmptyString(params.input, "input"),
+        ...(typeof params.input_id === "string" ? { inputId: params.input_id } : {}),
+        ...(typeof params.when === "string" ? { when: params.when as DeliverPromptParams["when"] } : {}),
+        ...(typeof params.max_wait_ms === "number" ? { maxWaitMs: params.max_wait_ms } : {}),
+      });
     case "oar.steer_or_queue":
       return hub.steerOrQueue({
         sessionKey: requireNonEmptyString(params.session_key, "session_key"),
         input: requireNonEmptyString(params.input, "input"),
         ...(typeof params.input_id === "string" ? { inputId: params.input_id } : {}),
       });
+    case "oar.withdraw":
+      return hub.withdraw(
+        requireNonEmptyString(params.session_key, "session_key"),
+        requireNonEmptyString(params.input_id, "input_id"),
+      );
     case "oar.abort":
       return hub.abortTurn(requireNonEmptyString(params.session_key, "session_key"));
+    case "oar.stop_task":
+      return hub.stopTask(
+        requireNonEmptyString(params.session_key, "session_key"),
+        requireNonEmptyString(params.task_id, "task_id"),
+      );
+    case "oar.compact":
+      return hub.compactSession({
+        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
+        ...(typeof params.timeout_ms === "number" ? { timeoutMs: params.timeout_ms } : {}),
+      });
+    case "oar.answer_question":
+      return hub.answerQuestion({
+        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
+        requestId: requireNonEmptyString(params.request_id, "request_id"),
+        answer: params.answer as unknown as AnswerQuestionParams["answer"],
+      });
     case "oar.read_records":
       return hub.readRecords({
         sessionKey: requireNonEmptyString(params.session_key, "session_key"),
         ...(typeof params.after_seq === "number" ? { afterSeq: params.after_seq } : {}),
         ...(typeof params.limit === "number" ? { limit: params.limit } : {}),
         ...(params.include_view === true ? { includeView: true } : {}),
+        ...(params.include_conversation === true ? { includeConversation: true } : {}),
+        ...(params.include_tasks === true ? { includeTasks: true } : {}),
       });
+    case "oar.session_telemetry":
+      return hub.sessionTelemetry(requireNonEmptyString(params.session_key, "session_key"));
     case "oar.sync_goal":
       return hub.syncGoal({
         sessionKey: requireNonEmptyString(params.session_key, "session_key"),
@@ -149,7 +212,10 @@ async function handleMethod(method: string, params: JsonObject): Promise<Record<
   }
 }
 
-async function processLine(rawLine: string): Promise<{ frame: string; keepAlive: boolean }> {
+async function processLine(
+  rawLine: string,
+  socket: Socket,
+): Promise<{ frame: string; keepAlive: boolean }> {
   let requestId: string | null = null;
   let keepAlive = false;
   try {
@@ -170,7 +236,15 @@ async function processLine(rawLine: string): Promise<{ frame: string; keepAlive:
       ? (req.params as JsonObject)
       : ({} as JsonObject);
     keepAlive = req.keep_alive === true && method !== "oar.shutdown";
-    const result = await handleMethod(method, params);
+    const streamSink: StreamEventSink | undefined =
+      method === "oar.prompt_stream"
+        ? (event: Record<string, unknown>) => {
+            if (!socket.destroyed && socket.writable) {
+              socket.write(`${JSON.stringify({ stream: true, request_id: requestId, event })}\n`);
+            }
+          }
+        : undefined;
+    const result = await handleMethod(method, params, streamSink);
     return {
       frame: `${JSON.stringify({ ok: true, request_id: requestId, result })}\n`,
       keepAlive: keepAlive && !shutdownRequested,
@@ -197,7 +271,7 @@ async function dispatch(
   let persist = false;
   try {
     await publicationReady;
-    const outcome = await processLine(line);
+    const outcome = await processLine(line, socket);
     persist = outcome.keepAlive && !shutdownRequested && !socket.destroyed && socket.writable;
     if (socket.destroyed || !socket.writable) {
       persist = false;

@@ -1091,6 +1091,9 @@ def collect_doctor(
 
     decision_context_capture = collect_capture_host_diagnostics(selected_runtime_root)
     typescript_control_plane = collect_effect_runtime_readiness(deep=deep)
+    from .hosts.oar_client import collect_oar_runtime_readiness
+
+    oar_runtime = collect_oar_runtime_readiness()
     typescript_runtime_required = True
     deep_validation = None
     if deep:
@@ -1314,6 +1317,7 @@ def collect_doctor(
         "decision_context_capture": decision_context_capture,
         "host_prompt_delivery": host_delivery_diagnosis,
         "typescript_control_plane": typescript_control_plane,
+        "oar_runtime": oar_runtime,
         "install_freshness": install_freshness,
         "upgrade_hint": install_freshness,
         "skill": {
@@ -1536,6 +1540,9 @@ def render_doctor_markdown(payload: dict[str, Any]) -> str:
         f"- user_local_bin_on_path: `{(payload.get('path') or {}).get('user_local_bin_on_path')}`",
         f"- python: `{(payload.get('python') or {}).get('executable')}`",
         f"- typescript_control_plane: `{typescript_control_plane.get('status')}`",
+        f"- oar_runtime: `ready={(payload.get('oar_runtime') or {}).get('ready')}`"
+        f" (version=`{(payload.get('oar_runtime') or {}).get('oar_version')}`,"
+        f" engine_selected=`{(payload.get('oar_runtime') or {}).get('engine_selected')}`)",
         f"- typescript_runtime_state: `{typescript_runtime_lifecycle.get('state')}`",
         f"- typescript_runtime_diagnostic: `{typescript_runtime_lifecycle.get('diagnostic_code')}`",
         "- typescript_runtime_locator_state: "
