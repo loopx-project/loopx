@@ -238,6 +238,7 @@ def _store_codex_cli_session(
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_profile_digest: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
@@ -311,6 +312,7 @@ def _store_codex_cli_session(
             session_profile_digest=session_profile_digest,
             session_id=session_id,
             goal_ref=goal_ref,
+            operation_transport=operation_transport,
             operation_profile_digest=operation_profile_digest,
             operation_model=operation_model,
             operation_reasoning_effort=operation_reasoning_effort,
@@ -349,6 +351,7 @@ def restore_codex_cli_session_if_current(
             session_id=valid_prior["session_id"],
             goal_ref=valid_prior.get("goal_ref"),
             session_profile_digest=valid_prior.get("session_profile_digest"),
+            operation_transport=valid_prior.get("operation_transport"),
             operation_profile_digest=valid_prior.get("operation_profile_digest"),
             operation_model=valid_prior.get("operation_model"),
             operation_reasoning_effort=valid_prior.get("operation_reasoning_effort"),
@@ -380,6 +383,7 @@ class ManagedOperationSession:
     binding: dict[str, Any] | None
     original: dict[str, Any] | None
     goal_ref: Mapping[str, Any] | None
+    transport: str
     profile_digest: str
     model: str
     reasoning_effort: str
@@ -389,7 +393,8 @@ class ManagedOperationSession:
         def commit() -> None:
             values: dict[str, Any] = dict(
                 lineage=self.lineage, host=self.host, session_id=session_id,
-                goal_ref=self.goal_ref, operation_profile_digest=self.profile_digest,
+                goal_ref=self.goal_ref, operation_transport=self.transport,
+                operation_profile_digest=self.profile_digest,
                 operation_model=self.model, operation_reasoning_effort=self.reasoning_effort,
             )
             if self.host == "dsh":
@@ -449,7 +454,7 @@ def select_managed_operation_session(
         )
     return ManagedOperationSession(
         runtime_root, dict(lineage), host, binding, original, request.get("goal_ref"),
-        profile_digest, model, reasoning_effort, goal_admission,
+        transport, profile_digest, model, reasoning_effort, goal_admission,
     )
 
 
@@ -488,6 +493,7 @@ def _write_codex_cli_session(
     session_id: str,
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_profile_digest: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
@@ -539,7 +545,8 @@ def _write_codex_cli_session(
             if checkpoint_model_transition is not None:
                 payload["checkpoint_model_transition"] = dict(checkpoint_model_transition)
             if operation_profile_digest is not None:
-                payload["operation_transport"] = (
+                # Historical direct writers supplied only a native operation profile.
+                payload["operation_transport"] = operation_transport if operation_transport is not None else (
                     "dsh-native-operation-tools-v0" if host == "dsh"
                     else "app-server-operation-tools-v0"
                 )
