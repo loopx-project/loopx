@@ -30,3 +30,18 @@ test("a new conversation snapshot contains only the new caller's messages", () =
   conversationSnapshot([{id: "old", role: "user", text: "old private question"}], false, "earlier");
   assert.doesNotMatch(JSON.stringify(conversationSnapshot([{id: "new", role: "user", text: "new question"}], true, "now")), /old private question/);
 });
+
+test("cancelled queued input remains distinct from ordinary sent text in both formats", () => {
+  const snapshot = conversationSnapshot([
+    {id: "cancelled", role: "user", text: "Do not execute", queueInputCancelled: true},
+    {id: "sent", role: "user", text: "Ordinary input"},
+  ], false, "now");
+  assert.deepEqual(snapshot.messages.map(({pending, preparing, queued, queue_input_cancelled}) =>
+    ({pending, preparing, queued, queue_input_cancelled})), [
+    {pending: false, preparing: false, queued: false, queue_input_cancelled: true},
+    {pending: false, preparing: false, queued: false, queue_input_cancelled: false},
+  ]);
+  const markdown = conversationMarkdown(snapshot);
+  assert.match(markdown, /"queue_input_cancelled":true/);
+  assert.match(markdown, /"queue_input_cancelled":false/);
+});

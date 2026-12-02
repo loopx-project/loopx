@@ -669,7 +669,8 @@ Searching does not send messages, start a Turn or persist the query.
 
 这不是完整会话归档：附件、工具活动、未读取历史不在文件内。历史未读完或读取失败时，
 面板与文件都会明确标注；可用原有历史入口重试，读完后重新保存。进行中的消息保留
-`pending`、`preparing`、`queued` 标记，来源 Session、消息、Turn 和时间缺失时保持
+`pending`、`preparing`、`queued` 标记；排队后取消的指令保留 `queue_input_cancelled`，
+不会与普通已发送文本混淆。来源 Session、消息、Turn 和时间缺失时保持
 `null`，不把临时文字当成完成证据。Markdown 用文本块保留原始标记，JSON 便于后续处理。
 下载失败会显示重试提示；保存不会调用模型、发送消息、读取附件或修改原记录。
 
@@ -678,7 +679,8 @@ loaded conversation in its displayed order. Find filters do not narrow the
 download, and folded replies retain their full loaded text. This private local
 snapshot excludes attachments, tool activity and unread history; it is not a
 complete session archive. Incomplete history and in-flight message flags remain
-explicit. Missing source identifiers and timestamps stay null. Retry a failed
+explicit. Queued inputs cancelled before starting retain `queue_input_cancelled`
+in both formats. Missing source identifiers and timestamps stay null. Retry a failed
 history read before saving a more complete snapshot. A failed download can be
 retried without changing the conversation or invoking a model.
 

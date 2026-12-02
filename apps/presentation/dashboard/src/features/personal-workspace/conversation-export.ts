@@ -17,6 +17,7 @@ export function conversationSnapshot(items: readonly WorkspaceMessage[], incompl
       pending: Boolean(message.pending),
       preparing: Boolean(message.preparing),
       queued: Boolean(message.queued),
+      queue_input_cancelled: Boolean(message.queueInputCancelled),
       text: message.text,
     })),
   };

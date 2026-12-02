@@ -11,7 +11,7 @@ import {launchBrowser, loadPlaywright, waitForHttp} from "../../../../examples/d
 process.env.LOOPX_PERSONAL_WORKSPACE_PACKAGED = "1";
 const {repoRoot, outputDir, port, startServer} = await import("../../../../examples/personal-workspace-browser/fixture.mjs");
 const {openWorkspacePage} = await import("../../../../examples/personal-workspace-browser/scenario-context.mjs");
-const child = spawn(resolveTestPython({repoRoot}), ["-u", "apps/presentation/dashboard/smoke/conversation-history-http-fixture.py", "--manager", "--find"],
+const child = spawn(resolveTestPython({repoRoot}), ["-u", "apps/presentation/dashboard/smoke/conversation-history-http-fixture.py", "--manager", "--find", "--cancelled"],
   {cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"]});
 const exited = once(child, "exit"), lines = createInterface({input: child.stdout});
 const iterator = lines[Symbol.asyncIterator]();
@@ -62,6 +62,14 @@ try {
     assert(!partial.messages.some(message => message.text === "Earlier public report"));
     assert(!JSON.stringify(partial).includes("Unrelated conversation"));
     const partialMarkdown = await download("Markdown");
+    await page.getByText(zh ? "已取消排队" : "Cancelled before starting", {exact: true}).waitFor();
+    const cancelled = partial.messages.find(message => message.text === "Do not execute this cancelled instruction.");
+    assert(cancelled, "The original cancelled input remains in the transcript");
+    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 1});
+    assert.deepEqual({json: cancelled.queue_input_cancelled === true,
+      markdown: partialMarkdown.includes('"queue_input_cancelled":true')},
+      {json: true, markdown: true}, "Both downloads must preserve the real cancellation receipt shown by the timeline");
+    assert.equal(partial.messages.find(message => message.text === "Current public report").queue_input_cancelled, false);
     assert.match(partialMarkdown, /History incomplete: true/);
     for (const message of partial.messages) assert(partialMarkdown.includes(message.text));
     await save.locator("summary").click();
@@ -80,7 +88,7 @@ try {
     await save.locator("summary").click();
     const complete = JSON.parse(await download("JSON"));
     assert.equal(complete.history_incomplete, false);
-    assert.equal(complete.messages.length, 5, "Exports all loaded messages, not just Find matches");
+    assert.equal(complete.messages.length, 6, "Exports all loaded messages, not just Find matches");
     assert(complete.messages.some(message => message.text === "Earlier public report"));
     assert(complete.messages.some(message => message.text.endsWith("Keep the lunar evidence. 保留原始证据。")));
     assert(!JSON.stringify(complete).includes("Unrelated conversation"));
@@ -180,7 +188,7 @@ try {
     await page.getByRole("navigation", {name: zh ? "管家视图" : "Manager view"}).getByRole("button", {name: /^(Chat|对话)$/}).click();
     assert.equal(await input.count(), 0, "Changing the conversation discards its private search");
     assert.equal(api.turnRequests.length, 0);
-    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 0});
+    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 1});
     await workspace.close(); workspace = null;
   }
   console.log("conversation-find: packaged HTTP/store, en/zh, full-text expansion, navigation/wrap, literal no-match, scope reset, narrow layout and zero writes passed");
