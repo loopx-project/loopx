@@ -28,6 +28,11 @@ def _cleanup_effect_runtime():
 @pytest.fixture
 def conflicting_defaults(tmp_path, monkeypatch):
     monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    fake_home = tmp_path / "isolated-home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
     for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
         marker = root / "owned-state" / "marker.json"
         marker.parent.mkdir(parents=True)

@@ -649,6 +649,11 @@ def test_standalone_project_previews_use_their_declared_runtime_when_defaults_co
 
     monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
     monkeypatch.delenv("LOOPX_RUNTIME_ROOT", raising=False)
+    fake_home = tmp_path / "isolated-home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
     for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
         root.mkdir(parents=True, exist_ok=True)
         paths.global_registry_path(root).write_text('{"goals": []}', encoding="utf-8")

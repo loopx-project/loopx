@@ -1,6 +1,7 @@
 """Disposable pytest namespaces must not retain managed runtime processes."""
 from __future__ import annotations
 
+import ast
 import errno
 import json
 import os
@@ -367,3 +368,157 @@ def test_regular_locator_copy_cannot_authorize_foreign_runtime_shutdown(tmp_path
             assert response["result"]["pid"] == info["pid"]
         finally:
             effect_runtime._stop_effect_runtime(locator, info, timeout=5, wait_for_process_exit=True)
+
+
+_DEFAULT_ROUTE_ATTRS = frozenset({"DEFAULT_RUNTIME_ROOT", "LEGACY_RUNTIME_ROOT"})
+
+
+def _rebound_default_route_attrs(node: ast.AST) -> set[str]:
+    rebound: set[str] = set()
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Call):
+            continue
+        func = child.func
+        func_name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        if func_name not in {"setattr", "object", "patch"}:
+            continue
+        for arg in child.args[:2]:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                tail = arg.value.rsplit(".", 1)[-1]
+                if tail in _DEFAULT_ROUTE_ATTRS:
+                    rebound.add(tail)
+    return rebound
+
+
+def _referenced_default_route_attrs(node: ast.AST) -> set[str]:
+    referenced: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and child.attr in _DEFAULT_ROUTE_ATTRS:
+            referenced.add(child.attr)
+        elif isinstance(child, ast.Name) and child.id in _DEFAULT_ROUTE_ATTRS:
+            referenced.add(child.id)
+    return referenced
+
+
+def _is_pytest_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for decorator in node.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = target.attr if isinstance(target, ast.Attribute) else target.id if isinstance(target, ast.Name) else ""
+        if name == "fixture":
+            return True
+    return False
+
+
+def _unisolated_default_runtime_root_functions(source: str, *, filename: str) -> list[str]:
+    """Find test/fixture functions referencing default runtime roots without isolating both."""
+    tree = ast.parse(source, filename=filename)
+    functions = [
+        node for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    isolated_fixtures = {
+        node.name for node in functions
+        if _is_pytest_fixture(node) and _rebound_default_route_attrs(node) == _DEFAULT_ROUTE_ATTRS
+    }
+    violations: list[str] = []
+    for node in sorted(functions, key=lambda item: item.lineno):
+        if not _referenced_default_route_attrs(node):
+            continue
+        rebound = _rebound_default_route_attrs(node)
+        param_names = {arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+        if rebound == _DEFAULT_ROUTE_ATTRS or (param_names & isolated_fixtures):
+            continue
+        violations.append(f"{filename}:{node.lineno}:{node.name}")
+    return violations
+
+
+def test_tests_referencing_default_runtime_roots_self_isolate():
+    """Tests referencing default runtime roots must rebind both roots rather than relying on conftest."""
+    synthetic_leak = textwrap.dedent('''
+        from loopx import paths
+
+        def test_unisolated_conflict_writer():
+            for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+                paths.global_registry_path(root).write_text('{"goals": []}')
+    ''')
+    assert _unisolated_default_runtime_root_functions(
+        synthetic_leak, filename="synthetic_leak.py",
+    ) == ["synthetic_leak.py:4:test_unisolated_conflict_writer"]
+
+    synthetic_isolated = textwrap.dedent('''
+        from loopx import paths
+
+        def test_isolated_conflict_writer(tmp_path, monkeypatch):
+            fake_home = tmp_path / "isolated-home"
+            monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+            monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
+            for root in (paths.DEFAULT_RUNTIME_ROOT, paths.LEGACY_RUNTIME_ROOT):
+                paths.global_registry_path(root).write_text('{"goals": []}')
+    ''')
+    assert _unisolated_default_runtime_root_functions(
+        synthetic_isolated, filename="synthetic_isolated.py",
+    ) == []
+
+    tests_root = Path(__file__).resolve().parent
+    violations: list[str] = []
+    for path in sorted(tests_root.rglob("*.py")):
+        if path.name == "conftest.py":
+            continue
+        rel = path.relative_to(tests_root.parent).as_posix()
+        violations.extend(
+            _unisolated_default_runtime_root_functions(
+                path.read_text(encoding="utf-8"), filename=rel,
+            )
+        )
+    assert violations == []
+
+
+def test_default_route_conflict_tests_preserve_live_home_without_conftest(tmp_path):
+    """Default-route conflict tests must stay hermetic even when run with --noconftest."""
+    repository = Path(__file__).resolve().parents[1]
+    canary_home = tmp_path / "canary-home"
+    canary_tmp = tmp_path / "canary-tmp"
+    canary_tmp.mkdir()
+    live_registry = canary_home / ".loopx" / "registry.global.json"
+    live_registry.parent.mkdir(parents=True)
+    live_registry.write_text(
+        json.dumps({"goals": [{"id": "live-operator-goal"}, {"id": "managed-agent-goal"}]}) + "\n",
+        encoding="utf-8",
+    )
+    before_bytes = live_registry.read_bytes()
+
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"LOOPX_REGISTRY", "LOOPX_RUNTIME_ROOT", "CODEX_HOME", "ANTIGRAVITY_CONVERSATION_ID"}
+    }
+    env.update({
+        "HOME": str(canary_home),
+        "USERPROFILE": str(canary_home),
+        "TMPDIR": str(canary_tmp),
+        "TEMP": str(canary_tmp),
+        "TMP": str(canary_tmp),
+        "LOOPX_USAGE_PING": "0",
+        "PYTHONPATH": os.pathsep.join([
+            str(repository),
+            str(repository / "tests"),
+            str(repository / "tests" / "control_plane"),
+        ]),
+    })
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q", "--noconftest",
+            "-o", f"basetemp={tmp_path / 'pytest-basetemp'}",
+            "tests/test_host_loop_activation.py::test_standalone_project_previews_use_their_declared_runtime_when_defaults_conflict",
+            "tests/test_bootstrap_command_pack_platform.py::test_activation_uses_explicit_runtime_for_linked_project_discovery[bootstrap-command-pack---host-surface-antigravity-app]",
+            "tests/control_plane/test_context_capture_registry_independence.py::test_explicit_capture_and_selected_details_ignore_conflicting_defaults[loopx.cli]",
+        ],
+        cwd=repository,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert live_registry.read_bytes() == before_bytes
+    assert not (canary_home / ".codex" / "loopx").exists()
