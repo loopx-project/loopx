@@ -8,6 +8,7 @@ import stat
 import sys
 import tempfile
 import warnings
+from contextlib import suppress
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -198,10 +199,13 @@ def _isolated_worker_effect_runtime(tmp_path_factory, request):
     # must not retire another worker's real runtime.
     temporary = tmp_path_factory.mktemp("effect-runtime")
     request.config.stash[_WORKER_TEMP] = temporary
+    if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+        # Preserve tiktoken's implicit, best-effort cache writes across temp roots.
+        caller_cache = Path(tempfile.gettempdir()) / "data-gym-cache"
+        with suppress(OSError):
+            if caller_cache.is_dir():
+                (temporary / caller_cache.name).symlink_to(caller_cache, target_is_directory=True)
     with pytest.MonkeyPatch.context() as patch:
-        # The public tokenizer vocabulary cache belongs to the caller's temp root.
-        if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
-            patch.setenv("TIKTOKEN_CACHE_DIR", str(Path(tempfile.gettempdir()) / "data-gym-cache"))
         for variable in ("TMPDIR", "TEMP", "TMP"):
             patch.setenv(variable, str(temporary))
         patch.setattr(tempfile, "tempdir", str(temporary))
