@@ -362,6 +362,11 @@
     padding: 0 11px;
     max-width: 100%;
   }
+
+  /* The 30px Worker chip floats 4px below the header, above the Router review row. */
+  .app:not(.in-titlebar) .main:has(> .steward-signal-entry) > .topbar:has(.worker-review-entry) {
+    margin-bottom: 34px;
+  }
 }
 
 /* ---------- Floating Liquid Glass Composer (desktop & mobile unified, including Steward) ---------- */

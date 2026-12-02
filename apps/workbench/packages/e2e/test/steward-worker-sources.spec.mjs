@@ -66,15 +66,16 @@ test('the shipped Steward exposes pending Worker sources per matter and reaches 
           await page.keyboard.press('Escape');
         }
         const entry = page.getByRole('button', { name: (paged ? '51' : '1') + ' 条投递待核对', exact: true });
+        const routerEntry = page.getByRole('button', { name: '1 条飞书消息待核对', exact: true });
         await entry.waitFor();
-        await page.getByRole('button', { name: '1 条飞书消息待核对', exact: true }).waitFor();
+        await routerEntry.waitFor();
         if (route !== '/') await page.locator('.steward-composer textarea:not([disabled])').waitFor();
         assert.equal(reads.length, 0);
         await page.evaluate(() => document.fonts.ready);
-        assert.ok(await entry.evaluate(el => {
+        for (const button of [entry, routerEntry]) assert.ok(await button.evaluate(el => {
           const r = el.getBoundingClientRect();
           return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
-        }), 'the floating header leaves the review action clickable');
+        }), 'both review buttons must be clickable when Router and Worker deliveries coexist');
         const shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + '-' + width + '-' + theme + '.png'), animations: 'disabled' }); };
         await shot('entry');
         if (route === '/#/steward') await page.locator('button.topbar-overview').click();
@@ -119,6 +120,11 @@ test('the shipped Steward exposes pending Worker sources per matter and reaches 
           await group.getByText('材料记录 001', { exact: true }).waitFor();
         }
         assert.ok(reads.every(url => url.pathname === '/api/personal/signals' && url.searchParams.get('matterId') === matter));
+        if (width === 390) {
+          await page.keyboard.press('Escape');
+          await routerEntry.click();
+          await page.getByRole('dialog', { name: '飞书待核对' }).getByText('助手待核对', { exact: true }).waitFor();
+        }
       } finally { await context.close(); }
     }
     const todos = await (await api(hub, '/api/todos')).json();
