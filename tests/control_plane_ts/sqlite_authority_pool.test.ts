@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { renameSync } from "node:fs";
 import { mkdtemp, rename, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
+  acquireSqliteAuthorityHandle,
   closeAllSqliteAuthorityHandles,
   closeSqliteAuthorityHandles,
   configureSqliteAuthorityPool,
@@ -204,6 +206,74 @@ test("pooled handles detect atomic file replacement and deletion via inode check
   await rm(`${storeA.path}-wal`, { force: true });
   await rm(`${storeA.path}-shm`, { force: true });
   assert.deepEqual(await readerA.loadAuthority(), { status: "missing" });
+});
+
+for (const reuse of [false, true]) {
+  test(`pool discards a ${reuse ? "reused" : "fresh"} handle when its file is replaced before release`, async t => {
+    const dir = await tempDir(t);
+    const path = join(dir, "live.sqlite");
+    const replacement = join(dir, "replacement.sqlite");
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+    for (const [file, value] of [[path, "old"], [replacement, "replacement"]] as const) {
+      const db = new DatabaseSync(file);
+      try {
+        db.exec("CREATE TABLE sample (value TEXT)");
+        db.prepare("INSERT INTO sample VALUES (?)").run(value);
+      } finally { db.close(); }
+    }
+    configureSqliteAuthorityPool({ enabled: true });
+    const acquire = () => acquireSqliteAuthorityHandle(path, "ro",
+      () => new DatabaseSync(path, { readOnly: true }))!;
+    if (reuse) acquire().release(true);
+    const borrowed = acquire();
+    assert.equal(borrowed.reused, reuse);
+    assert.equal(borrowed.db.prepare("SELECT value FROM sample").get()?.value, "old");
+    await rename(replacement, path);
+    borrowed.release(true);
+
+    const next = acquire();
+    try {
+      assert.equal(next.reused, false, "a replaced inode must never be relabeled as the live file");
+      assert.equal(next.db.prepare("SELECT value FROM sample").get()?.value, "replacement");
+    } finally { next.release(true); }
+  });
+}
+
+test("authority reads reopen a replacement installed between rollback and pool release", async t => {
+  const dir = await tempDir(t);
+  const live = join(dir, "live"), replacement = join(dir, "replacement");
+  const oldStore = new SqliteAuthorityStore(live, "read-replacement");
+  const newStore = new SqliteAuthorityStore(replacement, "read-replacement");
+  const oldCommit = await oldStore.commitAuthority(authorityStoreCommitFixture(null, "old", 1, 1));
+  const newCommit = await newStore.commitAuthority(authorityStoreCommitFixture(null, "new", 2, 2));
+  assert.equal(oldCommit.status, "applied");
+  assert.equal(newCommit.status, "applied");
+  if (oldCommit.status !== "applied" || newCommit.status !== "applied") return;
+  configureSqliteAuthorityPool({ enabled: true });
+  const reader = new SqliteAuthorityStore(live, "read-replacement", { existingOnly: true });
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
+  const originalExec = DatabaseSync.prototype.exec;
+  let replaced = false;
+  // Inject a filesystem replacement after the read transaction has ended;
+  // no concurrent live transaction or fabricated database result is needed.
+  DatabaseSync.prototype.exec = function(this: import("node:sqlite").DatabaseSync, sql: string) {
+    const result = originalExec.call(this, sql);
+    if (sql === "ROLLBACK" && !replaced) {
+      renameSync(live, join(dir, "retired"));
+      renameSync(replacement, live);
+      replaced = true;
+    }
+    return result;
+  };
+  try {
+    const before = await reader.loadAuthority();
+    assert.equal(before.status, "loaded");
+    if (before.status === "loaded") assert.equal(before.provider_revision, oldCommit.provider_revision);
+  } finally { DatabaseSync.prototype.exec = originalExec; }
+  assert.equal(replaced, true);
+  const after = await reader.loadAuthority();
+  assert.equal(after.status, "loaded");
+  if (after.status === "loaded") assert.equal(after.provider_revision, newCommit.provider_revision);
 });
 
 test("pool evicts poisoned handles on protocol error, enforces LRU/TTL, and drains by prefix", async t => {

@@ -156,6 +156,7 @@ function makeRelease(
   key: string,
   resolvedPath: string,
   db: DatabaseSync,
+  borrowedInode: ReturnType<typeof statInode>,
 ): (healthy: boolean) => void {
   let released = false;
   return (healthy: boolean): void => {
@@ -173,7 +174,10 @@ function makeRelease(
       return;
     }
     const inode = statInode(resolvedPath);
-    if (!inode) {
+    // Keep the identity captured for this handle, not whichever file happens
+    // to occupy the path after the caller finishes using it.
+    if (!inode || !borrowedInode ||
+        inode.dev !== borrowedInode.dev || inode.ino !== borrowedInode.ino) {
       closeQuietly(db);
       return;
     }
@@ -223,7 +227,7 @@ export function acquireSqliteAuthorityHandle(
         return {
           db: existing.db,
           reused: true,
-          release: makeRelease(key, resolvedPath, existing.db),
+          release: makeRelease(key, resolvedPath, existing.db, inode),
         };
       }
       evictions += 1;
@@ -236,6 +240,6 @@ export function acquireSqliteAuthorityHandle(
   return {
     db,
     reused: false,
-    release: makeRelease(key, resolvedPath, db),
+    release: makeRelease(key, resolvedPath, db, statInode(resolvedPath)),
   };
 }
