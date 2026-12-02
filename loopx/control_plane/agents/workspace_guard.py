@@ -579,23 +579,21 @@ def build_agent_workspace_guard(
         repo_path = Path(str(repo_value)).expanduser()
         if not repo_path.is_absolute():
             return None
-        if _is_same_or_child_path(current_path, repo_path):
-            current_workspace = "canonical_checkout"
+        current_root = _git_worktree_root(current_path)
+        if current_root is None:
+            current_workspace = (
+                "canonical_checkout" if _is_same_or_child_path(current_path, repo_path)
+                else "not_git_worktree"
+            )
         else:
             canonical_root = _git_worktree_root(repo_path) or repo_path
-            current_root = _git_worktree_root(current_path)
-            canonical_common = _git_common_dir(canonical_root)
-            current_common = _git_common_dir(current_root) if current_root else None
-            if current_root is None:
-                current_workspace = "not_git_worktree"
-            elif (
-                canonical_common is None
-                or current_common is None
-                or current_common != canonical_common
-            ):
-                current_workspace = "foreign_git_worktree"
-            elif current_root == canonical_root:
+            # An independent linked worktree can live below the Goal checkout.
+            if current_root == canonical_root:
                 current_workspace = "canonical_checkout"
+            else:
+                canonical_common = _git_common_dir(canonical_root)
+                if canonical_common is None or _git_common_dir(current_root) != canonical_common:
+                    current_workspace = "foreign_git_worktree"
     if not current_workspace:
         return None
     required_action = (

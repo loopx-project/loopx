@@ -204,6 +204,8 @@ class StewardControllerProtocol(Protocol):
     closed: StewardClosedSignalProtocol
     project_contexts: StewardProjectContextsProtocol
 
+    def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None: ...
+
 
 class StewardHostProtocol(Protocol):
     def _observe(self, actor: Mapping[str, object]) -> dict[str, object] | None: ...
@@ -405,12 +407,9 @@ class StewardObservationAdapter:
 def monitor_turn_id(todo: Mapping[str, object]) -> str:
     # The native deadline, not a wall-clock tick, names this attempt. Restart
     # observes its original Core request; it never replays an unknown attempt.
-    return (
-        "monitor."
-        + hashlib.sha256(
-            json.dumps([todo["todo_id"], todo["next_due_at"]], sort_keys=True).encode()
-        ).hexdigest()[:40]
-    )
+    identity = json.dumps([todo["todo_id"], todo["next_due_at"]], sort_keys=True)
+    digest = hashlib.sha256(identity.encode()).hexdigest()[:40]
+    return f"monitor.{digest}"
 
 
 def advancement_turn_id(todo: Mapping[str, object]) -> str:

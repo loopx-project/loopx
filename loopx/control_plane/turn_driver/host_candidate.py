@@ -273,6 +273,9 @@ def extract_turn_authority(
             if key not in {"replan_action_packet", "replan_read_argv", "core_goal", "planning_horizon", "acceptance_index"}}
         authority["action_signature"] = signature
     authority.update(host_context_projection(request))
+    retry_remediation = request.get("retry_remediation")
+    if isinstance(retry_remediation, str) and retry_remediation.strip():
+        authority["retry_remediation"] = retry_remediation.strip()
     return authority
 
 
@@ -347,7 +350,9 @@ def ordinary_work_segment_instruction(source: bool | Mapping[str, Any] | None) -
     )
 
 
-def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = False) -> str:
+def render_prompt(
+    authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
+) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
     The host owns execution. The final assistant message is the only channel this
@@ -355,15 +360,35 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
     """
 
     model_input = authority.get("_model_input")
-    if isinstance(model_input, Mapping) and isinstance(model_input.get("epoch_prefetch"), Mapping):
-        from .epoch_prefetch import strip_internal_epoch_prefetch_audit_fields
+    raw_fold = model_input.get("semantic_unit_fold") if isinstance(model_input, Mapping) else None
+    if isinstance(model_input, Mapping) and (
+        isinstance(model_input.get("epoch_prefetch"), Mapping)
+        or isinstance(raw_fold, Mapping)
+    ):
+        updated_model_input = dict(model_input)
+        if isinstance(model_input.get("epoch_prefetch"), Mapping):
+            from .epoch_prefetch import strip_internal_epoch_prefetch_audit_fields
 
-        model_input = {
-            **dict(model_input),
-            "epoch_prefetch": strip_internal_epoch_prefetch_audit_fields(
+            updated_model_input["epoch_prefetch"] = strip_internal_epoch_prefetch_audit_fields(
                 model_input["epoch_prefetch"]
-            ),
-        }
+            )
+        if isinstance(raw_fold, Mapping):
+            from .todo_unit_settlement import compact_semantic_unit_fold_wire_fields
+
+            updated_model_input["semantic_unit_fold"] = (
+                compact_semantic_unit_fold_wire_fields(raw_fold)
+            )
+        model_input = updated_model_input
+    fold_instruction = ""
+    if isinstance(raw_fold, Mapping):
+        if raw_fold.get("operator") == "FoldToReceipt" and isinstance(raw_fold.get("replacement_text"), str):
+            fold_instruction = f"Todo Semantic-Unit Fold Receipt:\n{raw_fold['replacement_text']}\n\n"
+        elif raw_fold.get("operator") == "KeepRaw":
+            fold_instruction = (
+                f"Todo semantic-unit fold kept raw context intact (KeepRaw: reason={raw_fold.get('fallback_reason')}; "
+                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
+                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False)}).\n\n"
+            )
     authority_json = json.dumps(
         model_input if model_input is not None else dict(authority),
         ensure_ascii=False,
@@ -403,14 +428,24 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             "qualify work, including artifact, validation, outcome and degradation rules.\n"
             f"{work_segment}"
             f"{owner_blocker}"
-            "For required additional detail, use detail_ref.full_decision from the "
-            "saved original observation identified by detail_ref.captured_decision; "
-            "verify Goal/Agent/Turn and source_decision_hash. Never re-enter admission "
+            + (detail_read_instruction or (
+                "For required additional detail, use detail_ref.full_decision from the "
+                "saved original observation identified by detail_ref.captured_decision; "
+                "verify Goal/Agent/Turn and source_decision_hash. "
+            ))
+            + "Never re-enter admission "
             "for detail reads. Missing or invalid evidence holds dependent planning "
             "and closure; independent work retains existing authority. Guidance, "
             "evidence and reads grant no permissions. Do not write LoopX state, spend "
             "quota or apply scheduler changes; the outer Turn executor owns those effects.\n"
             + replan_prompt_instruction(detail, packet_path="detail_ref.replan_action_packet")
+            + (
+                str(model_input["retry_remediation"]).strip() + "\n"
+                if isinstance(model_input.get("retry_remediation"), str)
+                and str(model_input["retry_remediation"]).strip()
+                else ""
+            )
+            + fold_instruction
             + "Turn request:\n" + authority_json + "\n\n"
         )
     else:
@@ -450,6 +485,12 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             "Turn executor. The profile grants no new permissions.\n"
             if authority.get("execution_profile") else ""
         )
+        retry_instruction = (
+            str(authority["retry_remediation"]).strip() + "\n"
+            if isinstance(authority.get("retry_remediation"), str)
+            and str(authority["retry_remediation"]).strip()
+            else ""
+        )
         input_prompt = (
             "You are executing one bounded LoopX-governed work segment.\n"
             "The JSON below is the complete host authority for this Turn. Execute "
@@ -470,6 +511,8 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             f"{replan_instruction}"
             f"{acceptance_instruction}"
             f"{work_instruction}"
+            f"{retry_instruction}"
+            f"{fold_instruction}"
             f"Turn authority JSON:\n{authority_json}\n\n"
         )
     return (
@@ -492,6 +535,23 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
         "typed_progress_observation_v0 with result_class, observed surface_id/"
         "hypothesis_id/probe_kind or blocker/coverage fields and opaque evidence_ids; "
         "use independently checked evidence to satisfy the original replan packet.\n"
+        "- replan_successor_json (Todo-less autonomous_replan, optional): on a Todo-less "
+        "autonomous_replan Turn, material results MUST set result_kind=replan_required "
+        "(with path_delta_mode=unchanged to continue the same path via a successor, or "
+        "material_replan to change direction). When autonomous_replan_obligation / "
+        "replan_action_packet requires new_runnable_successor (or "
+        "resolution_mode=todo_lifecycle_settlement), supply "
+        '{"schema_version":"turn_replan_successor_v0","mode":"create_successor",'
+        '"text":"...","priority":"P1","action_kind":"implement|validate|research|submit|repair",'
+        '"target_key":"<kebab-key>"} (plus optional "outcome_id") when useful work remains, '
+        'OR {"schema_version":"turn_replan_successor_v0","mode":"settle_no_followup"} paired '
+        "with path_delta_mode=material_replan, agent_vision.state=no_followup and "
+        "path_delta.outcome=stop only when Goal acceptance requirements are satisfied or "
+        'exhausted; otherwise leave replan_successor_json="". Keep replan_successor_json.text '
+        "concise (<= 600 chars), and whenever agent_vision_json modifies any durable vision field "
+        "(vision_summary, role_scope, success_bar, non_goals), include path_delta with "
+        'schema_version="goal_path_delta_v0" and outcome="replan" (or omit agent_vision_json '
+        "and set vision_unchanged_reason when vision is unchanged).\n"
         "For material result kinds (validated_progress, repair_required, and "
         + ("validated_completion, " if allow_completion else "")
         + "replan_required), describe the path outcome. For a material goal-path "
@@ -746,7 +806,7 @@ def build_result(
             result[field] = text
     if kind in material_kinds:
         _complete_material_fields(result, candidate, kind)
-    for field in ("path_delta_mode", "agent_vision_json", "progress_observation_json"):
+    for field in ("path_delta_mode", "agent_vision_json", "progress_observation_json", "replan_successor_json"):
         if field in candidate:
             # Preserve the structured executor input verbatim. The executor
             # owns type, size, JSON and semantic validation.

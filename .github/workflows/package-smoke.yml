@@ -17,6 +17,8 @@ on:
       - "tests/control_plane/test_installed_core_context.py"
       - "tests/test_core_research_distribution.py"
       - "tests/capabilities/test_external_evidence_cli.py"
+      - "loopx/doctor.py"
+      - "loopx/python_install_owner.py"
       - "loopx/extensions/runtime.py"
       - "loopx/capabilities/decision_context/extension_provider.py"
       - "pyproject.toml"
@@ -56,6 +58,22 @@ concurrency:
 jobs:
   core:
     name: loopx-core
+    # Keep the existing check green only when both package suites finish successfully.
+    if: always()
+    needs: [core-execution, core-companions]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require both Core package suites
+        env:
+          CORE_EXECUTION_RESULT: ${{ needs.core-execution.result }}
+          CORE_COMPANIONS_RESULT: ${{ needs.core-companions.result }}
+        run: |
+          test "$CORE_EXECUTION_RESULT" = success
+          test "$CORE_COMPANIONS_RESULT" = success
+
+  core-execution:
+    name: loopx-core-execution
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -83,6 +101,29 @@ jobs:
           uv run --extra test python -m pytest -q
           tests/test_core_distribution.py
           tests/control_plane/test_installed_core_context.py
+
+  core-companions:
+    name: loopx-core-companions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - uses: astral-sh/setup-uv@v7
+      - name: Prepare source validation environment
+        run: uv sync --extra test
+      - name: Build and separately install the standalone core
+        run: |
+          uv run --extra test python packages/loopx-core/prepare.py --output "$RUNNER_TEMP/core-source"
+          uv build "$RUNNER_TEMP/core-source" --out-dir "$RUNNER_TEMP/core-dist"
+          uv venv "$RUNNER_TEMP/core-env" --python .venv/bin/python
+          uv pip install --python "$RUNNER_TEMP/core-env/bin/python" "$RUNNER_TEMP"/core-dist/loopx_core-*.whl
+          echo "LOOPX_CORE_TEST_PYTHON=$RUNNER_TEMP/core-env/bin/python" >> "$GITHUB_ENV"
       - name: Qualify matching Benchmark Toolkit installation and recovery
         env:
           LOOPX_USAGE_PING: "0"
@@ -169,6 +210,50 @@ jobs:
           printf 'LOOPX_WORKSPACE_TEST_WHEEL=%s\n' "$RUNNER_TEMP"/workspace-dist/loopx_workspace-*.whl >> "$GITHUB_ENV"
       - name: Qualify Workspace readback and removal on File and SQLite
         run: uv run --extra test python -m pytest -q tests/test_core_workspace_distribution.py
+
+      - name: Qualify a clean install of the matched split release
+        shell: bash
+        env:
+          LOOPX_USAGE_PING: "0"
+        run: |
+          uv run --extra test python packages/loopx-core/prepare.py \
+            --distribution loopx --output "$RUNNER_TEMP/meta-source"
+          uv build --wheel "$RUNNER_TEMP/meta-source" --out-dir "$RUNNER_TEMP/meta-dist"
+          version_tag=$(python -I -S scripts/release_artifacts.py expected-tag)
+          version=${version_tag#v}
+          install_root="$RUNNER_TEMP/split-meta-env"
+          python -m venv "$install_root"
+          "$install_root/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --find-links "$RUNNER_TEMP/meta-dist" --find-links "$RUNNER_TEMP/core-dist" \
+            --find-links "$RUNNER_TEMP/workspace-dist" --find-links "$RUNNER_TEMP/benchmark-dist" \
+            --find-links "$RUNNER_TEMP/research-dist" "loopx==$version"
+          "$install_root/bin/python" -m pip check
+          (
+            cd "$RUNNER_TEMP"
+            "$install_root/bin/loopx" --format json doctor --installation-only --deep
+          ) | tee "$RUNNER_TEMP/split-meta-doctor.json"
+          "$install_root/bin/python" -I - "$version" "$RUNNER_TEMP/split-meta-doctor.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          version, receipt_path = sys.argv[1:]
+          receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
+          assert receipt["ok"] and receipt["service_runtime_identity"]["package_version"] == version, receipt
+          companions = receipt["companion_distributions"]
+          assert {companion["distribution"] for companion in companions} == {
+              "loopx-workspace",
+              "loopx-capability-agent-turn-recall",
+              "loopx-capability-benchmark-toolkit",
+              "loopx-capability-issue-fix",
+              "loopx-capability-pull-request-review",
+              "loopx-capability-research",
+          }, companions
+          assert all(
+              companion["installed"] and companion["ready"] and companion["version"] == version
+              for companion in companions
+          ), companions
+          PY
 
   codex-provider-routing:
     name: loopx-codex-provider-routing

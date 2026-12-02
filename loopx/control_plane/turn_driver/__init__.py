@@ -17,6 +17,7 @@ _EXPORTS = {
     "LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION": "driver",
     "LoopXTurnRoute": "driver",
     "build_loopx_turn_plan": "driver",
+    "resolve_turn_session_scope": "driver",
     "selected_turn_todo": "driver",
     "LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION": "executor",
     "LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION": "executor",

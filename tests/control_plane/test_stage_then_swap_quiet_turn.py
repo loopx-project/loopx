@@ -1,7 +1,7 @@
 """End-to-end File + SQLite verification for Stage-then-Swap EpochReset, Quiet-Turn, and telemetry."""
 from __future__ import annotations
 
-from contextlib import closing, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import UTC, datetime
 import hashlib
 import io
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -171,8 +172,22 @@ def test_default_off_turn_and_hook_have_zero_behavior_drift(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    ("source_change", "inline"),
+    [
+        (None, False),
+        (None, True),
+        ("removed-before-apply", False),
+        ("changed-before-apply", False),
+        ("removed-at-launch", False),
+        ("changed-at-launch", False),
+        ("removed-at-launch", True),
+        ("changed-at-launch", True),
+    ],
+)
 def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    source_change: str | None, inline: bool,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -211,7 +226,8 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     ]
     call_counter = {"count": 0}
     real_exec = resolve_or_execute_epoch_prefetch
-    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod, host_process_transport
+    from loopx.control_plane.turn_driver.decision_capture import StagedTurnDecisionCapture
 
     real_subproc = ep_mod.run_bounded_prefetch_subprocess
 
@@ -219,7 +235,40 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         call_counter["count"] += 1
         return real_subproc(*args, **kwargs)
 
+    def invalidate_source():
+        if source_change and source_change.startswith("removed-"):
+            capture_file.unlink()
+        else:
+            capture_file.write_text('{"summary":"a different capture"}', encoding="utf-8")
+
+    def apply_after_source_change(request, receipt, **kwargs):
+        assert receipt["operator"] == "EpochReset"
+        invalidate_source()
+        return real_apply(request, receipt, **kwargs)
+
+    def run_after_source_change(*args, launch_guard=None, **kwargs):
+        @contextmanager
+        def change_at_launch():
+            with launch_guard() if launch_guard is not None else nullcontext():
+                invalidate_source()
+                yield
+
+        return real_transport(*args, launch_guard=change_at_launch, **kwargs)
+
+    def publish_inline_working_set(self, request):
+        plan, bound_request = real_publish(self, request)
+        return plan, {**bound_request, "exploratory_context": raw_history}
+
     monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", counting_subproc)
+    if source_change and source_change.endswith("-before-apply"):
+        real_apply = ep_mod.apply_turn_epoch_prefetch_to_request
+        monkeypatch.setattr(ep_mod, "apply_turn_epoch_prefetch_to_request", apply_after_source_change)
+    if source_change and source_change.endswith("-at-launch"):
+        real_transport = host_process_transport.run_host_process
+        monkeypatch.setattr(host_process_transport, "run_host_process", run_after_source_change)
+    if inline:
+        real_publish = StagedTurnDecisionCapture.publish_for_host
+        monkeypatch.setattr(StagedTurnDecisionCapture, "publish_for_host", publish_inline_working_set)
 
     epoch_cfg = {
         "enabled": True,
@@ -234,6 +283,7 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         "open_obligations": ["preserve regression test coverage"],
         "source_ref": {"path": str(capture_file), "sha256": capture_sha},
         "baseline_bytes": baseline_bytes,
+        "replace_exploratory_context": inline,
     }
 
     turn_args = [
@@ -267,24 +317,45 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert call_counter["count"] == 1
 
     ep = first["epoch_prefetch"]
-    assert ep["operator"] == "EpochReset"
-    assert ep["trust_level"] == "tool"
-    assert ep["exit_code"] == 0
-    assert ep["truncated"] is False
-    assert ep["round_trips_saved"] == 1
-    assert ep["bytes_saved"] > 0
-    assert ep["hydrated_bytes"] < baseline_bytes
-    assert "[Stage-then-Swap EpochReset Receipt | trust=tool]" in ep["hydrated_text"]
-    assert "reclaimed_turns: 25" in ep["hydrated_text"]
-    assert "dropped_failures: 1" in ep["hydrated_text"]
-    assert "preserve regression test coverage" in ep["hydrated_text"]
-    assert "verify solver parity" in ep["hydrated_text"]
-    assert first["epoch_prefetch"]["replayed"] is False
-
-    # Verify BOTH File (turn_journal + turn_prefetch file) AND SQLite hold the persisted completion.
     turn_key = first["resume_turn_key"]
     jpath = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=turn_key)
     journal_data = json.loads(jpath.read_text(encoding="utf-8"))
+    seen = json.loads(seen_log.read_text(encoding="utf-8"))
+    assert len(seen) == 1
+    assert seen[0]["turn_key"] == turn_key
+    if source_change is not None:
+        assert ep["operator"] == "KeepRaw"
+        assert ep["fallback_reason"] == "source_digest_mismatch"
+        delivered = seen[0]["epoch_prefetch"]
+        assert seen[0]["exploratory_context"] == (raw_history if inline else None)
+        for observed in (ep, delivered, journal_data["epoch_prefetch"]):
+            assert observed["operator"] == "KeepRaw"
+            assert observed["round_trips_saved"] == 0
+            assert observed.get("hydrated_text") is None
+            assert not observed.get("prefetched_output")
+            assert observed["preserved_failure_facts"] == epoch_cfg["failure_facts"]
+            assert "preserve regression test coverage" in observed["preserved_open_obligations"]
+        for observed in (ep, journal_data["epoch_prefetch"]):
+            assert observed["bytes_saved"] == observed["net_savings_bytes"] == 0
+    else:
+        assert ep["operator"] == "EpochReset"
+        assert ep["trust_level"] == "tool"
+        assert ep["exit_code"] == 0
+        assert ep["truncated"] is False
+        assert ep["round_trips_saved"] == 1
+        assert ep["bytes_saved"] > 0
+        assert ep["hydrated_bytes"] < baseline_bytes
+        assert "[Stage-then-Swap EpochReset Receipt | trust=tool]" in ep["hydrated_text"]
+        assert "reclaimed_turns: 25" in ep["hydrated_text"]
+        assert "dropped_failures: 1" in ep["hydrated_text"]
+        assert "preserve regression test coverage" in ep["hydrated_text"]
+        assert "verify solver parity" in ep["hydrated_text"]
+        assert ep["replayed"] is False
+        assert seen[0]["epoch_prefetch"]["operator"] == "EpochReset"
+        if inline:
+            assert seen[0]["exploratory_context"]["replaced_by_epoch_reset"] is True
+
+    # Verify BOTH File (turn_journal + turn_prefetch file) AND SQLite hold the persisted completion.
     assert journal_data["epoch_prefetch"]["receipt_sha256"] == ep["receipt_sha256"]
     file_store_dir = runtime / "goals" / "loopx-turn-fixture" / "turn_prefetch"
     file_records = list(file_store_dir.glob("*.json"))
@@ -308,7 +379,12 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert call_counter["count"] == 1
     assert replay["epoch_prefetch"]["replayed"] is True
     assert replay["epoch_prefetch"]["executed"] is False
+    assert replay["epoch_prefetch"]["operator"] == ep["operator"]
     assert replay["epoch_prefetch"]["hydrated_text"] == ep["hydrated_text"]
+    assert len(json.loads(seen_log.read_text(encoding="utf-8"))) == 1
+    if source_change is not None:
+        assert not replay["epoch_prefetch"]["prefetched_output"]
+        return
 
     # Crash-recovery parity: remove File sidecar, verify SQLite supplies replay without re-executing!
     file_records[0].unlink()
@@ -2514,6 +2590,7 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """PR #9213 review 6042617569: gate EpochReset on actual generic-cli stdin JSON, not Codex prompt tokens."""
+    from loopx.capabilities.issue_fix import pr_wait_hook
     from loopx.control_plane.turn_driver.epoch_prefetch import (
         apply_turn_epoch_prefetch_to_request,
         count_verifiable_tokens,
@@ -2525,6 +2602,9 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
 
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
+    # The paired requests have the same work but run in independent lanes.
+    # Keep unrelated PR observation timing out of their exact byte comparison.
+    monkeypatch.setattr(pr_wait_hook, "time", SimpleNamespace(monotonic_ns=lambda: 0))
     facts = [f"prior failure trace {i}: exit=1 module=solver check=parity" for i in range(8)]
     obligations = [f"preserve acceptance gate {i}: check regression parity and readback" for i in range(8)]
     cap_obj = {
@@ -2636,6 +2716,11 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert ce_ep["cold_prefill_amortization_tokens"] == 128
     assert ce_ep["min_net_savings_tokens"] == 3241
     assert ce_ep["amortized_net_savings_tokens"] < 3241
+    assert ce_ep["hydrated_text"] is None
+    assert ce_ep["prefetched_output"] == ""
+    assert ce_ep["preserved_failure_facts"] == facts
+    assert ce_ep["preserved_open_obligations"] == [*obligations, "todo:todo_fixture0001"]
+    assert ce_ep["source_ref"] == counterexample_cfg["source_ref"]
 
     assert ce_host_entry["epoch_prefetch"]["operator"] == "KeepRaw"
     assert ce_host_entry["epoch_prefetch"]["fallback_reason"] == "negative_net_savings"
@@ -2655,11 +2740,12 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert ce_ep["rendered_prompt_delta_bytes"] == ce_stdin_bytes - ce_ep["rendered_prompt_baseline_bytes"]
     assert ce_ep["rendered_prompt_delta_tokens"] == ce_stdin_tokens - ce_ep["rendered_prompt_baseline_tokens"]
 
-    ce_journal = json.loads(
-        turn_journal_path(
-            runtime, goal_id="loopx-turn-fixture", turn_key=ce_res["resume_turn_key"],
-        ).read_text(encoding="utf-8")
+    ce_journal_path = turn_journal_path(
+        runtime, goal_id="loopx-turn-fixture", turn_key=ce_res["resume_turn_key"],
     )
+    ce_journal = json.loads(ce_journal_path.read_text(encoding="utf-8"))
+    assert ce_journal["epoch_prefetch"]["hydrated_text"] is None
+    assert ce_journal["epoch_prefetch"]["prefetched_output"] == ""
     assert ce_journal["epoch_prefetch"]["rendered_prompt_delivered_bytes"] == ce_stdin_bytes
     assert ce_journal["epoch_prefetch"]["rendered_prompt_delivered_tokens"] == ce_stdin_tokens
     assert ce_journal["epoch_prefetch"]["rendered_prompt_delta_bytes"] == (
@@ -2669,6 +2755,13 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
         ce_stdin_tokens - ce_ep["rendered_prompt_baseline_tokens"]
     )
     assert ce_journal["epoch_prefetch"]["amortized_net_savings_tokens"] == ce_ep["amortized_net_savings_tokens"]
+
+    # Reproduce prior journals whose final KeepRaw verdict retained the Stage body.
+    legacy_epoch = ce_journal["epoch_prefetch"]
+    legacy_epoch["hydrated_text"] = "Rejected staged context in a historical receipt."
+    legacy_epoch["prefetched_output"] = "Rejected staged context."
+    legacy_journal = json.dumps(ce_journal).encode("utf-8")
+    ce_journal_path.write_bytes(legacy_journal)
 
     ce_lane_dir = runtime.parent
     c_replay, ce_replay = _invoke_cli(
@@ -2692,8 +2785,6 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
             json.dumps([sys.executable, str(ce_lane_dir / "raw_stdin_generic_host_runner.py")]),
             "--validation-command-json",
             json.dumps([sys.executable, str(ce_lane_dir / "validator.py")]),
-            "--epoch-prefetch-json",
-            json.dumps(counterexample_cfg),
             "--no-global-sync",
             "--execute",
         ],
@@ -2702,6 +2793,11 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert ce_replay["epoch_prefetch"]["replayed"] is True
     assert ce_replay["epoch_prefetch"]["executed"] is False
     assert ce_replay["epoch_prefetch"]["operator"] == "KeepRaw"
+    assert ce_replay["epoch_prefetch"]["hydrated_text"] is None
+    assert ce_replay["epoch_prefetch"]["prefetched_output"] == ""
+    assert ce_replay["epoch_prefetch"]["preserved_failure_facts"] == facts
+    assert ce_replay["epoch_prefetch"]["preserved_open_obligations"] == ce_ep["preserved_open_obligations"]
+    assert ce_journal_path.read_bytes() == legacy_journal
     assert ce_replay["epoch_prefetch"]["rendered_prompt_delivered_bytes"] == ce_stdin_bytes
     assert ce_replay["epoch_prefetch"]["rendered_prompt_delivered_tokens"] == ce_stdin_tokens
     assert ce_replay["epoch_prefetch"]["rendered_prompt_delta_bytes"] == (
@@ -2760,6 +2856,27 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert codex_gate["epoch_prefetch"]["operator"] == "EpochReset"
     assert codex_gate["epoch_prefetch"]["amortized_net_savings_tokens"] >= 3241
 
+    # A staged measurement cannot authorize adoption after its source changes
+    # or disappears. Keep the admitted raw input and report zero savings.
+    cap_file.write_text("different source bytes", encoding="utf-8")
+    try:
+        for source_exists in (True, False):
+            if not source_exists:
+                cap_file.unlink()
+            unavailable = apply_turn_epoch_prefetch_to_request(
+                req_obj,
+                epoch_receipt_ce,
+                epoch_prefetch=counterexample_cfg,
+                host="codex-cli",
+            )
+            unavailable_epoch = unavailable["epoch_prefetch"]
+            assert unavailable_epoch["operator"] == "KeepRaw"
+            assert unavailable_epoch["fallback_reason"] == "source_digest_mismatch"
+            assert unavailable_epoch["bytes_saved"] == unavailable_epoch["round_trips_saved"] == 0
+            assert "hydrated_text" not in unavailable_epoch
+    finally:
+        cap_file.write_text(cap_raw, encoding="utf-8")
+
     # 3. Positive generic-cli case clearing actual stdin JSON threshold commits EpochReset & matches stdin bytes/tokens.
     positive_cfg = {
         **counterexample_cfg,
@@ -2776,6 +2893,8 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert pos_ep["round_trips_saved"] == 1
     assert pos_ep["cold_prefill_amortization_tokens"] == 128
     assert pos_ep["amortized_net_savings_tokens"] >= 2800
+    assert pos_ep["hydrated_text"]
+    assert pos_ep["prefetched_output"]
 
     pos_stdin = pos_host_entry["raw_stdin"]
     pos_tok_pair = count_verifiable_tokens(pos_stdin, encoding_name="o200k_base")

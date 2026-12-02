@@ -4,6 +4,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .control_plane.presentation.global_manager_contract import (
+    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
+)
 from .control_plane.effect_runtime import effect_runtime_result
 from .control_plane.projection_envelope_facts import (
     render_projection_envelope_markdown,
@@ -24,7 +27,6 @@ LEGACY_COMMAND_ALIASES = {
     "/loopx-summary-all": COMMAND,
     "/loop-global-summary": COMMAND,
 }
-SCHEMA_VERSION = "global_manager_command_response_v0"
 
 BOUNDARY = public_safe_boundary()
 

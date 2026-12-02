@@ -15,7 +15,7 @@ from pathlib import Path
 from ...agent_registry import load_goal_from_registry
 from ...materials import goal_state_path
 from ..agents.workspace_guard import capture_delivery_workspace
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..coordination.local_authority import local_authority_is_promoted
 from ..turn_driver.lane_fence import turn_lane_liveness
 from .inbox import _hash
@@ -56,6 +56,7 @@ def _observe_bound_workspace(path: Path) -> tuple[str, tuple[int, int, Path] | N
         return "unavailable", None
 
 
+@effect_runtime_request_scope()
 def inspect_binding(service, binding_id: str, *, source_request_id: str | None = None) -> dict[str, object]:
     binding = service.binding(binding_id, require_active=True)
     # Host filesystem facts only; the shared TS owner projects readiness.
@@ -194,6 +195,7 @@ def inspect_binding(service, binding_id: str, *, source_request_id: str | None =
 
 
 
+@effect_runtime_request_scope()
 def capture(service, binding: dict) -> dict:
     basis = inspect_goal_acceptance(
         registry_path=service.registry, runtime_root=str(service.root),
@@ -238,6 +240,7 @@ def capture(service, binding: dict) -> dict:
             "delivery_workspace": delivery_workspace}
 
 
+@effect_runtime_request_scope()
 def validate(service, binding: dict) -> dict:
     before = capture(service, binding)
     if before["plan"]["state"] != "ready" or not before["files_current"]:
@@ -267,6 +270,7 @@ def validate(service, binding: dict) -> dict:
     return after
 
 
+@effect_runtime_request_scope()
 def task_failure(service, row, binding):
     turn_key = matching_turn_key(service, row, binding)
     if not turn_key:
@@ -295,6 +299,7 @@ def committed_revalidation_key(service, row, binding):
     return None
 
 
+@effect_runtime_request_scope()
 def record_revalidation_result(service, path, row, binding, result):
     from ..turn_driver.loop_controller import ValidatedTurnReceipt
     from ..effect_program import SettlementIdentity
@@ -433,6 +438,7 @@ def validated_turn_journal(service, row: dict, binding: dict) -> dict | None:
     return journal
 
 
+@effect_runtime_request_scope()
 def recover_validated_settlement(
     service, path: Path, row: dict, binding: dict
 ) -> bool:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -54,8 +55,12 @@ CHAT_SESSION_MODES = ("managed_runtime", "attached_host")
 CHAT_SESSION_MODE_MANAGED = CHAT_SESSION_MODES[0]
 CHAT_SESSION_MODE_ATTACHED = CHAT_SESSION_MODES[1]
 RESUMABLE_SESSION_STATES = {"ready", "busy", "stale", "resuming"}
-TERMINAL_TURN_STATES = {"completed", "interrupted", "timed_out", "failed"}
-TERMINAL_EVENT_KINDS = {"turn.completed", "turn.failed", "turn.interrupted"}
+TERMINAL_EVENT_BY_TURN_STATE = {
+    "completed": "turn.completed", "interrupted": "turn.interrupted",
+    "failed": "turn.failed", "timed_out": "turn.failed",
+}
+TERMINAL_TURN_STATES = set(TERMINAL_EVENT_BY_TURN_STATE)
+TERMINAL_EVENT_KINDS = set(TERMINAL_EVENT_BY_TURN_STATE.values())
 REPLAY_ONLY_EVENT_KINDS = {"answer.delta", "assistant.delta", "agent.phase", "turn.activity"}
 
 _SESSION_RELEASE_UNSET = object()
@@ -64,6 +69,24 @@ _SESSION_RELEASE_UNSET = object()
 _PAGED_HISTORY_MAX_SESSIONS = 4
 _PAGED_HISTORY_MAX_BYTES = 256 * 1024 * 1024
 _PAGED_HISTORY_MAX_ROWS = 65536
+
+
+def scheduled_task_completion_request(turn: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Find the original request for a reserved calendar result awaiting delivery."""
+    request, response = turn.get("loopx_request"), turn.get("response")
+    if (turn.get("status") != "completing" or not isinstance(request, dict)
+            or request.get("work_kind") != "scheduled_task" or not isinstance(response, dict)):
+        return None
+    native = response.get("native_loopx")
+    return request if isinstance(native, dict) and native.get("status") == "committed" else None
+
+
+def public_chat_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
+    if turn is None:
+        return None
+    reserved = scheduled_task_completion_request(turn) is not None
+    return {key: value for key, value in turn.items()
+            if key != "_acceptance" and (key != "response" or not reserved)}
 
 
 def utc_now() -> str:
@@ -460,7 +483,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
     def update_session(self, session_id: str, *, expected_statuses: set[str] | None = None,
                        expected_upstream_thread_id: str | None = None, metadata_review: bool = False,
-                       quota_recovery: bool = False,
+                       quota_recovery: bool = False, preparation_recovery_attempt: int | None = None,
                        answer_review_admission: bool = False,
                        **changes: Any) -> dict[str, Any]:
         with self._locked_session_path(session_id, "update_chat_session") as path:
@@ -504,16 +527,21 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 active = self.load_turn(session_id, payload["active_turn_id"]) if payload.get("active_turn_id") else None
                 endpoint = changes.get("agent_id")
                 history = changes.get("upstream_context_history") or []
+                preparation_route = (
+                    type(preparation_recovery_attempt) is int and 1 <= preparation_recovery_attempt <= 3
+                    and payload.get("steward_context") is not None and active is not None
+                    and str(active.get("client_turn_id")).endswith(f"-preparation-{preparation_recovery_attempt}")
+                )
                 if (expected_upstream_thread_id is None or not _session_channel(payload).startswith("manager")
                         or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED or payload.get("managed_agent_id")
                         or payload.get("upstream_mode") not in {"default", "chat"}
                         or not active or active.get("status") != "queued" or active.get("upstream_turn_id")
                         or active.get("origin") == "native_loopx"
                         or answer_review_admission and changes.get("answer_review") is not True
-                        or ("-recovery-" in str(active.get("client_turn_id")) and not ((metadata_review or quota_recovery or answer_review_admission)
+                        or ("-recovery-" in str(active.get("client_turn_id")) and not preparation_route and not ((metadata_review or quota_recovery or answer_review_admission)
                             and payload.get("steward_context") is not None and endpoint == "codex"
                             and str(active.get("client_turn_id")).endswith(
-                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else "-quota-1")))
+                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else ("-quota-1", "-quota-2"))))
                         or allocation["selection_policy"] != "flexible"
                         or allocation["configured_endpoint"] not in {"antigravity", "codex"}
                         or set(allocation["eligible_endpoints"]) != {"antigravity", "codex"}
@@ -774,6 +802,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         origin: str | None = None,
         message_id: str | None = None,
         goal_draft: dict[str, Any] | None = None,
+        return_dispatch_provider: str | None = None,
     ) -> dict[str, Any]:
         """Append a message, or return an identical explicit-ID retry.
 
@@ -794,6 +823,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"origin": _opaque_id(origin, field="origin")} if origin else {}),
             **({"attachments": attachments} if attachments else {}),
             **({"goal_draft": goal_draft} if goal_draft and role == "agent" else {}),
+            # Provenance of the first insertion. An explicit-ID replay returns
+            # the original row, including the absence of this field on upgrade.
+            **({"return_dispatch_provider": _opaque_id(return_dispatch_provider, field="return_dispatch_provider")}
+               if return_dispatch_provider and origin == "manager_followup" and role == "agent" else {}),
             "created_at": utc_now(),
         }
         with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_message"):
@@ -1414,6 +1447,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         self,
         session_id: str,
         turn_id: str,
+        *,
+        coordination_runtime_root: Path | None = None,
     ) -> dict[str, Any] | None:
         """Publish a reserved managed completion after all visible side effects."""
         with self._locked_turn_path(session_id, turn_id, "finalize_managed_chat_turn") as path:
@@ -1427,6 +1462,19 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             response = turn.get("response")
             if not isinstance(response, dict):
                 raise ValueError("completing chat turn requires a response")
+            scheduled_request = scheduled_task_completion_request(turn)
+            if scheduled_request is not None:
+                from .capabilities.native_chat.steward_turn_common import committed_steward_result_matches_request
+
+                native = response["native_loopx"]
+                if coordination_runtime_root is None or not committed_steward_result_matches_request(
+                    native, scheduled_request, runtime_root=coordination_runtime_root,
+                ):
+                    return None
+                results = [event["payload"] for event in self.events_after(session_id, turn_id, None)
+                    if event["kind"] == "native_loopx.result"]
+                if results != [native]:
+                    return None
             completed_at = str(turn.get("completed_at") or utc_now())
             attachments = response.get("attachments")
             if attachments:
@@ -1451,13 +1499,17 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         self,
         session_id: str,
         turn_id: str,
+        *,
+        coordination_runtime_root: Path | None = None,
     ) -> dict[str, Any] | None:
         turn = self.load_turn(session_id, turn_id)
         if turn is None:
             raise KeyError("chat turn was not found")
         if turn.get("completion_id"):
             return self.finalize_attached_turn_completion(session_id, turn_id)
-        return self.finalize_managed_turn_completion(session_id, turn_id)
+        return self.finalize_managed_turn_completion(
+            session_id, turn_id, coordination_runtime_root=coordination_runtime_root,
+        )
 
     def _recover_turn_completions(self) -> None:
         recover_completing_turns(self)
@@ -1682,8 +1734,6 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         if payload is None:
             raise KeyError("chat session was not found")
         active_turn = self.load_turn(session_id, str(payload["active_turn_id"])) if payload.get("active_turn_id") else None
-        if active_turn is not None:
-            active_turn = {key: value for key, value in active_turn.items() if key != "_acceptance"}
         return {
             "ok": True,
             "schema_version": CHAT_STORE_SCHEMA_VERSION,
@@ -1692,5 +1742,5 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 self._paged_history_messages(session_id, copy_cached=copy_messages)
                 if strict_messages else self.messages(session_id)
             ),
-            "active_turn": active_turn,
+            "active_turn": public_chat_turn(active_turn),
         }

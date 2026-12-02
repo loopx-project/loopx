@@ -39,28 +39,40 @@ the same Goal-local Agent name in another Goal cannot reuse the receipt.
 
 ## Usage
 
-Preview without provider access:
+Save the original decision at admission in a new directory under the project's
+ignored `.local/` directory. Create the parent directory first if needed.
 
 ```bash
-# Persist the exact packet already used for turn routing in ignored local state.
-loopx quota should-run ... --format json > .local/turn-quota.json
+loopx --format json quota should-run \
+  --goal-id <goal-id> \
+  --agent-id <agent-id> \
+  --turn-instance-id <iso-turn-id> \
+  --decision-output-dir .local/recall-capture-001
+```
 
+Pass the capture's `decision.json` to Recall. It contains the original Turn
+receipt even when standard output shows context navigation. For an existing
+Turn with a saved decision, reuse its capture and Turn ID.
+
+Preview without provider access.
+
+```bash
 loopx agent-turn-recall \
   --goal-id <goal-id> \
   --agent-id <agent-id> \
   --turn-instance-id <iso-turn-id> \
-  --quota-decision-json .local/turn-quota.json \
+  --quota-decision-json .local/recall-capture-001/decision.json \
   --format json
 ```
 
-Recall after quota/Todo selection:
+Recall after quota/Todo selection.
 
 ```bash
 loopx agent-turn-recall \
   --goal-id <goal-id> \
   --agent-id <agent-id> \
   --turn-instance-id <iso-turn-id> \
-  --quota-decision-json .local/turn-quota.json \
+  --quota-decision-json .local/recall-capture-001/decision.json \
   --execute \
   --format json
 ```

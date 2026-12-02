@@ -31,7 +31,14 @@ from ..periodic_report.pending_intent import _canonical_digest
 from ..periodic_report.private_generation import attempt_directory
 from .steward_commands import native_command
 from .steward_reports import ManagedSessionReports
-from .steward_turn_common import as_dict, as_dict_list, as_mapping, as_optional_dict, steward_monitor_for
+from .steward_turn_common import (
+    as_dict,
+    as_dict_list,
+    as_mapping,
+    as_optional_dict,
+    committed_steward_result_matches_request,
+    steward_monitor_for,
+)
 
 
 class SessionCalendarTasks(ManagedSessionReports):
@@ -205,13 +212,13 @@ class SessionCalendarTasks(ManagedSessionReports):
         turn = as_optional_dict(self.controller.store.turn_for_client(session_id, client))
         request = as_mapping((turn or {}).get("loopx_request"))
         response = as_mapping((turn or {}).get("response"))
-        native = as_mapping(response.get("native_loopx"))
+        native = response.get("native_loopx")
         if (not todo or not turn or turn["status"] != "completed" or todo["status"] != "done"
                 or request.get("work_kind") != "scheduled_task" or request.get("actor") != actor
                 or request.get("todo_id") != todo["todo_id"] or request.get("schedule_window_id") != window["window_id"]
                 or request.get("schedule_subscription_revision") != window["subscription_revision"]
                 or todo.get("completion_turn_key") != request.get("turn_instance_id")
-                or native.get("status") != "committed"):
+                or not committed_steward_result_matches_request(native, request, runtime_root=self.root)):
             return None
         turn_id = str(turn["turn_id"])
         results = [row["payload"] for row in self.controller.store.events_after(session_id, turn_id, None)

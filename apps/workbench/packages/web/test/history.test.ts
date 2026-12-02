@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../daemon/src/store';
-import { buildTimeline, hydrateHistoryFiles, liveWorkFromEvents, type Item, type StoredEvent } from '../src/timeline';
+import { buildTimeline, hydrateHistoryFiles, liveWorkFromEvents, mergeWorkEntries, type Item, type StoredEvent } from '../src/timeline';
 import { historyPage, hydrateWork, mergeHistory, mergeHistoryPage, prependHistory, refreshHistoryPage, watchHistory, type HistoryPage } from '../src/history';
 import type { EventType } from '../../daemon/src/events';
 import type { Api } from '../src/api';
@@ -13,6 +13,8 @@ const visible = (items: Item[]) => items.map(i => i.kind === 'work' ? { kind: i.
   : i.kind === 'changes' ? { kind: i.kind, added: i.added, removed: i.removed, files: i.files.map(f => ({ path: f.path, added: f.added, removed: f.removed })) } : i);
 const thoughts = (item: Extract<Item, { kind: 'work' }> | undefined) =>
   item?.entries.filter(e => e.kind === 'thought').map(e => e.thought.text) ?? [];
+const notes = (item: Extract<Item, { kind: 'work' }> | undefined) =>
+  item?.entries.filter(e => e.kind === 'note').map(e => e.text) ?? [];
 
 const pageEvent = (threadId: string, seq: number): StoredEvent => ({ threadId, seq, turnId: `turn-${seq}`, type: 'turn.started', ts: '', data: { text: `question ${seq}` } });
 
@@ -95,6 +97,7 @@ test('projected completed histories have the same visible answers, boundaries, s
       const original = raw.items.find(i => i.kind === 'work' && i.key === `e${work.seq}`);
       assert.equal(loaded?.kind === 'work' && loaded.steps.length, original?.kind === 'work' && original.steps.length);
       assert.deepEqual(thoughts(loaded?.kind === 'work' ? loaded : undefined), thoughts(original?.kind === 'work' ? original : undefined));
+      assert.deepEqual(notes(loaded?.kind === 'work' ? loaded : undefined), notes(original?.kind === 'work' ? original : undefined));
       if (work.turnId === 'cancelled') {
         assert.equal(loaded?.kind === 'work' && loaded.stopped, true);
       }
@@ -267,4 +270,59 @@ test('historical boundary reads retry a failed page and never stream follow-up e
     maximumSeq: 37, page: () => { pages++; }, events: () => assert.fail('no live events'), error: () => { errors++; },
   });
   assert.equal(reads, 2); assert.equal(errors, 1); assert.equal(pages, 1);
+});
+
+test('interrupting a background-timer turn keeps streamed text visible across reload and work hydration', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-cancel-trailing-'));
+  const store = new Store(dir);
+  store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'test', permissionMode: 'default', model: null, effort: null });
+  const add = (turnId: string, type: EventType, data: Record<string, unknown>) => store.appendEvent('th', turnId, type, data);
+  try {
+    add('t1', 'turn.started', { text: '继续' });
+    add('t1', 'message.delta', { text: '中间进展' });
+    add('t1', 'tool.start', { id: 'sched', kind: 'other', title: 'Run schedule', status: 'in_progress' });
+    add('t1', 'message.delta', { text: '### 现状结论：64/64 推理已冻结' });
+    const runningPage = await store.history.page('th');
+    const staleWork = runningPage.events.find(e => e.type === 'history.work')!;
+    const staleDetail = await store.history.work('th', 't1', staleWork.seq);
+    const liveCancel = [
+      add('t1', 'tool.end', { id: 'sched', kind: 'other', title: 'Run schedule', status: 'completed' }),
+      add('t1', 'turn.done', { stopReason: 'cancelled' }),
+    ];
+
+    const liveTl = buildTimeline(mergeHistory(runningPage.events, liveCancel));
+    assert.ok(liveTl.items.some(i => i.kind === 'work' && i.stopped));
+    assert.ok(liveTl.items.some(i => i.kind === 'assistant' && i.text === '### 现状结论：64/64 推理已冻结'));
+
+    const reloadedPage = await store.history.page('th');
+    const reloadedTl = buildTimeline(reloadedPage.events);
+    const rawTl = buildTimeline(store.listEvents('th'));
+    assert.deepEqual(visible(reloadedTl.items), visible(rawTl.items));
+    assert.ok(reloadedTl.items.some(i => i.kind === 'assistant' && i.text === '### 现状结论：64/64 推理已冻结'));
+    const reloadedWork = reloadedTl.items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    const detail = await store.history.work('th', 't1', reloadedWork.deferred!.id);
+    const loadedWork = buildTimeline(detail.events).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    assert.deepEqual(notes(loadedWork), ['中间进展']);
+    assert.equal(loadedWork.steps.length, 1);
+
+    const liveStep = add('t2', 'turn.started', { text: 'next' });
+    void liveStep;
+    const preSnapshotTool = {
+      threadId: 'th',
+      turnId: 't1',
+      seq: staleDetail.version + 10,
+      type: 'tool.start' as const,
+      ts: '',
+      data: { id: 'after', kind: 'execute', title: 'follow-up', status: 'in_progress' },
+    };
+    const foldedLive = buildTimeline(mergeHistory(runningPage.events, [preSnapshotTool]));
+    const foldedWork = foldedLive.items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    const hydratedStale = buildTimeline(hydrateWork(staleDetail.events, foldedWork.liveEvents ?? [], staleDetail.version))
+      .items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    const mergedEntries = mergeWorkEntries(hydratedStale.entries, foldedWork.entries);
+    assert.deepEqual(
+      mergedEntries.filter(e => e.kind === 'note').map(e => e.text),
+      ['中间进展', '### 现状结论：64/64 推理已冻结'],
+    );
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

@@ -237,7 +237,7 @@ COMMAND_GROUPS: list[dict[str, object]] = [
             },
             {"command": "loopx upgrade-plan", "purpose": "Plan default heartbeat upgrade propagation."},
             {
-                "command": "loopx update [check|plan|apply] / loopx upgrade",
+                "command": "loopx update check / loopx update plan / loopx update apply / loopx upgrade",
                 "purpose": (
                     "Inspect installation ownership, then explicitly apply archive updates, "
                     "or run one command that upgrades the CLI and the installed macOS App."
@@ -383,6 +383,7 @@ MANPAGE_COMMAND_HELP_ONLY = frozenset(
         "demo",
         "dreaming",
         "global-gates",
+        "global-lifecycle",
         "global-risks",
         "global-summary",
         "global-todos",
@@ -489,6 +490,7 @@ def render_concise_help(
             *workspace,
             "  loopx doctor --installation-only",
             "                                Check this installation.",
+            "  loopx update plan              Inspect the installed split runtime and update path.",
             "", "Global options: --registry PATH   --runtime-root PATH   --format markdown|json   --cli-bin PROGRAM",
             "More: loopx commands; loopx <command> --help", "",
         ])

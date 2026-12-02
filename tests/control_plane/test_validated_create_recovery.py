@@ -1,21 +1,29 @@
 """Lost responses must not orphan validated Todos or roll back newer validators."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from loopx.cli import main as loopx_cli_main
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted,
 )
-from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
-from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.control_plane.effect_runtime import (
+    EffectRuntimeResponseAmbiguous,
+    close_stale_cleanup_sweeps,
+    effect_runtime_result,
+    restart_effect_runtime,
+)
 from loopx.control_plane.coordination.authority_source_capture import authority_registry_source
 from loopx.control_plane.todos import provider_create, provider_update
 from loopx.control_plane.todos.completion_validation_store import (
@@ -24,11 +32,61 @@ from loopx.control_plane.todos.completion_validation_store import (
 )
 from loopx.todos import add_goal_todo, update_goal_todo
 
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _invoke_loopx_cli(
+    arguments: list[str],
+    *,
+    expected_exit: int = 0,
+    via_subprocess: bool = False,
+) -> dict[str, Any]:
+    if via_subprocess:
+        result = subprocess.run(
+            [sys.executable, "-m", "loopx.cli", *arguments],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == expected_exit, result.stdout + result.stderr
+        return json.loads(result.stdout)
+
+    stdout, stderr = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(REPO)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                exit_code = int(loopx_cli_main(arguments))
+            except SystemExit as exc:
+                exit_code = (
+                    exc.code
+                    if isinstance(exc.code, int)
+                    else (0 if exc.code is None else 1)
+                )
+    finally:
+        os.chdir(previous_cwd)
+    out, err = stdout.getvalue(), stderr.getvalue()
+    assert exit_code == expected_exit, out + err
+    return json.loads(out)
+
+
+def _teardown_sqlite_runtime() -> None:
+    restart_effect_runtime(wait_for_exit=True)
+    close_stale_cleanup_sweeps()
+
 
 @pytest.fixture(params=["file", "sqlite"])
 def promoted(request, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    return promoted_create_fixture(tmp_path, provider=request.param)
+    if request.param == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    try:
+        yield promoted_create_fixture(tmp_path, provider=request.param)
+    finally:
+        if request.param == "sqlite":
+            _teardown_sqlite_runtime()
 
 
 def read(runtime):
@@ -122,7 +180,7 @@ def test_public_cli_replays_prior_normalized_create_without_replacing_new_data(p
                      role=options["role"], agent_id="agent-a", note="New data after the original create")
     current = read(runtime)
     assert current["todos"][0]["note"] == "New data after the original create"
-    command = [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
+    command = ["--registry", str(registry), "--format", "json",
                "todo", "add", "--goal-id", "goal-a", "--operation-id", operation]
     for field, value in options.items():
         flag = "--" + field.replace("_", "-")
@@ -134,9 +192,7 @@ def test_public_cli_replays_prior_normalized_create_without_replacing_new_data(p
                 command.extend(["--required-capability" if field == "required_capabilities" else flag, entry])
     if options["role"] == "user" and "agent_id" not in options:
         command.extend(["--agent-id", "agent-a"])
-    retried = subprocess.run(command, capture_output=True, text=True, timeout=60)
-    assert retried.returncode == 0, retried.stdout + retried.stderr
-    replay = json.loads(retried.stdout)
+    replay = _invoke_loopx_cli(command)
     assert replay["status"] == "replayed", replay
     assert replay["original_receipt"] == receipt
     assert read(runtime) == current
@@ -144,12 +200,11 @@ def test_public_cli_replays_prior_normalized_create_without_replacing_new_data(p
 
 def project(registry, runtime):
     before = read(runtime)
-    result = subprocess.run(
-        [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
-         "todo", "project-markdown", "--goal-id", "goal-a", "--provider-revision",
-         before["provider_revision"], "--execute"], capture_output=True, text=True, timeout=60,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    _invoke_loopx_cli([
+        "--registry", str(registry), "--format", "json",
+        "todo", "project-markdown", "--goal-id", "goal-a",
+        "--provider-revision", before["provider_revision"], "--execute",
+    ])
     assert read(runtime) == before
 
 
@@ -229,10 +284,7 @@ def test_revision_lost_response_still_projects_exact_new_declaration(promoted, m
     command = error.value.payload["recovery_command"]
     assert command[0] == "loopx"
     committed = read(runtime)
-    recovered = subprocess.run([sys.executable, "-m", "loopx.cli", *command[1:]],
-                               capture_output=True, text=True, timeout=60)
-    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
-    receipt = json.loads(recovered.stdout)
+    receipt = _invoke_loopx_cli(list(command[1:]), via_subprocess=True)
     assert receipt["status"] == "found" and receipt["operation_id"] == "revise-after-loss"
     assert read(runtime) == committed
     project(registry, runtime)
@@ -306,14 +358,12 @@ add_goal_todo(registry_path=Path(sys.argv[1]), goal_id="goal-a", role="agent",
     before = read(runtime)
     assert len(before["todos"]) == 1
     project(registry, runtime)
-    retried = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
+    result = _invoke_loopx_cli([
+        "--registry", str(registry), "--format", "json",
         "todo", "add", "--goal-id", "goal-a", "--role", "agent", "--text", "Survive process exit",
         "--claimed-by", "agent-a", "--operation-id", "process-exit-create",
         "--validation-command-json", '["python3", "-c", "pass"]',
-    ], capture_output=True, text=True, timeout=60)
-    assert retried.returncode == 0, retried.stdout + retried.stderr
-    result = json.loads(retried.stdout)
+    ], via_subprocess=True)
     assert result["status"] == "replayed"
     assert result["todo_id"] == before["todos"][0]["todo_id"]
     assert read(runtime) == before

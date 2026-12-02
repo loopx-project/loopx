@@ -10,11 +10,11 @@ if (operation === "crash-before" || operation === "crash-after" || operation ===
   const original = DatabaseSync.prototype.exec;
   let commits = 0, begins = 0;
   DatabaseSync.prototype.exec = function(sql: string) {
-    if (sql === "BEGIN IMMEDIATE" && ++begins === 2 && operation === "capacity-full") {
+    if (sql === "BEGIN IMMEDIATE" && ++begins === 1 && operation === "capacity-full") {
       const pages = this.prepare("PRAGMA page_count").get().page_count;
       this.exec(`PRAGMA max_page_count=${pages}`);
     }
-    if (sql === "COMMIT" && ++commits === 2 && operation.startsWith("crash-")) {
+    if (sql === "COMMIT" && ++commits === 1 && operation.startsWith("crash-")) {
       if (operation === "crash-before") process.kill(process.pid, "SIGKILL");
       const result = original.call(this, sql);
       process.kill(process.pid, "SIGKILL"); return result;

@@ -1401,7 +1401,9 @@ Splitting delivery does not close C1 or waive §9's original quota-baseline test
 Public-distribution isolation now reuses the runtime artifact metadata owner:
 runtime qualification observes the installed ordinary writer, desktop packaging
 observes its archived writer, and publication requires their declared supported
-contract to match. The immutable `v2.4.0` tag retains its quota-packet writer.
+contract to match. The immutable `v2.4.0` release retains its quota-packet
+writer for undeclared JSON callers. A File run with the explicit Codex App
+guard already emitted Complete Turn on that release.
 C1 source cutover and public distribution qualify separately. The publisher and
 Desktop updater must support the observed contract before a C1 artifact can be
 published. Engineering-qualified main builds are available for verification
@@ -1410,6 +1412,21 @@ main and stable update channels require the same Complete Turn contract. Use
 local previous-release installs and App backups for rollback. Record actual
 installation and adoption evidence, and evaluate outcomes and full cost under §9. See the
 [release boundary](../../product/release-readiness.md).
+
+<a id="runtime-release-roundtrip"></a>
+
+The published Runtime archives were verified against their manifest digests and
+installed on isolated File and SQLite Goals. The ordinary JSON `quota should-run`
+with inline presentation produced a quota packet in v2.4.0 and Complete Turn
+in v2.4.1. The upgraded runtime read the old capture and its original settled
+receipt on both providers. After `loopx update --rollback previous`, v2.4.0 read
+both formats and a Todo added under v2.4.1 from the current provider. Retrying
+the original charge for each format added zero debits on both providers. Each
+provider then admitted and settled a fresh Turn. Switching back to v2.4.1 preserved those
+new settlements. This CLI qualification covers release switching and shares the
+existing authority and recovery checks. Host adoption and paired complete costs
+remain under §9. [v2.4.0 release](https://github.com/loopx-project/loopx/releases/tag/v2.4.0)
+· [v2.4.1 release](https://github.com/loopx-project/loopx/releases/tag/v2.4.1).
 
 Native launch rechecks use the original `SettlementIdentity` as their sole
 Todo/obligation binding. Both `codex-cli` and `codex-app-server` call the existing

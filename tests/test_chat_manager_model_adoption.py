@@ -604,6 +604,8 @@ def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(m
         manager_executor_allocation=manager_executor_allocation(runtime, environ={}))
     sid = original["session_id"]
     store.update_session(sid, agent_model_id="gemini-4-argon-high")
+    for i in range(30):
+        store.append_message(sid, role="agent", text=f"Long historical response {i} " + "x" * 6000)
     store.append_message(sid, role="user", text="Keep the original audience and outstanding work.")
     turn, _ = store.create_turn(sid, client_turn_id=client, message="New work.")
     store.update_turn(sid, turn["turn_id"], status=status)
@@ -636,7 +638,9 @@ def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(m
         assert current["upstream_context_history"][-1]["thread_id"] == original["upstream_thread_id"]
         assert current["upstream_context_history"][-1]["agent_id"] == "antigravity"
         assert starts[-1][0]["agent_id"] == "codex" and starts[-1][0]["resume_thread_id"] is None
-        assert starts[-1][0]["history"] == [{"role": "user", "content": "Keep the original audience and outstanding work."}]
+        assert starts[-1][0]["history"][-1] == {"role": "user", "content": "Keep the original audience and outstanding work."}
+        assert len(starts[-1][0]["history"]) < 24
+        assert "Long historical response 0 " in store.messages(sid)[0]["text"]
     else:
         assert observed == [] and len(starts) == 1 and current["agent_id"] == "antigravity"
     recorded = store.load_turn(sid, turn["turn_id"])
@@ -644,7 +648,7 @@ def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(m
     assert recorded == before
     if status == "queued" and client == "new-input":
         assert preparation["source_thread_id"] == original["upstream_thread_id"]
-        assert preparation["planned_method"] == "thread/start" and preparation["history_message_count"] == 1
+        assert preparation["planned_method"] == "thread/start" and preparation["history_message_count"] == len(starts[-1][0]["history"])
     else:
         assert preparation is None
 
@@ -995,3 +999,155 @@ def test_codex_to_antigravity_failover_resolves_short_alias_endpoint_model(conve
     assert alloc_high["executor_endpoint"] == "antigravity"
     assert alloc_high["model"] == "carbon"
     assert alloc_high["reasoning_effort"] == "high"
+
+
+def test_antigravity_primary_switch_probes_configured_model_and_clears_stale_argon_block(
+    conversation, monkeypatch,
+):
+    import sys
+    from datetime import datetime, timedelta, timezone
+    from types import ModuleType
+    from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
+    from loopx.chat_manager import manager_session_quota_route
+
+    root, store, runtime, session, _starts = conversation
+    configure(
+        root,
+        model="gemini-4-carbon-high",
+        effort="high",
+        endpoint="antigravity",
+        policy="flexible",
+        endpoint_models={
+            "antigravity": {"model": "gemini-4-carbon-high", "reasoning_effort": "high"},
+            "codex": {"model": "gpt-6.2-sol", "reasoning_effort": "xhigh"},
+        },
+    )
+
+    parent = ModuleType("loopx_codex_provider_routing")
+    module = ModuleType("loopx_codex_provider_routing.native")
+    observed_calls: list[dict[str, object]] = []
+
+    class Accounts:
+        def __init__(self, path):
+            assert path == runtime.coordination_runtime_root
+
+        def model_transport(self, **_parameters):
+            return None
+
+        def steward_route(
+            self, *, codex_home, primary, pool, current, primary_capacity,
+            fallback_capacity=None, blocked_primary=None, model=None,
+        ):
+            observed_calls.append({
+                "current": current,
+                "primary_capacity": primary_capacity,
+                "blocked_primary": blocked_primary,
+            })
+            if blocked_primary is not None:
+                return {"endpoint": "codex", "blocked_primary": blocked_primary}
+            if primary_capacity is None:
+                return {"endpoint": None, "blocked_primary": blocked_primary}
+            if primary_capacity.get("quota_exhausted"):
+                return {"endpoint": "codex", "blocked_primary": primary_capacity}
+            return {"endpoint": "antigravity", "blocked_primary": None}
+
+    module.NativeAccounts = Accounts
+    monkeypatch.setitem(sys.modules, parent.__name__, parent)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(runtime, "capabilities", lambda: [
+        {"agent_id": "codex", "available": True},
+        {"agent_id": "antigravity", "available": True},
+    ])
+
+    meta_calls: list[dict[str, object]] = []
+
+    def fake_meta(*, cascade_id, model_id):
+        meta_calls.append({"cascade_id": cascade_id, "model_id": model_id})
+        return {
+            "model_id": model_id,
+            "account_ref": "a" * 64,
+            "remaining_fraction": 0.85,
+            "reset_time": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "observed_at": 1767225500.0,
+            "quota_exhausted": True,
+            "normal_completion": False,
+        }
+
+    endpoint_calls: list[dict[str, object]] = []
+
+    def fake_endpoint(*, model_id, reasoning_effort=None):
+        endpoint_calls.append({"model_id": model_id, "reasoning_effort": reasoning_effort})
+        return {
+            "observed_at": 1767225600.0,
+            "account_ref": "b" * 64,
+            "model_id": model_id,
+            "execution_id": "probe-carbon",
+            "remaining_fraction": 0.92,
+            "reset_time": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "quota_exhausted": False,
+            "normal_completion": True,
+        }
+
+    monkeypatch.setattr(AntigravityAdapter, "metadata_review_capacity", staticmethod(fake_meta))
+    monkeypatch.setattr(AntigravityAdapter, "endpoint_model_capacity", staticmethod(fake_endpoint))
+
+    base_session = store.load_session(session["session_id"])
+
+    # 1. Switching back from codex with a stale historical cascade + stale argon block
+    # must probe endpoint_model_capacity for gemini-4-carbon-high directly.
+    codex_with_stale_ag = {
+        **base_session,
+        "agent_id": "codex",
+        "upstream_thread_id": "codex-thread-1",
+        "agent_model_id": "gpt-6.2-sol",
+        "agent_reasoning_effort": "xhigh",
+        "manager_quota_block": {"model_id": "gemini-4-argon-high", "quota_exhausted": True},
+        "upstream_context_history": [{
+            "thread_id": "old-ag-cascade",
+            "agent_id": "antigravity",
+            "agent_model_id": "gemini-4-argon-high",
+        }],
+    }
+    from_codex = manager_session_quota_route(runtime, codex_with_stale_ag)
+    assert from_codex is not None
+    assert from_codex["allocation"]["executor_endpoint"] == "antigravity"
+    assert from_codex["allocation"]["model"] == "gemini-4-carbon-high"
+    assert from_codex["blocked_primary"] is None
+    assert meta_calls == []
+    assert endpoint_calls == [{"model_id": "gemini-4-carbon-high", "reasoning_effort": "high"}]
+
+    # 2. Switching from codex with NO Antigravity history (native is None) also probes Carbon.
+    endpoint_calls.clear()
+    codex_no_history = {
+        **codex_with_stale_ag,
+        "manager_quota_block": None,
+        "upstream_context_history": [],
+    }
+    no_history = manager_session_quota_route(runtime, codex_no_history)
+    assert no_history is not None
+    assert no_history["allocation"]["executor_endpoint"] == "antigravity"
+    assert no_history["allocation"]["model"] == "gemini-4-carbon-high"
+    assert endpoint_calls == [{"model_id": "gemini-4-carbon-high", "reasoning_effort": "high"}]
+
+    # 3. Same-model active Antigravity session preserves metadata_review_capacity first,
+    # falling back to endpoint_model_capacity only when metadata_review_capacity returns None.
+    endpoint_calls.clear()
+    meta_calls.clear()
+    active_carbon = {
+        **base_session,
+        "agent_id": "antigravity",
+        "upstream_thread_id": "active-carbon-cascade",
+        "agent_model_id": "gemini-4-carbon-high",
+        "manager_quota_block": None,
+    }
+    active_ag = manager_session_quota_route(runtime, active_carbon)
+    assert active_ag is not None
+    assert active_ag["allocation"]["executor_endpoint"] == "codex"
+    assert meta_calls == [{"cascade_id": "active-carbon-cascade", "model_id": "gemini-4-carbon-high"}]
+    assert endpoint_calls == []
+
+    monkeypatch.setattr(AntigravityAdapter, "metadata_review_capacity", staticmethod(lambda **_: None))
+    fallback_probe = manager_session_quota_route(runtime, active_carbon)
+    assert fallback_probe is not None
+    assert fallback_probe["allocation"]["executor_endpoint"] == "antigravity"
+    assert endpoint_calls == [{"model_id": "gemini-4-carbon-high", "reasoning_effort": "high"}]
