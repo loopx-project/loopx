@@ -104,14 +104,18 @@ def _run_request(trigger_receipt: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _weekly_due_candidate():
+    return _candidate(
+        "cadence_due",
+        source_ref="scheduler:weekly-window/2026-w29",
+        evidence_digest="sha256:weekly-due",
+        facts={"due": True},
+    )
+
+
 def test_cadence_due_is_selected_while_control_plane_noise_is_suppressed() -> None:
     request = _trigger_request(
-        _candidate(
-            "cadence_due",
-            source_ref="scheduler:weekly-window/2026-w29",
-            evidence_digest="sha256:weekly-due",
-            facts={"due": True},
-        ),
+        _weekly_due_candidate(),
         _candidate(
             "surface_only",
             source_ref="run:surface-only",
@@ -194,12 +198,7 @@ def test_decision_identity_binds_normalized_candidate_facts() -> None:
 
 def test_fractional_trigger_policy_integer_is_rejected() -> None:
     request = _trigger_request(
-        _candidate(
-            "cadence_due",
-            source_ref="scheduler:weekly-window/2026-w29",
-            evidence_digest="sha256:weekly-due",
-            facts={"due": True},
-        )
+        _weekly_due_candidate()
     )
     request["trigger_policy"]["minimum_interval_seconds"] = 0.9  # type: ignore[index]
 
@@ -266,12 +265,7 @@ def _completed_stage_facts(**overrides: object) -> dict[str, object]:
 
 def test_authoritative_stage_completion_with_remaining_todos_triggers() -> None:
     request = _trigger_request(
-        _candidate(
-            "cadence_due",
-            source_ref="scheduler:weekly-window/2026-w29",
-            evidence_digest="sha256:weekly-due",
-            facts={"due": True},
-        ),
+        _weekly_due_candidate(),
         _candidate(
             "bounded_segment_milestone",
             source_ref="segment:2026-w29",
@@ -497,12 +491,7 @@ def test_trigger_cli_cooldown_advertises_exact_cutoff(
 def test_trigger_receipt_participates_in_run_identity_and_cli(tmp_path, capsys) -> None:
     cadence = build_periodic_report_trigger_decision(
         _trigger_request(
-            _candidate(
-                "cadence_due",
-                source_ref="scheduler:weekly-window/2026-w29",
-                evidence_digest="sha256:weekly-due",
-                facts={"due": True},
-            )
+            _weekly_due_candidate()
         )
     )
     milestone = build_periodic_report_trigger_decision(
@@ -535,12 +524,7 @@ def test_trigger_receipt_participates_in_run_identity_and_cli(tmp_path, capsys) 
     # the urgent event wins the presentation kind without creating a duplicate
     # weekly report.
     coalesced = _trigger_request(
-        _candidate(
-            "cadence_due",
-            source_ref="scheduler:weekly-window/2026-w29",
-            evidence_digest="sha256:weekly-due",
-            facts={"due": True},
-        ),
+        _weekly_due_candidate(),
         _candidate(
             "material_blocker",
             source_ref="blocker:primary-path",
@@ -573,12 +557,7 @@ def test_trigger_receipt_participates_in_run_identity_and_cli(tmp_path, capsys) 
     request_path.write_text(
         json.dumps(
             _trigger_request(
-                _candidate(
-                    "cadence_due",
-                    source_ref="scheduler:weekly-window/2026-w29",
-                    evidence_digest="sha256:weekly-due",
-                    facts={"due": True},
-                )
+                _weekly_due_candidate()
             )
         ),
         encoding="utf-8",

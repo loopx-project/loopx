@@ -225,6 +225,16 @@ output_path.write_text(json.dumps(result), encoding="utf-8")
     return executable, log_path
 
 
+def _run_fixture_codex(request, runtime_root, project, executable):
+    return run_codex_cli_host(
+        request,
+        runtime_root=runtime_root,
+        project=project,
+        codex_bin=str(executable),
+        timeout_seconds=5,
+    )
+
+
 def _capture_fake_codex_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -251,13 +261,7 @@ def _capture_fake_codex_failure(
     request = _request()
 
     with pytest.raises(BuiltInHostError) as exc_info:
-        run_codex_cli_host(
-            request,
-            runtime_root=runtime_root,
-            project=project,
-            codex_bin=str(executable),
-            timeout_seconds=5,
-        )
+        _run_fixture_codex(request, runtime_root, project, executable)
     return exc_info.value, runtime_root
 
 
@@ -1100,13 +1104,7 @@ def test_codex_source_session_rejects_alias_only_descriptor(
     project = tmp_path / "project"
     project.mkdir()
     request = _request()
-    run_codex_cli_host(
-        request,
-        runtime_root=runtime_root,
-        project=project,
-        codex_bin=str(executable),
-        timeout_seconds=5,
-    )
+    _run_fixture_codex(request, runtime_root, project, executable)
     descriptor_path = next(
         (runtime_root / "goals" / "fixture-goal" / "turn-sessions").glob("*.json")
     )
@@ -1311,13 +1309,7 @@ def test_codex_cli_host_ignores_legacy_session_eligibility(
     project = tmp_path / "project"
     project.mkdir()
     request = _request()
-    run_codex_cli_host(
-        request,
-        runtime_root=runtime_root,
-        project=project,
-        codex_bin=str(executable),
-        timeout_seconds=5,
-    )
+    _run_fixture_codex(request, runtime_root, project, executable)
     session_path = _session_files(runtime_root)[0]
     legacy = json.loads(session_path.read_text(encoding="utf-8"))
     legacy["schema_version"] = "loopx_codex_cli_session_v0"
@@ -1341,13 +1333,7 @@ def test_codex_cli_host_preserves_session_after_failed_turn(
     request = _request()
 
     with pytest.raises(RuntimeError, match="codex_cli_exit_nonzero"):
-        run_codex_cli_host(
-            request,
-            runtime_root=runtime_root,
-            project=project,
-            codex_bin=str(executable),
-            timeout_seconds=5,
-        )
+        _run_fixture_codex(request, runtime_root, project, executable)
 
     envelope = request["turn_envelope"]
     assert isinstance(envelope, dict)

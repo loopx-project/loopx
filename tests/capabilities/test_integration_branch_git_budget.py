@@ -127,6 +127,17 @@ def _wrapper(tmp_path: Path, body: str) -> Path:
     return bin_dir
 
 
+def _repository_with_head(tmp_path):
+    repo = _repository(tmp_path)
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return repo, head
+
+
 @pytest.mark.skipif(os.name != "posix", reason="the hook is a POSIX script")
 def test_a_timed_out_worktree_add_leaves_no_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -137,13 +148,7 @@ def test_a_timed_out_worktree_add_leaves_no_registration(
     command never returns while the registration already exists.
     """
 
-    repo = _repository(tmp_path)
-    head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    repo, head = _repository_with_head(tmp_path)
     hook = repo / ".git" / "hooks" / "post-checkout"
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text("#!/bin/sh\nsleep 3\n", encoding="utf-8")
@@ -180,13 +185,7 @@ def test_a_removal_that_times_out_still_finishes_the_candidate(
     directory goes away and only this candidate is unregistered.
     """
 
-    repo = _repository(tmp_path)
-    head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    repo, head = _repository_with_head(tmp_path)
     hook = repo / ".git" / "hooks" / "post-checkout"
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8")
@@ -232,13 +231,7 @@ def test_cleanup_keeps_another_worktrees_registration(
 ) -> None:
     """This candidate's cleanup must never prune an unrelated worktree."""
 
-    repo = _repository(tmp_path)
-    head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    repo, head = _repository_with_head(tmp_path)
     other = tmp_path / "other-checkout"
     subprocess.run(
         ["git", "-C", str(repo), "worktree", "add", "--detach", "--quiet", str(other), head],
@@ -284,13 +277,7 @@ def test_an_unconfirmed_registration_stays_visible_on_the_error(
 ) -> None:
     """When the removal cannot be confirmed, the error says so honestly."""
 
-    repo = _repository(tmp_path)
-    head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    repo, head = _repository_with_head(tmp_path)
     hook = repo / ".git" / "hooks" / "post-checkout"
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8")

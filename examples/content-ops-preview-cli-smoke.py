@@ -4,45 +4,20 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from examples.fixture_support import assert_public_safe_payload as assert_public_safe  # noqa: E402
 from loopx.capabilities.content_ops.surface import (  # noqa: E402
     CONTENT_OPS_PREVIEW_PACKET_SCHEMA_VERSION,
 )
 
-
-PRIVATE_PATTERNS = [
-    re.compile(r"/Users/[A-Za-z0-9._-]+/"),
-    re.compile(r"/home/[A-Za-z0-9._-]+/"),
-    re.compile(r"/private/"),
-    re.compile(r"[A-Za-z]:\\\\Users\\\\"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]+"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-]
-
-
-def assert_public_safe(payload: dict[str, Any]) -> None:
-    text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    for pattern in PRIVATE_PATTERNS:
-        if pattern.search(text):
-            raise AssertionError(f"payload matched private pattern {pattern.pattern!r}")
-    forbidden_values = [
-        "full chat transcript",
-        "raw platform post body",
-        "secret-value",
-        "credential-value",
-    ]
-    leaked = [value for value in forbidden_values if value in text]
-    assert not leaked, leaked
 
 
 def run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:

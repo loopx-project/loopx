@@ -22,16 +22,20 @@ from loopx.extensions.lark.manager_context import (
 from test_lark_inbox_reactions import _fixture
 
 
+def _owner_reply(*, content):
+    return {
+        "event_id": "evt_reply_fixture",
+        "message_id": "om_reaction_fixture",
+        "sender_id": "ou_owner_fixture",
+        "content": content,
+    }
+
+
 def test_manager_delivery_state_is_private_event_bound_and_tamper_evident(
     tmp_path,
 ):
     config, _, project = _fixture(tmp_path, lifecycle=False)
-    event = {
-        "event_id": "evt_reply_fixture",
-        "message_id": "om_reaction_fixture",
-        "sender_id": "ou_owner_fixture",
-        "content": "Give me a status update.",
-    }
+    event = _owner_reply(content="Give me a status update.")
     path, existing = load_delivery(
         project=project, config_path=config, event=event
     )
@@ -59,12 +63,7 @@ def test_manager_delivery_state_is_private_event_bound_and_tamper_evident(
 
 def test_sent_verified_state_requires_readback_and_idempotency_receipt(tmp_path):
     config, _, project = _fixture(tmp_path, lifecycle=False)
-    event = {
-        "event_id": "evt_reply_fixture",
-        "message_id": "om_reaction_fixture",
-        "sender_id": "ou_owner_fixture",
-        "content": "Give me a status update.",
-    }
+    event = _owner_reply(content="Give me a status update.")
     path, _ = load_delivery(project=project, config_path=config, event=event)
     payload = pending_delivery(
         event=event,
@@ -82,12 +81,7 @@ def test_sent_verified_state_requires_readback_and_idempotency_receipt(tmp_path)
 
 def test_manager_delivery_persists_and_validates_exact_context_ids(tmp_path):
     config, _, project = _fixture(tmp_path, lifecycle=False)
-    event = {
-        "event_id": "evt_reply_fixture",
-        "message_id": "om_reaction_fixture",
-        "sender_id": "ou_owner_fixture",
-        "content": "Give me a status update.",
-    }
+    event = _owner_reply(content="Give me a status update.")
     path, _ = load_delivery(project=project, config_path=config, event=event)
     payload = pending_delivery(
         event=event,
@@ -109,12 +103,7 @@ def test_manager_delivery_persists_and_validates_exact_context_ids(tmp_path):
 
 def test_manager_delivery_rejects_an_unverified_proposal_delivery_receipt(tmp_path):
     config, _, project = _fixture(tmp_path, lifecycle=False)
-    event = {
-        "event_id": "evt_reply_fixture",
-        "message_id": "om_reaction_fixture",
-        "sender_id": "ou_owner_fixture",
-        "content": "Prepare the team plan.",
-    }
+    event = _owner_reply(content="Prepare the team plan.")
     proposal_id = "proposal-" + "a" * 32
     path, _ = load_delivery(project=project, config_path=config, event=event)
     payload = pending_delivery(

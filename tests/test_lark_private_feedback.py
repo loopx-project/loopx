@@ -1,4 +1,5 @@
 """Native state drives presentation; provider receipts never own admission."""
+from contextlib import closing
 import json
 import threading
 import time
@@ -28,7 +29,7 @@ def test_first_durable_queued_turn_does_not_claim_a_previous_request(ordinary, m
     monkeypatch.setattr(runtime, 'resume_session_queue', lambda **kwargs: None)
     transport.reaction_feedback = feedback != 'disabled'
     provider.fail_reaction_create = feedback == 'unavailable'
-    try:
+    with closing(runtime):
         event = (provider.topic('first_queued', 'ordinary work') if group else
                  provider.event('notes-app', 'first_queued', 'ordinary work'))
         assert transport.admit('notes-app', event)['status'] == 'durably_accepted'
@@ -59,15 +60,13 @@ def test_first_durable_queued_turn_does_not_claim_a_previous_request(ordinary, m
         assert len(store.list_sessions()) == 1
         if group:
             assert all(root == event['message_id'] for _, root, _ in provider.topic_writes)
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize('group', [False, True])
 def test_queued_notice_recovery_keeps_its_existing_exact_intent(ordinary, monkeypatch, group):  # noqa: F811
     _, runtime, provider, transport = (connect_group if group else connect)(ordinary)
     monkeypatch.setattr(runtime, 'resume_session_queue', lambda **kwargs: None)
-    try:
+    with closing(runtime):
         event = (provider.topic('old_queued_notice', 'ordinary work') if group else
                  provider.event('notes-app', 'old_queued_notice', 'ordinary work'))
         transport.admit('notes-app', event)
@@ -82,8 +81,6 @@ def test_queued_notice_recovery_keeps_its_existing_exact_intent(ordinary, monkey
         transport.reconcile()
         assert provider.writes == [('notes-app', legacy)]
         assert json.loads(path.read_text())['deliveries']['admission']['verified'] is True
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize('group', [False, True])
@@ -151,7 +148,7 @@ def test_durable_admission_feedback_precedes_blocked_execution_recovery(ordinary
 ])
 def test_early_receipt_requires_exact_durable_admission_and_current_grant(ordinary, monkeypatch, drift):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event('notes-app', 'receipt_guard', 'ordinary work')
         assert transport.admit('notes-app', event)['status'] == 'durably_accepted'
         row = transport.core.pending()[0]
@@ -210,8 +207,6 @@ def test_early_receipt_requires_exact_durable_admission_and_current_grant(ordina
         # The bounded feedback job has joined even when recovery raised.
         assert provider.reaction_creates == []
         assert not provider.writes
-    finally:
-        runtime.close()
 
 
 def test_failed_early_receipt_does_not_suppress_recovery_or_duplicate_uncertain_write(ordinary, monkeypatch):  # noqa: F811
@@ -232,7 +227,7 @@ def test_failed_early_receipt_does_not_suppress_recovery_or_duplicate_uncertain_
         recovery_calls.append(kwargs)
         recover(**kwargs)
 
-    try:
+    with closing(runtime):
         event = provider.event('notes-app', 'uncertain_receipt', 'ordinary work')
         transport.admit('notes-app', event)
         row = transport.core.pending()[0]
@@ -245,8 +240,6 @@ def test_failed_early_receipt_does_not_suppress_recovery_or_duplicate_uncertain_
         assert provider.reaction_creates == [('notes-app', event['message_id'], 'Get')]
         assert provider.writes.count(('notes-app', 'Runtime response.')) == 1
         assert transport.core.read_request(row['request_ref'])['delivery_verified'] is True
-    finally:
-        runtime.close()
 
 
 def test_steward_receipt_uses_its_saved_audience_before_existing_recovery(steward, monkeypatch):  # noqa: F811
@@ -320,7 +313,7 @@ def test_slow_receipt_provider_does_not_delay_existing_execution_recovery(ordina
 
 def test_default_feedback_tracks_queue_execution_stop_and_app_isolation(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         slow = provider.event('notes-app', 'feedback_slow', 'wait for interrupt')
         transport.admit('notes-app', slow)
         first = transport.core.pending()[0]
@@ -362,13 +355,11 @@ def test_default_feedback_tracks_queue_execution_stop_and_app_isolation(ordinary
         assert not any(row[1:] == (slow['message_id'], 'OnIt') for row in provider.reactions.values())
         assert ('notes-app', slow['message_id'], 'Get') in provider.reactions.values()
         assert all(row['goal_id'] is None for row in store.list_sessions())
-    finally:
-        runtime.close()
 
 
 def test_app_feedback_scan_work_tracks_inputs_not_retained_answer_chunks(ordinary, monkeypatch):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event('notes-app', 'feedback-history', 'Original source')
         transport.admit('notes-app', event)
         source = transport.core.pending()[0]
@@ -401,13 +392,11 @@ def test_app_feedback_scan_work_tracks_inputs_not_retained_answer_chunks(ordinar
         assert reads == []
         assert (journal.read_bytes(), ordinary[4].read_bytes(), provider.writes) == before
         assert store.load_turn(sid, turn['turn_id'])['status'] == 'queued'
-    finally:
-        runtime.close()
 
 
 def test_terminal_cleanup_recovers_verified_answer_without_resend(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event('notes-app', 'cleanup_slow', 'wait for interrupt')
         transport.admit('notes-app', event)
         row = transport.core.pending()[0]
@@ -436,8 +425,6 @@ def test_terminal_cleanup_recovers_verified_answer_without_resend(ordinary):  # 
         transport.reconcile()
         assert provider.writes == before
         assert json.loads(record_path.read_text())['status'] == 'delivered'
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -445,7 +432,7 @@ def test_opt_out_or_missing_reaction_permission_preserves_real_admission(ordinar
     store, runtime, provider, transport = connect(ordinary)
     transport.reaction_feedback = enabled
     provider.fail_reaction_create = True
-    try:
+    with closing(runtime):
         rejected = provider.event('notes-app', 'wrong_feedback', '/status')
         assert transport.admit('steward-app', rejected)['status'] == 'audience_rejected'
         event = provider.event('notes-app', 'no_scope_feedback', 'plain request')
@@ -458,8 +445,6 @@ def test_opt_out_or_missing_reaction_permission_preserves_real_admission(ordinar
         assert any(text == 'Runtime response.' for _, text in provider.writes)
         assert any(text == '已收到，正在处理。' for _, text in provider.writes)
         assert len(store.list_sessions()) == 1
-    finally:
-        runtime.close()
 
 
 def test_native_private_default_post_preserves_general_result_structure_and_safe_links(ordinary):  # noqa: F811
@@ -468,7 +453,7 @@ def test_native_private_default_post_preserves_general_result_structure_and_safe
     text = (f"**结果**\n\n- [本地报告]({workspace}/report.md)\n"
             "- [公开来源](https://example.org/source)\n\n> 待确认限制\n\n```python\nprint('ok')\n```")
     fake.write_text(fake.read_text().replace('"message": "Runtime response.",', f'"message": {text!r},'))
-    try:
+    with closing(runtime):
         event = provider.event('notes-app', 'rich_result', 'ordinary work')
         transport.admit('notes-app', event)
         row = transport.core.pending()[0]
@@ -481,8 +466,6 @@ def test_native_private_default_post_preserves_general_result_structure_and_safe
         assert visible == text.replace(f'[本地报告]({workspace}/report.md)', '本地报告')
         assert '[project]' not in visible and str(workspace) not in visible
         assert transport.core.read_request(row['request_ref'])['delivery_verified'] is True
-    finally:
-        runtime.close()
 
 
 def test_native_post_default_recovers_an_existing_plain_text_attempt_without_resend(ordinary, monkeypatch):  # noqa: F811
@@ -491,7 +474,7 @@ def test_native_post_default_recovers_an_existing_plain_text_attempt_without_res
     send = native.reply_lark_event_inbox
     def old_text_send(**kwargs):
         return send(**{**kwargs, 'content_format': 'text'})
-    try:
+    with closing(runtime):
         event = provider.event('notes-app', 'old_text_receipt', '/status')
         transport.admit('notes-app', event)
         provider.verify_replies = False
@@ -503,5 +486,3 @@ def test_native_post_default_recovers_an_existing_plain_text_attempt_without_res
         assert transport.reconcile() == 1
         assert len(provider.writes) == 1
         assert provider.messages['om_out_0']['msg_type'] == 'text'
-    finally:
-        runtime.close()

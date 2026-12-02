@@ -168,6 +168,17 @@ def _write_source_registry(registry_path: Path, runtime_root: Path) -> None:
         transaction.commit(payload)
 
 
+def _archive_fixture_goal(registry_path, *, allow_registered):
+    return runtime_module.archive_runtime_goal(
+        registry_path=registry_path,
+        runtime_root_override=None,
+        goal_id=GOAL_ID,
+        archive_root=None,
+        allow_registered=allow_registered,
+        execute=True,
+    )
+
+
 def _run_archive_race(
     *,
     registry_path: Path,
@@ -190,14 +201,7 @@ def _run_archive_race(
     def archive() -> None:
         try:
             archive_results.append(
-                runtime_module.archive_runtime_goal(
-                    registry_path=registry_path,
-                    runtime_root_override=None,
-                    goal_id=GOAL_ID,
-                    archive_root=None,
-                    allow_registered=allow_registered,
-                    execute=True,
-                )
+                _archive_fixture_goal(registry_path, allow_registered=allow_registered)
             )
         except BaseException as error:
             errors.append(error)
@@ -421,14 +425,7 @@ def test_archive_timeout_keeps_unrouted_exact_quota_settlement_together(
     try:
         assert writer_paused.wait(timeout=5), "writer did not reach maintenance"
         with pytest.raises(LockAcquireTimeoutError):
-            runtime_module.archive_runtime_goal(
-                registry_path=registry_path,
-                runtime_root_override=None,
-                goal_id=GOAL_ID,
-                archive_root=None,
-                allow_registered=False,
-                execute=True,
-            )
+            _archive_fixture_goal(registry_path, allow_registered=False)
         assert source.is_dir()
         assert not (runtime_root / "archived-goals").exists()
     finally:
@@ -599,14 +596,7 @@ def test_archive_rechecks_registry_membership_after_waiting_for_writer(
 
     def archive() -> None:
         try:
-            runtime_module.archive_runtime_goal(
-                registry_path=registry_path,
-                runtime_root_override=None,
-                goal_id=GOAL_ID,
-                archive_root=None,
-                allow_registered=False,
-                execute=True,
-            )
+            _archive_fixture_goal(registry_path, allow_registered=False)
         except BaseException as error:
             errors.append(error)
         finally:
@@ -687,14 +677,7 @@ def test_archive_rejects_goal_instance_recreated_after_preflight(
     def archive() -> None:
         try:
             archive_results.append(
-                runtime_module.archive_runtime_goal(
-                    registry_path=registry_path,
-                    runtime_root_override=None,
-                    goal_id=GOAL_ID,
-                    archive_root=None,
-                    allow_registered=True,
-                    execute=True,
-                )
+                _archive_fixture_goal(registry_path, allow_registered=True)
             )
         except BaseException as error:
             errors.append(error)

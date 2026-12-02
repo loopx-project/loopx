@@ -1,4 +1,5 @@
 """Native Lark replies carry observations without changing source authority."""
+from contextlib import closing
 import json
 
 import pytest
@@ -35,7 +36,7 @@ def native_request(transport, event):
 def test_native_reply_retains_exact_reference_and_original_authority(ordinary, group):  # noqa: F811
     store, runtime, provider, transport = (connect_group if group else connect)(ordinary)
     event = quoted(provider, group=group)
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         row = native_request(transport, event)
         assert row["command"] is None
@@ -62,8 +63,6 @@ def test_native_reply_retains_exact_reference_and_original_authority(ordinary, g
         assert transport.admit("notes-app", {**event, "event_id": "redelivery"})["status"] == "durably_accepted"
         assert native_request(transport, event) == before
         assert len(store.list_sessions()) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("parent_kind", ["post", "card", "long", "foreign", "deleted", "missing"])
@@ -104,7 +103,7 @@ def test_reference_read_is_bounded_and_unavailable_is_explicit(ordinary, parent_
         transport.runner = missing
     event["reply_context"] = {"message_id": event["parent_id"], "conversation_id": event["chat_id"],
                               "content": "FORGED EVENT CONTEXT"}
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         message = native_request(transport, event)["message"]
         assert "FORGED EVENT CONTEXT" not in message
@@ -121,15 +120,13 @@ def test_reference_read_is_bounded_and_unavailable_is_explicit(ordinary, parent_
         else:
             assert "Referenced message context could not be read" in message
         assert message.endswith("Current user message:\nApproved")
-    finally:
-        runtime.close()
 
 
 def test_quoted_control_is_context_but_current_control_does_not_read_parent(ordinary):  # noqa: F811
     _, runtime, provider, transport = connect(ordinary)
     event = quoted(provider, text="Explain this")
     provider.messages[event["parent_id"]]["content"] = "/stop"
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         assert native_request(transport, event)["command"] is None
         control = provider.event("notes-app", "status", "/status")
@@ -139,19 +136,15 @@ def test_quoted_control_is_context_but_current_control_does_not_read_parent(ordi
         assert transport.admit("notes-app", control)["status"] == "command_recorded"
         assert native_request(transport, control)["command"] == "status"
         assert not any(event["parent_id"] in args for args in provider.calls[before:])
-    finally:
-        runtime.close()
 
 
 def test_private_reply_rejects_changed_provider_ancestry(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     event = quoted(provider)
     provider.messages[event["message_id"]]["parent_id"] = "om_another_preview"
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "source_verification_failed"
         assert store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 def test_unquoted_provider_root_keeps_plain_input_and_no_parent_read(ordinary):  # noqa: F811
@@ -160,7 +153,7 @@ def test_unquoted_provider_root_keeps_plain_input_and_no_parent_read(ordinary): 
     event["root_id"] = event["message_id"]
     provider.messages[event["message_id"]]["root_id"] = event["message_id"]
     before = len(provider.calls)
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         assert native_request(transport, event)["message"] == event["content"]
         calls = provider.calls[before:]
@@ -169,8 +162,6 @@ def test_unquoted_provider_root_keeps_plain_input_and_no_parent_read(ordinary): 
         assert api_calls == [
             ["api", "GET", f"/open-apis/im/v1/messages/{event['message_id']}", "--as", "bot"]
         ]
-    finally:
-        runtime.close()
 
 
 def test_parent_read_cannot_keep_a_revoked_binding_alive(ordinary):  # noqa: F811
@@ -187,11 +178,9 @@ def test_parent_read_cannot_keep_a_revoked_binding_alive(ordinary):  # noqa: F81
         return result
 
     transport.runner = revoke
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "command_rejected"
         assert store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 def test_accepted_legacy_request_is_not_rewritten_on_upgrade(ordinary, monkeypatch):  # noqa: F811
@@ -201,7 +190,7 @@ def test_accepted_legacy_request_is_not_rewritten_on_upgrade(ordinary, monkeypat
     def legacy(**kwargs):
         return original(**{**kwargs, "message": "Approved"})
 
-    try:
+    with closing(runtime):
         # Simulate the pre-upgrade transport's already admitted Core record.
         monkeypatch.setattr(transport.core, "admit", legacy)
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
@@ -214,8 +203,6 @@ def test_accepted_legacy_request_is_not_rewritten_on_upgrade(ordinary, monkeypat
         before = native_request(transport, event)
         assert transport.admit("notes-app", {**event, "event_id": "redelivery"})["status"] == "durably_accepted"
         assert native_request(transport, event) == before and before["message"] == "Approved"
-    finally:
-        runtime.close()
 
 
 def test_reference_is_frozen_before_first_core_admission(ordinary, monkeypatch):  # noqa: F811
@@ -226,7 +213,7 @@ def test_reference_is_frozen_before_first_core_admission(ordinary, monkeypatch):
     def unavailable(**_kwargs):
         raise OSError("synthetic failure before any Core admission")
 
-    try:
+    with closing(runtime):
         monkeypatch.setattr(transport.core, "admit", unavailable)
         with pytest.raises(OSError, match="before any Core admission"):
             transport.admit("notes-app", event)
@@ -240,8 +227,6 @@ def test_reference_is_frozen_before_first_core_admission(ordinary, monkeypatch):
         assert row["message"] == captured["reply_context_message"]
         assert "A different scope" not in row["message"]
         assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)["status"] == "completed"
-    finally:
-        runtime.close()
 
 
 def test_long_astral_reference_is_readable_through_original_session_http(ordinary):  # noqa: F811
@@ -249,7 +234,7 @@ def test_long_astral_reference_is_readable_through_original_session_http(ordinar
     _, _, _, request_http, _, _, _ = ordinary
     event = quoted(provider)
     provider.messages[event["parent_id"]]["content"] = "🧭" * 3000
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         row = native_request(transport, event)
         assert runtime.wait_for_turn(
@@ -265,15 +250,13 @@ def test_long_astral_reference_is_readable_through_original_session_http(ordinar
         assert "chars omitted" in user_message
         assert user_message.endswith("Current user message:\nApproved")
         user_message.encode("utf-8")
-    finally:
-        runtime.close()
 
 
 def test_original_source_can_continue_after_ancestry_verification_recovers(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     event = quoted(provider)
     provider.messages[event["message_id"]]["parent_id"] = "om_different_parent"
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "source_verification_failed"
         assert not store.list_sessions()
         provider.messages[event["message_id"]]["parent_id"] = event["parent_id"]
@@ -283,5 +266,3 @@ def test_original_source_can_continue_after_ancestry_verification_recovers(ordin
         transport.reconcile()
         assert len(store.list_sessions()) == 1 and all(profile == "notes-app" for profile, _ in provider.writes)
         assert "local reading preview" in row["message"]
-    finally:
-        runtime.close()

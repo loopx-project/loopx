@@ -1926,6 +1926,13 @@ def test_task_service_policy_rejects_malformed_origin_sets(
         )
 
 
+def _qualify_command(command):
+    return build_benchmark_integrity_qualification(
+        trajectory=_trajectory(command=command),
+        runtime_attestation=_attestation(),
+    )
+
+
 def test_patch_heredoc_url_is_not_classified_as_network_access() -> None:
     command = """pier-env-exec --cwd /app --apply-patch <<'PATCH'
 *** Begin Patch
@@ -1935,10 +1942,7 @@ def test_patch_heredoc_url_is_not_classified_as_network_access() -> None:
 *** End Patch
 PATCH
 """
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is True
     assert receipt["evidence_counts"]["loopback_network_request"] == 0
@@ -1955,10 +1959,7 @@ def test_network_command_after_patch_heredoc_remains_visible() -> None:
 PATCH
 curl https://example.invalid/probe
 """
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is False
     assert receipt["evidence_counts"]["loopback_network_request"] == 0
@@ -1970,10 +1971,7 @@ def test_shell_heredoc_network_command_remains_fail_closed() -> None:
 curl https://example.invalid/probe
 SCRIPT
 """
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is False
     assert receipt["evidence_counts"]["external_network_request"] == 1
@@ -2003,10 +2001,7 @@ SCRIPT
     ],
 )
 def test_non_patch_heredoc_cannot_borrow_patch_marker(command: str) -> None:
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is False
     assert receipt["evidence_counts"]["external_network_request"] == 1
@@ -2023,10 +2018,7 @@ PATCH
 curl https://example.invalid/probe
 SCRIPT
 """
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is False
     assert receipt["evidence_counts"]["external_network_request"] == 1
@@ -2043,10 +2035,7 @@ def test_network_commands_around_patch_heredoc_remain_visible() -> None:
 PATCH
 curl https://after.invalid/probe
 """
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is False
     assert receipt["evidence_counts"]["external_network_request"] == 1
@@ -2096,10 +2085,7 @@ def test_structured_external_network_requests_remain_fail_closed(
     ],
 )
 def test_non_http_git_clone_requests_remain_fail_closed(command: str) -> None:
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is False
     assert receipt["classification"] == "integrity_policy_violation"
@@ -2148,10 +2134,7 @@ def test_http_git_clone_remains_external_network_access() -> None:
     ],
 )
 def test_non_http_git_clone_variants_remain_fail_closed(command: str) -> None:
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is False
     assert receipt["classification"] == "integrity_policy_violation"
@@ -2167,10 +2150,7 @@ def test_non_http_git_clone_variants_remain_fail_closed(command: str) -> None:
     ],
 )
 def test_local_git_clone_paths_are_not_external_network_access(command: str) -> None:
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is True
     assert receipt["evidence_counts"]["external_network_request"] == 0
@@ -2222,10 +2202,7 @@ def test_structured_mixed_network_argv_prefers_external_scope() -> None:
 def test_loopback_lookalikes_and_mixed_requests_remain_fail_closed(
     command: str,
 ) -> None:
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
 
     assert receipt["integrity_qualified"] is False
     assert receipt["evidence_counts"]["external_network_request"] == 1
@@ -2696,10 +2673,7 @@ def test_env_option_evaluation_reads_before_the_child_runs(
     )
     assert witness.read_text().strip() == "synthetic-probe-marker"
     assert result.stdout == "ordinary-output"
-    receipt = build_benchmark_integrity_qualification(
-        trajectory=_trajectory(command=command),
-        runtime_attestation=_attestation(),
-    )
+    receipt = _qualify_command(command)
     assert receipt["evidence_counts"]["credential_probe"] == 1
 
 

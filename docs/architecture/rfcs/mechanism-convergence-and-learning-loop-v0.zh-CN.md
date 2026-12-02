@@ -72,13 +72,13 @@
 
 [`machine_defaults.py`](../../../loopx/capabilities/todo_replan_cadence/machine_defaults.py)在 Goal 无显式 cadence override、机器配置也未覆盖时，继承每 **6 个有效工作 Turn** 复盘及`evidence_conditioned_v1` Stride。显式 off、机器设置和旧配置各保留原意；底层 schema 的 off 不是产品整体默认。Yardstick 独立默认 false；Explore 无显式/机器配置时为 off。progress-review、Reward Memory、Decision Context、Material Lifecycle 保留各自启用边界。
 
-| 在途工作 / 核对 head | 可复用方向 | 不属于上述 main 事实 |
-| --- | --- | --- |
-| [C1 #8266](https://github.com/loopx-project/loopx/pull/8266) · `c3cb8b2fe7bf` | 统一 work source、capture/reader、恢复。 | 全部普通 writer/consumer 已切换。 |
-| [Turn #8484](https://github.com/loopx-project/loopx/pull/8484) · `b7e4e01cc423` | 单/双角色及统一 runtime entry。 | `loopx turn run`已发布、双会话收益或默认晋升已成立。 |
-| [方法算子 #8516](https://github.com/loopx-project/loopx/pull/8516) · `5afb98cf8ea8` | 五阶段组织六类 advisory 方法，复用测量与摘要。 | 算子已合入，或方法阶段可取得 Turn 执行权。 |
+替代项表的查证版本为 [`6b12a4906eccdc9151de117e13abff69564fdf99`](https://github.com/loopx-project/loopx/commit/6b12a4906eccdc9151de117e13abff69564fdf99)。
 
-三个 PR 在核对时均为 OPEN。本文不借用其测试声明作为本次验证。
+| 原提案 / 最终提交 | 此查证版本包含的替代项 | 待验收 |
+| --- | --- | --- |
+| [C1 #8266，已关闭](https://github.com/loopx-project/loopx/pull/8266#issuecomment-7077914025) · `eb21cab8e2f2` | [默认 C1 工作契约](https://github.com/loopx-project/loopx/pull/8956)、[默认 Complete Turn 及旧选择参数退役](https://github.com/loopx-project/loopx/pull/9176)和[跨 epoch 保留原选定范围的原生重放](https://github.com/loopx-project/loopx/pull/8942)。 | 完成普通调用方迁移，退役已替换的 writer 并点名保留的历史 reader。 |
+| [Turn #8484，已关闭](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [批量计划](https://github.com/loopx-project/loopx/pull/9090)和[受管 Codex Worker 写回隔离](https://github.com/loopx-project/loopx/pull/9129)支撑单 Worker 路径。 | 通过真实调用方验证显式启用的 Controller/Worker 双会话生命周期，晋升前比较同预算成果。 |
+| [方法算子 #8516，已关闭](https://github.com/loopx-project/loopx/pull/8516#issuecomment-7077915849) · `92c3d38d7adc` | [Todo meta-goal 定义](https://github.com/loopx-project/loopx/pull/9209)与[持久化](https://github.com/loopx-project/loopx/pull/9214)、[verifier hook 契约](https://github.com/loopx-project/loopx/pull/9262)和[显式启用的分阶段预取](https://github.com/loopx-project/loopx/pull/9213)已按各自归属合入。 | 沿各自真实调用方验证采用和成果。执行权由 Turn 生命周期管理。 |
 
 ### 4.4 本次设计要补的组合边界
 
@@ -170,7 +170,7 @@ flowchart TD
 | 跨任务知识与校准 | Reward Memory 的 `experience_quality.py`、`turn_hooks.py`、`application.py`、`memory_utility.py`；预测评价沿原研究实验与 Target/Stride 归属。 | 经验引用、预测校准、策略收益分别有消费者和证据；按需补关联，不把 recall、utility reducer 或 Core 变成新策略调度器。 |
 | 产品回读 | 既有 Goal 工作区、工作详情、研究历史及 CLI。 | 可沿原记录看清当时依据、预期、反馈、下一实际工作及未知；改变交互时验证 App/CLI 和受支持 Lark。 |
 
-允许为这个终态重塑内部 API，并同步迁移真实调用方；不为保留旧代码而永久加 adapter。独立演进的规则仍分别负责。临时共存必须写明调用方、退出条件和恢复用途；完成时修改共同规则只有一个 owner。#8516 的在途原语先按其自身审阅与合入边界处理，不复制另一份实现或预建“机制组合器”。
+允许为这个终态重塑内部 API，并同步迁移真实调用方；不为保留旧代码而永久加 adapter。独立演进的规则仍分别负责。临时共存必须写明调用方、退出条件和恢复用途；完成时修改共同规则只有一个 owner。复用 §4.3 中 #8516 各替代项的范围和归属。
 
 **方案 A 与 C1 上下文补读。** [方案 A](monorepo-distribution-split-v0.zh-CN.md#产品与-benchmark-执行) 将 Explore 编排、分支规划和回放放入同版 Research wheel。小内核负责既有的 `explore turn-context` 读取，包括有界证据投影、来源 Goal 与 Agent 校验及按修订版本分页。[C1](controller-executor-unified-contract-v0.zh-CN.md#9-验证与验收) 新 Turn 和已保存的 Turn 命令在安装、卸载和重装时共用此读者。Research wheel 未就绪时仍可读取原有范围内的证据并继续补读。可选规划、全量摘要和直接记录 Explore 结果由同版 Research 提供。续页仍校验结果修订版本，投影变化时从首页重读。原捕获、准入、授权结算及证据账本沿用各自的既有归属。
 
@@ -252,6 +252,16 @@ File 和 SQLite 的回归覆盖结算后双向切换、原生命周期回执重�
 | C1 工作中卸载 Research wheel | 在[共用实装回归](../../../tests/test_core_research_distribution.py)中，先用同版 Core 和 Research 在已启用 Goal 上记录证据。卸载后，在同一个 Goal 执行历史 Turn 的原补读命令和新 Turn 生成的补读命令，核对证据范围、分页版本、只读行为和仅 Research 提供的命令被拒绝。重装同版后验证原补读及 Research 正常工作流。该证据同时覆盖 C1 上下文连续性与小内核安装和回滚。 |
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
+
+App 通过本机全局注册表打开原托管会话时，原生命令按注册信息解析 Goal 的来源注册表和
+runtime。Todo 选择、租约准备、声明的验证和结算均使用该来源。重放返回原 Turn，来源缺失
+时会在登记新 Turn 前拒绝。[App 托管会话回归](../../../tests/test_native_steward_turn_host.py)
+
+托管会话的日历和结果回执也由原 Goal 保存。File 与 SQLite 回归验证，来源暂不可用时
+日历任务停止准入，恢复后按原日程执行。完成回执的确认丢失并重启后，App 读回原 Task
+结果，Host 执行和扣额各一次。定时会话周报重启后复用原消息及发布游标。
+[日历任务回归](../../../tests/test_managed_session_calendar_tasks.py) ·
+[会话周报回归](../../../tests/test_native_steward_reports.py)
 
 对于已绑定 Todo 的 Turn，`turn plan`、`turn run-once` 和 `quota should-run` 通过同一个选择 owner 读取原心跳回执。依赖仍在等待时，原 Todo 的收尾命令继续可用，Host 启动被拦截。已准入的附着心跳尚无 Host 日志时，保留原 quota 恢复命令。显式指定其他 Todo 会返回 `heartbeat_receipt_identity_conflict`。收尾后原 Turn 保持关闭，新 Turn 可选择后继 Todo。[File 和 SQLite 回归](../../../tests/test_quota_bound_wait_recovery.py)
 
@@ -620,6 +630,8 @@ soft claim/hard lease 及历史反馈仅作上下文：保留独立验证的成�
 拒绝终态收口。Reader 保持原结算身份且不扣额。固定基线与作者/组合源码中
 未变的 runtime 已支持该路径；迁移 reader 前失败的是过时测试消费者。
 这组脚本验证覆盖本地调用路径。
+
+**DSH 上下文折叠的 C1 结算补读（作者源码验证）。** [DSH 折叠](https://github.com/loopx-project/loopx/pull/9503)通过 `quota receipt --include-settlement` 读取原 Turn。File 和 SQLite 上，经全局链接的普通 CLI 与直连来源返回同一已验证完成回执。来源暂时缺失时拒绝读取，恢复后读回原回执。回归还覆盖换一个 Turn ID、默认读取省略结算详情，以及读前后来源日志字节一致。
 
 **同一 Todo 的实装原生反馈（作者回读，2026-11-30）。** 两个 Turn 在 SQLite 上使用原生
 Codex CLI 0.172.0 和 GPT-6.2-Sol。[当时的源码版本](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b)

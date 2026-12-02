@@ -198,9 +198,7 @@ def test_complete_estimated_usage_is_counted_and_visible(tmp_path: Path) -> None
     assert decision["rolling_usage_tokens_per_minute"] == 2_000_000
 
 
-def test_429_cooldown_holds_then_recovers_without_losing_state(
-    tmp_path: Path,
-) -> None:
+def _record_recent_usage(tmp_path):
     now = datetime(2026, 10, 28, 10, 0, tzinfo=UTC)
     path = tmp_path / "token-capacity.json"
     _configure(path, now=now - timedelta(minutes=1))
@@ -210,6 +208,13 @@ def test_429_cooldown_holds_then_recovers_without_losing_state(
         execute=True,
         recorded_at=now.isoformat(),
     )
+    return now, path
+
+
+def test_429_cooldown_holds_then_recovers_without_losing_state(
+    tmp_path: Path,
+) -> None:
+    now, path = _record_recent_usage(tmp_path)
     rejected = record_benchmark_token_capacity_rejection(
         path,
         retry_after_seconds=120,
@@ -258,15 +263,7 @@ def test_429_cooldown_holds_then_recovers_without_losing_state(
 
 
 def test_evaluator_reserve_cannot_be_consumed_by_solver(tmp_path: Path) -> None:
-    now = datetime(2026, 10, 28, 10, 0, tzinfo=UTC)
-    path = tmp_path / "token-capacity.json"
-    _configure(path, now=now - timedelta(minutes=1))
-    observe_benchmark_token_usage(
-        path,
-        _sample("healthy", now, requests=0),
-        execute=True,
-        recorded_at=now.isoformat(),
-    )
+    now, path = _record_recent_usage(tmp_path)
 
     solver = admit_benchmark_token_capacity(
         path,
@@ -301,15 +298,7 @@ def test_evaluator_reserve_cannot_be_consumed_by_solver(tmp_path: Path) -> None:
 
 
 def test_restart_preserves_reservations_and_idempotent_release(tmp_path: Path) -> None:
-    now = datetime(2026, 10, 28, 10, 0, tzinfo=UTC)
-    path = tmp_path / "token-capacity.json"
-    _configure(path, now=now - timedelta(minutes=1))
-    observe_benchmark_token_usage(
-        path,
-        _sample("healthy", now, requests=0),
-        execute=True,
-        recorded_at=now.isoformat(),
-    )
+    now, path = _record_recent_usage(tmp_path)
     first = admit_benchmark_token_capacity(
         path,
         run_id="solver-a",
@@ -354,15 +343,7 @@ def test_restart_preserves_reservations_and_idempotent_release(tmp_path: Path) -
 
 
 def test_parallel_admission_is_atomic_at_token_limit(tmp_path: Path) -> None:
-    now = datetime(2026, 10, 28, 10, 0, tzinfo=UTC)
-    path = tmp_path / "token-capacity.json"
-    _configure(path, now=now - timedelta(minutes=1))
-    observe_benchmark_token_usage(
-        path,
-        _sample("healthy", now, requests=0),
-        execute=True,
-        recorded_at=now.isoformat(),
-    )
+    now, path = _record_recent_usage(tmp_path)
 
     def reserve(index: int) -> dict[str, object]:
         return admit_benchmark_token_capacity(

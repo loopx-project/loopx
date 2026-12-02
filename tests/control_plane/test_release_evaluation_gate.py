@@ -232,6 +232,14 @@ def test_patch_transition_inherits_parent_evaluation_without_rescoring(tmp_path:
     assert missing_parent["issues"] == ["missing_parent_evaluation:v2.9.0"]
 
 
+def _validate_release_candidate(dest, *, candidate_source, prior_stable_version):
+    return validate_release_evaluation_gate(
+        evaluations_dir=dest,
+        candidate_source=candidate_source,
+        prior_stable_version=prior_stable_version,
+    )
+
+
 def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Path) -> None:
     dest = _copy_ledger_subset(tmp_path)
     horizon = _load_json(dest / "horizon.json")
@@ -245,11 +253,7 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
         "version_tag": "v2.5.0",
     }
 
-    missing = validate_release_evaluation_gate(
-        evaluations_dir=dest,
-        candidate_source=candidate_source,
-        prior_stable_version="2.4.0",
-    )
+    missing = _validate_release_candidate(dest, candidate_source=candidate_source, prior_stable_version="2.4.0")
     assert missing["ready"] is False
     assert missing["issues"] == ["missing_release_evaluation:v2.5.0"]
 
@@ -265,11 +269,7 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     eval_path = dest / "history" / "v2.5.0.json"
     eval_path.write_text(json.dumps(v250, indent=2), encoding="utf-8")
 
-    passed = validate_release_evaluation_gate(
-        evaluations_dir=dest,
-        candidate_source=candidate_source,
-        prior_stable_version="2.4.0",
-    )
+    passed = _validate_release_candidate(dest, candidate_source=candidate_source, prior_stable_version="2.4.0")
     assert passed["ready"] is True
     assert passed["evaluation_path"] == "v2.5.0.json"
 
@@ -368,11 +368,7 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     bad_scope["battlelines"] = []
     bad_scope["b_scale"] = {"generation_major": 2, "score": None}
     eval_path.write_text(json.dumps(bad_scope, indent=2), encoding="utf-8")
-    scope_gate = validate_release_evaluation_gate(
-        evaluations_dir=dest,
-        candidate_source=candidate_source,
-        prior_stable_version="2.4.0",
-    )
+    scope_gate = _validate_release_candidate(dest, candidate_source=candidate_source, prior_stable_version="2.4.0")
     assert scope_gate["ready"] is False
     assert "clean_gate_requires_full_41_battlelines" in scope_gate["issues"]
 
@@ -380,11 +376,7 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
     bad_delta_v250 = copy.deepcopy(v250)
     bad_delta_v250["a_scale"]["delta_from_prior"] = 999.0
     eval_path.write_text(json.dumps(bad_delta_v250, indent=2), encoding="utf-8")
-    patch_prior_gate = validate_release_evaluation_gate(
-        evaluations_dir=dest,
-        candidate_source=candidate_source,
-        prior_stable_version="2.4.1",
-    )
+    patch_prior_gate = _validate_release_candidate(dest, candidate_source=candidate_source, prior_stable_version="2.4.1")
     assert patch_prior_gate["ready"] is False
     assert any(
         issue.startswith("delta_from_prior_mismatch:")
@@ -393,14 +385,14 @@ def test_minor_transition_enforces_arithmetic_caps_and_git_identity(tmp_path: Pa
 
     eval_path.write_text(json.dumps(v250, indent=2), encoding="utf-8")
     # Patch prior version (2.4.99) falls back cleanly to v2.4.0.json; missing series prior fails closed:
-    missing_minor_prior = validate_release_evaluation_gate(
-        evaluations_dir=dest,
+    missing_minor_prior = _validate_release_candidate(
+        dest,
         candidate_source=candidate_source,
         prior_stable_version="2.4.99",
     )
     assert missing_minor_prior["ready"] is True
-    missing_series_prior = validate_release_evaluation_gate(
-        evaluations_dir=dest,
+    missing_series_prior = _validate_release_candidate(
+        dest,
         candidate_source=candidate_source,
         prior_stable_version="2.2.0",
     )
@@ -448,11 +440,7 @@ def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -
     v300_path = dest / "history" / "v3.0.0.json"
     v300_path.write_text(json.dumps(v300, indent=2), encoding="utf-8")
 
-    ok = validate_release_evaluation_gate(
-        evaluations_dir=dest,
-        candidate_source=v300_src,
-        prior_stable_version="2.4.0",
-    )
+    ok = _validate_release_candidate(dest, candidate_source=v300_src, prior_stable_version="2.4.0")
     assert ok["ready"] is True
     assert ok["transition_kind"] == "major"
     assert ok["a_scale_score"] == 76.1
@@ -462,11 +450,7 @@ def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -
     bad_major["major_promotion_gate"]["exit_gates"][1]["met"] = False
     bad_major["major_promotion_gate"]["exit_gates"][0]["evidence_ref"] = ""
     v300_path.write_text(json.dumps(bad_major, indent=2), encoding="utf-8")
-    failed = validate_release_evaluation_gate(
-        evaluations_dir=dest,
-        candidate_source=v300_src,
-        prior_stable_version="2.4.0",
-    )
+    failed = _validate_release_candidate(dest, candidate_source=v300_src, prior_stable_version="2.4.0")
     assert failed["ready"] is False
     assert "breaking_migration_contract_unverified" in failed["issues"]
     assert f"major_promotion_gate_unmet:{gate_ids[1]}" in failed["issues"]
@@ -476,11 +460,7 @@ def test_major_promotion_gate_and_version_regression_rejection(tmp_path: Path) -
     no_prior_major = copy.deepcopy(v300)
     no_prior_major.pop("major_promotion_gate")
     v300_path.write_text(json.dumps(no_prior_major, indent=2), encoding="utf-8")
-    unprotected_major = validate_release_evaluation_gate(
-        evaluations_dir=dest,
-        candidate_source=v300_src,
-        prior_stable_version=None,
-    )
+    unprotected_major = _validate_release_candidate(dest, candidate_source=v300_src, prior_stable_version=None)
     assert unprotected_major["ready"] is False
     assert unprotected_major["transition_kind"] == "major"
     assert "missing_major_promotion_gate" in unprotected_major["issues"]
