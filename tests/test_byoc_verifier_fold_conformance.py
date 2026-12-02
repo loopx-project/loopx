@@ -175,6 +175,8 @@ def test_same_snapshot_verifier_branches_in_offline_namespace(
             assert isinstance(rendered, str)
             assert "Retain the acceptance criteria." in rendered
             assert ("allocation trace " in rendered) is not accepted
+            if not accepted:
+                assert decision["counterexample"] in rendered
             assert_marker_absent(marker.encode(), rendered.encode())
             if host == "generic-cli":
                 # Observe the bytes that reach a child process through the production stdin transport.
