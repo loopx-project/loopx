@@ -521,6 +521,34 @@ pair. The cold pair above measured higher time and token use. These are
 fixed-order observations. Interruption after writeback remains a separate case.
 [Recompute both interrupted runs, original receipts and usage](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121).
 
+### C3/C4 native role recovery within one C1 Turn
+
+File and SQLite each ran one isolated `turn run-once` through the existing
+`generic-cli` seam with a Complete Turn v1 Host request. The trial used two
+real Codex app-server 0.172.0 sessions and scripted model responses on loopback.
+The source tree included the [native binding persistence change](https://github.com/loopx-project/loopx/pull/9914)
+at `7ba31aaacd`. The Controller read the complete context. The Worker received
+only the scoped instruction, wrote a provisional artifact with its ordinary
+workspace tool, and reported the measured value. The Controller then issued
+a correction based on the observed artifact.
+
+The trial disconnected the Controller and interrupted an in-flight Worker
+Turn. Native readback confirmed the interruption, and the delayed reply had
+no effect on the artifact or the returned result. Both sessions reopened
+under their original IDs. The Worker applied the correction, and the original
+Controller returned a typed result. The Worker had workspace-only permission.
+Its native tool was able to write the allowed artifact and was denied read and
+write access to a synthetic Core file outside the allowed directory. The trial
+pinned the native executable so the restricted environment did not depend on
+the package manager's Node launcher.
+
+Both Core validators accepted the corrected artifact and the same admitted
+Turn settled once per backend. Replay used the original receipt and invoked
+neither Host nor another debit. This qualifies the exercised source CLI and
+native transport boundary with a trial adapter. Product-owned role and
+generation bindings, recovery after adapter restart, Workbench integration,
+and comparable outcome and full-cost evidence remain open.
+
 ### C1 same-session warm continuation
 
 Four File arms used the native Codex App server 0.172.0 with GPT-5.6-Sol at

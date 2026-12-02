@@ -435,6 +435,23 @@ Complete Turn 由运行时负责扣额，额外一次捕获内容补读返回了
 两对均为固定顺序。写回后中断仍需单独验证。
 [逐轮重算中断恢复、原回执与用量](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121)。
 
+### C3/C4 同一 C1 Turn 的原生角色恢复
+
+File 与 SQLite 各用隔离的 `turn run-once`，沿现有 `generic-cli` 接口提交一份 Complete Turn v1
+Host 请求。演练启动两路真实 Codex app-server 0.172.0 会话，由本机固定响应替代模型推理。
+源码含 [原生会话绑定持久化改动](https://github.com/loopx-project/loopx/pull/9914) 的
+`7ba31aaacd`。Controller 读取完整上下文。Worker 只收到限定范围的指令，通过普通工作目录工具
+写入初版产物并报告测量值。Controller 对照实际产物后发出修正指令。
+
+演练断开 Controller，并中断 Worker 正在运行的原生 Turn。原生读回确认中断，迟到响应没有改变
+产物或进入返回结果。两路各自恢复原会话 ID。Worker 应用修正，原 Controller 返回结构化结果。
+Worker 的权限限于工作目录。其实测工具能写入获准产物，对目录外合成 Core 文件的读取和写入均被拒绝。
+复验固定使用原生可执行文件，受限环境无需加载包管理器的 Node 启动脚本。
+
+两个后端都由 Core 独立验证修正版产物，各在原准入 Turn 结算一次。重放读取原回执，Host 调用
+和扣额均没有增加。该演练验证了试验适配器覆盖的源码 CLI 和原生传输。产品的角色与世代绑定、
+适配器重启恢复、Workbench 接入以及可比成果和完整成本仍待验证。
+
 ### C1 同会话热接续
 
 四组 File 用例使用 Codex 原生 App server 0.172.0 和中等推理强度的 GPT-5.6-Sol。
