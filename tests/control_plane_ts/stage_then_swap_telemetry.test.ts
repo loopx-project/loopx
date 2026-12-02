@@ -210,6 +210,49 @@ test('failed, timed-out, policy-denied, truncated-strict, or negative-savings pr
   assert.equal(incompletePage.bytes_saved, 0);
 });
 
+test('receipt bounds retain raw context when required facts cannot fit', () => {
+  const binding = {
+    todo_id: 'todo-receipt-facts', turn_instance_id: 'turn-receipt-facts',
+    context_epoch: 'epoch-receipt-facts', prefix_digest: 'a'.repeat(64),
+  };
+  const anchor = recordSemanticUnitAnchor({...binding, anchor_step_index: 1});
+  const epochSwap = (facts: Record<string, unknown>) => evaluateEpochPrefetchSwap({
+    epoch_prefetch: {enabled: true, prefetch_command: ['cat', 'observation.txt']},
+    context_epoch: binding.context_epoch, reclaimed_turns: 1,
+    exit_code: 0, prefetched_output: 'next observation', baseline_bytes: 100_000,
+    ...facts,
+  });
+  const unitSwap = (facts: Record<string, unknown>) => buildSemanticUnitFoldSwap({
+    ...binding, enabled: true, anchor, now_step_index: 2,
+    completion_receipt: {
+      todo_id: binding.todo_id, completion_receipt_id: 'settled-work', exit_code: 0,
+      sha256: 'b'.repeat(64), source_ref: {path: 'receipt.json', sha256: 'c'.repeat(64)},
+      ...facts,
+    },
+    baseline_tokens: 9000, replacement_tokens: 1200,
+    tokenizer: {name: 'fixture', encoding: 'o200k_base'},
+  });
+  const obligations = Array.from({length: 64}, (_, i) => `retain distinct obligation ${i}`);
+  const atLimit = {open_obligations: [...obligations, obligations[0]], failure_facts: ['e'.repeat(512)]};
+  const tooMany = {open_obligations: [...obligations, 'last obligation must survive']};
+  const tooLong = {failure_facts: [`${'e'.repeat(512)} failure cause must survive`]};
+  const malformed = {open_obligations: {required: 'complete the downstream check'}};
+  for (const [swap, operator] of [[epochSwap, 'EpochReset'], [unitSwap, 'FoldToReceipt']] as const) {
+    const complete = swap(atLimit);
+    assert.equal(complete.operator, operator);
+    assert.deepEqual(complete.preserved_open_obligations, obligations);
+    assert.deepEqual(complete.preserved_failure_facts, atLimit.failure_facts);
+    for (const lostFacts of [tooMany, tooLong, malformed]) {
+      const result = swap(lostFacts);
+      assert.equal(result.operator, 'KeepRaw');
+      assert.equal(result.fallback_reason, 'incomplete_receipt_facts');
+      assert.equal(result.preserves_raw_state, true);
+      assert.equal(result.bytes_saved, 0);
+      assert.equal(result.round_trips_saved, 0);
+    }
+  }
+});
+
 test('native lifecycle keeps epoch_prefetch across idempotent PostCompact and clears on new epoch rotation', () => {
   const afterPre = updateNativeContextLifecycle({
     state: {
