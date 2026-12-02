@@ -1,8 +1,10 @@
 """The real stdio bridge binds identity and rechecks revocation per call."""
 
 import asyncio
+import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -521,10 +523,15 @@ def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(
                    "--text", f"Existing work for {owner}", "--claimed-by", owner)["todo_id"]
 
     own, foreign = add("agent-a"), add("agent-b")
+    original_input = b'{"minimum_checks": 2}'
+    artifact = Path(config["goals"][0]["repo"]) / "review-input.json"
+    artifact.write_bytes(original_input)
+    artifact_digest = hashlib.sha256(original_input).hexdigest()
     brief = {
         "schema_version": "collaboration_brief_v0", "purpose": "Finish the existing work",
         "context": "The receiver is also reviewing unrelated work.", "constraints": [],
-        "inputs": [], "acceptance": ["Return the verified outcome"], "return_requirement": "Result",
+        "inputs": [{"ref": artifact.name, "description": "Acceptance input", "sha256": artifact_digest}],
+        "acceptance": ["Return the verified outcome"], "return_requirement": "Result",
     }
     rid = request(root, registry, "goal-a", "agent-b", "agent-a", "existing-work", brief)["request_id"]
     conclusion = "Existing work needs its verification; not complete.\n\n" + (
@@ -564,6 +571,27 @@ def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(
             assert linked["todo_ids"] == [own]
             await call("link_work", {"request_id": rid, "todo_ids": [own]})
             assert path.read_bytes() == original
+            artifact.write_bytes(b'{"minimum_checks": 999}')
+            read_args = ("manager-inbox", "read", "--goal-id", "goal-a", "--agent-id", "agent-a")
+            interrupted = cli(*read_args)["items"][0]
+            assert interrupted["request_id"] == rid
+            assert interrupted["input_readiness"][0]["status"] == "changed"
+            recovery = interrupted["receiver_followthrough"]
+            assert recovery["step"] == "recover_evidence" and recovery["answer_owed"]
+            assert "Recover the original input version" in interrupted["next_action"]
+            assert recovery["recorded_decision"] == "adopt"
+            assert [item["todo_id"] for item in recovery["linked_todos"]] == [own]
+            assert path.read_bytes() == original
+
+            artifact.unlink()
+            missing = cli(*read_args)["items"][0]
+            assert missing["input_readiness"][0]["status"] == "unavailable"
+            assert missing["receiver_followthrough"]["step"] == "recover_evidence"
+            artifact.write_bytes(original_input)
+            restored = cli(*read_args)["items"][0]
+            assert restored["input_readiness"][0]["observed_sha256"] == artifact_digest
+            assert restored["receiver_followthrough"]["step"] == "review_request_work"
+            assert restored["receiver_followthrough"]["recorded_decision"] == "adopt"
             cli("todo", "update", "--goal-id", "goal-a", "--todo-id", own,
                 "--agent-id", "agent-a", "--text", "Current accepted work")
             resumed = (await call("read_context", {}))["items"][0]["receiver_followthrough"]

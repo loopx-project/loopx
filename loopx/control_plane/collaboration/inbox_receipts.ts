@@ -31,15 +31,20 @@ function receiverFollowthrough(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("receiver evidence references need at most 16 opaque SHA256 identifiers");
   }
   const evidenceUnavailable = requireBoolean(params.evidence_unavailable, "receiver evidence availability");
+  const peerInputUnavailable = params.peer_input_unavailable === undefined ? false
+    : requireBoolean(params.peer_input_unavailable, "peer input availability");
   // Only explicit request links can establish its work. A busy Agent, a
   // matching title, and an unrelated rolling review task are not such links.
-  const step = kind === "receipt_unavailable" || evidenceUnavailable ? "recover_evidence"
+  const recoverInput = kind === "awaiting_conclusion" && decision === "adopt" && peerInputUnavailable;
+  const step = kind === "receipt_unavailable" || evidenceUnavailable || recoverInput ? "recover_evidence"
     : kind === "settled" ? "inspect_recorded_result"
     : decision === null ? "assess_request"
     : decision === "adopt" ? "review_request_work"
     : "return_answer";
   return {
     step,
+    ...(recoverInput ? {next_action: "Recover the original input version or ask the requester to revise the request before continuing. " +
+      "Preserve the recorded adoption and linked work."} : {}),
     assessment_required: decision === null,
     recorded_decision: decision,
     linked_todos: work,

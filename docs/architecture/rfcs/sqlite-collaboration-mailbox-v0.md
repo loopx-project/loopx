@@ -16,6 +16,8 @@ Use a two-agent exchange as the unit of acceptance. A requests an independent re
 
 The existing two-round review uses real CLI subprocesses and local conversation storage with scripted review responses. It qualifies transport semantics. Agent decision quality, automatic wake after absence and end-to-end latency require separate measurements. [Two-round review scenario](../../../tests/test_peer_collaboration.py)
 
+After reconnect, the ordinary Core CLI and MCP inbox recheck the input versions for outstanding adopted peer requests. A changed, unavailable or out-of-scope input switches the next action to evidence recovery. The original decision and work linkage remain visible. Restoring the expected input resumes review of that same commitment. For a new input version, the requester revises the request or sends a new request on profiles without revisions. This is a recovery prompt. Execution, claims and acceptance retain their existing authority rules. [Restart regression](../../../tests/test_collaboration_mcp.py)
+
 ## First Core implementation
 
 [Core implementation and validation, PR #9880](https://github.com/loopx-project/loopx/pull/9880)
