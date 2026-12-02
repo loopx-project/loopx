@@ -15,7 +15,7 @@ from contextlib import closing
 from pathlib import Path
 
 from loopx.control_plane.collaboration import peer_mailbox
-from loopx.control_plane.collaboration.inbox import _hash, _write_file
+from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, _write_file
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.runtime.document_io import fsync_state_directory
 
@@ -136,7 +136,7 @@ def _export(owner: Path) -> tuple[int, int]:
             entry = peer_mailbox.receiver_entry(entry_path)
             if entry is None:
                 raise ValueError("SQLite receiver entry is unavailable")
-            _store(entry_path, entry)
+            _project_peer_entry(entry_path, entry)
             _store(path, row)
             replies = owner / "replies" / rid
             for result_key in peer_mailbox.result_keys(replies):

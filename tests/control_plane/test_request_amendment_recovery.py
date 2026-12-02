@@ -664,3 +664,51 @@ def test_turn_agenda_follows_current_request_revision_and_cancellation(source_go
     _control(f, rid, "cancel", {"operation_id": "agenda-cancel", **_basis(revised), "reason": "Stop current request"})
     assert agenda("agent-a")["items"] == []
     assert agenda("agent-b")["items"] == []
+
+
+def test_interrupted_receiver_projection_exports_and_replays(source_goal, tmp_path, monkeypatch):
+    from loopx.control_plane.collaboration import inbox
+    from scripts.convert_peer_mailbox import convert
+
+    f = source_goal
+    rid = _request(f)["request_id"]
+    owner = _root(f["runtime"])
+    path, = (owner / "entries").glob(f"*/{rid}.json")
+    view = _control(f, rid, "inspect")["view"]
+    _control(f, rid, "revise", {"operation_id": "previous-revision", **_basis(view),
+        "brief": {**BRIEF, "context": "Previous revision"}, "reason": "First revision"})
+    old = path.read_bytes()
+    view = _control(f, rid, "inspect")["view"]
+    write = inbox._write_file
+
+    def interrupt(target, value):
+        if target == path:
+            raise OSError("projection write interrupted")
+        write(target, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(inbox, "_write_file", interrupt)
+        with pytest.raises(OSError, match="projection write interrupted"):
+            _control(f, rid, "revise", {"operation_id": "revise-before-interrupt", **_basis(view),
+                "brief": {**BRIEF, "context": "New evidence"}, "reason": "Update request"})
+    latest = _read(path)
+    assert latest["request_control"]["revisions"][-1]["revision"] == 3 and path.read_bytes() == old
+    output = tmp_path / "file-export"
+    assert convert(owner, output, "file") == (1, 0)
+    assert json.loads((output / path.relative_to(owner)).read_bytes()) == latest
+    assert path.read_bytes() == old
+    assert _request(f)["replayed"] and json.loads(path.read_bytes()) == latest
+
+    conflicting = json.loads(old)
+    conflicting["agent_id"] = "another-agent"
+    path.write_text(json.dumps(conflicting))
+    blocked = tmp_path / "conflict-export"
+    with pytest.raises(ValueError, match="conflicting receiver projection"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()
+    conflicting = json.loads(old)
+    conflicting["request_control"]["revisions"][-1]["reason"] = "Different history"
+    path.write_text(json.dumps(conflicting))
+    with pytest.raises(ValueError, match="conflicting request control"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()

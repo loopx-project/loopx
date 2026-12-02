@@ -24,6 +24,7 @@ from .inbox import (
     _hash,
     _now,
     _read,
+    _project_peer_entry,
     _request_lock,
     _root,
     _target,
@@ -325,6 +326,8 @@ def request(
                 peer_mailbox.publish(operation_path, plan["operation"], path.parent.name, expected_entry)
             if not path.exists():
                 _write_file(path, expected_entry)
+            elif plan["replayed"] and not operation_path.exists():
+                _project_peer_entry(path, expected_entry)
             if _read(path) != expected_entry:
                 raise ValueError("peer request readback failed")
         return {

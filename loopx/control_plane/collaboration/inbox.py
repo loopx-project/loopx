@@ -110,6 +110,10 @@ def _read(path: Path) -> dict:
     stored = peer_mailbox.read_message(path)
     if stored is not None:
         return stored
+    return _read_file(path)
+
+
+def _read_file(path: Path) -> dict:
     size = path.stat().st_size
     if size > 128_000:
         raise ValueError("manager context record too large")
@@ -117,6 +121,53 @@ def _read(path: Path) -> dict:
     if not isinstance(value, dict):
         raise ValueError("invalid manager context record")
     return value
+
+
+def _project_peer_entry(path: Path, entry: dict) -> None:
+    """Repair a missing view or a prior state of the same controlled request."""
+    try:
+        prior = _read_file(path)
+    except FileNotFoundError:
+        _write_file(path, entry)
+        return
+    if prior == entry:
+        return
+    old = dict(prior)
+    previous = old.pop("request_control", None)
+    current = dict(entry)
+    control = current.pop("request_control", None)
+    if old != current or not isinstance(control, dict):
+        raise ValueError("conflicting receiver projection")
+    if "request_control" in prior and not _prior_request_control(previous, control):
+        raise ValueError("conflicting request control projection")
+    _write_file(path, entry)
+
+
+def _prior_request_control(previous, current: dict) -> bool:
+    # Operations and revisions append. Read, assessment, cancellation and
+    # reservation settlement may fill an empty slot exactly once.
+    if not isinstance(previous, dict) or previous.keys() != current.keys():
+        return False
+    for key, before in previous.items():
+        after = current[key]
+        if key == "cancellation" and before is None:
+            continue
+        if key not in {"operations", "revisions", "reservations"}:
+            if before != after:
+                return False
+            continue
+        if not isinstance(before, list) or not isinstance(after, list) or len(before) > len(after):
+            return False
+        if key == "revisions" and not before:
+            return False
+        nullable = {"revisions": {"read_at", "assessment"}, "reservations": {"terminal"}}.get(key, set())
+        for earlier, later in zip(before, after):
+            if not isinstance(earlier, dict) or not isinstance(later, dict) or earlier.keys() != later.keys():
+                return False
+            if any(value != later[field] for field, value in earlier.items()
+                   if field not in nullable or value is not None):
+                return False
+    return True
 
 
 def entry_paths(runtime_root: Path, request_id: str | None = None) -> list[Path]:
