@@ -135,6 +135,23 @@ def addresses(root: Path, request_id: str | None):
         yield receiver, rid
 
 
+def matching_request_ids(root: Path, request_ids: list[str]) -> set[str]:
+    """Find the supplied request addresses owned by the local peer mailbox."""
+    database = _database(root)
+    if database is None:
+        return set()
+    owned = set()
+    with _connection(database) as db:
+        # Return discovery can still use its normal route checks during a write.
+        db.execute("PRAGMA busy_timeout=0")
+        for first in range(0, len(request_ids), 128):
+            batch = request_ids[first:first + 128]
+            placeholders = ",".join("?" * len(batch))
+            rows = db.execute(f"SELECT request_id FROM requests WHERE request_id IN ({placeholders})", batch)
+            owned.update(row[0] for row in rows)
+    return owned
+
+
 def receiver_entry(path: Path) -> dict | None:
     rows = _read(path.parents[2], _QUERIES["receiver"], (path.parent.name, path.stem))
     if not rows:

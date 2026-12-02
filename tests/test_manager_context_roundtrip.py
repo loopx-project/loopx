@@ -1108,6 +1108,49 @@ def test_return_scan_isolates_invalid_address_from_valid_result(flow):
     assert not orphan.with_name("conclusion.delivery.json").exists()
 
 
+def test_return_scan_keeps_sqlite_peer_results_with_the_requester(flow):
+    import sqlite3
+
+    from loopx.control_plane.collaboration import inbox, peer_mailbox, peers
+
+    root, registry, store, create = flow
+    config = json.loads(registry.read_text())
+    config["goals"][0]["coordination"]["registered_agents"].append("requester")
+    registry.write_text(json.dumps(config))
+    session, turn, receipt = create()
+    rid = receipt["request_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
+    report(root, "research", "worker", rid, "conclusion", "Original conversation result")
+
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Review the result",
+             "context": "Independent review", "constraints": [], "inputs": [],
+             "acceptance": ["Check the result"], "return_requirement": "Respond to the requester"}
+    peer_id = peers.request(root, registry, "research", "requester", "worker", "review", brief)["request_id"]
+    acknowledge(root, "research", "worker", peer_id, "adopt", "Reviewing")
+    peer_entry = inbox._entry(root, "research", "worker", peer_id)
+    inbox.record_result(root, peer_entry, "decision", "Review is underway")
+    peers.return_result(root, "research", "worker", peer_id, "Review complete", registry=registry)
+
+    folder = _root(root) / "replies"
+    assert (folder / peer_id / "decision.json").is_file()
+    assert list(inbox.iter_result_paths(folder)) == [folder / rid / "conclusion.json"]
+
+    database = _root(root) / peer_mailbox.DATABASE
+    with closing(sqlite3.connect(database)) as writer, writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        # On contention discovery retains physical candidates for original route validation.
+        assert set(inbox.iter_result_paths(folder)) == {
+            folder / rid / "conclusion.json", folder / peer_id / "decision.json",
+        }
+
+    assert drain(root, registry, store, None) == 1
+    assert drain(root, registry, store, None) == 0
+    messages = [row for row in store.messages(session["session_id"]) if row.get("origin") == "manager_followup"]
+    assert len(messages) == 1 and messages[0]["turn_id"] == turn["turn_id"]
+    peer_returns = peers.read_inbox(root, registry, "research", "requester")["peer_returns"]["items"]
+    assert [(row["request_id"], row["text"]) for row in peer_returns] == [(peer_id, "Review complete")]
+
+
 @pytest.mark.parametrize("missing", ["session", "turn"])
 def test_accepted_return_with_missing_original_route_terminates_without_resend(flow, missing):
     root, registry, store, create = flow

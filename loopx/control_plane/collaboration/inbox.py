@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -632,9 +633,18 @@ def _result_observation(key, value):
 
 
 def iter_result_paths(folder: Path):
-    for request_folder in sorted(folder.glob("*")):
-        if request_folder.is_dir():
-            # The external return pump never sends peer-to-peer results.
+    folders = sorted(folder.glob("*"))
+    request_ids = [path.name for path in folders if BARE_SHA256_PATTERN.fullmatch(path.name)]
+    peer_requests = set()
+    if request_ids:
+        try:
+            peer_requests = peer_mailbox.matching_request_ids(folder.parent, request_ids)
+        except (OSError, ValueError):
+            # The original route checks still apply when ownership cannot be read.
+            logging.getLogger(__name__).warning("Peer mailbox unavailable during return scan")
+    for request_folder in folders:
+        if request_folder.name not in peer_requests and request_folder.is_dir():
+            # SQLite peer results are available to their requester in the mailbox.
             yield from result_paths(request_folder, include_peer=False)
 
 
