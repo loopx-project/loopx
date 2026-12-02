@@ -248,8 +248,17 @@ Claude Code 的附着会话通过原生 `/loop` 运行。用 `turn run-once` 无
 
 The TraeX reference adapter (`traex exec`) renders the checked complete
 request and accepts the shared typed result fields. LoopX owns Goal and Todo
-authority, independent validation, writeback and quota. For another generic
-adapter, verify that the installed version accepts v1 before declaring it with
+authority, independent validation, writeback and quota. For the public TRAE
+CLI, add `"--traex-bin","traecli"` to the adapter command array. The selected
+binary must support `exec -` for reading the complete prompt from stdin,
+`--output-schema`, and `--output-last-message`.
+
+公版 TRAE CLI 可在适配器命令数组中加 `"--traex-bin","traecli"`。
+所选版本须支持通过 `exec -` 从标准输入读取完整提示，以及
+`--output-schema` 和 `--output-last-message`。
+
+For another generic adapter, verify that the installed version accepts v1
+before declaring it with
 `--host-adapter-request-schema`. A missing or incompatible declaration stops
 a v1 invocation before the adapter process starts.
 
