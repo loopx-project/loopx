@@ -11,7 +11,10 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError
+from ..control_plane.effect_runtime import (
+    EffectRuntimeRemoteError,
+    effect_runtime_request_scope,
+)
 
 
 def register_delegation(
@@ -37,6 +40,7 @@ def register_delegation(
     parser.add_argument("--execute", action="store_true", help="Required for start/resume/revalidate/adopt/stop; grants no additional authority.")
 
 
+@effect_runtime_request_scope()
 def handle_delegation(
     args: argparse.Namespace, registry_path: Path, runtime_root: Path,
 ) -> int:

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..command_invocation import loopx_cli_argv
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.work_items.local_lease_record import TaskLeaseError
 from ..control_plane.work_items.task_lease import (
     inspect_task_lease,
@@ -158,6 +159,7 @@ def register_task_lease_command(
                         common_fields=frozenset({"goal_id", "todo_id", "subcommand_format"}))
 
 
+@effect_runtime_request_scope()
 def handle_task_lease_command(
     args: argparse.Namespace,
     *,

@@ -122,3 +122,33 @@ def test_workspace_fault_precedes_final_authority_error(
             retained.rename(workspace)
         if runner._preview_transport is not None:
             runner._preview_transport.close()
+
+
+def test_handle_delegation_cli_shares_request_scope(sqlite_service, monkeypatch, capsys):
+    from loopx.cli import main
+    from loopx.control_plane import effect_runtime
+
+    _root, original_service = sqlite_service
+    seen: list[tuple[str, object]] = []
+    original_request = effect_runtime.effect_runtime_request
+
+    def spy(method, params, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return original_request(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy)
+    rc = main([
+        "--registry", str(original_service.registry),
+        "--runtime-root", str(original_service.root),
+        "delegation", "inspect",
+        "--goal-id", original_service.goal_id,
+        "--agent-id", original_service.agent_id,
+        "--execution-config", str(original_service.config),
+        "--binding-id", "analysis",
+    ])
+    capsys.readouterr()
+    assert rc == 0 and seen
+    scopes = [scope for _, scope in seen]
+    assert all(scope is not None for scope in scopes)
+    assert len(set(map(id, scopes))) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
