@@ -814,6 +814,20 @@ no-spend closeout. The accepted writeback retains its exact qualified references
 If the settlement source becomes unavailable, Todo detail still displays the
 saved question and decision and marks the evidence gap.
 
+In a bound review, a subsequent settled evidence row can include a
+`measurement_preview` from its verified writeback's Explore attachment.
+The preview groups candidate observations by their exact profile (metric, unit,
+direction, input revision, comparison scope and evaluator) and retains their
+evidence refs. Omitted profiles and separately recorded findings remain
+available through Explore and exact history reads. Apply the original criterion
+to the delivered observations before changing course. Yardstick remains
+optional and can explain a ranking disagreement.
+
+在已绑定的复盘中，后续已结算证据可以提供经结算核实的原写回所附带的
+`measurement_preview`。预览按指标、单位、方向、输入版本、工况和评估器的
+精确组合归组候选数值，保留各自的证据引用。省略的测量组合和单独记录的发现
+仍可通过 Explore 和精确历史引用读取。调整路线前按原验收条件核对数值。
+Yardstick 可选，用于提示排序分歧。
 
 Keep new questions brief. Put actions and probes in their existing Stride
 fields and give each axis its own decision-relevant reason. Use a citation

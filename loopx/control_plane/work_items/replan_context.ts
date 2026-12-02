@@ -14,11 +14,14 @@ import type {QuotaProjectionScope} from "../quota/source_admission.ts";
 import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
+import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
+import {groupExploreMeasurements, normalizeExploreMeasurements} from "../capabilities/explore_measurements.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
 // Bound distinct observations after repetition reduction, not raw newest runs.
 const MAX_EVIDENCE_ROWS = 24;
+const META_GOAL_MEASUREMENT_BYTES = 2048;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 function identifier(value: unknown, label: string): string {
@@ -285,7 +288,7 @@ function eligibleMetaGoalTodo(todo: JsonObject, goal: string, agent: string): bo
 type MetaGoalDecision = {
   row: JsonObject; decision: JsonObject; stride: JsonObject; goal: JsonObject; evidenceUnavailable?: true;
 };
-type SettledTodoWork = (row: JsonObject) => boolean;
+type SettledTodoWork = (row: JsonObject) => JsonObject | null;
 
 function metaGoalTodoId(row: JsonObject): unknown {
   const vision = objectOrNull(objectOrNull(row._source_facts)?.agent_vision);
@@ -357,7 +360,7 @@ function hydrateMetaGoal(scoped: JsonObject[], index: number, current: MetaGoalD
 
 function metaGoalWorkEvidence(
   scoped: JsonObject[], todoId: unknown, after: JsonObject, settled: SettledTodoWork | undefined,
-): {ref: string; row: JsonObject}[] {
+): {ref: string; row: JsonObject; writeback: JsonObject}[] {
   if (!settled) return [];
   const position = Number(objectOrNull(after._source_facts)?.history_position);
   return scoped.flatMap(row => {
@@ -366,7 +369,8 @@ function metaGoalWorkEvidence(
         acceptedDecisionSource(row) || hasConflictingTodoSettlement(row) ||
         !MATERIAL_DELIVERY_OUTCOMES.some(outcome => outcome === row.delivery_outcome)) return [];
     const ref = settledTodoEvidenceRef(row);
-    return ref && settled(row) ? [{ref, row}] : [];
+    const writeback = ref ? settled(row) : null;
+    return ref && writeback ? [{ref, row, writeback}] : [];
   });
 }
 
@@ -406,11 +410,47 @@ function metaGoalCitations(
   return refs;
 }
 
-function metaGoalEvidencePreview(recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined): JsonObject[] {
+function settledMeasurementPreview(writeback: JsonObject, byteBudget: number): JsonObject | undefined {
+  const attachment = objectOrNull(writeback.explore_result);
+  if (attachment?.schema_version !== EXPLORE_RESULT_ATTACHMENT_SCHEMA || attachment.status !== "confirmed"
+    || typeof attachment.node_id !== "string" || !Array.isArray(attachment.measurements)) return undefined;
+  try {
+    const comparisons = groupExploreMeasurements(normalizeExploreMeasurements(
+      attachment.measurements, attachment.measurement_context, attachment.execution_observation));
+    const preview: JsonObject = {node_id: attachment.node_id, comparisons: []};
+    const visible = preview.comparisons as JsonObject[];
+    let remaining = byteBudget - Buffer.byteLength(JSON.stringify(preview)) - 1;
+    for (const comparison of comparisons) {
+      const bytes = Buffer.byteLength(JSON.stringify(comparison)) + 1;
+      if (bytes > remaining) continue;
+      visible.push(comparison);
+      remaining -= bytes;
+    }
+    return visible.length ? preview : undefined;
+  } catch (error) {
+    if (!(error instanceof EffectRuntimeRequestError)) throw error;
+    return undefined;
+  }
+}
+
+function metaGoalEvidencePreview(
+  recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, includeMeasurements = false,
+): JsonObject[] {
   if (recorded.goal.resolution) return [];
-  return metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled).slice(0, 6)
-    .map(({ref, row}) => ({evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
-      result_class: objectOrNull(row.progress_observation)?.result_class ?? null}));
+  let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
+  return metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled).slice(0, 6).map(({ref, row, writeback}) => {
+    const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
+      result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
+    // Only the writeback returned by the settlement owner can supply values.
+    // A later standalone Explore finding can reuse its Turn ID.
+    const measurement = includeMeasurements && remainingBytes > 0
+      ? settledMeasurementPreview(writeback, remainingBytes) : undefined;
+    if (measurement) {
+      remainingBytes -= Buffer.byteLength(JSON.stringify(measurement)) + 1;
+      preview.measurement_preview = measurement;
+    }
+    return preview;
+  });
 }
 
 function metaGoalView(recorded: MetaGoalDecision): JsonObject {
@@ -478,7 +518,7 @@ function projectTodoMetaGoals(
   }
   return displayed.map(recorded => ({
     ...metaGoalView(recorded),
-    evidence: metaGoalEvidencePreview(recorded, scoped, settled),
+    evidence: metaGoalEvidencePreview(recorded, scoped, settled, true),
     ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {}),
   }));
 }
@@ -867,9 +907,9 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
     }
     return projectReplanContext(request);
   }
-  const checked = new Map<JsonObject, boolean>();
+  const checked = new Map<JsonObject, JsonObject | null>();
   return projectReplanContext(request, row => {
-    if (checked.has(row)) return checked.get(row)!;
+    if (checked.has(row)) return checked.get(row) ?? null;
     const source = objectOrNull(row._source_facts);
     const identity = settlementIdentityFromPlan({settlement_plan: {identity: source?.settlement_identity}});
     const writeback = identity.failure ? null : settledTodoWritebackFromSnapshot(snapshot, owner, identity.value);
@@ -879,8 +919,9 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
       writeback?.json_path === source.json_path && writeback.generated_at === row.generated_at &&
       writeback.delivery_outcome === row.delivery_outcome &&
       objectOrNull(writeback.progress_observation)?.fingerprint === objectOrNull(row.progress_observation)?.fingerprint;
-    checked.set(row, matched);
-    return matched;
+    const sourceWriteback = matched ? writeback : null;
+    checked.set(row, sourceWriteback);
+    return sourceWriteback;
   });
 }
 
@@ -1039,11 +1080,15 @@ export function projectReplanContext(value: unknown, settled?: SettledTodoWork):
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
   const todoMetaGoals = agent && request.todo_items != null
     ? projectTodoMetaGoals(rows, request, goal, agent, settled) : [];
+  // The selected review's source can add compact numerical readback. Keep the
+  // decision identity on its existing question and qualified history refs.
+  const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
+    evidence: (entry.evidence as JsonObject[]).map(({measurement_preview: _delivery, ...evidence}) => evidence)}));
   const contextId = "replan-context-" + digest({goal, agent, obligationId, core, ledger, shown, frontier,
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     stride_strategy: strideStrategy,
     ...(followthrough ? {decision_followthrough: followthrough} : {}),
-    ...(todoMetaGoals.length ? {todo_meta_goals: todoMetaGoals} : {}),
+    ...(metaGoalBasis.length ? {todo_meta_goals: metaGoalBasis} : {}),
     ...(exploreBasis ? {explore_basis: exploreBasis} : {})});
   const context: JsonObject = {
     schema_version: CONTEXT_SCHEMA, context_id: contextId, goal_id: goal, agent_id: agent,
