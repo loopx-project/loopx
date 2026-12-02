@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
+import { acceptRouterBatch } from './fixtures/router-signal-receiver.js';
 import { PushService } from '../src/push.js';
 import { Store, urgencyOf } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -1132,7 +1133,12 @@ test('first topic signal goes to Router; after subscribe and delegate later repl
   const h = await setup();
   const data = h.file('lark-channel.json', '{}'); const batches: any[][] = [];
   const original = h.service.router.receiveSignals;
-  h.service.router.receiveSignals = async lines => { batches.push(lines.split('\n').map(line => JSON.parse(line))); return { threadId: h.thread.id }; };
+  h.service.router.receiveSignals = async (lines, keys) => {
+    assert.ok(keys);
+    acceptRouterBatch(h.store, h.cwd, keys, h.thread.id);
+    batches.push(lines.split('\n').map(line => JSON.parse(line)));
+    return { threadId: h.thread.id };
+  };
   h.store.saveHubSetting('personalRouter', { threadId: h.thread.id, introduced: true });
   const channel = new LarkChannel(h.store, h.service, { executable: resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, FAKE_LARK_DATA: data } });
   const feed = (id: string, content = '材料补充好了') => writeFileSync(data, JSON.stringify({ tasks: [], messages: [{ message_id: id, thread_id: 'omt_chain', sender: { id: 'ou_watch' }, content }] }));
