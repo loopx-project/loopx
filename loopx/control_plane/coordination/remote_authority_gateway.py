@@ -91,13 +91,17 @@ def inspect_remote_authority(registry_path: Path, goal_id: str, agent_id: str | 
     from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
     from ..effect_runtime import EffectRuntimeStartupError, _node_executable
     from ..runtime.node_probe import node_typescript_flags
+    from ..runtime.runtime_projection_route import resolve_goal_command_source
 
     try:
-        goal = load_goal_from_registry(registry_path, goal_id)
+        # A shared registry is only a projection. Resolve before reading either
+        # the binding or actor membership; a runtime override cannot own either.
+        source_registry, _ = resolve_goal_command_source(registry_path, None, goal_id)
+        goal = load_goal_from_registry(source_registry, goal_id)
     except (OSError, ValueError):
         return _inspection_io_failure(
-            "remote_authority_registry_unreadable", "The selected registry could not be read.",
-            "Check the registry's format and local access permissions.",
+            "remote_authority_registry_unreadable", "The selected Goal's source registry could not be read.",
+            "Check the registry's source route, format and local access permissions.",
         )
     cfg = goal.get("remote_authority") if goal is not None else None
     # Copy only the existing binding, never remote content or unrelated Goal state.

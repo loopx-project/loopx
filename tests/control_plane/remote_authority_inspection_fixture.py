@@ -87,3 +87,15 @@ def bind_remote_authority(registry, goal_id, config):
     document = json.loads(registry.read_text())
     next(goal for goal in document["goals"] if goal["id"] == goal_id)["remote_authority"] = config
     registry.write_text(json.dumps(document), encoding="utf-8")
+
+
+def write_global_registry_mirror(source_registry, runtime):
+    """Freeze a shared read model so later source edits cannot refresh it."""
+    runtime.mkdir(parents=True, exist_ok=True)
+    document = json.loads(source_registry.read_text())
+    document.update(registry_role="global-local", common_runtime_root=str(runtime))
+    for goal in document["goals"]:
+        goal["source_registry"] = str(source_registry)
+    mirror = runtime / "registry.global.json"
+    mirror.write_text(json.dumps(document), encoding="utf-8")
+    return mirror
