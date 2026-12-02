@@ -4,6 +4,7 @@ import json
 import threading
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 import pytest
 
@@ -22,6 +23,64 @@ def review_bundle(title="研究材料：结论、变化与待判断事项"):
     document["title"] = title
     return build_periodic_report_generation_bundle(document=document,
         artifacts=[render_periodic_report_markdown(document), render_periodic_report_html(document)])
+
+
+def seed_search_catalog(scope):
+    """One real edition plus a large synthetic catalog committed by the fixture CAS."""
+    from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+    from tests.control_plane.canonical_authority_fixture import advance_canonical_fixture_authority
+    first = request_report_review(**scope, agent_id="researcher",
+        bundle=review_bundle("预算 Café [v2].* — retained edition"), execute=True)
+    source = read_canonical_todos_if_promoted(runtime_root=scope["runtime_root"], goal_id=scope["goal_id"])
+    original = next(todo for todo in source["todos"] if todo["todo_id"] == first["todo_id"])
+    original = {**original, "updated_at": "2025-01-01T00:00:00Z", "bound_agent": "peer"}
+    rows = [{**original, "todo_id": f"todo_catalog_{index}", "title": f"Weekly catalog edition {index}",
+        "text": f"Weekly catalog edition {index}", "updated_at": "2026-01-01T00:00:00Z",
+        "bound_agent": "researcher"} for index in range(84)] + [original]
+    projection = build_todo_runtime_shadow_projection(goal_id=scope["goal_id"], handoff_mode="soft_claim", todos=rows)
+    advance_canonical_fixture_authority(scope["runtime_root"], scope["goal_id"], projection, operation_id="seed-search-catalog")
+    return first
+
+
+def test_http_catalog_search_precedes_paging_and_preserves_exact_edition(review_goal):
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    first = seed_search_catalog(review_goal)
+    before = report_review_inventory(**review_goal)
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path = review_goal["registry_path"]
+    server.runtime_root_override = str(review_goal["runtime_root"])
+    server.selected_goal_id, server.scan_roots, server.limit, server.verbose = None, [], 10, False
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}/api/chat/report-reviews"
+    def read(**parameters):
+        with urlopen(base + "?" + urlencode({"goal_id": "research", **parameters})) as response:
+            return json.load(response)
+    try:
+        initial = read()
+        assert initial["total"] == 85 and len(initial["items"]) == 40
+        assert first["todo_id"] not in {row["todo_id"] for row in initial["items"]}
+        for query in ("预算", "CAFE\u0301", "[v2].*", "peer"):
+            page = read(query=query)
+            assert page["total"] == 1 and page["next_cursor"] is None
+            assert page["items"][0]["todo_id"] == first["todo_id"]
+        filtered = read(query="catalog")
+        assert filtered["total"] == 84 and len(filtered["items"]) == 40
+        assert len(read(query="catalog", cursor=filtered["next_cursor"])["items"]) == 40
+        for cursor, query in ((initial["next_cursor"], "catalog"), (filtered["next_cursor"], "peer")):
+            with pytest.raises(HTTPError) as stale:
+                read(query=query, cursor=cursor)
+            assert stale.value.code == 409
+        assert read(query="no-such-edition")["total"] == 0
+        assert read()["items"] == initial["items"]
+        with urlopen(base + f'/{first["todo_id"]}?' + urlencode({"goal_id": "research", "query": "no-such-edition"})) as response:
+            exact = json.load(response)
+        assert exact["review"]["todo_id"] == first["todo_id"] and exact["review"]["status"] == "open"
+        assert report_review_inventory(**review_goal) == before
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def test_review_configuration_is_opt_in_and_only_on_original_report_conversation():
