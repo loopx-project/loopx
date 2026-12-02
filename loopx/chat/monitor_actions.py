@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from ..control_plane.runtime.time import parse_timestamp
 from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_todo
 from .todo_source import resolve_chat_todo_source
@@ -123,7 +124,24 @@ class ChatMonitorActionMixin:
                 ).strip()
                 if not target_key:
                     raise ValueError("signal_scope update requires target_key")
-                write_steward_monitor_scope(source.runtime_root, goal_id, target_key, parameters["signal_scope"])
+                should_write_scope = True
+                if result.get("status") in {"replayed", "recovered"}:
+                    commit_revision = result.get("provider_revision")
+                    current_authority = read_canonical_todos_if_promoted(
+                        runtime_root=source.runtime_root, goal_id=goal_id
+                    )
+                    current_revision = (
+                        current_authority.get("provider_revision")
+                        if isinstance(current_authority, dict)
+                        else None
+                    )
+                    should_write_scope = (
+                        isinstance(commit_revision, str)
+                        and bool(commit_revision)
+                        and current_revision == commit_revision
+                    )
+                if should_write_scope:
+                    write_steward_monitor_scope(source.runtime_root, goal_id, target_key, parameters["signal_scope"])
         return result
 
     def _apply_monitor_update(

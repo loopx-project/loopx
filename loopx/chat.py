@@ -1124,7 +1124,7 @@ def _todo_preview_fingerprint(payload: dict[str, Any], *, source_identity: str |
     )
 
 
-def todo_create_was_duplicate(payload: dict[str, Any]) -> bool:
+def todo_create_was_duplicate(payload: Mapping[str, Any]) -> bool:
     """Classify the original create, even when this call only read its receipt."""
     if payload.get("decision_read_from_provider") is True:
         return payload.get("status") == "no_change"

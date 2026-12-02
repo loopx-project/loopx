@@ -9,7 +9,8 @@ from threading import Event
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-from loopx.chat import todo_creation
+from loopx.capabilities.native_chat import steward_monitor
+from loopx.chat import todo_action_create
 from loopx.chat_action_store import ActionConflictError, ChatActionStore
 from loopx.chat_actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
@@ -125,14 +126,14 @@ def test_duplicate_confirmation_keeps_the_running_owner(confirmation, monkeypatc
     service, _, runtime, _ = confirmation
     proposal_id = _preview(service, "todo.create", "concurrent")
     entered, resume = Event(), Event()
-    original_plan = todo_creation.plan_reviewed_todo_create
+    original_plan = todo_action_create.plan_reviewed_todo_create
 
     def plan(**arguments):
         entered.set()
         assert resume.wait(15), "the duplicate confirmer did not return"
         return original_plan(**arguments)
 
-    monkeypatch.setattr(todo_creation, "plan_reviewed_todo_create", plan)
+    monkeypatch.setattr(todo_action_create, "plan_reviewed_todo_create", plan)
     lost = _interrupt_after_create(service, monkeypatch, "todo.create")
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(service.apply, proposal_id)
@@ -311,3 +312,181 @@ def test_witness_only_create_retains_existing_receipt_identity(confirmation):
     assert (applied["status"], replayed["status"]) == ("applied", "replayed")
     assert replayed["todo_id"] == applied["todo_id"]
     assert _snapshot(runtime) == saved
+
+
+def _preview_scoped_monitor(service, key, *, include_inbox=True, cadence="2h"):
+    return service.preview({
+        "action_kind": "monitor.create",
+        "summary": "Review service availability",
+        "normalized_parameters": {
+            "goal_id": "goal-a",
+            "agent_id": "agent-a",
+            "target": "Review service availability",
+            "target_key": "service-health",
+            "cadence": cadence,
+            "timezone": "UTC",
+            "stop_condition": "watch_only",
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": True,
+                "include_inbox": include_inbox,
+            },
+        },
+        "context": {"kind": "goal", "goal_id": "goal-a"},
+        "idempotency_key": key,
+    })["proposal_id"]
+
+
+def _preview_monitor_edit(service, todo_id, key, *, cadence="3h", include_inbox=False):
+    return service.preview({
+        "action_kind": "monitor.update",
+        "summary": "Update monitor schedule and scope",
+        "normalized_parameters": {
+            "goal_id": "goal-a",
+            "todo_id": todo_id,
+            "agent_id": "agent-a",
+            "operation": "edit",
+            "target": "Review service availability",
+            "target_key": "service-health",
+            "cadence": cadence,
+            "stop_condition": "watch_only",
+            "signal_scope": {
+                "schema_version": "steward_signal_monitor_scope_v0",
+                "include_portfolio": True,
+                "include_inbox": include_inbox,
+            },
+        },
+        "context": {"kind": "goal", "goal_id": "goal-a"},
+        "idempotency_key": key,
+    })["proposal_id"]
+
+
+@pytest.mark.parametrize(
+    "interrupt_at",
+    ["after_scope_checkpoint", "before_scope_checkpoint", "before_scope_write"],
+)
+def test_monitor_replay_preserves_later_confirmed_signal_scope_edit(
+    confirmation, monkeypatch, interrupt_at
+):
+    service, registry, runtime, _ = confirmation
+    create_id = _preview_scoped_monitor(service, f"create-{interrupt_at}", include_inbox=True, cadence="2h")
+    with monkeypatch.context() as faults:
+        if interrupt_at == "after_scope_checkpoint":
+            original_apply = service.store.apply
+
+            def fail_apply(proposal_id, *, current_state_fingerprint, receipt, **kwargs):
+                if receipt.get("outcome") == "monitor_created":
+                    raise OSError("interrupted after monitor scope checkpoint")
+                return original_apply(
+                    proposal_id, current_state_fingerprint=current_state_fingerprint, receipt=receipt, **kwargs
+                )
+
+            faults.setattr(service.store, "apply", fail_apply)
+        elif interrupt_at == "before_scope_checkpoint":
+            original_save = service.store.save_checkpoint
+
+            def fail_scope_checkpoint(proposal_id, *, step, receipt, **kwargs):
+                if step == "monitor_scope_written":
+                    raise OSError("interrupted before monitor scope checkpoint")
+                return original_save(proposal_id, step=step, receipt=receipt, **kwargs)
+
+            faults.setattr(service.store, "save_checkpoint", fail_scope_checkpoint)
+        else:
+            def fail_scope_write(*args, **kwargs):
+                raise OSError("interrupted before monitor scope write")
+
+            faults.setattr(steward_monitor, "write_steward_monitor_scope", fail_scope_write)
+
+        with pytest.raises(OSError, match="interrupted"):
+            service.apply(create_id)
+
+    after_create = _snapshot(runtime)
+    assert len(after_create["todos"]) == 1
+    todo_id = after_create["todos"][0]["todo_id"]
+    if interrupt_at == "before_scope_write":
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") is None
+    else:
+        assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")["include_inbox"] is True
+
+    edit_id = _preview_monitor_edit(service, todo_id, f"edit-{interrupt_at}", cadence="3h", include_inbox=False)
+    edited = service.apply(edit_id)["proposal"]
+    assert edited["status"] == "applied"
+    after_edit = _snapshot(runtime)
+    assert len(after_edit["todos"]) == 1
+    assert after_edit["todos"][0]["todo_id"] == todo_id
+    assert after_edit["todos"][0]["cadence"] == "3h"
+    expected_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+    assert expected_scope is not None and expected_scope["include_inbox"] is False
+
+    reopened = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"), registry_path=registry)
+    first_replay = reopened.apply(create_id)["proposal"]
+    second_replay = reopened.apply(create_id)["proposal"]
+    for replayed in (first_replay, second_replay):
+        assert replayed["status"] == "applied"
+        assert replayed["receipt"]["outcome"] == "monitor_created"
+        assert replayed["receipt"]["resource_ids"]["todo_id"] == todo_id
+        assert replayed["receipt"]["signal_scope_status"] == "preserved_current"
+        assert replayed["receipt"]["current_signal_scope"] == expected_scope
+    assert second_replay["receipt"] == first_replay["receipt"]
+    assert _snapshot(runtime) == after_edit
+    assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == expected_scope
+
+
+def test_monitor_replay_backfills_missing_initial_scope_when_unchanged(confirmation, monkeypatch):
+    service, registry, runtime, _ = confirmation
+    create_id = _preview_scoped_monitor(service, "create-missing-scope", include_inbox=True, cadence="2h")
+    with monkeypatch.context() as faults:
+        def fail_scope_write(*args, **kwargs):
+            raise OSError("interrupted before initial scope write")
+
+        faults.setattr(steward_monitor, "write_steward_monitor_scope", fail_scope_write)
+        with pytest.raises(OSError, match="before initial scope write"):
+            service.apply(create_id)
+
+    after_create = _snapshot(runtime)
+    assert len(after_create["todos"]) == 1
+    todo_id = after_create["todos"][0]["todo_id"]
+    assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") is None
+
+    reopened = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"), registry_path=registry)
+    first_replay = reopened.apply(create_id)["proposal"]
+    second_replay = reopened.apply(create_id)["proposal"]
+    assert first_replay["status"] == "applied"
+    assert first_replay["receipt"]["resource_ids"]["todo_id"] == todo_id
+    assert first_replay["receipt"]["signal_scope_status"] == "applied"
+    assert first_replay["receipt"]["current_signal_scope"]["include_inbox"] is True
+    assert second_replay["receipt"] == first_replay["receipt"]
+    assert _snapshot(runtime) == after_create
+    persisted_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+    assert persisted_scope is not None and persisted_scope["include_inbox"] is True
+
+
+def test_monitor_replay_preserves_scope_only_edit_at_same_revision(confirmation, monkeypatch):
+    service, registry, runtime, _ = confirmation
+    create_id = _preview_scoped_monitor(service, "create-scope-only", include_inbox=True, cadence="2h")
+    original_save = service.store.save_checkpoint
+    with monkeypatch.context() as faults:
+        def fail_scope_checkpoint(proposal_id, *, step, receipt, **kwargs):
+            if step == "monitor_scope_written":
+                raise OSError("interrupted before scope checkpoint")
+            return original_save(proposal_id, step=step, receipt=receipt, **kwargs)
+
+        faults.setattr(service.store, "save_checkpoint", fail_scope_checkpoint)
+        with pytest.raises(OSError, match="before scope checkpoint"):
+            service.apply(create_id)
+
+    after_create = _snapshot(runtime)
+    todo_id = after_create["todos"][0]["todo_id"]
+    edit_id = _preview_monitor_edit(service, todo_id, "edit-scope-only", cadence="2h", include_inbox=False)
+    assert service.apply(edit_id)["proposal"]["status"] == "applied"
+    expected_scope = steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health")
+    assert expected_scope is not None and expected_scope["include_inbox"] is False
+
+    reopened = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"), registry_path=registry)
+    first_replay = reopened.apply(create_id)["proposal"]
+    second_replay = reopened.apply(create_id)["proposal"]
+    assert first_replay["status"] == "applied"
+    assert first_replay["receipt"]["signal_scope_status"] == "preserved_current"
+    assert first_replay["receipt"]["current_signal_scope"] == expected_scope
+    assert second_replay["receipt"] == first_replay["receipt"]
+    assert steward_monitor.read_steward_monitor_scope(runtime, "goal-a", "service-health") == expected_scope
