@@ -79,5 +79,7 @@ LOOPX_BYOC_TEST_IMAGE=python:3.12-slim ./scripts/qualify-byoc-verifier-fold.sh
 The qualification requires a cached image and fails if the image is missing.
 Docker uses `--pull never`. The test installs and runs the committed example in
 two isolated containers, checks both store-binding verdicts, and renders the
-resulting next request with the Codex CLI and generic CLI serializers. The
-snapshot provider and VerifiedClose reader are reference implementations.
+resulting next request with the Codex CLI and generic CLI serializers. For
+each generic CLI verdict, a local process reads stdin and returns its byte
+count and SHA-256 digest for comparison with the checked request. The snapshot
+provider and VerifiedClose reader are reference implementations.

@@ -17,11 +17,13 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 
 import pytest
 
 from loopx.control_plane.turn_driver.epoch_prefetch import resolve_host_input_renderer
+from loopx.control_plane.turn_driver.host_process_transport import run_generic_cli_host
 from loopx.control_plane.turn_driver.todo_unit_settlement import (
     _apply_fold_to_next_request,
     _covered_exploratory_digests,
@@ -70,7 +72,7 @@ def assert_marker_absent(marker: bytes, *public_outputs: bytes) -> None:
         raise AssertionError("private fixture marker reached a public output")
 
 
-def test_same_snapshot_verifier_branches_in_offline_namespace(public_source: Path) -> None:
+def test_same_snapshot_verifier_branches_in_offline_namespace(public_source: Path, tmp_path: Path) -> None:
     image = os.environ["LOOPX_BYOC_TEST_IMAGE"]
 
     marker = "order-" + secrets.token_hex(16)
@@ -158,6 +160,19 @@ def test_same_snapshot_verifier_branches_in_offline_namespace(public_source: Pat
             assert "Retain the acceptance criteria." in rendered
             assert ("allocation trace " in rendered) is not accepted
             assert_marker_absent(marker.encode(), rendered.encode())
+            if host == "generic-cli":
+                # Observe the bytes that reach a child process through the production stdin transport.
+                receiver = (
+                    "import hashlib, json, sys\n"
+                    "data = sys.stdin.buffer.read()\n"
+                    "print(json.dumps({'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}))"
+                )
+                wire = run_generic_cli_host(
+                    delivered, argv=[sys.executable, "-I", "-c", receiver], project=tmp_path, timeout_seconds=10,
+                )
+                assert wire["ok"], wire.get("reason")
+                expected = rendered.encode("utf-8")
+                assert wire["value"] == {"sha256": hashlib.sha256(expected).hexdigest(), "bytes": len(expected)}
         assert parent.rootfs["request"] == packet
         provider.destroy_sandbox(branch.sandbox_id)
         provider.release_snapshot(snapshot.snapshot_id, holder_id=branch.snapshot_holder_id)
