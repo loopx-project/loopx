@@ -187,13 +187,15 @@ def addresses(root: Path, request_id: str | None):
         yield receiver, rid
 
 
-def receiver_entry(path: Path) -> dict | None:
-    rows = _read(path.parents[2], _QUERIES["receiver"], (path.parent.name, path.stem))
-    if not rows:
-        return None
-    body, delivered_at = rows[0]
+def _decode_receiver_row(row) -> dict:
+    body, delivered_at = row
     entry = _decode(body)
     return entry if delivered_at is None else {**entry, "delivered_at": delivered_at}
+
+
+def receiver_entry(path: Path) -> dict | None:
+    rows = _read(path.parents[2], _QUERIES["receiver"], (path.parent.name, path.stem))
+    return _decode_receiver_row(rows[0]) if rows else None
 
 
 def receiver_decision(path: Path) -> dict | None:
@@ -230,6 +232,9 @@ def publish(path: Path, value: dict, receiver_scope: str, entry: dict) -> None:
                 (value["request_id"], path.parent.name, path.stem, receiver_scope, stamp, override, _body(value)))
         except sqlite3.IntegrityError as exc:
             raise ValueError("peer request operation identity conflict") from exc
+        stored = db.execute(_QUERIES["receiver"], (receiver_scope, value["request_id"])).fetchone()
+        if stored is None or _decode_receiver_row(stored) != entry:
+            raise ValueError("peer request readback failed")
 
 
 def result_keys(folder: Path) -> list[str]:

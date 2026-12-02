@@ -26,6 +26,7 @@ from .inbox import (
     _hash,
     _now,
     _read,
+    _read_file,
     _project_peer_entry,
     _request_lock,
     _root,
@@ -352,16 +353,12 @@ def _publish_peer_request(
         if prior_operation is None:
             # Both addressed views become visible in this one SQLite commit.
             peer_mailbox.publish(operation_path, plan["operation"], path.parent.name, expected_entry)
-        try:
-            if not path.exists():
-                _write_file(path, expected_entry)
-            elif plan["replayed"] and not operation_path.exists():
-                _project_peer_entry(path, expected_entry)
-            if _read(path) != expected_entry:
-                raise ValueError("peer request readback failed")
-        except peer_mailbox.PeerMailboxBusyError as exc:
-            # The operation is durable. Leave reconciliation to the original caller.
-            raise OSError(str(exc)) from exc
+        if not path.exists():
+            _write_file(path, expected_entry)
+        elif plan["replayed"] and not operation_path.exists():
+            _project_peer_entry(path, expected_entry)
+        if prior_operation is not None and prior_entry is None and _read_file(path) != expected_entry:
+            raise ValueError("peer request readback failed")
     return {
         "ok": True,
         "request_id": request_id,

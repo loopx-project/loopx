@@ -1378,7 +1378,7 @@ def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, 
         assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2 if published else 1,)
 
 
-def test_peer_busy_readback_does_not_repeat_durable_publication(scenario, monkeypatch):
+def test_peer_publish_confirms_commit_without_reopening_busy_database(scenario, monkeypatch):
     import sqlite3
     from contextlib import closing
 
@@ -1399,11 +1399,29 @@ def test_peer_busy_readback_does_not_repeat_durable_publication(scenario, monkey
             busy.setattr(peers, "_write_file", lock_after_projection)
             busy.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
             busy.setattr(peers, "sleep", lambda delay: pytest.fail("repeated a committed publication"))
-            with pytest.raises(OSError, match="SQLITE_BUSY"):
-                request(*send)
+            sent = request(*send)
+            assert sent["ok"] and not sent["replayed"]
         blocker.rollback()
-        assert request(*send)["replayed"]
+        assert request(*send) == {**sent, "replayed": True}
         assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2,)
+
+
+def test_peer_publish_rolls_back_inconsistent_readback(scenario):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+
+    root, registry, brief, *_ = scenario
+    request(root, registry, "delivery", "builder", "reviewer", "seed-mailbox", brief)
+    with closing(sqlite3.connect(_root(root) / DATABASE)) as db, db:
+        db.execute("""
+            CREATE TRIGGER wrong_entry AFTER INSERT ON requests
+            BEGIN UPDATE requests SET receiver_override = '{}' WHERE request_id = NEW.request_id; END
+        """)
+        with pytest.raises(ValueError, match="peer request readback failed"):
+            request(root, registry, "delivery", "builder", "reviewer", "invalid-entry", brief)
+        assert db.execute("SELECT count(*) FROM requests").fetchone() == (1,)
 
 
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
