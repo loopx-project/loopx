@@ -124,6 +124,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/collaboration/request_control.ts",
   "control_plane/collaboration/result_publication.ts",
   "control_plane/collaboration/return_delivery.ts",
+  "control_plane/collaboration/return_recovery.ts",
   "control_plane/collaboration/semantic_request.ts",
   "control_plane/collaboration/steward_managed_mode.ts",
   "control_plane/collaboration/turn_context.ts",
