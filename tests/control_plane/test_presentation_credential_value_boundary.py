@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -24,10 +26,17 @@ NON_BASIC_CREDENTIAL_VALUES = (
     '{"pass' + 'word": "hunter2"}',
     '{"tok' + 'en": "abc123"}',
     '{"sec' + 'ret": "abcd1234"}',
+    "Author" + "ization: Bear" + "er sample",
+    '{"Author' + 'ization": "Bear' + 'er sample"}',
+    "author" + "ization = Digest abc",
 )
 
-BASIC_AUTH_CREDENTIAL_VALUE = (
-    "Author" + "ization: Bas" + "ic dXNlcjpwYXNzd29yZA=="
+BASIC_AUTH_CREDENTIAL_VALUES = (
+    "Author" + "ization: Bas" + "ic dXNlcjpwYXNzd29yZA==",
+    "Author" + "ization: Bas" + "ic dTpw",
+    "Author" + "ization: Bas" + "ic dXNlcjpwYXNz",
+    '{"Author' + 'ization": "Bas' + 'ic dTpw"}',
+    "author" + "ization = bAs" + "Ic dTpw",
 )
 
 
@@ -39,28 +48,48 @@ def test_presentation_boundary_rejects_raw_credential_values(value: str) -> None
     }
 
 
-def test_presentation_boundary_rejects_basic_auth_credential_value() -> None:
-    assert public_safety.scan_public_boundary_text(BASIC_AUTH_CREDENTIAL_VALUE) == {
+@pytest.mark.parametrize("value", BASIC_AUTH_CREDENTIAL_VALUES)
+def test_presentation_boundary_rejects_basic_auth_credential_value(value: str) -> None:
+    assert public_safety.scan_public_boundary_text(value) == {
         "ok": False,
         "warnings": ["basic-auth credential value"],
     }
 
 
 def test_manager_detail_text_omits_raw_credential_values() -> None:
-    for value in (*NON_BASIC_CREDENTIAL_VALUES, BASIC_AUTH_CREDENTIAL_VALUE):
+    for value in (*NON_BASIC_CREDENTIAL_VALUES, *BASIC_AUTH_CREDENTIAL_VALUES):
         assert manager_details._text(value) == "[sensitive text omitted]"
 
 
 def test_static_site_scan_rejects_raw_credential_values(tmp_path: Path) -> None:
     asset = tmp_path / "index.html"
-    bearer_html = f"<p>{NON_BASIC_CREDENTIAL_VALUES[0]}</p>".encode()
-    basic_html = f"<p>{BASIC_AUTH_CREDENTIAL_VALUE}</p>".encode()
-    with pytest.raises(static_site.StaticSiteContractError, match="credential value"):
-        static_site._scan_public_text(asset, "index.html", bearer_html)
-    with pytest.raises(
-        static_site.StaticSiteContractError, match="basic-auth credential value"
-    ):
-        static_site._scan_public_text(asset, "index.html", basic_html)
+    for value in NON_BASIC_CREDENTIAL_VALUES:
+        with pytest.raises(static_site.StaticSiteContractError, match="credential value"):
+            static_site._scan_public_text(asset, "index.html", f"<p>{value}</p>".encode())
+    for value in BASIC_AUTH_CREDENTIAL_VALUES:
+        with pytest.raises(
+            static_site.StaticSiteContractError, match="basic-auth credential value"
+        ):
+            static_site._scan_public_text(asset, "index.html", f"<p>{value}</p>".encode())
+
+
+def test_long_whitespace_connector_scan_remains_bounded() -> None:
+    # Static-site text has no size exemption. A modest padded paragraph must
+    # finish without quadratic connector backtracking; use a child deadline
+    # so a regression cannot hang the whole test suite.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; "
+            "from loopx.presentation import static_site; "
+            "text = ('<p>pass' + 'word' + ' ' * 50000 + '</p>').encode(); "
+            "static_site._scan_public_text(Path('index.html'), 'index.html', text)",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
 
 
 @pytest.mark.parametrize(
@@ -70,6 +99,8 @@ def test_static_site_scan_rejects_raw_credential_values(tmp_path: Path) -> None:
         "tok" + "en budget left for this stage: 1200",
         "basic control-plane contract check passed",
         "owner authorization was recorded in the audit ledger",
+        "the authorization policy: ask the owner before changing access",
+        "Basic authentication requires owner-provided credentials",
         "https://example.com/docs/public-guide",
         "read pass" + "word policy from documentation",
     ),

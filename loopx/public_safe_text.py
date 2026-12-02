@@ -108,8 +108,10 @@ CREDENTIAL_LABEL_PATTERN_SOURCE = (
 # `=` are deliberately absent: the assignment arm already carries anything after
 # them, so leaving them here would give one spelling two owners and make the named
 # reason depend on list order.
+# Let the final whitespace run own padding only once; overlapping runs make a
+# credential-free, padded paragraph take quadratic time at presentation sinks.
 CREDENTIAL_VALUE_CONNECTOR_PATTERN_SOURCE = (
-    r"(?:\s*[,;-]\s*|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s+)\s*"
+    r"(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*"
 )
 # A run that carries a digit or a base64-only character. The signal has no
 # length floor: a one-character value still carries a credential value, and the
@@ -418,7 +420,13 @@ PRESENTATION_PUBLIC_BOUNDARY_PATTERNS: tuple[
     # Basic auth and existing credential-assignment/provider-token rules.
     (
         "basic-auth credential value",
-        _BASIC_CREDENTIAL_VALUE,
+        # A named header is already an explicit assignment: short Basic values
+        # must not inherit the mixed-case/length heuristic for unlabeled prose.
+        re.compile(
+            r"(?:" + _BASIC_CREDENTIAL_VALUE.pattern
+            + r"|(?i:" + _AUTHORIZATION_CREDENTIAL_SHAPE.pattern
+            + r"\s*[\"']?basic\b))"
+        ),
     ),
     (
         "credential value",
@@ -433,6 +441,11 @@ PRESENTATION_PUBLIC_BOUNDARY_PATTERNS: tuple[
             + _URL_USERINFO_CREDENTIAL_PATTERN_SOURCE
             + "|"
             + _PRESENTATION_COMPOUND_CREDENTIAL_ASSIGNMENT_SOURCE
+            + "|"
+            + _AUTHORIZATION_CREDENTIAL_SHAPE.pattern
+            # Keep the Basic warning distinct; other explicit header values do
+            # not need the unlabeled Bearer shape heuristic either.
+            + r"(?!\s*[\"']?basic\b)"
             + r")"
         ),
     ),
