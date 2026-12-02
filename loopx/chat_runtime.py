@@ -51,6 +51,10 @@ from .chat.codex_goal import (
 from .chat.dsh import DshChatAdapter as DshChatAdapter
 from .chat.endpoint_catalog import builtin_chat_endpoints
 from .chat.endpoints import AgentEndpointRegistry
+from .chat.ingress_common import (
+    QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+)
 from .control_plane.chat_turn_acceptance import managed_turn_recovery_allowed
 from .file_lock import (
     LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED, LockAcquireTimeoutError,
@@ -713,6 +717,21 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 or observed.get("agent_id") != "loopx-chat"
                 or observed.get("operation") != "execute_chat_turn"
                 or observed.get("policy") != "single_flight"):
+            turn = self.store.load_turn(session_id, turn_id)
+            if (
+                turn is not None
+                and turn.get("status") == "failed"
+                and turn.get("error_code") == QUEUED_TURN_ATTACHMENTS_INVALID_CODE
+            ):
+                self.store.complete_recovered_terminalization(
+                    session_id,
+                    turn_id,
+                    session,
+                    turn,
+                    recovery_messages={
+                        QUEUED_TURN_ATTACHMENTS_INVALID_CODE: QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+                    },
+                )
             return
         # Take the execution fence without consuming its death evidence, so
         # dependency failures remain retryable. Recheck under the fence: a

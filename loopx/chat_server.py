@@ -867,12 +867,19 @@ class ChatRequestHandler(
         cursor = str(last_event_id or "0")
         heartbeat_at = time.monotonic()
         turn = initial_turn
+        recovered_terminal = initial_turn.get("status") in TERMINAL_EVENT_BY_TURN_STATE
         try:
             while True:
                 terminal_kind = TERMINAL_EVENT_BY_TURN_STATE.get(turn.get("status"))
                 events = self.server.chat_store.events_after(
                     session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
                 )
+                if terminal_kind and not events and not recovered_terminal:
+                    recovered_terminal = True
+                    self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
+                    events = self.server.chat_store.events_after(
+                        session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
+                    )
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -16,6 +16,7 @@ from .ingress_common import (
     IngressStoreHostProtocol,
     LockFileFn,
     NONTERMINAL_TURN_STATES,
+    QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     QueuedTurnAttachmentRecoveryError,
     as_dict,
     as_mapping,
@@ -401,59 +402,76 @@ def write_queue_steering(
     return updated_turn
 
 
+def _has_turn_failed_event(
+    host: IngressStoreHostProtocol, session_id: str, turn_id: str, *, error_code: str, message: str
+) -> bool:
+    return any(
+        event.get("kind") == "turn.failed"
+        and as_mapping(event.get("payload")).get("error_code") == error_code
+        and as_mapping(event.get("payload")).get("message") == message
+        for event in host.events_after(session_id, turn_id, None)
+    )
+
+
+def _ensure_turn_failed_event(
+    host: IngressStoreHostProtocol, session_id: str, turn_id: str, *, error_code: str, message: str
+) -> None:
+    if not _has_turn_failed_event(host, session_id, turn_id, error_code=error_code, message=message):
+        payload: dict[str, object] = {"error_code": error_code, "message": message}
+        host.append_event(session_id, turn_id, kind="turn.failed", payload=payload)
+
+
 def complete_recovered_terminalization(
-    host: IngressStoreHostProtocol,
-    session_id: str,
-    turn_id: str,
-    session: Mapping[str, object] | None,
-    turn: Mapping[str, object] | None,
-    *,
-    recovery_messages: Mapping[str, str],
+    host: IngressStoreHostProtocol, session_id: str, turn_id: str,
+    session: Mapping[str, object] | None, turn: Mapping[str, object] | None, *,
+    recovery_messages: Mapping[str, str], lock_fn: LockFileFn | None = None,
 ) -> None:
     """Finish the lifecycle owner's already-persisted failure, never dispatch.
 
     State precedes the event, error message and claim release. If one of
     those writes failed, retain the exact recovery result and idempotently
-    finish only its missing writes under the caller's execution fence.
+    finish only its missing writes under the caller's execution fence (or
+    under the Turn write lock for pre-execution queued-attachment quarantine).
     """
     from ..chat_store import CHAT_SESSION_MODE_MANAGED, utc_now
 
-    if (
-        session is None
-        or turn is None
-        or session.get("session_mode") != CHAT_SESSION_MODE_MANAGED
-        or turn.get("status") != "failed"
-    ):
+    if session is None or turn is None or turn.get("status") != "failed":
         return
     code = str(turn.get("error_code") or "")
     message = recovery_messages.get(code)
-    if message is None or (code != "server_restarted" and turn.get("error") != message):
+    if message is None:
         return  # Match this owner's recorded recovery, not arbitrary failures.
-    if not any(
-        event.get("kind") == "turn.failed"
-        and as_mapping(event.get("payload")).get("error_code") == code
-        and as_mapping(event.get("payload")).get("message") == message
-        for event in host.events_after(session_id, turn_id, None)
-    ):
-        host.append_event(
-            session_id,
-            turn_id,
-            kind="turn.failed",
-            payload={"error_code": code, "message": message},
+    if code == QUEUED_TURN_ATTACHMENTS_INVALID_CODE:
+        if turn.get("error") != message or _has_turn_failed_event(
+            host, session_id, turn_id, error_code=code, message=message
+        ):
+            return
+        fence: AbstractContextManager[object] = (
+            lock_fn(host._turn_path(session_id, turn_id), agent_id="loopx-chat",
+                    operation="complete_recovered_queued_turn_failure")
+            if lock_fn is not None else nullcontext()
         )
+        with fence:
+            current = host.load_turn(session_id, turn_id)
+            if current is None or (current.get("status"), current.get("error_code"), current.get("error")) != (
+                "failed", code, message
+            ):
+                return
+            _ensure_turn_failed_event(host, session_id, turn_id, error_code=code, message=message)
+        return
+    if session.get("session_mode") != CHAT_SESSION_MODE_MANAGED:
+        return
+    if code != "server_restarted" and turn.get("error") != message:
+        return  # Match this owner's recorded recovery, not arbitrary failures.
+    _ensure_turn_failed_event(host, session_id, turn_id, error_code=code, message=message)
     if not any(
-        item.get("turn_id") == turn_id
-        and item.get("role") == "error"
-        and item.get("text") == message
+        item.get("turn_id") == turn_id and item.get("role") == "error" and item.get("text") == message
         for item in host.messages(session_id)
     ):
         host.append_message(session_id, role="error", text=message, turn_id=turn_id)
     if session.get("active_turn_id") == turn_id:
         host.release_active_turn(
-            session_id,
-            turn_id,
-            last_activity_at=str(turn.get("completed_at") or utc_now()),
-            last_error_code=code,
+            session_id, turn_id, last_activity_at=str(turn.get("completed_at") or utc_now()), last_error_code=code
         )
 
 
@@ -716,10 +734,5 @@ def fail_unrecoverable_queued_turn(
             "last_activity_at": completed,
         })
         _atomic_write_json(path, current, preserve_mode=True)
-        payload: dict[str, object] = {"error_code": error_code, "message": error}
-        if not any(
-            event.get("kind") == "turn.failed" and event.get("payload") == payload
-            for event in host.events_after(session_id, turn_id, None)
-        ):
-            host.append_event(session_id, turn_id, kind="turn.failed", payload=payload)
+        _ensure_turn_failed_event(host, session_id, turn_id, error_code=error_code, message=error)
         return current

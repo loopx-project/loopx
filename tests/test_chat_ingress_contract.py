@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -24,8 +26,12 @@ from loopx.chat.ingress_common import (
     AdmissionStoreProtocol,
     ConversationBindingsProtocol,
     IngressStoreHostProtocol,
+    QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
     QueuedTurnAttachmentRecoveryError,
 )
+from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat_store import ChatSessionStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -405,6 +411,7 @@ def _seed_dual_queued_turns_with_malformed_head(
     session_label: str,
     legacy_attachment: dict[str, object],
     remove_messages_file: bool = False,
+    session_mode: str = "managed_runtime",
 ) -> tuple[str, str, str]:
     store = ChatSessionStore(runtime, startup_maintenance=False)
     session = store.create_session(
@@ -412,6 +419,8 @@ def _seed_dual_queued_turns_with_malformed_head(
         agent_id="codex",
         adapter_kind="codex_app_server",
         upstream_thread_id=f"thread-{session_label}",
+        session_mode=session_mode,
+        host_surface="codex_app" if session_mode == "attached_host" else None,
     )
     sid = str(session["session_id"])
     first, _ = store.create_queued_turn(
@@ -608,3 +617,167 @@ def test_malformed_legacy_head_cancel_recovers_pending_mutation_without_messages
     assert cancelled["status"] == "interrupted"
     assert cancelled["attachments"] == legacy_att
     assert not (reopened._session_dir(sid) / "messages.jsonl").exists()
+
+
+def _read_sse_events(url: str) -> tuple[int, list[dict[str, object]]]:
+    request = Request(url)
+    with urlopen(request, timeout=5) as response:
+        status_code = int(response.status)
+        events: list[dict[str, object]] = []
+        for raw_line in response:
+            if raw_line.startswith(b"data: "):
+                parsed: object = json.loads(raw_line[6:].decode("utf-8"))
+                assert isinstance(parsed, dict)
+                events.append(parsed)
+                assert len(events) <= 3, "SSE stream repeated a saved event"
+        return status_code, events
+
+
+@pytest.mark.parametrize("first_sse_path", ["regular_first", "recover_terminal_first"])
+@pytest.mark.parametrize("session_mode", ["managed_runtime", "attached_host"])
+def test_quarantined_queued_head_recovers_missing_failed_event_across_restart_and_sse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_sse_path: str,
+    session_mode: str,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    legacy_att: dict[str, object] = {"name": "legacy-sse-crash.txt", "mime_type": "text/plain"}
+    sid, first_id, second_id = _seed_dual_queued_turns_with_malformed_head(
+        runtime_root,
+        session_label=f"sse-crash-{session_mode}-{first_sse_path}",
+        legacy_attachment=legacy_att,
+        session_mode=session_mode,
+    )
+    host_claim_id = "claim-attached-host" if session_mode == "attached_host" else None
+
+    crashed_store = ChatSessionStore(runtime_root, startup_maintenance=False)
+    original_append_event = crashed_store.append_event
+    injected_fault = {"raised": False}
+
+    def fail_on_turn_failed_append(
+        session_id: str,
+        turn_id: str,
+        *,
+        kind: str,
+        payload: dict[str, object],
+        buffered: bool = False,
+    ) -> dict[str, object]:
+        if session_id == sid and turn_id == first_id and kind == "turn.failed" and not injected_fault["raised"]:
+            injected_fault["raised"] = True
+            raise OSError("simulated I/O interruption after persisting failed status")
+        return original_append_event(
+            session_id,
+            turn_id,
+            kind=kind,
+            payload=payload,
+            buffered=buffered,
+        )
+
+    monkeypatch.setattr(crashed_store, "append_event", fail_on_turn_failed_append)
+    with pytest.raises(OSError, match="simulated I/O interruption"):
+        crashed_store.claim_next_queued_turn(sid, host_claim_id=host_claim_id)
+    assert injected_fault["raised"] is True
+
+    # Crash landed right after persisting failed status and before writing turn.failed.
+    crashed_head = crashed_store.load_turn(sid, first_id)
+    assert crashed_head is not None
+    assert crashed_head["status"] == "failed"
+    assert crashed_head["error_code"] == QUEUED_TURN_ATTACHMENTS_INVALID_CODE
+    assert crashed_head["error"] == QUEUED_TURN_ATTACHMENTS_INVALID_ERROR
+    assert crashed_head["attachments"] == legacy_att
+    assert crashed_head["completed_at"] is not None
+    assert crashed_store.events_after(sid, first_id, None) == []
+    assert [t["turn_id"] for t in crashed_store.queued_turns(sid)] == [second_id]
+
+    # Restart against the real File store, real runtime controller, and real HTTP/SSE server.
+    reopened_store = ChatSessionStore(runtime_root, compact_on_init=False)
+    reopened_runtime = ChatRuntimeController(store=reopened_store, codex_bin="unused")
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.chat_store = reopened_store
+    server.runtime_controller = reopened_runtime
+    server.verbose = False
+    server.runtime_root = runtime_root
+    server.registry_path = runtime_root / "registry.json"
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    base_url = f"http://127.0.0.1:{server.server_port}/api/chat/sessions/{sid}/turns/{first_id}/events"
+    expected_payload = {
+        "error_code": QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+        "message": QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
+    }
+    try:
+        claimed = reopened_store.claim_next_queued_turn(sid, host_claim_id=host_claim_id)
+        assert claimed is not None and str(claimed["turn_id"]) == second_id
+        restarted_session = reopened_store.load_session(sid)
+        assert restarted_session is not None and restarted_session.get("active_turn_id") == second_id
+        assert reopened_store.queued_turns(sid) == []
+
+        if first_sse_path == "regular_first":
+            status_regular, regular_events = _read_sse_events(base_url)
+            status_recover, recover_events = _read_sse_events(base_url + "?after=1&recover=terminal")
+        else:
+            status_recover, recover_events = _read_sse_events(base_url + "?after=1&recover=terminal")
+            status_regular, regular_events = _read_sse_events(base_url)
+
+        assert status_regular == 200
+        assert len(regular_events) == 1
+        assert regular_events[0]["kind"] == "turn.failed"
+        assert regular_events[0]["event_id"] == "1"
+        assert regular_events[0]["payload"] == expected_payload
+        assert "replay_after" not in regular_events[0]
+
+        assert status_recover == 200
+        assert len(recover_events) == 1
+        assert recover_events[0]["kind"] == "turn.failed"
+        assert recover_events[0]["event_id"] == "1"
+        assert recover_events[0]["replay_after"] == "1"
+        assert recover_events[0]["payload"] == expected_payload
+
+        # Repeated SSE reads and direct recovery calls must remain strictly idempotent.
+        _, repeat_regular = _read_sse_events(base_url)
+        _, repeat_recover = _read_sse_events(base_url + "?after=1&recover=terminal")
+        reopened_runtime.recover_exited_turn(sid, first_id)
+        assert repeat_regular == regular_events
+        assert repeat_recover == recover_events
+
+        persisted_events = reopened_store.events_after(sid, first_id, None)
+        assert len(persisted_events) == 1
+        assert persisted_events[0]["kind"] == "turn.failed"
+        assert persisted_events[0]["payload"] == expected_payload
+
+        # Transcript stays clean (no fabricated error row) and original attachments remain intact.
+        messages = reopened_store.messages(sid)
+        assert [m.get("turn_id") for m in messages if m.get("role") == "user"] == [second_id]
+        assert [m for m in messages if m.get("role") == "error"] == []
+        recovered_head = reopened_store.load_turn(sid, first_id)
+        assert recovered_head is not None and recovered_head["attachments"] == legacy_att
+
+        # Valid successor completes cleanly and leaves no pending queue items.
+        assert reopened_store.release_active_turn(sid, second_id)
+        reopened_store.update_turn(sid, second_id, status="completed")
+        assert reopened_store.claim_next_queued_turn(sid, host_claim_id=host_claim_id) is None
+
+        # Negative guard: arbitrary failed turns without an execution fence are not fabricated.
+        other_turn, _ = reopened_store.create_queued_turn(
+            sid,
+            client_turn_id="other-arbitrary-fail",
+            message="arbitrary failure",
+            origin="web",
+        )
+        other_id = str(other_turn["turn_id"])
+        reopened_store._event_path(sid, other_id).unlink()
+        reopened_store.update_turn(
+            sid,
+            other_id,
+            status="failed",
+            error_code="runtime_error",
+            error="arbitrary failure message",
+        )
+        reopened_runtime.recover_exited_turn(sid, other_id)
+        assert reopened_store.events_after(sid, other_id, None) == []
+    finally:
+        server.shutdown()
+        serving.join(timeout=5)
+        server.server_close()
+        reopened_runtime.close()

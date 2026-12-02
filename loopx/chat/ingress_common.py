@@ -15,6 +15,12 @@ NONTERMINAL_TURN_STATES: frozenset[str] = frozenset(
 )
 
 
+QUEUED_TURN_ATTACHMENTS_INVALID_CODE = "queued_turn_attachments_invalid"
+QUEUED_TURN_ATTACHMENTS_INVALID_ERROR = (
+    "queued Turn attachments must be null or a list of objects"
+)
+
+
 class QueuedTurnAttachmentRecoveryError(ValueError):
     """Raised when an unrecovered queued Turn carries non-list/non-object attachments."""
 
@@ -25,9 +31,7 @@ def validate_recoverable_attachments(value: object) -> list[dict[str, object]] |
         return None
     if isinstance(value, list) and all(isinstance(item, dict) for item in value):
         return cast(list[dict[str, object]], value)
-    raise QueuedTurnAttachmentRecoveryError(
-        "queued Turn attachments must be null or a list of objects"
-    )
+    raise QueuedTurnAttachmentRecoveryError(QUEUED_TURN_ATTACHMENTS_INVALID_ERROR)
 
 
 def as_mapping(value: object) -> Mapping[str, object]:

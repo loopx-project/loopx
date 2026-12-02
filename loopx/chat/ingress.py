@@ -262,6 +262,7 @@ class ChatIngressStore:
             session,
             turn,
             recovery_messages=recovery_messages,
+            lock_fn=exclusive_file_lock,
         )
 
     def create_queued_turn(

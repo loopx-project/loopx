@@ -32,7 +32,10 @@ from .chat.ingress import (
     SESSION_QUEUE_MAX_PENDING as SESSION_QUEUE_MAX_PENDING,
     SESSION_QUEUE_TTL_SECONDS as SESSION_QUEUE_TTL_SECONDS,
 )
-from .chat.ingress_common import QueuedTurnAttachmentRecoveryError
+from .chat.ingress_common import (
+    QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    QueuedTurnAttachmentRecoveryError,
+)
 from .control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
@@ -1242,7 +1245,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     self._fail_unrecoverable_queued_turn(
                         session_id,
                         turn_id,
-                        error_code="queued_turn_attachments_invalid",
+                        error_code=QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
                         error=str(exc),
                     )
                     continue
