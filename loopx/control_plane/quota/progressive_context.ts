@@ -1222,7 +1222,7 @@ export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
     ? {...question, hasCue, hasResult} : undefined;
 }
 
-export function scopedReplanYardstickReversal(decision: JsonObject) {
+export function scopedReplanYardstickComparison(decision: JsonObject) {
   const scope = boundReplanReview(decision);
   const explore = jsonObject(scope?.review.explore_basis);
   if (!scope || explore?.availability !== "available" || !Array.isArray(explore.work_yardsticks)) return undefined;
@@ -1230,10 +1230,12 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
   const index = explore.work_yardsticks.findIndex(value => {
     const cue = jsonObject(value);
     const rejected = jsonObject(cue?.rejected_candidate);
-    return cue?.todo_id === scope.todo && cue.proxy_order_reversed === true
+    const next = jsonObject(cue?.next_probe_candidate);
+    return cue?.todo_id === scope.todo
       && typeof cue.source_finding_id === "string"
-      && (typeof cue.comparison_candidate_ref === "string"
-        || !!question && typeof rejected?.candidate_ref === "string" && typeof rejected.evidence_ref === "string")
+      && (cue.proxy_order_reversed === true && typeof cue.comparison_candidate_ref === "string"
+        || !!question && typeof rejected?.candidate_ref === "string" && typeof rejected.evidence_ref === "string"
+          && (cue.proxy_order_reversed === true || typeof next?.candidate_ref === "string" && typeof next.label === "string"))
       && (!question || matchesQuestionYardstick(question.entry, cue));
   });
   if (index < 0) return undefined;
@@ -1243,6 +1245,7 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
     ["string", "boolean", "number"].includes(typeof cue[field]));
   if (question && typeof cue.method_id === "string") fields.push("method_id", "acceptance_ref");
   if (jsonObject(cue.rejected_candidate)) fields.push("rejected_candidate", "comparison_cue");
+  if (jsonObject(cue.next_probe_candidate)) fields.push("next_probe_candidate");
   if (Array.isArray(cue.comparison_finding_ids) && cue.comparison_finding_ids.length > 0
       && cue.comparison_finding_ids.length <= 4 && cue.comparison_finding_ids.every(id => typeof id === "string")) {
     fields.push("comparison_finding_ids");
@@ -1338,7 +1341,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const inlineReplan = replanRequired && !stagedReview && context.schema_version === "loopx_turn_envelope_v1";
   const inlineVision = inlineReplan
     && object(replan?.writeback_contract)?.preferred_input === "evidence_linked_vision_path";
-  let replanReversal: ReturnType<typeof scopedReplanYardstickReversal>;
+  let replanComparison: ReturnType<typeof scopedReplanYardstickComparison>;
   if (replanRequired && stagedReview) {
     include("replan_action_packet", "review");
     include("replan_action_packet", "guidance");
@@ -1365,7 +1368,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include("autonomous_replan_obligation", "replan_context", "context_id");
       if (Array.isArray(obligation.triggers)) obligation.triggers.forEach((_trigger, index) =>
         include("autonomous_replan_obligation", "triggers", index, "kind"));
-      replanReversal = scopedReplanYardstickReversal(context);
+      replanComparison = scopedReplanYardstickComparison(context);
     }
   }
   include("agent_lane_next_action", "next_step");
@@ -1447,8 +1450,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       }
     });
   }
-  if (replanReversal) {
-    for (const field of replanReversal.fields) include(...replanReversal.path, field);
+  if (replanComparison) {
+    for (const field of replanComparison.fields) include(...replanComparison.path, field);
   }
   if (metaGoal) {
     (metaGoal.entry.evidence as JsonObject[]).forEach((row, index) => {

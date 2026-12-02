@@ -123,6 +123,8 @@ def _reuse_review_yardstick_corrections(
                 cues[index] = {key: value for key, value in cue.items()
                                if key not in ("comparison_candidate_ref", "cue")}
                 cues[index].update(rejected_candidate=rejected, comparison_cue=correction["comparison_cue"])
+                if "next_probe_candidate" in correction:
+                    cues[index]["next_probe_candidate"] = correction["next_probe_candidate"]
 
 
 def _attach_stride_meta_goal_context(
@@ -293,6 +295,11 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
             todo = content.get("todo") if isinstance(content, dict) else None
             if isinstance(todo, dict):
                 todo.pop("content_revision", None)
+            graph = content.get("graph") if isinstance(content, dict) and source.get("kind") == "explore_turn_context" else None
+            cues = graph.get("work_yardsticks") if isinstance(graph, dict) else None
+            for cue in cues if isinstance(cues, list) else []:
+                if isinstance(cue, dict):
+                    cue.pop("labeled_comparison_points", None)
     if not projected["work_context"]["complete"]:
         channel["delivery_allowed"] = False
     # Bodies have one carrier. Historical pointers are not another instruction

@@ -567,6 +567,34 @@ function metaGoalView(recorded: MetaGoalDecision): JsonObject {
     ...(recorded.evidenceUnavailable ? {evidence_unavailable: true} : {})};
 }
 
+function nextYardstickProbe(
+  cue: JsonObject, verifications: ReadonlyMap<string, MetaGoalWorkVerification>, basis: MetaGoalMeasurementBasis,
+): JsonObject | undefined {
+  if (!Array.isArray(cue.labeled_comparison_points)) return undefined;
+  for (const {result} of currentCandidateVerifications(verifications.values())) {
+    if (passesMetaGoalVerification(result, basis)) return undefined;
+  }
+  const completed = new Set([...verifications.values()].filter(({result}) => hasMetaGoalVerificationValue(result))
+    .map(({result}) => result.candidate_ref));
+  const direction = basis.authoritative.higher_is_better ? -1 : 1;
+  const awaiting = cue.labeled_comparison_points.map(objectOrNull).filter((point): point is JsonObject & {value: number} =>
+    typeof point?.candidate_ref === "string" && typeof point.label === "string" &&
+    typeof point.finding_id === "string" && typeof point.evidence_ref === "string" &&
+    typeof point.value === "number" && Number.isFinite(point.value) && !completed.has(point.candidate_ref))
+    .sort((left, right) => direction * (left.value - right.value));
+  const [best, runnerUp] = awaiting;
+  return best && best.value !== runnerUp?.value ? best : undefined;
+}
+
+function publicYardstickCues(cues: unknown[]): unknown[] {
+  return cues.map(raw => {
+    const cue = objectOrNull(raw);
+    if (!cue || !Object.hasOwn(cue, "labeled_comparison_points")) return raw;
+    const {labeled_comparison_points: _points, ...published} = cue;
+    return published;
+  });
+}
+
 /** Keep the sample evidence reachable when the same candidate's newer, settled check is outside the original limit. */
 function qualifyYardstickComparisons(
   cues: unknown, question: JsonObject, verifications: ReadonlyMap<string, MetaGoalWorkVerification>,
@@ -585,9 +613,13 @@ function qualifyYardstickComparisons(
     if (!observed || passesMetaGoalVerification(observed.result, basis)) return raw;
     const {item, result} = observed;
     const {comparison_candidate_ref: _candidate, comparison_cue: _comparison, cue: _action, ...source} = cue;
+    const next = nextYardstickProbe(cue, verifications, basis);
     changed = true;
     return {...source, rejected_candidate: {candidate_ref: result.candidate_ref, evidence_ref: item.ref},
-      comparison_cue: "The sampled candidate is outside the original threshold in its latest completed verification."};
+      comparison_cue: next
+        ? `Try ${JSON.stringify(next.label)} for the next bounded full check. It leads the labeled samples still awaiting a full check. The original threshold decides acceptance.`
+        : "The sampled candidate is outside the original threshold in its latest completed verification.",
+      ...(next ? {next_probe_candidate: next} : {})};
   });
   return changed ? qualified : undefined;
 }
@@ -1266,10 +1298,12 @@ export function projectReplanContext(
   if (evidenceReadTemplate) for (const row of shown) delete row.read_action;
   const core = projectCoreGoal(request.goal_facts);
   const exploreBasis = projectStrideExploreBasis(request.explore_context, goal, agent);
+  const workYardsticks = exploreBasis?.work_yardsticks;
+  if (exploreBasis && Array.isArray(workYardsticks)) exploreBasis.work_yardsticks = publicYardstickCues(workYardsticks);
   const followthrough = agent
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
   const metaGoalProjection = agent && request.todo_items != null
-    ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements, exploreBasis?.work_yardsticks) : undefined;
+    ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements, workYardsticks) : undefined;
   const todoMetaGoals = metaGoalProjection?.entries ?? [];
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
@@ -1296,7 +1330,7 @@ export function projectReplanContext(
   if (followthrough) context.decision_followthrough = followthrough;
   if (todoMetaGoals.length) context.todo_meta_goals = todoMetaGoals;
   if (exploreBasis) context.explore_basis = metaGoalProjection?.workYardsticks
-    ? {...exploreBasis, work_yardsticks: metaGoalProjection.workYardsticks} : exploreBasis;
+    ? {...exploreBasis, work_yardsticks: publicYardstickCues(metaGoalProjection.workYardsticks)} : exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission
   // context. They must not change the original context or bounded basis IDs.
   if (exploreBasis?.availability === "available" && request.explore_context != null) {
