@@ -873,6 +873,10 @@ that evidence. A suggested next check remains within the existing scope and
 budget. The original full check determines acceptance.
 The staged review includes this candidate with `work_yardstick_reversal`
 when the two orders disagree, and uses `work_yardstick_next_probe` otherwise.
+In ordinary work, a bounded initial Context Reader response can end with
+`next_probe_instruction` from the selected cue and the same capture.
+The candidate and its evidence remain in the selected context. Pagination
+continues over those exact bytes. Required reads still precede work.
 This read works with Yardstick off. Within the six-row preview, the review
 keeps the newest applicable verification since the question opened and, when
 available, the most recent candidate verification that still meets the
@@ -910,6 +914,9 @@ Yardstick 提示用 `rejected_candidate` 给出这个候选和原证据引用。
 该证据。建议的下一次核验受原作用域和预算约束，仍按原完整核验决定验收。
 阶段化复盘在排序分歧时将候选与 `work_yardstick_reversal` 一并交付，其他情况用
 `work_yardstick_next_probe`。
+普通工作轮的 Context Reader 在首读容量允许时，将同一捕获中选定提示的
+`next_probe_instruction` 放在响应末尾。候选及其证据仍在所选上下文中，分页沿用这些确切字节。
+先完成必需读取再开始工作。
 关闭 Yardstick 时同样交付核验结果。六条预览中保留本次提问以来最近
 一次适用核验，以及仍然达标的候选中最近的一次核验。其余位置展示上次决定后的已结算工作。
 收口须引用某个候选在原验收条件下最近一次已结算的达标核验。该候选在同一验收条件下

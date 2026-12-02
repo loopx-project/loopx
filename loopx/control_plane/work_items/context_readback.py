@@ -144,7 +144,7 @@ def _attach_stride_meta_goal_context(
     if not isinstance(todo_id, str):
         return
     work_graph = None
-    for source in context.get("sources") or []:
+    for source_index, source in enumerate(context.get("sources") or []):
         if (not isinstance(source, dict) or source.get("kind") != "explore_turn_context"
                 or source.get("capability_id") != "explore"):
             continue
@@ -170,6 +170,21 @@ def _attach_stride_meta_goal_context(
         return
     if record is not None and not record["meta_goal"].get("resolution"):
         context["stride_meta_goal"] = record
+        cues = work_graph.get("work_yardsticks") if work_graph is not None else None
+        for cue_index, cue in enumerate(cues if isinstance(cues, list) else []):
+            if (isinstance(cue, dict) and cue.get("todo_id") == todo_id
+                    and isinstance(cue.get("next_probe_candidate"), dict)
+                    and isinstance(cue.get("comparison_cue"), str)):
+                # Keep the exact probe with the selected capture. The initial
+                # reader presents its instruction beside the next choice.
+                context["next_probe_instruction"] = {
+                    "source_pointer": (
+                        f"/interaction_contract/agent_channel/work_context/sources/{source_index}"
+                        f"/content/graph/work_yardsticks/{cue_index}"
+                    ),
+                    "text": cue.pop("comparison_cue"),
+                }
+                break
 
 
 def attach_work_context(payload: dict[str, Any], *, registry_path: Path,

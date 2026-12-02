@@ -9,7 +9,7 @@ from hashlib import sha256
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime
-from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+from loopx.control_plane.turn_driver.decision_capture import write_decision_capture, write_initial_context_read_reference
 from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
 
@@ -52,14 +52,14 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         digest = write_decision_capture(capture, packet)
         page = cli("quota", "context-read", "--capture-file", str(capture), "--capture-sha256", digest,
                    "--initial-read", "--page-bytes", "6200", "--max-page-output-bytes", "12000")
-        return capture, page["content"]
+        return capture, page
 
     def review(turn):
         packet = fixture._bind_selected_replan_guard(registry, state, project, turn, goal_id=g, agent_id=a, todo_id=todo)
         capture, page = opening(turn, packet)
         view = cli("quota", "replan-view", "--decision-file", str(capture), "--source-hash",
                    packet["contract_binding"]["content_hash"], "--replan-stage", "review")
-        return packet, view, page
+        return packet, view, page["content"]
 
     def save(turn, packet, meta, error=None, *, shared_ref=None):
         ctx = packet["autonomous_replan_obligation"]["replan_context"]
@@ -109,7 +109,8 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         packet = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", turn)
         if expected_reversal is not None or previous_result is not None:
             assert packet["effective_action"] == "normal_run"
-            _, page = opening(turn, packet)
+            capture, read = opening(turn, packet)
+            page = read["content"]
             check_latest(packet, page, previous_result, passing)
             if passing is not None:
                 assert "proxy_order_reversed" not in page
@@ -125,7 +126,29 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                 if expected_cue.get("rejected_candidate"):
                     assert expected_cue["rejected_candidate"]["evidence_ref"] in page
                 if expected_cue.get("next_probe_candidate"):
-                    assert expected_cue["next_probe_candidate"]["label"] in page
+                    label = expected_cue["next_probe_candidate"]["label"]
+                    assert label in page and label in read["next_probe_instruction"]
+                    assert list(read)[-1] == "next_probe_instruction" and "comparison_cue" not in cue
+                    if turn == "second-over-budget":
+                        flags = ("--capture-file", str(capture), "--capture-sha256", read["sha256"],
+                                 "--initial-read", "--page-bytes", "6200")
+                        tight = cli("quota", "context-read", *flags, "--max-page-output-bytes", "3000")
+                        assert "next_probe_instruction" not in tight
+                        short = cli("quota", "context-read", *flags[:-2],
+                                    "--page-bytes", "300", "--max-page-output-bytes", "12000")
+                        assert "next_probe_instruction" not in short
+                        follow = cli("quota", "context-read", *flags,
+                            "--offset", str(read["next_offset"]), "--selection-sha256", read["selection_sha256"])
+                        assert "next_probe_instruction" not in follow and follow["offset"] == read["next_offset"]
+                        assert read["selection_sha256"] == tight["selection_sha256"] == follow["selection_sha256"]
+                        source = context["next_probe_instruction"]["source_pointer"]
+                        pointers = ["/normal_delivery_allowed", source]
+                        pinned, _ = write_initial_context_read_reference(capture, read["sha256"], packet, [
+                            {"pointer": pointer, "path": [int(token) if token.isdigit() else token
+                                for token in pointer[1:].split("/")]} for pointer in pointers])
+                        pinned_page = cli("quota", "context-read", "--reference-file", str(pinned),
+                                          "--page-bytes", "6200", "--max-page-output-bytes", "12000")
+                        assert pinned_page["next_probe_instruction"] == read["next_probe_instruction"]
         path = tmp_path / "observation.json"
         path.write_text(json.dumps(dict(schema_version="explore_result_attachment_v0", status="confirmed",
             question=turn, applicability="Use the declared input and evaluator.", input_revision="batch-v2",

@@ -166,6 +166,31 @@ def _page_output_size(page: dict[str, Any]) -> int:
     return len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + len(os.linesep)
 
 
+def _with_next_probe_instruction(page: dict[str, Any], capture: dict[str, Any],
+                                 selections: list[dict[str, Any]], output_limit: int | None) -> dict[str, Any]:
+    if page["offset"] != 0 or capture.get("normal_delivery_allowed") is not True:
+        return page
+    interaction = capture.get("interaction_contract")
+    channel = interaction.get("agent_channel") if isinstance(interaction, dict) else None
+    work = channel.get("work_context") if isinstance(channel, dict) else None
+    probe = work.get("next_probe_instruction") if isinstance(work, dict) else None
+    if (not isinstance(probe, dict) or not isinstance(probe.get("source_pointer"), str)
+            or not isinstance(probe.get("text"), str)):
+        return page
+    required = {"/normal_delivery_allowed", probe["source_pointer"]}
+    selected = [row for row in selections if row["pointer"] in required]
+    if {row["pointer"] for row in selected} != required:
+        return page
+    # Compare complete captured rows. A small page may end before the selected
+    # evidence even when its output budget has room for the advice itself.
+    rendered, _ = initial_context_selection_bytes(capture, selected)
+    if any(json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":")) not in page["content"]
+           for row in json.loads(rendered)["selections"]):
+        return page
+    opening = {**page, "next_probe_instruction": probe["text"]}
+    return opening if output_limit is None or _page_output_size(opening) <= output_limit else page
+
+
 def _render_capture_page(path: Path, text: str, digest: str, *, offset: int, total: int,
                          size: int, output_limit: int | None, instruction: bool,
                          presentation: dict[str, Any] | None = None,
@@ -471,12 +496,15 @@ def read_context_capture(args: argparse.Namespace, *, presentation: dict[str, An
                     reference_file, bound_route = None, None
         if offset > len(raw) or (offset < len(raw) and raw[offset] & 0xC0 == 0x80):
             raise ValueError("capture offset is outside the file or not a UTF-8 boundary; use the returned next offset")
-        return _capture_page(path, raw, digest, offset=offset, size=size,
+        page = _capture_page(path, raw, digest, offset=offset, size=size,
             output_limit=output_limit, instruction=bool(context_dir),
             presentation=presentation, next_page_bytes=next_page_bytes,
             next_page_output_bytes=next_page_output_bytes, select=selectors, selection_sha256=selection_digest,
             list_fields=list_fields, list_depth=list_depth, initial_read=initial_read, reference_file=reference_file,
             reader_argv=reader_argv, compact_reader=bound_route is not None)
+        if not list_fields and (initial_read or pinned_selection is not None):
+            return _with_next_probe_instruction(page, payload, plan["selections"], output_limit)
+        return page
     except (OSError, ValueError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         # Recovery is presentation-only: keep failures separate from quota's
         # collection error path and retain the existing receipt/capture.
@@ -792,7 +820,9 @@ def _bounded_initial_read(navigation: dict[str, Any], plan: dict[str, Any], *,
             "and its next_command cursor through the remaining initial context. Both views pin the same capture. "
             "EOF does not establish retention, authority or freshness.")
         page["navigation"] = navigation
-        return page if len(_native_output_bytes(page)) <= output_bytes else None
+        if len(_native_output_bytes(page)) > output_bytes:
+            return None
+        return _with_next_probe_instruction(page, document, plan["opening"]["selections"], output_bytes)
     except (OSError, ValueError):
         return None  # The same-capture ordinary reader is already available.
 
@@ -826,7 +856,10 @@ def _saved_context_read_page(args: argparse.Namespace, navigation: dict[str, Any
                     output_bytes=output_limit, reader_argv=reader_argv, ordinary_page=page)) is not None):
             return opening
         # Keep the already-budgeted page and cursor ahead of recovery metadata.
+        probe = page.pop("next_probe_instruction", None)
         page["navigation"] = page.pop("navigation")
+        if probe is not None:
+            page["next_probe_instruction"] = probe
     elif "recovery_command" not in page:
         page["recovery_command"] = recovery["command"]
     return page
