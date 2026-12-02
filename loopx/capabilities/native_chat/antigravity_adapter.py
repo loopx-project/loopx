@@ -159,6 +159,15 @@ def _parse_native_final_response(
     )
 
 
+def _is_endpoint_refreshable_error(exc: CodexChatAgentError) -> bool:
+    if exc.error_code == "antigravity_transport_error":
+        return True
+    if exc.error_code == "antigravity_rpc_error":
+        message = str(exc)
+        return "HTTP 401" in message or "HTTP 403" in message
+    return False
+
+
 class AntigravityAdapter:
     """Local text Chat and trusted-owner Steward over LanguageServerService.
 
@@ -260,6 +269,7 @@ class AntigravityAdapter:
         initial_history: list[dict[str, str]] | None = None,
         resumed: bool = False, idle_timeout_sec: float | None = None,
         hard_timeout_sec: float | None = None, max_cascade_steps: int | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self.work_dir = work_dir.resolve()
         _check_positive_timeout(idle_timeout_sec, "idle")
@@ -269,6 +279,8 @@ class AntigravityAdapter:
         self.upstream_thread_id = cascade_id
         self.ls_url = ls_url
         self.csrf_token = csrf_token
+        self._env: dict[str, str] | None = dict(env) if env is not None else None
+        self._endpoint_lock = threading.Lock()
         self.model_id = model_id
         self.model_placeholder = model_placeholder
         self.reasoning_effort = reasoning_effort
@@ -304,8 +316,56 @@ class AntigravityAdapter:
     def model_settings(self) -> dict[str, str | None]:
         return {"agent_reasoning_effort": self.reasoning_effort, "agent_service_tier": None}
 
+    def _current_endpoint(self) -> tuple[str, str]:
+        with self._endpoint_lock:
+            return self.ls_url, self.csrf_token
+
     def _post(self, method: str, payload: JsonMap, *, timeout: float) -> AntigravityRpcResponseDict:
-        return _rpc_post(self.ls_url, self.csrf_token, method, payload, timeout=timeout)
+        ls_url, csrf_token = self._current_endpoint()
+        return _rpc_post(ls_url, csrf_token, method, payload, timeout=timeout)
+
+    def _refresh_endpoint(self, failed_url: str, failed_token: str, *, timeout: float = 5.0) -> bool:
+        with self._endpoint_lock:
+            if (self.ls_url, self.csrf_token) != (failed_url, failed_token):
+                return True
+        discovered = discover_antigravity_language_server(
+            env=self._env,
+            deadline=time.monotonic() + max(0.5, timeout),
+        )
+        if discovered is None:
+            return False
+        new_url, new_token = str(discovered["url"]), str(discovered["csrf_token"])
+        if (new_url, new_token) == (failed_url, failed_token):
+            return False
+        with self._endpoint_lock:
+            if (self.ls_url, self.csrf_token) == (failed_url, failed_token):
+                self.ls_url, self.csrf_token = new_url, new_token
+        return True
+
+    def _post_idempotent(
+        self, method: str, payload: JsonMap, *, timeout: float,
+    ) -> AntigravityRpcResponseDict:
+        sent_url, sent_token = self._current_endpoint()
+        try:
+            return _rpc_post(sent_url, sent_token, method, payload, timeout=timeout)
+        except CodexChatAgentError as exc:
+            if _is_endpoint_refreshable_error(exc) and self._refresh_endpoint(
+                sent_url, sent_token, timeout=min(5.0, max(0.5, timeout)),
+            ):
+                return self._post(method, payload, timeout=timeout)
+            raise
+
+    def _start_new_cascade(self) -> str:
+        sent_url, sent_token = self._current_endpoint()
+        try:
+            return _start_cascade(sent_url, sent_token, self.work_dir)
+        except CodexChatAgentError as exc:
+            if _is_endpoint_refreshable_error(exc) and self._refresh_endpoint(
+                sent_url, sent_token, timeout=5.0,
+            ):
+                ls_url, csrf_token = self._current_endpoint()
+                return _start_cascade(ls_url, csrf_token, self.work_dir)
+            raise
 
     def _retire_active_turn(self) -> None:
         self._active_turn_id = None
@@ -395,7 +455,7 @@ class AntigravityAdapter:
             reasoning_effort=model_id.rsplit("-", 1)[-1], runtime_profile=runtime_profile,
             team_plan_context=team_plan_context, initial_history=history, resumed=resumed,
             idle_timeout_sec=idle_timeout_sec, hard_timeout_sec=hard_timeout_sec,
-            max_cascade_steps=max_steps,
+            max_cascade_steps=max_steps, env=env,
         )
 
     def _build_turn_prompt(self, message: str, *, isolated_cascade: bool = False, raw_prompt: bool = False) -> str:
@@ -517,11 +577,11 @@ class AntigravityAdapter:
 
         turn_id = f"agy_turn_{uuid.uuid4().hex[:12]}"
         if isolated_cascade:
-            target_cascade_id = _start_cascade(self.ls_url, self.csrf_token, self.work_dir)
+            target_cascade_id = self._start_new_cascade()
             start_step_index = 0
         else:
             target_cascade_id = self.cascade_id
-            before_traj = self._post(
+            before_traj = self._post_idempotent(
                 "GetCascadeTrajectory", {"cascadeId": target_cascade_id}, timeout=10.0,
             )
             if before_traj.get("status") != "CASCADE_RUN_STATUS_IDLE":
@@ -541,7 +601,7 @@ class AntigravityAdapter:
                 and self._max_cascade_steps > 0
                 and start_step_index >= self._max_cascade_steps
             ):
-                target_cascade_id = _start_cascade(self.ls_url, self.csrf_token, self.work_dir)
+                target_cascade_id = self._start_new_cascade()
                 self.cascade_id = target_cascade_id
                 self.upstream_thread_id = target_cascade_id
                 start_step_index = 0
@@ -645,13 +705,32 @@ class AntigravityAdapter:
             payload: JsonDict = (
                 {"cascadeId": target_cascade_id, **args} if include_cascade_id else dict(args)
             )
+            sent_url, sent_token = self._current_endpoint()
             try:
-                result = self._post(method, payload, timeout=remaining)
+                result = _rpc_post(sent_url, sent_token, method, payload, timeout=remaining)
                 transport_error_since = None
                 return result
             except CodexChatAgentError as exc:
-                if exc.error_code != "antigravity_transport_error":
-                    raise
+                failure_exc = exc
+                if _is_endpoint_refreshable_error(exc) and self._refresh_endpoint(
+                    sent_url, sent_token, timeout=min(5.0, max(0.5, remaining)),
+                ):
+                    retry_timeout = remaining
+                    if final_read_deadline is not None:
+                        retry_now = time.monotonic()
+                        if deadline is not None and retry_now >= deadline:
+                            timeout("hard")
+                        retry_timeout = final_read_deadline - retry_now
+                        if retry_timeout <= 0:
+                            timeout("idle")
+                    try:
+                        result = self._post(method, payload, timeout=retry_timeout)
+                        transport_error_since = None
+                        return result
+                    except CodexChatAgentError as retry_exc:
+                        failure_exc = retry_exc
+                if failure_exc.error_code != "antigravity_transport_error":
+                    raise failure_exc
                 if final_read_deadline is not None:
                     self._check_interrupted()
                     timeout("hard" if deadline is not None and time.monotonic() >= deadline else "idle")
@@ -661,7 +740,7 @@ class AntigravityAdapter:
                 elif err_now - transport_error_since >= (
                     effective_idle_timeout if effective_idle_timeout is not None else 60.0
                 ):
-                    raise
+                    raise failure_exc
                 self._interrupted.wait(1.0)
                 return None
 
@@ -873,10 +952,10 @@ class AntigravityAdapter:
         with self._send_lock:
             target_cascade_id = self._active_cascade_id or self.cascade_id
             if not self._cancel_acknowledged:
-                self._post("CancelCascadeInvocation", {"cascadeId": target_cascade_id}, timeout=5.0)
+                self._post_idempotent("CancelCascadeInvocation", {"cascadeId": target_cascade_id}, timeout=5.0)
                 deadline = time.monotonic() + 5.0
                 while True:
-                    trajectory = self._post(
+                    trajectory = self._post_idempotent(
                         "GetCascadeTrajectory", {"cascadeId": target_cascade_id}, timeout=2.0,
                     )
                     if trajectory.get("status") == "CASCADE_RUN_STATUS_IDLE":
@@ -897,7 +976,7 @@ class AntigravityAdapter:
         if self._closed:
             return False
         try:
-            self._post("GetCascadeModelConfigData", {}, timeout=2.0)
+            self._post_idempotent("GetCascadeModelConfigData", {}, timeout=2.0)
             return True
         except CodexChatAgentError:
             return False

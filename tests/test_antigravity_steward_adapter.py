@@ -2946,3 +2946,360 @@ def test_consume_creation_request_shares_single_effect_runtime_request_scope(tmp
     assert len(revisions) == 4
     assert revisions[0] is not None and len(set(revisions)) == 1
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def _start_mock_antigravity_ls(
+    *,
+    handler_fn,
+) -> tuple[ThreadingHTTPServer, str, list[tuple[str, dict[str, Any]]]]:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length)) if length else {}
+            method = self.path.rsplit("/", 1)[-1]
+            token = self.headers.get("x-codeium-csrf-token")
+            calls.append((method, body))
+            status_code, response = handler_fn(method, body, token)
+            if status_code != 200:
+                self.send_response(status_code)
+                self.end_headers()
+                return
+            payload = json.dumps(response).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}", calls
+
+
+def test_mid_turn_language_server_restart_refreshes_endpoint_and_completes(tmp_path, monkeypatch) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+
+    monkeypatch.setenv("ANTIGRAVITY_MODEL_CONFIG", "")
+    model_cfg = {
+        "clientModelConfigs": [
+            {"modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+        ]
+    }
+    sent_prompts: list[str] = []
+    poll_count = {"n": 0}
+
+    def s1_handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
+        if token != "token-s1":
+            return 403, {}
+        if method == "GetCascadeModelConfigData":
+            return 200, model_cfg
+        if method == "StartCascade":
+            return 200, {"cascadeId": "c-restart"}
+        if method == "GetCascadeTrajectory":
+            if not sent_prompts:
+                return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0}
+            poll_count["n"] += 1
+            return 200, {"status": "CASCADE_RUN_STATUS_RUNNING", "numTotalSteps": 1}
+        if method == "SendUserCascadeMessage":
+            sent_prompts.append(body["items"][0]["text"])
+            return 200, {}
+        if method == "GetCascadeTrajectorySteps":
+            return 200, {
+                "steps": [
+                    {
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "userInput": {"items": [{"text": sent_prompts[-1]}]},
+                    }
+                ]
+            }
+        if method == "CancelCascadeInvocation":
+            return 200, {}
+        raise AssertionError(f"unexpected s1 method: {method}")
+
+    def s2_handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
+        if token != "token-s2":
+            return 403, {}
+        if method == "GetCascadeModelConfigData":
+            return 200, model_cfg
+        if method == "GetCascadeTrajectory":
+            return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2}
+        if method == "GetCascadeTrajectorySteps":
+            return 200, {
+                "steps": [
+                    {
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "userInput": {"items": [{"text": sent_prompts[-1]}]},
+                    },
+                    {
+                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "plannerResponse": {
+                            "stopReason": "STOP_REASON_STOP_PATTERN",
+                            "response": "recovered after restart",
+                        },
+                    },
+                ]
+            }
+        raise AssertionError(f"unexpected s2 method: {method}")
+
+    s1, s1_url, s1_calls = _start_mock_antigravity_ls(handler_fn=s1_handler)
+    s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=s2_handler)
+
+    real_sleep = time.sleep
+    discovery_calls = {"n": 0}
+
+    def fake_discover(env=None, *, deadline=None, include_model_config=False):
+        discovery_calls["n"] += 1
+        if discovery_calls["n"] == 1:
+            return {"url": s1_url, "csrf_token": "token-s1", "clientModelConfigs": model_cfg["clientModelConfigs"]}
+        if discovery_calls["n"] == 2:
+            # First poll during restart gap returns None, second succeeds with s2.
+            return None
+        return {"url": s2_url, "csrf_token": "token-s2", "clientModelConfigs": model_cfg["clientModelConfigs"]}
+
+    monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
+    # Trigger server 1 shutdown right after its first running GetCascadeTrajectorySteps returns.
+    orig_rpc_post = provider._rpc_post
+
+    def shutting_down_rpc(base_url, csrf_token, method, payload, *, timeout=15.0):
+        res = orig_rpc_post(base_url, csrf_token, method, payload, timeout=timeout)
+        if base_url == s1_url and method == "GetCascadeTrajectorySteps" and poll_count["n"] >= 1:
+            s1.shutdown()
+            s1.server_close()
+        return res
+
+    monkeypatch.setattr(provider, "_rpc_post", shutting_down_rpc)
+
+    try:
+        adapter = provider.AntigravityAdapter.start(
+            work_dir=tmp_path,
+            objective="Act as LoopX Steward.",
+            executor_model={"model": "gemini-4-carbon-high"},
+        )
+        result = adapter.start_turn("recover task")
+        assert result["message"] == "recovered after restart"
+        assert adapter.ls_url == s2_url
+        assert adapter.csrf_token == "token-s2"
+        assert sum(1 for m, _ in s1_calls if m == "SendUserCascadeMessage") == 1
+        assert sum(1 for m, _ in s2_calls if m == "SendUserCascadeMessage") == 0
+        assert discovery_calls["n"] >= 3
+    finally:
+        for srv in (s1, s2):
+            srv.shutdown()
+            srv.server_close()
+        real_sleep(0)
+
+
+def test_between_turn_and_interrupt_refresh_endpoint_after_restart(tmp_path, monkeypatch) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+
+    model_cfg = {
+        "clientModelConfigs": [
+            {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}},
+        ]
+    }
+    sent_prompts: list[str] = []
+
+    def make_handler(expected_token: str, reply_text: str):
+        def _handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
+            if token != expected_token:
+                return 403, {}
+            if method == "GetCascadeModelConfigData":
+                return 200, model_cfg
+            if method == "StartCascade":
+                return 200, {"cascadeId": "c-between"}
+            if method == "GetCascadeTrajectory":
+                return 200, {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "numTotalSteps": 2 if sent_prompts else 0,
+                }
+            if method == "SendUserCascadeMessage":
+                sent_prompts.append(body["items"][0]["text"])
+                return 200, {}
+            if method == "GetCascadeTrajectorySteps":
+                return 200, {
+                    "steps": [
+                        {
+                            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                            "userInput": {"items": [{"text": sent_prompts[-1]}]},
+                        },
+                        {
+                            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                            "plannerResponse": {
+                                "stopReason": "STOP_REASON_STOP_PATTERN",
+                                "response": reply_text,
+                            },
+                        },
+                    ]
+                }
+            if method == "CancelCascadeInvocation":
+                return 200, {}
+            raise AssertionError(f"unexpected method: {method}")
+        return _handler
+
+    s1, s1_url, _ = _start_mock_antigravity_ls(handler_fn=make_handler("tok-1", "turn-1"))
+    s2, s2_url, s2_calls = _start_mock_antigravity_ls(handler_fn=make_handler("tok-2", "turn-2"))
+    s3, s3_url, s3_calls = _start_mock_antigravity_ls(handler_fn=make_handler("tok-3", "turn-3"))
+    active_ep = {"url": s1_url, "csrf_token": "tok-1"}
+
+    def fake_discover(env=None, *, deadline=None, include_model_config=False):
+        return {**active_ep, "clientModelConfigs": model_cfg["clientModelConfigs"]}
+
+    monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
+    try:
+        adapter = provider.AntigravityAdapter.start(work_dir=tmp_path, objective="Steward")
+        s1.shutdown()
+        s1.server_close()
+        active_ep.update(url=s2_url, csrf_token="tok-2")
+
+        # Turn 2 begins after Server 1 died between turns -> _post_idempotent refreshes to Server 2.
+        turn2 = adapter.start_turn("second turn")
+        assert turn2["message"] == "turn-2"
+        assert adapter.ls_url == s2_url
+        assert adapter.csrf_token == "tok-2"
+        assert sum(1 for m, _ in s2_calls if m == "SendUserCascadeMessage") == 1
+
+        # Restart to Server 3 before healthcheck and interrupt_turn.
+        s2.shutdown()
+        s2.server_close()
+        active_ep.update(url=s3_url, csrf_token="tok-3")
+        assert adapter.healthcheck() is True
+        assert (adapter.ls_url, adapter.csrf_token) == (s3_url, "tok-3")
+
+        adapter._active_turn_id = "turn-interrupt"
+        adapter._active_cascade_id = "c-between"
+        adapter._cancel_acknowledged = False
+        adapter.interrupt_turn()
+        assert adapter._cancel_acknowledged is True
+        assert any(m == "CancelCascadeInvocation" for m, _ in s3_calls)
+    finally:
+        for srv in (s1, s2, s3):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_csrf_rotation_refreshes_and_send_message_never_retries(tmp_path, monkeypatch) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
+    from loopx.chat_agent import CodexChatAgentError
+
+    model_cfg = {
+        "clientModelConfigs": [
+            {"modelId": "gemini-4-argon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M417"}},
+        ]
+    }
+    phase = {"rotated": False}
+    sent_prompts: list[str] = []
+
+    def handler(method: str, body: dict[str, Any], token: str | None) -> tuple[int, dict[str, Any]]:
+        expected = "tok-b" if (phase["rotated"] and method != "GetCascadeModelConfigData") else None
+        if expected and token != expected:
+            return 403, {}
+        if not phase["rotated"] and token != "tok-a":
+            return 403, {}
+        if method == "GetCascadeModelConfigData":
+            return 200, model_cfg
+        if method == "StartCascade":
+            return 200, {"cascadeId": "c-csrf"}
+        if method == "SendUserCascadeMessage":
+            sent_prompts.append(body["items"][0]["text"])
+            phase["rotated"] = True
+            return 200, {}
+        if method == "GetCascadeTrajectory":
+            return 200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 2 if sent_prompts else 0}
+        if method == "GetCascadeTrajectorySteps":
+            return 200, {
+                "steps": [
+                    {
+                        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "userInput": {"items": [{"text": sent_prompts[-1]}]},
+                    },
+                    {
+                        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "plannerResponse": {
+                            "stopReason": "STOP_REASON_STOP_PATTERN",
+                            "response": "csrf rotated ok",
+                        },
+                    },
+                ]
+            }
+        if method == "CancelCascadeInvocation":
+            return 200, {}
+        raise AssertionError(method)
+
+    srv, srv_url, srv_calls = _start_mock_antigravity_ls(handler_fn=handler)
+    returned_token = {"token": "tok-b"}
+
+    def fake_discover(env=None, *, deadline=None, include_model_config=False):
+        return {
+            "url": srv_url,
+            "csrf_token": returned_token["token"] if phase["rotated"] else "tok-a",
+            "clientModelConfigs": model_cfg["clientModelConfigs"],
+        }
+
+    monkeypatch.setattr(provider, "discover_antigravity_language_server", fake_discover)
+    try:
+        adapter = provider.AntigravityAdapter.start(work_dir=tmp_path, objective="Steward")
+        res = adapter.start_turn("rotate csrf")
+        assert res["message"] == "csrf rotated ok"
+        assert adapter.csrf_token == "tok-b"
+
+        # If discovery returns the same failing token on HTTP 403, raise immediately (do not wait 60s).
+        phase["rotated"] = True
+        calls_before = len(srv_calls)
+        adapter.csrf_token = "tok-a"
+        returned_token["token"] = "tok-a"
+        with pytest.raises(CodexChatAgentError) as rpc_err:
+            adapter.start_turn("persistent 403")
+        assert rpc_err.value.error_code == "antigravity_rpc_error"
+        assert len(srv_calls) - calls_before <= 3
+
+        # SendUserCascadeMessage must never retry on transport error.
+        send_calls_s2: list[str] = []
+        s2, s2_url, _ = _start_mock_antigravity_ls(
+            handler_fn=lambda m, b, t: (
+                send_calls_s2.append(m) or (200, {"cascadeId": "c2"})
+                if m == "SendUserCascadeMessage"
+                else (200, {"status": "CASCADE_RUN_STATUS_IDLE", "numTotalSteps": 0})
+            ),
+        )
+        try:
+            adapter2 = provider.AntigravityAdapter(
+                work_dir=tmp_path, objective="Steward", cascade_id="c-send",
+                ls_url=srv_url, csrf_token="tok-b",
+                model_id=ANTIGRAVITY_DEFAULT_MODEL, model_placeholder="MODEL_PLACEHOLDER_M417",
+            )
+            orig_rpc = provider._rpc_post
+
+            def fail_on_send(base_url, csrf_token, method, payload, *, timeout=15.0):
+                if method == "SendUserCascadeMessage":
+                    raise CodexChatAgentError("send dropped", gate=None, error_code="antigravity_transport_error")
+                return orig_rpc(base_url, csrf_token, method, payload, timeout=timeout)
+
+            monkeypatch.setattr(provider, "_rpc_post", fail_on_send)
+            monkeypatch.setattr(
+                provider, "discover_antigravity_language_server",
+                lambda env=None, *, deadline=None, include_model_config=False: {
+                    "url": s2_url, "csrf_token": "tok-c",
+                },
+            )
+            with pytest.raises(CodexChatAgentError) as send_err:
+                adapter2.start_turn("never double send")
+            assert send_err.value.error_code == "antigravity_transport_error"
+            assert send_calls_s2 == []
+        finally:
+            s2.shutdown()
+            s2.server_close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
