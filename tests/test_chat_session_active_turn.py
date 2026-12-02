@@ -130,10 +130,7 @@ def _run_two_client_turn_creators(
     return results, errors
 
 
-def test_concurrent_managed_turn_creation_claims_active_once(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
+def _create_chat_session(tmp_path: Path) -> tuple[ChatSessionStore, str]:
     store = ChatSessionStore(tmp_path)
     session = store.create_session(
         goal_id="goal-one",
@@ -144,6 +141,14 @@ def test_concurrent_managed_turn_creation_claims_active_once(
         upstream_mode="chat",
     )
     session_id = str(session["session_id"])
+    return store, session_id
+
+
+def test_concurrent_managed_turn_creation_claims_active_once(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    store, session_id = _create_chat_session(tmp_path)
     turn_write_threads = _slow_new_turn_writes(monkeypatch)
     results, errors = _run_two_client_turn_creators(
         lambda client_turn_id: store.create_turn(
@@ -168,16 +173,7 @@ def test_concurrent_managed_turn_creation_claims_active_once(
 
 
 def test_chat_idempotency_keys_reject_different_requests(tmp_path: Path) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     store.create_turn(session_id, client_turn_id="turn-key", message="first")
     store.create_queued_turn(session_id, client_turn_id="queue-key", message="first")
     store.create_ingress_receipt(
@@ -975,16 +971,7 @@ def test_replay_after_process_loss_fails_an_unowned_started_turn(
 
 
 def test_completed_turn_cannot_release_a_newer_active_turn(tmp_path: Path) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     first, _ = store.create_turn(
         session_id,
         client_turn_id="first-turn",
@@ -1031,16 +1018,7 @@ def test_concurrent_queued_turn_creation_is_atomic(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     for index in range(SESSION_QUEUE_MAX_PENDING - 1):
         queued, created = store.create_queued_turn(
             session_id,
@@ -1075,16 +1053,7 @@ def test_concurrent_queued_turn_creation_is_idempotent(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     turn_write_threads = _slow_new_turn_writes(monkeypatch)
     results: list[tuple[str, str, bool]] = []
 
@@ -1123,16 +1092,7 @@ def test_enqueue_wakes_worker_after_empty_queue_observation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _BlockingChatAdapter()
     adapter.release.set()
@@ -1190,16 +1150,7 @@ def test_enqueue_wakes_worker_after_empty_queue_observation(
 
 
 def test_queued_turn_rejects_closed_session(tmp_path: Path) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     store.update_session(session_id, status="closed", active_turn_id=None)
 
     try:
@@ -1217,16 +1168,7 @@ def test_queued_turn_rejects_closed_session(tmp_path: Path) -> None:
 def test_managed_close_rejects_active_turn_before_closing_adapter(
     tmp_path: Path,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _BlockingChatAdapter()
     runtime.adapters[session_id] = adapter  # type: ignore[assignment]
@@ -1262,16 +1204,7 @@ def test_interrupt_does_not_overwrite_a_completed_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _BlockingChatAdapter()
     runtime.adapters[session_id] = adapter  # type: ignore[assignment]
@@ -1354,16 +1287,7 @@ def test_queued_claim_and_interrupt_share_one_turn_transition(
     id. The Session still named the Turn as active, so the host's successful
     claim had silently lost its authority.
     """
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     queued, created = store.create_queued_turn(
         session_id,
         client_turn_id="claimed-queued-turn",
@@ -1519,16 +1443,7 @@ def test_interrupting_a_queued_turn_does_not_touch_the_active_adapter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _BlockingChatAdapter()
     interrupt_calls: list[str | None] = []
@@ -1576,16 +1491,7 @@ def test_completed_turn_is_visible_only_after_its_side_effects(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _BlockingChatAdapter()
     runtime.adapters[session_id] = adapter  # type: ignore[assignment]
@@ -1653,16 +1559,7 @@ def test_completing_turn_replays_closeout_after_restart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     turn, created = store.create_turn(
         session_id,
         client_turn_id="restart-completion-closeout",
@@ -1712,16 +1609,7 @@ def test_completing_turn_replays_closeout_after_restart(
 def test_resume_with_healthy_adapter_restores_persisted_ready_state(
     tmp_path: Path,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _HealthyChatAdapter()
     runtime.adapters[session_id] = adapter  # type: ignore[assignment]
@@ -1856,16 +1744,7 @@ def test_legacy_codex_resume_commits_identity_when_new_turn_wins(
 def test_resume_does_not_clear_a_healthy_active_turn(
     tmp_path: Path,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     turn, _created = store.create_turn(
         session_id,
         client_turn_id="active-resume-turn",
@@ -1897,16 +1776,7 @@ def test_resume_with_unhealthy_adapter_fails_interrupted_turn_before_restore(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     turn, _created = store.create_turn(
         session_id,
         client_turn_id="interrupted-resume-turn",
@@ -1939,16 +1809,7 @@ def test_resume_cannot_reopen_a_session_closed_during_restore(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _HealthyChatAdapter()
 
@@ -1978,16 +1839,7 @@ def test_close_wins_during_adapter_start_without_reopening_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _HealthyChatAdapter()
     start_entered = threading.Event()
@@ -2040,16 +1892,7 @@ def test_concurrent_resume_starts_one_managed_adapter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     first_start = threading.Event()
     allow_first_start = threading.Event()
@@ -2096,16 +1939,7 @@ def test_concurrent_resume_starts_one_managed_adapter(
 def test_restore_ready_does_not_clear_a_new_active_turn(
     tmp_path: Path,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     store.update_session(session_id, status="stale")
     turn, _created = store.create_turn(
         session_id,
@@ -2125,16 +1959,7 @@ def test_restore_ready_does_not_clear_a_new_active_turn(
 def test_managed_close_rejects_pending_queue_without_stranding_it(
     tmp_path: Path,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     queued, created = store.create_queued_turn(
         session_id,
@@ -2157,16 +1982,7 @@ def test_failed_old_turn_does_not_remove_replacement_adapter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     first_turn, _created = store.create_turn(
         session_id,
         client_turn_id="failed-old-turn",
@@ -2212,16 +2028,7 @@ def test_managed_close_clears_terminal_active_turn_left_by_crash(
     tmp_path: Path,
     terminal_status: str,
 ) -> None:
-    store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
+    store, session_id = _create_chat_session(tmp_path)
     turn, created = store.create_turn(
         session_id,
         client_turn_id=f"managed-close-{terminal_status}",

@@ -38,6 +38,33 @@ def recoverable_registration(tmp_path, monkeypatch, request):
             "provider": request.param, "handoff_mode": "hard_lease"})
 
 
+def _atlas_registration_args(registry_path: Path, knowledge_root: Path) -> list[str]:
+    return [
+        "--format",
+        "json",
+        "--registry",
+        str(registry_path),
+        "project",
+        "register",
+        "--project-id",
+        "atlas",
+        "--project-kind",
+        "work",
+        "--knowledge-root",
+        str(knowledge_root),
+        "--goal-id",
+        "atlas-import",
+        "--objective",
+        "Deliver the Atlas import pipeline.",
+        "--acceptance",
+        "A verified import report is produced.",
+        "--next-effect",
+        "Inspect Atlas.",
+        "--stop-condition",
+        "Stop while Atlas is unavailable.",
+    ]
+
+
 def test_completed_registration_replays_after_later_work_and_preserves_display(recoverable_registration):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo
@@ -671,30 +698,7 @@ def test_project_register_rejects_duplicate_registry_records(
 ) -> None:
     knowledge_root = tmp_path / "atlas"
     registry_path = knowledge_root / ".loopx" / "registry.json"
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     assert main(arguments) == 0
     capsys.readouterr()
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
@@ -793,30 +797,7 @@ def test_project_register_removes_new_state_when_registry_write_fails(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     original_write = registry_codec.ProjectRegistryTransaction.commit
 
     def fail_write(
@@ -859,30 +840,7 @@ def test_project_register_removes_partial_state_when_state_write_fails(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     original_write = project_registry._atomic_write_text
 
     def fail_state_write(path: Path, data: str) -> None:
@@ -915,30 +873,7 @@ def test_project_register_recovers_exact_state_after_interruption(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     original_write = registry_codec.ProjectRegistryTransaction.commit
 
     def interrupt_after_state(
@@ -997,30 +932,7 @@ def test_project_register_repairs_missing_state_for_matching_records(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     assert main(arguments) == 0
     created = json.loads(capsys.readouterr().out)
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
@@ -1055,30 +967,7 @@ def test_pending_project_registration_rejects_changed_source(
     state_file = (
         knowledge_root / ".loopx" / "goals" / "atlas-import" / "ACTIVE_GOAL_STATE.md"
     )
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     initialize = project_registry.initialize_goal_storage_target
 
     def interrupt(*_args, **_kwargs):
@@ -1111,30 +1000,7 @@ def test_project_register_rejects_second_goal_for_existing_project(
 ) -> None:
     knowledge_root = tmp_path / "atlas"
     registry_path = knowledge_root / ".loopx" / "registry.json"
-    arguments = [
-        "--format",
-        "json",
-        "--registry",
-        str(registry_path),
-        "project",
-        "register",
-        "--project-id",
-        "atlas",
-        "--project-kind",
-        "work",
-        "--knowledge-root",
-        str(knowledge_root),
-        "--goal-id",
-        "atlas-import",
-        "--objective",
-        "Deliver the Atlas import pipeline.",
-        "--acceptance",
-        "A verified import report is produced.",
-        "--next-effect",
-        "Inspect Atlas.",
-        "--stop-condition",
-        "Stop while Atlas is unavailable.",
-    ]
+    arguments = _atlas_registration_args(registry_path, knowledge_root)
     assert main(arguments) == 0
     capsys.readouterr()
     registry_before = registry_path.read_bytes()

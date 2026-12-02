@@ -713,35 +713,6 @@ def test_inactive_lease_does_not_project_ownership_conflict(
     assert projection["conflict_facts"] == ["frontier_basis_unverifiable"]
 
 
-def test_active_lease_owner_mismatch_projects_conflict_fact(
-    tmp_path: Path,
-) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-        leases={
-            "todo_lane_a": {
-                "schema_version": "task_lease_v0",
-                "goal_id": GOAL_ID,
-                "todo_id": "todo_lane_a",
-                "status": "active",
-                "expires_at": "2099-01-01T00:00:00Z",
-                "owner": "agent-b",
-                "lease_epoch": 2,
-                "version": 1,
-            },
-        },
-    )
-
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
-
-    assert projection["conflict_facts"] == ["frontier_basis_unverifiable", "lease_owner_mismatch"]
-
-
 @pytest.mark.parametrize(
     "lease_owner",
     [

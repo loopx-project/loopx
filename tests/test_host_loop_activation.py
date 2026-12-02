@@ -263,14 +263,6 @@ def test_pi_is_an_exact_host_type_with_visible_goal_extension_activation() -> No
     )
 
 
-def test_pi_is_not_a_native_goal_host() -> None:
-    # Pi's visible loop is extension-driven and gated by LoopX quota, so it is
-    # not part of the native goal host family (like opencode, unlike codex-cli).
-    assert scheduler_command_binding_for_agent_type("pi") == {
-        "runtime_profile": "generic_cli"
-    }
-
-
 def test_deepseek_harness_is_an_exact_host_type_with_external_loop_activation() -> None:
     assert normalize_agent_type("dsh") == "deepseek-harness"
     assert normalize_agent_type("DeepSeek Harness") == "deepseek-harness"

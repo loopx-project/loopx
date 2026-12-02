@@ -139,6 +139,25 @@ def _assert_public_packet(payload: dict[str, Any]) -> None:
     assert str(Path.home()) not in serialized
 
 
+def _setup_bound_bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], Path, Path]:
+    registry, registry_path = _registry(tmp_path)
+    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
+    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
+    setup_botmux_runtime(
+        registry=registry,
+        registry_path=registry_path,
+        goal_id=GOAL_ID,
+        binding_path=binding_path,
+        endpoint="http://127.0.0.1:7891",
+        bot_id=BOT_ID,
+        chat_id=CHAT_ID,
+        token_env="BOTMUX_TEST_TOKEN",
+        execute=True,
+        requester=_requester([], tmp_path),
+    )
+    return registry, registry_path, binding_path
+
+
 def test_runtime_cli_parses_setup_doctor_trigger_and_status() -> None:
     parser = build_parser()
 
@@ -233,21 +252,7 @@ def test_doctor_accepts_runtime_agnostic_bot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
 
     def another_runtime(**kwargs: Any) -> dict[str, Any]:
         if kwargs["path"] == "/__health":
@@ -334,21 +339,7 @@ def test_disable_is_goal_scoped_and_previewable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
 
     preview = disable_botmux_runtime(
         goal_id=GOAL_ID,
@@ -381,21 +372,7 @@ def test_doctor_rejects_failed_health_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
 
     result = doctor_botmux_runtime(
         goal_id=GOAL_ID,
@@ -437,21 +414,7 @@ def test_trigger_is_previewable_idempotent_and_reuses_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     calls: list[dict[str, Any]] = []
 
     preview = trigger_botmux_runtime(
@@ -558,21 +521,7 @@ def test_rebinding_to_another_chat_drops_prior_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     trigger_botmux_runtime(
         registry=registry,
         registry_path=registry_path,
@@ -610,21 +559,7 @@ def test_status_reads_typed_lifecycle_and_updates_local_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     trigger_botmux_runtime(
         registry=registry,
         registry_path=registry_path,
@@ -656,21 +591,7 @@ def test_status_transport_failure_does_not_regress_terminal_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     trigger_botmux_runtime(
         registry=registry,
         registry_path=registry_path,
@@ -720,21 +641,7 @@ def test_status_ignores_provider_regression_after_local_terminal_state(
     local_state: str,
     provider_state: str | None,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     trigger_botmux_runtime(
         registry=registry,
         registry_path=registry_path,
@@ -796,21 +703,7 @@ def test_status_maps_confirmed_unknown_session_to_not_found(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     trigger_botmux_runtime(
         registry=registry,
         registry_path=registry_path,
@@ -837,21 +730,7 @@ def test_terminal_failure_requires_new_turn_key_before_redispatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     trigger_botmux_runtime(
         registry=registry,
         registry_path=registry_path,
@@ -897,21 +776,7 @@ def test_unknown_dispatch_is_persisted_and_status_never_reports_idle(
     failure_kind: str,
     expected_reason: str,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     provider_calls = 0
 
     def uncertain_provider(**kwargs: Any) -> dict[str, Any]:
@@ -968,21 +833,7 @@ def test_status_promotes_unresolved_attempt_to_unknown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     payload = read_botmux_runtime_binding(binding_path)
     binding = botmux_binding_for_goal(payload, GOAL_ID)
     assert binding is not None
@@ -1022,21 +873,7 @@ def test_concurrent_trigger_dispatches_provider_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registry, registry_path = _registry(tmp_path)
-    binding_path = tmp_path / ".loopx" / "goal-channel-runtime.json"
-    monkeypatch.setenv("BOTMUX_TEST_TOKEN", "secret-public-fixture")
-    setup_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        endpoint="http://127.0.0.1:7891",
-        bot_id=BOT_ID,
-        chat_id=CHAT_ID,
-        token_env="BOTMUX_TEST_TOKEN",
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
     provider_call_count = 0
     provider_call_lock = threading.Lock()
     results: list[dict[str, Any]] = []

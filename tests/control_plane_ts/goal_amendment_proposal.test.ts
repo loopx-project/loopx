@@ -11,6 +11,19 @@ import {
 const DIGEST = "sha256:" + "a".repeat(64);
 const MISMATCHED_DIGEST = "sha256:" + "b".repeat(64);
 
+function rejectProposal(name: string, overrides: Record<string, unknown>, error: RegExp) {
+  test(name, () => {
+    const request = baseRequest();
+    assert.throws(
+      () => admitGoalAmendmentProposal({
+        ...request,
+        proposal: { ...request.proposal, ...overrides },
+      }),
+      error,
+    );
+  });
+}
+
 test("canonical Todo bases cannot be declared fresh merely because both event sequences are zero", () => {
   const request = baseRequest();
   request.proposal.base_revision_basis = "canonical_todo_snapshot";
@@ -174,20 +187,9 @@ test("a behind sequence with a mismatched digest reports both facts", () => {
   ]);
 });
 
-test("a base sequence ahead of the derived head fails closed", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            base_state_event_basis_sequence: 99,
-          },
-        }),
-      ),
-    /ahead of the derived state event basis head/,
-  );
-});
+rejectProposal("a base sequence ahead of the derived head fails closed", {
+  base_state_event_basis_sequence: 99,
+}, /ahead of the derived state event basis head/);
 
 test("a markdown basis admits the real sequence 0 as unverifiable", () => {
   // Producer-consumer contract (review round 6 counterexample 2): a goal
@@ -345,35 +347,13 @@ test("a zero base sequence under an event-log basis fails closed", () => {
   );
 });
 
-test("a negative base sequence is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            base_state_event_basis_sequence: -1,
-          },
-        }),
-      ),
-    /must be a non-negative integer/,
-  );
-});
+rejectProposal("a negative base sequence is rejected", {
+  base_state_event_basis_sequence: -1,
+}, /must be a non-negative integer/);
 
-test("an unknown amendment class is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            amendment_class: "emergency_powers",
-          },
-        }),
-      ),
-    /amendment class is unsupported/,
-  );
-});
+rejectProposal("an unknown amendment class is rejected", {
+  amendment_class: "emergency_powers",
+}, /amendment class is unsupported/);
 
 test("every amendment class in the RFC table is admissible", () => {
   for (const amendmentClass of [
@@ -392,116 +372,39 @@ test("every amendment class in the RFC table is admissible", () => {
   }
 });
 
-test("a base digest that is not sha256 hex is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            base_source_basis_digest: "md5:zz",
-          },
-        }),
-      ),
-    /sha256/,
-  );
-});
+rejectProposal("a base digest that is not sha256 hex is rejected", {
+  base_source_basis_digest: "md5:zz",
+}, /sha256/);
 
-test("duplicate affected todo ids are rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            affected_todo_ids: ["todo_stage2_a", "todo_stage2_a"],
-          },
-        }),
-      ),
-    /duplicate todo_id/,
-  );
-});
+rejectProposal("duplicate affected todo ids are rejected", {
+  affected_todo_ids: ["todo_stage2_a", "todo_stage2_a"],
+}, /duplicate todo_id/);
 
-test("duplicate evidence pointers are rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            evidence_refs: [
-              "evidence:evt_stage2_001",
-              "evidence:evt_stage2_001",
-            ],
-          },
-        }),
-      ),
-    /duplicate pointer/,
-  );
-});
+rejectProposal("duplicate evidence pointers are rejected", {
+  evidence_refs: [
+    "evidence:evt_stage2_001",
+    "evidence:evt_stage2_001",
+  ],
+}, /duplicate pointer/);
 
-test("evidence pointers over the budget are rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            evidence_refs: Array.from(
-              { length: 9 },
-              (_, index) => `evidence:evt_stage2_${index}`,
-            ),
-          },
-        }),
-      ),
-    /exceeds 8 pointers/,
-  );
-});
+rejectProposal("evidence pointers over the budget are rejected", {
+  evidence_refs: Array.from(
+    { length: 9 },
+    (_, index) => `evidence:evt_stage2_${index}`,
+  ),
+}, /exceeds 8 pointers/);
 
-test("an over-long evidence pointer is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            evidence_refs: ["evidence:" + "x".repeat(200)],
-          },
-        }),
-      ),
-    /exceeds 200 characters/,
-  );
-});
+rejectProposal("an over-long evidence pointer is rejected", {
+  evidence_refs: ["evidence:" + "x".repeat(200)],
+}, /exceeds 200 characters/);
 
-test("a proposal with no changed statement is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            changed: [],
-          },
-        }),
-      ),
-    /goal_amendment_proposal.changed requires at least 1/,
-  );
-});
+rejectProposal("a proposal with no changed statement is rejected", {
+  changed: [],
+}, /goal_amendment_proposal.changed requires at least 1/);
 
-test("a proposal with no retained statement is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            retained: [],
-          },
-        }),
-      ),
-    /goal_amendment_proposal.retained requires at least 1/,
-  );
-});
+rejectProposal("a proposal with no retained statement is rejected", {
+  retained: [],
+}, /goal_amendment_proposal.retained requires at least 1/);
 
 test("a missing replan obligation id is rejected", () => {
   const proposal = baseRequest().proposal as Record<string, unknown>;
@@ -512,20 +415,9 @@ test("a missing replan obligation id is rejected", () => {
   );
 });
 
-test("a malformed proposal id is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            proposal_id: "proposal-1",
-          },
-        }),
-      ),
-    /gap_<slug>/,
-  );
-});
+rejectProposal("a malformed proposal id is rejected", {
+  proposal_id: "proposal-1",
+}, /gap_<slug>/);
 
 test("a request schema mismatch is rejected", () => {
   assert.throws(
@@ -570,68 +462,24 @@ test("the proposal digest is deterministic and content-bound", () => {
   assert.notEqual(third.proposal_digest, first.proposal_digest);
 });
 
-test("an empty evidence_refs array is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            evidence_refs: [],
-          },
-        }),
-      ),
-    /requires at least one pointer/,
-  );
-});
+rejectProposal("an empty evidence_refs array is rejected", {
+  evidence_refs: [],
+}, /requires at least one pointer/);
 
-test("affected todo ids over the budget are rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            affected_todo_ids: Array.from(
-              { length: 17 },
-              (_, index) => `todo_stage2_${index}`,
-            ),
-          },
-        }),
-      ),
-    /exceeds 16 ids/,
-  );
-});
+rejectProposal("affected todo ids over the budget are rejected", {
+  affected_todo_ids: Array.from(
+    { length: 17 },
+    (_, index) => `todo_stage2_${index}`,
+  ),
+}, /exceeds 16 ids/);
 
-test("a malformed affected todo id is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            affected_todo_ids: ["todo-stage2-a"],
-          },
-        }),
-      ),
-    /must be a valid Todo id/,
-  );
-});
+rejectProposal("a malformed affected todo id is rejected", {
+  affected_todo_ids: ["todo-stage2-a"],
+}, /must be a valid Todo id/);
 
-test("a blank stopped statement is rejected", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            stopped: ["   "],
-          },
-        }),
-      ),
-    /stopped\[0\] must be a non-empty statement/,
-  );
-});
+rejectProposal("a blank stopped statement is rejected", {
+  stopped: ["   "],
+}, /stopped\[0\] must be a non-empty statement/);
 
 test("replan obligation ids follow the normalize_todo_replan_obligation_id contract", () => {
   // The repository authority is TODO_REPLAN_OBLIGATION_ID_PATTERN:
@@ -677,35 +525,13 @@ test("replan obligation ids follow the normalize_todo_replan_obligation_id contr
   }
 });
 
-test("a replan obligation id absent from the inventory fails closed", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            replan_obligation_id: "replan-deadbeefdeadbeef",
-          },
-        }),
-      ),
-    /does not match an open replan obligation of goal goal-stage2: replan-deadbeefdeadbeef/,
-  );
-});
+rejectProposal("a replan obligation id absent from the inventory fails closed", {
+  replan_obligation_id: "replan-deadbeefdeadbeef",
+}, /does not match an open replan obligation of goal goal-stage2: replan-deadbeefdeadbeef/);
 
-test("an affected todo absent from the inventory fails closed", () => {
-  assert.throws(
-    () =>
-      admitGoalAmendmentProposal(
-        baseRequest({
-          proposal: {
-            ...baseRequest().proposal,
-            affected_todo_ids: ["todo_stage2_a", "todo_missing"],
-          },
-        }),
-      ),
-    /references a todo that is not open on goal goal-stage2: todo_missing/,
-  );
-});
+rejectProposal("an affected todo absent from the inventory fails closed", {
+  affected_todo_ids: ["todo_stage2_a", "todo_missing"],
+}, /references a todo that is not open on goal goal-stage2: todo_missing/);
 
 test("a closed obligation in the inventory is a decode rejection", () => {
   // Python filters settled obligations before building the inventory; a

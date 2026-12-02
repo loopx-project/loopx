@@ -4,6 +4,7 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -124,6 +125,16 @@ def _result(path: Path, fingerprint: str, **overrides: object) -> Path:
     return path
 
 
+def _prepare_app_change(repo: Path, registry: Path) -> dict[str, Any]:
+    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+    return build_change_quality_prepare_packet(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        repo_path=repo,
+        base_ref="HEAD",
+    )
+
+
 def test_policy_defaults_off_and_configures_independent_controls(
     tmp_path: Path,
 ) -> None:
@@ -231,13 +242,7 @@ def test_prepare_projects_repository_context_and_required_review_lenses(
 def test_result_rejects_legacy_lens_table(tmp_path: Path) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "legacy-table.json",
         prepared["scope"]["scope_fingerprint"],
@@ -261,13 +266,7 @@ def test_sparse_result_derives_inactive_guardrails_without_agent_rows(
 ) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "sparse.json",
         prepared["scope"]["scope_fingerprint"],
@@ -304,13 +303,7 @@ def test_result_evidence_must_reference_projected_scope(tmp_path: Path) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
     (repo / "AGENTS.md").write_text("# Review the exact diff.\n", encoding="utf-8")
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "unknown-evidence.json",
         prepared["scope"]["scope_fingerprint"],
@@ -396,13 +389,7 @@ def test_five_pr_calibration_replays_substantive_simplify_receipts() -> None:
 def test_failed_validation_cannot_produce_passing_receipt(tmp_path: Path) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
@@ -433,13 +420,7 @@ def test_failed_validation_cannot_produce_passing_receipt(tmp_path: Path) -> Non
 def test_skipped_required_validation_is_derived_as_blocking(tmp_path: Path) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
@@ -477,13 +458,7 @@ def test_skipped_required_validation_is_derived_as_blocking(tmp_path: Path) -> N
 def test_verification_revalidates_stored_result_semantics(tmp_path: Path) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
@@ -516,13 +491,7 @@ def test_verification_revalidates_stored_result_semantics(tmp_path: Path) -> Non
 def test_verification_rejects_v1_receipt(tmp_path: Path) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
@@ -561,13 +530,7 @@ def test_exact_scope_receipt_becomes_stale_after_any_diff_change(
 ) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
@@ -690,13 +653,7 @@ def test_receipt_identity_is_stable_from_repository_subdirectories(
     _enable(registry)
     nested = repo / "src"
     nested.mkdir()
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
@@ -727,13 +684,7 @@ def test_safe_fix_result_is_rejected_when_policy_forbids_mutation(
 ) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry, safe_fix=False, strict_receipt=False)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
@@ -762,13 +713,7 @@ def test_unresolved_blocker_cannot_produce_passing_receipt(
 ) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
-    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    prepared = build_change_quality_prepare_packet(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    prepared = _prepare_app_change(repo, registry)
     result_path = _result(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
