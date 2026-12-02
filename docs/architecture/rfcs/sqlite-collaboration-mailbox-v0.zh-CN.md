@@ -46,7 +46,7 @@ A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox �
 
 ### Peer 租约接管
 
-已采纳请求在关联 Todo 换人后仍保留原接收者和 Todo 引用。读回确认已换人时，原接收者看到交接提示并保留原回传义务。当前接手者可接受一条重新寻址、关联同一 Todo 的请求。过期接管由 Todo 权威完成，拒绝旧租约提交。新接手者提交完成前校验实际制品，发起者在消费前独立检查返回结果。[File 与 SQLite Goal 回归](../../../tests/control_plane/test_peer_lease_handoff.py)
+已采纳请求在关联 Todo 换人后仍保留原接收者和 Todo 引用。读回时在已确认交接的 Todo ID 上区分仍开放和已完成的工作，保护后继执行人身份与 Todo 正文。若原接收者还有开放的关联工作，先用带剩余工作的部分结果报告交接。证据不可用时仍提示恢复。最终结论提交前保留原回传义务。当前接手者可接受一条重新寻址、关联同一 Todo 的请求。过期接管由 Todo 权威完成，拒绝旧租约提交。新接手者提交完成前校验实际制品，发起者在消费前独立检查返回结果。[File 与 SQLite Goal 回归](../../../tests/control_plane/test_peer_lease_handoff.py)
 
 ## 故障验收
 
