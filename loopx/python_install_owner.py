@@ -279,11 +279,16 @@ _CORE_DEPENDENCY_CONSTRAINT = re.compile(
 def core_upgrade_requires_matched_release() -> bool:
     """Preserve installed Core constraints that can apply to this environment."""
     try:
-        return any(
-            _CORE_DEPENDENCY_CONSTRAINT.match(requirement) and _core_constraint_applies(requirement, installed)
-            for installed in distributions()
-            for requirement in installed.requires or ()
-        )
+        for installed in distributions():
+            metadata = installed.metadata
+            if metadata is None or not metadata.get("Name"):
+                return True
+            if any(
+                _CORE_DEPENDENCY_CONSTRAINT.match(requirement) and _core_constraint_applies(requirement, installed)
+                for requirement in installed.requires or ()
+            ):
+                return True
+        return False
     except (OSError, UnicodeError):
         # Unreadable peer metadata may contain a constraint on Core.
         return True

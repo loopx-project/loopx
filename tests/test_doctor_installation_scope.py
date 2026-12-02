@@ -682,6 +682,23 @@ def test_core_install_detects_reverse_dependency_from_installed_metadata(
     assert installation["requires_matched_release"] is constrained
 
 
+@pytest.mark.parametrize("metadata_state", ["missing", "directory", "healthy"])
+def test_core_upgrade_with_peer_without_reported_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata_state: str,
+) -> None:
+    peer = tmp_path / "sample_peer-1.dist-info"
+    peer.mkdir()
+    (peer / "RECORD").write_text("sample_peer.py,,\n", encoding="utf-8")
+    metadata = peer / "METADATA"
+    if metadata_state == "directory":
+        metadata.mkdir()
+    elif metadata_state == "healthy":
+        metadata.write_text("Name: sample-peer\nVersion: 1\n", encoding="utf-8")
+    monkeypatch.setattr(python_install_owner, "distributions", lambda: distributions(path=[str(tmp_path)]))
+
+    assert python_install_owner.core_upgrade_requires_matched_release() is (metadata_state != "healthy")
+
+
 def test_read_editable_direct_url_rejects_null_dir_info_and_unreadable_file_on_path_distribution(
     tmp_path: Path,
 ) -> None:
