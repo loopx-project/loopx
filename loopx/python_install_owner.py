@@ -88,6 +88,34 @@ def distribution_recorded_files(installed: Distribution) -> list[tuple[str, Path
     return entries
 
 
+def read_editable_direct_url(installed: Distribution) -> bool | None:
+    """Inspect ``direct_url.json`` for editable metadata, returning ``None`` when malformed."""
+    try:
+        raw_direct_url = installed.read_text("direct_url.json")
+        if raw_direct_url is None:
+            dist_path = getattr(installed, "_path", None)
+            if isinstance(dist_path, (str, os.PathLike)):
+                direct_url_path = Path(dist_path) / "direct_url.json"
+                try:
+                    direct_url_path.lstat()
+                except FileNotFoundError:
+                    raw_direct_url = None
+                else:
+                    # PathDistribution.read_text swallows PermissionError and IsADirectoryError as None.
+                    raw_direct_url = direct_url_path.read_text(encoding="utf-8")
+        direct_url = json.loads(raw_direct_url) if raw_direct_url is not None else {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(direct_url, dict):
+        return None
+    if "dir_info" in direct_url:
+        dir_info = direct_url["dir_info"]
+        if not isinstance(dir_info, dict):
+            return None
+        return bool(dir_info.get("editable"))
+    return False
+
+
 def inspect_builtin_capability_distribution(
     distribution_name: str,
     modules: tuple[str, ...],
@@ -133,8 +161,9 @@ def inspect_builtin_capability_distribution(
             "unowned_resources": [],
         }
 
-    direct_url = json.loads(implementation.read_text("direct_url.json") or "{}")
-    editable = bool(direct_url.get("dir_info", {}).get("editable"))
+    editable_flag = read_editable_direct_url(implementation)
+    invalid_metadata = editable_flag is None
+    editable = bool(editable_flag)
     entries = distribution_recorded_files(implementation)
     package_parent = Path(__file__).resolve().parent.parent
     recorded = {path.resolve() for _name, path in entries or ()}
@@ -177,6 +206,8 @@ def inspect_builtin_capability_distribution(
         reasons.append("core_distribution_missing")
     elif implementation.version != core_version:
         reasons.append("version_mismatch")
+    if invalid_metadata:
+        reasons.append("invalid_companion_metadata")
     if editable:
         reasons.append("editable_companion_unsupported")
     if missing_modules or missing_resources:
@@ -223,6 +254,13 @@ BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
 class PythonInstallOwner:
     manager: str
     environment: str | None = None
+
+
+SPLIT_UPDATE_GUIDANCE = (
+    "Install the intended split release in a separate environment and run "
+    "`loopx doctor --installation-only --deep` there. Reconcile outstanding work "
+    "before switching to that environment's executable."
+)
 
 
 def _powershell_literal(value: str) -> str:
@@ -284,6 +322,10 @@ def python_distribution_upgrade_command(
     doctor_command: str,
     distribution_name: str = "loopx",
 ) -> str | None:
+    if distribution_name == "loopx-core":
+        # Core may share its version with installed peers that pin it exactly.
+        # An unqualified package upgrade can break that composition.
+        return None
     if owner.manager == "pipx":
         package_command = f"pipx upgrade {shlex.quote(owner.environment or distribution_name)}"
     elif owner.manager == "pip":

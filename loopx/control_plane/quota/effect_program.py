@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
 
-from ..effect_runtime import _encode_rpc_json, effect_runtime_result
+from ..effect_runtime import effect_runtime_result
 from ..effect_program import (
     SETTLEMENT_IDENTITY_SCHEMA_VERSION,
     SETTLEMENT_PLAN_SCHEMA_VERSION,
@@ -31,8 +31,9 @@ from ..effect_program import (
     settlement_result_payload,
 )
 from ..goals.goal_ref_validation import exact_goal_ref
+from ..runtime.tcp_pool import encode_rpc_json
 from ..work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_INPUT_CHOICES
-from ..turn_driver.native_context_profile import NATIVE_CONTEXT_PAGE_OUTPUT_BYTES
+from ..turn_driver.native_context_profile import NATIVE_CONTEXT_PAGE_OUTPUT_BYTES, private_capture_supported
 
 _PLATFORM_IS_POSIX = os.name == "posix"
 
@@ -58,7 +59,7 @@ def _render_cli_settlement_plan(request: dict[str, Any]) -> Any:
         return effect_runtime_result("settlement.turn_scoped_cli_plan", request)
     # Key by the complete typed request, including scope and command
     # arguments. Each projection gets an independent copy to edit.
-    key = _encode_rpc_json(request)
+    key = encode_rpc_json(request)
     if key not in projections:
         projections[key] = effect_runtime_result("settlement.turn_scoped_cli_plan", request)
     return deepcopy(projections[key])
@@ -310,10 +311,6 @@ def build_turn_scoped_cli_settlement_plan(
         writeback_command(" --delivery-boundary semantic_closeout")
         + " --agent-vision-json <file>"
     )
-    # Imported here so the settlement-plan kernel stays loadable on its own: the
-    # capture-binding owner is orchestration a command template never needs.
-    from ..turn_driver.decision_capture import private_capture_supported
-
     max_output_arg = (
         f" --max-page-output-bytes {NATIVE_CONTEXT_PAGE_OUTPUT_BYTES}"
         if private_capture_supported()

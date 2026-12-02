@@ -14,7 +14,7 @@ from ..effect_program import (
     require_turn_provider_step_kind,
     settlement_result_payload,
 )
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..goals.source_session_turn_effects import (
     SOURCE_TURN_EFFECT_HOLD_SCHEMA_VERSION,
 )
@@ -434,6 +434,7 @@ def _read_prepared_effect(
         }
 
 
+@effect_runtime_request_scope()
 def execute_turn_driver_settlement(
     transaction_plan: Mapping[str, Any],
     *,

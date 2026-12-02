@@ -110,6 +110,9 @@ const MIME: Record<string, string> = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
 };
 
 /** Constant-time check of a bearer token. Hashing first makes the length comparison safe. */
@@ -421,11 +424,33 @@ export function createHttpServer(deps: HttpDeps): Server {
     // What has reached a matter: the archive the channel keeps of every signal and where it went.
     if (path === '/api/personal/signals' && method === 'GET') {
       const matterId = url.searchParams.get('matterId') ?? undefined;
-      const rows = manager.personal.store.listSignals({ ...(matterId ? { matterId } : {}), limit: 50, materialScope: manager.lark.materialScope() });
-      return sendJson(res, 200, { signals: rows.map(({ payload, disposition, ...rest }) => {
+      const outcome = url.searchParams.get('outcome');
+      if (outcome !== null && outcome !== 'unconfirmed') throw new HttpError(400, 'unsupported signal outcome filter');
+      const review = outcome === 'unconfirmed';
+      if (url.searchParams.get('view') === 'count') {
+        if (!review || matterId) throw new HttpError(400, 'the review count is global');
+        return sendJson(res, 200, { count: manager.personal.store.unconfirmedSignalCount() });
+      }
+      const at = url.searchParams.get('afterAt'), key = url.searchParams.get('afterKey');
+      if ((at !== null || key !== null) && (!review || !at || at.length > 64 || !Number.isFinite(Date.parse(at)) || !key || key.length > 240)) {
+        throw new HttpError(400, 'invalid signal review cursor');
+      }
+      const rows = manager.personal.store.listSignals({ matterId, unconfirmed: review, after: at && key ? { at, key } : undefined,
+        limit: review ? 51 : 50, materialScope: manager.lark.materialScope() });
+      const last = rows[49];
+      const nextCursor = rows.length > 50 ? { at: last.at, key: last.key } : null;
+      return sendJson(res, 200, { ...(review ? { nextCursor } : {}), signals: rows.slice(0, 50).map(({ payload, disposition, ...rest }) => {
         const signal = payload as { summary?: unknown; source?: unknown; meeting?: unknown };
-        return { ...rest, summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
+        return { ...rest, ...(disposition.outcome === 'unconfirmed' ? {
+          review: { owner: 'me', route: 'personal-router', since: rest.at, ageMs: Math.max(0, Date.now() - Date.parse(rest.at)) },
+        } : {}), summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
       }) });
+    }
+    if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'reconcile' && parts.length === 5 && method === 'POST') {
+      let key: string;
+      try { key = decodeURIComponent(parts[3]); } catch { throw new HttpError(400, 'invalid signal key'); }
+      const record = manager.lark.reconcileSignal(key);
+      return sendJson(res, 200, { key: record.key, disposition: record.disposition });
     }
     if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'material' && parts.length === 5 && method === 'GET') {
       let key: string;
@@ -716,13 +741,6 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'PUT') return sendJson(res, 200, manager.autoHandover.configure(await readJson(req)));
     }
 
-    // Auto-compact: quota-aware context compression ahead of the handover. The agent named in the
-    // settings writes the brief (a bridge to third-party models spends no official-account quota).
-    if (parts.join('/') === 'api/autocompact-settings') {
-      if (method === 'GET') return sendJson(res, 200, { settings: manager.autoCompact.settings(), status: manager.autoCompact.status() });
-      if (method === 'PUT') return sendJson(res, 200, manager.autoCompact.configure(await readJson(req)));
-    }
-
     // GET /api/agents/:id/quota: plan usage, read outside any session and cached briefly.
     // ?refresh=1 skips the cache: the dashboard's refresh button means "ask again now".
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'quota') {
@@ -961,6 +979,8 @@ export function createHttpServer(deps: HttpDeps): Server {
             sectionId: body.sectionId,
             worktree: body.worktree === true,
             scratch: body.scratch === true,
+            ...(typeof body.forkGroup === 'string' && body.forkGroup ? { forkGroup: body.forkGroup } : {}),
+            ...(body.forkKind === 'fork' || body.forkKind === 'handoff' || body.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
           }),
         );
       }
@@ -1227,6 +1247,8 @@ export function createHttpServer(deps: HttpDeps): Server {
             snoozedUntil: body.snoozedUntil,
             done: body.done,
             stage: body.stage,
+            forkGroup: body.forkGroup,
+            forkKind: body.forkKind,
             forkTag: body.forkTag,
           }),
         );
@@ -1241,9 +1263,9 @@ export function createHttpServer(deps: HttpDeps): Server {
           return n;
         };
         if (!parts[4] && url.searchParams.get('head') === '1') return sendJson(res, 200, { snapshotSeq: history.latest(threadId) });
-        if (!parts[4]) return sendJson(res, 200, await history.page(threadId, positive(url.searchParams.get('before'), true), positive(url.searchParams.get('after'), true), url.searchParams.get('chain') === '1', url.searchParams.get('forward') === '1'));
-        if (parts[4] === 'handover') return sendJson(res, 200, history.handoverInfo(threadId, url.searchParams.get('text') === '1'));
+        if (!parts[4]) return sendJson(res, 200, await history.page(threadId, positive(url.searchParams.get('before'), true), positive(url.searchParams.get('after'), true), url.searchParams.get('forward') === '1'));
         if (parts[4] === 'voice') return sendJson(res, 200, history.voiceText(threadId, url.searchParams.get('session') ?? '', positive(url.searchParams.get('cursor'), true)));
+        if (parts[4] !== 'summary' && parts[4] !== 'work' && parts[4] !== 'detail' && parts[4] !== 'tool-output') throw new HttpError(404, 'history resource not found');
         const turn = url.searchParams.get('turn');
         if (!turn) throw new HttpError(400, 'turn is required');
         if (parts[4] === 'summary') return sendJson(res, 200, history.summaryText(threadId, turn, positive(url.searchParams.get('cursor'), true), positive(url.searchParams.get('version'), true)));
@@ -1251,7 +1273,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const cursor = positive(url.searchParams.get('cursor'), true);
         const version = positive(url.searchParams.get('version'), true);
         if (cursor !== undefined && version === undefined) throw new HttpError(400, 'version is required to continue');
-        if (parts[4] === 'work') return sendJson(res, 200, await history.work(threadId, turn, id, cursor, version, url.searchParams.get('chain') === '1'));
+        if (parts[4] === 'work') return sendJson(res, 200, await history.work(threadId, turn, id, cursor, version));
         if (parts[4] === 'detail') {
           const detail = await history.detail(threadId, turn, id, cursor, version, url.searchParams.get('path') ?? undefined) as Record<string, unknown>;
           detail.fullAvailable = manager.canReadToolOutput(threadId);
@@ -1304,15 +1326,15 @@ export function createHttpServer(deps: HttpDeps): Server {
           const off = manager.subscribe(ev => {
             if (ev.threadId !== threadId) return;
             if (buffer) buffer.push(ev);
-            else writeEvent(res, url.searchParams.get('chain') === '1' ? history.handoverEvent(history.summaryEvent(ev)) : history.summaryEvent(ev));
+            else writeEvent(res, history.summaryEvent(ev));
           });
           res.once('close', off);
           try {
-            const backlog = await history.since(threadId, after, url.searchParams.get('chain') === '1');
+            const backlog = await history.since(threadId, after);
             if (res.destroyed) return off();
             openSse(res);
             writeEvent(res, { threadId, turnId: null, type: 'history.reset', seq: backlog.snapshotSeq, ts: new Date().toISOString(), data: backlog });
-            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, url.searchParams.get('chain') === '1' ? history.handoverEvent(history.summaryEvent(ev)) : history.summaryEvent(ev));
+            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, history.summaryEvent(ev));
             buffer = null;
             return finishStream(req, res, off);
           } catch (err) { off(); throw err; }
@@ -1345,10 +1367,6 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, manager.coordination?.setAutoHandover(threadId, (await readJson(req)).enabled));
       }
 
-      if (method === 'POST' && sub === 'handover-thread') {
-        const body = await readJson(req);
-        return sendJson(res, 201, await manager.createHandoverThread(threadId, body.agent, body.model, body.mode, undefined, body.takeTeam !== false));
-      }
       // POST /api/threads/:id/autotitle: the person's 「重新取名」, through the 自动取名 extension.
       if (method === 'POST' && sub === 'autotitle') {
         if (!autotitle) throw new HttpError(501, '此 daemon 没有自动取名扩展');
@@ -1359,26 +1377,11 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET' && sub === 'brief') return sendJson(res, 200, manager.threadBrief(threadId));
       // POST /api/threads/:id/retry: send the failed ask again, the person's 「接着做」.
       if (method === 'POST' && sub === 'retry') return sendJson(res, 200, await manager.retryFailedTurn(threadId));
-      if (method === 'POST' && sub === 'takeover') {
-        const body = await readJson(req);
-        return sendJson(res, 201, await manager.takeOver(threadId, body.agent, body.model, body.note, body.references, true));
-      }
-      if (method === 'DELETE' && sub === 'handover-link') {
-        return sendJson(res, 200, manager.detachAutomaticHandover(threadId));
-      }
-
-      if (method === 'POST' && sub === 'handover') {
-        // Asks the thread's agent to write a summary for another agent; the GET reads it back.
-        const body = await readJson(req);
-        return sendJson(res, 202, await manager.startHandover(threadId, String(body.target ?? '')));
-      }
       if (method === 'GET' && sub === 'handover') {
         return sendJson(
           res,
           200,
-          // The clean brief of the auto handover: where to look with `loochat`, a few lines of progress,
-          // and the interrupted ask when the thread ends on a failure.
-          await manager.handoverSummary(threadId, url.searchParams.get('turn'), { carryFailed: true }),
+          await manager.handoverSummary(threadId, { carryFailed: true }),
         );
       }
 
@@ -1586,22 +1589,32 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, await manager.syncThread(threadId));
       }
 
-      if (method === 'GET' && sub === 'fork-options') return sendJson(res, 200, await manager.forkOptions(threadId));
+      if (method === 'GET' && sub === 'fork-options') {
+        return sendJson(res, 200, await manager.forkOptions(threadId, { lightweight: url.searchParams.get('lightweight') === '1' }));
+      }
 
       if (method === 'POST' && sub === 'fork') {
-        // An empty body copies the whole thread; `turnId` names the turn the copy ends with.
-        const body = await readJson(req);
+        // An empty body copies the whole thread; `turnId` names the turn the copy ends with;
+        // `lightweight: true` opens a fresh session on any agent/model with a 0-token progress anchor.
+        const body = await readJson(req, MAX_TURN_BODY);
         return sendJson(
           res,
           201,
           await manager.forkThread(threadId, {
             ...(typeof body?.turnId === 'string' ? { turnId: body.turnId } : {}),
             ...(typeof body?.agent === 'string' && body.agent.trim() ? { agent: body.agent.trim() } : {}),
+            ...(typeof body?.model === 'string' && body.model ? { model: body.model } : body?.model === null ? { model: null } : {}),
+            ...(typeof body?.effort === 'string' && body.effort ? { effort: body.effort } : body?.effort === null ? { effort: null } : {}),
+            ...(typeof body?.speed === 'string' && body.speed ? { speed: body.speed } : body?.speed === null ? { speed: null } : {}),
             worktree: body?.worktree === true,
             ...(body?.grouped === true ? { grouped: true } : {}),
             ...(body?.lightweight === true ? { lightweight: true } : {}),
+            ...(body?.continueFromSource === true ? { continueFromSource: true } : {}),
+            ...(body?.forkKind === 'fork' || body?.forkKind === 'handoff' || body?.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
             ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
             ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
+            ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
+            ...(Array.isArray(body?.references) && body.references.length ? { references: body.references } : {}),
           }),
         );
       }

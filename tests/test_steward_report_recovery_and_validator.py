@@ -377,6 +377,26 @@ def test_frozen_report_recovers_host_result_contract_failure_without_model_call(
     assert task["status"] == "done"
 
 
+def _flexible_executor(defaults):
+    return {
+        "schema_version": "manager_executor_allocation_v0",
+        "selection_policy": "flexible",
+        "allocation_reason": "flexible_availability_fallback",
+        "executor_endpoint": "antigravity",
+        "executor_endpoint_source": "flexible_pool",
+        "executor_endpoint_default_reason": "",
+        "configured_endpoint": "codex",
+        "eligible_endpoints": ["codex", "antigravity"],
+        "configuration_revision": defaults["configuration_revision"],
+        "available": True,
+        "model": "gemini-4-carbon-high",
+        "model_source": "vendor_default",
+        "reasoning_effort": "high",
+        "configured_model": "gpt-6.2-sol",
+        "configured_reasoning_effort": "xhigh",
+    }
+
+
 def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_without_codex_spawn(
     steward, tmp_path, monkeypatch, caplog,
 ):
@@ -406,23 +426,7 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     store.update_turn(sid, turn_switch["turn_id"], status="queued")
     store.update_session(sid, status="ready", active_turn_id=turn_switch["turn_id"], agent_model_id="gpt-6.2-sol")
     session = store.load_session(sid)
-    allocation = {
-        "schema_version": "manager_executor_allocation_v0",
-        "selection_policy": "flexible",
-        "allocation_reason": "flexible_availability_fallback",
-        "executor_endpoint": "antigravity",
-        "executor_endpoint_source": "flexible_pool",
-        "executor_endpoint_default_reason": "",
-        "configured_endpoint": "codex",
-        "eligible_endpoints": ["codex", "antigravity"],
-        "configuration_revision": defaults["configuration_revision"],
-        "available": True,
-        "model": "gemini-4-carbon-high",
-        "model_source": "vendor_default",
-        "reasoning_effort": "high",
-        "configured_model": "gpt-6.2-sol",
-        "configured_reasoning_effort": "xhigh",
-    }
+    allocation = _flexible_executor(defaults)
     store.update_session(
         sid,
         status="ready",
@@ -642,23 +646,7 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
     store.update_turn(sid, turn_switch["turn_id"], status="queued")
     store.update_session(sid, status="ready", active_turn_id=turn_switch["turn_id"], agent_model_id="gpt-6.2-sol")
     session = store.load_session(sid)
-    allocation = {
-        "schema_version": "manager_executor_allocation_v0",
-        "selection_policy": "flexible",
-        "allocation_reason": "flexible_availability_fallback",
-        "executor_endpoint": "antigravity",
-        "executor_endpoint_source": "flexible_pool",
-        "executor_endpoint_default_reason": "",
-        "configured_endpoint": "codex",
-        "eligible_endpoints": ["codex", "antigravity"],
-        "configuration_revision": defaults["configuration_revision"],
-        "available": True,
-        "model": "gemini-4-carbon-high",
-        "model_source": "vendor_default",
-        "reasoning_effort": "high",
-        "configured_model": "gpt-6.2-sol",
-        "configured_reasoning_effort": "xhigh",
-    }
+    allocation = _flexible_executor(defaults)
     store.update_session(
         sid,
         status="ready",
@@ -908,7 +896,10 @@ def test_steward_antigravity_exhausted_timeout_recovery_advances_at_next_boundar
         assert latest["due_at"] == old["next_due_at"]
         assert done["loopx_request"]["report_window_id"] == latest["window_id"]
         assert done["loopx_request"]["todo_id"] != old_todo_id
-        superseded = json.loads((reports.root / "goals" / actor["goal_id"] / "periodic_reports" / "superseded-cadence" / f"{old['window_id']}.json").read_text())
+        latest_journal = read_cadence_journal(runtime_root=reports.root, goal_id=actor["goal_id"])
+        archive_dir = reports.root / "goals" / actor["goal_id"] / "periodic_reports/superseded-cadence"
+        archive = archive_dir / f"{latest_journal['supersedes']}.json"
+        superseded = json.loads(archive.read_text())
         assert superseded == previous_journal
         proof = json.loads((old_folder / REPORT_FAILURE_PROOF).read_text())
         assert proof["adapter_kind"] == "antigravity_ls"

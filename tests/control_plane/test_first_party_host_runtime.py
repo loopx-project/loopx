@@ -196,13 +196,17 @@ def test_source_profile_initializes_absent_state_with_exact_goal_ref(
     }
 
 
+def _admit_release_instance(registry):
+    return FirstPartyHostGoalAdmission.for_plan(
+        registry_path=registry, goal_id="release",
+        planned_goal_ref={"goal_id": "release", "goal_instance_id": INSTANCE_A},
+    )
+
+
 def test_source_lifetime_does_not_nest_legacy_launch_quota_reader(tmp_path: Path) -> None:
     registry = tmp_path / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry, goal_id="release",
-        planned_goal_ref={"goal_id": "release", "goal_instance_id": INSTANCE_A},
-    ).with_launch_decision(
+    admission = _admit_release_instance(registry).with_launch_decision(
         lambda _registry: pytest.fail("legacy quota admission nested inside source guard"),
     )
     with admission.launch_lifetime(operation="fixture_exact_source_lifetime"):
@@ -218,14 +222,7 @@ def test_source_profile_rejects_legacy_host_state_without_rewriting_it(
 ) -> None:
     registry = tmp_path / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="release",
-        planned_goal_ref={
-            "goal_id": "release",
-            "goal_instance_id": INSTANCE_A,
-        },
-    )
+    admission = _admit_release_instance(registry)
     state = {"goal_id": "release"}
     initialized: list[dict[str, str]] = []
 
@@ -240,12 +237,8 @@ def test_source_profile_rejects_legacy_host_state_without_rewriting_it(
     assert initialized == []
 
 
-def test_late_result_is_rejected_after_goal_recreation(
-    tmp_path: Path,
-) -> None:
-    registry = tmp_path / ".loopx" / "registry.json"
-    _write_source_registry(registry, INSTANCE_A)
-    admission = FirstPartyHostGoalAdmission.for_plan(
+def _admit_captured_release(registry):
+    return FirstPartyHostGoalAdmission.for_plan(
         registry_path=registry,
         goal_id="release",
         planned_goal_ref=capture_first_party_host_goal_ref(
@@ -253,6 +246,14 @@ def test_late_result_is_rejected_after_goal_recreation(
             goal_id="release",
         ),
     )
+
+
+def test_late_result_is_rejected_after_goal_recreation(
+    tmp_path: Path,
+) -> None:
+    registry = tmp_path / ".loopx" / "registry.json"
+    _write_source_registry(registry, INSTANCE_A)
+    admission = _admit_captured_release(registry)
     _replace_goal_instance(registry, INSTANCE_B)
     commits: list[str] = []
 
@@ -268,14 +269,7 @@ def test_post_writeback_scope_rejects_a_recreated_goal(
 ) -> None:
     registry = tmp_path / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="release",
-        planned_goal_ref=capture_first_party_host_goal_ref(
-            registry_path=registry,
-            goal_id="release",
-        ),
-    )
+    admission = _admit_captured_release(registry)
     _replace_goal_instance(registry, INSTANCE_B)
     callbacks: list[str] = []
 
@@ -292,14 +286,7 @@ def test_post_writeback_scope_blocks_goal_recreation_until_dispatch_finishes(
 ) -> None:
     registry = tmp_path / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="release",
-        planned_goal_ref=capture_first_party_host_goal_ref(
-            registry_path=registry,
-            goal_id="release",
-        ),
-    )
+    admission = _admit_captured_release(registry)
     dispatch_started = threading.Event()
     allow_dispatch = threading.Event()
     recreation_finished = threading.Event()
@@ -340,14 +327,7 @@ def test_source_result_fails_closed_when_registry_is_unavailable(
     if registry_state == "unreadable":
         registry.parent.mkdir(parents=True)
         registry.write_text("{not-json", encoding="utf-8")
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="release",
-        planned_goal_ref={
-            "goal_id": "release",
-            "goal_instance_id": INSTANCE_A,
-        },
-    )
+    admission = _admit_release_instance(registry)
     commits: list[str] = []
 
     with pytest.raises(FirstPartyHostRuntimeRejected) as exc_info:
@@ -381,14 +361,7 @@ def test_result_commit_and_recreation_are_serialized_by_the_lifetime_guard(
 ) -> None:
     registry = tmp_path / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="release",
-        planned_goal_ref=capture_first_party_host_goal_ref(
-            registry_path=registry,
-            goal_id="release",
-        ),
-    )
+    admission = _admit_captured_release(registry)
     commit_started = threading.Event()
     allow_commit = threading.Event()
     recreation_finished = threading.Event()
@@ -470,3 +443,62 @@ def test_legacy_mirror_source_witness_requires_fresh_plan_after_independent_chan
             pytest.fail("a mirror cannot override a changed source witness")
     with plan().launch_lifetime(operation="fixture_fresh_source_launch"):
         assert mirror.read_bytes() == before
+
+
+def test_turn_effect_admission_prepare_and_release_share_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.effect_program import SettlementStepKind
+    from loopx.control_plane.goals import source_session_turn_effects
+
+    runtime = (tmp_path / "runtime").resolve()
+    registry = tmp_path / ".loopx" / "registry.json"
+    with source_session_registry_transaction(
+        registry,
+        operation="first_party_host_runtime_request_scope",
+        create=lambda: {**_source_registry(INSTANCE_A), "common_runtime_root": str(runtime)},
+    ) as transaction:
+        payload = transaction.payload_copy()
+        payload["goals"] = _source_registry(INSTANCE_A)["goals"]
+        payload["common_runtime_root"] = str(runtime)
+        transaction.commit(payload)
+
+    turn_digest = "a" * 64
+    journal_path = runtime / "goals" / "release" / "turns" / f"{turn_digest}.json"
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    admission = _admit_release_instance(registry)
+    turn_effects = admission.turn_effect_admission(
+        turn_key=f"sha256:{turn_digest}",
+        journal_path=journal_path,
+    )
+    assert turn_effects is not None
+
+    seen_by_phase: dict[str, list[object | None]] = {"prepare": [], "release": []}
+    phase = "prepare"
+    orig_decision = source_session_turn_effects._decision
+
+    def spy_decision(method: str, facts):
+        seen_by_phase[phase].append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_decision(method, facts)
+
+    monkeypatch.setattr(source_session_turn_effects, "_decision", spy_decision)
+
+    def record_persist(admission_payload: dict[str, object]) -> None:
+        assert admission_payload["goal_id" if "goal_id" in admission_payload else "profile_id"]
+        seen_by_phase[phase].append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    turn_effects.prepare(SettlementStepKind.DURABLE_WRITEBACK, "claim-ref", record_persist)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    phase = "release"
+    turn_effects.release(SettlementStepKind.DURABLE_WRITEBACK, "claim-ref", record_persist)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    for key in ("prepare", "release"):
+        tokens = seen_by_phase[key]
+        assert len(tokens) == 2
+        assert all(token is not None for token in tokens)
+        assert len({id(token) for token in tokens}) == 1

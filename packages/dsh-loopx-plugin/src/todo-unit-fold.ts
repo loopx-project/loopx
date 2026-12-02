@@ -8,6 +8,9 @@ export const TODO_UNIT_FOLD_SCHEMA_VERSION = 'loopx_semantic_unit_fold_swap_v0' 
 export const DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS = 64
 export const DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR = 20
 export const DEFAULT_TODO_FOLD_MAX_OBS_BYTES = 16_384
+export const MAX_TODO_FOLD_FAILURE_FACTS = 32
+export const MAX_TODO_FOLD_OPEN_OBLIGATIONS = 64
+export const MAX_TODO_FOLD_FACT_LENGTH = 512
 
 const BARE_SHA256_RE = /^[a-f0-9]{64}$/u
 const DISALLOWED_SHELL_OPERATORS = new Set([';', '|', '&', '&&', '||', '>', '>>', '<', '<<', '<<<', '(', ')'])
@@ -39,6 +42,16 @@ export interface TodoUnitFoldPolicy {
   readonly coldPrefillAmortizationTokens?: number | undefined
   readonly maxObsOutputBytes?: number | undefined
   readonly rejectOnTruncation?: boolean | undefined
+  readonly obsNextCmd?: TodoUnitObsNextCommand | undefined
+  readonly resolveObsNextCmd?: ((context: {
+    readonly goalId: string
+    readonly agentId: string
+    readonly settledTodoId: string
+    readonly nextTodoId?: string | undefined
+    readonly quota: Record<string, unknown>
+  }) => TodoUnitObsNextCommand | undefined) | undefined
+  readonly defaultFailureFacts?: readonly string[] | undefined
+  readonly defaultOpenObligations?: readonly string[] | undefined
 }
 
 export interface TodoUnitAnchorInput {
@@ -99,6 +112,8 @@ export interface TodoUnitFoldRequest {
   readonly baselineTokens?: number | undefined
   readonly replacementTokens?: number | undefined
   readonly quiescentBoundary?: boolean | undefined
+  readonly nonQuiescentReason?: string | undefined
+  readonly expectedTailSeqs?: readonly SessionSeq[] | undefined
   readonly failureFacts?: readonly string[] | undefined
   readonly openObligations?: readonly string[] | undefined
 }
@@ -168,21 +183,27 @@ function approximateTokens(text: string): number {
   return bytes === 0 ? 0 : Math.ceil(bytes / 4)
 }
 
-function cleanFacts(values: readonly string[] | undefined, limit: number): string[] {
-  if (!Array.isArray(values)) return []
+function mergeFactLists(
+  primary: readonly string[] | undefined,
+  secondary?: readonly string[] | undefined,
+): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const item of values) {
-    if (typeof item !== 'string') continue
-    const trimmed = item.trim()
-    if (!trimmed) continue
-    const bounded = trimmed.length > 512 ? `${trimmed.slice(0, 509)}...` : trimmed
-    if (seen.has(bounded)) continue
-    seen.add(bounded)
-    out.push(bounded)
-    if (out.length >= limit) break
+  for (const list of [primary, secondary]) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (!trimmed || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
   }
   return out
+}
+
+function exceedsFactBudget(values: readonly string[], maxCount: number): boolean {
+  return values.length > maxCount || values.some(item => item.length > MAX_TODO_FOLD_FACT_LENGTH)
 }
 
 function splitCommandTokens(rawCommand: string | readonly string[]): string[] | null {
@@ -373,56 +394,74 @@ export function recordDshTodoUnitAnchor(
   return { ...core, anchorSha256 }
 }
 
-export function applyTodoUnitFoldAndPrefetch(
+export type TodoUnitFoldPreflight =
+  | {
+    readonly ok: true
+    readonly policy: TodoUnitFoldPolicy
+    readonly anchor: TodoUnitAnchor
+    readonly receipt: TodoUnitCompletionReceipt
+    readonly livePrefixDigest: string
+    readonly shadowedSeqs: readonly SessionSeq[]
+    readonly startSeq: SessionSeq
+    readonly endSeq: SessionSeq
+    readonly preservedFailureFacts: readonly string[]
+    readonly preservedOpenObligations: readonly string[]
+  }
+  | {
+    readonly ok: false
+    readonly outcome: TodoUnitFoldOutcome
+  }
+
+export function preflightTodoUnitFoldForObs(
   session: Session,
   policy: TodoUnitFoldPolicy | undefined,
   request: TodoUnitFoldRequest,
   storedAnchor?: TodoUnitAnchor,
-): TodoUnitFoldOutcome {
+): TodoUnitFoldPreflight {
   const receipt = request.completionReceipt
-  const preservedFailureFacts = cleanFacts(receipt?.failureFacts ?? request.failureFacts, 32)
-  const preservedOpenObligations = cleanFacts(receipt?.openObligations ?? request.openObligations, 64)
+  const preservedFailureFacts = mergeFactLists(receipt?.failureFacts, request.failureFacts)
+  const preservedOpenObligations = mergeFactLists(receipt?.openObligations, request.openObligations)
 
   const keepRawOutcome = (
     status: 'disabled' | 'fallback_keep_raw',
     reason: string,
-    baselineTokens: number | null = request.baselineTokens ?? null,
-    replacementTokens: number | null = request.replacementTokens ?? null,
     prefixDigest: string | null = null,
-    obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null,
-  ): TodoUnitFoldOutcome => ({
-    schemaVersion: TODO_UNIT_FOLD_SCHEMA_VERSION,
-    operator: 'KeepRaw',
-    status,
-    fallbackReason: reason,
-    preservesRawState: true,
-    preservesPrefixKv: true,
-    todoId: request.todoId,
-    turnInstanceId: request.turnInstanceId,
-    contextEpoch: request.contextEpoch,
-    prefixDigest,
-    reclaimRange: null,
-    reclaimSeqRange: null,
-    foldedEventSeq: null,
-    receiptMu: null,
-    obsNextCmd: obsMeta,
-    replacementText: null,
-    preservedFailureFacts,
-    preservedOpenObligations,
-    baselineTokens,
-    replacementTokens,
-    netSavingsTokens: null,
-    amortizedNetSavingsTokens: null,
-    errorObservation: status === 'disabled'
-      ? null
-      : `Todo-unit fold rolled back atomically to KeepRaw (${reason}).`,
+  ): TodoUnitFoldPreflight => ({
+    ok: false,
+    outcome: {
+      schemaVersion: TODO_UNIT_FOLD_SCHEMA_VERSION,
+      operator: 'KeepRaw',
+      status,
+      fallbackReason: reason,
+      preservesRawState: true,
+      preservesPrefixKv: true,
+      todoId: request.todoId,
+      turnInstanceId: request.turnInstanceId,
+      contextEpoch: request.contextEpoch,
+      prefixDigest,
+      reclaimRange: null,
+      reclaimSeqRange: null,
+      foldedEventSeq: null,
+      receiptMu: null,
+      obsNextCmd: null,
+      replacementText: null,
+      preservedFailureFacts,
+      preservedOpenObligations,
+      baselineTokens: request.baselineTokens ?? null,
+      replacementTokens: request.replacementTokens ?? null,
+      netSavingsTokens: null,
+      amortizedNetSavingsTokens: null,
+      errorObservation: status === 'disabled'
+        ? null
+        : `Todo-unit fold rolled back atomically to KeepRaw (${reason}).`,
+    },
   })
 
   if (policy?.enabled !== true) {
     return keepRawOutcome('disabled', 'disabled')
   }
   if (request.quiescentBoundary === false) {
-    return keepRawOutcome('fallback_keep_raw', 'non_quiescent_boundary')
+    return keepRawOutcome('fallback_keep_raw', request.nonQuiescentReason ?? 'non_quiescent_boundary')
   }
 
   const anchor = request.anchor ?? storedAnchor
@@ -469,49 +508,135 @@ export function applyTodoUnitFoldAndPrefetch(
   }
   const livePrefixDigest = deriveMessagesPrefixDigest(session, anchor.prefixNodeCount)
   if (livePrefixDigest !== anchor.prefixDigest) {
-    return keepRawOutcome('fallback_keep_raw', 'prefix_digest_mismatch', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'prefix_digest_mismatch', livePrefixDigest)
   }
 
   const shadowedSeqs = nodes.slice(anchor.prefixNodeCount)
+  if (
+    request.expectedTailSeqs !== undefined
+    && (
+      shadowedSeqs.length !== request.expectedTailSeqs.length
+      || shadowedSeqs.some((seq, i) => seq !== request.expectedTailSeqs![i])
+    )
+  ) {
+    return keepRawOutcome('fallback_keep_raw', 'tail_changed_during_prefetch', livePrefixDigest)
+  }
   const startSeq = shadowedSeqs[0]
   const endSeq = shadowedSeqs.at(-1)
   if (startSeq === undefined || endSeq === undefined) {
-    return keepRawOutcome('fallback_keep_raw', 'empty_reclaim_suffix', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'empty_reclaim_suffix', livePrefixDigest)
   }
   if (anchor.anchorSurfaceSeq !== undefined && anchor.anchorSurfaceSeq !== startSeq) {
-    return keepRawOutcome('fallback_keep_raw', 'invalid_reclaim_range', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'invalid_reclaim_range', livePrefixDigest)
   }
   if (anchor.prefixNodeCount === 0) {
     const firstEv = session.snapshotEvents().find(ev => ev.seq === startSeq)
     if (firstEv?.type === 'system/message') {
-      return keepRawOutcome('fallback_keep_raw', 'prefix_kv_not_preserved', undefined, undefined, livePrefixDigest)
+      return keepRawOutcome('fallback_keep_raw', 'prefix_kv_not_preserved', livePrefixDigest)
     }
   }
   if (!hasValidDshToolCallPairing(session, anchor.prefixNodeCount)) {
-    return keepRawOutcome('fallback_keep_raw', 'unpaired_tool_calls', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'unpaired_tool_calls', livePrefixDigest)
   }
 
   if (!receipt) {
-    return keepRawOutcome('fallback_keep_raw', 'missing_completion_receipt', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'missing_completion_receipt', livePrefixDigest)
   }
   if (!receipt.todoId.trim() || !receipt.completionReceiptId.trim()) {
-    return keepRawOutcome('fallback_keep_raw', 'invalid_completion_receipt', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'invalid_completion_receipt', livePrefixDigest)
   }
   if (receipt.todoId.trim() !== request.todoId) {
-    return keepRawOutcome('fallback_keep_raw', 'receipt_todo_mismatch', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'receipt_todo_mismatch', livePrefixDigest)
   }
   if (!BARE_SHA256_RE.test(receipt.sha256)) {
-    return keepRawOutcome('fallback_keep_raw', 'invalid_completion_sha256', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'invalid_completion_sha256', livePrefixDigest)
   }
   if (!receipt.sourceRef.path.trim() || !BARE_SHA256_RE.test(receipt.sourceRef.sha256)) {
-    return keepRawOutcome('fallback_keep_raw', 'missing_source_ref', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'missing_source_ref', livePrefixDigest)
   }
   if (!Number.isSafeInteger(receipt.exitCode) || receipt.exitCode !== 0) {
-    return keepRawOutcome('fallback_keep_raw', 'command_error', undefined, undefined, livePrefixDigest)
+    return keepRawOutcome('fallback_keep_raw', 'command_error', livePrefixDigest)
+  }
+  if (exceedsFactBudget(preservedFailureFacts, MAX_TODO_FOLD_FAILURE_FACTS)) {
+    return keepRawOutcome('fallback_keep_raw', 'failure_facts_budget_exceeded', livePrefixDigest)
+  }
+  if (exceedsFactBudget(preservedOpenObligations, MAX_TODO_FOLD_OPEN_OBLIGATIONS)) {
+    return keepRawOutcome('fallback_keep_raw', 'open_obligations_budget_exceeded', livePrefixDigest)
   }
 
-  const maxObsBytes = policy.maxObsOutputBytes ?? DEFAULT_TODO_FOLD_MAX_OBS_BYTES
-  const rejectTruncation = policy.rejectOnTruncation ?? true
+  return {
+    ok: true,
+    policy,
+    anchor,
+    receipt,
+    livePrefixDigest,
+    shadowedSeqs,
+    startSeq,
+    endSeq,
+    preservedFailureFacts,
+    preservedOpenObligations,
+  }
+}
+
+export function applyTodoUnitFoldAndPrefetch(
+  session: Session,
+  policy: TodoUnitFoldPolicy | undefined,
+  request: TodoUnitFoldRequest,
+  storedAnchor?: TodoUnitAnchor,
+): TodoUnitFoldOutcome {
+  const preflight = preflightTodoUnitFoldForObs(session, policy, request, storedAnchor)
+  if (!preflight.ok) {
+    return preflight.outcome
+  }
+  const {
+    policy: activePolicy,
+    anchor,
+    receipt,
+    livePrefixDigest,
+    shadowedSeqs,
+    startSeq,
+    endSeq,
+    preservedFailureFacts,
+    preservedOpenObligations,
+  } = preflight
+
+  const keepRawOutcome = (
+    status: 'disabled' | 'fallback_keep_raw',
+    reason: string,
+    baselineTokens: number | null = request.baselineTokens ?? null,
+    replacementTokens: number | null = request.replacementTokens ?? null,
+    prefixDigest: string | null = null,
+    obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null,
+  ): TodoUnitFoldOutcome => ({
+    schemaVersion: TODO_UNIT_FOLD_SCHEMA_VERSION,
+    operator: 'KeepRaw',
+    status,
+    fallbackReason: reason,
+    preservesRawState: true,
+    preservesPrefixKv: true,
+    todoId: request.todoId,
+    turnInstanceId: request.turnInstanceId,
+    contextEpoch: request.contextEpoch,
+    prefixDigest,
+    reclaimRange: null,
+    reclaimSeqRange: null,
+    foldedEventSeq: null,
+    receiptMu: null,
+    obsNextCmd: obsMeta,
+    replacementText: null,
+    preservedFailureFacts,
+    preservedOpenObligations,
+    baselineTokens,
+    replacementTokens,
+    netSavingsTokens: null,
+    amortizedNetSavingsTokens: null,
+    errorObservation: status === 'disabled'
+      ? null
+      : `Todo-unit fold rolled back atomically to KeepRaw (${reason}).`,
+  })
+
+  const maxObsBytes = activePolicy.maxObsOutputBytes ?? DEFAULT_TODO_FOLD_MAX_OBS_BYTES
+  const rejectTruncation = activePolicy.rejectOnTruncation ?? true
   let obsMeta: TodoUnitFoldOutcome['obsNextCmd'] = null
   let obsText: string | null = null
   if (request.obsNextCmd !== undefined) {
@@ -577,9 +702,9 @@ export function applyTodoUnitFoldAndPrefetch(
   const suffixDerivedMessages = session.deriveMessages().slice(anchor.prefixNodeCount)
   const baselineTokens = request.baselineTokens ?? approximateTokens(JSON.stringify(suffixDerivedMessages))
   const replacementTokens = request.replacementTokens ?? approximateTokens(replacementText)
-  const minSavings = policy.minNetSavingsTokens ?? DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS
+  const minSavings = activePolicy.minNetSavingsTokens ?? DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS
   const amortization =
-    policy.coldPrefillAmortizationTokens
+    activePolicy.coldPrefillAmortizationTokens
     ?? Math.ceil(replacementTokens / DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR)
   const rawNet = baselineTokens - replacementTokens
   const amortizedNet = rawNet - amortization
@@ -675,6 +800,115 @@ export function validateTodoUnitObsForExecution(
   if (obs.output !== undefined && obs.exitCode !== undefined) return null
   const safety = validateReadOnlyObsCommand(obs.command, obs.initiator ?? 'turn_driver')
   return safety.allowed ? safety.argv : null
+}
+
+function asObj(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
+export function extractTodoIdFromQuotaAndHeartbeat(
+  quota: Record<string, unknown>,
+  heartbeat?: Record<string, unknown>,
+): string | undefined {
+  const receiptIdentity = asObj(asObj(quota.heartbeat_receipt)?.settlement_identity)
+  const candidates = [
+    receiptIdentity?.todo_id,
+    asObj(quota.selected_todo)?.todo_id,
+    asObj(heartbeat?.selected_todo)?.todo_id,
+    heartbeat?.todo_id,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim()
+    }
+  }
+  return undefined
+}
+
+export type DecodedQuotaSettlement =
+  | { readonly verified: true; readonly completionReceipt: TodoUnitCompletionReceipt }
+  | { readonly verified: false; readonly reason: string }
+
+export function decodeQuotaSettlementReadback(
+  payload: Record<string, unknown>,
+  expectedGoalId: string,
+  expectedAgentId: string,
+  expectedTurnInstanceId: string,
+  expectedTodoId?: string,
+): DecodedQuotaSettlement {
+  if (
+    payload.schema_version !== 'quota_receipt_readback_v0'
+    || payload.ok !== true
+    || payload.goal_id !== expectedGoalId
+    || payload.agent_id !== expectedAgentId
+    || payload.turn_instance_id !== expectedTurnInstanceId
+  ) {
+    return { verified: false, reason: 'invalid_settlement_identity' }
+  }
+  if (payload.settlement_verified !== true) {
+    return {
+      verified: false,
+      reason: typeof payload.settlement_conflict_reason === 'string'
+        ? payload.settlement_conflict_reason
+        : 'unsettled_turn',
+    }
+  }
+  const raw = asObj(payload.completion_receipt)
+  const rawSource = asObj(raw?.source_ref)
+  const todoId = typeof raw?.todo_id === 'string' ? raw.todo_id.trim() : ''
+  const receiptId = typeof raw?.completion_receipt_id === 'string' ? raw.completion_receipt_id.trim() : ''
+  const sha256 = typeof raw?.sha256 === 'string' ? raw.sha256 : ''
+  const sourcePath = typeof rawSource?.path === 'string' ? rawSource.path.trim() : ''
+  const sourceSha = typeof rawSource?.sha256 === 'string' ? rawSource.sha256 : ''
+  if (
+    !todoId
+    || (expectedTodoId !== undefined && expectedTodoId !== todoId)
+    || !receiptId
+    || raw?.exit_code !== 0
+    || !BARE_SHA256_RE.test(sha256)
+    || !sourcePath
+    || !BARE_SHA256_RE.test(sourceSha)
+  ) {
+    return { verified: false, reason: 'invalid_completion_receipt' }
+  }
+  return {
+    verified: true,
+    completionReceipt: {
+      todoId,
+      completionReceiptId: receiptId,
+      exitCode: 0,
+      sha256,
+      failureFacts: mergeFactLists(Array.isArray(raw?.failure_facts) ? raw.failure_facts as string[] : undefined),
+      openObligations: mergeFactLists(Array.isArray(raw?.open_obligations) ? raw.open_obligations as string[] : undefined),
+      sourceRef: { path: sourcePath, sha256: sourceSha },
+    },
+  }
+}
+
+export function createDefaultDshObsRunner(runner: FileRunner): TodoUnitObsRunner {
+  return async (argv, cwd) => {
+    const file = argv[0]
+    if (!file) {
+      return { exitCode: 127, output: '' }
+    }
+    try {
+      const res = await runner(file, argv.slice(1), {
+        cwd,
+        timeoutMs: 5_000,
+        maxOutputBytes: DEFAULT_TODO_FOLD_MAX_OBS_BYTES,
+      })
+      return {
+        exitCode: res.exitCode,
+        output: res.stdout,
+        timedOut: false,
+        truncated: Buffer.byteLength(res.stdout, 'utf8') > DEFAULT_TODO_FOLD_MAX_OBS_BYTES,
+      }
+    } catch {
+      return { exitCode: null, output: '', timedOut: true }
+    }
+  }
 }
 
 export type { FileRunner, LoopXCommand }

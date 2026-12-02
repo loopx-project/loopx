@@ -40,6 +40,13 @@ test("integration tiers and capability flags define the closed contract vocabula
     "verifier_hook",
     "native_context_budget",
     "managed_thread_resume",
+    "local_file_pointer_read",
+    "session_identity_binding",
+    "delta_captured_file",
+    "delta_lifecycle_hook",
+    "subagent_branch_fold",
+    "in_tree_span_fold",
+    "trajectory_size_observation",
   ]);
   assert.equal(isHostIntegrationTier("boundary_cli"), true);
   assert.equal(isHostIntegrationTier("orchestrated_app"), true);
@@ -50,22 +57,24 @@ test("integration tiers and capability flags define the closed contract vocabula
 });
 
 test("canonical flagship descriptors cover all three integration tiers truthfully", () => {
-  assert.equal(CANONICAL_HOST_HARNESS_CAPABILITIES.length, 7);
+  assert.equal(CANONICAL_HOST_HARNESS_CAPABILITIES.length, 9);
   assert.deepEqual(
     listHostCapabilities().map((item) => item.host_id),
     [
       "agy",
+      "antigravity-app",
       "claude",
       "codex-app",
       "codex-app-server",
       "codex-cli",
       "codex-cli-hooks",
       "dsh",
+      "trae-app",
     ],
   );
 
   assert.equal(AGY_HOST_CAPABILITIES.integration_tier, "orchestrated_app");
-  assert.deepEqual(AGY_HOST_CAPABILITIES.supported_capabilities, []);
+  assert.deepEqual(AGY_HOST_CAPABILITIES.supported_capabilities, ["session_identity_binding"]);
   assert.deepEqual(AGY_HOST_CAPABILITIES.hook_events, ["Stop"]);
   assert.equal(AGY_HOST_CAPABILITIES.native_goal_primitive, true);
   assert.equal(AGY_HOST_CAPABILITIES.native_scheduler_primitive, true);
@@ -77,7 +86,9 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
   assert.equal(CLAUDE_HOST_CAPABILITIES.native_scheduler_primitive, true);
 
   assert.equal(CODEX_APP_HOST_CAPABILITIES.integration_tier, "orchestrated_app");
-  assert.deepEqual(CODEX_APP_HOST_CAPABILITIES.supported_capabilities, []);
+  assert.deepEqual(CODEX_APP_HOST_CAPABILITIES.supported_capabilities, [
+    "local_file_pointer_read", "session_identity_binding", "delta_captured_file",
+  ]);
   assert.deepEqual(CODEX_APP_HOST_CAPABILITIES.hook_events, []);
   assert.equal(CODEX_APP_HOST_CAPABILITIES.native_goal_primitive, false);
   assert.equal(CODEX_APP_HOST_CAPABILITIES.native_scheduler_primitive, true);
@@ -89,6 +100,7 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
   assert.deepEqual(CODEX_APP_SERVER_HOST_CAPABILITIES.supported_capabilities, [
     "session_fork",
     "managed_thread_resume",
+    "session_identity_binding",
   ]);
   assert.deepEqual(CODEX_APP_SERVER_HOST_CAPABILITIES.hook_events, []);
   assert.equal(CODEX_APP_SERVER_HOST_CAPABILITIES.native_goal_primitive, false);
@@ -102,6 +114,8 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
     "epoch_reset",
     "quiet_turn",
     "managed_thread_resume",
+    "local_file_pointer_read",
+    "session_identity_binding",
   ]);
   assert.deepEqual(CODEX_CLI_HOST_CAPABILITIES.hook_events, []);
   assert.equal(CODEX_CLI_HOST_CAPABILITIES.native_goal_primitive, false);
@@ -116,6 +130,9 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
     "fold_and_prefetch",
     "quiet_turn",
     "compact_hook",
+    "local_file_pointer_read",
+    "session_identity_binding",
+    "delta_lifecycle_hook",
   ]);
   assert.deepEqual(CODEX_CLI_HOOKS_HOST_CAPABILITIES.hook_events, [
     "SessionStart",
@@ -131,7 +148,9 @@ test("canonical flagship descriptors cover all three integration tiers truthfull
   );
 
   assert.equal(DSH_HOST_CAPABILITIES.integration_tier, "in_tree_codesigned");
-  assert.deepEqual(DSH_HOST_CAPABILITIES.supported_capabilities, []);
+  assert.deepEqual(DSH_HOST_CAPABILITIES.supported_capabilities, [
+    "local_file_pointer_read", "session_identity_binding",
+  ]);
   assert.deepEqual(DSH_HOST_CAPABILITIES.hook_events, []);
   assert.equal(DSH_HOST_CAPABILITIES.native_goal_primitive, false);
   assert.equal(DSH_HOST_CAPABILITIES.native_scheduler_primitive, false);
@@ -188,7 +207,7 @@ test("capability lookup and tier/capability list filters behave deterministicall
   );
   assert.deepEqual(
     listHostCapabilities({ tier: "orchestrated_app" }).map((item) => item.host_id),
-    ["agy", "codex-app", "codex-app-server"],
+    ["agy", "antigravity-app", "codex-app", "codex-app-server", "trae-app"],
   );
   assert.deepEqual(
     listHostCapabilities({ tier: "in_tree_codesigned" }).map((item) => item.host_id),
@@ -226,6 +245,35 @@ test("capability lookup and tier/capability list filters behave deterministicall
     listHostCapabilities({ capability: "native_context_budget" }).map((item) => item.host_id),
     [],
   );
+});
+
+test("runtime aliases keep file-based and hook-based continuity independent", () => {
+  assert.equal(getHostCapabilities("antigravity_app")?.host_id, "antigravity-app");
+  assert.equal(getHostCapabilities("trae_app")?.host_id, "trae-app");
+  assert.equal(getHostCapabilities("claude-code")?.host_id, "claude");
+  assert.equal(getHostCapabilities("codex_cli")?.host_id, "codex-cli");
+  assert.equal(hostSupportsCapability("codex_app", "delta_captured_file"), true);
+  assert.equal(hostSupportsCapability("codex_app", "delta_lifecycle_hook"), false);
+  assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_lifecycle_hook"), true);
+  assert.equal(hostSupportsCapability("codex-cli-hooks", "delta_captured_file"), false);
+  assert.equal(hostSupportsCapability("dsh", "in_tree_span_fold"), false);
+  assert.equal(hostSupportsCapability("trae_app", "session_identity_binding"), true);
+  assert.equal(hostSupportsCapability("trae_app", "delta_captured_file"), false);
+  assert.equal(getHostCapabilities("codex-app-ssh"), null);
+});
+
+test("v0 descriptors round-trip without acquiring v1 semantics", () => {
+  const legacy = {
+    ...CLAUDE_HOST_CAPABILITIES,
+    schema_version: "loopx_host_harness_capabilities_v0",
+  };
+  assert.deepEqual(validateHostHarnessCapabilities(legacy), legacy);
+  assert.throws(() => validateHostHarnessCapabilities({
+    ...legacy, supported_capabilities: ["session_identity_binding"],
+  }), /require a v1 descriptor/);
+  assert.throws(() => validateHostHarnessCapabilities({
+    ...CODEX_APP_HOST_CAPABILITIES, supported_capabilities: ["delta_lifecycle_hook"],
+  }), /require non-empty hook_events/);
 });
 
 test("unknown or unregistered hosts return null/false and invalid queries fail closed", () => {

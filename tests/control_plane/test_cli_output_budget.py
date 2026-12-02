@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx.cli import main as cli_main
+from loopx.entrypoint import main as cli_main
 from loopx.control_plane.quota.turn_envelope import assert_complete_turn_decision
 from loopx.control_plane.scheduler.execution_context import SchedulerRuntimeProfile
 from loopx.control_plane.testing.canary_harness import import_fixture_authority
@@ -322,10 +322,16 @@ def _write_todo_list_limit_stress_fixture(state_file: Path) -> None:
 def _invoke_cli(args: list[str], *, read_context: bool = False) -> tuple[int, str]:
     output = io.StringIO()
     ambient_thread_id = os.environ.pop("CODEX_THREAD_ID", None)
+    ambient_usage_ping = os.environ.get("LOOPX_USAGE_PING")
+    os.environ["LOOPX_USAGE_PING"] = "0"
     try:
         with contextlib.redirect_stdout(output):
             exit_code = cli_main(args)
     finally:
+        if ambient_usage_ping is None:
+            os.environ.pop("LOOPX_USAGE_PING", None)
+        else:
+            os.environ["LOOPX_USAGE_PING"] = ambient_usage_ping
         if ambient_thread_id is not None:
             os.environ["CODEX_THREAD_ID"] = ambient_thread_id
     text = output.getvalue()
@@ -1081,14 +1087,18 @@ def test_ordinary_quota_uses_complete_contract_with_delivery_off(
     )
 
 
+def _write_second_scenario(stable_root):
+    return _write_fixture(
+        stable_root,
+        SCENARIOS[1],
+    )
+
+
 def test_quota_cli_keeps_full_agent_todo_diagnostics_on_explicit_cold_path(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "quota-todo-detail") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         default_command = _surface_commands(
             project=project,
@@ -1138,10 +1148,7 @@ def test_unmigrated_malformed_todo_state_stays_bounded_and_refuses_ordinary_read
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "malformed-todo-state") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         state_text = state_file.read_text(encoding="utf-8")
         state_file.write_text(
             state_text.replace("status=open", "status=stuck", 1),
@@ -1579,10 +1586,7 @@ def test_quota_cli_keeps_goal_boundary_authority_on_explicit_cold_path(
     with _stable_budget_fixture_root(
         tmp_path / "quota-goal-boundary-detail"
     ) as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         _write_checkpointed_boundary_authority(registry_path)
         default_command = _surface_commands(
@@ -1713,10 +1717,7 @@ def test_agent_scoped_status_keeps_whole_goal_todo_index_on_cold_path(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "agent-status") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         command = _surface_commands(
             project=project,
@@ -2235,10 +2236,7 @@ def test_todo_list_explicit_limit_stays_bounded_and_default_path_unchanged(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-limit") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         limited_command = _mode_variant_commands(
             project=project,
@@ -2316,10 +2314,7 @@ def test_todo_list_thin_reduces_crowded_output_and_keeps_default_unchanged(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-thin") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         thin_command = _mode_variant_commands(
             project=project,
@@ -2377,10 +2372,7 @@ def test_todo_list_explicit_limit_bounds_monitor_and_blocker_lanes(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-limit-lanes") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         _write_todo_list_limit_stress_fixture(state_file)
         import_fixture_authority(registry_path, GOAL_ID)
         command = _mode_variant_commands(
@@ -2576,3 +2568,28 @@ def test_first_class_runtime_profiles_fit_thin_prompt_budget_and_cli_round_trip(
             assert payload["scheduler_hint"].get("action") != (
                 "repair_scheduler_execution_context"
             )
+
+
+@pytest.mark.parametrize("initial_ping", ["1", None])
+def test_invoke_cli_isolates_usage_ping_and_restores_ambient_env(
+    monkeypatch: pytest.MonkeyPatch, initial_ping: str | None,
+) -> None:
+    if initial_ping is None:
+        monkeypatch.delenv("LOOPX_USAGE_PING", raising=False)
+    else:
+        monkeypatch.setenv("LOOPX_USAGE_PING", initial_ping)
+    monkeypatch.setenv("CODEX_THREAD_ID", "parent-thread")
+
+    observed: list[tuple[str | None, str | None]] = []
+
+    def fake_cli_main(args: list[str]) -> int:
+        observed.append((os.environ.get("LOOPX_USAGE_PING"), os.environ.get("CODEX_THREAD_ID")))
+        print("{}")
+        return 0
+
+    monkeypatch.setitem(globals(), "cli_main", fake_cli_main)
+    code, text = _invoke_cli(["--format", "json", "quota", "should-run"])
+    assert code == 0 and text == "{}\n"
+    assert observed == [("0", None)]
+    assert os.environ.get("LOOPX_USAGE_PING") == initial_ping
+    assert os.environ.get("CODEX_THREAD_ID") == "parent-thread"

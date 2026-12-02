@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 import threading
 
-from ...chat_store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES
+from ...chat_store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES, scheduled_task_completion_request
 
 STEWARD_MAX_CONCURRENT_LANES_DEFAULT = 4
 
@@ -100,6 +100,10 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                     controller.closed.wait(0.25)
                     continue
                 active = controller.store.load_turn(session_id, active_turn_id)
+                if active and scheduled_task_completion_request(active) is not None:
+                    # The managed pump can release this reservation without opening a Host.
+                    wakeup.wait()
+                    continue
                 if active and isinstance((active.get("loopx_request") or {}).get("creation_request"), dict):
                     if active.get("status") == "queued":
                         from .creation_queue import consume_creation_request

@@ -367,3 +367,66 @@ def test_malformed_progress_window_rows_do_not_fail_typed_writeback() -> None:
     )
     assert delta["accepted"] is True
     assert delta["satisfying_outcomes"] == ["new_probe_family"]
+
+
+def test_semantic_delta_from_writeback_shares_effect_runtime_request_scope_and_unwind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
+    fingerprint_calls = 0
+    original_fp = effect_runtime._runtime_fingerprint
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return original_fp()
+
+    rpc_calls = 0
+    original_req = effect_runtime.effect_runtime_request
+
+    def counting_req(method: str, params: dict, **kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        return original_req(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", counting_req)
+
+    prior = normalize_progress_observation(
+        _observation(result_class="blocked", blocker_id="blocker-permission")
+    )
+    current = normalize_progress_observation(_observation(
+        result_class="blocked",
+        blocker_id="blocker-runtime",
+        work_item_id="replan-0123456789abcdef",
+        evidence_ids=["evidence-readback"],
+    ))
+    delta = semantic_delta_from_writeback(
+        obligation={
+            "obligation_id": "replan-0123456789abcdef",
+            "progress_window": [prior],
+            "triggers": [{"kind": "vision_acceptance_gap"}],
+        },
+        progress_observation=current,
+    )
+    assert delta["accepted"] is True
+    assert delta["satisfying_outcomes"] == ["new_concrete_blocker"]
+    assert rpc_calls >= 2
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def failing_req(*_args, **_kwargs):
+        raise RuntimeError("synthetic progress observation failure")
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", failing_req)
+    with pytest.raises(RuntimeError, match="synthetic progress observation failure"):
+        semantic_delta_from_writeback(
+            obligation={
+                "obligation_id": "replan-0123456789abcdef",
+                "progress_window": [prior],
+                "triggers": [{"kind": "vision_acceptance_gap"}],
+            },
+            progress_observation=current,
+        )
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

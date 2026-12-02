@@ -334,11 +334,35 @@ def _admission_scope(payload: dict[str, Any], args: argparse.Namespace) -> dict[
 
 def _same_replan_scope(left: dict[str, Any], right: dict[str, Any]) -> bool:
     a, b = _attempt_scope(left), _attempt_scope(right)
-    if any(a[key] != b[key] for key in ("registry", "runtime_root", "goal_id", "agent_id")):
+    if any(a[key] != b[key] for key in ("runtime_root", "goal_id", "agent_id")):
         return False
     # Losing or gaining an exact identity is not proof that old work ended.
     # Only two different, positively known lifetimes can separate this route.
-    return a["goal_ref"] is None or b["goal_ref"] is None or a["goal_ref"] == b["goal_ref"]
+    if a["goal_ref"] is not None and b["goal_ref"] is not None and a["goal_ref"] != b["goal_ref"]:
+        return False
+    if a["registry"] == b["registry"]:
+        return True
+
+    from loopx.control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+
+    # Compare the registered source without changing either recorded route.
+    # Inability to verify two names for the same runtime does not end old work.
+    try:
+        original_route = resolve_goal_source_runtime_route(
+            registry_path=Path(a["registry"]), goal_id=a["goal_id"],
+        )
+        current_route = resolve_goal_source_runtime_route(
+            registry_path=Path(b["registry"]), goal_id=b["goal_id"],
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("worker replan source is unavailable; preserve the original attempt") from exc
+    if (
+        original_route["source_runtime_root"] != a["runtime_root"]
+        or current_route["source_runtime_root"] != b["runtime_root"]
+        or original_route["source_registry"] != current_route["source_registry"]
+    ):
+        raise ValueError("worker replan routes do not verify the same Goal source; preserve the original attempt")
+    return True
 
 
 def _attempt_settlement_identity(attempt: dict[str, Any]) -> SettlementIdentity:
@@ -373,15 +397,17 @@ def _replan_attempt(payload: dict[str, Any], args: argparse.Namespace) -> dict[s
     return attempt
 
 
-def _pending_replan_attempt(state: dict[str, Any], payload: dict[str, Any], args: argparse.Namespace) -> bool:
+def _pending_replan_attempt(
+    state: dict[str, Any], payload: dict[str, Any], args: argparse.Namespace,
+) -> dict[str, Any] | None:
     """Unknown original effects cannot acquire another wake under a new id."""
     unresolved = [attempt for attempt in state.get("replan_attempts", [])
                   if attempt["status"] in {"started", "unknown"}]
     if not unresolved:
-        return False
+        return None
     # Absence of a fresh lifecycle is not evidence that the old one ended.
     scope = _admission_scope(payload, args)
-    return any(_same_replan_scope(attempt, scope) for attempt in unresolved)
+    return next((attempt for attempt in unresolved if _same_replan_scope(attempt, scope)), None)
 
 
 def _host_retry_replan(state: dict[str, Any], payload: dict[str, Any],
@@ -647,9 +673,10 @@ def _host_attempt(state: dict[str, Any], scope: str) -> dict[str, Any]:
     return prior
 
 
-def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: float) -> dict[str, Any] | None:
-    """Decode native IO; the typed owner qualifies success and same-session failure."""
-    from loopx.control_plane.effect_runtime import effect_runtime_result
+def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: float, *,
+                 handoff_sha256: str | None = None) -> dict[str, Any] | None:
+    """Decode native IO for the typed owner to qualify against the original attempt."""
+    from loopx.control_plane.effect_runtime import EffectRuntimeInternalError, effect_runtime_result
     from loopx.control_plane.turn_driver.codex_sessions import _valid_session_id
     from loopx.control_plane.turn_driver.host_failure import (
         normalize_host_failure_record,
@@ -674,20 +701,46 @@ def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: floa
     except (ValueError, TypeError):
         native_failure = None
     count = attempt["attempt"]
+    expected_attempt_id = attempt["attempt_id"]
+    receipt_attempt_id = receipt.get("host_attempt_id")
+    if not isinstance(receipt_attempt_id, str) or len(receipt_attempt_id) != len(expected_attempt_id):
+        receipt_attempt_id = None
+    ok = receipt.get("ok")
+    if ok is True and handoff_sha256 is not None and receipt.get("recovery_handoff_sha256") != handoff_sha256:
+        _log("status=recovery_handoff_unconfirmed next=original_host_recovery")
+        ok = None
+    prior_session_id = attempt.get("session_id") or None
+    attempt_text = format(Decimal(count), "f") if type(count) is int else None
     observed = effect_runtime_result("host_failure.observe", {
-        "session_id": session_id, "prior_session_id": attempt.get("session_id") or None,
-        "ok": receipt.get("ok") if type(receipt.get("ok")) is bool else None,
+        "expected_attempt_id": expected_attempt_id, "receipt_attempt_id": receipt_attempt_id,
+        "session_id": session_id, "prior_session_id": prior_session_id,
+        "ok": ok if type(ok) is bool else None,
         "timed_out": bool(receipt.get("timed_out")), "error_kind": bool(receipt.get("error_kind")),
         "has_host_failure": "host_failure" in receipt, "native_failure": native_failure,
         "transport_ok": result.failure_kind is None, "exit_zero": result.returncode == 0,
-        "attempt_text": format(Decimal(int(count)), "f") if isinstance(count, int) and not isinstance(count, bool) else None,
+        "attempt_text": attempt_text,
     })
-    if not isinstance(observed, dict) or "failure" not in observed:
-        raise RuntimeError("Native Host observation is unavailable")
-    failure = observed["failure"]
-    if failure is None:
-        return None
-    failure["attempt"] = count
+    same_attempt = receipt_attempt_id == expected_attempt_id
+    expected_session_id = prior_session_id or (session_id if same_attempt else None)
+    try:
+        if not isinstance(observed, dict) or observed["session_id"] != expected_session_id:
+            raise ValueError("Host observation has no matching session")
+        failure = observed["failure"]
+        if failure is None:
+            if not same_attempt or not session_id or observed["session_id"] != session_id or ok is not True:
+                raise ValueError("Host observation does not confirm the original receipt")
+            return None
+        if not isinstance(failure, dict):
+            raise ValueError("Host observation failure is not a record")
+        wire_attempt = failure.get("attempt")
+        if type(wire_attempt) not in (int, str) or wire_attempt not in (count, attempt_text):
+            raise ValueError("Host observation failure has the wrong attempt")
+        # The typed owner emits exact integers beyond JavaScript's safe range as strings.
+        failure = normalize_host_failure_record({**failure, "attempt": count})
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EffectRuntimeInternalError(
+            "Native Host observation is unavailable", diagnostic_code="invalid_host_observation_result",
+        ) from exc
     return {**attempt, "status": "failed", "host_failure": failure,
             "session_id": observed["session_id"],
             "not_before": now + failure.get("retry", {}).get("backoff_seconds", 0)}
@@ -889,6 +942,7 @@ def _run_worker_locked(
                 wake_stderr_tail = ""
                 if args.wake_cmd:
                     environment = None
+                    handoff = None
                     if host_guard:
                         from loopx.control_plane.turn_driver.host_failure import host_failure_retry_available
 
@@ -920,11 +974,8 @@ def _run_worker_locked(
                             _log("status=host_failure_hold reason=original_replan_not_retryable "
                                  "next=original_host_recovery goal_complete=false new_wake=false")
                             return 2
-                    if _pending_replan_attempt(state, payload, args) and retry_replan is None:
-                        replan_scope = _admission_scope(payload, args)
-                        original = next(previous for previous in state["replan_attempts"]
-                                        if previous["status"] in {"started", "unknown"}
-                                        and _same_replan_scope(previous, replan_scope))
+                    original = _pending_replan_attempt(state, payload, args) if retry_replan is None else None
+                    if original is not None:
                         _observe_worker_replan(payload, args, original, "replan_outcome_unknown")
                         _log("status=replan_outcome_unknown next=use_original_host_recovery "
                              "goal_complete=false new_wake=false")
@@ -933,8 +984,8 @@ def _run_worker_locked(
                     if attempt is not None:
                         attempts = state.setdefault("replan_attempts", [])
                         original = next((previous for previous in attempts
-                                         if _same_replan_scope(previous, attempt)
-                                         and previous["obligation_id"] == attempt["obligation_id"]), None)
+                                         if previous["obligation_id"] == attempt["obligation_id"]
+                                         and _same_replan_scope(previous, attempt)), None)
                         if original is not None and original is not retry_replan:
                             _observe_worker_replan(payload, args, original, "replan_paused")
                             _log("status=replan_paused reason=unresolved_original_obligation "
@@ -969,8 +1020,9 @@ def _run_worker_locked(
                         # after the same native Host returns a successful receipt.
                         for key in ("LOOPX_RECOVERY_HANDOFF", "LOOPX_RECOVERY_HANDOFF_SHA256"):
                             environment.pop(key, None)
-                        handoff = state.get("recovery_handoff")
-                        if handoff is not None and not state.get("recovery_handoff_delivered"):
+                        if not state.get("recovery_handoff_delivered"):
+                            handoff = state.get("recovery_handoff")
+                        if handoff is not None:
                             environment.update(LOOPX_RECOVERY_HANDOFF=handoff["path"],
                                                LOOPX_RECOVERY_HANDOFF_SHA256=handoff["sha256"])
                     wake_result = _run_wake(
@@ -983,17 +1035,34 @@ def _run_worker_locked(
                     stop_code = getattr(args, "wake_stop_exit_code", None)
                     expected_stop = (stop_code is not None and wake_failure_kind is None
                                      and wake_rc == stop_code)
+                    failure = None
+                    observation_unavailable = False
+                    if host_guard and not expected_stop:
+                        from loopx.control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
+
+                        try:
+                            failure = _host_result(
+                                wake_result, state["host_attempt"], clock(),
+                                handoff_sha256=handoff["sha256"] if handoff is not None else None,
+                            )
+                        except (EffectRuntimeRemoteError, EffectRuntimeStartupError):
+                            observation_unavailable = True
+                    wake_failed = (wake_failure_kind is not None or wake_rc != 0
+                                   or failure is not None or observation_unavailable)
                     if attempt is not None:
-                        # This records process transport only. It is neither a
-                        # semantic ACK nor a completion/spend receipt.
-                        attempt.update(status="returned" if wake_failure_kind is None and
-                                       (wake_rc == 0 or expected_stop) else "unknown",
+                        # The transport observation follows the guarded Host check.
+                        # Acknowledgement and spend still belong to original settlement.
+                        attempt.update(status="returned" if expected_stop or not wake_failed else "unknown",
                                        wake_rc=wake_rc, failure_kind=wake_failure_kind)
                         _save_state(state_path, state)
                         if attempt["status"] == "unknown":
                             _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")
-                    if (stop_code is not None and wake_failure_kind is None
-                            and wake_rc == stop_code):
+                    if observation_unavailable:
+                        # Keep the original started Host and its pending witness for reconciliation.
+                        _log("status=host_failure_hold kind=unknown reason=host_observation_unavailable "
+                             "next=original_host_recovery goal_complete=false new_wake=false")
+                        return 2
+                    if expected_stop:
                         _log(f"status=wake_requested_stop wake_rc={wake_rc}")
                         if host_guard:
                             state["host_attempt"].update(status="stopped", stop_exit_code=wake_rc)
@@ -1003,19 +1072,13 @@ def _run_worker_locked(
                                if host_guard else {}),
                         })
                         return 0
-                    wake_failed = wake_failure_kind is not None or wake_rc != 0
                     if host_guard:
-                        failure = _host_result(wake_result, state["host_attempt"], clock())
                         if failure is None:
                             state.pop("host_attempt", None)
-                            if handoff is not None and not state.get("recovery_handoff_delivered"):
-                                receipt = json.loads(wake_result.stdout)
-                                if receipt.get("recovery_handoff_sha256") != handoff["sha256"]:
-                                    raise ValueError("Native Host did not confirm the recovery handoff input")
+                            if handoff is not None:
                                 state["recovery_handoff_delivered"] = True
                         else:
                             state["host_attempt"] = failure
-                            wake_failed = True
                         state.update(last_wake_rc=wake_rc,
                                      last_wake_status="wake_failed" if wake_failed else "wake_ok",
                                      last_wake_failure_kind=wake_failure_kind)

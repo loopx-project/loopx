@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import json
 import subprocess
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@cache
 def workflow(name: str) -> dict:
     return yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
 
@@ -402,7 +404,13 @@ def test_nightly_schedules_exist_and_release_publication_never_fires_on_schedule
 
 
 def test_package_smoke_prepares_each_distribution_output_once_before_workspace() -> None:
-    steps = workflow("package-smoke")["jobs"]["core"]["steps"]
+    jobs = workflow("package-smoke")["jobs"]
+    core = jobs["core"]
+    dependencies = core.get("needs", [])
+    if isinstance(dependencies, str):
+        dependencies = [dependencies]
+    # The combined gate can delegate companion installation to a required job.
+    steps = jobs["core-companions"]["steps"] if "core-companions" in dependencies else core["steps"]
     prepare_outputs: list[str] = []
     for step in steps:
         normalized = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
@@ -412,15 +420,8 @@ def test_package_smoke_prepares_each_distribution_output_once_before_workspace()
                 assert match is not None, line
                 prepare_outputs.append(match.group(1) or match.group(2))
     assert len(prepare_outputs) == len(set(prepare_outputs)), prepare_outputs
-    assert prepare_outputs.count("$RUNNER_TEMP/benchmark-source") == 1
-    toolkit_indices = [
-        idx for idx, step in enumerate(steps)
-        if "loopx-capability-benchmark-toolkit" in str(step.get("run", ""))
-    ]
-    workspace_indices = [
-        idx for idx, step in enumerate(steps)
-        if "loopx-workspace" in str(step.get("run", ""))
-    ]
-    assert len(toolkit_indices) == 1
-    assert len(workspace_indices) == 1
-    assert toolkit_indices[0] < workspace_indices[0]
+    benchmark_output = "$RUNNER_TEMP/benchmark-source"
+    workspace_output = "$RUNNER_TEMP/workspace-source"
+    assert prepare_outputs.count(benchmark_output) == 1
+    assert prepare_outputs.count(workspace_output) == 1
+    assert prepare_outputs.index(benchmark_output) < prepare_outputs.index(workspace_output)

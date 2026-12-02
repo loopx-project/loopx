@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import loopx.chat_store as chat_store
 from loopx.chat_loopx_mode import TOOL
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
@@ -249,26 +250,24 @@ def test_typed_admission_rejects_non_owner_goal_execution(field, value):
         )
 
 
+def _apply_corrected_message(mode, *, operation_id, delivery_mode, message):
+    return apply(
+        mode,
+        "message",
+        operation_id=operation_id,
+        delivery_mode=delivery_mode,
+        message=message,
+    )
+
+
 def test_queue_inbox_are_durable_distinct_and_steer_failure_is_not_downgraded(
     mode, monkeypatch
 ):
     service, sid, _, settings, _ = mode
     apply(mode, "start", settings=settings)
     for delivery in ("queue", "inbox"):
-        apply(
-            mode,
-            "message",
-            operation_id=delivery,
-            delivery_mode=delivery,
-            message="Use the corrected filing",
-        )
-        apply(
-            mode,
-            "message",
-            operation_id=delivery,
-            delivery_mode=delivery,
-            message="Use the corrected filing",
-        )
+        _apply_corrected_message(mode, operation_id=delivery, delivery_mode=delivery, message="Use the corrected filing")
+        _apply_corrected_message(mode, operation_id=delivery, delivery_mode=delivery, message="Use the corrected filing")
     assert len(service.store.loopx_ingress(sid)) == 2
     assert (
         len(
@@ -281,13 +280,7 @@ def test_queue_inbox_are_durable_distinct_and_steer_failure_is_not_downgraded(
         == 2
     )
     with pytest.raises(ValueError):
-        apply(
-            mode,
-            "message",
-            operation_id="queue",
-            delivery_mode="queue",
-            message="Changed content",
-        )
+        _apply_corrected_message(mode, operation_id="queue", delivery_mode="queue", message="Changed content")
     calls = []
     adapter = SimpleNamespace(
         session=SimpleNamespace(steer=lambda message, **kw: calls.append((message, kw)))
@@ -306,14 +299,45 @@ def test_queue_inbox_are_durable_distinct_and_steer_failure_is_not_downgraded(
 
     monkeypatch.setattr(service.controller, "steer_active_turn", rejected)
     with pytest.raises(RuntimeError, match="provider rejected"):
-        apply(
-            mode,
-            "message",
-            operation_id="steer",
-            delivery_mode="steer",
-            message="Correction",
-        )
+        _apply_corrected_message(mode, operation_id="steer", delivery_mode="steer", message="Correction")
     assert len(service.store.loopx_ingress(sid)) == 2
+
+
+def test_retained_ingress_is_read_and_drained_in_utc_order(mode, monkeypatch):
+    service, sid, _, _, _ = mode
+    receipts = [
+        ("earlier-z", "2026-02-03T10:00:00Z", "loopx_queue"),
+        ("later", "2026-02-03T10:00:00.000001Z", "loopx_queue"),
+        ("equal-offset", "2026-02-03T18:00:00+08:00", "loopx_queue"),
+        ("earlier-a", "2026-02-03T10:00:00Z", "loopx_queue"),
+        ("inbox", "2026-02-03T10:00:00.000002Z", "loopx_inbox"),
+        ("live", "2026-02-03T10:00:00.000003Z", "live_steering"),
+    ]
+    for ingress_id, created_at, ingress_mode in receipts:
+        monkeypatch.setattr(chat_store, "utc_now", lambda stamp=created_at: stamp)
+        service.store.create_ingress_receipt(
+            sid, client_ingress_id=ingress_id, mode=ingress_mode, message=ingress_id
+        )
+
+    queue_order = ["earlier-a", "earlier-z", "equal-offset", "later"]
+    assert [row["client_ingress_id"] for row in service.snapshot(sid)["ingress"]] == [
+        *queue_order, "inbox"
+    ]
+
+    delivered_batches = []
+
+    def capture_steer(message, *, expected_turn_id):
+        delivered_batches.append((expected_turn_id, json.loads(message.split("\n", 1)[1])))
+
+    adapter = SimpleNamespace(session=SimpleNamespace(steer=capture_steer))
+    service.deliver_queue(sid, adapter, "fixture-turn")
+    service.deliver_queue(sid, adapter, "next-fixture-turn")
+
+    assert delivered_batches == [("fixture-turn", queue_order)]
+    assert {row["client_ingress_id"]: row["status"] for row in service.store.loopx_ingress(sid)} == {
+        **dict.fromkeys(queue_order, "delivered"),
+        "inbox": "pending",
+    }
 
 
 def test_uncertain_queue_is_not_replayed(mode):

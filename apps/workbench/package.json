@@ -17,6 +17,9 @@
     "typecheck": "npm run typecheck -w @loopx/loochat && npm run typecheck -w @loopx/loochat-web && npm run typecheck -w @calli/ext-board && npm run typecheck -w @calli/ext-loopx && npm run typecheck -w @calli/ext-memory && npm run typecheck -w @calli/ext-voice",
     "start": "scripts/workbench.sh start"
   },
+  "overrides": {
+    "katex": "^0.18.10"
+  },
   "devDependencies": {
     "playwright-core": "^1.58.0"
   }

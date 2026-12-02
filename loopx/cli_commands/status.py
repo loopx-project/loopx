@@ -13,6 +13,7 @@ from ..contract import (
 from ..paths import display_path_text
 from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from ..control_plane.effect_runtime import effect_runtime_request_scope
+from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..control_plane.runtime.status_projection_cache import (
     load_status_projection_cache,
     resolve_status_projection_cache_runtime_root,
@@ -239,7 +240,13 @@ def handle_status_command(
     runtime_root_arg: str | None,
     output_format: FormatSelector,
     print_payload: PrintPayload,
+    standalone_core: bool = False,
+    registry_was_configured: bool = True,
 ) -> int:
+    empty_status_allowed = standalone_core and not (
+        args.goal_id or args.agent_id or args.include_task_graph
+        or args.use_projection_cache or args.write_projection_cache
+    )
     try:
         display_limit = max(0, args.limit)
         collection_limit = _status_collection_limit_for_agent_lane(
@@ -276,6 +283,8 @@ def handle_status_command(
                         goal_id=args.goal_id,
                         available_capabilities=args.available_capabilities,
                         agent_lane_id=args.agent_id,
+                        allow_missing_registry=empty_status_allowed and not registry_was_configured,
+                        allow_unsealed_empty_status=empty_status_allowed,
                     )
                     if args.write_projection_cache:
                         cache_metadata = write_status_projection_cache(
@@ -323,11 +332,13 @@ def handle_status_command(
             # The selected route (or explicit peer detail) already carries it.
             item.pop("next_action_basis", None)
     except Exception as exc:
+        node_diagnostic = node_probe_diagnostic_fields(exc)
         payload = {
             "ok": False,
             "registry": str(registry_path),
             "runtime_root": runtime_root_arg,
             "error": str(exc),
+            **node_diagnostic,
             "attention_queue": {
                 "available": False,
                 "item_count": 1,
@@ -340,7 +351,7 @@ def handle_status_command(
                         "status": "status_collection_failed",
                         "waiting_on": "codex",
                         "severity": "high",
-                        "recommended_action": str(exc),
+                        "recommended_action": node_diagnostic.get("recommended_action", str(exc)),
                         "source": "status",
                     }
                 ],

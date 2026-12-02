@@ -171,6 +171,17 @@ def assert_operator_gate_waits_for_user(payload: dict, markdown: str, *, status:
     assert "operator_gate_dry_run" not in markdown, markdown
 
 
+def _empty_attention_queue():
+    return {
+        "item_count": 0,
+        "needs_user_or_controller": 0,
+        "needs_controller": 0,
+        "needs_codex": 0,
+        "watching_external_evidence": 0,
+        "items": [],
+    }
+
+
 def assert_promotion_readiness_summary_markdown() -> None:
     markdown = render_status_markdown({
         "ok": True,
@@ -195,14 +206,7 @@ def assert_promotion_readiness_summary_markdown() -> None:
             "freshness_window_hours": 24,
             "sample_run_count": 1,
         },
-        "attention_queue": {
-            "item_count": 0,
-            "needs_user_or_controller": 0,
-            "needs_controller": 0,
-            "needs_codex": 0,
-            "watching_external_evidence": 0,
-            "items": [],
-        },
+        "attention_queue": _empty_attention_queue(),
         "run_history": {"goals": []},
     })
 
@@ -242,14 +246,7 @@ def assert_promotion_gate_summary_markdown() -> None:
                 "age_hours": 0.25,
             },
         },
-        "attention_queue": {
-            "item_count": 0,
-            "needs_user_or_controller": 0,
-            "needs_controller": 0,
-            "needs_codex": 0,
-            "watching_external_evidence": 0,
-            "items": [],
-        },
+        "attention_queue": _empty_attention_queue(),
         "run_history": {"goals": []},
     })
 
@@ -288,14 +285,7 @@ def assert_promotion_gate_summary_markdown() -> None:
                 "age_hours": None,
             },
         },
-        "attention_queue": {
-            "item_count": 0,
-            "needs_user_or_controller": 0,
-            "needs_controller": 0,
-            "needs_codex": 0,
-            "watching_external_evidence": 0,
-            "items": [],
-        },
+        "attention_queue": _empty_attention_queue(),
         "run_history": {"goals": []},
     })
 

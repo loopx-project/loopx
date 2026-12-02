@@ -226,6 +226,11 @@ so a separate Chat store cannot split it from the recipient policy and inbox.
 The exact execution catalog and handoff dispatch use that same resolved root;
 private Session/Turn files remain in the existing Chat store.
 Controllers predating that root retain the existing Chat-parent layout.
+Scheduled native Steward text results can complete in the original App
+conversation after the host verifies the saved message identity, Turn and body.
+That receipt records the App transcript delivery. An external provider attempt
+keeps its own verification, including an unavailable transport or a pending
+provider message locator.
 External on-demand context retries one invalidated local inventory snapshot when
 the exact Goal instances and current audience scope remain unchanged. This is
 a fresh read in the same Turn, without another model thread or request replay.
@@ -1175,8 +1180,11 @@ leaves the results pending. Follow `next_cursor` as `cursor` in the same Turn to
 read later results even when earlier ones are deferred. Omit the cursor to
 restart the live scan and discover results added before the previous page
 boundary. The full `read_context` response also carries a CLI acknowledgement
-command for each exact delivery. When the result carries a `read_token`, the
-supplied command includes the corresponding `--read-token`:
+command for each exact delivery. In a managed Codex App work Turn, the standard
+`manager-inbox read` command uses the guard's native context location to verify
+the current admission in the prepared workspace and return the same
+acknowledgement command. When the result carries
+a `read_token`, that command includes the corresponding `--read-token`:
 
 ```sh
 loopx manager-inbox acknowledge-return --goal-id allocation --agent-id builder \
@@ -1187,7 +1195,7 @@ loopx manager-inbox acknowledge-return --goal-id allocation --agent-id builder \
 Use `--disposition deferred` to keep the same result in next-Turn attention.
 After acceptance or rejection, only the same disposition from the same Turn
 can replay the terminal acknowledgement.
-On hosts that only provide the ordinary CLI read, the result stays pending.
+A CLI read without a verified work Turn leaves the result pending.
 Consumption does not mark a Todo done or certify peer acceptance. The requester
 checks the actual artifact, incorporates or rejects the findings, and reports
 the original owner conclusion through its original request. A second review

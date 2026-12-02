@@ -47,10 +47,16 @@ function lazyHandler<Module>(
   load: () => Promise<Module>,
   select: (module: Module) => EffectRuntimeHandler,
 ): EffectRuntimeHandler {
-  let handler: Promise<EffectRuntimeHandler> | undefined;
+  let resolved: EffectRuntimeHandler | undefined;
+  let loading: Promise<EffectRuntimeHandler> | undefined;
   return async (params) => {
-    handler ??= load().then(select);
-    return (await handler)(params);
+    if (resolved !== undefined) return resolved(params);
+    loading ??= load().then(select).then((fn) => {
+      resolved = fn;
+      loading = undefined;
+      return fn;
+    });
+    return (await loading)(params);
   };
 }
 
@@ -843,10 +849,10 @@ export function createEffectRuntimeHandlers(
     ["work_item.context.project", lazyHandler(() => import("./work_items/interaction_contract.ts"), ({readAndProjectInteractionWorkContext}) => readAndProjectInteractionWorkContext)],
     ["work_item.replan_settlement.project", lazyHandler(() => import("./work_items/replan_settlement.ts"), ({projectReplanSettlementContract}) => projectReplanSettlementContract)],
     ["work_item.replan_semantics.project", lazyHandler(() => import("./work_items/replan_semantics.ts"), ({projectReplanWriteback}) => projectReplanWriteback)],
-    ["work_item.replan_context.project", lazyHandler(() => import("./work_items/replan_context.ts"), ({projectReplanContext}) => projectReplanContext)],
+    ["work_item.replan_context.project", lazyHandler(() => import("./work_items/replan_context.ts"), ({readAndProjectReplanContext}) => readAndProjectReplanContext)],
     ["work_item.replan_context.project_snapshot", lazyHandler(() => import("./work_items/replan_context.ts"), ({projectReplanContextSnapshot}) => projectReplanContextSnapshot)],
     ["work_item.yardstick.capture", lazyHandler(() => import("./work_items/yardstick_decision.ts"), ({normalizeWorkYardstickCapture}) => normalizeWorkYardstickCapture)],
-    ["work_item.yardstick.presentation", lazyHandler(() => import("./work_items/yardstick_decision.ts"), ({projectWorkYardstickPresentations}) => projectWorkYardstickPresentations)],
+    ["work_item.yardstick.presentation", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({projectWorkYardstickPresentations}) => projectWorkYardstickPresentations)],
     ["work_item.yardstick.sources", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({projectWorkYardstickSourceRequests}) => projectWorkYardstickSourceRequests)],
     ["work_item.yardstick.continuation", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({validateWorkYardstickContinuation}) => validateWorkYardstickContinuation)],
     ["explore.finding.admit", lazyHandler(() => import("./capabilities/explore_work_finding.ts"), ({admitExploreWorkFinding}) => admitExploreWorkFinding)],

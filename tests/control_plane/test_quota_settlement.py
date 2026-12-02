@@ -48,6 +48,7 @@ from loopx.control_plane.scheduler.execution_context import (
     scheduler_execution_context_for_runtime_profile,
 )
 from loopx.control_plane.turn_driver import decision_capture as decision_capture_module
+from loopx.control_plane.turn_driver import native_context_profile
 from loopx.control_plane.work_items.interaction_contract import (
     build_interaction_contract,
     interaction_next_cli_actions,
@@ -348,6 +349,16 @@ def _append_run_index_record(runtime_root: Path, record: dict) -> None:
         handle.write(json.dumps(record) + "\n")
 
 
+def _read_turn_settlement(runtime_root):
+    return read_heartbeat_settlement(
+        runtime_root,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        turn_instance_id=TURN_ID,
+    )
+
+
 def test_turn_guard_upgrades_matching_legacy_receipt_to_explicit_empty_scope(
     tmp_path: Path,
 ) -> None:
@@ -387,13 +398,7 @@ def test_turn_guard_upgrades_matching_legacy_receipt_to_explicit_empty_scope(
         "source_event_id": events[0]["event_id"],
     }
 
-    readback = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(runtime_root)
     assert readback is not None
     assert readback.semantic_replan_guard == {
         "schema_version": "semantic_replan_guard_v0",
@@ -536,13 +541,7 @@ def test_quota_settlement_readback_returns_the_complete_typed_chain(
         "effect_runtime_result",
         wraps=quota_settlement.effect_runtime_result,
     ) as runtime_result:
-        readback = read_heartbeat_settlement(
-            runtime_root,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            todo_id=TODO_ID,
-            turn_instance_id=TURN_ID,
-        )
+        readback = _read_turn_settlement(runtime_root)
 
     assert readback is not None
     assert runtime_result.call_count == 1
@@ -563,13 +562,7 @@ def test_only_terminal_closeout_requires_the_complete_settlement_chain(
     identity = SettlementIdentity(GOAL_ID, AGENT_ID, TODO_ID, TURN_ID)
     _append_guard_receipt(runtime_root, effect_id=identity.effect_id)
 
-    incomplete = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    incomplete = _read_turn_settlement(runtime_root)
     assert incomplete is not None
     error = _completion_settlement_error(
         incomplete,
@@ -641,13 +634,7 @@ def test_python_settlement_readback_fails_closed_for_invalid_or_missing_guard(
             },
         )
 
-    readback = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(runtime_root)
 
     assert readback is not None
     assert readback.identity.failure is not None
@@ -682,13 +669,7 @@ def test_terminal_closeout_receipt_rejects_ordinary_completion_event(
         encoding="utf-8",
     )
 
-    readback = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(runtime_root)
 
     assert readback is not None
     result = readback.terminal_closeout
@@ -890,9 +871,10 @@ def test_codex_app_windows_settlement_command_substitutes_powershell_turn(
     (SimpleNamespace(name="posix", getuid=None), False),
     (SimpleNamespace(name="posix", getuid=lambda: 0), True),
 ])
-def test_private_capture_support_matches_uid_boundary(
+def test_private_capture_support_matches_uid_and_settlement_command(
     platform: SimpleNamespace, supported: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(native_context_profile, "os", platform)
     monkeypatch.setattr(decision_capture_module, "os", platform)
     assert decision_capture_module.private_capture_supported() is supported
     if supported:
@@ -901,29 +883,13 @@ def test_private_capture_support_matches_uid_boundary(
         with pytest.raises(ValueError, match="unsupported on this platform"):
             decision_capture_module.private_capture_uid()
 
-
-def test_settlement_command_uses_private_capture_support() -> None:
-    # The generated command and the CLI's private-capture check must share one
-    # platform qualification; a POSIX-looking host without getuid is unsupported.
-    # The settlement kernel resolves the predicate at its owner, because keeping
-    # capture IO out of the plan module's cold import is itself a guard.
-    with patch.object(decision_capture_module, "private_capture_supported", return_value=False):
-        plan = quota_effect_program.build_turn_scoped_cli_settlement_plan(
-            goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-            turn_instance_id=TURN_ID, scoped_cli_args="", lifecycle_actor_args="",
-        ).as_dict()
-        command = settlement_step_command(plan, SettlementStepKind.QUOTA_SPEND)
-        assert command is not None
-        assert "--max-page-output-bytes" not in command
-
-    with patch.object(decision_capture_module, "private_capture_supported", return_value=True):
-        plan = quota_effect_program.build_turn_scoped_cli_settlement_plan(
-            goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
-            turn_instance_id=TURN_ID, scoped_cli_args="", lifecycle_actor_args="",
-        ).as_dict()
-        command = settlement_step_command(plan, SettlementStepKind.QUOTA_SPEND)
-        assert command is not None
-        assert "--max-page-output-bytes" in command
+    plan = quota_effect_program.build_turn_scoped_cli_settlement_plan(
+        goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
+        turn_instance_id=TURN_ID, scoped_cli_args="", lifecycle_actor_args="",
+    ).as_dict()
+    command = settlement_step_command(plan, SettlementStepKind.QUOTA_SPEND)
+    assert command is not None
+    assert ("--max-page-output-bytes" in shlex.split(command)) is supported
 
 
 def test_cli_validation_projects_ordinary_completion_not_terminal_intent() -> None:
@@ -999,6 +965,14 @@ def test_codex_app_plan_rejects_ambiguous_settlement_binding(
         )
 
 
+def _selected_turn_context(*, selected_todo):
+    return {
+        "goal_id": GOAL_ID,
+        "agent_identity": {"agent_id": AGENT_ID},
+        "selected_todo": selected_todo,
+    }
+
+
 @pytest.mark.parametrize(
     "profile",
     (
@@ -1011,11 +985,7 @@ def test_standard_app_actions_use_typed_settlement_before_turn_driver(
 ) -> None:
     todo_id = "todo_123456789abc"
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": todo_id},
-        },
+        _selected_turn_context(selected_todo={"todo_id": todo_id}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             profile
@@ -1035,11 +1005,7 @@ def test_codex_app_actions_preserve_a_concrete_admitted_turn_identity() -> None:
     turn_instance_id = "guided-start:concrete-turn"
 
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": todo_id},
-        },
+        _selected_turn_context(selected_todo={"todo_id": todo_id}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT
@@ -1065,11 +1031,7 @@ def test_unbound_native_goal_actions_require_host_identity_before_settlement(
 ) -> None:
     todo_id = "todo_visible_goal"
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": todo_id},
-        },
+        _selected_turn_context(selected_todo={"todo_id": todo_id}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             profile
@@ -1086,11 +1048,7 @@ def test_unbound_native_goal_actions_require_host_identity_before_settlement(
 
 def test_unbound_codex_app_ssh_goal_requires_a_guided_turn_before_delivery() -> None:
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": TODO_ID},
-        },
+        _selected_turn_context(selected_todo={"todo_id": TODO_ID}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE
@@ -1102,6 +1060,17 @@ def test_unbound_codex_app_ssh_goal_requires_a_guided_turn_before_delivery() -> 
     assert "--runtime-profile codex_app_ssh_goal" in actions[0]
     assert actions[0].endswith("--begin-turn")
     assert "spend-slot" not in actions[0]
+
+
+def _semantic_delta_obligation(*, obligation_id):
+    return {
+        "schema_version": "replan_action_packet_v0",
+        "obligation_id": obligation_id,
+        "required_outcome": "semantic_delta",
+        "uncovered_frontier": {"required_any_of": ["new_surface"]},
+        "writeback_contract": {},
+        "allowed_terminal": ["blocked"],
+    }
 
 
 @pytest.mark.parametrize(
@@ -1121,14 +1090,7 @@ def test_unbound_native_goal_requires_identity_before_replan(profile) -> None:
                 "must_attempt_work": True,
                 "delivery_allowed": True,
             },
-            "replan_action_packet": {
-                "schema_version": "replan_action_packet_v0",
-                "obligation_id": "replan-0000000000000001",
-                "required_outcome": "semantic_delta",
-                "uncovered_frontier": {"required_any_of": ["new_surface"]},
-                "writeback_contract": {},
-                "allowed_terminal": ["blocked"],
-            },
+            "replan_action_packet": _semantic_delta_obligation(obligation_id="replan-0000000000000001"),
         },
         mode="autonomous_replan",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
@@ -1159,11 +1121,7 @@ def test_turn_bound_native_goal_preserves_visible_goal_settlement(profile) -> No
     turn_instance_id = "guided-start:native-visible-goal"
 
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": TODO_ID},
-        },
+        _selected_turn_context(selected_todo={"todo_id": TODO_ID}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             profile
@@ -1190,11 +1148,7 @@ def test_turn_bound_native_goal_preserves_visible_goal_settlement(profile) -> No
 def test_interactive_visible_goal_reenters_before_exposing_bound_settlement(
     profile: SchedulerRuntimeProfile,
 ) -> None:
-    payload = {
-        "goal_id": GOAL_ID,
-        "agent_identity": {"agent_id": AGENT_ID},
-        "selected_todo": {"todo_id": TODO_ID},
-    }
+    payload = _selected_turn_context(selected_todo={"todo_id": TODO_ID})
     context = scheduler_execution_context_for_runtime_profile(profile)
 
     unbound = interaction_next_cli_actions(
@@ -1230,11 +1184,7 @@ def test_interactive_visible_goal_reenters_before_exposing_bound_settlement(
 def test_codex_app_external_observation_settles_only_substantive_writeback() -> None:
     todo_id = "todo_external_observation"
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": todo_id},
-        },
+        _selected_turn_context(selected_todo={"todo_id": todo_id}),
         mode="external_evidence_observation",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT
@@ -1312,14 +1262,7 @@ def test_todo_bound_replan_projects_one_settlement_binding_and_full_chain() -> N
             "must_attempt_work": True,
             "delivery_allowed": True,
         },
-        "replan_action_packet": {
-            "schema_version": "replan_action_packet_v0",
-            "obligation_id": obligation_id,
-            "required_outcome": "semantic_delta",
-            "uncovered_frontier": {"required_any_of": ["new_surface"]},
-            "writeback_contract": {},
-            "allowed_terminal": ["blocked"],
-        },
+        "replan_action_packet": _semantic_delta_obligation(obligation_id=obligation_id),
     }
 
     contract = build_interaction_contract(
@@ -1371,14 +1314,7 @@ def test_unscoped_replan_keeps_compact_guidance_without_settlement_contract() ->
             "must_attempt_work": True,
             "delivery_allowed": True,
         },
-        "replan_action_packet": {
-            "schema_version": "replan_action_packet_v0",
-            "obligation_id": "replan-0000000000000001",
-            "required_outcome": "semantic_delta",
-            "uncovered_frontier": {"required_any_of": ["new_surface"]},
-            "writeback_contract": {},
-            "allowed_terminal": ["blocked"],
-        },
+        "replan_action_packet": _semantic_delta_obligation(obligation_id="replan-0000000000000001"),
     }
 
     contract = build_interaction_contract(
@@ -1439,13 +1375,7 @@ def test_interaction_contract_cli_actions_keep_runtime_root() -> None:
 def test_guard_receipt_resolves_stable_settlement_identity(tmp_path: Path) -> None:
     _append_guard_receipt(tmp_path)
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
 
     assert readback is not None
     result = readback.identity
@@ -1476,13 +1406,7 @@ def test_guard_receipt_rejects_different_todo(tmp_path: Path) -> None:
 def test_guard_receipt_rejects_different_effect_identity(tmp_path: Path) -> None:
     _append_guard_receipt(tmp_path, effect_id="different-effect")
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
 
     assert readback is not None
     result = readback.identity
@@ -1498,13 +1422,7 @@ def test_guard_receipt_rejects_corrupted_dual_binding(tmp_path: Path) -> None:
         effect_id=f"{GOAL_ID}:{AGENT_ID}:{TODO_ID}:{TURN_ID}",
     )
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
 
     assert readback is not None
     result = readback.identity
@@ -1518,13 +1436,7 @@ def test_guard_receipt_returns_typed_failure_for_effect_without_todo(
 ) -> None:
     _append_guard_receipt(tmp_path, todo_id="", effect_id="effect-without-todo")
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
 
     assert readback is not None
     result = readback.identity

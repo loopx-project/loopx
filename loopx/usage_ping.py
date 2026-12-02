@@ -132,8 +132,18 @@ def _command() -> list[str]:
 
 
 def control(action: str, path: Path | None = None, **fields: Any) -> dict[str, Any]:
+    if path is None:
+        try:
+            path = state_path()
+        except ValueError:
+            # Both default runtime roots hold state, or one is invalid. Collection
+            # already stops there (begin() skips); report it without a traceback.
+            raise UsageSettingsUnavailable(message=(
+                "Usage settings unavailable: the default LoopX runtime route is ambiguous or "
+                "invalid. Run loopx status for the route diagnosis, then retry."
+            )) from None
     try:
-        result = subprocess.run(_command(), input=json.dumps(_request(action, path or state_path(), **fields)),
+        result = subprocess.run(_command(), input=json.dumps(_request(action, path, **fields)),
                                 capture_output=True, text=True, encoding="utf-8", timeout=4, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         raise UsageSettingsUnavailable() from None
@@ -155,7 +165,8 @@ def _environment_suppressed(environment: Mapping[str, str] | None = None) -> boo
     whitespace = (" \t\n\r\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
                   "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
     return (
-        env.get("LOOPX_USAGE_PING", "").strip(whitespace).lower() in {"0", "false", "no", "off"}
+        env.get("LOOPX_BYOC_ZERO_EGRESS", "0") != "0"
+        or env.get("LOOPX_USAGE_PING", "").strip(whitespace).lower() in {"0", "false", "no", "off"}
         or env.get("DO_NOT_TRACK", "").strip(whitespace) not in {"", "0"}
         or env.get("CI", "").strip(whitespace).lower() not in {"", "0", "false"}
     )

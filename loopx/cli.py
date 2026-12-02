@@ -341,6 +341,11 @@ def build_parser() -> LoopXArgumentParser:
     return parser
 
 
+_LONG_RUNNING_CLI_COMMANDS = frozenset({
+    "serve-status", "chat", "dashboard", "dash", "workbench",
+})
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     with cli_invocation_route(raw_argv):
@@ -354,6 +359,15 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
     parser = build_parser()
     args = parse_cli_args(parser, raw_argv)
+    if args.command not in _LONG_RUNNING_CLI_COMMANDS:
+        from .control_plane.effect_runtime import effect_runtime_request_scope
+
+        with effect_runtime_request_scope():
+            return _dispatch_parsed_cli(args, raw_argv)
+    return _dispatch_parsed_cli(args, raw_argv)
+
+
+def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     from .usage_ping import select_operation
     select_operation(args)
     args.format = resolve_global_output_format(args)
