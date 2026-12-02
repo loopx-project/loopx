@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import closing
+import base64
 import hashlib
 import json
 import os
@@ -17,6 +18,8 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Any, cast
 
@@ -120,6 +123,120 @@ def _resolve_bundled_tiktoken_cache_dir(
     return None
 
 
+_BUNDLED_ENCODING_LOCK = threading.Lock()
+_BUNDLED_ENCODING_CACHE: dict[tuple[str, str, str], Any] = {}
+
+
+def _bundled_encoding_params(encoding_name: str) -> dict[str, Any] | None:
+    """Return constructor regex/special-token metadata matching `tiktoken_ext.openai_public`."""
+    r50k_pat = (
+        r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s"""
+    )
+    o200k_pat = "|".join(
+        [
+            r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+            r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+            r"""\p{N}{1,3}""",
+            r""" ?[^\s\p{L}\p{N}]+[\r\n/]*""",
+            r"""\s*[\r\n]+""",
+            r"""\s+(?!\S)""",
+            r"""\s+""",
+        ]
+    )
+    if encoding_name == "o200k_base":
+        return {
+            "pat_str": o200k_pat,
+            "special_tokens": {"<|endoftext|>": 199999, "<|endofprompt|>": 200018},
+        }
+    if encoding_name == "o200k_harmony":
+        special = {
+            "<|startoftext|>": 199998,
+            "<|endoftext|>": 199999,
+            "<|reserved_200000|>": 200000,
+            "<|reserved_200001|>": 200001,
+            "<|return|>": 200002,
+            "<|constrain|>": 200003,
+            "<|reserved_200004|>": 200004,
+            "<|channel|>": 200005,
+            "<|start|>": 200006,
+            "<|end|>": 200007,
+            "<|message|>": 200008,
+            "<|reserved_200009|>": 200009,
+            "<|reserved_200010|>": 200010,
+            "<|reserved_200011|>": 200011,
+            "<|call|>": 200012,
+            "<|endofprompt|>": 200018,
+        } | {f"<|reserved_{i}|>": i for i in range(200013, 201088) if i != 200018}
+        return {"pat_str": o200k_pat, "special_tokens": special}
+    if encoding_name == "cl100k_base":
+        return {
+            "pat_str": r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s""",
+            "special_tokens": {
+                "<|endoftext|>": 100257,
+                "<|fim_prefix|>": 100258,
+                "<|fim_middle|>": 100259,
+                "<|fim_suffix|>": 100260,
+                "<|endofprompt|>": 100276,
+            },
+        }
+    if encoding_name == "p50k_base":
+        return {
+            "pat_str": r50k_pat,
+            "explicit_n_vocab": 50281,
+            "special_tokens": {"<|endoftext|>": 50256},
+        }
+    if encoding_name == "p50k_edit":
+        return {
+            "pat_str": r50k_pat,
+            "special_tokens": {
+                "<|endoftext|>": 50256,
+                "<|fim_prefix|>": 50281,
+                "<|fim_middle|>": 50282,
+                "<|fim_suffix|>": 50283,
+            },
+        }
+    if encoding_name == "r50k_base":
+        return {
+            "pat_str": r50k_pat,
+            "explicit_n_vocab": 50257,
+            "special_tokens": {"<|endoftext|>": 50256},
+        }
+    return None
+
+
+def _load_bundled_tiktoken_encoding(encoding_name: str, cache_dir: Path) -> Any | None:
+    """Construct `tiktoken.Encoding` directly from a hash-verified bundled BPE without mutating `os.environ`."""
+    import tiktoken
+
+    spec = _TIKTOKEN_ENCODING_CACHE_SPECS.get(encoding_name)
+    params = _bundled_encoding_params(encoding_name)
+    if spec is None or params is None:
+        return None
+    bpe_path = cache_dir / hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
+    cache_key = (encoding_name, str(bpe_path), spec[1])
+    with _BUNDLED_ENCODING_LOCK:
+        cached = _BUNDLED_ENCODING_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    raw_bytes = bpe_path.read_bytes()
+    if not raw_bytes or hashlib.sha256(raw_bytes).hexdigest() != spec[1]:
+        return None
+    mergeable_ranks: dict[bytes, int] = {}
+    for line in raw_bytes.splitlines():
+        if not line:
+            continue
+        token_b64, rank_str = line.split()
+        mergeable_ranks[base64.b64decode(token_b64)] = int(rank_str)
+    encoding = tiktoken.Encoding(
+        name=encoding_name,
+        mergeable_ranks=mergeable_ranks,
+        **params,
+    )
+    with _BUNDLED_ENCODING_LOCK:
+        _BUNDLED_ENCODING_CACHE[cache_key] = encoding
+    return encoding
+
+
 def count_verifiable_tokens(
     text: str,
     *,
@@ -135,18 +252,19 @@ def count_verifiable_tokens(
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             return None
         return count, {"name": "configured_tokenizer", "encoding": encoding_name}
-    injected_cache_env = False
     try:
         from importlib.metadata import version
-
-        if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
-            bundled_cache = _resolve_bundled_tiktoken_cache_dir(encoding_name)
-            if bundled_cache is not None:
-                os.environ["TIKTOKEN_CACHE_DIR"] = str(bundled_cache)
-                injected_cache_env = True
         import tiktoken
 
-        encoding = tiktoken.get_encoding(encoding_name)
+        encoding = None
+        if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+            default_cache = Path(tempfile.gettempdir()) / "data-gym-cache"
+            if not is_valid_tiktoken_cache_dir(default_cache, encoding_name=encoding_name):
+                bundled_cache = _resolve_bundled_tiktoken_cache_dir(encoding_name)
+                if bundled_cache is not None:
+                    encoding = _load_bundled_tiktoken_encoding(encoding_name, bundled_cache)
+        if encoding is None:
+            encoding = tiktoken.get_encoding(encoding_name)
         count = len(encoding.encode_ordinary(text))
         try:
             pkg_version = version("tiktoken")
@@ -155,9 +273,6 @@ def count_verifiable_tokens(
         return count, {"name": "tiktoken", "version": pkg_version, "encoding": encoding_name}
     except Exception:  # noqa: BLE001 - missing/unavailable tokenizer fails closed
         return None
-    finally:
-        if injected_cache_env:
-            os.environ.pop("TIKTOKEN_CACHE_DIR", None)
 
 
 def _measure_verified_source_ref_tokens(

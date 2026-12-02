@@ -940,3 +940,133 @@ def test_epoch_prefetch_count_verifiable_tokens_configured_counter() -> None:
     assert tokens == 4
     assert isinstance(meta, dict)
     assert meta["encoding"] == "o200k_base"
+
+
+def _find_or_prepare_real_bpe_file(encoding_name: str) -> Path | None:
+    fname = tiktoken_cache_filename(encoding_name)
+    expected_sha = _TIKTOKEN_ENCODING_CACHE_SPECS[encoding_name][1]
+    search_dirs = [
+        Path(tempfile.gettempdir()) / "data-gym-cache",
+        Path.home() / ".cache" / "tiktoken",
+        Path(sys.prefix) / "tiktoken-cache",
+        Path(sys.prefix) / "share" / "tiktoken-cache",
+    ]
+    for env_key in ("LOOPX_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
+        raw = os.environ.get(env_key)
+        if raw:
+            search_dirs.insert(0, Path(raw))
+    for d in search_dirs:
+        candidate = d / fname
+        if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == expected_sha:
+            return candidate
+    try:
+        import tiktoken
+
+        tiktoken.get_encoding(encoding_name)
+    except Exception:
+        return None
+    for d in search_dirs:
+        candidate = d / fname
+        if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == expected_sha:
+            return candidate
+    return None
+
+
+def test_concurrent_bundled_o200k_and_default_cache_cl100k_isolation(tmp_path: Path) -> None:
+    """Concurrent `o200k_base` (bundled) + `cl100k_base` (default cache) must never leak cache env."""
+    o200k_bpe = _find_or_prepare_real_bpe_file("o200k_base")
+    cl100k_bpe = _find_or_prepare_real_bpe_file("cl100k_base")
+    if o200k_bpe is None or cl100k_bpe is None:
+        pytest.skip("Real o200k_base and cl100k_base BPE files unavailable in test environment")
+
+    fake_prefix = tmp_path / "fake-prefix"
+    bundled_dir = fake_prefix / "tiktoken-cache"
+    bundled_dir.mkdir(parents=True)
+    shutil.copy2(o200k_bpe, bundled_dir / tiktoken_cache_filename("o200k_base"))
+
+    fake_tmp = tmp_path / "fake-tmp"
+    default_cache = fake_tmp / "data-gym-cache"
+    default_cache.mkdir(parents=True)
+    shutil.copy2(cl100k_bpe, default_cache / tiktoken_cache_filename("cl100k_base"))
+
+    repo_root = Path(__file__).resolve().parents[2]
+    probe = f"""
+import os, sys, tempfile, threading
+import tiktoken.load, tiktoken.registry
+sys.path.insert(0, {str(repo_root)!r})
+from loopx.control_plane.turn_driver import epoch_prefetch
+
+sys.prefix = {str(fake_prefix)!r}
+tempfile.tempdir = {str(fake_tmp)!r}
+os.environ.pop("TIKTOKEN_CACHE_DIR", None)
+os.environ.pop("DATA_GYM_CACHE_DIR", None)
+
+downloads = []
+orig_read_file = tiktoken.load.read_file
+def _forbid_network(blobpath: str) -> bytes:
+    if "://" in blobpath:
+        downloads.append(blobpath)
+        raise RuntimeError(f"network download forbidden: {{blobpath}}")
+    return orig_read_file(blobpath)
+tiktoken.load.read_file = _forbid_network
+
+# Deterministically interleave bundled resolution with concurrent cl100k_base cache read
+enter_o200k = threading.Event()
+proceed_o200k = threading.Event()
+orig_resolve = epoch_prefetch._resolve_bundled_tiktoken_cache_dir
+def _synced_resolve(encoding_name: str = "o200k_base"):
+    res = orig_resolve(encoding_name)
+    if encoding_name == "o200k_base":
+        enter_o200k.set()
+        proceed_o200k.wait(timeout=5.0)
+    return res
+epoch_prefetch._resolve_bundled_tiktoken_cache_dir = _synced_resolve
+
+results = {{}}
+def run_o200k():
+    tiktoken.registry.ENCODINGS.pop("o200k_base", None)
+    epoch_prefetch._BUNDLED_ENCODING_CACHE.clear()
+    results["o200k"] = epoch_prefetch.count_verifiable_tokens("hello offline fold world", encoding_name="o200k_base")
+
+def run_cl100k():
+    assert enter_o200k.wait(timeout=5.0)
+    try:
+        tiktoken.registry.ENCODINGS.pop("cl100k_base", None)
+        results["cl100k"] = epoch_prefetch.count_verifiable_tokens("hello offline fold world", encoding_name="cl100k_base")
+        results["env_during_o200k"] = os.environ.get("TIKTOKEN_CACHE_DIR")
+    finally:
+        proceed_o200k.set()
+
+t1 = threading.Thread(target=run_o200k)
+t2 = threading.Thread(target=run_cl100k)
+t1.start()
+t2.start()
+t1.join(timeout=10.0)
+t2.join(timeout=10.0)
+
+assert downloads == [], f"unexpected downloads: {{downloads}}"
+assert results["env_during_o200k"] is None
+assert results["o200k"] is not None and results["o200k"][0] == 4
+assert results["cl100k"] is not None and results["cl100k"][0] == 4
+
+# Explicit empty string still disables caching and fails closed without network
+os.environ["TIKTOKEN_CACHE_DIR"] = ""
+tiktoken.registry.ENCODINGS.clear()
+disabled = epoch_prefetch.count_verifiable_tokens("hello offline fold world", encoding_name="o200k_base")
+assert disabled is None
+assert len(downloads) == 1
+print("CONCURRENT_ISOLATION_OK")
+"""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"}
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "CONCURRENT_ISOLATION_OK" in proc.stdout
