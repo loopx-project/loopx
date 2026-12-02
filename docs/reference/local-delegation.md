@@ -1191,6 +1191,13 @@ paths, credential/endpoint configuration, or provider payloads.
 或原 runner 配置，再重新核验。模块可用不证明凭据、profile、任务验收或远端容量；
 此检查不暴露解释器路径、凭据/endpoint 配置或 provider 原始数据。
 
+For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
+runtime probe. The session opens with the selected DSH executable. A missing
+operator credential, invalid execution profile or invalid token limit still blocks dispatch.
+
+DSH 通过 OAR 处理操作时，预检返回 `owned_oar_mcp`，运行时探测值为 `null`。
+会话启动时才调用选定的 DSH 可执行文件。缺少凭据、执行配置无效或 token 上限无效时，预检仍会阻止派发。
+
 ### Inspect accepted evidence and return
 
 Enabled MCP exposes `inspect_execution_binding`; newly enrolled Goal Chat tools

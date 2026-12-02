@@ -238,7 +238,9 @@ def managed_executor_binding(
 
     if host == MANAGED_HOST:
         credential_env = configured_operator_credential(environ)
-        runtime_available = bool(
+        # OAR checks its executable when opening a session. A passive plan
+        # cannot infer its availability from the legacy Python SDK.
+        runtime_available = None if dsh_operation_module_configured else (
             dsh_runner_configured or dsh_runtime_importable(module_probe)
         )
         operator_credential_bound = bool(credential_env or dsh_runner_configured)
@@ -250,7 +252,7 @@ def managed_executor_binding(
         )
         profile_reason = managed_profile_unavailable_reason(profile)
         output_token_budget = dsh_output_token_budget(max_tokens)
-        if not runtime_available:
+        if runtime_available is False:
             unavailable_reason: str | None = DSH_RUNTIME_UNAVAILABLE
         elif not operator_credential_bound:
             unavailable_reason = OPERATOR_CREDENTIAL_UNCONFIGURED
@@ -270,12 +272,12 @@ def managed_executor_binding(
             # operator-credential-bound only when the credential or an explicit
             # runner hook is configured here.
             "operator_credential_bound": operator_credential_bound,
-            "available": unavailable_reason is None,
+            "available": runtime_available if unavailable_reason is None else False,
             "unavailable_reason": unavailable_reason,
             "unavailable_remediation": _managed_unavailable_remediation(
                 unavailable_reason
             ),
-            "runtime_probe": {
+            "runtime_probe": None if runtime_available is None else {
                 "schema_version": MANAGED_RUNTIME_PROBE_SCHEMA_VERSION,
                 "scope": "configured_runner" if dsh_runner_configured else RUNTIME_PROBE_SCOPE_INTERPRETER,
                 "module": None if dsh_runner_configured else DSH_RUNTIME_MODULE,

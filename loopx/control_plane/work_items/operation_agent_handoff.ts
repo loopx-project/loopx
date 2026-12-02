@@ -8,6 +8,7 @@ import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 
 export const AGENT_OPERATION_REVISION = "agent-session-handoff-v0";
 export const MANAGED_OPERATION_REVISION = "managed-turn-handoff-v0";
+const OAR_DSH_OPERATION_TRANSPORT = "oar-dsh-operation-mcp-v0";
 const ID = /^[A-Za-z0-9._:-]{1,200}$/;
 
 function id(value: unknown, field: string): string {
@@ -80,8 +81,8 @@ export function projectManagedOperationTransport(input: JsonObject): JsonObject 
     : reason === "operation_transport_sandbox_unsupported" ? ["select_supported_operation_sandbox"]
     : reason === "operation_transport_profile_required" ? ["correct_execution_profile"] : [];
   return {reason, remediation, transport: {schema_version: "loopx_operation_transport_v0",
-    kind: dshTransport ? "owned_native_sdk" : "owned_app_server",
-    revision: dshTransport ? "dsh-native-operation-tools-v0" : "app-server-operation-tools-v0",
+    kind: dshTransport ? "owned_oar_mcp" : "owned_app_server",
+    revision: dshTransport ? OAR_DSH_OPERATION_TRANSPORT : "app-server-operation-tools-v0",
     supported_hosts: supportedHosts, supported_sandboxes: supportedSandboxes,
     configuration_valid: reason === null, runtime_qualified: false,
     identity_source: "native_thread_turn_metadata", human_confirmation_required: true,
@@ -145,7 +146,7 @@ export function managedOperationBindingCurrent(input: JsonObject): JsonObject {
     && session.goal_id === parameters.goal_id && session.agent_id === parameters.agent_id
     && session.todo_id === executor.todo_id && session.session_id === executor.session_id
     && (managedHost(executor) === "dsh"
-      ? session.operation_transport === "dsh-native-operation-tools-v0" || session.operation_transport === "oar-dsh-operation-mcp-v0"
+      ? session.operation_transport === "dsh-native-operation-tools-v0" || session.operation_transport === OAR_DSH_OPERATION_TRANSPORT
       : session.operation_transport === "app-server-operation-tools-v0" || session.operation_transport === "oar-codex-operation-mcp-v0")
     && session.operation_profile_digest === executor.profile_digest
     && session.operation_model === executor.model && session.operation_reasoning_effort === executor.reasoning_effort

@@ -378,8 +378,9 @@ runtime 或整个插件的兼容性证明。
 
 显式 `turn run-once --host dsh --dsh-operation-module /absolute/native-operation.js`
 入口现复用该 owner、原 Todo session planner 和 operator 授权的 delegation
-callback。模块开关默认关闭，不能与 `--dsh-runner` 或其它 host 混用。配置读回
-标明 `owned_native_sdk`，仍保持 `runtime_qualified: false`。File/SQLite 使用
+callback。模块开关默认关闭，不能与 `--dsh-runner` 或其它 host 混用。SDK 路径的配置读回曾标明
+`owned_native_sdk`。迁移到 OAR 后读回 `owned_oar_mcp`，打开会话时才检验运行时。
+两种路径预检时都返回 `runtime_qualified: false`。File/SQLite 使用
 真实 CLI、SDK 和独立 callback 进程恢复原持久 session/profile，首次消费、重复
 拒绝并记录 `not_executed`；typed wait 仍是 rejected delegation，不是业务完成。
 endpoint 原字节的哈希纳入不可变 profile，不序列化凭据。通用
