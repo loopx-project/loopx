@@ -2,10 +2,10 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** 无
-- **交付成熟度：** 部分实现（Core peer mailbox 实现见 [#9880](https://github.com/loopx-project/loopx/pull/9880)；生产迁移与默认切换仍待完成）
+- **交付成熟度：** 提案（候选 Core peer mailbox 实现仍在开放 PR [#9880](https://github.com/loopx-project/loopx/pull/9880) 评审中，尚未合入 `main`）
 - **语言镜像：** 本文与 [English](sqlite-collaboration-mailbox-v0.md) 互为语义镜像。
 
-状态：提议，待维护者评审。本文的表结构、切换策略和性能门槛均为设计建议。
+本 RFC 合并后生效生命周期状态头，实现成熟度单独记录。本文的表结构、切换策略和性能门槛均为设计建议。
 
 ## 要解决的问题
 
