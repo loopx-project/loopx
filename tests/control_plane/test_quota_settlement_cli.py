@@ -6130,11 +6130,12 @@ def test_due_successor_replan_replays_until_the_same_task_is_reopened(
     assert _spend_run_count(runtime) == 0
 
 
-@pytest.mark.parametrize("scoped_gate,pending_selection", [
-    (False, False), (False, True), (True, False),
+@pytest.mark.parametrize("scoped_gate,pending_selection,nested_worktree", [
+    (False, False, False), (False, True, False), (True, False, False),
+    (False, False, True),
 ])
 def test_pending_selection_preserves_workspace_repair_then_reenters_same_turn(
-    tmp_path: Path, scoped_gate: bool, pending_selection: bool,
+    tmp_path: Path, scoped_gate: bool, pending_selection: bool, nested_worktree: bool,
 ) -> None:
     project, runtime, registry_path = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
@@ -6222,7 +6223,8 @@ def test_pending_selection_preserves_workspace_repair_then_reenters_same_turn(
         ALTERNATIVE_TODO_ID
     )
 
-    linked_worktree = tmp_path / "linked-worktree"
+    worktree_parent = project if nested_worktree else tmp_path
+    linked_worktree = worktree_parent / "linked-worktree"
     subprocess.run(
         ["git", "worktree", "add", "--quiet", "--detach", str(linked_worktree)],
         cwd=project,
@@ -10255,69 +10257,98 @@ def test_required_write_scopes_preserves_causality_and_workspace_proof_end_to_en
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_required_write_scopes_blocks_canonical_git_checkout_on_file_and_sqlite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+def test_scoped_peer_worktree_recovers_claim_and_settlement(
+    tmp_path: Path, provider: str
 ) -> None:
     project, runtime, registry_path = _write_fixture(tmp_path)
-    subprocess.run(["git", "-C", str(project), "init", "-q"], check=True)
-    subprocess.run(["git", "-C", str(project), "config", "user.email", "a@b.c"], check=True)
-    subprocess.run(["git", "-C", str(project), "config", "user.name", "Tester"], check=True)
+    _initialize_git_checkout(project)
     subprocess.run(
-        ["git", "-C", str(project), "remote", "add", "origin", "https://github.com/example/repo.git"],
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+         "commit", "--quiet", "--allow-empty", "-m", "Peer workspace fixture"],
+        cwd=project,
         check=True,
     )
     reg_obj = json.loads(registry_path.read_text(encoding="utf-8"))
     reg_obj["goals"][0]["coordination"]["registered_agents"] = [AGENT_ID, "peer-agent"]
-    reg_obj["goals"][0]["coordination"]["write_scope"] = ["**"]
+    reg_obj["goals"][0]["coordination"]["write_scope"] = ["docs/**"]
     registry_path.write_text(json.dumps(reg_obj, indent=2) + "\n", encoding="utf-8")
     state_path = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
+    outside_scope_todo = "todo_fixture_outside_goal_scope"
     state_path.write_text(
         state_path.read_text(encoding="utf-8").replace(
             "action_kind=validate -->",
             "action_kind=validate required_write_scopes=docs/** -->",
-        ),
+        ) + "\n- [ ] [P0] Update a path outside the Goal write scope.\n"
+        f"  <!-- loopx:todo todo_id={outside_scope_todo} status=open "
+        f"claimed_by={AGENT_ID} task_class=advancement_task action_kind=implement "
+        "required_write_scopes=private/** -->\n",
         encoding="utf-8",
     )
-    (project / ".gitignore").write_text(".loopx/\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(project), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(project), "commit", "-q", "-m", "init"], check=True)
-    worktree = tmp_path / "peer-worktree"
-    subprocess.run(["git", "-C", str(project), "worktree", "add", "-q", "-b", "peer-branch", str(worktree)], check=True)
-    _initialize_fixture_authority(project, runtime, provider=provider)
-
-    canon_rc, canon = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        cwd=project,
+    worktree = project / ".local" / "peer-worktree"
+    subprocess.run(
+        ["git", "worktree", "add", "--quiet", "-b", "peer-branch", str(worktree)],
+        cwd=project, check=True,
     )
-    assert canon_rc == 0, canon
-    assert canon["effective_action"] == "agent_workspace_repair", canon
-    assert canon["normal_delivery_allowed"] is False, canon
-    assert canon["workspace_guard"]["blocks_delivery"] is True, canon
-    assert canon["delivery_workspace_isolation"]["peer_independent_worktree_required"] is True, canon
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
 
-    wt_rc, wt = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--begin-turn",
-        cwd=worktree,
+    def run(*args: str, cwd: Path = worktree) -> tuple[int, dict[str, Any]]:
+        return _run_cli(registry_path, runtime, *args, cwd=cwd)
+
+    todo_args = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID)
+    binding = (*todo_args, "--turn-instance-id", TURN_ID)
+    guard = ("quota", "should-run", "--codex-app", *binding)
+    canonical_subdir = project / "docs"
+    canonical_subdir.mkdir()
+    code, canonical = run(*guard, cwd=canonical_subdir)
+    assert code == 0, canonical
+    assert canonical["effective_action"] == "agent_workspace_repair", canonical
+    assert canonical["normal_delivery_allowed"] is False
+    assert canonical["workspace_guard"]["blocks_delivery"] is True
+    assert canonical["delivery_workspace_isolation"]["peer_independent_worktree_required"] is True
+
+    code, outside_scope = run(
+        "quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
+        "--agent-id", AGENT_ID,
+        "--turn-instance-id", "turn-outside-goal-write-scope",
     )
-    assert wt_rc == 0, wt
-    assert wt["effective_action"] == "normal_run", wt
-    assert wt["normal_delivery_allowed"] is True, wt
-    assert wt.get("workspace_guard") is None, wt
-    assert "required_write_scopes" not in wt["selected_todo"]
+    assert code == 0, outside_scope
+    assert outside_scope["selected_todo"]["todo_id"] == outside_scope_todo
+    assert outside_scope["effective_action"] == "boundary_projection_repair", outside_scope
+    assert outside_scope["normal_delivery_allowed"] is False
+    code, pending = run(*guard)
+    assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
+    assert pending.get("workspace_guard") is None
+    assert "task_repository" not in pending["selected_todo"]
+    lease_key = "scoped-peer-worktree"
+    code, claim = run("todo", "claim", *todo_args, "--claimed-by", AGENT_ID,
+                      "--task-lease-idempotency-key", lease_key)
+    assert code == 0 and claim["ok"], claim
+
+    code, ready = run(*guard)
+    assert code == 0 and ready["normal_delivery_allowed"] is True, ready
+    assert ready["execution_preparation"]["state"] == "ready"
+    assert "required_write_scopes" not in ready["selected_todo"]
+    identity = canonical["heartbeat_receipt"]["settlement_identity"]
+    assert ready["heartbeat_receipt"]["settlement_identity"] == identity
+    assert _spend_run_count(runtime) == 0
+
+    refresh = (
+        "refresh-state", *binding, "--task-lease-idempotency-key", lease_key,
+        "--task-lease-expected-version", str(claim["lease"]["version"]),
+        "--classification", "scoped_peer_worktree_progress",
+        "--delivery-batch-scale", "single_surface",
+        "--delivery-outcome", "outcome_progress",
+        "--delivery-boundary", "in_flight_continuation",
+        "--no-global-sync", "--suppress-external-sinks",
+        "--settle-turn", "--settlement-receipt",
+    )
+    result = worktree / "docs" / "fixture.md"
+    result.parent.mkdir()
+    result.write_text("Scoped peer result.\n", encoding="utf-8")
+    code, settled = run(*refresh)
+    assert code == 0 and settled["settlement_result"]["ok"], settled
+    assert settled["delivery_workspace"]["workspace_kind"] == "independent_git_worktree"
+    assert settled["settlement_identity"] == identity
+    code, replay = run(*refresh)
+    assert code == 0 and replay["idempotent_replay"], replay
+    assert _spend_run_count(runtime) == 1
