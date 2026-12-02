@@ -235,6 +235,7 @@ def _isolated_default_runtime_routes(case_mktemp, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("LOOPX_OPERATION_DELIVERY_JOURNAL_DIR", raising=False)
     # Prevent an active Antigravity host conversation from leaking ambient
     # thread identity into hermetic start-goal / hook template tests.
     monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)

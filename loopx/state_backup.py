@@ -15,7 +15,7 @@ import tempfile
 from typing import Any, Protocol
 
 from . import __version__
-from .paths import _is_redirected_path, operation_delivery_journal_root, select_default_runtime_root
+from .paths import _is_redirected_path, operation_delivery_journal_roots, select_default_runtime_root
 from .presentation.markdown import markdown_scalar
 from .registry import registry_goals
 from .materials import resolve_review_material_path
@@ -141,14 +141,14 @@ def _discover_targets(
     missing: list[dict[str, Any]] = []
     warnings: list[str] = []
     seen_sources: dict[str, str | None] = {}
-    exclude_roots = [_resolved(output_dir), operation_delivery_journal_root(runtime_root)]
+    exclude_roots = [_resolved(output_dir), *operation_delivery_journal_roots(runtime_root)]
 
     def add(key: str, source_path: Path, archive_path: str) -> str | None:
         source_key = str(_resolved(source_path))
         if source_key in seen_sources:
             return seen_sources[source_key]
         if key.startswith("registry_runtime:"):
-            exclude_roots.append(operation_delivery_journal_root(source_path))
+            exclude_roots.extend(operation_delivery_journal_roots(source_path))
         found, absent, target_warnings = _target(
             key=key,
             source_path=source_path.expanduser(),
@@ -817,11 +817,12 @@ def execute_state_backup_plan(payload: dict[str, Any]) -> dict[str, Any]:
         if os.path.lexists(path):
             raise _backup_name_conflict(path)
     output_dir.mkdir(parents=True, exist_ok=True)
-    exclude_roots = [_resolved(output_dir), operation_delivery_journal_root(Path(payload["runtime_root"]))]
+    exclude_roots = [_resolved(output_dir), *operation_delivery_journal_roots(Path(payload["runtime_root"]))]
     exclude_roots.extend(
-        operation_delivery_journal_root(Path(item["source_path"]))
+        journal
         for item in included
         if isinstance(item, dict) and str(item.get("key", "")).startswith("registry_runtime:")
+        for journal in operation_delivery_journal_roots(Path(item["source_path"]))
     )
     updated = dict(payload)
     updated["dry_run"] = False

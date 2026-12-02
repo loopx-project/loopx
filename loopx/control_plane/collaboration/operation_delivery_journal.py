@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ import stat
 from uuid import uuid4
 
 from ...file_lock import exclusive_file_lock
-from ...paths import operation_delivery_journal_root
+from ...paths import (
+    OPERATION_DELIVERY_JOURNAL_DIR_ENV, _is_redirected_path, operation_delivery_journal_roots,
+)
 from ..runtime.document_io import atomic_write_private_json, fsync_state_directory
 from .action_store_common import (
     ActionConflictError, JsonDict, _canonical_digest, _opaque_id, current_utc_now, is_str_dict,
@@ -18,20 +21,75 @@ from .action_store_common import (
 
 _SCHEMA = "loopx_operation_delivery_journal_v0"
 _MAX_BYTES = 131_072
+_WRITE_UNAVAILABLE = (
+    "operation delivery journal is not writable. "
+    f"Set {OPERATION_DELIVERY_JOURNAL_DIR_ENV} to a writable persistent directory outside the runtime snapshot"
+)
+
+
+class OperationDeliveryJournalUnavailable(ValueError):
+    """The original operation's journal cannot be safely opened for delivery."""
+
+
+def _require_writable_directory(directory: Path) -> None:
+    try:
+        for candidate in (directory, *directory.parents):
+            try:
+                mode = candidate.stat().st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(mode) and os.access(
+                candidate, os.W_OK | os.X_OK, effective_ids=os.access in os.supports_effective_ids,
+            ):
+                return
+            break
+    except OSError as exc:
+        raise OperationDeliveryJournalUnavailable(_WRITE_UNAVAILABLE) from exc
+    raise OperationDeliveryJournalUnavailable(_WRITE_UNAVAILABLE)
 
 
 class OperationDeliveryJournal:
     """Own dispatch authorization for one source runtime's operation cards."""
 
     def __init__(self, runtime_root: Path) -> None:
-        self.root = operation_delivery_journal_root(runtime_root)
+        self.runtime_root = runtime_root.expanduser().resolve()
+        self._configured_directory = os.environ.get(OPERATION_DELIVERY_JOURNAL_DIR_ENV, "")
+
+    @cached_property
+    def _roots(self) -> tuple[Path, ...]:
+        return operation_delivery_journal_roots(self.runtime_root, configured_directory=self._configured_directory)
+
+    @property
+    def root(self) -> Path:
+        return self._roots[-1]
+
+    def _checked_root(self) -> Path:
+        try:
+            root = self.root
+            if _is_redirected_path(root):
+                raise OperationDeliveryJournalUnavailable("operation delivery journal directory must be physical")
+            if len(self._roots) > 1:
+                legacy = self._roots[0]
+                try:
+                    retained = any(member.suffix == ".json" for member in legacy.iterdir())
+                except FileNotFoundError:
+                    retained = False
+                if retained or _is_redirected_path(legacy):
+                    raise OperationDeliveryJournalUnavailable(
+                        "retain and move the existing operation delivery journal before changing its directory"
+                    )
+            return root
+        except OSError as exc:
+            raise OperationDeliveryJournalUnavailable(_WRITE_UNAVAILABLE) from exc
+
+    def preflight(self) -> None:
+        """Check the actual journal route without creating any state."""
+        _require_writable_directory(self._checked_root())
 
     def _path(self, proposal: Mapping[str, object]) -> Path:
-        if self.root.is_symlink():
-            raise ValueError("operation delivery journal directory must be physical")
         key = _opaque_id(proposal.get("idempotency_key"), field="operation idempotency key")
         digest = _canonical_digest({"idempotency_key": key}).removeprefix("sha256:")
-        return self.root / f"{digest}.json"
+        return self._checked_root() / f"{digest}.json"
 
     def _read(self, path: Path) -> JsonDict | None:
         if path.is_symlink():
@@ -72,21 +130,26 @@ class OperationDeliveryJournal:
     def enroll(self, proposal: Mapping[str, object]) -> tuple[str, str]:
         """Record a new acceptance or recover the same proposal identity."""
         path = self._path(proposal)
-        with exclusive_file_lock(path, operation="enroll_operation_delivery"):
-            prior = self._read(path)
-            if prior is None:
-                atomic_write_private_json(path, {
-                    "schema_version": _SCHEMA,
-                    "proposal_id": proposal["proposal_id"],
-                    "request_digest": proposal["request_digest"],
-                    "created_at": proposal["created_at"],
-                    "dispatch": None,
-                })
-                fsync_state_directory(self.root)
-                return str(proposal["proposal_id"]), str(proposal["created_at"])
-            if prior["request_digest"] != proposal["request_digest"]:
-                raise ActionConflictError("operation delivery key already belongs to another request")
-            return str(prior["proposal_id"]), str(prior["created_at"])
+        _require_writable_directory(path.parent)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with exclusive_file_lock(path, operation="enroll_operation_delivery"):
+                prior = self._read(path)
+                if prior is None:
+                    atomic_write_private_json(path, {
+                        "schema_version": _SCHEMA,
+                        "proposal_id": proposal["proposal_id"],
+                        "request_digest": proposal["request_digest"],
+                        "created_at": proposal["created_at"],
+                        "dispatch": None,
+                    })
+                    fsync_state_directory(path.parent)
+                    return str(proposal["proposal_id"]), str(proposal["created_at"])
+                if prior["request_digest"] != proposal["request_digest"]:
+                    raise ActionConflictError("operation delivery key already belongs to another request")
+                return str(prior["proposal_id"]), str(prior["created_at"])
+        except OSError as exc:
+            raise OperationDeliveryJournalUnavailable(_WRITE_UNAVAILABLE) from exc
 
     def dispatch(self, proposal: Mapping[str, object]) -> JsonDict | None:
         entry = self._read_bound(self._path(proposal), proposal)

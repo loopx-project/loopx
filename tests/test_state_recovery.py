@@ -16,7 +16,7 @@ import threading
 import pytest
 
 from loopx.state_backup import build_state_backup_plan, execute_state_backup_plan
-from loopx.paths import operation_delivery_journal_root
+from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV, operation_delivery_journal_root
 from loopx.control_plane.state_recovery_io import StateRecoveryError, read_state_recovery_audit, render_state_recovery_markdown, verify_state_backup
 from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
@@ -52,7 +52,10 @@ def _backup(root: Path, provider: str | None = None) -> tuple[Path, Path]:
     return Path(result["archive_path"]), Path(result["manifest_path"])
 
 
-def test_backup_excludes_operation_delivery_journal_when_runtime_is_in_project(tmp_path: Path) -> None:
+@pytest.mark.parametrize("configured", [False, True], ids=["default", "configured"])
+def test_backup_excludes_operation_delivery_journal_when_runtime_is_in_project(
+    tmp_path: Path, monkeypatch, configured: bool,
+) -> None:
     project = tmp_path / "project"
     runtime = project / ".loopx" / "runtime"
     runtime.mkdir(parents=True)
@@ -62,6 +65,16 @@ def test_backup_excludes_operation_delivery_journal_when_runtime_is_in_project(t
     journal.mkdir()
     authority_record = journal / "retained-dispatch.json"
     authority_record.write_text("retained local evidence")
+    journals = [journal]
+    if configured:
+        storage = project / ".loopx" / "retained-storage"
+        storage.mkdir()
+        (storage / "ordinary-state.txt").write_text("ordinary saved data")
+        monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(storage))
+        selected = operation_delivery_journal_root(runtime)
+        selected.mkdir()
+        (selected / "active-dispatch.json").write_text("retained active evidence")
+        journals.append(selected)
     (runtime / "action-state.json").write_text("ordinary snapshot state")
     backup = execute_state_backup_plan(build_state_backup_plan(
         project=project, registry_path=registry, runtime_root=runtime, output_dir=tmp_path / "backups",
@@ -69,7 +82,9 @@ def test_backup_excludes_operation_delivery_journal_when_runtime_is_in_project(t
     ))
     with tarfile.open(backup["archive_path"]) as archive:
         assert "runtime-root/action-state.json" in archive.getnames()
-        assert all(journal.name not in Path(name).parts for name in archive.getnames())
+        assert all(journal.name not in Path(name).parts for journal in journals for name in archive.getnames())
+        if configured:
+            assert "project/.loopx/retained-storage/ordinary-state.txt" in archive.getnames()
     assert authority_record.read_text() == "retained local evidence"
 
 

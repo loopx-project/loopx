@@ -617,11 +617,14 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
     from loopx.chat_agent import CodexChatAgentSession
     from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
     from loopx.control_plane.turn_driver.managed_operation_host import OPERATION_TOOL, operation_tool_handler
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
     from loopx.thread_agent_binding import (
         bind_thread_agent_in_registry,
         resolve_registry_thread_agent_binding,
     )
 
+    retained_directory = tmp_path / "retained-journals"
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(retained_directory))
     api, store = service(tmp_path)
     route = {"host_surface": "custom-host", "thread_id": thread_id}
     for source in [
@@ -722,6 +725,7 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
             and len(store.list()) == 1
         )
         journal = OperationDeliveryJournal(store.root.parent.parent)
+        assert journal.root.parent == retained_directory
         (entry,) = journal.root.glob("*.json")
         retained = json.loads(entry.read_text())
         assert retained["proposal_id"] == persisted["proposal_id"]

@@ -13,6 +13,9 @@ from typing import Any, ClassVar, Self
 
 from ..chat_action_store import ActionConflictError, ChatActionStore
 from ..chat_actions import ChatActionService
+from ..control_plane.collaboration.operation_delivery_journal import (
+    OperationDeliveryJournal, OperationDeliveryJournalUnavailable,
+)
 from ..control_plane.effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
@@ -376,6 +379,8 @@ def run_goal_channel_operation(
             blocker="operation_handoff_conflict",
             summary=str(exc),
         )
+    except OperationDeliveryJournalUnavailable as exc:
+        return _operation_error_packet(request=request, blocker="invalid_configuration", summary=str(exc))
     except ValueError as exc:
         # Keep the compatibility blocker, but never discard the real reason the
         # typed-operation owner rejected this request.
@@ -444,6 +449,7 @@ def _prepare_goal_channel_operation(
         if not readback_verified:
             raise ValueError("operation proposal durable readback did not match")
     else:
+        OperationDeliveryJournal(runtime_root).preflight()
         with tempfile.TemporaryDirectory(prefix="loopx-operation-preview-") as root:
             proposal = preview(ChatActionStore(Path(root) / "actions"))
         readback_verified = False

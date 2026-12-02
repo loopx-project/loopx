@@ -29,7 +29,9 @@ from loopx.cli_commands.goal_channel_operation import (
     run_goal_channel_operation,
 )
 from loopx.control_plane.collaboration.operation_handoff import agent_operation_action
-from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
+from loopx.control_plane.collaboration.operation_delivery_journal import (
+    OperationDeliveryJournal, OperationDeliveryJournalUnavailable,
+)
 from loopx.control_plane.collaboration.inbox import pending
 from loopx.extensions.lark.goal_channel_contracts import (
     GOAL_CHANNEL_BINDING_SCHEMA_VERSION,
@@ -1437,10 +1439,7 @@ def test_effectful_card_makes_secondary_confirmation_explicit(
     assert "第二步确认" in button["confirm"]["text"]["content"]
 
 
-def test_cli_preparation_previews_without_write_then_persists_canonical_proposal(
-    tmp_path: Path,
-) -> None:
-    store, registry, runtime, _binding, _target = _fixture(tmp_path)
+def _cli_prepare_options(tmp_path: Path, registry: Path, runtime: Path) -> dict[str, Any]:
     order = {
         "schema_version": "finance_order_intent_v0",
         "asset": "SYNTH",
@@ -1490,40 +1489,97 @@ def test_cli_preparation_previews_without_write_then_persists_canonical_proposal
         ),
         encoding="utf-8",
     )
-    preview = _prepare_goal_channel_operation(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        summary="Review one simulated order",
-        idempotency_key="cli-operation-fixture",
-        request_path=request_path,
-        execute=False,
-        executor_binding_resolver=lambda _parameters, _runtime: {
-            "revision": "simulator-v0"
-        },
-    )
+    return dict(registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        summary="Review one simulated order", idempotency_key="cli-operation-fixture", request_path=request_path,
+        executor_binding_resolver=lambda _parameters, _runtime: {"revision": "simulator-v0"})
+
+
+def test_cli_preparation_previews_without_write_then_persists_canonical_proposal(tmp_path: Path) -> None:
+    store, registry, runtime, _binding, _target = _fixture(tmp_path)
+    options = _cli_prepare_options(tmp_path, registry, runtime)
+    preview = _prepare_goal_channel_operation(**options, execute=False)
     assert preview["status"] == "preview_ready"
+    assert not OperationDeliveryJournal(runtime).root.exists()
     assert store.list() == []
 
-    applied = _prepare_goal_channel_operation(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        summary="Review one simulated order",
-        idempotency_key="cli-operation-fixture",
-        request_path=request_path,
-        execute=True,
-        executor_binding_resolver=lambda _parameters, _runtime: {
-            "revision": "simulator-v0"
-        },
-    )
+    applied = _prepare_goal_channel_operation(**options, execute=True)
     assert applied["status"] == "awaiting_confirmation"
     assert applied["details"]["durable_proposal_written"] is True
     assert store.load(applied["receipt_id"])["operation"]["lifecycle_state"] == (
         "awaiting_confirmation"
     )
+
+
+def test_cli_prepare_uses_writable_external_journal_when_runtime_parent_is_read_only(tmp_path, monkeypatch):
+    import os
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
+
+    store, registry, runtime, _, _ = _fixture(tmp_path)
+    options = _cli_prepare_options(tmp_path, registry, runtime)
+    old_root = OperationDeliveryJournal(runtime).root
+    real_access = os.access
+
+    def access(path, mode, **flags):
+        return False if Path(path) == runtime.parent and mode & os.W_OK else real_access(path, mode, **flags)
+
+    monkeypatch.setattr(os, "access", access)
+    for execute in (False, True):
+        with pytest.raises(OperationDeliveryJournalUnavailable, match=OPERATION_DELIVERY_JOURNAL_DIR_ENV):
+            _prepare_goal_channel_operation(**options, execute=execute)
+    assert store.list() == [] and not old_root.exists()
+
+    retained = tmp_path / "retained-authority"
+    retained.mkdir()
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(retained))
+    journal = OperationDeliveryJournal(runtime)
+    assert journal.root.parent == retained
+    assert journal.root != OperationDeliveryJournal(runtime.with_name("other-runtime")).root
+    assert _prepare_goal_channel_operation(**options, execute=False)["status"] == "preview_ready"
+    assert store.list() == [] and not journal.root.exists()
+    applied = _prepare_goal_channel_operation(**options, execute=True)
+    assert applied["status"] == "awaiting_confirmation" and len(store.list()) == 1
+    evidence, = (entry for entry in journal.root.glob("*.json") if len(entry.stem) == 64)
+    assert json.loads(evidence.read_bytes())["proposal_id"] == applied["receipt_id"]
+    assert not old_root.exists()
+
+
+def test_cli_prepare_refuses_to_switch_away_from_existing_delivery_evidence(tmp_path, monkeypatch):
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
+
+    store, registry, runtime, _, _ = _fixture(tmp_path)
+    initial_store = store.path.read_bytes()
+    options = _cli_prepare_options(tmp_path, registry, runtime)
+    first = _prepare_goal_channel_operation(**options, execute=True)
+    previous = OperationDeliveryJournal(runtime).root
+    evidence, = (entry for entry in previous.glob("*.json") if len(entry.stem) == 64)
+    before = evidence.read_bytes()
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "retained-authority"))
+    another = {**options, "idempotency_key": "another-operation"}
+    for execute in (False, True):
+        with pytest.raises(OperationDeliveryJournalUnavailable, match="retain and move the existing"):
+            _prepare_goal_channel_operation(**another, execute=execute)
+    assert len(store.list()) == 1 and evidence.read_bytes() == before
+    selected = OperationDeliveryJournal(runtime).root
+    assert not selected.exists()
+
+    selected.parent.mkdir()
+    previous.rename(selected)
+    store.path.write_bytes(initial_store)
+    recovered = _prepare_goal_channel_operation(**options, execute=True)
+    assert recovered["receipt_id"] == first["receipt_id"] and len(store.list()) == 1
+    assert (selected / evidence.name).read_bytes() == before
+
+
+@pytest.mark.parametrize("relative", [False, True], ids=["under-runtime", "relative"])
+def test_operation_journal_rejects_invalid_configured_storage(tmp_path, monkeypatch, relative):
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    directory = Path("relative-journal") if relative else runtime / "retained"
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(directory))
+    with pytest.raises(ValueError, match=OPERATION_DELIVERY_JOURNAL_DIR_ENV):
+        OperationDeliveryJournal(runtime).preflight()
 
 
 def test_delivery_stops_before_provider_write_when_executor_revision_drifted(

@@ -225,14 +225,24 @@ def test_http_queue_pins_source_revision_but_rechecks_inputs_and_authority(ordin
         runtime.close()
 
 
-@pytest.mark.parametrize("installed", [False, True])
-def test_real_chat_entrypoint_composes_one_store_controller_and_return_service(tmp_path, monkeypatch, installed):
+@pytest.mark.parametrize(
+    ("installed", "journal_override"), [(False, False), (True, False), (True, True)],
+    ids=["bundled", "installed", "installed-external-journal"],
+)
+def test_real_chat_entrypoint_composes_one_store_controller_and_return_service(
+    tmp_path, monkeypatch, installed, journal_override,
+):
     import loopx.chat_server as chat
     import loopx.chat.endpoint_catalog as endpoints
     from loopx.cli import build_parser
     from loopx.cli_commands.support_control_chat import chat_server_options
     from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
+
+    retained = tmp_path / "retained-journals"
+    if journal_override:
+        monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(retained))
     home = tmp_path / "home"
     registry = home / ".loopx" / "registry.json"
     registry.parent.mkdir(parents=True)
@@ -333,6 +343,8 @@ def test_real_chat_entrypoint_composes_one_store_controller_and_return_service(t
         assert server.action_service.store is server.action_store
         journal = server.action_store.operation_delivery_journal
         assert journal is not None and journal.root == OperationDeliveryJournal(server.runtime_root).root
+        if journal_override:
+            assert journal.root.parent == retained
     finally:
         if captured:
             captured[0].shutdown()
