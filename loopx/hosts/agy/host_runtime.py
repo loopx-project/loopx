@@ -23,6 +23,7 @@ import urllib.request
 from uuid import uuid4
 
 from ...command_invocation import loopx_cli_argv
+from ...control_plane.runtime.document_io import fsync_state_directory
 from ...entrypoint import pin_utf8_stdio
 from ...file_lock import exclusive_file_lock
 from . import AGY_HOST_CAPABILITIES as AGY_HOST_CAPABILITIES
@@ -187,6 +188,7 @@ def _state(args: argparse.Namespace) -> Iterator[dict[str, Any]]:
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
+        fsync_state_directory(path)
 
 
 def _reserve_retry(state: dict[str, Any], input_key: str) -> bool:
@@ -492,24 +494,14 @@ _INFLIGHT_CONCURRENT_HOLD_SECONDS = 60.0
 def _is_confirmed_unsent_error(exc: BaseException) -> bool:
     """Return True only when the wake RPC demonstrably failed before server execution."""
     seen: set[int] = set()
-    queue: list[BaseException | None] = [exc]
-    while queue:
-        cur = queue.pop(0)
-        if cur is None or id(cur) in seen:
-            continue
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if isinstance(cur, ValueError):
-            return True
         if isinstance(cur, ConnectionRefusedError):
             return True
-        if isinstance(cur, urllib.error.HTTPError):
-            return 400 <= cur.code < 500
         if isinstance(cur, urllib.error.URLError):
-            if isinstance(cur.reason, ConnectionRefusedError):
-                return True
-            return False
-        queue.append(cur.__cause__)
-        queue.append(cur.__context__)
+            return isinstance(cur.reason, ConnectionRefusedError)
+        cur = cur.__cause__
     return False
 
 
@@ -538,15 +530,14 @@ def _append_confirmed_delivery(
     state["last_confirmed_delivery"] = entry
 
 
-def _verify_ambiguous_wake_receipt(
+def _read_wake_receipt(
     args: argparse.Namespace,
     *,
     url: str,
     csrf: str,
     inflight: Mapping[str, Any],
-    current_modified_epoch: float,
-) -> tuple[str, str | None]:
-    """Classify an ambiguous inflight wake as ``('received'|'confirmed_absent'|'unverified', iso)``."""
+) -> str | None:
+    """Return exact receipt evidence for the original wake attempt."""
     from .thread_activity import (
         _safe_conversation_dir,
         antigravity_brain_root,
@@ -561,7 +552,7 @@ def _verify_ambiguous_wake_receipt(
         else 0.0
     )
     if not prompt_sha256:
-        return "unverified", None
+        return None
 
     brain_root = antigravity_brain_root()
     if brain_root.is_dir() and not brain_root.is_symlink():
@@ -574,7 +565,7 @@ def _verify_ambiguous_wake_receipt(
                 min_epoch=reserved_at - 5.0,
             )
             if matched_iso is not None:
-                return "received", matched_iso
+                return matched_iso
 
     try:
         from ...capabilities.native_chat.antigravity_adapter import (
@@ -597,7 +588,7 @@ def _verify_ambiguous_wake_receipt(
         trajectory = resp.get("trajectory")
         if (
             type(total) is int
-            and total >= 0
+            and total > 0
             and isinstance(trajectory, dict)
             and trajectory.get("cascadeId") == args.conversation_id
         ):
@@ -610,13 +601,9 @@ def _verify_ambiguous_wake_receipt(
                     timeout=_NATIVE_INPUT_RPC_TIMEOUT_SECONDS,
                 ).get("steps")
 
-            loaded = (
-                _read_trajectory_steps(fetch_steps, start=max(0, total - 128), total=total)
-                if total > 0
-                else ([], 0)
-            )
+            loaded = _read_trajectory_steps(fetch_steps, start=max(0, total - 128), total=total)
             if loaded is not None:
-                indexed, covered = loaded
+                indexed, _ = loaded
                 for _idx, step in indexed:
                     if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
                         continue
@@ -630,24 +617,16 @@ def _verify_ambiguous_wake_receipt(
                     created_raw = meta.get("createdAt") if isinstance(meta, dict) else None
                     created_epoch = _parse_iso_epoch(created_raw)
                     if created_epoch is not None and created_epoch >= reserved_at - 5.0:
-                        iso = (
+                        return (
                             datetime.fromtimestamp(created_epoch, tz=timezone.utc)
                             .isoformat()
                             .replace("+00:00", "Z")
                         )
-                        return "received", iso
-                raw_baseline = inflight.get("baseline_modified_at")
-                if (
-                    covered == total
-                    and isinstance(raw_baseline, (int, float))
-                    and not isinstance(raw_baseline, bool)
-                    and current_modified_epoch == float(raw_baseline)
-                ):
-                    return "confirmed_absent", None
     except (ValueError, CodexChatAgentError, OSError):
         pass
 
-    return "unverified", None
+    # The provider can still append the input after an empty readback.
+    return None
 
 
 def _reconcile_state_in_memory(
@@ -657,7 +636,6 @@ def _reconcile_state_in_memory(
     inbox_probe: Any,
     url: str,
     csrf: str,
-    current_modified_epoch: float,
     now: float,
 ) -> bool:
     """Reconcile inflight wake receipts and confirmed-empty inbox state on ``working``."""
@@ -674,34 +652,33 @@ def _reconcile_state_in_memory(
             else 0.0
         )
         if inflight_state == "ambiguous" or (now - reserved_at) >= _INFLIGHT_CONCURRENT_HOLD_SECONDS:
-            verdict, receipt_iso = _verify_ambiguous_wake_receipt(
+            receipt_iso = _read_wake_receipt(
                 args,
                 url=url,
                 csrf=csrf,
                 inflight=inflight,
-                current_modified_epoch=current_modified_epoch,
             )
-            if verdict == "received":
+            if receipt_iso is not None:
                 digest = inflight.get("digest")
                 if isinstance(digest, str) and digest:
                     working["last_woken_inbox_digest"] = digest
                     working["last_inbox_woken_at"] = reserved_at
-                _append_confirmed_delivery(
-                    working,
-                    goal_id=str(args.goal_id),
-                    agent_id=str(args.agent_id),
-                    conversation_id=str(args.conversation_id),
-                    sent_at_epoch=reserved_at,
-                    delivered_at=receipt_iso
-                    or datetime.fromtimestamp(reserved_at, tz=timezone.utc)
-                    .isoformat()
-                    .replace("+00:00", "Z"),
-                    prompt_sha256=str(inflight.get("prompt_sha256") or ""),
-                )
+                # Old reservations can be resolved by hash without attributing them to the current scope.
+                goal_id, agent_id = inflight.get("goal_id"), inflight.get("agent_id")
+                if isinstance(goal_id, str) and goal_id and isinstance(agent_id, str) and agent_id:
+                    _append_confirmed_delivery(
+                        working,
+                        goal_id=goal_id,
+                        agent_id=agent_id,
+                        conversation_id=str(args.conversation_id),
+                        sent_at_epoch=reserved_at,
+                        delivered_at=receipt_iso,
+                        prompt_sha256=str(inflight.get("prompt_sha256") or ""),
+                    )
                 working.pop("inflight_inbox_wake", None)
                 changed = True
-            elif verdict == "confirmed_absent":
-                working.pop("inflight_inbox_wake", None)
+            elif inflight_state != "ambiguous":
+                inflight["state"] = "ambiguous"
                 changed = True
 
     if probe_status == "empty" and "last_woken_inbox_digest" in working:
@@ -807,7 +784,6 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         inbox_probe=inbox_probe,
         url=url,
         csrf=token,
-        current_modified_epoch=last_modified_epoch,
         now=now,
     )
     if reconciled_changed and not is_dry_run:
@@ -819,7 +795,6 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
                 inbox_probe=locked_probe,
                 url=url,
                 csrf=token,
-                current_modified_epoch=last_modified_epoch,
                 now=time.time(),
             )
             prior_state = json.loads(json.dumps(state))
@@ -863,6 +838,10 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     locked_now = 0.0
     locked_inbox_digest: str | None = None
     prior_snapshot: dict[str, Any] = {}
+    wake_fields = (
+        "last_woken_at", "last_wake_reason", "last_woken_modified_at",
+        "last_woken_ls_pid", "last_woken_ls_start_epoch",
+    )
     with _state(args) as state:
         locked_now = time.time()
         if inbox_digest is not None:
@@ -884,15 +863,11 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         )
         if reserved_reason is None:
             return {"ok": True, "action": "skipped", "reason": "cooldown_or_dedup_under_lock", "status": status}
-        prior_snapshot = {
-            key: state[key]
-            for key in ("last_woken_at", "last_wake_reason", "last_woken_modified_at")
-            if key in state
-        }
+        prior_snapshot = {key: state[key] for key in wake_fields if key in state}
         state["last_woken_at"] = locked_now
         state["last_wake_reason"] = reserved_reason
         state["last_woken_modified_at"] = last_modified_epoch
-        inbox_wake = reserved_reason == "pending_inbox_attention"
+        inbox_wake = locked_inbox_digest is not None
         if inbox_wake:
             # Exact transcript matching must distinguish consecutive bootstrap sends.
             prompt_text += f"\nHost wake attempt {uuid4().hex}\n"
@@ -900,8 +875,9 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         if inbox_wake:
             state["inflight_inbox_wake"] = {
                 "digest": locked_inbox_digest,
+                "goal_id": str(args.goal_id),
+                "agent_id": str(args.agent_id),
                 "reserved_at": locked_now,
-                "baseline_modified_at": last_modified_epoch,
                 "prompt_sha256": prompt_sha256,
                 "state": "inflight",
             }
@@ -915,26 +891,16 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         confirmed_unsent = _is_confirmed_unsent_error(exc)
         with _state(args) as state:
             current_inflight = state.get("inflight_inbox_wake")
-            if confirmed_unsent:
-                if (
-                    isinstance(current_inflight, Mapping)
-                    and current_inflight.get("prompt_sha256") == prompt_sha256
-                ):
+            if isinstance(current_inflight, dict) and current_inflight.get("prompt_sha256") == prompt_sha256:
+                if confirmed_unsent:
                     state.pop("inflight_inbox_wake", None)
-                if (
-                    inbox_wake
-                    and state.get("last_woken_at") == locked_now
-                ):
-                    for key in ("last_woken_at", "last_wake_reason", "last_woken_modified_at"):
+                    for key in wake_fields:
                         if key in prior_snapshot:
                             state[key] = prior_snapshot[key]
                         else:
                             state.pop(key, None)
-            elif (
-                isinstance(current_inflight, dict)
-                and current_inflight.get("prompt_sha256") == prompt_sha256
-            ):
-                current_inflight["state"] = "ambiguous"
+                else:
+                    current_inflight["state"] = "ambiguous"
         return {
             "ok": False,
             "action": "send_failed",

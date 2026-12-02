@@ -46,7 +46,7 @@ Keep network calls outside transactions. A short write transaction claims due wo
 
 ## Failure acceptance
 
-Where a bound Antigravity watchdog is active, it checks the addressed Agent's mailbox when the conversation is idle and asks Core for scheduler admission before waking it. One inbox wake may be in flight per conversation. New mail can change the pending set while the watchdog is reconciling an earlier attempt. A temporarily empty or unreadable inbox also leaves the attempt intact. The watchdog requires a Host receipt or evidence that the attempt was absent before releasing the reservation. Mail remains available through the ordinary inbox on reconnect, including while wake verification is pending. [Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
+Where a bound Antigravity watchdog is active, it checks the addressed Agent's mailbox when the conversation is idle and asks Core for scheduler admission. With pending mail, a Language Server restart and an inbox wake use the same durable reservation. One wake may be in flight per conversation. A successful send response or an exact Host receipt resolves it against the original Goal and Agent. A lost or malformed response, an empty trajectory, and changes to pending mail leave the attempt open for verification. A connection refused before the request reaches the Host releases the reservation for a later admitted attempt. The ordinary Inbox remains readable on reconnect. [Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
 
 | Injection | Required observation after restart |
 |---|---|

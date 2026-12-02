@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 from typing import Any
 
@@ -638,7 +640,10 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     monkeypatch.setattr(
         host_runtime, "_probe_pending_inbox_attention", lambda _args: probe_holder[0]
     )
-    monkeypatch.setattr(provider, "_rpc_post", lambda *_a, **_kw: {})
+    # A complete trajectory can still omit a send which has reached the host.
+    monkeypatch.setattr(provider, "_rpc_post", lambda *_a, **_kw: {
+        "numTotalSteps": 0, "trajectory": {"cascadeId": "conv-agy-1"},
+    })
 
     def fake_send(url: str, token: str, cid: str, prompt: str) -> None:
         attempted_prompts.append(prompt)
@@ -995,24 +1000,92 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         state_dir=str(tmp_path / "watchdog-state"),
     )
     assert host_runtime._probe_pending_inbox_attention(args).digest == digest_before
-    with monkeypatch.context() as host:
-        # Keep the real inbox, admission CLI and watchdog state; supply only the Host transport.
-        host.chdir(workspace)
-        host.setenv("LOOPX_USAGE_PING", "0")
-        host.setattr(
-            host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "csrf-synth", None)
-        )
-        last_turn = time.time() - 120
-        host.setattr(
-            host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn)
-        )
-        messages: list[str] = []
-        host.setattr(
-            host_runtime, "_send_wake_message", lambda _url, _token, cid, _prompt: messages.append(cid)
-        )
-        assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
-        assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
-        assert messages == ["agy-worker-conv"]
+    accepted_prompts: list[str] = []
+    visible_steps: list[dict[str, Any]] = []
+    last_turn = time.time() - 120
+    last_turn_iso = datetime.fromtimestamp(last_turn, tz=timezone.utc).isoformat()
+
+    class LanguageServer(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = self.path.rsplit("/", 1)[-1]
+            if payload.get("cascadeId", payload.get("conversationId")) != "agy-worker-conv":
+                self.send_error(404)
+                return
+            response: dict[str, Any] | None
+            if method == "GetConversation":
+                response = {"id": "agy-worker-conv", "state": {
+                    "runState": "RUN_STATE_IDLE", "updateTime": last_turn_iso,
+                }}
+            elif method == "GetCascadeTrajectory":
+                response = {"numTotalSteps": len(visible_steps), "trajectory": {"cascadeId": "agy-worker-conv"}}
+            elif method == "GetCascadeTrajectorySteps":
+                response = {"steps": visible_steps}
+            elif method == "SendUserCascadeMessage":
+                accepted_prompts.append(payload["items"][0]["text"])
+                response = None  # The host accepted the input before returning a malformed response.
+            else:
+                self.send_error(400)
+                return
+            body = b"{" if response is None else json.dumps(response).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), LanguageServer) as server, monkeypatch.context() as host:
+        runner = Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            host.chdir(workspace)
+            host.setenv("LOOPX_USAGE_PING", "0")
+            host.setenv(ANTIGRAVITY_BRAIN_ROOT_ENV, str(brain))
+            host.setenv("ANTIGRAVITY_CONVERSATION_ID", "agy-worker-conv")
+            host.delenv("CODEX_THREAD_ID", raising=False)
+            url = f"http://127.0.0.1:{server.server_port}"
+
+            def tick() -> dict[str, Any]:
+                child = subprocess.run(
+                    [sys.executable, "-c", """
+from argparse import Namespace
+import json, sys
+from loopx.hosts.agy import host_runtime
+packet = json.load(sys.stdin)
+host_runtime._discover_endpoint = lambda: (packet['url'], 'csrf-synth', 9001)
+host_runtime._process_start_epoch = lambda _pid: packet['ls_started']
+print(json.dumps(host_runtime.heartbeat_tick(Namespace(**packet['args']))))
+"""],
+                    input=json.dumps({"url": url, "ls_started": last_turn + 60, "args": vars(args)}),
+                    capture_output=True, text=True, timeout=60, check=True,
+                )
+                return json.loads(child.stdout)
+
+            first = tick()
+            assert first["action"] == "send_failed"
+            assert first["reason"] == "ls_restarted_since_last_turn"
+            assert len(accepted_prompts) == 1
+            assert tick()["reason"] == "ambiguous_wake_unverified"
+            assert len(accepted_prompts) == 1
+
+            visible_steps.append({
+                "type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userResponse": accepted_prompts[0]},
+                "metadata": {"createdAt": datetime.now(timezone.utc).isoformat()},
+            })
+            args.agent_id = reviewer
+            assert tick()["action"] == "skipped"
+            args.agent_id = AGENT_ID
+            assert len(accepted_prompts) == 1
+            state = host_runtime._read_state(args)
+            assert "inflight_inbox_wake" not in state
+            assert state["last_woken_inbox_digest"] == digest_before
+            assert len(state["confirmed_deliveries"]) == 1
+            assert state["confirmed_deliveries"][0]["agent_id"] == AGENT_ID
+        finally:
+            server.shutdown()
+            runner.join(timeout=5)
     args.conversation_id = "unbound-conversation"
     assert host_runtime._probe_pending_inbox_attention(args).status == "unavailable"
 
