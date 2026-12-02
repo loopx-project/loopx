@@ -21,6 +21,35 @@ import {
   projectReplanHistory,
 } from "./replan_history.ts";
 
+interface SettlementCandidate {
+  readonly agent: string;
+  readonly turn: string;
+  readonly key: string;
+}
+
+function scopedSettlementCandidates(
+  runs: readonly unknown[],
+  agentId: string | null,
+  receiptKeys: ReadonlySet<string>,
+): SettlementCandidate[] {
+  const seen = new Set<string>();
+  const candidates: SettlementCandidate[] = [];
+  for (const raw of runs) {
+    const row = jsonObject(raw);
+    if (
+      row === null ||
+      typeof row.agent_id !== "string" || row.agent_id === "" ||
+      (agentId !== null && row.agent_id !== agentId) ||
+      typeof row.turn_id !== "string" || row.turn_id === ""
+    ) continue;
+    const key = JSON.stringify([row.agent_id, row.turn_id]);
+    if (!receiptKeys.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({ agent: row.agent_id, turn: row.turn_id, key });
+  }
+  return candidates;
+}
+
 export async function projectSettledReplanHistory(value: unknown): Promise<JsonObject> {
   const request = requireJsonObject(value, "replan history");
   const source = request.settlement_source;
@@ -47,22 +76,23 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
     const runs = (Array.isArray(request.runs) ? request.runs : []).filter(
       raw => quotaOwnerOwnsProjection(owner, jsonObject(raw)?.goal_ref));
     const prepared = prepareReplanHistory({...request, runs});
-    // Non-periodic operations and already-fired progress/monitor triggers do not
-    // consult periodic settlement counts. Only tolerant callers skip rollout and
-    // run-index snapshot validation; strict callers keep baseline diagnostics.
-    if (tolerate && prepared.prePeriodicDone) {
-      return finishReplanHistory(prepared);
-    }
-    const candidates = prepared.prePeriodicDone
-      ? []
-      : periodicCandidateTurns(prepared).filter(
-          candidate => agentId === null || candidate.agent === agentId,
-        );
-    // Only turns inside the current post-ACK lane window can contribute to
-    // periodic_review_due. Tolerant callers skip rollout/index IO whenever the
-    // post-ACK window cannot reach periodic_threshold.
-    if (tolerate && (candidates.length === 0 || candidates.length < prepared.request.periodic)) {
-      return finishReplanHistory(prepared, new Set());
+    let periodicCandidates: readonly SettlementCandidate[] = [];
+    if (tolerate) {
+      // Non-periodic operations and already-fired progress/monitor triggers do not
+      // consult periodic settlement counts. Only tolerant callers skip rollout and
+      // run-index snapshot validation; strict callers keep baseline diagnostics.
+      if (prepared.prePeriodicDone) {
+        return finishReplanHistory(prepared);
+      }
+      periodicCandidates = periodicCandidateTurns(prepared).filter(
+        candidate => agentId === null || candidate.agent === agentId,
+      );
+      // Only turns inside the current post-ACK lane window can contribute to
+      // periodic_review_due. Tolerant callers skip rollout/index IO whenever the
+      // post-ACK window cannot reach periodic_threshold.
+      if (periodicCandidates.length === 0 || periodicCandidates.length < prepared.request.periodic) {
+        return finishReplanHistory(prepared, new Set());
+      }
     }
     const rolloutSnapshot = await readGoalRolloutEventSnapshot(runtimeRoot, goalId);
     // Scheduler writeback returns only need the receipts they can read; a
@@ -71,8 +101,8 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
     const events = tolerate
       ? committedGoalRolloutEvents(rolloutSnapshot)
       : strictGoalRolloutEvents(rolloutSnapshot);
-    const candidateAgents = tolerate ? new Set(candidates.map(item => item.agent)) : null;
-    const candidateTurns = tolerate ? new Set(candidates.map(item => item.turn)) : null;
+    const candidateAgents = tolerate ? new Set(periodicCandidates.map(item => item.agent)) : null;
+    const candidateTurns = tolerate ? new Set(periodicCandidates.map(item => item.turn)) : null;
     const receiptKeys = new Set<string>();
     for (const event of events) {
       if (event.event_kind !== "quota_should_run" || event.goal_id !== goalId) continue;
@@ -85,26 +115,20 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       if (!quotaOwnerOwnsProjection(owner, event.goal_ref)) continue;
       receiptKeys.add(JSON.stringify([event.agent_id, event.run_id]));
     }
-    const admittedCandidates = candidates.filter(item => receiptKeys.has(item.key));
-    if (tolerate) {
-      // Rows without a matching should-run receipt cannot contribute either.
-      if (admittedCandidates.length === 0 || admittedCandidates.length < prepared.request.periodic) {
-        return finishReplanHistory(prepared, new Set());
-      }
-    } else {
-      // Strict callers preserve baseline Run-index snapshot validation whenever
-      // any scoped history row matches a should-run receipt, even on early-return
-      // operations or an empty post-ACK window.
-      const hasMatchingReceipt = admittedCandidates.length > 0 || runs.some(raw => {
-        const row = jsonObject(raw);
-        return row !== null && typeof row.agent_id === "string" && row.agent_id !== "" &&
-          (agentId === null || row.agent_id === agentId) &&
-          typeof row.turn_id === "string" && row.turn_id !== "" &&
-          receiptKeys.has(JSON.stringify([row.agent_id, row.turn_id]));
-      });
-      if (!hasMatchingReceipt) {
-        return finishReplanHistory(prepared, new Set());
-      }
+    // Apply explicit Agent scope before interpreting settlement receipts, as
+    // the pure history owner does before counting work. Unscoped requests still
+    // validate all contributing Agents; a scoped read cannot repair peer data.
+    // Under strict mode, preserve full scoped per-turn settlement readback across
+    // all matching rows before finishReplanHistory narrows periodic counting to
+    // the current post-ACK window.
+    const admittedCandidates = tolerate
+      ? periodicCandidates.filter(item => receiptKeys.has(item.key))
+      : scopedSettlementCandidates(runs, agentId, receiptKeys);
+    if (
+      admittedCandidates.length === 0 ||
+      (tolerate && admittedCandidates.length < prepared.request.periodic)
+    ) {
+      return finishReplanHistory(prepared, new Set());
     }
     const snapshot = await readQuotaSettlementSnapshot(
       runtimeRoot,
@@ -112,9 +136,6 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       rolloutSnapshot,
       tolerate,
     );
-    if (prepared.prePeriodicDone || admittedCandidates.length === 0) {
-      return finishReplanHistory(prepared, new Set());
-    }
     const qualified = new Set<string>();
     for (const candidate of admittedCandidates) {
       const settlement = readQuotaSettlementForAdmittedOwnerFromSnapshot({

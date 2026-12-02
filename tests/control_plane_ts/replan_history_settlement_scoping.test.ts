@@ -17,7 +17,15 @@ const TODO_ID = "todo_scoping";
 
 async function createSettledTurnFixture(
   turns: readonly string[],
-  { corruptRollout = false, corruptIndex = false } = {},
+  {
+    corruptRollout = false,
+    corruptIndex = false,
+    malformedPreparedLeaseTurns = [],
+  }: {
+    corruptRollout?: boolean;
+    corruptIndex?: boolean;
+    malformedPreparedLeaseTurns?: readonly string[];
+  } = {},
 ): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "replan-history-scoping-"));
   const goalDir = join(root, "goals", GOAL_ID);
@@ -25,6 +33,7 @@ async function createSettledTurnFixture(
   await mkdir(runsDir, { recursive: true });
   const rolloutLines: string[] = [];
   const indexLines: string[] = [];
+  const malformedLeaseSet = new Set(malformedPreparedLeaseTurns);
   for (const turnId of turns) {
     const id = settlementIdentity({
       goal_id: GOAL_ID,
@@ -32,6 +41,13 @@ async function createSettledTurnFixture(
       todo_id: TODO_ID,
       turn_instance_id: turnId,
     });
+    const shouldRunDetails: Record<string, unknown> = {
+      todo_id: TODO_ID,
+      settlement_effect_id: id.effect_id,
+    };
+    if (malformedLeaseSet.has(turnId)) {
+      shouldRunDetails.prepared_lease_required = false;
+    }
     rolloutLines.push(
       JSON.stringify({
         schema_version: "loopx_rollout_event_v0",
@@ -40,7 +56,7 @@ async function createSettledTurnFixture(
         goal_id: GOAL_ID,
         agent_id: AGENT_ID,
         run_id: turnId,
-        details: { todo_id: TODO_ID, settlement_effect_id: id.effect_id },
+        details: shouldRunDetails,
       }),
       JSON.stringify({
         schema_version: "loopx_rollout_event_v0",
@@ -178,6 +194,13 @@ function assertMalformedSettlementState(err: unknown): boolean {
   assert.ok(err instanceof EffectRuntimeRequestError, `expected EffectRuntimeRequestError, got ${String(err)}`);
   assert.equal(err.code, "malformed_settlement_state");
   assert.match(err.message, /settlement readback line \d+ is malformed/);
+  return true;
+}
+
+function assertMalformedTurnReadinessRequirement(err: unknown): boolean {
+  assert.ok(err instanceof EffectRuntimeRequestError, `expected EffectRuntimeRequestError, got ${String(err)}`);
+  assert.equal(err.code, "malformed_settlement_state");
+  assert.match(err.message, /Turn readiness requirement is malformed/);
   return true;
 }
 
@@ -375,6 +398,180 @@ test("strict mode succeeds with exact triggers on clean run index across all ear
       makeRequest(root, postAckEmptyRuns, { operation: "periodic", periodicThreshold: 2, tolerate: false }),
     );
     assert.equal(periodicEmpty.trigger, null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("strict mode preserves per-turn settlement readback validation on prepared_lease_required=false across all paths while tolerant keeps fast path", async () => {
+  const root = await createSettledTurnFixture(["t-old-1", "t-old-2", "t-new-1", "t-new-2"], {
+    malformedPreparedLeaseTurns: ["t-old-1"],
+  });
+  try {
+    const progressRuns = [
+      makeRunRow("t-old-2", 2, { progress: true }),
+      makeRunRow("t-old-1", 1, { progress: true }),
+    ];
+    const postAckEmptyRuns = [
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-old-2", 2),
+      makeRunRow("t-old-1", 1),
+    ];
+    const postAckSettledWithMalformedPreAckRuns = [
+      makeRunRow("t-new-2", 5),
+      makeRunRow("t-new-1", 4),
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-old-2", 2),
+      makeRunRow("t-old-1", 1),
+    ];
+
+    // Under strict mode (both explicit false and omitted default), a valid-JSON
+    // matching admission receipt with prepared_lease_required=false MUST fail
+    // with malformed_settlement_state ("Turn readiness requirement is malformed")
+    // across progress, all (with pre-periodic progress hit), post-ACK-empty
+    // periodic, AND post-ACK-populated periodic (pre-ACK row still validated).
+    for (const tolerate of [false, undefined] as const) {
+      await assert.rejects(
+        projectSettledReplanHistory(
+          makeRequest(root, progressRuns, { operation: "progress", tolerate }),
+        ),
+        assertMalformedTurnReadinessRequirement,
+        `strict (tolerate=${String(tolerate)}) progress must validate per-turn admission receipt`,
+      );
+      await assert.rejects(
+        projectSettledReplanHistory(
+          makeRequest(root, progressRuns, { operation: "all", tolerate }),
+        ),
+        assertMalformedTurnReadinessRequirement,
+        `strict (tolerate=${String(tolerate)}) all early-exit must validate per-turn admission receipt`,
+      );
+      await assert.rejects(
+        projectSettledReplanHistory(
+          makeRequest(root, postAckEmptyRuns, { operation: "periodic", periodicThreshold: 2, tolerate }),
+        ),
+        assertMalformedTurnReadinessRequirement,
+        `strict (tolerate=${String(tolerate)}) post-ACK-empty periodic must validate per-turn admission receipt`,
+      );
+      await assert.rejects(
+        projectSettledReplanHistory(
+          makeRequest(root, postAckSettledWithMalformedPreAckRuns, {
+            operation: "periodic",
+            periodicThreshold: 2,
+            tolerate,
+          }),
+        ),
+        assertMalformedTurnReadinessRequirement,
+        `strict (tolerate=${String(tolerate)}) periodic with malformed pre-ACK turn must validate full scoped history`,
+      );
+    }
+
+    // Under tolerant mode on the exact same fixture, fast-path early returns and
+    // post-ACK window scoping still skip the pre-ACK / pre-periodic malformed receipt.
+    const tolerantProgress = await projectSettledReplanHistory(
+      makeRequest(root, progressRuns, { operation: "progress", tolerate: true }),
+    );
+    assert.equal(requireJsonObject(tolerantProgress.trigger, "trigger").kind, "typed_progress_repeat");
+    assert.equal(requireJsonObject(tolerantProgress.trigger, "trigger").run_count, 2);
+
+    const tolerantAll = await projectSettledReplanHistory(
+      makeRequest(root, progressRuns, { operation: "all", tolerate: true }),
+    );
+    assert.equal(requireJsonObject(tolerantAll.trigger, "trigger").kind, "typed_progress_repeat");
+    assert.equal(requireJsonObject(tolerantAll.trigger, "trigger").run_count, 2);
+
+    const tolerantPostAckEmpty = await projectSettledReplanHistory(
+      makeRequest(root, postAckEmptyRuns, { operation: "periodic", periodicThreshold: 2, tolerate: true }),
+    );
+    assert.equal(tolerantPostAckEmpty.trigger, null);
+
+    const tolerantPostAckPopulated = await projectSettledReplanHistory(
+      makeRequest(root, postAckSettledWithMalformedPreAckRuns, {
+        operation: "periodic",
+        periodicThreshold: 2,
+        tolerate: true,
+      }),
+    );
+    const tolerantPeriodicTrigger = requireJsonObject(tolerantPostAckPopulated.trigger, "trigger");
+    assert.equal(tolerantPeriodicTrigger.kind, "periodic_review_due");
+    assert.equal(tolerantPeriodicTrigger.run_count, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("clean settled histories trigger identically across progress, periodic, and all in strict and tolerant modes", async () => {
+  const root = await createSettledTurnFixture(["t-old-1", "t-old-2", "t-new-1", "t-new-2"]);
+  try {
+    const progressRuns = [
+      makeRunRow("t-new-2", 5, { progress: true }),
+      makeRunRow("t-new-1", 4, { progress: true }),
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-old-2", 2),
+      makeRunRow("t-old-1", 1),
+    ];
+    const postAckBelowThresholdRuns = [
+      makeRunRow("t-new-1", 4),
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-old-2", 2),
+      makeRunRow("t-old-1", 1),
+    ];
+    const postAckAtThresholdRuns = [
+      makeRunRow("t-new-2", 5),
+      makeRunRow("t-new-1", 4),
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-old-2", 2),
+      makeRunRow("t-old-1", 1),
+    ];
+
+    const scenarios: readonly {
+      name: string;
+      operation: string;
+      runs: readonly Record<string, unknown>[];
+      expectedKind: string | null;
+    }[] = [
+      { name: "progress", operation: "progress", runs: progressRuns, expectedKind: "typed_progress_repeat" },
+      { name: "all-progress", operation: "all", runs: progressRuns, expectedKind: "typed_progress_repeat" },
+      { name: "periodic-below-post-ack", operation: "periodic", runs: postAckBelowThresholdRuns, expectedKind: null },
+      { name: "all-below-post-ack", operation: "all", runs: postAckBelowThresholdRuns, expectedKind: null },
+      { name: "periodic-at-post-ack", operation: "periodic", runs: postAckAtThresholdRuns, expectedKind: "periodic_review_due" },
+      { name: "all-periodic-at-post-ack", operation: "all", runs: postAckAtThresholdRuns, expectedKind: "periodic_review_due" },
+    ];
+
+    for (const scenario of scenarios) {
+      const strictFalse = await projectSettledReplanHistory(
+        makeRequest(root, scenario.runs, {
+          operation: scenario.operation,
+          periodicThreshold: 2,
+          tolerate: false,
+        }),
+      );
+      const strictDefault = await projectSettledReplanHistory(
+        makeRequest(root, scenario.runs, {
+          operation: scenario.operation,
+          periodicThreshold: 2,
+          tolerate: undefined,
+        }),
+      );
+      const tolerant = await projectSettledReplanHistory(
+        makeRequest(root, scenario.runs, {
+          operation: scenario.operation,
+          periodicThreshold: 2,
+          tolerate: true,
+        }),
+      );
+
+      assert.deepEqual(strictFalse, tolerant, `${scenario.name}: strict(false) vs tolerant mismatch`);
+      assert.deepEqual(strictDefault, tolerant, `${scenario.name}: strict(default) vs tolerant mismatch`);
+      if (scenario.expectedKind === null) {
+        assert.equal(strictFalse.trigger, null, `${scenario.name}: expected null trigger`);
+      } else {
+        assert.equal(
+          requireJsonObject(strictFalse.trigger, "trigger").kind,
+          scenario.expectedKind,
+          `${scenario.name}: expected ${scenario.expectedKind}`,
+        );
+      }
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
