@@ -13,7 +13,7 @@ import {
   contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
 } from "./diagnostic_projection.ts";
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
-import { scopedReplanYardstickReversal } from "./progressive_context.ts";
+import { scopedReplanMetaGoalMeasurements, scopedReplanYardstickReversal } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
   COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
@@ -861,6 +861,20 @@ export function replanView(request: JsonObject, resolveWriteback: WritebackResol
   return precision ? contextProjectionChanges(payload, view, precision.values, {}) : view;
 }
 
+function reviewTodoMetaGoals(payload: JsonObject, entries: unknown): unknown[] | undefined {
+  if (!Array.isArray(entries)) return undefined;
+  const bound = scopedReplanMetaGoalMeasurements(payload)?.entry;
+  return entries.map(value => {
+    const entry = jsonObject(value);
+    if (!entry || entry === bound || !Array.isArray(entry.evidence)
+      || !entry.evidence.some(row => Object.hasOwn(object(row), "measurement_preview"))) return value;
+    return {...entry, evidence: entry.evidence.map(value => {
+      const {measurement_preview: _measurements, ...evidence} = object(value);
+      return evidence;
+    })};
+  });
+}
+
 function projectReplanView(
   request: JsonObject, payload: JsonObject, sourceHash: string,
   resolveWriteback: WritebackResolver, precision?: ReplanReadPrecision,
@@ -989,6 +1003,7 @@ function projectReplanView(
   const explore = jsonObject(context.explore_basis) ?? {};
   const yardstickCount = Array.isArray(explore.work_yardsticks) ? explore.work_yardsticks.length : 0;
   const reversal = reads ? scopedReplanYardstickReversal(payload) : undefined;
+  const todoMetaGoals = reviewTodoMetaGoals(payload, context.todo_meta_goals);
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
     core_goal: core,
@@ -999,7 +1014,7 @@ function projectReplanView(
     ...(acceptanceIndex ? {acceptance_index: acceptanceIndex} : {}),
     triggers: obligation.triggers,
     decision_followthrough: Object.keys(follow).length ? follow : null,
-    ...(Array.isArray(context.todo_meta_goals) ? {todo_meta_goals: context.todo_meta_goals} : {}),
+    ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),
     planning_horizon: payload.planning_horizon == null ? null : horizon,
     action_portfolio: payload.action_portfolio ?? null,
     ...(context.explore_basis ? {capabilities: {explore: retain({

@@ -18,6 +18,7 @@ EventRevision = tuple[int, int, int] | None
 EventRows = list[dict[str, Any]]
 
 # These bound terminal retention, not active history or peak decoding memory.
+MAX_COMPACTED_STEP_OUTCOMES = 80
 TERMINAL_CACHE_MAX_TURNS = 8
 TERMINAL_CACHE_MAX_ROWS = 4096
 TERMINAL_CACHE_MAX_ENCODED_BYTES = 2 * 1024 * 1024
@@ -29,6 +30,30 @@ def _durable_by_append_id(rows: EventRows) -> dict[str, dict[str, Any]]:
         for row in rows
         if isinstance(row.get("_append_id"), str)
     }
+
+
+def _compacted_rows(rows: EventRows, replay_only: set[str], terminal: set[str]) -> EventRows:
+    from ..presentation.codex_activity import terminal_step_outcome
+
+    outcomes: dict[str, dict[str, Any]] = {}
+    retained: EventRows = []
+    for row in rows:
+        kind = row.get("kind")
+        if kind == "agent.phase":
+            payload = row.get("payload")
+            step = terminal_step_outcome(payload.get("step")) if isinstance(payload, dict) else None
+            if step is not None:
+                outcomes.pop(step["id"], None)
+                outcomes[step["id"]] = step
+                if len(outcomes) > MAX_COMPACTED_STEP_OUTCOMES:
+                    del outcomes[next(iter(outcomes))]
+        if kind in replay_only:
+            continue
+        if kind in terminal and outcomes:
+            # Completion retries compare the original payload, so keep the checkpoint beside it.
+            row = {**row, "step_outcomes": list(outcomes.values())}
+        retained.append(row)
+    return retained
 
 
 class ChatEventCache:
@@ -203,7 +228,11 @@ class ChatEventStreamMixin:
                     raise
                 flushed += len(pending)
 
-    def events_after(self, session_id: str, turn_id: str, event_id: str | None) -> EventRows:
+    def events_after(
+        self, session_id: str, turn_id: str, event_id: str | None, *, terminal_kind: str | None = None,
+        awaiting_terminal: bool = False,
+    ) -> EventRows:
+        """Read the suffix; a pending reader may recover the verified terminal covered by its cursor."""
         from .. import chat_store as _store
 
         try:
@@ -221,9 +250,22 @@ class ChatEventStreamMixin:
         # Relies on the sequence ordering maintained by flush_events and compaction;
         # gaps are valid, but inserting or rewriting rows must preserve that order.
         start = bisect_right(rows, after, key=lambda row: int(row.get("sequence") or 0))
-        result = rows[start:]
+        recovered = None
         if rows and rows[-1].get("kind") in _store.TERMINAL_EVENT_KINDS:
             self._event_cache.retain_terminal(key, rows)
+        if rows and after > 0 and terminal_kind in _store.TERMINAL_EVENT_KINDS and (
+            awaiting_terminal or after > int(rows[-1]["sequence"])
+        ):
+            # A restored terminal can be behind the cursor even when later diagnostics are ahead of it.
+            terminal_index = next(
+                (i for i in reversed(range(len(rows))) if rows[i].get("kind") in _store.TERMINAL_EVENT_KINDS), None
+            )
+            if terminal_index is not None and terminal_index < start:
+                end = rows[terminal_index]
+                if (end.get("kind") == terminal_kind and end.get("event_id") == str(end.get("sequence"))
+                        and isinstance(end.get("payload"), dict)):
+                    recovered = {**end, "replay_after": event_id}
+        result = [recovered] if recovered is not None else rows[start:]
         return [
             {field: value for field, value in row.items() if field != "_append_id"}
             for row in result
@@ -285,7 +327,7 @@ class ChatEventStreamMixin:
                     continue
                 with exclusive_file_lock(event_path, agent_id="loopx-chat", operation="compact_chat_events"):
                     rows = self._event_rows_locked(session_id, turn_id)
-                    retained = [row for row in rows if row.get("kind") not in _store.REPLAY_ONLY_EVENT_KINDS]
+                    retained = _compacted_rows(rows, _store.REPLAY_ONLY_EVENT_KINDS, _store.TERMINAL_EVENT_KINDS)
                     if len(retained) != len(rows):
                         _store._replace_jsonl(event_path, retained)
                         compacted += 1

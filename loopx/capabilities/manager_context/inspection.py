@@ -460,6 +460,9 @@ def manager_index(context: dict[str, Any], *, status_on_demand: bool = False) ->
         "context_delegation": context.get("context_delegation"),
         **({"context_execution": execution} if isinstance(execution, dict)
            and (execution.get("bindings") or execution.get("available") is False) else {}),
+        **({"bound_steward": {"managed_steward": context["bound_steward"]["managed_steward"]}}
+           if isinstance(context.get("bound_steward"), dict)
+           and isinstance(context["bound_steward"].get("managed_steward"), dict) else {}),
         "evidence_sources": context.get("evidence_sources", [])[:12],
         "evidence_source_count": len(context.get("evidence_sources", [])),
         "agent_discovery": {"tool": read_tool, "view": "agents", "scope": "permitted_registry",

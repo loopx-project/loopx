@@ -471,6 +471,11 @@
   pointer-events: auto;
 }
 
+/* A pending review needs its own row below the floating controls. */
+.app:not(.in-titlebar) .main:has(.steward-page, > .composer-slot):has(> .steward-signal-entry) > .topbar {
+  position: relative;
+}
+
 .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-heading {
   pointer-events: none;
 }

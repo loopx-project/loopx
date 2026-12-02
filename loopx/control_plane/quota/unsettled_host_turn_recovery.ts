@@ -36,7 +36,7 @@ import {
   awaitingQuotaSpend,
   candidateReadbackBinding,
   MISSING_RECEIPT_NAMES,
-  missingCloseoutReceipts,
+  assessCloseoutReceipts,
   selectCloseoutCandidates,
   type PriorHostTurnCloseoutCandidate,
 } from "./prior_turn_closeout.ts";
@@ -263,7 +263,9 @@ async function preflightPriorHostTurnCloseoutForOwner(
   let settlementSnapshot: Awaited<ReturnType<typeof readQuotaSettlementSnapshot>> | undefined;
   let newestSettledTurn: string | null = null;
   let newestAcceptedCloseout: AcceptedCloseout = "validated_writeback_and_quota_spend";
-  for (const {candidate: selected, requireWritebackForRecovery} of candidates) {
+  const closeoutScope = {runtimeRoot: request.runtime_root, goalId: request.goal_id, agentId: request.agent_id};
+  for (const check of candidates) {
+    const selected = check.candidate;
     settlementSnapshot ??= await readQuotaSettlementSnapshot(
       request.runtime_root, request.goal_id, rolloutSnapshot,
     );
@@ -272,10 +274,10 @@ async function preflightPriorHostTurnCloseoutForOwner(
       settlementSnapshot,
       {includeOriginalPreparedReceipt: true},
     );
-    const missingReceipts = missingCloseoutReceipts(readback, requireWritebackForRecovery);
-    if (missingReceipts === undefined) continue;
+    const closeout = assessCloseoutReceipts(readback, check, closeoutScope, { confirmResumeJournal: true });
+    if (closeout === undefined) continue;
     const currentTurn = selected.prior_turn_instance_id === request.exclude_turn_instance_id;
-    if (missingReceipts === null) {
+    if (closeout === null) {
       if (currentTurn) continue;
       // A newer settled Turn cannot hide an older missing closeout. Keep
       // scanning in persisted newest-first order until the first unsettled
@@ -289,6 +291,7 @@ async function preflightPriorHostTurnCloseoutForOwner(
       }
       continue;
     }
+    const { missingReceipts, resumeJournalConfirmed } = closeout;
     let executionLoss: JsonObject | null = null;
     const original = jsonObject(readback.original_prepared_receipt);
     if (original && selected.binding_kind === "todo" && missingReceipts.length === 2
@@ -315,7 +318,9 @@ async function preflightPriorHostTurnCloseoutForOwner(
         effect_id: jsonObject(monitorPoll.quota_monitor_poll_commit)!.effect_id,
       },
       turns_validated: turnsValidated,
-      candidate: selected,
+      candidate: resumeJournalConfirmed
+        ? { ...selected, resume_turn_instance_id: selected.prior_turn_instance_id }
+        : selected,
       missing_receipts: missingReceipts,
       recovery_admissions: { ...recoveryAdmissions(receipts ?? [], selected, missingReceipts, request),
         ...(executionLoss === null ? {} : {execution_loss: executionLoss}) },
@@ -379,11 +384,13 @@ function decodeCandidate(value: unknown): PriorHostTurnCloseoutCandidate {
       "prior host Turn recovery candidate has an invalid Todo-bound replan fact",
     );
   }
+  const priorInstance = requireNonEmptyString(raw.prior_turn_instance_id, "candidate.prior_turn_instance_id");
+  if (raw.resume_turn_instance_id !== undefined && raw.resume_turn_instance_id !== priorInstance) {
+    throw new EffectRuntimeRequestError("prior host Turn recovery journal must name the same Turn instance");
+  }
   return {
-    prior_turn_instance_id: requireNonEmptyString(
-      raw.prior_turn_instance_id,
-      "candidate.prior_turn_instance_id",
-    ),
+    prior_turn_instance_id: priorInstance,
+    ...(raw.resume_turn_instance_id === priorInstance ? { resume_turn_instance_id: priorInstance } : {}),
     event_id: optionalHeartbeatString(raw.event_id),
     binding_kind: bindingKind,
     binding_id: bindingId,
@@ -648,6 +655,9 @@ export function reduceUnsettledHostTurnRecovery(value: unknown): JsonObject {
   recovery.admission_limit = RECOVERY_ADMISSION_LIMIT;
   const writerRequired = canReportExecutionLoss && executionLoss.current_control_writer_active !== true;
   const attention = count >= RECOVERY_ADMISSION_LIMIT || writerRequired;
+  if (!attention && !canReportExecutionLoss && selected.resume_turn_instance_id !== undefined) {
+    recovery.resume_turn_instance_id = selected.resume_turn_instance_id;
+  }
   const attentionReason = writerRequired ? "execution_loss_control_writer_required"
     : "unsettled_recovery_admission_limit";
   const obligation = recoveryObligation(repair, selected.binding_id);

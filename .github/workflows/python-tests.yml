@@ -264,8 +264,14 @@ jobs:
           python -m pytest -q --no-cov
           tests/test_stage2c_dependency_lock.py
           tests/architecture/test_top_level_module_budget.py
+          tests/architecture/test_external_request_lint.py
           tests/test_repository_instruction_delivery.py
           tests/test_contributing_guide.py
+
+      - name: Lint external request dispatch boundaries
+        run: |
+          python -m ruff check --ignore-noqa --config scripts/ci/external-request-lint.toml loopx packages scripts apps
+          python -m ruff check --ignore-noqa --config scripts/ci/external-transport-lint.toml loopx packages/*/src
 
       - name: Lint test suite
         run: >-
@@ -307,6 +313,9 @@ jobs:
 
       - name: Install test dependencies
         run: python -m pip install --disable-pip-version-check -e ".[test]"
+
+      - name: Check external provider recovery
+        run: python -m pytest -q --no-cov tests/extensions/test_governed_capability_execution.py
 
       - name: Verify file authority on the core runtime
         run: >-
@@ -376,6 +385,12 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check -e ".[test]"
           npm ci --ignore-scripts
+
+      - name: Lint external JS and TS transports
+        if: matrix.shard == 1
+        run: |
+          node --test scripts/ci/lint-external-transports.test.mjs
+          node scripts/ci/lint-external-transports.mjs
 
       - name: Type-check the TypeScript Effect core
         if: matrix.shard == 1
@@ -612,11 +627,78 @@ jobs:
           npm run typecheck:control-plane
           npm run test:control-plane
 
+  test-durations-snapshot:
+    # Materialize the split baseline exactly once, before the matrix exists.
+    # Six independent cache restores can disagree, and disagreeing weights
+    # partition the suite differently per shard: duplicated and dropped cases
+    # while every shard still exits 0. Publishing one artifact makes the input
+    # identical for all six, or absent for all six.
+    # Same admission as the shards: when no Python run is selected there is no
+    # matrix to feed, and the classifier's answer is already known here.
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          needs.changes.outputs.python_tests == 'true' }}
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      # The identity each shard must confirm before it splits. Published by the
+      # one job that produced the artifact, so every shard compares against the
+      # same expected value instead of merely printing its own.
+      snapshot_sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Restore the newest measured baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: .test_durations
+          key: python-test-durations-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            python-test-durations-${{ runner.os }}-
+      - name: Pin an empty baseline when no history exists
+        # pytest-split reads an empty map as equal weights, which is today's
+        # behaviour, so a first run splits byte-for-byte as it does now.
+        run: |
+          if [ ! -s .test_durations ]; then printf '{}\n' > .test_durations; fi
+      - name: Record the identity of the published snapshot
+        # The shards cannot prove they used the same input by hashing whatever
+        # they received: two different-but-valid maps would both pass. This job
+        # hashes the artifact it is about to upload and exports that digest as a
+        # job output, so each shard compares against the producer's value.
+        # The failure is made explicit here rather than left to the shards: this
+        # job has no `setup-python`, and a shell that swallowed a missing
+        # interpreter would publish an empty expected value, turning every shard
+        # red with a misleading message.
+        id: digest
+        run: |
+          set -euo pipefail
+          sha=$(python3 -c "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('.test_durations').read_bytes()).hexdigest())")
+          if [ "${#sha}" -ne 64 ]; then
+            echo "could not compute a sha256 for the published snapshot: ${sha:-<empty>}" >&2
+            exit 1
+          fi
+          printf 'sha256=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'snapshot sha256=%s\n' "$sha"
+      - name: Publish the snapshot every shard will use
+        # Retention must cover the shard rerun window, not just one day. A
+        # failed job can be re-run hours later and reuses this successful
+        # producer job instead of running it again; when the artifact had
+        # already expired, every retried shard failed at the download step and
+        # the only recovery was a full new run. Seven days matches the bundle
+        # and the per-shard measurement artifacts this job feeds.
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-durations-baseline
+          path: .test_durations
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
   test-shard:
     # The bundle admits only statically qualified candidates or explicit
     # diagnostics. Python can now overlap TS/browser qualification while its
     # six repository-wide slots still bound long-test concurrency.
-    needs: [changes, chat-bundle]
+    needs: [changes, chat-bundle, test-durations-snapshot]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success' &&
           needs.changes.outputs.python_tests == 'true' &&
@@ -663,6 +745,8 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check -e ".[test]"
           npm ci --ignore-scripts
+      - name: Install uv for wheel tests
+        uses: astral-sh/setup-uv@v7
       - name: Prepare native shell isolation
         # Ubuntu 24.04 may need an executable-scoped userns profile for bwrap.
         # Do not disable AppArmor or the system-wide unprivileged-userns guard.
@@ -682,12 +766,74 @@ jobs:
             sudo apparmor_parser -r /etc/apparmor.d/loopx-qualification-bwrap
           fi
           bwrap --unshare-all --ro-bind / / /bin/true
+      - name: Take the shared duration snapshot
+        # One artifact, produced before the matrix started, so every shard
+        # splits from identical weights. A per-shard cache restore can diverge
+        # (a cache saved mid-run, or branch-scoped visibility), and divergent
+        # weights produce different partitions: some cases run twice, others
+        # never run, while every shard still exits 0.
+        uses: actions/download-artifact@v7
+        # Never fall back per shard. The producer always publishes an artifact
+        # (`{}` when there is no history), so a shard that cannot fetch it has
+        # lost the shared input the other five used. Continuing would split that
+        # shard by equal weights while the rest split by measured cost, and the
+        # resulting partitions overlap: some cases run twice, others never run,
+        # with all six shards still exiting 0. Fail this shard instead, so the
+        # incomplete qualification is visible rather than silently partial.
+        with:
+          name: python-durations-baseline
+          path: .
+      - name: Verify the shared snapshot identity
+        # A shard can only prove it split from the same map as the other five by
+        # matching the digest the producer published, not by hashing whatever it
+        # happened to download. Without the comparison, two shards could each
+        # receive a different but valid map and both proceed — which is exactly
+        # the divergent-partition failure this job is meant to rule out.
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib, sys
+
+          snapshot = pathlib.Path(".test_durations")
+          if not snapshot.is_file() or snapshot.stat().st_size == 0:
+              sys.exit("shared duration snapshot is missing or empty")
+          try:
+              payload = json.loads(snapshot.read_text(encoding="utf-8"))
+          except json.JSONDecodeError as exc:
+              sys.exit(f"shared duration snapshot is not valid JSON: {exc}")
+          if not isinstance(payload, dict):
+              sys.exit("shared duration snapshot must be a JSON object")
+
+          digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+          expected = os.environ.get("EXPECTED_SNAPSHOT_SHA256", "").strip()
+          if not expected:
+              sys.exit("producer did not publish a snapshot digest to compare against")
+          if digest != expected:
+              sys.exit(
+                  "shared duration snapshot differs from the published one: "
+                  f"expected {expected}, got {digest}"
+              )
+
+          shard = os.environ.get("MATRIX_SHARD", "n/a")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write(
+                  "| shard | snapshot sha256 | cases |\n"
+                  "| --- | --- | --- |\n"
+                  f"| {shard} | `{digest}` | {len(payload)} |\n"
+              )
+          print(f"snapshot sha256={digest} cases={len(payload)}")
+          PY
+        env:
+          MATRIX_SHARD: ${{ matrix.shard }}
+          EXPECTED_SNAPSHOT_SHA256: ${{ needs.test-durations-snapshot.outputs.snapshot_sha256 }}
+
       - name: Run test shard
         # Split the whole collection, not a hand-maintained list of directories.
         # Without timing history least_duration alternates equal-weight tests.
-        # Each runner retains the measured two-worker pool; cooperative stacks
+        # Each runner uses a bounded three-worker pool. Cooperative stacks
         # and the dynamic job-budget deadline diagnose slow/blocked cases and
         # preserve the upload reserve even when setup steps overrun.
+        # Upload the raw coverage partition and render reports after combining all shards.
+        # Anchor coverage to this checkout before relative paths are recorded.
         run: >-
           python -m scripts.ci.shard_budget
           --job-budget-seconds 3600
@@ -695,16 +841,17 @@ jobs:
           --min-session-seconds 300
           --diagnostics-file ci-shard-diagnostics.json
           --
-          -v -n 2 -m "not stage2c_e2e"
+          -v -n 3 -m "not stage2c_e2e"
           -p scripts.ci.pytest_timing
           --ci-stall-after 120
           --ci-diagnostics-file ci-shard-diagnostics.json
           --splits 6 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
+          --durations-path .test_durations --ci-durations-out .test_durations.shard
           --durations=25 --durations-min=1
           --junitxml=junit.xml
-          --cov=loopx
-          --cov-report=term
+          --cov="$PWD/loopx"
+          --cov-report=
       - name: Upload full-shard outcomes for selection audit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -712,6 +859,15 @@ jobs:
           name: python-junit-${{ matrix.shard }}
           path: junit.xml
           if-no-files-found: error
+          retention-days: 7
+      - name: Upload the measured duration subset
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-durations-shard-${{ matrix.shard }}
+          path: .test_durations.shard
+          include-hidden-files: true
+          if-no-files-found: warn
           retention-days: 7
       - name: Upload shard timeout and progress diagnostics
         if: always()
@@ -729,6 +885,49 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
+
+  test-durations-merge:
+    # Feed the next run's split with measured cost instead of equal weights.
+    # Same admission as the shards: with no Python run there is nothing to
+    # collect, and that has to be a skip rather than a failed merge — the
+    # current optional-collection semantics, not a new red check.
+    # Writes are keyed by run id and attempt. A saved cache key is immutable, so
+    # a key without the attempt silently skips the save on every re-run — and a
+    # re-run is exactly when a fresh measurement has to replace the one the
+    # failed attempt produced. The shared prefix keeps the key restorable by the
+    # snapshot job's `restore-keys`.
+    if: >-
+      ${{ always() && needs.changes.outputs.python_tests == 'true' &&
+          !cancelled() }}
+    needs: [changes, test-shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Collect every shard duration subset
+        uses: actions/download-artifact@v7
+        with:
+          pattern: python-durations-shard-*
+          path: durations
+      - name: Collect the estimate this run split from
+        uses: actions/download-artifact@v7
+        with:
+          name: python-durations-baseline
+          path: baseline
+      - name: Replace the estimate with this run's measurements
+        # Fresh measurements win entry by entry, so a stale weight cannot outlive
+        # the run that measured it. Cases this run never reached keep the estimate
+        # instead of dropping out of the split.
+        run: >-
+          python scripts/ci/merge_test_durations.py
+          --inputs-dir durations
+          --previous baseline/.test_durations
+          --output .test_durations
+      - name: Save the merged baseline for later runs
+        uses: actions/cache/save@v4
+        with:
+          path: .test_durations
+          key: python-test-durations-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   pytest:
     # Keep the required check name; a skipped/failed shard must not turn it green.

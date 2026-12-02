@@ -540,7 +540,11 @@ def append_rollout_event_once(
                 continue
             if not isinstance(existing, dict):
                 continue
-            if all(existing.get(field) == payload.get(field) for field in fields):
+            if (
+                all(existing.get(field) == payload.get(field) for field in fields)
+                and ("goal_ref" in existing) == ("goal_ref" in payload)
+                and existing.get("goal_ref") == payload.get("goal_ref")
+            ):
                 return existing, False
             if existing.get("event_id") == event_id:
                 if _idempotency_body(existing) == _idempotency_body(payload):

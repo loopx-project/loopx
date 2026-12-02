@@ -1087,25 +1087,42 @@ export function initialContextReadPointers(context: JsonObject, decisionFields: 
   return [...opening, ...remaining];
 }
 
-/** A suggested Todo in an unbound guard cannot supply the next decision's cue. */
-export function scopedReplanYardstickReversal(decision: JsonObject) {
+/** A suggested Todo in an unbound guard cannot supply the next decision's evidence. */
+function boundReplanReview(decision: JsonObject) {
   const packet = jsonObject(decision.replan_action_packet);
   const review = jsonObject(at(decision, REPLAN_CONTEXT_PATH));
-  const explore = jsonObject(review?.explore_basis);
   const cli = jsonObject(jsonObject(decision.interaction_contract)?.cli_channel);
   const identity = jsonObject(jsonObject(cli?.settlement_plan)?.identity);
   const todo = selectedWorkTodoId(decision);
   const agent = decision.agent_id ?? jsonObject(decision.agent_identity)?.agent_id;
-  if (typeof packet?.obligation_id !== "string" || packet.obligation_id !== review?.obligation_id
-      || packet.settlement_only === true || explore?.availability !== "available"
-      || todo === null || cli?.selection_required === true || identity?.todo_id !== todo
+  if (!review || typeof packet?.obligation_id !== "string" || packet.obligation_id !== review.obligation_id
+      || packet.settlement_only === true || todo === null || cli?.selection_required === true || identity?.todo_id !== todo
       || typeof decision.goal_id !== "string" || identity.goal_id !== decision.goal_id
-      || typeof agent !== "string" || identity.agent_id !== agent
-      || !Array.isArray(explore.work_yardsticks)) return undefined;
+      || typeof agent !== "string" || identity.agent_id !== agent) return undefined;
+  return {todo, review};
+}
+
+export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
+  const scope = boundReplanReview(decision);
+  const entries = scope?.review.todo_meta_goals;
+  if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+    || !Array.isArray(entries)) return undefined;
+  const index = entries.findIndex(value => {
+    const entry = jsonObject(value), goal = jsonObject(entry?.meta_goal);
+    return goal?.todo_id === scope.todo && goal.resolution === undefined
+      && Array.isArray(entry?.evidence) && entry.evidence.some(row => jsonObject(jsonObject(row)?.measurement_preview));
+  });
+  return index < 0 ? undefined : {entry: entries[index], path: [...REPLAN_CONTEXT_PATH, "todo_meta_goals", index]};
+}
+
+export function scopedReplanYardstickReversal(decision: JsonObject) {
+  const scope = boundReplanReview(decision);
+  const explore = jsonObject(scope?.review.explore_basis);
+  if (!scope || explore?.availability !== "available" || !Array.isArray(explore.work_yardsticks)) return undefined;
 
   const index = explore.work_yardsticks.findIndex(value => {
     const cue = jsonObject(value);
-    return cue?.todo_id === todo && cue.proxy_order_reversed === true
+    return cue?.todo_id === scope.todo && cue.proxy_order_reversed === true
       && typeof cue.source_finding_id === "string" && typeof cue.comparison_candidate_ref === "string";
   });
   if (index < 0) return undefined;
@@ -1309,6 +1326,15 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   // test can still change. The template and evidence stay on their owner read.
   if (replanReversal) {
     for (const field of replanReversal.fields) include(...replanReversal.path, field);
+  }
+  const metaGoal = inlineReplan ? scopedReplanMetaGoalMeasurements(context) : undefined;
+  if (metaGoal) {
+    include(...metaGoal.path, "meta_goal");
+    include(...metaGoal.path, "decision_ref");
+    const evidence = metaGoal.entry.evidence as JsonObject[];
+    evidence.forEach((row, index) => {
+      if (jsonObject(jsonObject(row)?.measurement_preview)) include(...metaGoal.path, "evidence", index);
+    });
   }
   if (context.effective_action === EffectiveAction.NORMAL_RUN && context.normal_delivery_allowed === true
       && typeof selectedTodo?.todo_id === "string" && typeof context.goal_id === "string" && typeof agentId === "string"
