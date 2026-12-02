@@ -392,7 +392,7 @@ def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, 
     service, store = fixtures.service(tmp_path)
     client = Client()
     request = _managed_operation_turn_request()
-    options = dict(host="dsh", runtime_id="dsh", runtime_root=store.root.parent.parent,
+    options = dict(host="dsh", runtime_id="scripted", runtime_root=store.root.parent.parent,
                    registry_path=service.registry_path, project=tmp_path / "project",
                    dsh_home=tmp_path / "dsh", max_tokens=64, provider="deepseek-official",
                    model="fixture-model", reasoning_effort="high", oar_client=client)

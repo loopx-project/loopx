@@ -113,7 +113,7 @@ def test_cli_does_not_repurpose_codex_operation_flag_for_a_dsh_executor(service)
     assert before == (runner.config.read_bytes(), runner.registry.read_bytes())
 
 
-@pytest.mark.parametrize(("limit", "reason"), [(32_768, None), (32_769, "invalid_output_token_limit")])
+@pytest.mark.parametrize(("limit", "reason"), [(1024, "oar_dsh_output_token_limit_unsupported"), (32_768, "oar_dsh_output_token_limit_unsupported"), (32_769, "invalid_output_token_limit")])
 def test_dsh_operation_budget_matches_cli_inspection(service, monkeypatch, limit, reason):
     from loopx.control_plane.turn_driver.host_binding import managed_executor_binding_from_host_args
 

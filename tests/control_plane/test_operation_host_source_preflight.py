@@ -96,9 +96,14 @@ def test_operation_preflight_uses_one_checked_source_before_native_boundary(
                 operation_module=None, provider='fixture-provider', max_tokens=128)
 
     if state == 'valid':
-        with pytest.raises(PreflightObserved):
-            run()
-        assert native == [True]
+        if host == "dsh":
+            with pytest.raises(RuntimeError, match="oar_dsh_output_token_limit_unsupported"):
+                run()
+            assert native == []
+        else:
+            with pytest.raises(PreflightObserved):
+                run()
+            assert native == [True]
         assert [operation for operation, _ in calls] == ['host_dispatch_context']
         assert calls[0][1]['include_session_lineage'] is True
     else:

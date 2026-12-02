@@ -71,9 +71,8 @@ def test_public_dsh_operation_entry_and_confirmed_callback(
         selector, patch_options, markers = _native_operation_selection(root, module)
         revision = "dsh-native-operation-tools-v0"
     else:
-        runtime = os.environ.get("DSH_OAR_OPERATION_RUNTIME")
-        if not runtime:
-            pytest.skip("OAR-compatible DSH runtime required")
+        # The unsupported budget must be refused even before executable lookup.
+        runtime = str(root / "must-not-launch-dsh")
         monkeypatch.setenv("LOOPX_OAR_HOST_DIR", str(root / "oar-private"))
         selector, patch_options, markers = "oar", [], ()
         revision = "oar-dsh-operation-mcp-v0"
@@ -87,6 +86,8 @@ def test_public_dsh_operation_entry_and_confirmed_callback(
     terms.update(agent_id="analyst", domain="qualification",
                  operation_kind="qualification.observe", operation_schema="qualification_v0")
     terms["projection"]["simulated"] = False
+    limit = 1024 if request_transport == "inline" else 32_768
+    wire_limits = []
     steps, errors, responses = [], [], []
 
     def operation():
@@ -120,6 +121,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(
             try:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert self.path.endswith("/messages") and body["model"] == "fixture-model"
+                wire_limits.append(body.get("max_tokens"))
                 index = len(steps)
                 assert index < 9, "bounded scripted request budget exceeded"
                 steps.append(index)
@@ -163,7 +165,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(
     binding["host_args"] = ["--host", "dsh", "--dsh-operation-module", selector,
         "--dsh-runtime-bin", runtime, "--dsh-home", str(root / "sdk-home"),
         *patch_options, "--dsh-provider", "deepseek-official",
-        "--dsh-model", "fixture-model", "--dsh-reasoning-effort", "high", "--dsh-max-tokens", "1024"]
+        "--dsh-model", "fixture-model", "--dsh-reasoning-effort", "high", "--dsh-max-tokens", str(limit)]
     if request_transport == "frozen":
         source_file = root / "frozen-request.json"
         source_file.write_text(json.dumps(intent))
@@ -195,8 +197,14 @@ def test_public_dsh_operation_entry_and_confirmed_callback(
         (root / "preparation-cli.json").write_text(first.stdout)
         (root / "preparation-cli.stderr").write_text(first.stderr)
         result = json.loads(first.stdout)
+        if transport == "oar":
+            assert first.returncode and result["reason"] == "oar_dsh_output_token_limit_unsupported"
+            assert not steps and not errors and not store.list(goal_id=runner.goal_id)
+            assert load_codex_cli_session(runner.root, lineage=lineage, host="dsh") is None
+            return
         assert first.returncode == 0 and result["ok"] and result["status"] == "stopped", (result, errors)
         assert len(steps) == 4 and not errors, (steps, errors)
+        assert wire_limits == [limit] * len(steps), wire_limits
         for marker in markers:
             assert marker.is_file(), f"initial Turn did not load {marker.name}"
             marker.unlink()
@@ -304,6 +312,7 @@ def test_public_dsh_operation_entry_and_confirmed_callback(
         assert dispatch_confirmed_operation_wake(stored, runtime_root=runner.root,
             configuration=wake_config)["state"] == ("existing_turn" if original_owner else "existing_delegation")
         assert len(steps) == 9
+        assert wire_limits == [limit] * 9, wire_limits
         task_read = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(runner.registry),
             "--runtime-root", str(runner.root), "--format", "json", "todo", "list",
             "--goal-id", runner.goal_id, "--todo-id", binding["todo_id"]],

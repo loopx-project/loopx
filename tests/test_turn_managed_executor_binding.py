@@ -192,7 +192,9 @@ def test_explicit_dsh_oar_transport_skips_the_sdk_probe_and_defers_runtime_quali
     kwargs["module_probe"] = lambda module: pytest.fail(f"OAR preflight probed {module}")
     observed = managed_executor_binding("dsh", dsh_operation_module="oar", **kwargs)
     assert "operation_transport" not in ordinary
-    assert observed["available"] is None
+    assert observed["available"] is False
+    assert observed["unavailable_reason"] == "oar_dsh_output_token_limit_unsupported"
+    assert observed["unavailable_remediation"] == ["select_budget_capable_operation_transport"]
     assert observed["runtime_probe"] is None
     assert observed["execution_profile"] == ordinary["execution_profile"]
     transport = observed["operation_transport"]
@@ -236,7 +238,7 @@ def test_planned_oar_args_use_the_operation_budget(options, limit):
     )
     assert binding["output_token_budget"]["max_tokens"] == limit
     assert binding["output_token_budget"]["valid"] is (limit is not None)
-    assert binding["unavailable_reason"] == (INVALID_OUTPUT_TOKEN_LIMIT if limit is None else None)
+    assert binding["unavailable_reason"] == (INVALID_OUTPUT_TOKEN_LIMIT if limit is None else "oar_dsh_output_token_limit_unsupported")
 
 
 @pytest.mark.parametrize(("module", "patch", "kind", "reason"), [

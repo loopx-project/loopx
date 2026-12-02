@@ -66,6 +66,7 @@ MAX_DSH_OPERATION_OUTPUT_TOKENS = 32_768
 OAR_OPERATION_SELECTOR = "oar"
 OUTPUT_TOKEN_LIMIT_SCOPE = "per_model_request"
 INVALID_OUTPUT_TOKEN_LIMIT = "invalid_output_token_limit"
+OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED = "oar_dsh_output_token_limit_unsupported"
 # Executor kinds name where a Turn's model work is billed and bounded rather
 # than which adapter is launched: a managed executor runs on an
 # operator-supplied credential, an individual executor on one person's own CLI
@@ -155,6 +156,8 @@ def _managed_unavailable_remediation(reason: str | None) -> list[str]:
 
     if reason is None:
         return []
+    if reason == OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED:
+        return ["select_budget_capable_operation_transport"]
     remedy_by_reason = {
         DSH_RUNTIME_UNAVAILABLE: REMEDY_CONFIGURE_DSH_RUNTIME,
         OPERATOR_CREDENTIAL_UNCONFIGURED: REMEDY_CONFIGURE_OPERATOR_CREDENTIAL,
@@ -289,6 +292,8 @@ def managed_executor_binding(
             unavailable_reason = OPERATOR_CREDENTIAL_UNCONFIGURED
         elif not output_token_budget["valid"]:
             unavailable_reason = INVALID_OUTPUT_TOKEN_LIMIT
+        elif dsh_oar_tools and profile_reason is None:
+            unavailable_reason = OAR_DSH_OUTPUT_LIMIT_UNSUPPORTED
         else:
             unavailable_reason = profile_reason
         binding = {

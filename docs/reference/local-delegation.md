@@ -1192,12 +1192,16 @@ paths, credential/endpoint configuration, or provider payloads.
 此检查不暴露解释器路径、凭据/endpoint 配置或 provider 原始数据。
 
 For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
-runtime probe. The session opens with the selected DSH executable. A missing
-operator credential, invalid execution profile or output limit outside 1–32,768 tokens
-per request blocks dispatch.
+runtime probe. Output limits outside 1–32,768 tokens fail with
+`invalid_output_token_limit`. A valid limit still requires a transport that
+can apply it to each Messages request. The pinned OAR DSH bridge lacks this
+control. New and confirmed operations return `oar_dsh_output_token_limit_unsupported`
+before opening the model session. Existing proposals keep their original binding.
 
-DSH 通过 OAR 处理操作时，预检返回 `owned_oar_mcp`，运行时探测值为 `null`。
-会话启动时才调用选定的 DSH 可执行文件。缺少凭据、执行配置无效，或每次请求的输出上限超出 1 至 32,768 个 token 时，预检会阻止派发。
+DSH 的 OAR 操作入口读回 `owned_oar_mcp`，运行时探测值为 `null`。每次请求的
+输出上限超出 1 至 32,768 时返回 `invalid_output_token_limit`。当前 OAR DSH
+桥接层无法将合法上限传给模型服务，因此首次执行和确认后唤醒均在打开会话前返回
+`oar_dsh_output_token_limit_unsupported`。已有提案保留原绑定。
 
 ### Inspect accepted evidence and return
 
@@ -1562,13 +1566,12 @@ official source `2fbf4359` plus explicit npm runtime
 `@deepseek-ai/dsh@0.2.1-alpha.3`; it is not a published Python runtime release.
 SDK/bundled runtime `0.1.5rc1` cannot resume across processes. Do not substitute
 `--dsh-runner`, a replacement home/session, or a changed provider endpoint.
-For built-in OAR tools use `--dsh-operation-module oar` with the OAR-compatible runtime.
-This selection uses OAR MCP and rejects custom Cordis patches before opening a session.
-Keep the original transport on confirmed wake. A saved OAR binding created by an earlier
-migration candidate needs the explicit `oar` selector to continue on OAR.
+An absolute module path selects the native SDK for a new bounded operation.
+The `oar` selector identifies the original OAR transport. Existing OAR bindings
+retain their identity while bounded execution is unavailable.
 
-中文：使用 OAR 内置工具时传入 `--dsh-operation-module oar` 和对应的运行时。
-该入口在启动前拒绝自定义 Cordis 补丁。确认后须沿用原传输；早期迁移候选创建的 OAR 会话须显式选择 `oar`。
+中文：新建受限操作时，使用绝对模块路径选择原生 SDK。已有 OAR 操作保留其会话和传输绑定，
+当前版本无法在该传输上恢复受限执行。
 
 The native module, SDK/runtime closure, effective profile, patch and endpoint
 hash are compared again before model input. Missing/corrupt history refuses.
