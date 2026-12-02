@@ -386,6 +386,20 @@ def render_prompt(
         )
         if owner_blocker:
             owner_blocker += "\n"
+        if not detail_read_instruction:
+            if detail.get("context_read"):
+                detail_read_instruction = (
+                    "For required additional detail, run detail_ref.context_read from this Turn. "
+                    "Append --select and a JSON pointer to retrieve only a needed field. "
+                    "Follow next_command for any remaining bytes, checking contiguous offsets and the original hash. "
+                    "If the capture is missing or the digest differs, restore the original before dependent work. "
+                )
+            else:
+                detail_read_instruction = (
+                    "For required additional detail, use detail_ref.full_decision from the "
+                    "saved original observation identified by detail_ref.captured_decision; "
+                    "verify Goal/Agent/Turn and source_decision_hash. "
+                )
         input_prompt = (
             "You are executing one bounded LoopX-governed work segment.\n"
             "Use task_context for the admitted work. The outer executor retains "
@@ -405,11 +419,7 @@ def render_prompt(
             "qualify work, including artifact, validation, outcome and degradation rules.\n"
             f"{work_segment}"
             f"{owner_blocker}"
-            + (detail_read_instruction or (
-                "For required additional detail, use detail_ref.full_decision from the "
-                "saved original observation identified by detail_ref.captured_decision; "
-                "verify Goal/Agent/Turn and source_decision_hash. "
-            ))
+            + detail_read_instruction
             + "Never re-enter admission "
             "for detail reads. Missing or invalid evidence holds dependent planning "
             "and closure; independent work retains existing authority. Guidance, "
