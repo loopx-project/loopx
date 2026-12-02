@@ -120,7 +120,7 @@ def original_management_view_flow(
     core_fn: CoreEffectFn,
 ) -> BindingPayload:
     from ...control_plane.collaboration import inbox
-    from ...control_plane.collaboration.inbox import _hash, _read, _root, result_paths
+    from ...control_plane.collaboration.inbox import _hash, _read, _root, entry_paths, result_paths
     from ...control_plane.collaboration.source_policy_fence import source_policy_fence
 
     reply_status_fn: ReplyStatusFn = inbox.reply_status
@@ -184,7 +184,7 @@ def original_management_view_flow(
     overflow = False
     # Content is projected only to the trusted local owner. A later grant
     # still rechecks the exact registration, parent lineage and source.
-    for path in sorted((_root(root) / "entries").glob("*/*.json")):
+    for path in entry_paths(root):
         try:
             row = _read(path)
             if (

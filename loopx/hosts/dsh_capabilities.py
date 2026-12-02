@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .capabilities import HostHarnessCapabilities, _register_builtin_host_capabilities
+from .capabilities import HostHarnessCapabilities, NativeSessionFile, _register_builtin_host_capabilities
 
 DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
     HostHarnessCapabilities(
@@ -21,3 +21,7 @@ DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabili
         ),
     )
 )
+
+# The ordinary SDK binding has always used this profiled file. Managed
+# operation tools have a separate legacy record even for the same Todo.
+DSH_SDK_SESSION_FILE = NativeSessionFile(".dsh-sdk.json", profile_host=DSH_HOST_CAPABILITIES.host_id)

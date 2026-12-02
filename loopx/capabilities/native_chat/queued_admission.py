@@ -96,7 +96,7 @@ def bound_steward_web_steering_context(controller: "ChatRuntimeController",
     if bindings is None or controller.registry_path is None:
         raise ValueError("bound steward authority is unavailable")
 
-    from ...chat_manager_context import manager_authorization_scope_id_for_registry
+    from ...chat.manager_context import manager_authorization_scope_id_for_registry
 
     # Reuse the local Web source grant. Keep its binding fence through the
     # exact-Turn receipt and native delivery, including concurrent revocation.

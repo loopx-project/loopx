@@ -28,6 +28,7 @@ from ...control_plane.quota.turn_envelope import (
 from ...control_plane.runtime.document_io import atomic_write_private_json
 from ...paths import validate_goal_id_path_segment
 from ...control_plane.turn_driver.codex_sessions import (
+    DEFAULT_NATIVE_SESSION_FILE,
     _read_codex_cli_session_document,
     _session_path,
     restore_codex_cli_session_if_current,
@@ -52,6 +53,14 @@ HOST_CONTEXT_STRATEGY_PROPOSAL_JSON_MAX_CHARS = 2_400
 _DEFAULT_PREFETCH_TIMEOUT_MS = 5_000
 _DEFAULT_PREFETCH_MAX_OUTPUT_BYTES = 16_384
 _MAX_ROLLOUT_INSPECT_BYTES = 8 * 1024 * 1024
+
+
+def _native_session_file(host_id: str):
+    if host_id == "dsh":
+        from ...hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
+
+        return DSH_SDK_SESSION_FILE
+    return DEFAULT_NATIVE_SESSION_FILE
 
 
 def _now_iso() -> str:
@@ -422,7 +431,7 @@ def verify_staged_handoff_provenance(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
                 ),
                 session_scope=session_scope,
-                ordinary_dsh=(host_id == "dsh"),
+                session_file=_native_session_file(host_id),
             )
         except Exception:  # noqa: BLE001
             return False, "native_session_read_failed"
@@ -560,15 +569,16 @@ def prepare_planned_iteration_context_for_strategy(
                     goal_id=goal_id, agent_id=agent_id, todo_id=todo_id,
                 )
                 ordinary_dsh = host == "dsh"
+                session_file = _native_session_file(host)
                 sess_file = _session_path(
-                    runtime_root, lineage, session_scope, ordinary_dsh=ordinary_dsh,
+                    runtime_root, lineage, session_scope, session_file=session_file,
                 )
                 with exclusive_file_lock(sess_file):
                     existing_doc = _read_codex_cli_session_document(
                         runtime_root,
                         lineage=lineage,
                         session_scope=session_scope,
-                        ordinary_dsh=ordinary_dsh,
+                        session_file=session_file,
                     )
                 if isinstance(existing_doc, dict) and not existing_doc.get("malformed"):
                     state["prior_session_binding_backup"] = {
@@ -668,7 +678,6 @@ def restore_session_binding_on_unsettled_epoch_reset(
         if not isinstance(doc, Mapping) or not isinstance(expected_candidate, Mapping):
             return False
         host = str(backup.get("host") or doc.get("host") or "codex-cli")
-        ordinary_dsh = bool(backup.get("ordinary_dsh", False))
         b_scope = str(backup.get("session_scope") or doc.get("session_scope") or session_scope)
         lineage = _as_dict(backup.get("lineage")) or {
             key: str(doc.get(key) or "") for key in ("goal_id", "agent_id", "todo_id")
@@ -678,7 +687,7 @@ def restore_session_binding_on_unsettled_epoch_reset(
             lineage=lineage,
             session_scope=b_scope,
             host=host,
-            ordinary_dsh=ordinary_dsh,
+            session_file=_native_session_file(host),
             restored_document=doc,
             expected_current_document=expected_candidate,
         )
@@ -1047,7 +1056,7 @@ def evaluate_and_commit_turn_context_strategy(
                     runtime_root,
                     lineage=_session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id),
                     session_scope=session_scope,
-                    ordinary_dsh=(host_id == "dsh"),
+                    session_file=_native_session_file(host_id),
                 )
                 if isinstance(doc, Mapping) and isinstance(doc.get("session_id"), str):
                     active_session_id = doc["session_id"]

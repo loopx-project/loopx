@@ -117,7 +117,7 @@ def _attach_stride_meta_goal_context(
 
     try:
         record = read_todo_stride_meta_goal(runtime_root=runtime_root, goal_id=goal_id,
-            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"))
+            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"), include_evidence="latest_verification")
     except (ValueError, OSError, RuntimeError):
         context["stride_meta_goal"] = {"unavailable": True}
         return

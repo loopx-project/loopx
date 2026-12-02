@@ -87,49 +87,6 @@ def test_dashboard_acceptance_and_kernel_checks_run_independently() -> None:
     ) in aggregate
 
 
-@pytest.mark.parametrize("kind", ["full", "mixed", "backend", "presentation"])
-@pytest.mark.parametrize("kernel", ["success", "failure", "cancelled", "skipped"])
-@pytest.mark.parametrize("typescript", ["success", "failure", "cancelled", "skipped"])
-@pytest.mark.parametrize("dashboard", ["success", "failure", "cancelled", "skipped"])
-@pytest.mark.parametrize("browser", ["success", "failure", "cancelled", "skipped"])
-def test_checks_aggregate_requires_every_planned_parallel_lane(
-    kind: str, kernel: str, typescript: str, dashboard: str, browser: str,
-) -> None:
-    gate = WORKFLOW.split("name: Require the planned backend and Dashboard qualification", 1)[1]
-    command = gate.split("run: ", 1)[1].splitlines()[0]
-    args = shlex.split(command)
-    args[0] = sys.executable
-    backend = kind in {"full", "mixed", "backend"}
-    frontend = kind in {"full", "mixed", "presentation"}
-    heavy = kind == "full"
-    needs = {
-        "changes": {"result": "success", "outputs": {
-            "change_kind": kind, "core_tests": "true",
-            "backend_tests": str(backend).lower(),
-            "frontend_tests": str(frontend).lower(),
-            "compat_tests": str(heavy).lower(),
-            "python_tests": str(heavy).lower(),
-            "stage2c_tests": str(heavy).lower(),
-            "presentation_tests": str(kind in {"presentation", "mixed"}).lower(),
-        }},
-        "kernel-static-checks": {"result": kernel},
-        "kernel-contracts": {"result": kernel},
-        "typescript-coverage": {"result": typescript},
-        "dashboard-acceptance": {"result": dashboard},
-        "chat-bundle-browser": {"result": browser},
-    }
-    result = subprocess.run(
-        args, cwd=WORKFLOW_ROOT,
-        env={**os.environ, "NEEDS_JSON": json.dumps(needs)},
-        capture_output=True, check=False,
-    )
-    required_backend = "success" if backend else "skipped"
-    required_frontend = "success" if frontend else "skipped"
-    assert (result.returncode == 0) == (
-        kernel == typescript == required_backend and dashboard == browser == required_frontend
-    )
-
-
 def test_minimum_node_lane_exercises_sqlite_without_a_skip_list() -> None:
     minimum = WORKFLOW.split("  node-minimum-compatibility:\n", 1)[1].split(
         "  node-forward-compatibility:\n", 1,

@@ -22,6 +22,7 @@ from ..control_plane.goals.first_party_host_admission import (
 )
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.execution_preparation import (
+    active_task_lease_matches_prepared_receipt,
     prepared_lease_receipt_fields,
     read_active_task_lease_epoch,
 )
@@ -47,6 +48,7 @@ from ..control_plane.turn_driver import (
     run_loopx_turn_once,
 )
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
+from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
@@ -325,6 +327,46 @@ def execute_turn_run_once(
                 staged_replan_successor_todo_id=staged_replan_successor_todo_id,
                 dry_run=dry_run,
             )
+        if (
+            args.host == "generic-cli"
+            and task_validator is not None
+            and initial_lease_proof
+            and selected_todo.get("todo_id")
+        ):
+            validate_task = task_validator
+            validation_todo_id = str(selected_todo["todo_id"])
+            validation_lease = prepared_lease_receipt_fields(
+                initial_lease_proof, lease_epoch=initial_lease_epoch,
+            )
+
+            def validate_with_original_lease(
+                plan: Mapping[str, Any], result: Mapping[str, Any],
+            ) -> Mapping[str, Any]:
+                # Launching an independent validator is a new command. A
+                # cached host result does not renew its execution authority.
+                # Non-completion writeback accepts a version advance in the
+                # captured lease generation. Completing the Todo uses exact CAS.
+                allows_renewal = result.get("result_kind") in (
+                    LoopXTurnResultKind.VALIDATED_PROGRESS.value,
+                    LoopXTurnResultKind.REPAIR_REQUIRED.value,
+                    LoopXTurnResultKind.REPLAN_REQUIRED.value,
+                )
+                if not active_task_lease_matches_prepared_receipt(
+                    runtime_root=runtime_root, goal_id=args.goal_id,
+                    todo_id=validation_todo_id, agent_id=args.agent_id,
+                    prepared_lease=validation_lease,
+                    allow_same_generation_lease_renewal=allows_renewal,
+                ):
+                    return {
+                        "status": "unavailable",
+                        "validator_kind": "command",
+                        "summary": "The original task lease could not be verified before independent validation.",
+                        "recovery_kind": LoopXTurnResultKind.REPAIR_REQUIRED.value,
+                    }
+                return validate_task(plan, result)
+
+            task_validator = validate_with_original_lease
+
         # Always enforce the Todo-less native governance validator (composing
         # after any caller-supplied task validator).
         if settlement_identity.replan_obligation_id and not selected_todo:
@@ -802,6 +844,7 @@ def execute_turn_run_once(
                 goal_ref=goal_ref,
                 task_lease_proof=task_lease_proof,
                 task_lease_epoch=task_lease_epoch,
+                selected_todo_at_admission=decision.get("selected_todo") if decision is not None else None,
                 host_dispatch_turn_key=host_dispatch_turn_key,
             )
 

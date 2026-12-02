@@ -314,6 +314,15 @@ def test_counterfactual_rejects_failed_or_missing_fix_evidence(
     assert result.failed_fixes == expected_failed
 
 
+def _passing_constraints():
+    return {
+        "target-created": True,
+        "dependent-update": True,
+        "constraint-health": True,
+        "resource-cleanup": True,
+    }
+
+
 def test_best_effort_replay_is_observed_but_never_promoted() -> None:
     adapter = SyntheticReplayAdapter(
         fidelity=ReplayFidelity.BEST_EFFORT,
@@ -328,12 +337,7 @@ def test_best_effort_replay_is_observed_but_never_promoted() -> None:
             candidate_id="unverified",
             public_change_set={"optional_argument": "none"},
         ),
-        execute_suffix=lambda _: {
-            "target-created": True,
-            "dependent-update": True,
-            "constraint-health": True,
-            "resource-cleanup": True,
-        },
+        execute_suffix=lambda _: _passing_constraints(),
     )
 
     assert result.decision == CounterfactualDecision.OBSERVED_ONLY
@@ -657,12 +661,7 @@ def test_optional_suffix_finalizer_recovers_partial_failure_before_retry() -> No
     def successful_retry(_: object) -> dict[str, bool]:
         adapter.shared_structure.append("accepted-terminal-feature")
         adapter.pending_suffix = True
-        return {
-            "target-created": True,
-            "dependent-update": True,
-            "constraint-health": True,
-            "resource-cleanup": True,
-        }
+        return _passing_constraints()
 
     result = run_counterfactual_suffix_replay(
         registry,
@@ -757,12 +756,7 @@ def test_release_waits_for_active_suffix_before_adapter_cleanup() -> None:
         suffix_started.set()
         assert allow_suffix_finish.wait(timeout=3.0)
         assert adapter.active_bindings
-        return {
-            "target-created": True,
-            "dependent-update": True,
-            "constraint-health": True,
-            "resource-cleanup": True,
-        }
+        return _passing_constraints()
 
     replay_thread = threading.Thread(
         target=lambda: run_counterfactual_suffix_replay(
@@ -822,12 +816,7 @@ def test_replay_runtime_and_counterfactual_metrics_are_public_and_recomputable()
             candidate_id="candidate-promoted",
             public_change_set={"optional_argument": "none"},
         ),
-        execute_suffix=lambda _: {
-            "target-created": True,
-            "dependent-update": True,
-            "constraint-health": True,
-            "resource-cleanup": True,
-        },
+        execute_suffix=lambda _: _passing_constraints(),
     )
     runtime_before_release = promoted_registry.metrics()
     assert runtime_before_release["capture_success_count"] == 1
@@ -931,12 +920,7 @@ def test_base_exception_during_restore_or_suffix_finalizes_with_failed_flag() ->
     def _count_suffix(_: object) -> dict[str, bool]:
         nonlocal suffix_calls
         suffix_calls += 1
-        return {
-            "target-created": True,
-            "dependent-update": True,
-            "constraint-health": True,
-            "resource-cleanup": True,
-        }
+        return _passing_constraints()
 
     with pytest.raises(KeyboardInterrupt, match="aborted agent state restore"):
         run_counterfactual_suffix_replay(
@@ -1022,12 +1006,7 @@ def test_base_exception_and_failing_finalizer_quarantines_point_with_cause(
     def _suffix(_: object) -> dict[str, bool]:
         if interrupt_stage == "execute":
             raise KeyboardInterrupt("aborted during suffix execute")
-        return {
-            "target-created": True,
-            "dependent-update": True,
-            "constraint-health": True,
-            "resource-cleanup": True,
-        }
+        return _passing_constraints()
 
     with pytest.raises(KeyboardInterrupt, match="aborted during") as exc_info:
         run_counterfactual_suffix_replay(
@@ -1097,12 +1076,7 @@ def test_suffix_minutes_includes_finalizer_duration_for_existing_adapters(
 
     def _ten_second_suffix(_: object) -> dict[str, bool]:
         clock[0] += 10.0
-        return {
-            "target-created": True,
-            "dependent-update": True,
-            "constraint-health": True,
-            "resource-cleanup": True,
-        }
+        return _passing_constraints()
 
     with_finalizer = run_counterfactual_suffix_replay(
         finalizer_registry,
@@ -1196,12 +1170,7 @@ def test_exception_priority_prefers_finalizer_base_exception_and_keeps_double_ex
     def _fail_suffix(_: object) -> dict[str, bool]:
         if stage_kind == "execute":
             raise ValueError("stage suffix error")
-        return {
-            "target-created": True,
-            "dependent-update": True,
-            "constraint-health": True,
-            "resource-cleanup": True,
-        }
+        return _passing_constraints()
 
     with pytest.raises(KeyboardInterrupt, match="aborted during cleanup") as ki_exc:
         run_counterfactual_suffix_replay(

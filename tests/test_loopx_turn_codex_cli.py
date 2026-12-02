@@ -225,6 +225,16 @@ output_path.write_text(json.dumps(result), encoding="utf-8")
     return executable, log_path
 
 
+def _run_fixture_codex(request, runtime_root, project, executable):
+    return run_codex_cli_host(
+        request,
+        runtime_root=runtime_root,
+        project=project,
+        codex_bin=str(executable),
+        timeout_seconds=5,
+    )
+
+
 def _capture_fake_codex_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -251,13 +261,7 @@ def _capture_fake_codex_failure(
     request = _request()
 
     with pytest.raises(BuiltInHostError) as exc_info:
-        run_codex_cli_host(
-            request,
-            runtime_root=runtime_root,
-            project=project,
-            codex_bin=str(executable),
-            timeout_seconds=5,
-        )
+        _run_fixture_codex(request, runtime_root, project, executable)
     return exc_info.value, runtime_root
 
 
@@ -1100,13 +1104,7 @@ def test_codex_source_session_rejects_alias_only_descriptor(
     project = tmp_path / "project"
     project.mkdir()
     request = _request()
-    run_codex_cli_host(
-        request,
-        runtime_root=runtime_root,
-        project=project,
-        codex_bin=str(executable),
-        timeout_seconds=5,
-    )
+    _run_fixture_codex(request, runtime_root, project, executable)
     descriptor_path = next(
         (runtime_root / "goals" / "fixture-goal" / "turn-sessions").glob("*.json")
     )
@@ -1311,13 +1309,7 @@ def test_codex_cli_host_ignores_legacy_session_eligibility(
     project = tmp_path / "project"
     project.mkdir()
     request = _request()
-    run_codex_cli_host(
-        request,
-        runtime_root=runtime_root,
-        project=project,
-        codex_bin=str(executable),
-        timeout_seconds=5,
-    )
+    _run_fixture_codex(request, runtime_root, project, executable)
     session_path = _session_files(runtime_root)[0]
     legacy = json.loads(session_path.read_text(encoding="utf-8"))
     legacy["schema_version"] = "loopx_codex_cli_session_v0"
@@ -1341,13 +1333,7 @@ def test_codex_cli_host_preserves_session_after_failed_turn(
     request = _request()
 
     with pytest.raises(RuntimeError, match="codex_cli_exit_nonzero"):
-        run_codex_cli_host(
-            request,
-            runtime_root=runtime_root,
-            project=project,
-            codex_bin=str(executable),
-            timeout_seconds=5,
-        )
+        _run_fixture_codex(request, runtime_root, project, executable)
 
     envelope = request["turn_envelope"]
     assert isinstance(envelope, dict)
@@ -1703,6 +1689,34 @@ def test_codex_cli_host_discards_missing_resume_session(
     envelope = first_request["turn_envelope"]
     assert isinstance(envelope, dict)
     assert codex_cli_session_binding(runtime_root, envelope) is None
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("session_missing", [False, True])
+def test_codex_return_cannot_replace_or_discard_a_newer_binding(tmp_path, monkeypatch, fresh, session_missing):
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    runtime = tmp_path / "runtime"
+    options = dict(runtime_root=runtime, project=tmp_path, codex_bin=str(executable), timeout_seconds=5)
+    run_codex_cli_host(_request(), **options)
+    [path] = _session_files(runtime)
+    replacement = {**json.loads(path.read_bytes()), "session_id": "session-fixture-0002"}
+
+    def replace_after_selection(request):
+        path.write_text(json.dumps(replacement), encoding="utf-8")
+        return request
+
+    if session_missing:
+        monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+        monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "session")
+    error, reason = ((BuiltInHostError, "codex_cli_session_missing") if session_missing
+                     else (ValueError, "session binding changed"))
+    request = _request(session_action="start_new" if fresh else "resume")
+    if fresh:
+        request["session"]["context_policy"] = {"mode": "fresh"}
+    with pytest.raises(error, match=reason):
+        run_codex_cli_host(request, finalize_request=replace_after_selection, **options)
+    assert json.loads(path.read_bytes()) == replacement
 
 
 def test_native_input_observation_is_opt_in_and_does_not_change_host_result(tmp_path, monkeypatch):
