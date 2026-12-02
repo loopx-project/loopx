@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from loopx.cli_commands.turn_rendering import (
+    render_loopx_turn_execution_markdown, render_loopx_turn_journal_inspection_markdown,
+)
 from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 from tests.control_plane.host_process_fixture import write_python_host_fixture
 
@@ -128,6 +131,10 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     else:
         assert observed["sessions"] == {"controller": "controller-session", "worker": "worker-session"}
         assert completed["codex_role_preview"]["observed_roles"] == ["controller", "worker"]
+        for rendered in (render_loopx_turn_execution_markdown(completed),
+                         render_loopx_turn_journal_inspection_markdown(inspection)):
+            assert "- native_roles_observed: controller, worker" in rendered
+            assert all(native_id not in rendered for native_id in observed["sessions"].values())
         assert calls == [["controller-session", False], ["worker-session", False], ["controller-session", True]]
     index = argv.index("--turn-instance-id")
     replay_code, replay = smoke["_run_cli"]([*argv[:index], *argv[index+2:], "--resume-turn-key", key, "--execute"])
