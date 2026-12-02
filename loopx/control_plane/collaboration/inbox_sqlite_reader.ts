@@ -4,6 +4,7 @@ import {AsyncLocalStorage} from "node:async_hooks";
 import {statSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
+import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
@@ -86,7 +87,7 @@ export function peerMessage(path: string): JsonObject | null {
   const {db, indexed} = reader;
   const folder = dirname(path), lane = basename(dirname(folder)), key = basename(path, ".json");
   const consumed = lane === "replies" && /^conclusion(?:-[0-9]{8})?\.consumed$/.test(key);
-  const decision = indexed && basename(folder) === "decisions" && /^[a-f0-9]{64}$/.test(key);
+  const decision = indexed && basename(folder) === "decisions" && BARE_SHA256_PATTERN.test(key);
   const sql = decision ? queries.receiverDecision : lane === "entries" ? queries.receiver
     : consumed ? queries.consumption
     : lane === "peer-operations" ? queries.operation

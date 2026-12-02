@@ -12,6 +12,7 @@ import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.document_io import fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
@@ -142,7 +143,7 @@ def read_message(path: Path) -> dict | None:
             or path.parents[3].name != ".local" or path.suffix != ".json"):
         if (len(path.parents) >= 3 and path.parent.name == "decisions"
                 and path.parents[1].name == "manager-context" and path.parents[2].name == ".local"
-                and path.suffix == ".json" and re.fullmatch(r"[0-9a-f]{64}", path.stem)):
+                and path.suffix == ".json" and BARE_SHA256_PATTERN.fullmatch(path.stem)):
             return receiver_decision(path)
         return None
     lane = path.parent.parent.name
