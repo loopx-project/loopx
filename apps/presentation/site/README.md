@@ -91,7 +91,10 @@ opts in with `LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1`. The resolver in
 contract owned by `scripts/desktop_release_artifacts.py`: all four desktop
 artifacts must be uploaded, nonempty and versioned in the official repository,
 and `DESKTOP-SHA256SUMS` must match their GitHub SHA-256 digests exactly. Draft,
-prerelease, plugin and mutable updater tags are excluded. An empty or incomplete
+prerelease, plugin and mutable updater tags are excluded. The resolver reads
+the complete stable `v*` tag listing once and fetches releases highest version
+first, so per-commit `runtime-main-*` snapshot prereleases and the release
+list's 1,000-result cap do not affect it. An empty or incomplete
 new release retains the previous complete version; API/download failure or no
 eligible release fails the build and preserves the existing deployment.
 
