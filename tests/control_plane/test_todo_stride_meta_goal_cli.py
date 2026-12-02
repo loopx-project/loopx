@@ -25,8 +25,8 @@ def _isolated_stride_cli_runtime(tmp_path, monkeypatch):
 @pytest.mark.parametrize("compact", [False, True], ids=["inline", "by-reference"])
 @pytest.mark.parametrize("no_debit", [False, True], ids=["charged", "no-debit"])
 def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, monkeypatch, provider, compact, no_debit):
-    # Keep charged by-reference delivery on fresh CLI processes through writeback and replay.
-    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", no_debit or not compact)
+    # Keep compact delivery on fresh CLI processes through writeback and replay.
+    monkeypatch.setattr(fixture, "_INPROCESS_CLI_ENABLED", not compact)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["goals"][0]["quota"]["allowed_slots"] = 12
