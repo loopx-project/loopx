@@ -1322,7 +1322,7 @@ def test_inbox_propagates_sqlite_contention_and_recovers(scenario):
     assert receipt.is_file()
 
 
-@pytest.mark.parametrize("during_backoff", ["release", "stop", "rebind", "keep_busy"])
+@pytest.mark.parametrize("during_backoff", ["release", "read_busy", "stop", "rebind", "keep_busy"])
 def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, monkeypatch, during_backoff):
     import sqlite3
     from contextlib import closing
@@ -1342,7 +1342,7 @@ def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, 
     database = _root(root) / peer_mailbox.DATABASE
     attempts = []
     with closing(sqlite3.connect(database)) as blocker:
-        blocker.execute("BEGIN IMMEDIATE")
+        blocker.execute("BEGIN EXCLUSIVE" if during_backoff == "read_busy" else "BEGIN IMMEDIATE")
 
         def release_before_retry(delay):
             attempts.append(delay)
@@ -1374,7 +1374,36 @@ def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, 
             assert not first["replayed"]
             assert request(*payload) == {**first, "replayed": True}
         assert len(attempts) == (4 if during_backoff == "keep_busy" else 1)
-        assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2 if during_backoff == "release" else 1,)
+        published = during_backoff in {"release", "read_busy"}
+        assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2 if published else 1,)
+
+
+def test_peer_busy_readback_does_not_repeat_durable_publication(scenario, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox, peers
+
+    root, registry, brief, *_ = scenario
+    request(root, registry, "delivery", "builder", "reviewer", "seed-mailbox", brief)
+    database = _root(root) / peer_mailbox.DATABASE
+    send = (root, registry, "delivery", "builder", "reviewer", "busy-readback", brief)
+    write = peers._write_file
+    with closing(sqlite3.connect(database)) as blocker:
+        def lock_after_projection(path, value):
+            write(path, value)
+            if path.parent.parent.name == "entries":
+                blocker.execute("BEGIN EXCLUSIVE")
+
+        with monkeypatch.context() as busy:
+            busy.setattr(peers, "_write_file", lock_after_projection)
+            busy.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
+            busy.setattr(peers, "sleep", lambda delay: pytest.fail("repeated a committed publication"))
+            with pytest.raises(OSError, match="SQLITE_BUSY"):
+                request(*send)
+        blocker.rollback()
+        assert request(*send)["replayed"]
+        assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2,)
 
 
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):

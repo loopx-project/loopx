@@ -125,7 +125,7 @@ def _connection(path: Path, *, write: bool = False, create: bool = False):
         error_name = getattr(exc, "sqlite_errorname", None)
         detail = f" ({error_name})" if error_name else ""
         message = f"peer mailbox transaction failed{detail}"
-        if (write or create) and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY:
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY:
             raise PeerMailboxBusyError(message) from exc
         raise OSError(message) from exc
 
