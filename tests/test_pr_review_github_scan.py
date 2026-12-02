@@ -1323,8 +1323,9 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
         pytest.param({"detailsUrl": ""}, False, id="missing-run-identity"),
     ],
 )
+@pytest.mark.parametrize("extra_shard_status", [None, "FAILURE", "IN_PROGRESS", "SUCCESS"])
 def test_merge_readiness_retires_cancelled_unexpanded_matrix_after_complete_rerun(
-    last_shard: dict[str, str] | None, ready: bool,
+    last_shard: dict[str, str] | None, ready: bool, extra_shard_status: str | None,
 ) -> None:
     pr = _merge_ready_pr()
     cancelled = {
@@ -1345,6 +1346,14 @@ def test_merge_readiness_retires_cancelled_unexpanded_matrix_after_complete_reru
     pr["statusCheckRollup"] = [cancelled, *shards[:2]]
     if last_shard is not None:
         pr["statusCheckRollup"].append({**shards[2], **last_shard})
+    if extra_shard_status is not None:
+        pr["statusCheckRollup"].insert(1, dict(
+            shards[1], startedAt="2026-09-09T11:01:15Z",
+            detailsUrl="https://github.com/owner/repo/actions/runs/102/job/1004",
+            status="IN_PROGRESS" if extra_shard_status == "IN_PROGRESS" else "COMPLETED",
+            conclusion="" if extra_shard_status == "IN_PROGRESS" else extra_shard_status,
+        ))
+        ready = False
 
     packet = merge_readiness_module.build_pr_merge_readiness_packet(
         pull_request=pr,

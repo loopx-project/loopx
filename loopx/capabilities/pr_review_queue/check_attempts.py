@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -85,14 +85,14 @@ def _remove_superseded_matrix_placeholders(
     for index, item in enumerate(items):
         identity = _matrix_check_identity(item)
         started_at = _attempt_timestamp(item) if identity else 0.0
-        if identity is None or not started_at:
+        if identity is None:
             continue
         family, run, shard = identity
         completed = str(item.get("status") or "").upper() == "COMPLETED"
         conclusion = str(item.get("conclusion") or "").upper()
         if shard is not None:
             runs[family][run].append((shard, started_at, completed and conclusion == "SUCCESS"))
-        elif completed and conclusion == "CANCELLED":
+        elif started_at and completed and conclusion == "CANCELLED":
             cancelled.append((index, family, run, started_at))
 
     superseded: set[int] = set()
@@ -101,7 +101,7 @@ def _remove_superseded_matrix_placeholders(
         for run, jobs in runs.get(family, {}).items():
             if (
                 run != cancelled_run
-                and len({shard for shard, _, _ in jobs}) == total
+                and len(jobs) == len({shard for shard, _, _ in jobs}) == total
                 and all(success and started_at > cancelled_at for _, started_at, success in jobs)
             ):
                 superseded.add(index)
@@ -114,6 +114,11 @@ def latest_check_attempts(
 ) -> tuple[list[dict[str, Any]], int]:
     """Drop provably superseded attempts while retaining ambiguous rows."""
 
+    original_count = len(items)
+    # Inspect the entire run before ordinary name-based retry folding.
+    items = _remove_superseded_matrix_placeholders(list(items))
+    matrix_identities = [_matrix_check_identity(item) for item in items]
+    occurrences = Counter(identity for identity in matrix_identities if identity is not None)
     latest_by_identity: dict[tuple[str, ...], float] = {}
     for item in items:
         identity = _attempt_identity(item)
@@ -124,14 +129,14 @@ def latest_check_attempts(
             )
 
     effective: list[dict[str, Any]] = []
-    for item in items:
+    for item, matrix_identity in zip(items, matrix_identities, strict=True):
         identity = _attempt_identity(item)
         timestamp = _attempt_timestamp(item)
         if (
-            identity is None
+            (matrix_identity is not None and occurrences[matrix_identity] > 1)
+            or identity is None
             or not timestamp
             or timestamp >= latest_by_identity[identity]
         ):
             effective.append(item)
-    effective = _remove_superseded_matrix_placeholders(effective)
-    return effective, len(items) - len(effective)
+    return effective, original_count - len(effective)

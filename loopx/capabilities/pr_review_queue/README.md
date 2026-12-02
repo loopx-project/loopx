@@ -949,7 +949,8 @@ For check-runs with a reliable workflow/job identity and start time, it evaluate
 only the latest attempt and reports raw and superseded counts; ambiguous rows are
 retained so the gate fails closed. An unexpanded, cancelled GitHub Actions
 numeric matrix placeholder is superseded when one newer run of the same
-repository and workflow reports success for every shard of the same job.
+repository and workflow reports exactly one successful job for each shard
+index. Same-run duplicate indexes stay visible and cannot qualify the rerun.
 It also rejects missing, pending, failed, or
 unknown effective checks and incomplete or unresolved review threads. A branch
 update is not required merely because GitHub reports `BEHIND`: the gate also
