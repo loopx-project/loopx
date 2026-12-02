@@ -1030,6 +1030,27 @@ def test_agent_session_scope_preserves_current_turn_identity(field) -> None:
         assert payload["transaction"]["settlement_plan"]["identity"]["todo_id"] == "todo_fixture0001"
 
 
+@pytest.mark.parametrize("host", ["dsh", "generic-cli"])
+def test_session_scope_uses_builtin_capabilities_over_registry_overrides(monkeypatch, host):
+    from loopx.hosts import capabilities
+    from loopx.control_plane.turn_driver.driver import resolve_turn_session_scope
+
+    registry = capabilities.HostCapabilitiesRegistry()
+    override = capabilities.HostHarnessCapabilities(
+        host_id=host,
+        integration_tier="in_tree_codesigned",
+        adapter_module="tests.fixture_host",
+        supported_capabilities=("managed_thread_resume", "session_identity_binding"),
+        description="A substitute descriptor for the capabilities display.",
+    )
+    registry.register(override)
+    monkeypatch.setattr(capabilities, "DEFAULT_HOST_CAPABILITIES_REGISTRY", registry)
+    assert capabilities.get_host_capabilities(host) == override
+    assert resolve_turn_session_scope(host=host, requested_session_scope="agent") == "todo"
+    with pytest.raises(ValueError, match="agent session scope requires a Codex conversation host"):
+        build_loopx_turn_plan(_envelope(), host=host, execution_mode="isolated-headless", session_scope="agent")
+
+
 def test_turn_plan_rejects_session_binding_identity_drift() -> None:
     payload = build_loopx_turn_plan(
         _envelope(),
