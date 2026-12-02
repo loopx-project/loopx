@@ -1,5 +1,8 @@
 """HTTP admission reuses code identity while grants and source reads stay fresh."""
 
+import os
+from pathlib import Path
+
 import pytest
 
 from test_chat_ordinary_project import ordinary  # noqa: F401
@@ -61,20 +64,21 @@ def test_http_reuses_code_scan_but_rereads_revoked_grants(ordinary, monkeypatch,
         path += "?conversation_binding_id=" + binding["binding_id"]
     else:
         body = {"context_kind": "project", "project_ref": contexts.available()[0]["project_ref"]}
-    # Warm the runtime before counting real revision resolutions.
+    # Warm the real source hash before counting filesystem traversals.
     assert request(path, body)[0] in {200, 201}
-    runtime_fingerprint = effect_runtime._runtime_fingerprint
-    revisions = []
+    source_root = Path(effect_runtime.__file__).parent
+    walk = os.walk
+    scans = []
 
-    def counted_fingerprint():
-        revision = runtime_fingerprint()
-        revisions.append(revision)
-        return revision
+    def counted_walk(root, *args, **kwargs):
+        if Path(root) == source_root:
+            scans.append(root)
+        return walk(root, *args, **kwargs)
 
-    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counted_fingerprint)
+    monkeypatch.setattr(os, "walk", counted_walk)
     try:
         for _ in range(2):
-            revisions.clear()
+            scans.clear()
             status, payload = request(path, body)
             assert status == 200, payload
             if method == "GET":
@@ -82,8 +86,8 @@ def test_http_reuses_code_scan_but_rereads_revoked_grants(ordinary, monkeypatch,
             else:
                 assert payload["resumed"] is True
                 assert payload["session"]["project_ref"] == body["project_ref"]
-            # Each HTTP request resolves its own revision for use by all its typed calls.
-            assert len(revisions) == 1
+            # A new HTTP request scans again; its typed calls share that scan.
+            assert len(scans) == 1
         before = store.list_sessions()
         contexts.roots = []
         status, _ = request(path, body)
