@@ -1,7 +1,7 @@
 """Scoped source codec for the TypeScript-owned replan evidence view."""
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from ..goals.acceptance_readback import configured_checks
 
@@ -296,7 +296,7 @@ def todo_stride_meta_goal_index(
 
 def read_todo_stride_meta_goal(
     *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str | None = None,
-    goal_ref: Mapping[str, Any] | None = None, include_evidence: bool = False,
+    goal_ref: Mapping[str, Any] | None = None, include_evidence: bool | Literal["latest_verification"] = False,
 ) -> dict[str, Any] | None:
     index_path = todo_stride_meta_goal_index(runtime_root=runtime_root, goal_id=goal_id,
         todo_id=todo_id, agent_id=agent_id, goal_ref=goal_ref)

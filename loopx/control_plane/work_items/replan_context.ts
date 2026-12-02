@@ -287,7 +287,7 @@ function eligibleMetaGoalTodo(todo: JsonObject, goal: string, agent: string): bo
 
 type MetaGoalDecision = {
   row: JsonObject; decision: JsonObject; stride: JsonObject; goal: JsonObject;
-  questionRef?: string; evidenceUnavailable?: true; incompleteLineage?: true;
+  question?: {ref: string; row: JsonObject}; evidenceUnavailable?: true; incompleteLineage?: true;
 };
 type ReadSettledTodoWork = (row: JsonObject) => JsonObject | null;
 type SettledTodoWork = {read: ReadSettledTodoWork; readExecutedMeasurements?: ExploreMeasurements["executedCandidateMeasurements"]};
@@ -351,7 +351,7 @@ function hydrateMetaGoal(scoped: JsonObject[], index: number, current: MetaGoalD
   const {measurement_basis: _repeated, ...fields} = goal;
   const hydrated = {...fields, objective: definition.objective, resolution_criterion: definition.resolution_criterion,
     ...(basis ? {measurement_basis: basis} : {})};
-  const result: MetaGoalDecision = {...current, goal: hydrated, ...(basis ? {questionRef: String(origin.decision.evidence_ref)} : {}),
+  const result: MetaGoalDecision = {...current, goal: hydrated, ...(basis ? {question: {ref: String(origin.decision.evidence_ref), row: origin.row}} : {}),
     ...(complete ? {} : {incompleteLineage: true, evidenceUnavailable: true})};
   if (goal.evidence_refs !== undefined) return result;
   // Older compact records predate persisted citations. Reconstruct only their original interval.
@@ -367,20 +367,21 @@ function hydrateMetaGoal(scoped: JsonObject[], index: number, current: MetaGoalD
   return {...result, goal: {...hydrated, evidence_refs: []}, evidenceUnavailable: true};
 }
 
-function metaGoalWorkEvidence(
+function* metaGoalWorkEvidence(
   scoped: JsonObject[], todoId: unknown, after: JsonObject, settled: SettledTodoWork | undefined,
-): {ref: string; row: JsonObject; writeback: JsonObject}[] {
-  if (!settled) return [];
+): Generator<{ref: string; row: JsonObject; writeback: JsonObject}> {
+  if (!settled) return;
   const position = Number(objectOrNull(after._source_facts)?.history_position);
-  return scoped.flatMap(row => {
+  for (const row of scoped) {
     const order = Number(objectOrNull(row._source_facts)?.history_position);
-    if (order <= position || row.agent_id !== after.agent_id || observationTodo(row) !== todoId || isAccountingRow(row) ||
+    if (order <= position) break; // orderedDecisionRows is newest first.
+    if (row.agent_id !== after.agent_id || observationTodo(row) !== todoId || isAccountingRow(row) ||
         acceptedDecisionSource(row) || hasConflictingTodoSettlement(row) ||
-        !MATERIAL_DELIVERY_OUTCOMES.some(outcome => outcome === row.delivery_outcome)) return [];
+        !MATERIAL_DELIVERY_OUTCOMES.some(outcome => outcome === row.delivery_outcome)) continue;
     const ref = settledTodoEvidenceRef(row);
     const writeback = ref ? settled.read(row) : null;
-    return ref && writeback ? [{ref, row, writeback}] : [];
-  });
+    if (ref && writeback) yield {ref, row, writeback};
+  }
 }
 
 function sharedDecisionCitations(path: unknown, stride: JsonObject | null): string[] {
@@ -393,7 +394,7 @@ function metaGoalCitations(
   goal: JsonObject, stride: JsonObject, path: unknown, prior: MetaGoalDecision,
   scoped: JsonObject[], settled: SettledTodoWork | undefined,
 ): string[] {
-  const work = metaGoalWorkEvidence(scoped, goal.todo_id, prior.row, settled);
+  const work = [...metaGoalWorkEvidence(scoped, goal.todo_id, prior.row, settled)];
   const allowed = new Set(work.map(({ref}) => ref));
   let refs = goal.evidence_refs as string[] | undefined;
   if (!refs) {
@@ -417,7 +418,7 @@ function metaGoalCitations(
     throw new EffectRuntimeRequestError("Changing a meta-decision action or resolving the question requires subsequent settled work evidence on the same Todo");
   }
   const basis = prior.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
-  const questionRef = prior.questionRef;
+  const questionRef = prior.question?.ref;
   if (goal.resolution !== undefined && basis?.verification && questionRef) {
     const seen = new Set<string>();
     const passes = work.some(({ref, writeback}) => {
@@ -463,11 +464,11 @@ function metaGoalEvidencePreview(
 ): JsonObject[] {
   if (recorded.goal.resolution) return [];
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
-  const work = metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled);
+  const work = [...metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled)];
   const visible = work.slice(0, 6);
   const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
-  const verification = (writeback: JsonObject) => basis?.verification && recorded.questionRef
-    ? settledMetaGoalVerification(writeback, recorded.questionRef, basis, settled?.readExecutedMeasurements) : undefined;
+  const verification = (writeback: JsonObject) => basis?.verification && recorded.question
+    ? settledMetaGoalVerification(writeback, recorded.question.ref, basis, settled?.readExecutedMeasurements) : undefined;
   // Reserve the newest applicable check before the display cap can evict it.
   if (basis?.verification && visible.length === 6 && !visible.some(item => verification(item.writeback))) {
     const check = work.slice(6).find(item => verification(item.writeback));
@@ -492,7 +493,7 @@ function metaGoalEvidencePreview(
 
 function metaGoalView(recorded: MetaGoalDecision): JsonObject {
   return {decision_ref: recorded.decision.evidence_ref, generated_at: recorded.decision.generated_at,
-    agent_id: recorded.row.agent_id, meta_goal: recorded.goal, ...(recorded.questionRef ? {question_ref: recorded.questionRef} : {}),
+    agent_id: recorded.row.agent_id, meta_goal: recorded.goal, ...(recorded.question ? {question_ref: recorded.question.ref} : {}),
     action: recorded.stride.action, next_probe: recorded.stride.next_probe,
     ...(recorded.evidenceUnavailable ? {evidence_unavailable: true} : {})};
 }
@@ -507,10 +508,21 @@ function todoMetaGoal(
   if (!proposed) {
     if (!previous) return {current: null};
     const current = metaGoalView(previous);
+    const basis = previous.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
+    const showVerification = request.include_evidence === "latest_verification" || request.include_evidence === true;
+    if (showVerification && !previous.goal.resolution && previous.question && basis?.verification) {
+      if (!settled) current.evidence_unavailable = true;
+      for (const {ref, writeback} of metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled)) {
+        const result = settledMetaGoalVerification(writeback, previous.question.ref, basis, settled?.readExecutedMeasurements);
+        if (result) {
+          current.latest_verification = {evidence_ref: ref, verification_result: result};
+          break;
+        }
+      }
+    }
     if (request.include_evidence === true) {
       const refs = previous.goal.evidence_refs as string[];
-      const basis = previous.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
-      const questionRef = previous.questionRef;
+      const questionRef = previous.question?.ref;
       current.evidence = refs.map(ref => {
         const row = scoped.find(row => row.todo_id === todoId && row.agent_id === previous.row.agent_id &&
           !isAccountingRow(row) && !hasConflictingTodoSettlement(row) && settledTodoEvidenceRef(row) === ref);
@@ -932,8 +944,15 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
   const request = requireJsonObject(value, "replan context request");
   if (request.settlement_runtime_root == null || !Array.isArray(request.rows)) return projectReplanContext(request);
   const goalRef = objectOrNull(objectOrNull(request.goal_facts)?.goal_ref);
+  const workVerification = request.operation === "todo_meta_goal" && request.proposal == null && request.include_evidence === "latest_verification";
+  if (workVerification) {
+    // Past measured questions must not activate the settlement reader for a closed or textual successor.
+    const projection = projectReplanContext(request);
+    const question = objectOrNull(objectOrNull(projection.current)?.meta_goal);
+    if (question?.resolution || !objectOrNull(question?.measurement_basis)?.verification) return projection;
+  }
   const exactTodo = request.operation === "todo_meta_goal" &&
-    (request.include_evidence === true || request.proposal != null);
+    (workVerification || request.include_evidence === true || request.proposal != null);
   const todoIds = exactTodo ? new Set([request.todo_id])
     : request.operation === "project" && request.agent_id != null && request.todo_items != null
       ? new Set(objects(request.todo_items, "Todo source").map(todo => todo.todo_id)) : new Set();
@@ -946,7 +965,7 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
     return question !== null && todoIds.has(question.todo_id) &&
       (!needsVerification || objectOrNull(question.measurement_basis)?.verification != null);
   });
-  if (!todoIds.size || !hasScopedQuestion()) return projectReplanContext(request);
+  if (!todoIds.size || !workVerification && !hasScopedQuestion()) return projectReplanContext(request);
   const {runtimeRoot, goalId} = validateQuotaSettlementScope(request.settlement_runtime_root, request.goal_id);
   let owner: QuotaProjectionScope = {kind: "alias"};
   if (goalRef != null) {
@@ -966,7 +985,7 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
   const checked = new Map<JsonObject, JsonObject | null>();
   // Scope and receipt availability are established before opening Explore's evaluator.
   // Reviews preview numbers, and measured questions also need exact writeback/detail checks.
-  const measurements = request.operation === "project" || hasScopedQuestion(true)
+  const measurements = workVerification || request.operation === "project" || hasScopedQuestion(true)
     ? await import("../capabilities/explore_measurements.ts") : undefined;
   return projectReplanContext(request, row => {
     if (checked.has(row)) return checked.get(row) ?? null;

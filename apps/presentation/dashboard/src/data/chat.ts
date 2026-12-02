@@ -694,6 +694,7 @@ export async function readTodoRequest(goalId: string, todoId: string, signal: Ab
       next_probe: z.object({scope: z.string(), prediction: z.string(), adoption_criterion: z.string(),
         cost_bound: z.string(), minimum_evidence: z.string()}),
       evidence: z.array(metaGoalEvidence), subsequent_evidence: z.array(metaGoalEvidence).optional(),
+      latest_verification: metaGoalEvidence.optional(),
     })]).optional(),
     review_basis: todoUpdateSourceBasisSchema.optional(),
     source_access: z.object({namespace: z.string()}).optional(),

@@ -79,16 +79,33 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
             assert saved["autonomous_replan_ack"]["semantic_delta"]["accepted"]
             spend(saved)
 
-    def work(turn, attachment, expected_reversal=None):
+    def check_latest(packet, page, previous):
+        record = packet["interaction_contract"]["agent_channel"]["work_context"]["stride_meta_goal"]
+        assert criterion in page and record["question_ref"] in page
+        latest = record.get("latest_verification")
+        assert detail().get("latest_verification") == latest
+        if previous is None:
+            assert latest is None and "latest_verification" not in page
+            return
+        name, value = previous
+        result = latest["verification_result"]
+        assert result["result_ref"] == f"result:{name}" and result["value"] == value
+        assert result["executed_method_id"] == "method:batch"
+        assert result["result_ref"] in page and latest["evidence_ref"] in page
+        exact = cli("history", "--goal-id", g, "--agent-id", a, "--evidence-ref", latest["evidence_ref"])["evidence"]
+        assert exact["progress_observation"]["evidence_ids"] == [f"check:{name}"]
+
+    def work(turn, attachment, expected_reversal=None, previous_result=None):
         packet = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", turn)
-        if expected_reversal is not None:
+        if expected_reversal is not None or previous_result is not None:
             assert packet["effective_action"] == "normal_run"
+            _, page = opening(turn, packet)
+            check_latest(packet, page, previous_result)
+        if expected_reversal is not None:
             context = packet["interaction_contract"]["agent_channel"]["work_context"]
             graph = next(row["content"]["graph"] for row in context["sources"] if row.get("kind") == "explore_turn_context")
             [cue] = graph["work_yardsticks"]
             assert cue["todo_id"] == todo and cue["proxy_order_reversed"] is True
-            _, page = opening(turn, packet)
-            assert criterion in page and context["stride_meta_goal"]["question_ref"] in page
             assert ("proxy_order_reversed" in page) is expected_reversal
         path = tmp_path / "observation.json"
         path.write_text(json.dumps(dict(schema_version="explore_result_attachment_v0", status="confirmed",
@@ -114,7 +131,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                 prior_finding_id=previous, counterevidence_refs=[], next_action=dict(method_id="method:replay",
                     reason="Confirm on independent input.", cost_bound="One bounded replay."))))
 
-    def verified(turn, question_ref, samples, *, build=None, expected_reversal=None):
+    def verified(turn, question_ref, samples, *, build=None, expected_reversal=None, previous_result=None):
         # The executable identifies the candidate. Repeat runs can observe different samples.
         build = build or turn
         candidate = tmp_path / f"{build}.py"
@@ -132,7 +149,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
             result_ref=result, result_candidate_sha256=digest)
         work(turn, dict(execution_observation=execution, evidence_refs=[question_ref, result], measurements=[
             {**profile, "evaluation_ref": "evaluator:independent", "candidate_ref": f"sha256:{digest}", "evidence_ref": result, "value": peak}]),
-            expected_reversal)
+            expected_reversal, previous_result)
         return peak
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
@@ -167,7 +184,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert cue["acceptance_ref"] == question and cue["method_id"] == "method:replay"
     assert criterion in page and "proxy_order_reversed" in page
     save("confirm", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    verified("second-over-budget", question, [102, 125, 104], expected_reversal=True)
+    verified("second-over-budget", question, [102, 125, 104], expected_reversal=True, previous_result=("over-budget", 114))
     packet, view, _ = review("keep-open")
     [entry] = view["todo_meta_goals"]
     [second] = entry["evidence"]
@@ -181,9 +198,9 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert view["capabilities"]["explore"]["work_yardstick_reversal"]["acceptance_ref"] == basis["acceptance_ref"]
     save("formal-link", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
-    verified("earlier-pass", question, [89, 96], build="retested-build", expected_reversal=True)
-    verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90])
-    verified("failed-retest", question, [103, 114], build="retested-build")
+    verified("earlier-pass", question, [89, 96], build="retested-build", expected_reversal=True, previous_result=("second-over-budget", 125))
+    verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], previous_result=("earlier-pass", 96))
+    verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("qualifying-build", 95))
     packet, view, page = review("resolve")
     [entry] = view["todo_meta_goals"]
     by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"]}
@@ -217,3 +234,13 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert "verification_result" not in unrelated
     save("separate-questions", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"],
         evidence_refs=[unrelated["evidence_ref"]], resolution="Use the previous verification."), "original threshold")
+    save("separate-questions", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
+    verified("current-build", entry["question_ref"], [90, 93], expected_reversal=False)
+    verified("current-retest", entry["question_ref"], [104], build="current-build", expected_reversal=False, previous_result=("current-build", 93))
+    cli("configure-goal", "--goal-id", g, "--no-execution-yardstick-enabled", "--execute")
+    guard = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", "after-retest")
+    assert guard["effective_action"] == "normal_run"
+    _, page = opening("after-retest", guard)
+    check_latest(guard, page, ("current-retest", 104))
+    assert "proxy_order_reversed" not in page

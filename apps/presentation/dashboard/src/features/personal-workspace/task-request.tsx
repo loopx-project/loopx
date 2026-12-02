@@ -62,8 +62,8 @@ export function TaskRequest({todo, local, sourceNamespace, onSave, onRead}: {tod
   const question = stride && "meta_goal" in stride ? stride : undefined;
   const basis = question?.meta_goal.measurement_basis;
   const threshold = basis?.verification?.threshold;
-  const checks = question ? [...(question.subsequent_evidence ?? []), ...question.evidence]
-    .flatMap(row => row.verification_result ? [{ref: row.evidence_ref, check: row.verification_result}] : []) : [];
+  const checks = new Map((question ? [question.latest_verification, ...(question.subsequent_evidence ?? []), ...question.evidence] : [])
+    .flatMap(row => row?.verification_result ? [[row.evidence_ref, row.verification_result] as const] : []));
   const editable = local && onSave && todo.claimedBy && sourceId && detail?.review_basis
     && detail.archive_state === "active" && detail.status !== "done";
   const draftLength = compactPythonTextLength(draft?.text ?? "");
@@ -100,8 +100,8 @@ export function TaskRequest({todo, local, sourceNamespace, onSave, onRead}: {tod
       <MarkdownText text={stride.meta_goal.objective}/>
       <dl>
         <dt>{t("drawer.metaGoalCriterion")}</dt><dd><MarkdownText text={stride.meta_goal.resolution_criterion}/></dd>
-        {basis && threshold !== undefined && checks.length > 0 ? <><dt>{t("drawer.metaGoalVerification")}</dt>
-          <dd><ul>{checks.map(({ref, check}) => <li key={ref}>
+        {basis && threshold !== undefined && checks.size > 0 ? <><dt>{t("drawer.metaGoalVerification")}</dt>
+          <dd><ul>{Array.from(checks, ([ref, check]) => <li key={ref}>
             <strong>{check.value === null ? t("drawer.metaGoalNoMeasurement") : `${check.value} ${basis.authoritative.unit}`}</strong>
             {" · "}{basis.authoritative.higher_is_better ? "≥" : "≤"} {threshold} {basis.authoritative.unit}
             {check.exit_code != null && check.exit_code !== 0 ? <span> · {t("drawer.metaGoalExitCode", {code: check.exit_code})}</span> : null}

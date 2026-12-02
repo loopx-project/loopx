@@ -845,8 +845,13 @@ inclusive numeric `threshold`. Cite the question or shared acceptance ref and
 the result in the settled Explore attachment's `evidence_refs`. Its execution
 observation binds the result to the candidate digest. Its measurement names that
 candidate, result, evaluator and original comparison conditions. Reviews and Todo
-details return the measured value and the executed method. A resolution must
-cite a qualifying result within the review interval. When every candidate fails,
+details return the measured value and the executed method. Ordinary work receives
+the newest settled verification since the question opened in
+`work_context.stride_meta_goal.latest_verification`, including a failing retest.
+The Todo detail shows the same result even after a review that carries the question
+forward without citing it. Its evidence reference opens the exact work record.
+This read works with Yardstick off. A resolution must cite a qualifying result
+within the review interval. When every candidate fails,
 keep the question open. A question about *whether* any candidate qualifies may
 instead use a textual criterion that allows a negative conclusion.
 
@@ -859,7 +864,10 @@ instead use a textual criterion that allows a negative conclusion.
 如果收口条件要求至少一个候选达标，再用 `measurement_basis.verification` 声明验证评估器的
 `evaluation_ref` 和含边界的数值 `threshold`。后续已结算 Explore 写回的 `evidence_refs`
 同时引用原问题或共享验收来源以及结果。执行记录把结果绑定到候选摘要，测量记录使用同一候选、
-结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。收口须引用本次复盘区间内
+结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。普通工作轮通过
+`work_context.stride_meta_goal.latest_verification` 收到本次提问以来最近一次已结算核验，
+包括失败的复测。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
+可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。收口须引用本次复盘区间内
 的达标结果。所有候选都未达标时，问题保持未决。若问题允许以“没有候选达标”作结，可使用文字验收条件。
 
 Keep new questions brief. Put actions and probes in their existing Stride
