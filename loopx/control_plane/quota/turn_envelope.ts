@@ -11,6 +11,16 @@ import {
 } from "./progressive_context.ts";
 import type { LoopXTurnRouteValue } from "../turn_driver/turn_contract_generated.ts";
 import {turnSessionPlan} from "../turn_driver/session_binding.ts";
+import {
+  buildSettlementFoldEvalRequest,
+  decodeSemanticUnitFoldOption,
+  planNextTurnSemanticUnitFoldProjection,
+  resolveSemanticUnitTurnScope,
+  semanticUnitCoveredDigestsOp,
+  semanticUnitPartitionExploratoryOp,
+  semanticUnitPrefixDigestOp,
+  semanticUnitWireStripOp,
+} from "../turn_driver/semantic_unit_fold_settlement.ts";
 import { EffectiveAction, type QuotaEffectiveActionValue } from "./effective_action.generated.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
@@ -1968,6 +1978,14 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
   if (operation === "stage_then_swap_prompt_gate") return evaluateEpochPrefetchPromptGate(request);
   if (operation === "semantic_unit_anchor_record") return recordSemanticUnitAnchor(request);
   if (operation === "semantic_unit_fold_swap") return buildSemanticUnitFoldSwap(request);
+  if (operation === "semantic_unit_fold_decode_option") return decodeSemanticUnitFoldOption(request);
+  if (operation === "semantic_unit_fold_plan_projection") return planNextTurnSemanticUnitFoldProjection(request);
+  if (operation === "semantic_unit_fold_resolve_scope") return resolveSemanticUnitTurnScope(request);
+  if (operation === "semantic_unit_fold_build_settlement") return buildSettlementFoldEvalRequest(request);
+  if (operation === "semantic_unit_fold_prefix_digest") return semanticUnitPrefixDigestOp(request);
+  if (operation === "semantic_unit_fold_partition_exploratory") return semanticUnitPartitionExploratoryOp(request);
+  if (operation === "semantic_unit_fold_wire_strip") return semanticUnitWireStripOp(request);
+  if (operation === "semantic_unit_fold_covered_digests") return semanticUnitCoveredDigestsOp(request);
   if (operation === "quiet_turn_evaluate") return evaluateQuietTurn(request);
   if (operation === "quiet_turn_state_digest") return computeQuietTurnStateDigest(request);
   if (operation === "context_strategy_parse_proposal") return parseContextStrategyProposal(request);

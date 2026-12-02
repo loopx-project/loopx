@@ -1463,3 +1463,65 @@ def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_pro
     assert sub_seen2[0]["semantic_unit_fold"]["operator"] == "KeepRaw"
     assert sub_seen2[0]["semantic_unit_fold"]["fallback_reason"] == "source_digest_mismatch"
     assert sub_seen2[0]["exploratory_context"] == [late_a_item, {"todo_id": sub_todo2, "output": "B_KEEP"}, unbound_item]
+
+
+def test_canonical_option_decoder_ignores_legacy_nested_paths_and_enforces_host_erasure_safety(
+    tmp_path: Path,
+) -> None:
+    """Verify legacy 6-path fallbacks are ignored and native Codex resume fails closed without claiming savings."""
+    from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
+    from loopx.control_plane.turn_driver.todo_unit_settlement import extract_semantic_unit_fold_option
+
+    assert extract_semantic_unit_fold_option({
+        "epoch_prefetch": {"semantic_unit_fold": {"enabled": True}},
+        "decision_capture_payload": {
+            "semantic_unit_fold": {"enabled": True},
+            "epoch_prefetch": {"semantic_unit_fold": {"enabled": True}},
+        },
+    }) is None
+    assert extract_semantic_unit_fold_option({"semantic_unit_fold": {"enabled": True, "min_net_savings_tokens": 96}}) == {
+        "enabled": True,
+        "min_net_savings_tokens": 96,
+        "quiescent_boundary": True,
+        "replace_exploratory_context": True,
+        "tokenizer_encoding": "o200k_base",
+    }
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite")
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    plan_resume = _plan_turn(route, "turn-native-resume-1")
+    plan_resume["session"] = {
+        **dict(plan_resume.get("session") or {}),
+        "action": "resume",
+        "context_policy": {
+            **dict((plan_resume.get("session") or {}).get("context_policy") or {}),
+            "mode": "resume",
+        },
+    }
+    seen_resume: list[dict] = []
+    cb_resume = _completion_callbacks("todo_fixture0001", seen_resume, result_kind="validated_completion")
+    bloat = "verbose exploratory native resume payload " * 220
+    res = run_loopx_turn_once(
+        plan_resume,
+        project=project,
+        runtime_root=runtime,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-native-resume-1",
+            "parent_prefix": {"goal_policy": "preserve"},
+            "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat}],
+            "baseline_text": bloat,
+            "forced_session_mode": "resume_locked",
+        },
+        **cb_resume,
+    )
+    assert res["ok"] is True
+    fold_out = res.get("semantic_unit_fold") or {}
+    assert fold_out.get("operator") == "KeepRaw"
+    assert fold_out.get("fallback_reason") == "native_resume_retains_history"
+    assert fold_out.get("net_savings_tokens") is None
+    assert fold_out.get("amortized_net_savings_tokens") is None
