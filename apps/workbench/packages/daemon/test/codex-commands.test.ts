@@ -37,6 +37,22 @@ test('keeps the legacy start on an unsupported naming method and propagates pers
   await assert.rejects(failed.start({ cwd: here, newSessionTitle: 'Goal recovery' }), /Could not persist thread name/);
 });
 
+test('refuses a missing or substituted Codex resume id before issuing another native request', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'loochat-codex-resume-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const response of ['missing', 'replacement-session']) {
+    const log = join(cwd, response + '.jsonl');
+    const adapter = new CodexAppServerAdapter(command, { FAKE_CODEX_RPC_LOG: log, FAKE_CODEX_RESUME_ID: response });
+    await assert.rejects(async () => {
+      const session = await adapter.start({ cwd, resumeId: 'original-session' });
+      await session.close();
+    }, /Codex did not confirm the original native session/);
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(calls.filter(call => call.method.startsWith('thread/') || call.method.startsWith('turn/'))
+      .map(call => call.method), ['thread/resume']);
+  }
+});
+
 test('quota maps old and multi-bucket responses without double counting or inventing missing windows', () => {
   const primary = { usedPercent: 25, windowDurationMins: 300, resetsAt: 1791800000 };
   const legacy = { primary, secondary: { usedPercent: 80, windowDurationMins: 10080 } };

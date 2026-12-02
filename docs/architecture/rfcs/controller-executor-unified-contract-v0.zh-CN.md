@@ -857,6 +857,7 @@ app-server 0.172.0 和本地固定模型响应验证。两条 Goal 对话各有�
 冷启动时，Workbench 在记录原生 ID 前持久化新 Goal 对话的标题。
 在首次原生 Turn 派发之前退出 provider，原路径会留下找不到原生会话的 ID。修复后重启
 daemon 能重接原 ID，并返回一次首轮结果。缺少命名 RPC 的 provider 沿用原启动行为。
+恢复时原生 ID 缺失或不匹配，会在下一条原生请求前停止启动。随后可重试打开原 ID。
 [Codex 适配器](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
 
 ### C1 基线边界与复用盘点

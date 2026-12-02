@@ -1434,9 +1434,10 @@ export class CodexAppServerAdapter implements AgentAdapter {
           ...toolConfig,
           ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy, approvalsReviewer: mode.approvalsReviewer } : {}),
         });
+        if (res?.thread?.id !== opts.resumeId) throw new Error('Codex did not confirm the original native session on resume');
+        threadId = opts.resumeId;
         nativeModel = res?.model;
         nativeEffort = res?.reasoningEffort;
-        threadId = String(res?.thread?.id ?? opts.resumeId);
       } else {
         const res = await peer.request('thread/start', {
           cwd: opts.cwd,

@@ -615,13 +615,16 @@ rl.on('line', (line) => {
       if (typeof msg.params?.model === 'string') currentModel = msg.params.model;
       ensureRollout();
       return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
-    case 'thread/resume':
+    case 'thread/resume': {
       currentWebSearch = msg.params?.config?.web_search ?? null;
       threadId = msg.params?.threadId ?? threadId;
       if (typeof msg.params?.sandbox === 'string') currentSandbox = msg.params.sandbox.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
       if (typeof msg.params?.approvalPolicy === 'string') currentApproval = msg.params.approvalPolicy;
       if (typeof msg.params?.approvalsReviewer === 'string') currentApprovalsReviewer = msg.params.approvalsReviewer;
-      return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params?.threadId ?? threadId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
+      const responseId = process.env.FAKE_CODEX_RESUME_ID === 'missing' ? undefined
+        : process.env.FAKE_CODEX_RESUME_ID ?? threadId;
+      return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: responseId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
+    }
     case 'thread/name/set': {
       const failure = process.env.FAKE_CODEX_NAME_ERROR;
       return out({ jsonrpc: '2.0', id: msg.id, ...(failure

@@ -1073,6 +1073,8 @@ before recording its native ID. When the provider exited before the first native
 Turn, the original path retained an ID that had no native rollout. The repaired
 path restarted the daemon, reopened that ID and returned the first result once.
 Providers without the naming RPC keep their historical startup behavior.
+On resume, a missing or different native ID stops startup before the next
+native request. A later retry can reopen the recorded ID.
 [Codex adapter](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
 
 ### C1 baseline boundary and reuse inventory
