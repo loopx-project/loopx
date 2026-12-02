@@ -298,7 +298,8 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
           template: {schema_version: evaluation.WORK_YARDSTICK_DECISION_SCHEMA,
             target: {summary: "", scope: "", acceptance_ref: ""},
             authoritative: {metric: "", unit: "", higher_is_better: true, comparison_scope: "", input_revision: "", evaluation_ref: ""},
-            proxy: null, counterevidence_refs: [], next_action: {method_id: "", reason: "", cost_bound: ""}, prior_finding_id: null}},
+            proxy: null, candidate_labels: [], counterevidence_refs: [],
+            next_action: {method_id: "", reason: "", cost_bound: ""}, prior_finding_id: null}},
         ...(workMeasurements.length ? {work_measurements: workMeasurements.slice(0, 3),
           omitted_work_measurements: Math.max(0, workMeasurements.length - 3)} : {}),
         ...(workCues.length ? {work_yardsticks: workCues.slice(0, 3).map(cue => {
@@ -314,7 +315,9 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
             todo_id: (cue.binding as JsonObject).todo_id, target: (cue.target as JsonObject).summary,
             ...((cue.binding as JsonObject).todo_id === params.preferred_yardstick_todo_id ? {
               acceptance_ref: (cue.target as JsonObject).acceptance_ref, authoritative: cue.authoritative,
-              method_id: (cue.next_action as JsonObject).method_id} : {}),
+              method_id: (cue.next_action as JsonObject).method_id,
+              ...(Array.isArray(comparison?.labeled_comparison_points)
+                ? {labeled_comparison_points: comparison.labeled_comparison_points} : {})} : {}),
             cue: (cue.next_action as JsonObject).reason, counterevidence_refs: cue.counterevidence_refs,
             ...(comparison ? {comparison_cue: comparison.guidance,
               comparison_candidate_ref: goalPair?.preferred_candidate_ref,

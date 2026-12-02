@@ -78,6 +78,20 @@ test("ordinary decision is bounded, source-linked and distinct from replan v2", 
   assert.throws(() => normalizeWorkYardstickCapture({capture: finding.work_yardstick, goal_id: "foreign"}), /cross Goal/);
 });
 
+test("selectable labels bind distinct exact candidate references", () => {
+  const labels = [{candidate_ref: "sha256:" + "b".repeat(64), label: "build-b"},
+    {candidate_ref: "sha256:" + "a".repeat(64), label: "build-a"}];
+  const labeled = {...decision, candidate_labels: labels};
+  assert.deepEqual(normalizeWorkYardstickDecision(labeled).candidate_labels, [...labels].reverse());
+  assert.deepEqual(projectWorkYardstickPresentation({capture: {decision: labeled, binding}}).decision, decision);
+  for (const invalid of [[labels[0], {...labels[1], label: labels[0].label}],
+    [labels[0], {...labels[1], candidate_ref: labels[0].candidate_ref}],
+    [{...labels[0], candidate_ref: "candidate:alias"}],
+    [{...labels[0], label: "try this build"}]]) {
+    assert.throws(() => normalizeWorkYardstickDecision({...labeled, candidate_labels: invalid}), /candidate labels/);
+  }
+});
+
 test("changed decisions require their actual same-Todo predecessor, not the most recent other task", () => {
   assert.deepEqual(validateWorkYardstickContinuation({enabled: true, decision, binding, findings: []}), {decision});
   assert.throws(() => validateWorkYardstickContinuation({enabled: true, decision, binding, findings: [finding]}), /basis changed/);
