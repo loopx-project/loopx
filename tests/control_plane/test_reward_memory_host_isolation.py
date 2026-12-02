@@ -89,7 +89,8 @@ def test_recall_and_reflection_are_independently_opted_in(recall: bool, ingest: 
     assert ("private, non-authoritative" in prompt) is recall
     assert ("reward_memory_reflection_json" in prompt) is ingest
     assert ("Before the matching decision" in prompt) is recall
-    assert ("cite the intervention and evidence of the accepted change" in prompt) is ingest
+    assert ("Cite explicit future instructions within their stated scope" in prompt) is ingest
+    assert ("require evidence before generalizing a remedy" in prompt) is ingest
     assert ("Attention duration alone establishes no preference" in prompt) is ingest
     # This proves instruction delivery, not model compliance or deduplication.
     assert ("compare independent task evidence" in prompt) is (recall and ingest)

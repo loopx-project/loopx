@@ -37,8 +37,8 @@ def _reward_memory_prompt_instructions(*, has_guidance: bool, ingest_enabled: bo
             )
         instructions.append(
             "Keep reward_memory_reflection_json empty without independent reusable evidence. "
-            "For a human correction, cite the intervention and evidence of the accepted change. "
-            "Scope the next action. Attention duration alone establishes no preference. "
+            "Cite explicit future instructions within their stated scope. "
+            "For one-off corrections, require evidence before generalizing a remedy. Attention duration alone establishes no preference. "
             "Eligible JSON: schema_version=turn_reward_memory_reflection_v1,status=eligible,configured surface_id,"
             "outcome_kind=research|simulation|real|engineering,content_summary,reasoning_summary,"
             "confidence=low|medium|high,1-5 opaque evidence_refs. experience: "
