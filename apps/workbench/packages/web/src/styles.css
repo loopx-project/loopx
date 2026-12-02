@@ -15740,6 +15740,10 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .goal-detail-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 9px 0; border: 0; background: none; color: var(--text); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .goal-detail-toggle:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .goal-detail-body { min-width: 0; padding: 0 0 10px; overflow-wrap: anywhere; }
+.goal-host-turns { font-size: 12px; line-height: 1.5; }
+.goal-host-turns summary { cursor: pointer; }
+.goal-host-turns p, .goal-host-turns ul { margin: 4px 0; }
+.goal-host-turns ul { padding-inline-start: 18px; }
 .goal-details .goal-tasks-controls { min-width: 0; }
 .goal-details .goal-tasks-filters { flex-wrap: nowrap; overflow-x: auto; }
 .goal-details .goal-tasks-filters > button { flex-shrink: 0; white-space: nowrap; }

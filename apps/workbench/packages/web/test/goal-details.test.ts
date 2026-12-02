@@ -158,3 +158,35 @@ test('the board shortcut is hidden for eight unbound Core Goals and appears for 
     assert.equal(opened, 1);
   } finally { await act(async () => renderer?.unmount()); }
 });
+
+test('Goal overview preserves known open turns on partial observations and reserves zero for a complete negative', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const observation = (states: string[]) => ({
+    schema_version: 'loopx_host_thread_activity_v0', completeness: 'complete', observed_at: '2026-01-10T10:00:00Z',
+    threads: states.map((state, index) => ({ agent_id: 'agent-' + index, host_surface: 'codex-app', state })),
+  });
+  let states = ['turn_open', 'unknown'];
+  globalThis.fetch = async () => Response.json({ ...tasks, run_history: { goals: [{ id: 'g', host_thread_activity: observation(states) }] } });
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalDetails, { goalId: 'g', section: 'overview', threads: [], onBrowseFiles() {} })); await tick(); });
+    const summary = () => JSON.stringify(renderer!.root.findByType('summary').children.map(child => typeof child === 'string' ? child : child.children));
+    assert.ok(summary().includes(t('loopx.hostTurns.open', 1)));
+    assert.ok(summary().includes(t('loopx.hostTurns.partial')));
+    const refresh = async () => {
+      const button = renderer!.root.find(node => node.type === 'button' && node.children.includes(t('loopx.goal.refresh')));
+      await act(async () => { button.props.onClick(); await tick(); });
+    };
+    states = ['unknown'];
+    await refresh();
+    assert.ok(summary().includes(t('loopx.hostTurns.partial')));
+    assert.ok(!summary().includes(t('loopx.hostTurns.open', 0)));
+    states = ['idle', 'archived'];
+    await refresh();
+    assert.ok(summary().includes(t('loopx.hostTurns.open', 0)));
+    assert.ok(!summary().includes(t('loopx.hostTurns.partial')));
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});

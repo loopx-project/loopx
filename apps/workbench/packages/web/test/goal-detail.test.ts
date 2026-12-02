@@ -59,3 +59,29 @@ test('an answer scoped elsewhere, or missing the Goal, is an error — never a g
   assert.throws(() => parseGoalDetail({ goal_filter: goalId, attention_queue: { items: [] } }, goalId), /attention queue/);
   assert.throws(() => parseGoalDetail('nope', goalId));
 });
+
+const observedAt = '2026-05-01T10:00:00Z';
+const host = (state: string) => ({ agent_id: 'reviewer', host_surface: 'codex-app', state });
+const activity = (threads: unknown[], completeness = 'complete') => ({
+  schema_version: 'loopx_host_thread_activity_v0', observed_at: observedAt, completeness, threads,
+});
+const withHistory = (goals: unknown[]) => parseGoalDetail({ ...scoped({}), run_history: { goals } }, goalId).hostTurns;
+
+test('host observations belong to the selected Goal and expose only the display fields', () => {
+  const selected = activity([{ ...host('turn_open'), last_event_at: observedAt, thread_id: 'opaque' }, host('idle'), host('archived')]);
+  assert.deepEqual(withHistory([{ id: 'other', host_thread_activity: activity([]) }, { id: goalId, host_thread_activity: selected }]), {
+    observedAt, complete: true, threads: ['turn_open', 'idle', 'archived'].map((state, i) => ({
+      agent: 'reviewer', host: 'codex-app', state, lastEventAt: i === 0 ? observedAt : null,
+    })),
+  });
+  assert.equal(withHistory([{ id: 'other', host_thread_activity: selected }]), null);
+  assert.equal(withHistory([{ id: goalId, host_thread_activity: { ...selected, observed_at: 'invalid' } }]), null);
+});
+
+test('unknown, unrecognized, malformed and capped host rows leave coverage incomplete', () => {
+  for (const observation of [activity([host('unknown')]), activity([host('future-state')]), activity([{}]), activity([host('idle')], 'incomplete')]) {
+    assert.equal(withHistory([{ id: goalId, host_thread_activity: observation }])?.complete, false);
+  }
+  assert.equal(withHistory([{ id: goalId, host_thread_activity: activity([]) }]), null);
+  assert.equal(withHistory([{ id: goalId }]), null);
+});
