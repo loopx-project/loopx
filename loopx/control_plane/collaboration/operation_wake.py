@@ -14,7 +14,7 @@ from typing import Any
 
 from ...chat_action_store import ChatActionStore
 from ..turn_driver.codex_cli import load_codex_cli_session
-from ..turn_driver.host_binding import turn_host_arg_option
+from ..turn_driver.host_binding import managed_executor_binding_from_host_args, turn_host_arg_option
 from ..turn_driver.execution_profile import managed_execution_profile
 from ..operator_provider import operator_provider_environ
 from ..effect_runtime import effect_runtime_request_scope
@@ -73,7 +73,9 @@ def _original_operation_turn(
         "goal_id": parameters["goal_id"], "agent_id": parameters["agent_id"],
         "todo_id": executor["todo_id"],
     }, host=host) or {}
-    profile = managed_execution_profile(operator_provider_environ(bound_runtime_root=runtime_root),
+    environment = operator_provider_environ(bound_runtime_root=runtime_root)
+    executor_binding = managed_executor_binding_from_host_args(host_args, environ=environment)
+    profile = managed_execution_profile(environment,
         provider=selected.dsh_provider, model=selected.dsh_model,
         reasoning_effort=selected.dsh_reasoning_effort) if host == "dsh" else {
             "model": selected.codex_model, "reasoning_effort": selected.codex_reasoning_effort}
@@ -88,7 +90,7 @@ def _original_operation_turn(
                 requester_agent_id=configuration["requester_agent_id"], operator_binding=dict(binding),
                 turn_launch={"turn_instance_id": turn_id, "binding_id": binding["id"],
                              "configuration_digest": config_digest},
-                launch_context={"host": host,
+                launch_context={"host": host, "executor_available": executor_binding["available"],
                     "operation_tools": bool(selected.dsh_operation_module) if host == "dsh" else selected.codex_operation_tools,
                     "iteration_context": selected.iteration_context},
                 executor_route={"goal_id": parameters["goal_id"], "agent_id": parameters["agent_id"],
@@ -97,6 +99,10 @@ def _original_operation_turn(
                     "model": profile["model"], "reasoning_effort": profile["reasoning_effort"]})
     result = {"execution_allowed": False, "external_write_performed": False,
               "native_start_verified": False, "turn_instance_id": turn_id}
+    if plan["status"] == "authorized_pending":
+        return {**result, "state": "blocked", "reason_code": "execution_not_launchable",
+                "preflight": {"reason": executor_binding["unavailable_reason"],
+                              "remediation": executor_binding["unavailable_remediation"]}}
     if not plan["launch_new_turn"]:
         return {**result, "state": "existing_turn"}
     try:
