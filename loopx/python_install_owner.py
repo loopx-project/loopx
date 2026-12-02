@@ -144,9 +144,17 @@ def inspect_builtin_capability_distribution(
         core_version: str | None = distribution("loopx-core").version
     except PackageNotFoundError:
         core_version = None
+    metadata_unreadable = False
     try:
         implementation = distribution(distribution_name)
     except PackageNotFoundError:
+        implementation = None
+    except (OSError, UnicodeError):
+        # Python 3.15 can read metadata while selecting a distribution.
+        # Discovery confirms installation without requiring readable metadata.
+        implementation = next(iter(Distribution.discover(name=distribution_name)), None)
+        metadata_unreadable = True
+    if implementation is None:
         return {
             "distribution": distribution_name,
             "installed": False,
@@ -161,10 +169,12 @@ def inspect_builtin_capability_distribution(
             "unowned_resources": [],
         }
 
-    try:
-        version = implementation.version or None
-    except (OSError, UnicodeError):
-        version = None
+    version = None
+    if not metadata_unreadable:
+        try:
+            version = implementation.metadata.get("Version") or None
+        except (OSError, UnicodeError):
+            pass
     editable_flag = read_editable_direct_url(implementation)
     invalid_metadata = version is None or editable_flag is None
     editable = bool(editable_flag)

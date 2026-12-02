@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from importlib.metadata import PathDistribution
+from importlib.metadata import PackageNotFoundError, PathDistribution
 import json
 import os
 from pathlib import Path
@@ -525,13 +525,22 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     assert fix == "Reinstall matching `loopx-capability-issue-fix==0.1.0` or uninstall `loopx-capability-issue-fix`."
 
 
-@pytest.mark.parametrize("version_header", [b"Version: \xff\n", b""], ids=["non-utf8", "missing-version"])
+@pytest.mark.parametrize(
+    ("version_header", "lookup_fails"),
+    [
+        pytest.param(b"Version: \xff\n", False, id="non-utf8"),
+        pytest.param(b"Version: \xff\n", True, id="non-utf8-fails-during-lookup"),
+        pytest.param(b"", False, id="missing-version"),
+    ],
+)
 def test_installed_companion_with_invalid_version_is_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version_header: bytes,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version_header: bytes, lookup_fails: bool,
 ) -> None:
     from types import SimpleNamespace
 
     from loopx import python_install_owner
+    from loopx.capabilities import catalog
+    from loopx.capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
 
     core_info = tmp_path / "loopx_core-2.4.1.dist-info"
     core_info.mkdir()
@@ -545,7 +554,21 @@ def test_installed_companion_with_invalid_version_is_disabled(
     member.touch()
     (companion_info / "RECORD").write_text(f"{member.relative_to(tmp_path).as_posix()},,\n", encoding="utf-8")
     installed = {"loopx-core": PathDistribution(core_info), companion: PathDistribution(companion_info)}
-    monkeypatch.setattr(python_install_owner, "distribution", installed.__getitem__)
+
+    def lookup(name: str) -> PathDistribution:
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        if lookup_fails and name == companion:
+            installed[name].read_text("METADATA")
+        return installed[name]
+
+    def discover(*, name: str) -> list[PathDistribution]:
+        assert name == companion
+        return [installed[name]]
+
+    monkeypatch.setattr(python_install_owner, "distribution", lookup)
+    monkeypatch.setattr(python_install_owner.Distribution, "discover", discover)
+    monkeypatch.setattr(catalog, "find_spec", lambda _: None)
     monkeypatch.setattr(python_install_owner, "find_spec", lambda _: SimpleNamespace(origin=str(member)))
     monkeypatch.setattr(python_install_owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
 
@@ -556,6 +579,15 @@ def test_installed_companion_with_invalid_version_is_disabled(
     assert state["ready"] is False
     assert state["version"] is None
     assert state["reasons"] == ["invalid_companion_metadata"]
+    packet = catalog.build_capability_catalog_packet()
+    capability = next(row for row in packet["capabilities"] if row["id"] == "issue-fix")
+    provider = next(row for row in packet["providers"] if row["id"] == companion)
+    assert provider["unavailable_reason"] == "invalid_companion_metadata"
+    assert capability["provider_id"] == companion
+    assert capability["provider_state"] == {
+        "declared": True, "installed": True, "enabled": True, "ready": False,
+    }
+    assert not issue_fix_workflow_installed(builtin_cli_present=False)
 
 
 @pytest.mark.parametrize(
@@ -592,6 +624,7 @@ def test_inspect_builtin_capability_distribution_handles_corrupt_direct_url_meta
 
     fake_dist = SimpleNamespace(
         version="2.4.1",
+        metadata={"Version": "2.4.1"},
         read_text=_read_text,
         files=[],
         locate_file=lambda path: package_parent / str(path),
