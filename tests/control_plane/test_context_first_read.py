@@ -19,6 +19,336 @@ from loopx.control_plane.turn_driver.decision_capture import capture_page_range
 from tests.control_plane.codex_checkpoint_fixture import selected_context_values
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_cold_ready_reader_keeps_full_authoring_when_navigation_costs_more(tmp_path, monkeypatch, provider):
+    from test_codex_context_lifecycle import setup
+    from test_quota_settlement_cli import (
+        AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
+        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+    )
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_read_only_todo(project)
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["explore_graph"] = {"enabled": True}
+    registry.write_text(json.dumps(configuration))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    journal, captures = tmp_path / "journal", tmp_path / "captures"
+    journal.mkdir(mode=0o700)
+    captures.mkdir(mode=0o700)
+    setup(journal, monkeypatch)
+
+    def cli(*args):
+        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        assert code == 0 and result["ok"], result
+        return result
+
+    def writeback(document):
+        plan = document["interaction_contract"]["cli_channel"]["settlement_plan"]
+        return next(step for step in plan["ordered_steps"] if step["kind"] == "durable_writeback")
+
+    lane = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    turn = "cold-authoring"
+    cli("todo", "claim", *lane, "--todo-id", TODO_ID, "--claimed-by", AGENT_ID)
+    saved = captures / "original"
+    original = cli("quota", "should-run", "--codex-app", "--context-delivery", "off", *lane,
+        "--todo-id", TODO_ID, "--turn-instance-id", turn, "--decision-output-dir", str(saved))
+    path = saved / "decision.json"
+    raw = path.read_bytes()
+    step = writeback(original)
+    assert step["optional_attachments"][0]["guidance"]
+    view = cli("quota", "context-project", "--codex-app", "--context-delivery", "on", *lane,
+        "--turn-instance-id", turn, "--codex-context-dir", str(journal), "--decision-output-root", str(captures),
+        "--capture-file", str(path), "--capture-sha256", hashlib.sha256(raw).hexdigest())
+    _, current = read_context_read_reference(view["recovery"]["reference_file"])
+    required = json.loads(Path(current["path"]).read_bytes())
+    assert writeback(required) == step
+    assert "first_read_command" in view and path.read_bytes() == raw
+    assert _heartbeat_receipt_count(runtime, turn) == 1
+    assert _spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("journal_mode", ["absent", "initialized", "uninitialized"])
+def test_explicit_vision_detail_is_complete_in_the_initial_read(tmp_path, monkeypatch, provider, journal_mode):
+    from test_codex_context_lifecycle import setup
+    from test_quota_settlement_cli import (
+        AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
+        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+    )
+    from loopx.control_plane.turn_driver.decision_capture import read_context_read_reference
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_read_only_todo(project)
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["explore_graph"] = {"enabled": True}
+    registry.write_text(json.dumps(configuration))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    captures, journal = tmp_path / "captures", tmp_path / "journal"
+    if journal_mode != "absent":
+        journal.mkdir(mode=0o700)
+    if journal_mode == "initialized":
+        setup(journal, monkeypatch)
+
+    def cli(*args):
+        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        assert code == 0 and result["ok"], result
+        return result
+
+    lane = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    turn = "explicit-vision-authoring"
+    cli("todo", "claim", *lane, "--todo-id", TODO_ID, "--claimed-by", AGENT_ID)
+    view = cli("quota", "should-run", "--codex-app", "--context-delivery", "on", "--include-detail", "vision",
+        *lane, "--todo-id", TODO_ID, "--turn-instance-id", turn,
+        "--decision-output-dir", str(captures),
+        *(("--codex-context-dir", str(journal)) if journal_mode != "absent" else ()))
+    original = json.loads((captures / "decision.json").read_bytes())
+    interaction = original["interaction_contract"]
+    steps = interaction["cli_channel"]["settlement_plan"]["ordered_steps"]
+    step_index, = (i for i, step in enumerate(steps) if step["kind"] == "durable_writeback")
+    step_path = f"/interaction_contract/cli_channel/settlement_plan/ordered_steps/{step_index}"
+    writeback = steps[step_index]
+    sources = interaction["agent_channel"]["work_context"]["sources"]
+    explore_index, = (i for i, row in enumerate(sources) if row.get("kind") == "explore_turn_context")
+    graph_path = f"/interaction_contract/agent_channel/work_context/sources/{explore_index}/content/graph"
+    guidance_ref = sources[explore_index]["content"]["graph"]["result_writeback_guidance_ref"]
+    assert guidance_ref.endswith(f"ordered_steps[{step_index}].optional_attachments[0].guidance")
+
+    recovery = view["recovery"]
+    _, reference = read_context_read_reference(recovery["reference_file"])
+    values = {}
+    pages = 0
+    for route in ("first_read_command", "remaining_read_command"):
+        command = view.get(route)
+        parts = []
+        while command:
+            words = shlex.split(command)
+            for option in ("--page-bytes", "--max-page-output-bytes"):
+                words[words.index(option) + 1] = "6000"
+            _, selected = read_context_read_reference(words[words.index("--reference-file") + 1])
+            assert selected["sha256"] == reference["sha256"]
+            page = cli(*words[words.index("quota"):])
+            assert len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode()) <= 6000
+            parts.append(page["content"])
+            pages += 1
+            command = page.get("next_command")
+        if parts:
+            values.update(selected_context_values("".join(parts)))
+    assert pages > 1
+    assert values[step_path + "/vision_authoring"] == writeback["vision_authoring"]
+    assert values[step_path + "/optional_attachments"] == writeback["optional_attachments"]
+    assert values[graph_path + "/result_writeback_guidance_ref"] == guidance_ref
+    assert values[step_path + "/optional_attachments/0/guidance"] == writeback["optional_attachments"][0]["guidance"]
+    assert values["/heartbeat_receipt"] == original["heartbeat_receipt"]
+    assert _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("journal_mode", ["native", "stateless"])
+@pytest.mark.parametrize("request_route", ["deferred_guard", "recovery_option"])
+def test_saved_initial_read_retains_explicit_vision_detail(
+    tmp_path, monkeypatch, provider, journal_mode, request_route,
+):
+    from test_codex_context_lifecycle import setup
+    from test_quota_settlement_cli import (
+        AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
+        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+    )
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_read_only_todo(project)
+    configuration = json.loads(registry.read_text())
+    configuration["goals"][0]["explore_graph"] = {"enabled": True}
+    registry.write_text(json.dumps(configuration))
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="hard_lease")
+    captures, journal = tmp_path / "captures", tmp_path / "journal"
+    if journal_mode == "native":
+        journal.mkdir(mode=0o700)
+        setup(journal, monkeypatch)
+
+    def cli(*args):
+        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        assert code == 0 and result["ok"], result
+        return result
+
+    lane = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    turn = f"saved-explicit-{request_route}"
+    cli("todo", "claim", *lane, "--todo-id", TODO_ID, "--claimed-by", AGENT_ID)
+    if request_route == "deferred_guard":
+        cli("quota", "should-run", "--codex-app", "--context-delivery", "on", "--include-detail", "vision",
+            "--defer-context-presentation", "--prepared-capture-reference",
+            *lane, "--todo-id", TODO_ID, "--turn-instance-id", turn, "--decision-output-dir", str(captures))
+    else:
+        cli("quota", "should-run", "--codex-app", "--context-delivery", "off",
+            *lane, "--todo-id", TODO_ID, "--turn-instance-id", turn, "--decision-output-dir", str(captures))
+    capture_path = captures / "decision.json"
+    raw = capture_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    original = json.loads(raw)
+    assert original["contract_binding"].get("include_vision_detail") is (
+        True if request_route == "deferred_guard" else None
+    )
+
+    project_args = (
+        "quota", "context-project", "--initial-read",
+        *(("--include-detail", "vision") if request_route == "recovery_option" else ()),
+        *lane, "--turn-instance-id", turn, "--capture-file", str(capture_path),
+        "--capture-sha256", digest, "--max-page-output-bytes", "6000",
+        *(("--codex-app", "--context-delivery", "on", "--codex-context-dir", str(journal))
+          if journal_mode == "native" else ("--context-delivery", "auto")),
+    )
+    view = cli(*project_args)
+    assert view["schema_version"] == "context_capture_selection_page_v1"
+
+    interaction = original["interaction_contract"]
+    steps = interaction["cli_channel"]["settlement_plan"]["ordered_steps"]
+    step_index, = (i for i, step in enumerate(steps) if step["kind"] == "durable_writeback")
+    step_path = f"/interaction_contract/cli_channel/settlement_plan/ordered_steps/{step_index}"
+    writeback = steps[step_index]
+    sources = interaction["agent_channel"]["work_context"]["sources"]
+    explore_index, = (i for i, row in enumerate(sources) if row.get("kind") == "explore_turn_context")
+    graph_path = f"/interaction_contract/agent_channel/work_context/sources/{explore_index}/content/graph"
+    guidance_ref = sources[explore_index]["content"]["graph"]["result_writeback_guidance_ref"]
+
+    values: dict[str, object] = {}
+    pages = 0
+
+    def collect(page):
+        nonlocal pages
+        parts = []
+        while True:
+            assert len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode()) <= 6000
+            parts.append(page["content"])
+            pages += 1
+            command = page.get("next_command")
+            if not command:
+                assert page["eof"]
+                break
+            words = shlex.split(command)
+            page = cli(*words[words.index("quota"):])
+        values.update(selected_context_values("".join(parts)))
+
+    collect(view)
+    remaining = view.get("navigation", {}).get("remaining_read_command")
+    if remaining:
+        words = shlex.split(remaining)
+        collect(cli(*words[words.index("quota"):]))
+
+    assert pages > 1
+    assert values[step_path + "/vision_authoring"] == writeback["vision_authoring"]
+    assert values[step_path + "/optional_attachments"] == writeback["optional_attachments"]
+    assert values[graph_path + "/result_writeback_guidance_ref"] == guidance_ref
+    assert values[step_path + "/optional_attachments/0/guidance"] == writeback["optional_attachments"][0]["guidance"]
+    assert values["/heartbeat_receipt"] == original["heartbeat_receipt"]
+    assert capture_path.read_bytes() == raw
+
+    bad_code, bad_digest = _run_cli(
+        registry, runtime,
+        "quota", "context-project", "--initial-read", *lane, "--turn-instance-id", turn,
+        "--capture-file", str(capture_path), "--capture-sha256", "0" * 64, "--context-delivery", "auto",
+        cwd=project,
+    )
+    assert bad_code == 1 and not bad_digest["ok"]
+    assert _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
+
+
+@pytest.mark.parametrize("journal_mode", ["native", "stateless"])
+@pytest.mark.parametrize("all_sidecars_unavailable", [False, True])
+def test_saved_explicit_vision_falls_back_to_bounded_full_capture_without_sidecar(
+    tmp_path, monkeypatch, journal_mode, all_sidecars_unavailable,
+):
+    from loopx.cli import build_parser
+    from loopx.cli_commands import quota_capture, quota_context_reader
+    from loopx.control_plane.turn_driver import decision_capture
+    from test_codex_context_lifecycle import setup
+    from test_quota_settlement_cli import (
+        AGENT_ID, GOAL_ID, TODO_ID, _configure_read_only_todo, _heartbeat_receipt_count,
+        _initialize_fixture_authority, _run_cli, _spend_run_count, _write_fixture,
+    )
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_read_only_todo(project)
+    _initialize_fixture_authority(project, runtime, provider="sqlite", handoff_mode="hard_lease")
+    captures, journal = tmp_path / "captures", tmp_path / "journal"
+    if journal_mode == "native":
+        journal.mkdir(mode=0o700)
+        setup(journal, monkeypatch)
+
+    def cli(*args):
+        code, result = _run_cli(registry, runtime, *args, cwd=project)
+        assert code == 0 and result["ok"], result
+        return result
+
+    lane = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
+    turn = "sidecar-fallback"
+    cli("todo", "claim", *lane, "--todo-id", TODO_ID, "--claimed-by", AGENT_ID)
+    cli("quota", "should-run", "--codex-app", "--context-delivery", "on", "--include-detail", "vision",
+        "--defer-context-presentation", "--prepared-capture-reference",
+        *lane, "--todo-id", TODO_ID, "--turn-instance-id", turn, "--decision-output-dir", str(captures))
+    capture_path = captures / "decision.json"
+    raw = capture_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    original = json.loads(raw)
+
+    def unavailable_sidecar(*_args, **_kwargs):
+        raise OSError("read-only capture sidecar")
+
+    monkeypatch.setattr(decision_capture, "write_initial_context_read_reference", unavailable_sidecar)
+    monkeypatch.setattr(quota_capture, "write_initial_context_read_reference", unavailable_sidecar)
+    monkeypatch.setattr(quota_context_reader, "write_initial_context_read_reference", unavailable_sidecar)
+    if all_sidecars_unavailable:
+        monkeypatch.setattr(quota_context_reader, "write_context_read_reference", unavailable_sidecar)
+
+    budget = 8000 if all_sidecars_unavailable else 6000
+    emitted: list[dict[str, object]] = []
+    parsed = build_parser().parse_args([
+        "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
+        "quota", "context-project", "--initial-read", *lane, "--turn-instance-id", turn,
+        "--capture-file", str(capture_path), "--capture-sha256", digest,
+        *(("--codex-app", "--context-delivery", "on", "--codex-context-dir", str(journal))
+          if journal_mode == "native" else ("--context-delivery", "auto")),
+        "--max-page-output-bytes", str(budget),
+    ])
+    rc = handle_native_context_command(
+        parsed,
+        print_payload=lambda value, *_rest: emitted.append(value),
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+    )
+    assert rc == 0 and len(emitted) == 1, emitted
+    page = emitted[0]
+    assert page["schema_version"] == "context_capture_page_v1"
+    parts = []
+    while True:
+        assert len((json.dumps(page, ensure_ascii=False, separators=(",", ":")) + "\n").encode()) <= budget
+        parts.append(page["content"])
+        command = page.get("next_command")
+        if not command:
+            assert page["eof"]
+            break
+        words = shlex.split(command)
+        page = cli(*words[words.index("quota"):])
+    recovered = json.loads("".join(parts))
+    steps = recovered["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"]
+    orig_steps = original["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"]
+    step = next(item for item in steps if item["kind"] == "durable_writeback")
+    orig_step = next(item for item in orig_steps if item["kind"] == "durable_writeback")
+    assert step["vision_authoring"] == orig_step["vision_authoring"]
+    assert _heartbeat_receipt_count(runtime, turn) == 1 and _spend_run_count(runtime) == 0
+
+
 def test_small_native_navigation_keeps_both_reader_routes():
     from loopx.cli_commands.quota_context_reader import _native_context_reference, _native_output_bytes
 
@@ -560,8 +890,9 @@ def test_prepared_initial_read_keeps_exact_body_without_retransmitting_unused_pr
     assert Path(view["recovery"]["path"]).read_bytes() == raw
 
 
+@pytest.mark.parametrize("include_vision_detail", [False, True])
 def test_initial_navigation_keeps_the_original_recipe_when_cursor_metadata_is_unwritable(
-    tmp_path, monkeypatch, decision,
+    tmp_path, monkeypatch, decision, include_vision_detail,
 ):
     import errno
     from loopx.cli_commands import quota_capture
@@ -570,9 +901,25 @@ def test_initial_navigation_keeps_the_original_recipe_when_cursor_metadata_is_un
         raise OSError(errno.ENOSPC, "synthetic cursor metadata unavailable")
 
     monkeypatch.setattr(quota_capture, "write_context_read_reference", unavailable)
-    view = native_context_capture_view(decision, tmp_path)
+    view = native_context_capture_view(decision, tmp_path, include_vision_detail=include_vision_detail)
     assert "first_read_reference" not in view
-    assert "--initial-read" in view["first_read_command"]
+    assert ("--initial-read" in view["first_read_command"]) is not include_vision_detail
+    if include_vision_detail:
+        view = model_context_reference(view)
+        assert "--initial-read" not in view["first_read_command"]
+        words = shlex.split(view["first_read_command"])
+        args = Namespace(reference_file=words[words.index("--reference-file") + 1],
+            offset=0, page_bytes=64000, max_page_output_bytes=64000, format="json")
+        parts = []
+        while True:
+            page = read_context_capture(args)
+            assert page["ok"]
+            parts.append(page["content"])
+            if page["eof"]:
+                break
+            args.offset = page["next_offset"]
+        assert json.loads("".join(parts)) == decision
+        return
     page, values = read_selection(view["first_read_command"])
     assert page["ok"] and page["eof"]
     assert values["/goal_boundary"] == decision["goal_boundary"]
