@@ -352,8 +352,12 @@ def collect_companion_distribution_diagnostics(
                     *item["unowned_modules"],
                     *item["unowned_resources"],
                 ]
+                installed_version = item["version"]
+                distribution_label = item["distribution"]
+                if installed_version is not None:
+                    distribution_label = f"{distribution_label}=={installed_version}"
                 summary = (
-                    f"{item['distribution']}=={item['version']} "
+                    f"{distribution_label} "
                     f"(core=={item['core_version']}): {','.join(item['reasons'])}"
                 )
                 if missing:

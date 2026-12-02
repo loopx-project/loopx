@@ -161,8 +161,12 @@ def inspect_builtin_capability_distribution(
             "unowned_resources": [],
         }
 
+    try:
+        version = implementation.version or None
+    except (OSError, UnicodeError):
+        version = None
     editable_flag = read_editable_direct_url(implementation)
-    invalid_metadata = editable_flag is None
+    invalid_metadata = version is None or editable_flag is None
     editable = bool(editable_flag)
     entries = distribution_recorded_files(implementation)
     package_parent = Path(__file__).resolve().parent.parent
@@ -204,7 +208,7 @@ def inspect_builtin_capability_distribution(
     reasons: list[str] = []
     if core_version is None:
         reasons.append("core_distribution_missing")
-    elif implementation.version != core_version:
+    elif version is not None and version != core_version:
         reasons.append("version_mismatch")
     if invalid_metadata:
         reasons.append("invalid_companion_metadata")
@@ -218,7 +222,7 @@ def inspect_builtin_capability_distribution(
         "distribution": distribution_name,
         "installed": True,
         "ready": not reasons,
-        "version": implementation.version,
+        "version": version,
         "core_version": core_version,
         "reason": reasons[0] if reasons else None,
         "reasons": reasons,

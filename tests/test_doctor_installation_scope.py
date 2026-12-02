@@ -525,6 +525,39 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
     assert fix == "Reinstall matching `loopx-capability-issue-fix==0.1.0` or uninstall `loopx-capability-issue-fix`."
 
 
+@pytest.mark.parametrize("version_header", [b"Version: \xff\n", b""], ids=["non-utf8", "missing-version"])
+def test_installed_companion_with_invalid_version_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version_header: bytes,
+) -> None:
+    from types import SimpleNamespace
+
+    from loopx import python_install_owner
+
+    core_info = tmp_path / "loopx_core-2.4.1.dist-info"
+    core_info.mkdir()
+    (core_info / "METADATA").write_text("Name: loopx-core\nVersion: 2.4.1\n", encoding="utf-8")
+    companion = "loopx-capability-issue-fix"
+    companion_info = tmp_path / "loopx_capability_issue_fix-2.4.1.dist-info"
+    companion_info.mkdir()
+    (companion_info / "METADATA").write_bytes(b"Name: loopx-capability-issue-fix\n" + version_header)
+    member = tmp_path / "loopx/capabilities/issue_fix/workflow_plan.py"
+    member.parent.mkdir(parents=True)
+    member.touch()
+    (companion_info / "RECORD").write_text(f"{member.relative_to(tmp_path).as_posix()},,\n", encoding="utf-8")
+    installed = {"loopx-core": PathDistribution(core_info), companion: PathDistribution(companion_info)}
+    monkeypatch.setattr(python_install_owner, "distribution", installed.__getitem__)
+    monkeypatch.setattr(python_install_owner, "find_spec", lambda _: SimpleNamespace(origin=str(member)))
+    monkeypatch.setattr(python_install_owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
+
+    state = python_install_owner.inspect_builtin_capability_distribution(
+        companion, ("loopx.capabilities.issue_fix.workflow_plan",), builtin_cli_present=False,
+    )
+    assert state["installed"] is True
+    assert state["ready"] is False
+    assert state["version"] is None
+    assert state["reasons"] == ["invalid_companion_metadata"]
+
+
 @pytest.mark.parametrize(
     "raw_direct_url",
     [
