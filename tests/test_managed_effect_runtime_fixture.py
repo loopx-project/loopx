@@ -189,6 +189,30 @@ def test_pytest_stops_before_fixtures_on_low_disk(tmp_path, nested_pytest_enviro
     assert not list(base.glob("**/effect-runtime*"))
 
 
+def test_pytest_preserves_the_callers_tokenizer_cache(tmp_path, nested_pytest_environment):
+    caller_temp = tmp_path / "caller-temp"
+    caller_temp.mkdir()
+    env = {**nested_pytest_environment, "TMPDIR": str(caller_temp)}
+    env.pop("TIKTOKEN_CACHE_DIR", None)
+    env.pop("DATA_GYM_CACHE_DIR", None)
+    probe = tmp_path / "test_tokenizer_cache.py"
+    probe.write_text(textwrap.dedent(f"""
+        import os
+        from pathlib import Path
+        import tempfile
+
+        def test_cache_and_runtime_roots():
+            caller_temp = Path({str(caller_temp)!r})
+            assert Path(os.environ["TIKTOKEN_CACHE_DIR"]) == caller_temp / "data-gym-cache"
+            assert Path(tempfile.gettempdir()) != caller_temp
+    """), encoding="utf-8")
+    result = subprocess.run([
+        sys.executable, "-m", "pytest", "-q", "-p", "conftest",
+        "--basetemp", str(tmp_path / "runtime-temp"), str(probe),
+    ], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def _has_exited(pid):
     if not effect_runtime._pid_is_alive(pid):
         return True
