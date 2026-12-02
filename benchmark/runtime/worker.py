@@ -20,6 +20,7 @@ from collections.abc import Mapping
 
 from benchmark.runtime.codex import (
     Execution,
+    LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     claim_ttl_seconds_from_env,
     normalize_semantic_unit_fold_json,
@@ -345,12 +346,14 @@ def pending_turn(
 
     validator = execution.validation_receipt()
     fold_json, fold_sha256 = _resolved_semantic_unit_fold(execution, env)
+    expected_mode = execution.context_strategy_mode if execution.context_strategy_mode != "off" else None
     if not path.exists():
         pending = {
             "turn_instance_id": turn_id,
             **validator,
             "semantic_unit_fold_sha256": fold_sha256,
             **({"semantic_unit_fold_json": fold_json} if fold_json is not None else {}),
+            **({"context_strategy_mode": expected_mode} if expected_mode is not None else {}),
         }
         atomic_write_private_json(path, pending)
         return pending
@@ -360,6 +363,8 @@ def pending_turn(
     # Historical pending records without semantic_unit_fold_sha256 default to omitted (None).
     if pending.get("semantic_unit_fold_sha256") != fold_sha256:
         raise ValueError("Pending Turn requires its original semantic_unit_fold configuration")
+    if pending.get("context_strategy_mode") != expected_mode:
+        raise ValueError("Pending Turn requires its original context_strategy_mode")
     return pending
 
 
@@ -410,6 +415,8 @@ def turn_command(
         json.dumps(execution.validation_command),
         *(["--validation-command-scope", "selected_todo"] if execution.validation_command else []),
         *(["--semantic-unit-fold-json", fold_json] if fold_json is not None else []),
+        "--context-strategy-mode",
+        execution.context_strategy_mode,
         "--available-capability",
         "shell",
         "--available-capability",
@@ -640,6 +647,11 @@ def run_once(env: dict[str, str]) -> dict:
         official_stop_hook=stop_hook == "1",
         official_stop_hook_mode=stop_hook_mode,
         semantic_unit_fold_json=(env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None),
+        context_strategy_mode=(
+            "off"
+            if env.get(LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV) is None
+            else env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV].strip()
+        ),
     )
     request_admission = False
     if env.get("LOOPX_PROVIDER_REQUEST_ADMISSION", "off") != "off":
@@ -664,6 +676,7 @@ def run_once(env: dict[str, str]) -> dict:
         home,
         base=env,
         semantic_unit_fold_json=execution.semantic_unit_fold_json,
+        context_strategy_mode=execution.context_strategy_mode,
     )
     if env.get("LOOPX_RUNTIME_ROOT"):
         env["LOOPX_RUNTIME_ROOT"] = _normalize_runtime_root(
@@ -696,6 +709,8 @@ def run_once(env: dict[str, str]) -> dict:
            if observation_producer is not None else {}),
         **({"context_delivery": "on"} if execution.context_delivery != "off" else {}),
         **({"official_stop_hook": True} if execution.official_stop_hook else {}),
+        **({"context_strategy_mode": execution.context_strategy_mode}
+           if execution.context_strategy_mode != "off" else {}),
         **({"official_stop_hook_mode": execution.official_stop_hook_mode}
            if execution.official_stop_hook_mode is not None else {}),
         **({"native_child_limit": execution.native_child_limit}
