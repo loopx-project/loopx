@@ -579,6 +579,7 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
                                 captured_decision: dict[str, str] | None = None,
                                 replan_reader_argv: list[str] | None = None,
                                 max_page_output_bytes: int | None = None,
+                                include_vision_detail: bool = False,
                                 include_goal_acceptance_detail: bool = False,
                                 include_agent_todos_detail: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Publish the complete current source before optional stateless presentation.
@@ -598,7 +599,8 @@ def capture_progressive_context(payload: dict[str, Any], *, directory: Path,
         **({"replan_reader_argv": replan_reader_argv} if replan_reader_argv is not None else {}),
         "source_path": source["path"],
         "command_template": source["command"] + " --select '<pointer>'",
-    }, include_goal_acceptance_detail=include_goal_acceptance_detail,
+    }, include_vision_detail=include_vision_detail,
+        include_goal_acceptance_detail=include_goal_acceptance_detail,
         include_agent_todos_detail=include_agent_todos_detail)
     if not transaction["projected"]:
         return payload, source
@@ -611,6 +613,7 @@ def project_captured_context(
     payload: dict[str, Any], *, directory: Path | None, request: dict[str, Any] | None,
     goal_id: str, agent_id: str, surface: str, capture_id: str,
     captured_recovery: dict[str, Any] | None = None,
+    include_vision_detail: bool = False,
     include_goal_acceptance_detail: bool = False,
     include_agent_todos_detail: bool = False,
 ) -> dict[str, Any]:
@@ -654,6 +657,7 @@ def project_captured_context(
         delivery = prepare_context_delivery(payload, scope=scope,
             capture_id=capture_id, surface=surface,
             baseline=request.get("baseline"), retained=retained, continuity=continuity,
+            include_vision_detail=include_vision_detail,
             include_goal_acceptance_detail=include_goal_acceptance_detail,
             include_agent_todos_detail=include_agent_todos_detail)
         delivery["recovery"] = recovery

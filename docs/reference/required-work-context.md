@@ -973,6 +973,33 @@ Explicit selection and stateless readers keep the literal body.
 `vision_authoring`。本轮前提、命令和结算身份仍读取当前值。如果无法使用完整
 说明，在编写 Vision 前从本次捕获取回该字段。显式选择和无会话读取保留原文。
 
+A ready progressive view can keep the Vision rules and settlement commands
+inline and give the complete authoring instructions a `supporting_material_pointer`.
+Use `context_details.command_template` with that pointer before composing a
+Vision or using a deferred optional Explore attachment. The pointer addresses the
+complete instructions in this Turn's immutable capture. This deferral applies only
+when the native reader can reduce its initial selection, including navigation and
+any opening plus remainder. Ordinary selection still works with the original
+authoring fields when their deferred view offers no measured reduction.
+`quota should-run --include-detail vision` and saved-capture initial reads
+(`quota context-project --initial-read` after an explicit Vision guard or with
+`--include-detail vision`) deliver the complete Vision and settlement
+attachments through their initial read and page continuations, falling back to
+bounded digest-verified full-capture pages when a selection sidecar cannot be
+written. Existing Explore guidance references keep their target in the same view.
+
+`quota should-run --include-detail vision` 以及保存捕获的初读（显式请求 Vision 的
+guard 延后呈现后执行 `quota context-project --initial-read`，或在恢复时传入
+`--include-detail vision`）均在首读和后续分页中交付完整的 Vision 编写说明及结算
+附件；若无法写入选择游标附页，则沿既有摘要校验回退为有界完整捕获分页。已有 Explore
+指引引用仍可在同一视图中解析。
+
+就绪的渐进视图可以内联 Vision 规则与结算命令，并通过
+`supporting_material_pointer` 指向完整编写说明。在编写 Vision 或使用按需
+读取的可选 Explore 附件前，将该指针填入 `context_details.command_template`，
+从本轮不可变捕获中读取完整说明。原生读者的实际选择视图（含导航和可能的开场、剩余页）
+能缩小时才启用按需读取。没有节省时，原有编写字段仍可通过普通选读取得。
+
 Each progressive `context_details.source_path` names this Turn's complete immutable
 `projection.json`, including when a warm wire omits unchanged material. The current
 `unread_context_index` preserves unobserved or changed supporting pointers and
