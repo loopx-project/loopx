@@ -696,3 +696,11 @@ def test_fresh_agent_auto_probes_external_evidence_poll_by_default_and_honors_sa
     assert rc == 0, revoked
     assert revoked["availability"]["probed"] == ["external_evidence_poll"]
     assert revoked["availability"]["effective"] == []
+
+
+def test_unregistered_agent_is_reported_as_a_rejected_request(tmp_path):
+    project, runtime, registry = _write_fixture(tmp_path, required_capability="network", provider="sqlite")
+    rc, payload = _run_cli(registry, runtime, "agent-capabilities", "--goal-id", GOAL_ID, "--agent-id", "unregistered-agent")
+    assert rc == 1 and payload["ok"] is False
+    # A request validation failure, not an internal handler failure that hides the reason.
+    assert "must be registered" in payload["error"]

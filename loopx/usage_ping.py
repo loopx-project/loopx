@@ -132,8 +132,18 @@ def _command() -> list[str]:
 
 
 def control(action: str, path: Path | None = None, **fields: Any) -> dict[str, Any]:
+    if path is None:
+        try:
+            path = state_path()
+        except ValueError:
+            # Both default runtime roots hold state, or one is invalid. Collection
+            # already stops there (begin() skips); report it without a traceback.
+            raise UsageSettingsUnavailable(message=(
+                "Usage settings unavailable: the default LoopX runtime route is ambiguous or "
+                "invalid. Run loopx status for the route diagnosis, then retry."
+            )) from None
     try:
-        result = subprocess.run(_command(), input=json.dumps(_request(action, path or state_path(), **fields)),
+        result = subprocess.run(_command(), input=json.dumps(_request(action, path, **fields)),
                                 capture_output=True, text=True, encoding="utf-8", timeout=4, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         raise UsageSettingsUnavailable() from None
