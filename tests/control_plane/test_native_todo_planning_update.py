@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from canonical_authority_fixture import assert_todo_read_unchanged
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import shlex
 import subprocess
@@ -11,10 +13,45 @@ from pathlib import Path
 
 import pytest
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime, read_fixture_todos
+from managed_effect_runtime_fixture import (
+    capture_disposable_effect_runtimes,
+    stop_disposable_effect_runtimes,
+)
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.todos.contract import format_todo_metadata_line
+from loopx.entrypoint import main as loopx_cli_main
 from loopx.todos import list_goal_todos, update_goal_todo
+
+
+def _run_cli_json(*args: str, registry_path: Path) -> tuple[int, dict]:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    argv = ["--format", "json", "--registry", str(registry_path), *args]
+    with effect_runtime_request_scope(), redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+        try:
+            code = int(loopx_cli_main(argv))
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    raw = stdout_buf.getvalue().strip()
+    assert raw, f"CLI produced no JSON stdout (code={code}): {stderr_buf.getvalue()}"
+    return code, json.loads(raw)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    sqlite_runtime_tmp = tmp_path_factory.mktemp("native-todo-update-sqlite-runtime")
+    mp = pytest.MonkeyPatch()
+    isolate_sqlite_runtime(sqlite_runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    try:
+        yield sqlite_runtime_tmp
+    finally:
+        captured = capture_disposable_effect_runtimes(sqlite_runtime_tmp)
+        mp.undo()
+        stop_disposable_effect_runtimes(sqlite_runtime_tmp, captured)
 
 
 def source_fixture(tmp_path: Path) -> tuple[Path, Path]:
@@ -56,12 +93,11 @@ def fixture(tmp_path: Path, provider: str = "file") -> tuple[Path, Path]:
 
 
 def update(registry: Path, *args: str, ok: bool = True, actor: str = "agent-a") -> dict:
-    process = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
-        "todo", "update", "--goal-id", "goal-a", "--todo-id", "todo_target", "--agent-id", actor, *args,
-    ], capture_output=True, text=True, timeout=45)
-    result = json.loads(process.stdout)
-    assert (process.returncode == 0) is ok, (result, process.stderr)
+    returncode, result = _run_cli_json(
+        "todo", "update", "--goal-id", "goal-a", "--todo-id", "todo_target",
+        "--agent-id", actor, *args, registry_path=registry,
+    )
+    assert (returncode == 0) is ok, result
     return result
 
 
@@ -73,9 +109,14 @@ def records(registry: Path) -> dict[str, dict]:
 @pytest.mark.parametrize("claim_flag", [False, True])
 def test_cli_imported_completion_repairs_only_metadata(tmp_path, monkeypatch, provider, claim_flag):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
-    from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    def run_json_cli(*args, registry_path):
+        code, payload = _run_cli_json(*args, registry_path=registry_path)
+        assert code == 0, payload
+        return payload
+
+    run_json_cli_result = _run_cli_json
+
     registry, state = source_fixture(tmp_path)
     rows = read_fixture_todos(state)
     imported = next(row for row in rows if row["todo_id"] == "todo_target")
@@ -123,9 +164,14 @@ def test_cli_imported_completion_repairs_only_metadata(tmp_path, monkeypatch, pr
 @pytest.mark.parametrize("command", ["complete", "supersede"])
 def test_cli_same_title_terminal_successor_preserves_peers_and_replay(tmp_path, monkeypatch, provider, command):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
-    from loopx.control_plane.testing.canary_harness import run_json_cli, run_json_cli_result
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    def run_json_cli(*args, registry_path):
+        code, payload = _run_cli_json(*args, registry_path=registry_path)
+        assert code == 0, payload
+        return payload
+
+    run_json_cli_result = _run_cli_json
+
     registry, state = fixture(tmp_path, provider)
     runtime = tmp_path / "runtime"
     before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
@@ -184,7 +230,6 @@ def test_delegated_cli_planning_preserves_actor_until_copy_changes(
 ) -> None:
     # Preserve the supported audit contract on the canonical path; the retired
     # Markdown writer and its mutation-authority fixture are not dependencies.
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     registration = json.loads(registry.read_text())
     registration["goals"][0]["coordination"]["todo_lifecycle_authority"] = [{
@@ -220,8 +265,6 @@ def test_delegated_cli_planning_preserves_actor_until_copy_changes(
 def test_work_requirements_update_preserves_authority_and_supports_explicit_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, _state = fixture(tmp_path, provider)
     before = records(registry)
     result = update_goal_todo(
@@ -263,8 +306,6 @@ def test_work_requirements_update_preserves_authority_and_supports_explicit_empt
 def test_invalid_work_requirement_is_not_silently_dropped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, intent: dict,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     before = records(registry)
     with pytest.raises((ValueError, RuntimeError)):
@@ -278,8 +319,6 @@ def test_invalid_work_requirement_is_not_silently_dropped(
 def test_cli_routes_work_requirements_without_display_dependency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     args = ["--action-kind", "IMPLEMENT", "--task-domain", "code",
             "--task-repository", "https://github.com/example/project",
@@ -312,8 +351,6 @@ def test_cli_repository_ports_match_across_canonical_providers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
     remote: str, expected: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, _state = fixture(tmp_path, provider)
     before = records(registry)
     args = [
@@ -341,8 +378,6 @@ def test_note_input_semantics_match_across_canonical_providers(
     surface: str, label: str,
     note: str | None, expected_note: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, _state = fixture(tmp_path, provider)
     operation_id = f"note-{surface}-{label}"
     if surface == "cli":
@@ -377,8 +412,6 @@ def test_promoted_v0_replay_uses_normalized_empty_note_identity(tmp_path: Path) 
 def test_public_cli_nonterminal_wait_update_and_clear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = fixture(tmp_path, provider)
     before = records(registry)
     args = ["--status", "deferred", "--resume-when", "pr_merged:#123", "--reason", "Await upstream",
@@ -411,8 +444,6 @@ def test_public_cli_nonterminal_wait_update_and_clear(
 def deferred_hard_lease_fixture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> tuple[Path, Path]:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     todos = read_fixture_todos(state)
     target = next(todo for todo in todos if todo["todo_id"] == "todo_target")
@@ -430,8 +461,6 @@ def deferred_hard_lease_fixture(
 def test_dependency_replan_uses_existing_inactive_lifecycle_then_fresh_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     todos = read_fixture_todos(state)
     target = next(todo for todo in todos if todo["todo_id"] == "todo_target")
@@ -450,11 +479,10 @@ def test_dependency_replan_uses_existing_inactive_lifecycle_then_fresh_lease(
     state.unlink()
 
     def lease(action: str, *args: str) -> tuple[int, dict]:
-        process = subprocess.run([
-            sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
-            "task-lease", action, "--goal-id", "goal-a", "--todo-id", "todo_target", *args,
-        ], capture_output=True, text=True, timeout=45)
-        return process.returncode, json.loads(process.stdout)
+        return _run_cli_json(
+            "task-lease", action, "--goal-id", "goal-a", "--todo-id", "todo_target",
+            *args, registry_path=registry,
+        )
 
     before = records(registry)
     code, rejection = lease("acquire", "--owner", "agent-a", "--idempotency-key", "next-execution")
@@ -514,8 +542,6 @@ def test_dependency_replan_uses_existing_inactive_lifecycle_then_fresh_lease(
 def test_bound_user_action_metadata_through_real_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     todos = read_fixture_todos(state)
     target = next(todo for todo in todos if todo["todo_id"] == "todo_target")
@@ -559,19 +585,18 @@ def test_bound_user_action_metadata_through_real_cli(
         update(registry, "--role", "user", *attempt, ok=False)
     assert records(registry) == after
     # Authoring an updated reminder must not make an execution claim possible.
-    claimed = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+    claimed_code, claimed = _run_cli_json(
         "todo", "claim", "--goal-id", "goal-a", "--todo-id", "todo_target",
-        "--agent-id", "agent-a", "--claimed-by", "agent-a",
-    ], capture_output=True, text=True, timeout=45)
-    assert claimed.returncode == 1
-    assert json.loads(claimed.stdout)["error_code"] == "todo_not_agent"
-    inspected = subprocess.run([
-        sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+        "--agent-id", "agent-a", "--claimed-by", "agent-a", registry_path=registry,
+    )
+    assert claimed_code == 1
+    assert claimed["error_code"] == "todo_not_agent"
+    inspected_code, inspected = _run_cli_json(
         "task-lease", "inspect", "--goal-id", "goal-a", "--todo-id", "todo_target",
-    ], capture_output=True, text=True, timeout=45)
-    assert inspected.returncode == 0
-    assert json.loads(inspected.stdout)["lease"] is None
+        registry_path=registry,
+    )
+    assert inspected_code == 0
+    assert inspected["lease"] is None
     # A fresh CAS permits recovery after the rejected stale attempt.
     recovered = update(registry, "--role", "user", "--note", "Recovered copy",
                        "--update-operation-id", "recovered-action-copy",
@@ -584,8 +609,6 @@ def test_bound_user_action_metadata_through_real_cli(
 def test_bound_user_action_releases_retained_execution_before_administrative_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, expired: bool,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     todos = read_fixture_todos(state)
     target = next(todo for todo in todos if todo["todo_id"] == "todo_target")
@@ -605,12 +628,12 @@ def test_bound_user_action_releases_retained_execution_before_administrative_cop
     state.unlink()
 
     def lease(action: str, *args: str) -> dict:
-        process = subprocess.run([
-            sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
-            "task-lease", action, "--goal-id", "goal-a", "--todo-id", "todo_target", *args,
-        ], capture_output=True, text=True, timeout=45)
-        assert process.returncode == 0, process.stderr
-        return json.loads(process.stdout)
+        code, payload = _run_cli_json(
+            "task-lease", action, "--goal-id", "goal-a", "--todo-id", "todo_target",
+            *args, registry_path=registry,
+        )
+        assert code == 0, payload
+        return payload
 
     proof = ["--task-lease-idempotency-key", "retained-copy",
              "--task-lease-expected-version", str(retained["version"])]
@@ -679,12 +702,11 @@ def test_promoted_hard_lease_deferred_todo_resumes_through_real_cli(
     registry, state = deferred_hard_lease_fixture(tmp_path, monkeypatch, provider)
 
     def acquire(operation_id: str) -> tuple[int, dict]:
-        process = subprocess.run([
-            sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
+        return _run_cli_json(
             "task-lease", "acquire", "--goal-id", "goal-a", "--todo-id", "todo_target",
             "--owner", "agent-a", "--idempotency-key", operation_id, "--ttl-seconds", "120",
-        ], capture_output=True, text=True, timeout=45)
-        return process.returncode, json.loads(process.stdout)
+            registry_path=registry,
+        )
 
     blocked_code, blocked = acquire(f"before-resume-{provider}")
     assert blocked_code == 1 and blocked["error_code"] == "todo_not_open", blocked
@@ -762,8 +784,6 @@ def test_public_cli_external_wait_uses_current_successor_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, condition_kind: str, satisfied: bool,
 ) -> None:
     from canonical_authority_fixture import without_resume_observation_time as stable
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, state = source_fixture(tmp_path)
     items = read_fixture_todos(state)
     successor = next(item for item in items if item["todo_id"] == "todo_other")

@@ -146,3 +146,38 @@ def test_exact_read_keeps_source_goal_lifetime(tmp_path, monkeypatch):
     code, rejected = cli((registry, root), "--request-id", original)
     assert code == 1 and rejected["ok"] is False and "items" not in rejected
     assert {p: p.read_bytes() for p in _root(root).rglob("*.json")} == before
+
+
+def test_inbox_pending_acknowledge_and_result_reuse_request_scope(inbox, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration.inbox import pending, record_result
+    from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+
+    registry, root = inbox
+    rid, _ = create(inbox, "scope-reuse")
+    fingerprints: list[str] = []
+    original = effect_runtime._runtime_fingerprint
+
+    def count_fingerprint(*args, **kwargs):
+        value = original(*args, **kwargs)
+        fingerprints.append(value)
+        return value
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_fingerprint)
+
+    with collaboration_goal_scope(registry, goal_id="goal-a", agents=("reviewer",)) as scope:
+        fingerprints.clear()
+        page = pending(root, "goal-a", "reviewer", scope=scope)
+        assert [item["request_id"] for item in page["items"]] == [rid]
+        assert len(fingerprints) == 1
+
+        fingerprints.clear()
+        acked = acknowledge(root, "goal-a", "reviewer", rid, "adopt", "Scoped decision", scope=scope)
+        assert acked["ok"] is True
+        assert len(fingerprints) <= 1
+
+        fingerprints.clear()
+        entry = page["items"][0]
+        recorded = record_result(root, entry, "conclusion", "Scoped conclusion", scope=scope)
+        assert recorded["ok"] is True
+        assert len(fingerprints) == 1

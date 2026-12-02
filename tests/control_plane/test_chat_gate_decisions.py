@@ -172,3 +172,28 @@ def test_packaged_chat_http_records_decision(tmp_path, monkeypatch):
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+def test_chat_action_preview_and_apply_reuse_effect_runtime_request_scope(tmp_path, monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    registry, service, target_id, gate_id = _goal(tmp_path, monkeypatch, "file")
+    fingerprints: list[str] = []
+    original = effect_runtime._runtime_fingerprint
+
+    def count_fingerprint(*args, **kwargs):
+        value = original(*args, **kwargs)
+        fingerprints.append(value)
+        return value
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_fingerprint)
+
+    proposal = _preview(service, gate_id, "approve", key="scoped")
+    assert proposal["status"] == "preview_ready"
+    assert len(fingerprints) == 1
+
+    fingerprints.clear()
+    applied = service.apply(proposal["proposal_id"])["proposal"]
+    assert applied["status"] == "applied", applied
+    assert len(fingerprints) == 1
+    assert _rows(registry)[target_id]["status"] == "open"
