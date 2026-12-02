@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { StewardLedgerItem, StewardLedgerSnapshot, Thread } from '../api';
+import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread } from '../api';
 import { t } from '../i18n';
 import { joinGoalConversation } from '../loopx/join';
 import { goalConversation, hasGoalConversations, type GoalRequest, type GoalSection } from '../loopx/goal-navigation';
@@ -8,15 +8,54 @@ import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
 import { IconChevron, IconChevronRight, IconHand, IconPlay, IconRefresh, IconStop, IconCrab } from './icons';
 
+type LedgerFilter = 'all' | StewardGovernanceTier;
+
 function localFolderLabel(cwd: string): string {
   const clean = cwd.replace(/[\\/]+$/, '');
   const parts = clean.split(/[\\/]/).filter(Boolean);
   return parts.slice(-2).join('/') || cwd;
 }
 
-/** The steward reads and manages Goals and open local sessions in the same paper overview on demand. */
-export function StewardOverview({ token, goals, attention, failure, loading, onChanged, onRetry, threads, onOpenThread, defaultAgent, pickDirectory, onOpenAll, onBrowseFiles, focusedGoal, ledger, onPeekSession }: {
+function effectiveTier(item: StewardLedgerItem): StewardGovernanceTier {
+  if (item.governanceTier) return item.governanceTier;
+  if (item.kind === 'core_goal' || item.goalId || item.promotedGoalId || item.linkedGoalId) return 'goal';
+  if (item.task || item.taskId) return 'supervised';
+  return 'observed';
+}
+
+function tierBadgeText(tier: StewardGovernanceTier): string {
+  switch (tier) {
+    case 'goal':
+      return t('loopx.ledger.tier.goal');
+    case 'supervised':
+      return t('loopx.ledger.tier.supervised');
+    case 'observed':
+      return t('loopx.ledger.tier.observed');
+  }
+}
+
+/** The steward reads and manages Goals, supervised tasks, and local sessions in one unified ledger view. */
+export function StewardOverview({
+  token,
+  api,
+  goals,
+  attention,
+  failure,
+  loading,
+  onChanged,
+  onRetry,
+  threads,
+  onOpenThread,
+  defaultAgent,
+  pickDirectory,
+  onOpenAll,
+  onBrowseFiles,
+  focusedGoal,
+  ledger,
+  onPeekSession,
+}: {
   token: string | undefined;
+  api?: Api;
   goals: LoopxGoal[];
   attention: LoopxAttention[];
   failure: LoopxStatusFailure | null;
@@ -34,55 +73,205 @@ export function StewardOverview({ token, goals, attention, failure, loading, onC
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
 }) {
   const [expandedGoalId, setExpandedGoalId] = useState(focusedGoal?.goalId ?? null);
+  const [tierFilter, setTierFilter] = useState<LedgerFilter>('all');
+  const [promotedMap, setPromotedMap] = useState<Record<string, { goalId: string; goalTitle: string }>>({});
   useEffect(() => { setExpandedGoalId(focusedGoal?.goalId ?? null); }, [focusedGoal]);
+
   const needsYou = needsYouGoalIds(attention);
   const stopped = goals.filter(goal => goal.activationState === 'stopped');
   const needs = goals.filter(goal => goal.activationState !== 'stopped' && needsYou.has(goal.goalId));
   const active = goals.filter(goal => goal.activationState === 'active' && !needsYou.has(goal.goalId));
   const unknown = goals.filter(goal => goal.activationState !== 'active' && goal.activationState !== 'stopped' && !needsYou.has(goal.goalId));
-  const localOpen = ledger?.ledgerCapture === false
-    ? []
-    : (ledger?.items ?? []).filter(item => !item.goalId && item.phase !== 'done_recent');
+
+  const ledgerItems = ledger?.ledgerCapture === false ? [] : (ledger?.items ?? []);
+  const coreGoalIds = new Set(goals.map(g => g.goalId));
+  const ledgerCoreGoals = ledgerItems.filter(item => item.kind === 'core_goal' && (!item.goalId || !coreGoalIds.has(item.goalId)));
+
+  const supervisedItems = ledgerItems.filter(item => {
+    if (item.kind === 'core_goal' || item.phase === 'done_recent') return false;
+    const taskId = item.taskId ?? item.task?.taskId ?? null;
+    if (taskId && promotedMap[taskId]) return true;
+    const tier = effectiveTier(item);
+    return tier === 'supervised' || Boolean(item.promotedGoalId || item.supervisionFenced);
+  });
+
+  const observedItems = ledgerItems.filter(item => {
+    if (item.kind === 'core_goal' || item.phase === 'done_recent') return false;
+    const taskId = item.taskId ?? item.task?.taskId ?? null;
+    if (taskId && promotedMap[taskId]) return false;
+    const tier = effectiveTier(item);
+    return tier === 'observed' && !item.goalId && !item.promotedGoalId && !item.linkedGoalId;
+  });
+
+  const promotedLocalTasks = supervisedItems.filter(item => {
+    const taskId = item.taskId ?? item.task?.taskId ?? null;
+    return Boolean(item.promotedGoalId || item.supervisionFenced || (taskId && promotedMap[taskId]));
+  });
+  const unpromotedSupervised = supervisedItems.filter(item => {
+    const taskId = item.taskId ?? item.task?.taskId ?? null;
+    return !item.promotedGoalId && !item.supervisionFenced && !(taskId && promotedMap[taskId]);
+  });
+
   const localScanOff = ledger?.ledgerCapture !== false
     && ledger?.sourceHealth.localSessions.status === 'unavailable'
     && ledger?.sourceHealth.localSessions.reason === 'local_scan_disabled';
+  const coreSourceHealth = ledger?.sources?.coreGoals ?? ledger?.sourceHealth.coreGoals;
+  const coreSourceUnavailable = Boolean(
+    failure ||
+    (coreSourceHealth && coreSourceHealth.status === 'unavailable' && coreSourceHealth.reason !== 'core_not_configured'),
+  );
+
+  const goalCount = goals.length + ledgerCoreGoals.length + promotedLocalTasks.length;
+  const supervisedCount = unpromotedSupervised.length;
+  const observedCount = observedItems.length;
+  const totalCount = goalCount + supervisedCount + observedCount;
+
+  const showGoals = tierFilter === 'all' || tierFilter === 'goal';
+  const showSupervised = tierFilter === 'all' || tierFilter === 'supervised';
+  const showObserved = tierFilter === 'all' || tierFilter === 'observed';
+
   const cannotJoin = !defaultAgent && [...needs, ...active].some(goal => !goalConversation(goal.goalId, threads));
   const canOpenBoard = !failure && hasGoalConversations(goals, threads);
+  const attachableGoals = goals.filter(g => g.activationState !== 'deleted');
+
   const row = (goal: LoopxGoal, waiting = false) => <GoalRow key={goal.goalId} token={token} goal={goal} waiting={waiting}
     attention={attention.find(item => item.goalId === goal.goalId)} onChanged={onChanged} threads={threads}
-    onOpenThread={onOpenThread} defaultAgent={defaultAgent} pickDirectory={pickDirectory} onBrowseFiles={onBrowseFiles} focused={focusedGoal?.goalId === goal.goalId} focusSignal={focusedGoal} section={focusedGoal?.goalId === goal.goalId ? focusedGoal.section : null} expanded={expandedGoalId === goal.goalId} onToggle={() => setExpandedGoalId(current => current === goal.goalId ? null : goal.goalId)} />;
+    onOpenThread={onOpenThread} defaultAgent={defaultAgent} pickDirectory={pickDirectory} onBrowseFiles={onBrowseFiles}
+    focused={focusedGoal?.goalId === goal.goalId} focusSignal={focusedGoal}
+    section={focusedGoal?.goalId === goal.goalId ? focusedGoal.section : null}
+    expanded={expandedGoalId === goal.goalId}
+    onToggle={() => setExpandedGoalId(current => current === goal.goalId ? null : goal.goalId)} />;
+
+  const renderSupervisedRow = (item: StewardLedgerItem) => {
+    const taskId = item.taskId ?? item.task?.taskId ?? null;
+    const promoted = (taskId && promotedMap[taskId])
+      || (item.promotedGoalId ? { goalId: item.promotedGoalId, goalTitle: item.goalTitle ?? item.promotedGoalId } : null);
+    const fenced = Boolean(item.supervisionFenced || item.task?.supervisionFenced || promoted);
+    return (
+      <SupervisedTaskRow
+        key={item.id}
+        item={item}
+        taskId={taskId}
+        promoted={promoted}
+        fenced={fenced}
+        api={api}
+        goals={attachableGoals}
+        onPeekSession={onPeekSession}
+        onOpenThread={onOpenThread}
+        onPromoted={(tid, res) => {
+          setPromotedMap(prev => ({ ...prev, [tid]: res }));
+          onChanged();
+        }}
+      />
+    );
+  };
 
   return <div className="thread-overview steward-overview" data-ready="true" aria-busy={loading}>
     <div className="overview-content">
-      {!failure && cannotJoin && <p className="overview-empty" role="status">{t('loopx.overview.noAgent')}</p>}
-      {failure ? <p className="overview-empty" role="alert">{t('loopx.goal.stateUnavailable')}</p> : <>
-        {needs.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={needs.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.needsYou')} count={needs.length} icon={<IconHand size={14} />} waiting>
-          {needs.map(goal => row(goal, true))}
-        </GoalGroup>}
-        {active.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={active.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.running')} count={active.length} icon={<IconPlay size={14} />}>
-          {active.map(goal => row(goal))}
-        </GoalGroup>}
-        {stopped.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={stopped.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.stoppedShort')} count={stopped.length} icon={<IconStop size={14} />} initiallyOpen={false}>
-          {stopped.map(goal => row(goal))}
-        </GoalGroup>}
-        {unknown.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={unknown.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.goal.status.unknown')} count={unknown.length} icon={<IconCrab size={14} />} initiallyOpen={false}>
-          {unknown.map(goal => row(goal))}
-        </GoalGroup>}
-        {focusedGoal?.goalId && !goals.some(goal => goal.goalId === focusedGoal.goalId) && <div className="overview-goal" data-goal-id={focusedGoal.goalId}><span className="overview-goal-title">{focusedGoal.goalId}</span><p className="overview-empty" role="status">{t(loading ? 'common.loading' : 'loopx.goalGone')}</p></div>}
-        {!goals.length && !localOpen.length && !focusedGoal?.goalId && <p className="overview-empty" role="status">{t(loading ? 'common.loading' : 'loopx.overview.empty')}</p>}
-      </>}
-      {localOpen.length > 0 && (
+      <div className="steward-tier-filters" role="tablist" aria-label={t('loopx.ledger.filter.all')}>
+        {([
+          ['all', totalCount],
+          ['goal', goalCount],
+          ['supervised', supervisedCount],
+          ['observed', observedCount],
+        ] as const).map(([key, count]) => (
+          <button
+            key={key}
+            type="button"
+            className={`steward-tier-filter${tierFilter === key ? ' is-active' : ''}`}
+            data-tier-filter={key}
+            aria-pressed={tierFilter === key}
+            onClick={() => setTierFilter(key)}
+          >
+            <span>{t(`loopx.ledger.filter.${key}` as const)}</span>
+            {count > 0 && <span className="steward-tier-filter-count">{count}</span>}
+          </button>
+        ))}
+      </div>
+
+      {!failure && cannotJoin && showGoals && <p className="overview-empty" role="status">{t('loopx.overview.noAgent')}</p>}
+
+      {showGoals && (failure ? (
+        <p className="overview-empty steward-source-gap" role="alert" data-source-health="core_unavailable">
+          {t('loopx.goal.stateUnavailable')}
+        </p>
+      ) : (
+        <>
+          {coreSourceUnavailable && (
+            <p className="overview-empty steward-source-gap" role="status" data-source-health="core_unavailable">
+              {t('loopx.ledger.coreUnavailable')}
+            </p>
+          )}
+          {needs.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={needs.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.needsYou')} count={needs.length} icon={<IconHand size={14} />} waiting>
+            {needs.map(goal => row(goal, true))}
+          </GoalGroup>}
+          {active.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={active.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.running')} count={active.length} icon={<IconPlay size={14} />}>
+            {active.map(goal => row(goal))}
+          </GoalGroup>}
+          {stopped.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={stopped.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.stoppedShort')} count={stopped.length} icon={<IconStop size={14} />} initiallyOpen={false}>
+            {stopped.map(goal => row(goal))}
+          </GoalGroup>}
+          {unknown.length > 0 && <GoalGroup focusSignal={focusedGoal} focusOpen={unknown.some(goal => goal.goalId === expandedGoalId)} label={t('loopx.goal.status.unknown')} count={unknown.length} icon={<IconCrab size={14} />} initiallyOpen={false}>
+            {unknown.map(goal => row(goal))}
+          </GoalGroup>}
+          {ledgerCoreGoals.length > 0 && (
+            <GoalGroup label={t('loopx.ledger.tier.goal')} count={ledgerCoreGoals.length} icon={<IconPlay size={14} />}>
+              {ledgerCoreGoals.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="steward-local-row"
+                  data-governance-tier="goal"
+                  onClick={() => {
+                    if (onPeekSession) onPeekSession(item.jumpTarget, item.title);
+                    else if (item.jumpTarget.kind === 'goal' && item.jumpTarget.threadId) onOpenThread(item.jumpTarget.threadId);
+                  }}
+                >
+                  <span className="steward-local-head">
+                    <span className="steward-local-title" title={item.title}>{item.title}</span>
+                    <span className="steward-tier-badge is-goal">{tierBadgeText('goal')}</span>
+                  </span>
+                  <span className="steward-local-sub">
+                    {item.goalId}
+                    {item.summary ? ` · ${item.summary}` : ''}
+                  </span>
+                </button>
+              ))}
+            </GoalGroup>
+          )}
+          {tierFilter === 'goal' && promotedLocalTasks.length > 0 && (
+            <GoalGroup label={t('loopx.promote.handoverBadge')} count={promotedLocalTasks.length} icon={<IconPlay size={14} />}>
+              {promotedLocalTasks.map(renderSupervisedRow)}
+            </GoalGroup>
+          )}
+          {focusedGoal?.goalId && !goals.some(goal => goal.goalId === focusedGoal.goalId) && <div className="overview-goal" data-goal-id={focusedGoal.goalId}><span className="overview-goal-title">{focusedGoal.goalId}</span><p className="overview-empty" role="status">{t(loading ? 'common.loading' : 'loopx.goalGone')}</p></div>}
+        </>
+      ))}
+
+      {showSupervised && (tierFilter === 'supervised' ? unpromotedSupervised : supervisedItems).length > 0 && (
+        <GoalGroup
+          label={t('loopx.ledger.supervisedGroup')}
+          count={(tierFilter === 'supervised' ? unpromotedSupervised : supervisedItems).length}
+          icon={<IconPlay size={14} />}
+          waiting={(tierFilter === 'supervised' ? unpromotedSupervised : supervisedItems).some(item => item.phase === 'needs_user')}
+        >
+          {(tierFilter === 'supervised' ? unpromotedSupervised : supervisedItems).map(renderSupervisedRow)}
+        </GoalGroup>
+      )}
+
+      {showObserved && observedItems.length > 0 && (
         <GoalGroup
           label={t('loopx.stewardLocalGroup')}
-          count={localOpen.length}
+          count={observedItems.length}
           icon={<IconPlay size={14} />}
-          waiting={localOpen.some(item => item.phase === 'needs_user')}
+          waiting={observedItems.some(item => item.phase === 'needs_user')}
         >
-          {localOpen.map(item => (
+          {observedItems.map(item => (
             <button
               key={item.id}
               type="button"
               className="steward-local-row"
+              data-governance-tier="observed"
               onClick={() => {
                 if (onPeekSession) onPeekSession(item.jumpTarget, item.title);
                 else if (item.jumpTarget.kind === 'thread') onOpenThread(item.jumpTarget.threadId);
@@ -90,6 +279,7 @@ export function StewardOverview({ token, goals, attention, failure, loading, onC
             >
               <span className="steward-local-head">
                 <span className="steward-local-title" title={item.title}>{item.title}</span>
+                <span className="steward-tier-badge is-observed">{tierBadgeText('observed')}</span>
                 {item.phase !== 'idle_open' && (
                   <span className={`steward-phase-tag is-${item.phase}`}>
                     {t(`loopx.stewardMentionPhase.${item.phase}` as const)}
@@ -105,7 +295,12 @@ export function StewardOverview({ token, goals, attention, failure, loading, onC
           ))}
         </GoalGroup>
       )}
-      {localScanOff && <p className="overview-empty steward-scan-gap" role="status">{t('loopx.stewardLocalScanOff')}</p>}
+
+      {!failure && totalCount === 0 && !focusedGoal?.goalId && (
+        <p className="overview-empty" role="status">{t(loading ? 'common.loading' : 'loopx.overview.empty')}</p>
+      )}
+
+      {localScanOff && showObserved && <p className="overview-empty steward-scan-gap" role="status">{t('loopx.stewardLocalScanOff')}</p>}
     </div>
     <div className="overview-foot">
       <span className="overview-readings">{!failure && (goals.length > 0 || !loading) ? t('loopx.overview.summary', goals.filter(goal => goal.activationState === 'active').length, goals.length) : ''}</span>
@@ -113,6 +308,241 @@ export function StewardOverview({ token, goals, attention, failure, loading, onC
       {onOpenAll && canOpenBoard && <button type="button" className="overview-trace" onClick={onOpenAll}>{t('goals.conversationsBoard')}<IconChevronRight size={12} /></button>}
     </div>
   </div>;
+}
+
+function SupervisedTaskRow({
+  item,
+  taskId,
+  promoted,
+  fenced,
+  api,
+  goals,
+  onPeekSession,
+  onOpenThread,
+  onPromoted,
+}: {
+  item: StewardLedgerItem;
+  taskId: string | null;
+  promoted: { goalId: string; goalTitle: string } | null;
+  fenced: boolean;
+  api?: Api;
+  goals: LoopxGoal[];
+  onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
+  onOpenThread: (threadId: string) => void;
+  onPromoted: (taskId: string, result: { goalId: string; goalTitle: string }) => void;
+}) {
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [mode, setMode] = useState<'attach' | 'create'>(() => (goals.length > 0 ? 'attach' : 'create'));
+  const [selectedGoalId, setSelectedGoalId] = useState<string>(() => goals[0]?.goalId ?? '');
+  const [titleDraft, setTitleDraft] = useState<string>(item.title);
+  const [completionDraft, setCompletionDraft] = useState<string>(item.task?.doneWhen.join('; ') ?? '');
+  const [permission, setPermission] = useState<'workspace_auto' | 'read_only'>('workspace_auto');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedGoalId && goals[0]?.goalId) {
+      setSelectedGoalId(goals[0].goalId);
+    }
+  }, [goals, selectedGoalId]);
+
+  const canPromote = Boolean(taskId && !promoted && !fenced && api?.stewardPromoteTask);
+
+  const submitPromote = async () => {
+    if (!taskId || !api?.stewardPromoteTask) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const payload =
+        mode === 'attach'
+          ? { mode: 'attach' as const, goalId: selectedGoalId.trim() }
+          : {
+              mode: 'create' as const,
+              title: titleDraft.trim() || item.title,
+              completion: completionDraft.trim() || undefined,
+              permission,
+            };
+      const res = await api.stewardPromoteTask(taskId, payload);
+      setPanelOpen(false);
+      onPromoted(taskId, { goalId: res.goalId, goalTitle: res.goalTitle });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="steward-supervised-item"
+      data-governance-tier={promoted ? 'goal' : 'supervised'}
+      data-task-id={taskId ?? undefined}
+      data-promoted-goal={promoted?.goalId ?? undefined}
+      data-supervision-fenced={fenced ? 'true' : 'false'}
+    >
+      <button
+        type="button"
+        className="steward-local-row"
+        onClick={() => {
+          if (onPeekSession) onPeekSession(item.jumpTarget, item.title);
+          else if (item.jumpTarget.kind === 'thread') onOpenThread(item.jumpTarget.threadId);
+        }}
+      >
+        <span className="steward-local-head">
+          <span className="steward-local-title" title={item.title}>{item.title}</span>
+          <span className={`steward-tier-badge ${promoted ? 'is-goal' : 'is-supervised'}`}>
+            {tierBadgeText(promoted ? 'goal' : 'supervised')}
+          </span>
+          {item.phase !== 'idle_open' && (
+            <span className={`steward-phase-tag is-${item.phase}`}>
+              {t(`loopx.stewardMentionPhase.${item.phase}` as const)}
+            </span>
+          )}
+        </span>
+        <span className="steward-local-sub">
+          {item.agent}
+          {item.cwd ? ` · ${localFolderLabel(item.cwd)}` : ''}
+          {item.summary ? ` · ${item.summary}` : ''}
+        </span>
+      </button>
+
+      <div className="steward-supervised-meta">
+        {promoted && (
+          <span className="steward-card-badge is-ok" data-promoted-badge={promoted.goalId}>
+            {t('loopx.promote.linkedGoal', promoted.goalId)}
+          </span>
+        )}
+        {fenced && (
+          <span className="steward-card-chip" data-fenced-badge="true">
+            {t('loopx.promote.handoverBadge')}
+          </span>
+        )}
+        {canPromote && (
+          <button
+            type="button"
+            className="overview-more steward-promote-trigger"
+            data-action="open-promote"
+            data-task-id={taskId!}
+            aria-expanded={panelOpen}
+            onClick={() => {
+              setError(null);
+              setPanelOpen((v) => !v);
+            }}
+          >
+            {t('loopx.promote.button')}
+          </button>
+        )}
+      </div>
+
+      {panelOpen && canPromote && (
+        <div className="steward-promote-panel" data-promote-panel={taskId!}>
+          <div className="steward-promote-modes">
+            <button
+              type="button"
+              className={`steward-card-btn${mode === 'attach' ? ' is-primary' : ''}`}
+              data-promote-mode="attach"
+              onClick={() => setMode('attach')}
+            >
+              {t('loopx.promote.modeAttach')}
+            </button>
+            <button
+              type="button"
+              className={`steward-card-btn${mode === 'create' ? ' is-primary' : ''}`}
+              data-promote-mode="create"
+              onClick={() => setMode('create')}
+            >
+              {t('loopx.promote.modeCreate')}
+            </button>
+          </div>
+
+          {mode === 'attach' ? (
+            <label className="steward-promote-field">
+              <span>{t('loopx.promote.selectGoal')}</span>
+              {goals.length > 0 ? (
+                <select
+                  className="goal-confirm-select"
+                  value={selectedGoalId}
+                  onChange={(ev) => setSelectedGoalId(ev.target.value)}
+                >
+                  {goals.map((g) => (
+                    <option key={g.goalId} value={g.goalId}>
+                      {g.title} ({g.goalId})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  className="goal-confirm-select"
+                  value={selectedGoalId}
+                  placeholder={t('loopx.promote.goalIdPlaceholder')}
+                  onChange={(ev) => setSelectedGoalId(ev.target.value)}
+                />
+              )}
+            </label>
+          ) : (
+            <>
+              <label className="steward-promote-field">
+                <span>{t('loopx.promote.titleLabel')}</span>
+                <input
+                  type="text"
+                  className="goal-confirm-select"
+                  value={titleDraft}
+                  onChange={(ev) => setTitleDraft(ev.target.value)}
+                />
+              </label>
+              <label className="steward-promote-field">
+                <span>{t('loopx.promote.completionLabel')}</span>
+                <input
+                  type="text"
+                  className="goal-confirm-select"
+                  value={completionDraft}
+                  onChange={(ev) => setCompletionDraft(ev.target.value)}
+                />
+              </label>
+              <label className="steward-promote-field">
+                <span>{t('loopx.promote.permissionLabel')}</span>
+                <select
+                  className="goal-confirm-select"
+                  value={permission}
+                  onChange={(ev) => setPermission(ev.target.value === 'read_only' ? 'read_only' : 'workspace_auto')}
+                >
+                  <option value="workspace_auto">{t('loopx.promote.permissionWrite')}</option>
+                  <option value="read_only">{t('loopx.promote.permissionRead')}</option>
+                </select>
+              </label>
+            </>
+          )}
+
+          <p className="steward-card-meta">
+            {mode === 'attach' ? t('loopx.promote.previewAttach') : t('loopx.promote.previewCreate')}
+          </p>
+
+          {error && <p className="steward-card-err" role="alert">{error}</p>}
+
+          <div className="steward-card-actions">
+            <button
+              type="button"
+              className="steward-card-btn is-primary"
+              data-action="confirm-promote"
+              disabled={busy || (mode === 'attach' && !selectedGoalId.trim())}
+              onClick={() => void submitPromote()}
+            >
+              {mode === 'attach' ? t('loopx.promote.confirmAttach') : t('loopx.promote.confirmCreate')}
+            </button>
+            <button
+              type="button"
+              className="steward-card-btn"
+              disabled={busy}
+              onClick={() => setPanelOpen(false)}
+            >
+              {t('loopx.stewardCard.cancel')}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function GoalGroup({ label, count, icon, waiting = false, initiallyOpen = true, focusOpen = false, focusSignal, children }: {
@@ -160,8 +590,11 @@ function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenTh
       setJoining(false);
     }
   };
-  return <div ref={rowRef} className="overview-goal" data-goal-id={goal.goalId}>
-    <div className="overview-goal-heading"><span className="overview-goal-title" title={goal.title}>{goal.title}</span></div>
+  return <div ref={rowRef} className="overview-goal" data-goal-id={goal.goalId} data-governance-tier="goal">
+    <div className="overview-goal-heading">
+      <span className="overview-goal-title" title={goal.title}>{goal.title}</span>
+      <span className="steward-tier-badge is-goal">{tierBadgeText('goal')}</span>
+    </div>
     {summary && <div className="overview-goal-summary" title={summary}>{summary}</div>}
     <div className="overview-goal-actions">
       {goal.activationState !== 'stopped' && <button type="button" className="overview-more" disabled={joining || (!defaultAgent && !bound)} aria-busy={joining} onClick={() => void open()}>{t('loopx.overview.openConversation')}</button>}

@@ -82,6 +82,8 @@ export class LoopxService implements LoopxHooks {
 
   attach(manager: ThreadManager): void { this.manager = manager; }
 
+  get coreEndpoint(): URL { return this.core; }
+
   binding(threadId: string): LoopxBinding | null { return this.bindings.get(threadId); }
 
   info(threadId: string, scanned?: SessionLoopx): SessionLoopx | null {
@@ -409,6 +411,154 @@ export class LoopxService implements LoopxHooks {
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
       return { threadId: thread.id, goalId, workspace, permission, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
     } catch (err) { return this.fail(err); }
+  }
+
+  /**
+   * S4 single-owner handoff: attach an existing Workbench thread (preserving its ID, transcript,
+   * and worktree) to an existing Core Goal after verifying that Goal exists in Core.
+   */
+  async attachExistingThreadToGoal(input: {
+    goalId: string;
+    threadId?: string | null;
+    agent?: string;
+    permission?: LoopxPermission;
+    cwd?: string;
+  }): Promise<{ goalId: string; goalTitle: string; workspace: string; permission: LoopxPermission }> {
+    const goalId = asText(input.goalId, 'goalId', 200);
+    let statusPayload: { run_history?: { goals?: Array<Record<string, unknown>> } };
+    try {
+      statusPayload = await coreJson<{ run_history?: { goals?: Array<Record<string, unknown>> } }>(
+        '/status.json',
+        { timeoutMs: 5000 },
+        this.core,
+      );
+    } catch (err) {
+      return this.fail(err);
+    }
+    const rawGoals = Array.isArray(statusPayload?.run_history?.goals) ? statusPayload.run_history.goals : [];
+    const found = rawGoals.find((g) => g && String(g.id ?? '') === goalId && String(g.status ?? '') !== 'legacy-runtime');
+    if (!found) {
+      throw new HttpError(404, 'LoopX 核心里没有这个 Goal', { code: 'goal_not_found' });
+    }
+    const activation = typeof found.activation_state === 'string' ? found.activation_state : '';
+    if (activation === 'deleted') {
+      throw new HttpError(409, '这个 Goal 已被删除，无法挂接', { code: 'goal_not_active' });
+    }
+    const goalTitle = String(found.display_name ?? found.title ?? goalId).trim() || goalId;
+    const desiredPermission: LoopxPermission = input.permission ?? 'workspace_auto';
+
+    if (input.threadId) {
+      const manager = this.manager;
+      if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
+      const thread = manager.threadView(input.threadId);
+      const agentId = input.agent ?? thread.agent;
+      const adapter = this.deps.adapters.get(agentId);
+      const goalAgentId = adapter ? goalAgentFor(adapter.id) : goalAgentFor(agentId);
+      if (!goalAgentId) {
+        throw new HttpError(400, '该 agent 还不能承载 LoopX Goal', { code: 'unsupported_goal_agent' });
+      }
+      const permission: LoopxPermission =
+        adapter && !permissionAvailable(adapter, desiredPermission).ok ? 'workspace_auto' : desiredPermission;
+      const workspace = input.cwd || thread.worktree?.of || thread.cwd;
+      const earlier = this.bindings.threadsOf(goalId).map((id) => this.bindings.get(id)!).at(-1);
+      this.bindings.set(thread.id, {
+        goalId,
+        goalAgentId,
+        managedAgentId: earlier?.managedAgentId ?? null,
+        goalInstanceId: earlier?.goalInstanceId ?? null,
+        workspace,
+        permission,
+        goalTitle,
+        basis: 'workbench',
+        source: 'promote_attach',
+      });
+      manager.announceLoopx(thread.id);
+      manager.autoHandover.setOverride(thread.id, false);
+      return { goalId, goalTitle, workspace, permission };
+    }
+
+    return { goalId, goalTitle, workspace: input.cwd ?? '', permission: desiredPermission };
+  }
+
+  /**
+   * S4 single-owner handoff: create a new Core Goal via preview + apply (`open_session: false`)
+   * and bind the task's existing Workbench thread to it without opening a duplicate thread.
+   */
+  async createGoalForExistingThread(input: {
+    threadId?: string | null;
+    title: string;
+    objective: string;
+    completion?: string;
+    boundary?: string;
+    agent: string;
+    permission?: LoopxPermission;
+    cwd: string;
+    acceptLanguage?: unknown;
+  }): Promise<{ goalId: string; goalTitle: string; proposalId: string; workspace: string; permission: LoopxPermission }> {
+    const adapter = this.deps.adapters.get(input.agent);
+    const requestedPermission: LoopxPermission = input.permission ?? 'workspace_auto';
+    const effectivePermission: LoopxPermission =
+      adapter && !permissionAvailable(adapter, requestedPermission).ok ? 'workspace_auto' : requestedPermission;
+    const { goalAgentId, permission } = this.pick(input.agent, effectivePermission);
+    const ws = await this.workspace(input.cwd);
+    const objective = asText(input.objective, 'objective');
+    const title = (input.title ?? '').trim() || Array.from(objective).slice(0, 80).join('');
+    const completion = (input.completion ?? '').trim();
+    const boundary = (input.boundary ?? '').trim();
+    const operationId = randomUUID();
+    const draft: GoalDraft = {
+      goalId: `goal-${operationId}`,
+      title,
+      objective,
+      completion,
+      boundary,
+      goalAgentId,
+      workspaceRef: ws.ref,
+      permission: corePermission(permission),
+      operationId,
+      locale: goalLocale(input.acceptLanguage),
+    };
+    try {
+      const { proposal } = await previewGoalCreate(draft, this.core);
+      if (!proposal || typeof proposal.proposal_id !== 'string' || !proposal.proposal_id) {
+        throw new HttpError(502, '核心未返回有效的 Goal 创建预览', { code: 'bad_proposal' });
+      }
+      const applied = await applyProposal(proposal.proposal_id, this.core);
+      const done = applied?.proposal;
+      if (!done || done.status !== 'applied') {
+        throw new HttpError(409, '核心没有创建这个 Goal（预览可能已过期或受阻）', {
+          code: 'proposal_not_applied',
+          status: done?.status,
+        });
+      }
+      const ids = done.receipt?.resource_ids ?? {};
+      const goalId = String(ids.goal_id ?? draft.goalId);
+      if (input.threadId && this.manager) {
+        this.bindings.set(input.threadId, {
+          goalId,
+          goalAgentId,
+          managedAgentId: typeof ids.managed_agent_id === 'string' ? ids.managed_agent_id : null,
+          goalInstanceId: typeof ids.goal_instance_id === 'string' ? ids.goal_instance_id : null,
+          workspace: ws.path,
+          permission,
+          proposalId: proposal.proposal_id,
+          goalTitle: draft.title,
+          basis: 'workbench',
+          source: 'promote_create',
+        });
+        this.manager.announceLoopx(input.threadId);
+        this.manager.autoHandover.setOverride(input.threadId, false);
+      }
+      return {
+        goalId,
+        goalTitle: draft.title,
+        proposalId: proposal.proposal_id,
+        workspace: ws.path,
+        permission,
+      };
+    } catch (err) {
+      return this.fail(err);
+    }
   }
 
   async goal(threadId: string, refresh: boolean) {

@@ -324,3 +324,107 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
   }
 });
+
+test('StewardConversation renders core_action_proposal inline cards and counts them in StewardStatusDock', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  const appliedUrls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const path = new URL(url, 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'steward-session' });
+    if (path.endsWith('/sessions/steward-session')) return json({ messages: [] });
+    if (path.endsWith('/api/actions/proposal-gate-1/apply') && init?.method === 'POST') {
+      appliedUrls.push(path);
+      return json({
+        ok: true,
+        proposal: {
+          proposal_id: 'proposal-gate-1',
+          action_kind: 'gate.resolve',
+          summary: '批准进入上线验证阶段',
+          status: 'applied',
+          context: { kind: 'goal', goal_id: 'goal-release' },
+          normalized_parameters: { decision: 'approve' },
+          validation_evidence: ['Dry-run checked'],
+        },
+      });
+    }
+    throw new Error(`unexpected fetch: ${path}`);
+  };
+
+  const surface: StewardSurfaceSnapshot = {
+    generatedAt: '2026-12-02T05:00:00Z',
+    counts: { needsYou: 1, coreActions: 1, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 },
+    sources: { coreActions: { status: 'ok', itemCount: 1 } },
+    inlineCards: [
+      {
+        id: 'core_action:proposal-gate-1',
+        kind: 'core_action_proposal',
+        proposalId: 'proposal-gate-1',
+        actionKind: 'gate.resolve',
+        summary: '批准进入上线验证阶段',
+        status: 'preview_ready',
+        goalId: 'goal-release',
+        parameters: { decision: 'approve' },
+        evidence: ['Dry-run checked'],
+        availableTransitions: ['apply', 'cancel'],
+        permissionClassification: 'durable_write',
+        riskLevel: 'medium',
+        requiresConfirmation: true,
+        stale: false,
+        gate: null,
+        error: null,
+        regeneratedFrom: null,
+        createdAt: '2026-12-02T05:00:00Z',
+        updatedAt: '2026-12-02T05:00:00Z',
+      },
+    ],
+    inProgress: [],
+    stewardReviewing: [],
+    concerns: [],
+    followups: [],
+  };
+
+  const fakeApi = {
+    async stewardSurface() {
+      return surface;
+    },
+  } as unknown as Api;
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        { createNodeMock: () => ({ scrollIntoView() {} }) },
+      );
+      await tick();
+      await tick();
+    });
+
+    // Status dock pill reflects pending Core Action count in needsYou.
+    const needsPill = renderer!.root.findByProps({ 'data-dock-pill': 'needs_you' });
+    const pillText = needsPill
+      .findAllByType('span')
+      .map((s) => s.children.join(''))
+      .join(' ');
+    assert.match(pillText, /1/);
+
+    // Inline CoreActionProposalCard renders and applies directly inside the Steward stream.
+    const card = renderer!.root.findByProps({ 'data-card-kind': 'core_action_proposal' });
+    assert.equal(card.props['data-action-kind'], 'gate.resolve');
+    await act(async () => {
+      card.findByProps({ 'data-action': 'apply' }).props.onClick();
+      await tick();
+      await tick();
+    });
+    assert.deepEqual(appliedUrls, ['/api/loopx/api/actions/proposal-gate-1/apply']);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = originalFetch;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+  }
+});

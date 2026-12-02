@@ -5,7 +5,7 @@ import remarkGfm from 'remark-gfm';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import brandIconLight from '../assets/loo-icon-paper.svg';
 import brandIconDark from '../assets/loo-icon-dark.svg';
-import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
+import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { mentionAt } from '../mentions';
 import { IconSend, IconStop } from './icons';
 import {
@@ -68,6 +68,7 @@ export function StewardConversation({
   failure,
   deferSessionOpen = false,
   api,
+  ledger,
   ledgerCapture = true,
   onPeekSession,
   waitingGoals = [],
@@ -79,6 +80,7 @@ export function StewardConversation({
   failure: LoopxStatusFailure | null;
   deferSessionOpen?: boolean;
   api?: Api;
+  ledger?: StewardLedgerSnapshot | null;
   ledgerCapture?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
@@ -531,22 +533,26 @@ export function StewardConversation({
       <StewardInlineCards
         cards={surface?.inlineCards ?? []}
         api={api}
+        token={token}
         onChanged={() => refreshSurface()}
+        onOpenGoal={onOpenGoal}
         onOpenThread={onOpenThread}
       />
       {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
       <div ref={scrollAnchor} />
     </div>
-    {/* Floating composer shell with separated Needs-you / In-progress / Steward-reviewing / Concerns pills. */}
+    {/* Floating composer shell with separated Needs-you / In-progress / Steward-reviewing / Concerns / Ledger pills. */}
     <div className="steward-composer-slot">
       <div className="steward-composer-inner">
         <StewardStatusDock
           waitingGoals={waitingGoals}
           surface={surface}
+          ledger={ledger}
           api={api}
           onChanged={() => refreshSurface()}
           onOpenGoal={onOpenGoal}
           onOpenThread={onOpenThread}
+          onPeekSession={onPeekSession}
           onOpenGoalsOverview={onOpenGoalsOverview}
         />
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>

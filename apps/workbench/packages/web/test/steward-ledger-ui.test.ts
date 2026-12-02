@@ -382,3 +382,188 @@ test('GeneralSettingsDialog loads and saves ledgerCapture setting', async () => 
     await act(async () => renderer?.unmount());
   }
 });
+
+test('StewardOverview provides unified 4-way tier filters, Core source health notice, and one-click Goal promotion/attachment', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let renderer: ReactTestRenderer | undefined;
+  const promoteCalls: Array<{ taskId: string; body: Record<string, unknown> }> = [];
+  let changedCount = 0;
+
+  const fakeApi = {
+    async stewardPromoteTask(taskId: string, body: Record<string, unknown>) {
+      promoteCalls.push({ taskId, body });
+      return {
+        task: {
+          id: taskId,
+          title: '排查导出性能瓶颈',
+          status: 'idle',
+          threadId: 'th-sup-1',
+          promotedGoalId: 'goal-existing',
+          promotedAt: '2026-12-02T05:30:00Z',
+          supervisionFenced: true,
+        },
+        mode: 'attach',
+        goalId: 'goal-existing',
+        goalTitle: '导出系统重构',
+        threadId: 'th-sup-1',
+        proposalId: null,
+        alreadyPromoted: false,
+        supervisionFenced: true,
+        promotedAt: '2026-12-02T05:30:00Z',
+      };
+    },
+  } as unknown as Api;
+
+  const ledger: StewardLedgerSnapshot = {
+    revision: 'rev-unified',
+    generatedAt: '2026-12-02T05:25:00Z',
+    ledgerCapture: true,
+    sourceHealth: {
+      coreGoals: { status: 'unavailable', reason: 'core_unavailable', error: 'ECONNREFUSED', itemCount: 0 },
+      workbenchThreads: { status: 'ok', itemCount: 1 },
+      localSessions: { status: 'ok', itemCount: 1 },
+    },
+    sources: {
+      coreGoals: { status: 'unavailable', reason: 'core_unavailable', error: 'ECONNREFUSED', itemCount: 0 },
+      workbenchThreads: { status: 'ok', itemCount: 1 },
+      localSessions: { status: 'ok', itemCount: 1 },
+    },
+    coverage: { coreGoals: 'unavailable', workbenchThreads: 'complete', localSessions: 'complete' },
+    counts: { running: 1, needs_user: 0, blocked: 0, idle_open: 1, done_recent: 0 },
+    tierCounts: { goal: 0, supervised: 1, observed: 1 },
+    items: [
+      {
+        id: 'thread:th-sup-1',
+        kind: 'workbench_thread',
+        governanceTier: 'supervised',
+        phase: 'running',
+        title: '排查导出性能瓶颈',
+        agent: 'codex',
+        cwd: '/workspace/export-svc',
+        updatedAt: '2026-12-02T05:24:00Z',
+        goalId: null,
+        goalTitle: null,
+        linkedGoalId: null,
+        taskId: 'task-sup-1',
+        taskStatus: 'running',
+        promotedGoalId: null,
+        supervisionFenced: false,
+        summary: '正在分析 SQL 慢查询',
+        chainIds: ['th-sup-1'],
+        task: {
+          taskId: 'task-sup-1',
+          planId: null,
+          status: 'running',
+          doneWhen: ['P95 < 200ms'],
+          ownerStep: null,
+          workspacePolicy: 'new',
+          queuedBehindTaskId: null,
+          promotedGoalId: null,
+          promotedAt: null,
+          supervisionFenced: false,
+        },
+        jumpTarget: { kind: 'thread', threadId: 'th-sup-1' },
+      },
+      {
+        id: 'local:codex:cli-1',
+        kind: 'local_session',
+        governanceTier: 'observed',
+        phase: 'idle_open',
+        title: '临时看下日志格式',
+        agent: 'codex',
+        cwd: '/workspace/export-svc',
+        updatedAt: '2026-12-02T05:20:00Z',
+        goalId: null,
+        goalTitle: null,
+        linkedGoalId: null,
+        taskId: null,
+        taskStatus: null,
+        promotedGoalId: null,
+        supervisionFenced: false,
+        summary: null,
+        chainIds: ['cli-1'],
+        jumpTarget: { kind: 'local_session', agent: 'codex', sessionId: 'cli-1', cwd: '/workspace/export-svc' },
+      },
+    ],
+    nextCursor: null,
+  };
+
+  const goals = [
+    {
+      goalId: 'goal-existing',
+      parentId: null,
+      title: '导出系统重构',
+      objective: '提升吞吐',
+      status: 'active',
+      activationState: 'active',
+      lifecyclePhase: null,
+      updatedAt: '2026-12-02T05:00:00Z',
+      agents: ['codex'],
+    },
+  ];
+
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardOverview, {
+          token: 'tok',
+          api: fakeApi,
+          goals,
+          attention: [],
+          failure: null,
+          loading: false,
+          onChanged: () => { changedCount += 1; },
+          onRetry() {},
+          threads: [],
+          onOpenThread() {},
+          defaultAgent: 'codex',
+          ledger,
+        }),
+      );
+      await tick();
+    });
+
+    // Core source health notice + all 3 tiers rendered on "All" filter.
+    assert.equal(renderer!.root.findAllByProps({ 'data-source-health': 'core_unavailable' }).length, 1);
+    const fullText = JSON.stringify(renderer!.toJSON());
+    assert.match(fullText, /导出系统重构/);
+    assert.match(fullText, /排查导出性能瓶颈/);
+    assert.match(fullText, /临时看下日志格式/);
+
+    // Switch filter to "supervised" -> hides Goal and Observed rows, keeps Supervised task.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-tier-filter': 'supervised' }).props.onClick();
+      await tick();
+    });
+    const supOnly = JSON.stringify(renderer!.toJSON());
+    assert.match(supOnly, /排查导出性能瓶颈/);
+    assert.doesNotMatch(supOnly, /临时看下日志格式/);
+
+    // Open promote panel on the supervised task and confirm attach to `goal-existing`.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'open-promote', 'data-task-id': 'task-sup-1' }).props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-promote-panel': 'task-sup-1' }).length, 1);
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-action': 'confirm-promote' }).props.onClick();
+      await tick();
+      await tick();
+    });
+
+    assert.deepEqual(promoteCalls, [{ taskId: 'task-sup-1', body: { mode: 'attach', goalId: 'goal-existing' } }]);
+    assert.equal(changedCount, 1);
+
+    // Switch back to "all" and verify promoted badge + handover badge appear immediately!
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-tier-filter': 'all' }).props.onClick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-promoted-badge': 'goal-existing' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-fenced-badge': 'true' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-action': 'open-promote' }).length, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});

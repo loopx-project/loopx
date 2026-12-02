@@ -3,6 +3,8 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
+import type { LoopxPermission } from './adapters/loopx/binding.js';
+import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
 import type { Store } from './store.js';
@@ -68,6 +70,34 @@ export interface StewardTaskRecord {
   updatedAt: string;
   startedAt: string | null;
   settledAt: string | null;
+  promotedGoalId: string | null;
+  promotedAt: string | null;
+  supervisionFenced: boolean;
+}
+
+export interface StewardPromoteTaskOptions {
+  mode: 'attach' | 'create';
+  goalId?: string;
+  title?: string;
+  objective?: string;
+  completion?: string;
+  boundary?: string;
+  permission?: LoopxPermission;
+  cwd?: string;
+  agent?: string;
+  acceptLanguage?: string;
+}
+
+export interface StewardPromoteTaskResult {
+  task: StewardTaskRecord;
+  mode: 'attach' | 'create';
+  goalId: string;
+  goalTitle: string;
+  threadId: string | null;
+  proposalId: string | null;
+  alreadyPromoted: boolean;
+  supervisionFenced: true;
+  promotedAt: string;
 }
 
 export interface StewardTaskPlanItemInput {
@@ -156,6 +186,7 @@ export interface StewardDispatchDeps {
   store: Store;
   manager: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
+  loopx?: LoopxService;
 }
 
 interface StewardTaskRow {
@@ -184,6 +215,9 @@ interface StewardTaskRow {
   updated_at: string;
   started_at: string | null;
   settled_at: string | null;
+  promoted_goal_id: string | null;
+  promoted_at: string | null;
+  supervision_fenced: number;
 }
 
 const MAX_PLAN_TASKS = 8;
@@ -290,6 +324,9 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     updatedAt: row.updated_at,
     startedAt: row.started_at,
     settledAt: row.settled_at,
+    promotedGoalId: row.promoted_goal_id ?? null,
+    promotedAt: row.promoted_at ?? null,
+    supervisionFenced: row.supervision_fenced === 1,
   };
 }
 
@@ -381,12 +418,34 @@ export class StewardDispatchService {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         started_at TEXT,
-        settled_at TEXT
+        settled_at TEXT,
+        promoted_goal_id TEXT,
+        promoted_at TEXT,
+        supervision_fenced INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_plan ON steward_tasks(plan_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_thread ON steward_tasks(thread_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_lock_status ON steward_tasks(lock_dir, status, queue_seq);
     `);
+
+    // Idempotent ALTER TABLE migration for existing SQLite databases created before S4 promotion columns.
+    const cols = new Set(
+      (this.deps.store.db.prepare(`PRAGMA table_info(steward_tasks)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!cols.has('promoted_goal_id')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN promoted_goal_id TEXT`);
+    }
+    if (!cols.has('promoted_at')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN promoted_at TEXT`);
+    }
+    if (!cols.has('supervision_fenced')) {
+      this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN supervision_fenced INTEGER NOT NULL DEFAULT 0`);
+    }
+    this.deps.store.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id)`,
+    );
   }
 
   private reconcileOnStart(): void {
@@ -444,8 +503,9 @@ export class StewardDispatchService {
           agent, model, effort, source_cwd, resolved_cwd, lock_dir,
           workspace_policy, workspace_resolved_json, thread_id, status,
           last_turn_id, return_route_json, queue_seq, error_message,
-          created_at, updated_at, started_at, settled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          created_at, updated_at, started_at, settled_at,
+          promoted_goal_id, promoted_at, supervision_fenced
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.id,
@@ -473,6 +533,9 @@ export class StewardDispatchService {
         task.updatedAt,
         task.startedAt,
         task.settledAt,
+        task.promotedGoalId,
+        task.promotedAt,
+        task.supervisionFenced ? 1 : 0,
       );
   }
 
@@ -491,7 +554,10 @@ export class StewardDispatchService {
           error_message = ?,
           updated_at = ?,
           started_at = ?,
-          settled_at = ?
+          settled_at = ?,
+          promoted_goal_id = ?,
+          promoted_at = ?,
+          supervision_fenced = ?
          WHERE id = ?`,
       )
       .run(
@@ -507,8 +573,173 @@ export class StewardDispatchService {
         task.updatedAt,
         task.startedAt,
         task.settledAt,
+        task.promotedGoalId,
+        task.promotedAt,
+        task.supervisionFenced ? 1 : 0,
         task.id,
       );
+  }
+
+  /** True when any Steward task bound to `threadId` has fenced local supervision for Core Goal handoff. */
+  isThreadFenced(threadId: string): boolean {
+    const row = this.deps.store.db
+      .prepare(
+        `SELECT 1 AS fenced FROM steward_tasks
+         WHERE thread_id = ? AND (supervision_fenced = 1 OR promoted_goal_id IS NOT NULL)
+         LIMIT 1`,
+      )
+      .get(threadId) as { fenced: number } | undefined;
+    return row?.fenced === 1;
+  }
+
+  /**
+   * S4 single-owner explicit promotion / attachment (`steward_task` -> Core Goal, RFC #9329 §5.6):
+   * 1. Atomically persist `supervision_fenced = 1` in SQLite (and clear pending local retries) BEFORE calling Core.
+   * 2. Attach to an existing Core Goal (`mode: 'attach'`) or create a new Core Goal via preview + apply (`mode: 'create'`)
+   *    and record `LoopxBinding` + `promoted_goal_id` + `promoted_at`.
+   * 3. Fail-closed rollback: if step 2 fails, automatically revert `supervision_fenced = 0` and propagate a clear error.
+   * 4. Idempotent on already-promoted tasks (or 409 conflict when attaching to a different Goal).
+   */
+  async promoteTaskToGoal(
+    taskIdRaw: string,
+    options: StewardPromoteTaskOptions,
+  ): Promise<StewardPromoteTaskResult> {
+    const taskId = (taskIdRaw ?? '').trim();
+    if (!taskId) throw new HttpError(400, 'missing_task_id');
+    const mode = options?.mode;
+    if (mode !== 'attach' && mode !== 'create') {
+      throw new HttpError(400, `invalid_promote_mode:${String(mode)}`);
+    }
+    const requestedGoalId = (options.goalId ?? '').trim();
+    if (mode === 'attach' && !requestedGoalId) {
+      throw new HttpError(400, 'goal_id_required');
+    }
+
+    const existing = this.getTask(taskId);
+    if (!existing) throw new HttpError(404, 'task_not_found');
+
+    const resolveAlreadyPromoted = (promoted: StewardTaskRecord): StewardPromoteTaskResult => {
+      const currentGoalId = promoted.promotedGoalId!;
+      if (mode === 'attach' && requestedGoalId !== currentGoalId) {
+        throw new HttpError(409, 'task_already_promoted_to_different_goal', {
+          code: 'task_already_promoted',
+          promotedGoalId: currentGoalId,
+        });
+      }
+      const binding = promoted.threadId ? this.deps.loopx?.binding(promoted.threadId) ?? null : null;
+      return {
+        task: promoted,
+        mode,
+        goalId: currentGoalId,
+        goalTitle: binding?.goalTitle ?? currentGoalId,
+        threadId: promoted.threadId,
+        proposalId: binding?.proposalId ?? null,
+        alreadyPromoted: true,
+        supervisionFenced: true,
+        promotedAt: promoted.promotedAt ?? promoted.updatedAt,
+      };
+    };
+
+    if (existing.promotedGoalId) {
+      return resolveAlreadyPromoted(existing);
+    }
+
+    const loopx = this.deps.loopx;
+    if (!loopx) {
+      throw new HttpError(503, 'loopx_service_unavailable');
+    }
+
+    // Step 1: Atomic SQLite fence BEFORE touching Core so the 30s supervision loop cannot race.
+    const fenceAt = new Date().toISOString();
+    const fenced = this.deps.store.db
+      .prepare(
+        `UPDATE steward_tasks SET supervision_fenced = 1, updated_at = ?
+         WHERE id = ? AND promoted_goal_id IS NULL AND supervision_fenced = 0`,
+      )
+      .run(fenceAt, existing.id);
+
+    if (Number(fenced.changes ?? 0) === 0) {
+      const latest = this.getTask(existing.id);
+      if (latest?.promotedGoalId) return resolveAlreadyPromoted(latest);
+      throw new HttpError(409, 'task_promotion_in_progress', { code: 'task_promotion_in_progress' });
+    }
+
+    if (existing.threadId) {
+      try {
+        this.deps.store.db
+          .prepare(`UPDATE steward_supervision_state SET next_retry_at = NULL, updated_at = ? WHERE thread_id = ?`)
+          .run(fenceAt, existing.threadId);
+      } catch {
+        // Supervision state table may not be initialized in dispatch-only unit harnesses.
+      }
+    }
+
+    // Step 2: Execute Core attach/create + bind thread, rolling back the fence fail-closed on any failure.
+    try {
+      let goalId: string;
+      let goalTitle: string;
+      let proposalId: string | null = null;
+      const defaultPermission: LoopxPermission = existing.readonly ? 'read_only' : 'workspace_auto';
+      const effectiveCwd = options.cwd ?? existing.workspaceResolved.worktree?.of ?? existing.sourceCwd;
+
+      if (mode === 'attach') {
+        const attached = await loopx.attachExistingThreadToGoal({
+          goalId: requestedGoalId,
+          threadId: existing.threadId,
+          agent: options.agent ?? existing.agent,
+          permission: options.permission ?? defaultPermission,
+          cwd: effectiveCwd,
+        });
+        goalId = attached.goalId;
+        goalTitle = attached.goalTitle;
+      } else {
+        const created = await loopx.createGoalForExistingThread({
+          threadId: existing.threadId,
+          title: (options.title ?? '').trim() || existing.title,
+          objective: (options.objective ?? '').trim() || existing.objective,
+          completion: (options.completion ?? '').trim() || existing.doneWhen.join('; '),
+          boundary: (options.boundary ?? '').trim(),
+          agent: (options.agent ?? '').trim() || existing.agent,
+          permission: options.permission ?? defaultPermission,
+          cwd: effectiveCwd,
+          acceptLanguage: options.acceptLanguage,
+        });
+        goalId = created.goalId;
+        goalTitle = created.goalTitle;
+        proposalId = created.proposalId;
+      }
+
+      const promotedAt = new Date().toISOString();
+      this.deps.store.db
+        .prepare(
+          `UPDATE steward_tasks
+           SET promoted_goal_id = ?, promoted_at = ?, supervision_fenced = 1, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(goalId, promotedAt, promotedAt, existing.id);
+
+      const updated = this.getTask(existing.id)!;
+      return {
+        task: updated,
+        mode,
+        goalId,
+        goalTitle,
+        threadId: updated.threadId,
+        proposalId,
+        alreadyPromoted: false,
+        supervisionFenced: true,
+        promotedAt,
+      };
+    } catch (err) {
+      const rollbackAt = new Date().toISOString();
+      this.deps.store.db
+        .prepare(
+          `UPDATE steward_tasks SET supervision_fenced = 0, updated_at = ?
+           WHERE id = ? AND promoted_goal_id IS NULL`,
+        )
+        .run(rollbackAt, existing.id);
+      throw err;
+    }
   }
 
   getTask(taskId: string): StewardTaskRecord | null {
@@ -895,6 +1126,9 @@ export class StewardDispatchService {
         updatedAt: now,
         startedAt: null,
         settledAt: null,
+        promotedGoalId: null,
+        promotedAt: null,
+        supervisionFenced: false,
       });
     }
 
@@ -1087,6 +1321,9 @@ export class StewardDispatchService {
       updatedAt: now,
       startedAt: null,
       settledAt: null,
+      promotedGoalId: null,
+      promotedAt: null,
+      supervisionFenced: false,
     };
     this.insertTask(task);
 

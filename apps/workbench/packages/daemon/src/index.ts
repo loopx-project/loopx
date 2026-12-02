@@ -175,6 +175,8 @@ async function main(): Promise<void> {
     manager,
     localSessions,
     adapters,
+    loopx,
+    coreUrl: loopx.coreEndpoint,
     dataDir: config.dataDir,
   });
   const stewardSocketServer = stewardServer(stewardLedger);

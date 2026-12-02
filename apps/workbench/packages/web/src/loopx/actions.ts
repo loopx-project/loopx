@@ -1,11 +1,84 @@
 /**
- * The core's typed actions (`/api/loopx/api/actions`), used for the Goal lifecycle: the UI
- * previews, the person confirms what the preview said, and only then does the apply run. This
- * module is deliberately narrow — `goal.lifecycle` with stop / resume / delete is all the work
- * pages need; other action kinds stay the manager conversation's to propose.
+ * Complete typed-actions client for LoopX Core (`/api/loopx/api/actions`).
+ * Covers all 15 Core `ACTION_KINDS`, preview/apply/reject/defer/cancel/regenerate lifecycles,
+ * HTTP 409 stale detection, and parameter redaction, while preserving `previewLifecycle` /
+ * `applyLifecycle` 100% backward compatibility.
  */
 
+export const CORE_ACTION_KINDS = [
+  'goal.acceptance.check',
+  'goal.create',
+  'goal.update',
+  'goal.lifecycle',
+  'todo.create',
+  'todo.update',
+  'agent.bind',
+  'heartbeat.bind',
+  'monitor.create',
+  'monitor.update',
+  'gate.resolve',
+  'run.correct',
+  'operation.execute',
+  'pr.merge',
+  'team.plan',
+] as const;
+
+export type CoreActionKind = (typeof CORE_ACTION_KINDS)[number];
+
+export const CORE_ACTION_STATUSES = [
+  'preview_ready',
+  'applying',
+  'gated',
+  'failed',
+  'rejected',
+  'deferred',
+  'cancelled',
+  'stale',
+  'applied',
+] as const;
+
+export type CoreActionStatus = (typeof CORE_ACTION_STATUSES)[number] | (string & {});
+export type CoreActionRiskLevel = 'high' | 'medium' | 'low';
 export type LifecycleOperation = 'stop' | 'resume' | 'delete';
+
+export interface CoreActionGate {
+  kind: string;
+  summary: string;
+  nextAction: string | null;
+}
+
+export interface CoreActionStaleDetail {
+  expectedStateFingerprint: string | null;
+  currentStateFingerprint: string | null;
+  detectedAt: string | null;
+}
+
+export interface CoreActionProposal {
+  proposalId: string;
+  actionKind: CoreActionKind;
+  summary: string;
+  status: CoreActionStatus;
+  goalId: string | null;
+  context: Record<string, unknown>;
+  parameters: Record<string, unknown>;
+  /** What the core checked before offering this transition; shown as the review's own words. */
+  evidence: string[];
+  availableTransitions: string[];
+  permissionClassification: string | null;
+  riskLevel: CoreActionRiskLevel;
+  requiresConfirmation: boolean;
+  stale: boolean;
+  staleDetail: CoreActionStaleDetail | null;
+  gate: CoreActionGate | null;
+  error: string | null;
+  regeneratedFrom: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  appliedAt: string | null;
+  rejectedAt: string | null;
+  deferredAt: string | null;
+  cancelledAt: string | null;
+}
 
 export interface LifecycleProposal {
   proposalId: string;
@@ -17,64 +90,484 @@ export interface LifecycleProposal {
   error: string | null;
 }
 
+export interface CoreActionPreviewInput {
+  actionKind: CoreActionKind;
+  summary: string;
+  context?: Record<string, unknown>;
+  parameters?: Record<string, unknown>;
+  goalId?: string | null;
+  idempotencyKey?: string;
+}
+
+export interface CoreActionListFilter {
+  goalId?: string;
+  contextKind?: string;
+  status?: string;
+  signal?: AbortSignal;
+}
+
+const CORE_ACTION_KIND_SET = new Set<string>(CORE_ACTION_KINDS);
+
+const ACTIONABLE_STATUSES = new Set<string>([
+  'preview_ready',
+  'previewed',
+  'pending',
+  'awaiting_confirmation',
+  'gated',
+  'stale',
+  'failed',
+]);
+
+const SENSITIVE_KEY_RE =
+  /(?:^|_)(?:token|secret|password|passwd|api_?key|authorization|auth|credential|credentials|private_?key|cookie)(?:$|_)/i;
+
+export function isCoreActionKind(value: unknown): value is CoreActionKind {
+  return typeof value === 'string' && CORE_ACTION_KIND_SET.has(value);
+}
+
+export function isActionableCoreProposalStatus(status: string): boolean {
+  return ACTIONABLE_STATUSES.has(status);
+}
+
+/** Strip sensitive keys and clip oversized strings before rendering proposal parameters. */
+export function sanitizeProposalParameters(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const normalized = key.replace(/[^a-z0-9]+/gi, '_').toLowerCase();
+    if (!key || SENSITIVE_KEY_RE.test(normalized)) continue;
+    if (typeof value === 'string') {
+      out[key] = value.length > 240 ? `${value.slice(0, 239)}…` : value;
+    } else if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+      out[key] = value;
+    } else if (Array.isArray(value)) {
+      out[key] = value.slice(0, 10).map((item) => {
+        if (typeof item === 'string') return item.length > 160 ? `${item.slice(0, 159)}…` : item;
+        if (typeof item === 'number' || typeof item === 'boolean' || item === null) return item;
+        return sanitizeProposalParameters(item);
+      });
+    } else if (typeof value === 'object') {
+      out[key] = sanitizeProposalParameters(value);
+    }
+  }
+  return out;
+}
+
 export class ActionError extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
+  readonly isStale: boolean;
+  readonly isGated: boolean;
+  readonly proposal: CoreActionProposal | null;
+  readonly gate: CoreActionGate | null;
+
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    opts: {
+      isStale?: boolean;
+      isGated?: boolean;
+      proposal?: CoreActionProposal | null;
+      gate?: CoreActionGate | null;
+    } = {},
+  ) {
     super(message);
+    this.name = 'ActionError';
+    this.proposal = opts.proposal ?? null;
+    this.gate = opts.gate ?? null;
+    this.isStale =
+      opts.isStale ??
+      (status === 409 &&
+        (code === 'action_stale' ||
+          code === 'stale' ||
+          this.proposal?.stale === true ||
+          this.proposal?.status === 'stale'));
+    this.isGated =
+      opts.isGated ??
+      (status === 409 && (code === 'protected_action' || code === 'action_preview_gate'));
   }
 }
 
-async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    headers: { Authorization: `Bearer ${token ?? ''}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
-  });
-  const json = await res.json().catch(() => ({})) as Record<string, unknown>;
-  if (!res.ok) {
-    const code = typeof json.error_code === 'string' ? json.error_code : `http_${res.status}`;
-    const detail = typeof json.error === 'string' && json.error.trim() ? json.error : `HTTP ${res.status}`;
-    throw new ActionError(res.status, code, detail);
-  }
-  return json as T;
+function parseGate(raw: unknown): CoreActionGate | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const g = raw as Record<string, unknown>;
+  const summary = typeof g.summary === 'string' ? g.summary.trim() : '';
+  if (!summary) return null;
+  return {
+    kind: typeof g.kind === 'string' && g.kind.trim() ? g.kind.trim() : 'protected_action',
+    summary,
+    nextAction: typeof g.next_action === 'string' && g.next_action.trim() ? g.next_action.trim() : null,
+  };
 }
 
-function parseProposal(raw: unknown): LifecycleProposal {
+function parseStaleDetail(raw: unknown): CoreActionStaleDetail | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const s = raw as Record<string, unknown>;
+  return {
+    expectedStateFingerprint:
+      typeof s.expected_state_fingerprint === 'string' ? s.expected_state_fingerprint : null,
+    currentStateFingerprint:
+      typeof s.current_state_fingerprint === 'string' ? s.current_state_fingerprint : null,
+    detectedAt: typeof s.detected_at === 'string' ? s.detected_at : null,
+  };
+}
+
+function deriveRiskLevel(
+  actionKind: CoreActionKind,
+  permissionClassification: string | null,
+  parameters: Record<string, unknown>,
+  hasGate: boolean,
+): CoreActionRiskLevel {
+  if (
+    permissionClassification === 'protected' ||
+    actionKind === 'pr.merge' ||
+    actionKind === 'operation.execute' ||
+    (actionKind === 'goal.lifecycle' && parameters.operation === 'delete') ||
+    hasGate
+  ) {
+    return 'high';
+  }
+  if (permissionClassification === 'read_only' || actionKind === 'goal.acceptance.check') {
+    return 'low';
+  }
+  return 'medium';
+}
+
+export function parseCoreActionProposal(raw: unknown): CoreActionProposal {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new ActionError(502, 'bad_proposal', 'the core did not return a proposal');
+  }
+  const record = raw as Record<string, unknown>;
+  const proposalId = typeof record.proposal_id === 'string' ? record.proposal_id.trim() : '';
+  if (!proposalId) {
+    throw new ActionError(502, 'bad_proposal', 'the proposal has no id');
+  }
+  const rawKind = typeof record.action_kind === 'string' ? record.action_kind.trim() : '';
+  if (!isCoreActionKind(rawKind)) {
+    throw new ActionError(502, 'unsupported_action_kind', `unsupported action_kind: ${rawKind || '<empty>'}`);
+  }
+
+  const status = typeof record.status === 'string' && record.status.trim() ? record.status.trim() : 'unknown';
+  const context =
+    record.context && typeof record.context === 'object' && !Array.isArray(record.context)
+      ? sanitizeProposalParameters(record.context)
+      : {};
+  const parameters = sanitizeProposalParameters(record.normalized_parameters ?? record.parameters);
+  const goalId =
+    (typeof context.goal_id === 'string' && context.goal_id.trim()) ||
+    (typeof parameters.goal_id === 'string' && parameters.goal_id.trim()) ||
+    (typeof record.goal_id === 'string' && record.goal_id.trim()) ||
+    null;
+
+  const evidence = Array.isArray(record.validation_evidence)
+    ? record.validation_evidence.flatMap((item) => {
+        if (typeof item === 'string' && item.trim()) return [item.trim()];
+        if (item && typeof item === 'object' && typeof (item as { summary?: unknown }).summary === 'string') {
+          const text = (item as { summary: string }).summary.trim();
+          return text ? [text] : [];
+        }
+        return [];
+      })
+    : [];
+
+  const availableTransitions = Array.isArray(record.available_transitions)
+    ? record.available_transitions.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+
+  const permissionClassification =
+    typeof record.permission_classification === 'string' && record.permission_classification.trim()
+      ? record.permission_classification.trim()
+      : null;
+
+  const gate = parseGate(record.gate);
+  const staleDetail = parseStaleDetail(record.stale);
+  const stale = status === 'stale' || (record.stale !== null && record.stale !== undefined && record.stale !== false);
+
+  const failureObj =
+    record.failure && typeof record.failure === 'object' && !Array.isArray(record.failure)
+      ? (record.failure as Record<string, unknown>)
+      : null;
+  const errorObj =
+    record.error && typeof record.error === 'object' && !Array.isArray(record.error)
+      ? (record.error as Record<string, unknown>)
+      : null;
+  const error =
+    (failureObj && typeof failureObj.message === 'string' && failureObj.message.trim()) ||
+    (errorObj && typeof errorObj.message === 'string' && errorObj.message.trim()) ||
+    (typeof record.error === 'string' && record.error.trim()) ||
+    null;
+
+  const rawRisk = typeof record.risk_level === 'string' ? record.risk_level.trim().toLowerCase() : '';
+  const riskLevel: CoreActionRiskLevel =
+    rawRisk === 'high' || rawRisk === 'medium' || rawRisk === 'low'
+      ? rawRisk
+      : deriveRiskLevel(rawKind, permissionClassification, parameters, gate !== null);
+
+  const requiresConfirmation =
+    typeof record.requires_confirmation === 'boolean'
+      ? record.requires_confirmation
+      : permissionClassification === 'protected' ||
+        permissionClassification === 'durable_write' ||
+        availableTransitions.includes('apply') ||
+        rawKind === 'operation.execute';
+
+  return {
+    proposalId,
+    actionKind: rawKind,
+    summary: typeof record.summary === 'string' ? record.summary : '',
+    status,
+    goalId,
+    context,
+    parameters,
+    evidence,
+    availableTransitions,
+    permissionClassification,
+    riskLevel,
+    requiresConfirmation,
+    stale,
+    staleDetail,
+    gate,
+    error,
+    regeneratedFrom:
+      typeof record.regenerated_from === 'string' && record.regenerated_from.trim()
+        ? record.regenerated_from.trim()
+        : null,
+    createdAt: typeof record.created_at === 'string' ? record.created_at : null,
+    updatedAt: typeof record.updated_at === 'string' ? record.updated_at : null,
+    appliedAt: typeof record.applied_at === 'string' ? record.applied_at : null,
+    rejectedAt: typeof record.rejected_at === 'string' ? record.rejected_at : null,
+    deferredAt: typeof record.deferred_at === 'string' ? record.deferred_at : null,
+    cancelledAt: typeof record.cancelled_at === 'string' ? record.cancelled_at : null,
+  };
+}
+
+function parseLifecycleProposal(raw: unknown): LifecycleProposal {
   if (typeof raw !== 'object' || raw === null) throw new ActionError(502, 'bad_proposal', 'the core did not return a proposal');
   const record = raw as Record<string, unknown>;
   if (typeof record.proposal_id !== 'string' || !record.proposal_id) throw new ActionError(502, 'bad_proposal', 'the proposal has no id');
+  const failureObj =
+    record.failure && typeof record.failure === 'object' ? (record.failure as { message?: unknown }) : null;
+  const errorObj =
+    record.error && typeof record.error === 'object' ? (record.error as { message?: unknown }) : null;
   return {
     proposalId: record.proposal_id,
     summary: typeof record.summary === 'string' ? record.summary : '',
     status: typeof record.status === 'string' ? record.status : 'unknown',
     evidence: Array.isArray(record.validation_evidence)
-      ? record.validation_evidence.flatMap(item => (typeof item === 'string' && item.trim() ? [item] : []))
+      ? record.validation_evidence.flatMap((item) => (typeof item === 'string' && item.trim() ? [item] : []))
       : [],
-    stale: record.status === 'stale',
-    error: record.error && typeof record.error === 'object' && typeof (record.error as { message?: unknown }).message === 'string'
-      ? (record.error as { message: string }).message
-      : null,
+    stale: record.status === 'stale' || Boolean(record.stale),
+    error:
+      (failureObj && typeof failureObj.message === 'string' ? failureObj.message : null) ??
+      (errorObj && typeof errorObj.message === 'string' ? errorObj.message : null),
   };
 }
 
-/** Preview one lifecycle transition. Nothing changes on the Goal until the apply. */
-export async function previewLifecycle(token: string | undefined, goalId: string, operation: LifecycleOperation, options: { summary: string; signal?: AbortSignal }): Promise<LifecycleProposal> {
+async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token ?? ''}`,
+      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      ...init.headers,
+    },
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const code = typeof json.error_code === 'string' ? json.error_code : `http_${res.status}`;
+    const detail = typeof json.error === 'string' && json.error.trim() ? json.error : `HTTP ${res.status}`;
+    let parsedProposal: CoreActionProposal | null = null;
+    if (json.proposal && typeof json.proposal === 'object') {
+      try {
+        parsedProposal = parseCoreActionProposal(json.proposal);
+      } catch {
+        parsedProposal = null;
+      }
+    }
+    const gate = parseGate(json.gate) ?? parsedProposal?.gate ?? null;
+    const isStale =
+      res.status === 409 &&
+      (code === 'action_stale' ||
+        code === 'stale' ||
+        parsedProposal?.stale === true ||
+        parsedProposal?.status === 'stale');
+    throw new ActionError(res.status, code, detail, {
+      isStale,
+      proposal: parsedProposal,
+      gate,
+    });
+  }
+  return json as T;
+}
+
+function makeIdempotencyKey(): string {
+  const raw =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `wb-${raw.replaceAll('-', '').slice(0, 24)}`;
+}
+
+/** List Core TypedAction proposals, optionally filtered by goalId, contextKind, or status. */
+export async function listCoreActions(
+  token: string | undefined,
+  filter: CoreActionListFilter = {},
+): Promise<CoreActionProposal[]> {
+  const params = new URLSearchParams();
+  if (filter.goalId) params.set('goal_id', filter.goalId);
+  if (filter.contextKind) params.set('context_kind', filter.contextKind);
+  if (filter.status) params.set('status', filter.status);
+  const query = params.toString();
+  const envelope = await call<{ proposals?: unknown[] }>(
+    token,
+    `/api/loopx/api/actions${query ? `?${query}` : ''}`,
+    { method: 'GET', signal: filter.signal },
+  );
+  const rawList = Array.isArray(envelope.proposals) ? envelope.proposals : [];
+  const parsed: CoreActionProposal[] = [];
+  for (const item of rawList) {
+    try {
+      parsed.push(parseCoreActionProposal(item));
+    } catch {
+      // Skip malformed or unrecognized future action kinds rather than failing the whole list.
+    }
+  }
+  return parsed;
+}
+
+/** Fetch a single Core TypedAction proposal by ID. */
+export async function getCoreAction(
+  token: string | undefined,
+  proposalId: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<CoreActionProposal> {
+  const envelope = await call<{ proposal?: unknown }>(
+    token,
+    `/api/loopx/api/actions/${encodeURIComponent(proposalId)}`,
+    { method: 'GET', signal: opts.signal },
+  );
+  return parseCoreActionProposal(envelope.proposal);
+}
+
+/** Preview any of the 15 Core TypedActions without applying mutations. */
+export async function previewCoreAction(
+  token: string | undefined,
+  input: CoreActionPreviewInput,
+  opts: { signal?: AbortSignal } = {},
+): Promise<CoreActionProposal> {
+  const context =
+    input.context ??
+    (input.goalId ? { kind: 'goal', goal_id: input.goalId } : { kind: 'manager', goal_id: null });
   const envelope = await call<{ proposal?: unknown }>(token, '/api/loopx/api/actions/preview', {
-    method: 'POST', signal: options.signal,
+    method: 'POST',
+    signal: opts.signal,
+    body: JSON.stringify({
+      action_kind: input.actionKind,
+      summary: input.summary,
+      context,
+      normalized_parameters: input.parameters ?? {},
+      idempotency_key: input.idempotencyKey ?? makeIdempotencyKey(),
+    }),
+  });
+  return parseCoreActionProposal(envelope.proposal);
+}
+
+/** Apply a previewed Core TypedAction. Throws ActionError with `isStale=true` on HTTP 409 stale. */
+export async function applyCoreAction(
+  token: string | undefined,
+  proposalId: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<CoreActionProposal> {
+  const envelope = await call<{ proposal?: unknown }>(
+    token,
+    `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`,
+    { method: 'POST', body: '{}', signal: opts.signal },
+  );
+  return parseCoreActionProposal(envelope.proposal);
+}
+
+/** Reject a Core TypedAction proposal. */
+export async function rejectCoreAction(
+  token: string | undefined,
+  proposalId: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<CoreActionProposal> {
+  const envelope = await call<{ proposal?: unknown }>(
+    token,
+    `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/reject`,
+    { method: 'POST', body: '{}', signal: opts.signal },
+  );
+  return parseCoreActionProposal(envelope.proposal);
+}
+
+/** Defer a Core TypedAction proposal for later review. */
+export async function deferCoreAction(
+  token: string | undefined,
+  proposalId: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<CoreActionProposal> {
+  const envelope = await call<{ proposal?: unknown }>(
+    token,
+    `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/defer`,
+    { method: 'POST', body: '{}', signal: opts.signal },
+  );
+  return parseCoreActionProposal(envelope.proposal);
+}
+
+/** Cancel a Core TypedAction proposal. */
+export async function cancelCoreAction(
+  token: string | undefined,
+  proposalId: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<CoreActionProposal> {
+  const envelope = await call<{ proposal?: unknown }>(
+    token,
+    `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/cancel`,
+    { method: 'POST', body: '{}', signal: opts.signal },
+  );
+  return parseCoreActionProposal(envelope.proposal);
+}
+
+/** Regenerate a stale/failed/gated/rejected proposal into a fresh preview proposal. */
+export async function regenerateCoreAction(
+  token: string | undefined,
+  proposalId: string,
+  opts: { signal?: AbortSignal } = {},
+): Promise<CoreActionProposal> {
+  const envelope = await call<{ proposal?: unknown }>(
+    token,
+    `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/regenerate`,
+    { method: 'POST', body: '{}', signal: opts.signal },
+  );
+  return parseCoreActionProposal(envelope.proposal);
+}
+
+/** Preview one lifecycle transition. Nothing changes on the Goal until the apply. */
+export async function previewLifecycle(
+  token: string | undefined,
+  goalId: string,
+  operation: LifecycleOperation,
+  options: { summary: string; signal?: AbortSignal },
+): Promise<LifecycleProposal> {
+  const envelope = await call<{ proposal?: unknown }>(token, '/api/loopx/api/actions/preview', {
+    method: 'POST',
+    signal: options.signal,
     body: JSON.stringify({
       action_kind: 'goal.lifecycle',
       summary: options.summary,
       context: { kind: 'goal', goal_id: goalId },
       normalized_parameters: { goal_id: goalId, operation },
-      // The core requires one compact opaque id per preview; a fresh UUID is exactly that.
-      idempotency_key: `wb-${(crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`).replaceAll('-', '').slice(0, 24)}`,
+      idempotency_key: makeIdempotencyKey(),
     }),
   });
-  return parseProposal(envelope.proposal);
+  return parseLifecycleProposal(envelope.proposal);
 }
 
 /** Apply a previewed transition. A stale or gated proposal comes back as an error, never as success. */
 export async function applyLifecycle(token: string | undefined, proposalId: string): Promise<LifecycleProposal> {
-  const envelope = await call<{ proposal?: unknown }>(token, `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`, {
-    method: 'POST', body: '{}',
-  });
-  return parseProposal(envelope.proposal);
+  const envelope = await call<{ proposal?: unknown }>(
+    token,
+    `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`,
+    { method: 'POST', body: '{}' },
+  );
+  return parseLifecycleProposal(envelope.proposal);
 }

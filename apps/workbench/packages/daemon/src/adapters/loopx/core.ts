@@ -9,14 +9,14 @@ export class CoreError extends Error {
   constructor(readonly status: number, message: string, readonly code?: string, readonly body?: unknown) { super(message); }
 }
 
-export async function coreJson<T = any>(path: string, init: { method?: string; body?: unknown } = {}, core: URL = coreUrl()): Promise<T> {
+export async function coreJson<T = any>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}, core: URL = coreUrl()): Promise<T> {
   let res: Response;
   try {
     res = await fetch(new URL(path, core), {
       method: init.method ?? (init.body === undefined ? 'GET' : 'POST'),
       headers: init.body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
-      signal: AbortSignal.timeout(60000),
+      signal: AbortSignal.timeout(init.timeoutMs ?? 60000),
     });
   } catch (err) {
     throw new CoreError(502, `LoopX 核心不可用（${core.origin}）：${err instanceof Error ? err.message : err}`, 'loopx_core_unavailable');

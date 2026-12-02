@@ -16,18 +16,36 @@ export interface GeneralSettings {
   ledgerCapture?: boolean;
 }
 
+import type { CoreActionKind, CoreActionRiskLevel } from './loopx/actions';
+
 export type StewardLedgerPhase = 'running' | 'needs_user' | 'blocked' | 'idle_open' | 'done_recent';
+export type StewardGovernanceTier = 'goal' | 'supervised' | 'observed';
 
 export interface StewardSourceHealthEntry {
   status: 'ok' | 'stale' | 'unavailable';
   reason?: string;
+  error?: string;
   scannedAt?: string | null;
   itemCount?: number;
 }
 
+export interface StewardCoreGoalProjection {
+  goalId: string;
+  status: string;
+  activationState: string;
+  waitingOn: string | null;
+  userTodosOpen: number;
+  agentTodosOpen: number;
+  topTodo: string | null;
+  recommendedAction: string | null;
+  linkedThreadIds: string[];
+  linkedTaskIds: string[];
+}
+
 export interface StewardLedgerItem {
   id: string;
-  kind: 'workbench_thread' | 'local_session';
+  kind: 'core_goal' | 'workbench_thread' | 'local_session';
+  governanceTier?: StewardGovernanceTier;
   phase: StewardLedgerPhase;
   title: string;
   agent: string;
@@ -35,9 +53,28 @@ export interface StewardLedgerItem {
   updatedAt: string | null;
   goalId: string | null;
   goalTitle: string | null;
+  linkedGoalId?: string | null;
+  taskId?: string | null;
+  taskStatus?: string | null;
+  promotedGoalId?: string | null;
+  supervisionFenced?: boolean;
   summary: string | null;
   chainIds: string[];
+  task?: {
+    taskId: string;
+    planId: string | null;
+    status: string;
+    doneWhen: string[];
+    ownerStep: StewardOwnerStep | null;
+    workspacePolicy: string;
+    queuedBehindTaskId: string | null;
+    promotedGoalId?: string | null;
+    promotedAt?: string | null;
+    supervisionFenced?: boolean;
+  } | null;
+  coreGoal?: StewardCoreGoalProjection | null;
   jumpTarget:
+    | { kind: 'goal'; goalId: string; threadId?: string | null }
     | { kind: 'thread'; threadId: string }
     | { kind: 'local_session'; agent: string; sessionId: string; cwd: string };
 }
@@ -47,16 +84,56 @@ export interface StewardLedgerSnapshot {
   generatedAt: string;
   ledgerCapture: boolean;
   sourceHealth: {
+    coreGoals?: StewardSourceHealthEntry;
+    workbenchThreads: StewardSourceHealthEntry;
+    localSessions: StewardSourceHealthEntry;
+  };
+  sources?: {
+    coreGoals: StewardSourceHealthEntry;
     workbenchThreads: StewardSourceHealthEntry;
     localSessions: StewardSourceHealthEntry;
   };
   coverage: {
+    coreGoals?: 'complete' | 'unavailable';
     workbenchThreads: 'complete' | 'unavailable';
     localSessions: 'complete' | 'unavailable';
   };
   counts: Record<StewardLedgerPhase, number>;
+  tierCounts?: Record<StewardGovernanceTier, number>;
   items: StewardLedgerItem[];
   nextCursor: string | null;
+}
+
+export interface StewardPromoteTaskInput {
+  mode: 'attach' | 'create';
+  goalId?: string;
+  title?: string;
+  objective?: string;
+  completion?: string;
+  boundary?: string;
+  permission?: 'read_only' | 'workspace_auto';
+  cwd?: string;
+  agent?: string;
+}
+
+export interface StewardPromoteTaskResult {
+  task: {
+    id: string;
+    title: string;
+    status: string;
+    threadId: string | null;
+    promotedGoalId: string | null;
+    promotedAt: string | null;
+    supervisionFenced: boolean;
+  };
+  mode: 'attach' | 'create';
+  goalId: string;
+  goalTitle: string;
+  threadId: string | null;
+  proposalId: string | null;
+  alreadyPromoted: boolean;
+  supervisionFenced: true;
+  promotedAt: string;
 }
 
 export interface StewardSessionFindHit {
@@ -229,6 +306,27 @@ export type StewardInlineCard =
       findings: StewardReviewFinding[];
       doneWhen: string[];
       updatedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'core_action_proposal';
+      proposalId: string;
+      actionKind: CoreActionKind;
+      summary: string;
+      status: string;
+      goalId: string | null;
+      parameters: Record<string, unknown>;
+      evidence: string[];
+      availableTransitions: string[];
+      permissionClassification: string | null;
+      riskLevel: CoreActionRiskLevel;
+      requiresConfirmation: boolean;
+      stale: boolean;
+      gate: { kind: string; summary: string; nextAction: string | null } | null;
+      error: string | null;
+      regeneratedFrom: string | null;
+      createdAt: string | null;
+      updatedAt: string | null;
     };
 
 export interface StewardSurfaceItem {
@@ -246,14 +344,24 @@ export interface StewardSurfaceItem {
   updatedAt: string;
 }
 
+export interface StewardSurfaceSourceHealth {
+  status: 'ok' | 'unavailable';
+  itemCount?: number;
+  error?: string;
+}
+
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   counts: {
     needsYou: number;
+    coreActions?: number;
     inProgress: number;
     stewardReviewing: number;
     openConcerns: number;
     dueFollowups: number;
+  };
+  sources?: {
+    coreActions?: StewardSurfaceSourceHealth;
   };
   inlineCards: StewardInlineCard[];
   inProgress: StewardSurfaceItem[];
@@ -1628,6 +1736,9 @@ export class Api {
     body: { action?: 'accept' | 'rework'; feedback?: string } = {},
   ): Promise<unknown> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
+  }
+  stewardPromoteTask(taskId: string, body: StewardPromoteTaskInput): Promise<StewardPromoteTaskResult> {
+    return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/promote-goal`, body);
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }

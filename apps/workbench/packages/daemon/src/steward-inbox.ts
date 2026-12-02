@@ -1,10 +1,191 @@
 import { randomUUID } from 'node:crypto';
 import type { UserQuestion } from './adapters/types.js';
+import { coreJson } from './adapters/loopx/core.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
 import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
 import type { StewardReviewFinding, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
+
+export const CORE_ACTION_KINDS = [
+  'goal.acceptance.check',
+  'goal.create',
+  'goal.update',
+  'goal.lifecycle',
+  'todo.create',
+  'todo.update',
+  'agent.bind',
+  'heartbeat.bind',
+  'monitor.create',
+  'monitor.update',
+  'gate.resolve',
+  'run.correct',
+  'operation.execute',
+  'pr.merge',
+  'team.plan',
+] as const;
+export type CoreActionKind = (typeof CORE_ACTION_KINDS)[number];
+export type CoreActionRiskLevel = 'high' | 'medium' | 'low';
+
+const CORE_ACTION_KIND_SET = new Set<string>(CORE_ACTION_KINDS);
+const ACTIONABLE_CORE_PROPOSAL_STATUSES = new Set<string>([
+  'preview_ready',
+  'previewed',
+  'pending',
+  'awaiting_confirmation',
+  'gated',
+  'stale',
+  'failed',
+]);
+const SENSITIVE_PARAM_KEY_RE =
+  /(?:^|_)(?:token|secret|password|passwd|api_?key|authorization|auth|credential|credentials|private_?key|cookie)(?:$|_)/i;
+const DEFAULT_CORE_ACTIONS_TIMEOUT_MS = 2000;
+
+export function sanitizeCoreActionParams(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const norm = key.replace(/[^a-z0-9]+/gi, '_').toLowerCase();
+    if (!key || SENSITIVE_PARAM_KEY_RE.test(norm)) continue;
+    if (typeof value === 'string') {
+      out[key] = value.length > 240 ? `${value.slice(0, 239)}…` : value;
+    } else if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+      out[key] = value;
+    } else if (Array.isArray(value)) {
+      out[key] = value.slice(0, 10).map((item) => {
+        if (typeof item === 'string') return item.length > 160 ? `${item.slice(0, 159)}…` : item;
+        if (typeof item === 'number' || typeof item === 'boolean' || item === null) return item;
+        return sanitizeCoreActionParams(item);
+      });
+    } else if (typeof value === 'object') {
+      out[key] = sanitizeCoreActionParams(value);
+    }
+  }
+  return out;
+}
+
+function deriveCoreActionRisk(
+  actionKind: CoreActionKind,
+  permissionClassification: string | null,
+  params: Record<string, unknown>,
+  hasGate: boolean,
+): CoreActionRiskLevel {
+  if (
+    permissionClassification === 'protected' ||
+    actionKind === 'pr.merge' ||
+    actionKind === 'operation.execute' ||
+    (actionKind === 'goal.lifecycle' && params.operation === 'delete') ||
+    hasGate
+  ) {
+    return 'high';
+  }
+  if (permissionClassification === 'read_only' || actionKind === 'goal.acceptance.check') {
+    return 'low';
+  }
+  return 'medium';
+}
+
+function parseCoreActionCard(raw: unknown): Extract<StewardInlineCard, { kind: 'core_action_proposal' }> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const proposalId = typeof r.proposal_id === 'string' ? r.proposal_id.trim() : '';
+  const actionKind = typeof r.action_kind === 'string' ? r.action_kind.trim() : '';
+  if (!proposalId || !CORE_ACTION_KIND_SET.has(actionKind)) return null;
+
+  const status = typeof r.status === 'string' ? r.status.trim() : '';
+  if (!ACTIONABLE_CORE_PROPOSAL_STATUSES.has(status)) return null;
+
+  const context = r.context && typeof r.context === 'object' && !Array.isArray(r.context)
+    ? (r.context as Record<string, unknown>)
+    : {};
+  const rawParams = r.normalized_parameters ?? r.parameters;
+  const parameters = sanitizeCoreActionParams(rawParams);
+  const rawGoalId =
+    (typeof context.goal_id === 'string' && context.goal_id.trim()) ||
+    (typeof parameters.goal_id === 'string' && parameters.goal_id.trim()) ||
+    (typeof r.goal_id === 'string' && r.goal_id.trim()) ||
+    null;
+
+  const evidence = Array.isArray(r.validation_evidence)
+    ? r.validation_evidence.flatMap((item) => {
+        if (typeof item === 'string' && item.trim()) return [item.trim()];
+        if (item && typeof item === 'object' && typeof (item as { summary?: unknown }).summary === 'string') {
+          const s = (item as { summary: string }).summary.trim();
+          return s ? [s] : [];
+        }
+        return [];
+      })
+    : [];
+
+  const availableTransitions = Array.isArray(r.available_transitions)
+    ? r.available_transitions.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : [];
+
+  const permissionClassification =
+    typeof r.permission_classification === 'string' && r.permission_classification.trim()
+      ? r.permission_classification.trim()
+      : null;
+
+  const rawGate = r.gate && typeof r.gate === 'object' && !Array.isArray(r.gate)
+    ? (r.gate as Record<string, unknown>)
+    : null;
+  const gate =
+    rawGate && typeof rawGate.summary === 'string' && rawGate.summary.trim()
+      ? {
+          kind: typeof rawGate.kind === 'string' ? rawGate.kind : 'protected_action',
+          summary: rawGate.summary.trim(),
+          nextAction: typeof rawGate.next_action === 'string' && rawGate.next_action.trim() ? rawGate.next_action.trim() : null,
+        }
+      : null;
+
+  const rawFailure = r.failure && typeof r.failure === 'object' && !Array.isArray(r.failure)
+    ? (r.failure as Record<string, unknown>)
+    : null;
+  const rawError = r.error && typeof r.error === 'object' && !Array.isArray(r.error)
+    ? (r.error as Record<string, unknown>)
+    : null;
+  const error =
+    (rawFailure && typeof rawFailure.message === 'string' && rawFailure.message.trim()) ||
+    (rawError && typeof rawError.message === 'string' && rawError.message.trim()) ||
+    (typeof r.error === 'string' && r.error.trim()) ||
+    null;
+
+  const stale = status === 'stale' || (r.stale !== null && r.stale !== undefined && r.stale !== false);
+  const rawRisk = typeof r.risk_level === 'string' ? r.risk_level.trim().toLowerCase() : '';
+  const riskLevel: CoreActionRiskLevel =
+    rawRisk === 'high' || rawRisk === 'medium' || rawRisk === 'low'
+      ? rawRisk
+      : deriveCoreActionRisk(actionKind as CoreActionKind, permissionClassification, parameters, gate !== null);
+  const requiresConfirmation =
+    typeof r.requires_confirmation === 'boolean'
+      ? r.requires_confirmation
+      : permissionClassification === 'protected' ||
+        permissionClassification === 'durable_write' ||
+        availableTransitions.includes('apply') ||
+        actionKind === 'operation.execute';
+
+  return {
+    id: `core_action:${proposalId}`,
+    kind: 'core_action_proposal',
+    proposalId,
+    actionKind: actionKind as CoreActionKind,
+    summary: typeof r.summary === 'string' && r.summary.trim() ? r.summary.trim() : actionKind,
+    status,
+    goalId: rawGoalId,
+    parameters,
+    evidence,
+    availableTransitions,
+    permissionClassification,
+    riskLevel,
+    requiresConfirmation,
+    stale,
+    gate,
+    error,
+    regeneratedFrom: typeof r.regenerated_from === 'string' && r.regenerated_from.trim() ? r.regenerated_from.trim() : null,
+    createdAt: typeof r.created_at === 'string' ? r.created_at : null,
+    updatedAt: typeof r.updated_at === 'string' ? r.updated_at : null,
+  };
+}
 
 export const STEWARD_CONCERN_STATUSES = ['open', 'reported', 'cancelled'] as const;
 export type StewardConcernStatus = (typeof STEWARD_CONCERN_STATUSES)[number];
@@ -131,6 +312,27 @@ export type StewardInlineCard =
       findings: StewardReviewFinding[];
       doneWhen: string[];
       updatedAt: string;
+    }
+  | {
+      id: string;
+      kind: 'core_action_proposal';
+      proposalId: string;
+      actionKind: CoreActionKind;
+      summary: string;
+      status: string;
+      goalId: string | null;
+      parameters: Record<string, unknown>;
+      evidence: string[];
+      availableTransitions: string[];
+      permissionClassification: string | null;
+      riskLevel: CoreActionRiskLevel;
+      requiresConfirmation: boolean;
+      stale: boolean;
+      gate: { kind: string; summary: string; nextAction: string | null } | null;
+      error: string | null;
+      regeneratedFrom: string | null;
+      createdAt: string | null;
+      updatedAt: string | null;
     };
 
 export interface StewardSurfaceItem {
@@ -148,14 +350,24 @@ export interface StewardSurfaceItem {
   updatedAt: string;
 }
 
+export interface StewardSurfaceSourceHealth {
+  status: 'ok' | 'unavailable';
+  itemCount?: number;
+  error?: string;
+}
+
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   counts: {
     needsYou: number;
+    coreActions: number;
     inProgress: number;
     stewardReviewing: number;
     openConcerns: number;
     dueFollowups: number;
+  };
+  sources: {
+    coreActions: StewardSurfaceSourceHealth;
   };
   inlineCards: StewardInlineCard[];
   inProgress: StewardSurfaceItem[];
@@ -227,6 +439,13 @@ export interface StewardInboxDeps {
   manager: ThreadManager;
   dispatch: StewardDispatchService;
   supervision?: StewardSupervisionService;
+  coreUrl?: URL | null;
+}
+
+export interface StewardSurfaceOptions {
+  nowMs?: number;
+  coreUrl?: URL | null;
+  timeoutMs?: number;
 }
 
 /**
@@ -553,14 +772,70 @@ export class StewardInboxService {
     return Number(row?.cnt ?? 0);
   }
 
+  private async fetchCoreActionCards(
+    core: URL | null | undefined,
+    timeoutMs: number,
+  ): Promise<{
+    cards: Array<Extract<StewardInlineCard, { kind: 'core_action_proposal' }>>;
+    health: StewardSurfaceSourceHealth;
+  }> {
+    if (!core) {
+      return {
+        cards: [],
+        health: { status: 'unavailable', error: 'core_not_configured' },
+      };
+    }
+    try {
+      const payload = await coreJson<{ proposals?: unknown[] }>('/api/actions', { timeoutMs }, core);
+      const rawList = Array.isArray(payload?.proposals) ? payload.proposals : [];
+      const supersededIds = new Set<string>();
+      for (const item of rawList) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const from = (item as Record<string, unknown>).regenerated_from;
+          if (typeof from === 'string' && from.trim()) supersededIds.add(from.trim());
+        }
+      }
+      const cards: Array<Extract<StewardInlineCard, { kind: 'core_action_proposal' }>> = [];
+      for (const item of rawList) {
+        const card = parseCoreActionCard(item);
+        if (!card) continue;
+        // Skip stale proposals already superseded by a regenerated proposal.
+        if (card.stale && supersededIds.has(card.proposalId)) continue;
+        cards.push(card);
+      }
+      return {
+        cards,
+        health: { status: 'ok', itemCount: cards.length },
+      };
+    } catch (err) {
+      return {
+        cards: [],
+        health: {
+          status: 'unavailable',
+          error: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
   /**
    * Server-computed single-pane projection for StewardConversation:
-   * separates true owner-actionable cards (`needsYou`) from `inProgress` and `stewardReviewing`.
+   * separates true owner-actionable cards (`needsYou`, including fail-open Core TypedActions)
+   * from `inProgress` and `stewardReviewing`.
    */
-  surface(nowMs = Date.now()): StewardSurfaceSnapshot {
+  async surface(nowMsOrOpts: number | StewardSurfaceOptions = Date.now()): Promise<StewardSurfaceSnapshot> {
+    const opts: StewardSurfaceOptions =
+      typeof nowMsOrOpts === 'number' ? { nowMs: nowMsOrOpts } : (nowMsOrOpts ?? {});
+    const nowMs = opts.nowMs ?? Date.now();
+    const effectiveCoreUrl = opts.coreUrl !== undefined ? opts.coreUrl : (this.deps.coreUrl ?? null);
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_CORE_ACTIONS_TIMEOUT_MS;
+
     this.promoteDueFollowups(nowMs);
     const nowIso = new Date(nowMs).toISOString();
     const inlineCards: StewardInlineCard[] = [];
+
+    const coreResult = await this.fetchCoreActionCards(effectiveCoreUrl, timeoutMs);
+    inlineCards.push(...coreResult.cards);
 
     const allTasks = this.deps.dispatch.listTasks({ limit: 200 });
     const pendingPlans = new Map<string, StewardTaskRecord[]>();
@@ -748,6 +1023,8 @@ export class StewardInboxService {
       } else if (
         task.status === 'idle' &&
         !task.readonly &&
+        !task.supervisionFenced &&
+        task.promotedGoalId === null &&
         task.doneWhen.length > 0 &&
         !escalatedTaskIds.has(task.id) &&
         !(task.threadId && supervisionThreadsInNeedsYou.has(task.threadId))
@@ -821,10 +1098,14 @@ export class StewardInboxService {
       generatedAt: nowIso,
       counts: {
         needsYou: inlineCards.length,
+        coreActions: coreResult.cards.length,
         inProgress: inProgress.length,
         stewardReviewing: stewardReviewing.length,
         openConcerns: openConcerns.length,
         dueFollowups: dueFollowupsCount,
+      },
+      sources: {
+        coreActions: coreResult.health,
       },
       inlineCards,
       inProgress,

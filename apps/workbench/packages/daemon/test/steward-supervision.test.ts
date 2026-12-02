@@ -315,7 +315,7 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
     assert.equal(t1.retriesScheduled, 1);
     assert.equal(t1.retriesTriggered, 0);
     // While waiting for automatic retry, thread appears in inProgress (retrying), NOT needsYou.
-    const surfWaiting = h.ledger.inbox.surface(h.now());
+    const surfWaiting = await h.ledger.inbox.surface(h.now());
     assert.equal(surfWaiting.counts.needsYou, 0);
     assert.equal(surfWaiting.inProgress.some((item) => item.threadId === th429Id && item.status === 'retrying'), true);
 
@@ -349,7 +349,7 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
     assert.equal(h.store.getThread(ordinaryChat.id)?.status, 'error', 'ordinary chat preserves its original error state');
     assert.equal(h.ledger.supervision.status().scheduledRetries.length, 0);
     assert.equal(
-      h.ledger.inbox.surface(h.now()).inlineCards.some((c) => c.kind === 'supervision_alert' && c.threadId === ordinaryChat.id),
+      (await h.ledger.inbox.surface(h.now())).inlineCards.some((c) => c.kind === 'supervision_alert' && c.threadId === ordinaryChat.id),
       false,
     );
 
@@ -363,7 +363,7 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
 
     const t3 = await h.ledger.supervision.tick(h.now());
     assert.equal(t3.retriesScheduled, 0);
-    const surfAuth = h.ledger.inbox.surface(h.now());
+    const surfAuth = await h.ledger.inbox.surface(h.now());
     assert.equal(
       surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuthId),
       true,
@@ -392,7 +392,7 @@ test('30s rule-first tick: no_progress loop detection and verbatim free-text que
 
     const tickLoop = await h.ledger.supervision.tick(h.now());
     assert.equal(tickLoop.noProgressDetected, 1);
-    const surfLoop = h.ledger.inbox.surface(h.now());
+    const surfLoop = await h.ledger.inbox.surface(h.now());
     assert.equal(
       surfLoop.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'no_progress' && c.threadId === thLoop.id),
       true,
@@ -532,7 +532,7 @@ test('independent reviewer bounds auto-rework to <=2 rounds, escalates on 3rd fa
     assert.equal(h.adapter.prompts.length, 3);
 
     // Surface shows review_escalated in needsYou and removes it from stewardReviewing (each item once!).
-    const surfEsc = h.ledger.inbox.surface(h.now());
+    const surfEsc = await h.ledger.inbox.surface(h.now());
     const escCard = surfEsc.inlineCards.find((c) => c.kind === 'review_escalated' && c.taskId === taskId);
     assert.ok(escCard);
     assert.equal(escCard.reworkCount, 2);
@@ -679,7 +679,7 @@ test('default daemon path without independent reviewer holds task pending_verifi
     assert.equal(reviews[0]!.closeout?.did[0], 'Read notes and generated report.md');
 
     // Surface keeps the task visible in stewardReviewing with explicit self-report待核 wording.
-    const surf = h.ledger.inbox.surface(h.now());
+    const surf = await h.ledger.inbox.surface(h.now());
     const revItem = surf.stewardReviewing.find((item) => item.taskId === taskId);
     assert.ok(revItem);
     assert.match(revItem.summary ?? '', /Worker 自述/);

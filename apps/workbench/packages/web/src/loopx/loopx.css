@@ -476,3 +476,145 @@
   flex-direction: column;
   gap: 6px;
 }
+
+/* Foundation V1 P0-3 & P0-4: 15-kind CoreActionProposalCard, unified ledger filters & S4 Goal promotion */
+.steward-card.is-stale {
+  border-color: color-mix(in srgb, var(--warn, #b76e18) 45%, var(--border));
+}
+.steward-card-badge.is-accent {
+  background: var(--loopx-blue-soft);
+  color: var(--loopx-blue);
+}
+.steward-card-badge.is-info {
+  background: var(--surface-2, rgba(31, 30, 28, 0.08));
+  color: var(--text);
+}
+.steward-card-badge.is-danger {
+  background: color-mix(in srgb, #c43b3b 14%, transparent);
+  color: #b42318;
+}
+.steward-card-chip.is-link {
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.steward-action-params {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 3px 10px;
+  margin: 2px 0;
+  font-size: 12px;
+}
+.steward-action-param {
+  display: contents;
+}
+.steward-action-param dt {
+  color: var(--muted);
+}
+.steward-action-param dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.steward-card-stale-notice {
+  margin: 2px 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn, #d97706) 12%, transparent);
+  color: var(--warn, #b45309);
+  font-size: 12px;
+}
+
+.steward-tier-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.steward-tier-filters.is-compact {
+  padding: 6px 8px 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.steward-tier-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.steward-tier-filter.is-active,
+.steward-tier-filter[aria-pressed='true'] {
+  background: var(--active, rgba(31, 30, 28, 0.08));
+  border-color: transparent;
+  color: var(--text);
+  font-weight: 600;
+}
+.steward-tier-filter-count {
+  font-size: 11px;
+  opacity: 0.78;
+}
+.steward-tier-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.steward-tier-badge.is-goal {
+  background: var(--loopx-blue-soft);
+  color: var(--loopx-blue);
+}
+.steward-tier-badge.is-supervised {
+  background: color-mix(in srgb, var(--warn, #b76e18) 14%, transparent);
+  color: var(--warn, #b76e18);
+}
+.steward-tier-badge.is-observed {
+  background: var(--surface-2, rgba(31, 30, 28, 0.06));
+  color: var(--muted);
+}
+.steward-source-gap {
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.steward-supervised-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 6px;
+}
+.steward-supervised-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+}
+.steward-promote-panel {
+  margin: 4px 8px 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2, rgba(31, 30, 28, 0.03));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.steward-promote-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.steward-promote-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
