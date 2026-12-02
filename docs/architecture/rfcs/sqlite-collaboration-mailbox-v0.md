@@ -1,6 +1,11 @@
 # RFC proposal for a SQLite-backed multi-agent collaboration inbox and outbox
 
-Proposed for maintainer review. The schema, rollout and performance thresholds below are design choices awaiting agreement.
+- **RFC status:** Accepted
+- **Supersedes / closes:** none
+- **Delivery maturity:** Proposal (candidate Core peer mailbox implementation is under review in open PR [#9880](https://github.com/loopx-project/loopx/pull/9880) and not yet merged to `main`)
+- **Language mirror:** [中文版](sqlite-collaboration-mailbox-v0.zh-CN.md) is the semantic mirror.
+
+The lifecycle header takes effect on merge of this RFC, while implementation maturity is recorded independently. The schema, rollout and performance thresholds below are design choices awaiting agreement.
 
 ## Problem
 

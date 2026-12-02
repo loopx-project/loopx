@@ -6,9 +6,11 @@ import base64
 from collections.abc import Mapping
 from copy import deepcopy
 import json
+from pathlib import Path
 from typing import Any, cast
 import zlib
 
+from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import effect_runtime_projection_result
 from ..runtime.tcp_pool import encode_rpc_json, source_number_tokens
 from ..scheduler.execution_context import (
@@ -243,6 +245,23 @@ def projected_host_model_input(request: Mapping[str, Any], checked: Mapping[str,
     if not isinstance(context, dict):
         raise RuntimeError("checked Host model-context projection is missing")
     original = captured_turn_host_input(request)
+    detail = _wire_mapping(original.get("detail_ref"))
+    capture = _wire_mapping(detail.get("captured_decision"))
+    digest = capture.get("sha256")
+    if (isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest)
+            and capture.get("turn_key") == original.get("turn_key") and isinstance(capture.get("path"), str)):
+        from ...command_invocation import current_loopx_cli_argv
+        from ..turn_driver.decision_capture import context_capture_read_command
+        from ..turn_driver.native_context_profile import (
+            NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, private_capture_supported,
+        )
+
+        if private_capture_supported():
+            page_limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
+            original["detail_ref"] = {**detail, "context_read": context_capture_read_command(
+                Path(capture["path"]), digest, reader_argv=current_loopx_cli_argv(),
+                page_bytes=page_limit, max_page_output_bytes=page_limit,
+            )}
     return {**{key: value for key, value in original.items()
                if key not in {"work_contract", "schema_version"}},
             "schema_version": checked["model_context_schema_version"],
@@ -785,3 +804,77 @@ def build_semantic_unit_fold_swap(
     if tokenizer_encoding is not None:
         payload["tokenizer_encoding"] = tokenizer_encoding
     return _turn_envelope_result("semantic_unit_fold_swap", **payload)
+
+
+def parse_context_strategy_proposal(
+    *,
+    proposal_json: Any = None,
+) -> dict[str, Any]:
+    """Parse and validate an optional piggybacked Agent context-strategy proposal via TS."""
+    return _turn_envelope_result(
+        "context_strategy_parse_proposal",
+        proposal_json=proposal_json,
+    )
+
+
+def resolve_host_context_strategy_execution(
+    *,
+    proposed_operator: str,
+    boundary_kind: str = "active_hypothesis",
+    host_id: str,
+    supported_capabilities: list[str] | tuple[str, ...] = (),
+    forced_session_mode: str = "dynamic",
+) -> dict[str, Any]:
+    """Map an Agent-proposed context operator onto physical HostCapabilities via TS."""
+    return _turn_envelope_result(
+        "context_strategy_host_execution",
+        proposed_operator=proposed_operator,
+        boundary_kind=boundary_kind,
+        host_id=host_id,
+        supported_capabilities=list(supported_capabilities),
+        forced_session_mode=forced_session_mode,
+    )
+
+
+def adjudicate_context_strategy_adoption(
+    *,
+    proposal_json: Any,
+    host_id: str,
+    supported_capabilities: list[str] | tuple[str, ...] = (),
+    forced_session_mode: str = "dynamic",
+    context_epoch: str,
+    next_context_epoch: str | None = None,
+    result_kind: str,
+    turn_settled: bool,
+    turn_summary: str = "",
+    core_failure_facts: list[str] | tuple[str, ...] = (),
+    core_open_obligations: list[str] | tuple[str, ...] = (),
+    source_ref: Mapping[str, str] | None = None,
+    prefetch_probe: Mapping[str, Any] | None = None,
+    baseline_history_tokens: int | None = None,
+    replacement_tokens: int | None = None,
+    parent_prefix_tokens: int = 0,
+    policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Adjudicate Agent proposal x HostCapabilities x Core token/obligation gates via TS."""
+    payload: dict[str, Any] = {
+        "proposal_json": proposal_json,
+        "host_id": host_id,
+        "supported_capabilities": list(supported_capabilities),
+        "forced_session_mode": forced_session_mode,
+        "context_epoch": context_epoch,
+        "result_kind": result_kind,
+        "turn_settled": turn_settled,
+        "turn_summary": turn_summary,
+        "core_failure_facts": list(core_failure_facts),
+        "core_open_obligations": list(core_open_obligations),
+        "source_ref": dict(source_ref) if source_ref is not None else None,
+        "prefetch_probe": dict(prefetch_probe) if prefetch_probe is not None else None,
+        "baseline_history_tokens": baseline_history_tokens,
+        "replacement_tokens": replacement_tokens,
+        "parent_prefix_tokens": parent_prefix_tokens,
+        "policy": dict(policy) if policy is not None else {},
+    }
+    if next_context_epoch is not None:
+        payload["next_context_epoch"] = next_context_epoch
+    return _turn_envelope_result("context_strategy_adjudicate", **payload)
