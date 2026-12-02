@@ -16,11 +16,9 @@ from .control_plane.operator_provider import (
     operator_provider_environ,
     operator_provider_host_credential,
 )
-from .control_plane.turn_driver.execution_profile import (
-    REASONING_EFFORTS,
-    managed_execution_profile,
-)
+from .control_plane.turn_driver.execution_profile import managed_execution_profile
 from .control_plane.turn_driver.host_binding import managed_executor_binding
+from .reasoning_effort import REASONING_EFFORTS
 # Every name stays importable from this module, which tests and smokes use.
 from .capabilities.steward_executor.machine_defaults import (  # noqa: F401
     MANAGER_ENDPOINT_INDIVIDUAL,
