@@ -66,6 +66,10 @@ def test_non_literal_credential_hits_are_downgraded(tmp_path: Path, line: str) -
     "line",
     [
         f"{AUTH_HEADER} {BEARER} {REAL_BEARER_VALUE}",
+        # RFC 6750 token68 values use the base64 alphabet, including `+`, `/`
+        # and `=` padding inside the first twenty characters.
+        f"{AUTH_HEADER} {BEARER} ab+cdefghijklmnop1234567890==",
+        f'curl -H "{AUTH_HEADER} {BEARER} a/b+c/d+e/f+g/h+i/j+k/l==" https://example.test',
         f"{TOKEN_ASSIGN}{REAL_BEARER_VALUE}",
         f"{PASSWORD_ASSIGN}hunter2",
         f'{PASSWORD_ASSIGN}"hunter2",',

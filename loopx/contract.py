@@ -271,6 +271,13 @@ CREDENTIAL_PLACEHOLDER_PATTERN = re.compile(
 # part of the value, not an external reference (Refs #7713 review).
 CREDENTIAL_DOCUMENTED_EXAMPLE_PATTERN = re.compile(r"AKIAIOSFODNN7EXAMPLE")
 CREDENTIAL_HIGH_ENTROPY_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._-]{20,}")
+# A Bearer credential is an RFC 6750 token68, whose base64 alphabet also uses
+# `+`, `/`, `~` and trailing `=`. The generic high-entropy class stops at the
+# first such character, so without this rule a standard base64 token was
+# classified as a prose reference.
+CREDENTIAL_BEARER_TOKEN68_PATTERN = re.compile(
+    r"[A-Za-z0-9._~+/-]{20,}=*(?=$|[\s\"'`,;)\]}])"
+)
 CREDENTIAL_VARIABLE_REFERENCE_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*[,)\]}]"
 )
@@ -368,7 +375,7 @@ def _credential_value_is_reference(value: str, *, bearer: bool = False) -> bool:
     if CREDENTIAL_HIGH_ENTROPY_VALUE_PATTERN.match(value):
         return False
     if bearer:
-        return True
+        return CREDENTIAL_BEARER_TOKEN68_PATTERN.match(value) is None
     return bool(CREDENTIAL_VARIABLE_REFERENCE_PATTERN.match(value))
 
 
