@@ -544,10 +544,27 @@ the package manager's Node launcher.
 
 Both Core validators accepted the corrected artifact and the same admitted
 Turn settled once per backend. Replay used the original receipt and invoked
-neither Host nor another debit. This qualifies the exercised source CLI and
-native transport boundary with a trial adapter. Product-owned role and
-generation bindings, recovery after adapter restart, Workbench integration,
-and comparable outcome and full-cost evidence remain open.
+neither Host nor another debit.
+
+A follow-up trial closed both native sessions after the confirmed interruption
+and exited the adapter. File and SQLite each recorded one failed attempt with
+zero debit. Plain replay returned that failure without launching a Host.
+On explicit retry a new adapter checked the recorded Turn, the original C1
+input and the provisional artifact digest. It verified the old interruption
+from native history and resumed both original native sessions. The independent
+validator accepted the corrected artifact under the same Turn and settlement
+identity. Each backend recorded two Host attempts and one debit. A changed
+provisional artifact on File and a mismatched Turn on SQLite were refused
+before either native session reopened, with zero debit.
+
+A separate crash trial terminated the Core CLI after dispatch and before
+it recorded a Host outcome. On both backends the original journal returned
+`host_outcome_unknown` on explicit retry and preserved the original attempt
+and settlement identity. No new Host started and no quota was spent. This
+qualifies the exercised source CLI, native transport and recovery boundaries
+with a trial adapter. Durable product role generations, product adapter
+recovery, Workbench integration, and comparable outcome and full-cost
+evidence remain open.
 
 ### C1 same-session warm continuation
 
