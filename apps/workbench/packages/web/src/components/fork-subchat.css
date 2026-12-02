@@ -1,0 +1,137 @@
+/* Styles for inline handoff composer (reusing New Thread Composer) and sidebar fork rows. */
+.handoff-composer .handoff-agent-fixed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.handoff-composer .handoff-context-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.handoff-composer .handoff-exit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex: none;
+}
+
+.handoff-composer .handoff-exit-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Fallback floating wrapper used only when triggered from a remote card menu without a local composer. */
+.handoff-dialog-float {
+  width: min(var(--content-w), calc(100vw - 24px));
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.handoff-dialog-float .handoff-composer {
+  padding: 0;
+}
+
+@media (max-width: 640px) {
+  .handoff-composer .handoff-context-label > span {
+    display: none;
+  }
+
+  .handoff-composer .handoff-exit-btn {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+.handover-member .fork-tag-pill {
+  flex: none;
+  max-width: 108px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--hover);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.handover-toggle .fork-toggle-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.handover-member .fork-kind-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.handover-member.active .fork-kind-ico {
+  color: var(--text);
+}
+
+.handover-members .fork-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 12px 0 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.handover-members .fork-add-row:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.handover-member.is-done .handover-member-name {
+  color: var(--muted);
+}
+
+.handover-member .fork-done-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  color: var(--muted);
+}

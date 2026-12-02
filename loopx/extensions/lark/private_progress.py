@@ -230,7 +230,9 @@ class PrivateProgressMixin:
 
         result = update_lark_inbox_reply(project=self.runtime_root, config_path=inbox(), message_id=record["event"]["message_id"],
             text=text, previous_text=_presentation_text(stream.get("confirmed_text") or progress["text"]),
-            attempt=stream.get("confirmed_attempt") or progress["attempt"], runner=self._reply_runner,
+            attempt=stream.get("confirmed_attempt") or progress["attempt"],
+            reply_placement="source_thread" if record.get("auto_topic_lane") is True else None,
+            runner=self._reply_runner,
             source_authority_verifier=partial(self._source_authority, record),
             before_send=before_send, delivery_attempt_recorder=lambda value: confirmed.update(value))
         stream["blocker"] = result.get("blocker")

@@ -13,7 +13,11 @@ from ...agent_registry import registered_agent_ids_for_goal
 from ..projects.registry_codec import source_session_registry_transaction, load_project_registry
 from ..quota.accounting_admission import quota_accounting_admission
 from ..coordination.local_authority import local_authority_is_promoted
-from ..effect_runtime import effect_runtime_result, CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+from ..effect_runtime import (
+    CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..runtime.time import now_utc_iso
 from .goal_ref_validation import exact_goal_ref
 from .goal_amendment_proposal import (_derive_open_replan_obligation_inventory, _open_replan_obligation_inventory)
@@ -33,7 +37,7 @@ def _replan_readback(derived: Mapping[str, Any], inventory: list[dict[str, Any]]
     obligations: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
         normalized = ensure_replan_novelty_policy(candidate)
-        obligations.setdefault(normalized["obligation_id"], normalized)
+        obligations.setdefault(str(normalized["obligation_id"]), normalized)
     rows = []
     for item in inventory:
         obligation = obligations[item["obligation_id"]]
@@ -49,6 +53,7 @@ def _replan_readback(derived: Mapping[str, Any], inventory: list[dict[str, Any]]
     return rows
 
 
+@effect_runtime_request_scope()
 def _execute_goal_amendment(
     *, registry_path: Path, goal_id: str, goal_instance_id: str,
     operation: str, actor_agent_id: str | None,

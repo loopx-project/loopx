@@ -12,7 +12,11 @@ import { relative, resolve, sep } from "node:path";
 import type { JsonObject } from "./effect_program.ts";
 import { EffectRuntimeRequestError } from "./effect_runtime_errors.ts";
 import { jsonObject, requireNonEmptyString } from "./runtime_decode.ts";
-import { readReceiptLogSnapshot } from "./runtime/receipt_log_snapshot.ts";
+import {
+  readReceiptLogSnapshot,
+  readReceiptLogSnapshotWithStat,
+  type ReceiptLogStat,
+} from "./runtime/receipt_log_snapshot.ts";
 
 export const ROLLOUT_EVENT_SCHEMA_VERSION = "loopx_rollout_event_v0";
 export const HEARTBEAT_RECEIPT_EVENT_KIND = "quota_should_run";
@@ -90,23 +94,44 @@ export function goalRolloutEventLogPath(
   return path;
 }
 
+export interface GoalRolloutEventSnapshotWithStat {
+  readonly snapshot: GoalRolloutEventSnapshot | null;
+  readonly logPath: string;
+  readonly stat: ReceiptLogStat;
+  readonly stable: boolean;
+}
+
+/** Read and parse the rollout log once, retaining strict-read diagnostics and exact stat. */
+export async function readGoalRolloutEventSnapshotWithStat(
+  runtimeRoot: string,
+  goalId: string,
+): Promise<GoalRolloutEventSnapshotWithStat> {
+  const logPath = goalRolloutEventLogPath(runtimeRoot, goalId);
+  const result = await readReceiptLogSnapshotWithStat(
+    logPath,
+    ROLLOUT_EVENT_SCHEMA_VERSION,
+    ADMISSION_IDENTITY_MEMBERS,
+  );
+  return {
+    snapshot: result.snapshot === null ? null : {
+      runtimeRoot, goalId, events: result.snapshot.records,
+      eventLines: result.snapshot.recordLines,
+      malformedLines: result.snapshot.malformedLines,
+      firstStrictErrorLine: result.snapshot.firstErrorLine,
+      unterminatedRecordLine: result.snapshot.unterminatedRecordLine,
+    },
+    logPath,
+    stat: result.stat,
+    stable: result.stable,
+  };
+}
+
 /** Read and parse the rollout log once, retaining strict-read diagnostics. */
 export async function readGoalRolloutEventSnapshot(
   runtimeRoot: string,
   goalId: string,
 ): Promise<GoalRolloutEventSnapshot | null> {
-  const snapshot = await readReceiptLogSnapshot(
-    goalRolloutEventLogPath(runtimeRoot, goalId),
-    ROLLOUT_EVENT_SCHEMA_VERSION,
-    ADMISSION_IDENTITY_MEMBERS,
-  );
-  return snapshot === null ? null : {
-    runtimeRoot, goalId, events: snapshot.records,
-    eventLines: snapshot.recordLines,
-    malformedLines: snapshot.malformedLines,
-    firstStrictErrorLine: snapshot.firstErrorLine,
-    unterminatedRecordLine: snapshot.unterminatedRecordLine,
-  };
+  return (await readGoalRolloutEventSnapshotWithStat(runtimeRoot, goalId)).snapshot;
 }
 
 /**
@@ -174,20 +199,29 @@ export function committedGoalHeartbeatReceiptsFromSnapshot(
   return heartbeatReceiptsFromEvents(committedGoalRolloutEvents(snapshot), goalId, agentId);
 }
 
+function isHeartbeatReceiptEvent(
+  event: JsonObject,
+  goalId: string,
+  agentId?: string | null,
+): boolean {
+  return (
+    event.event_kind === HEARTBEAT_RECEIPT_EVENT_KIND &&
+    event.goal_id === goalId &&
+    // A failed invocation without a real Turn identity is an audit, not a
+    // receipt that can grant host writeback or supersede an admitted Turn.
+    typeof event.run_id === "string" &&
+    event.run_id.trim().length > 0 &&
+    (agentId === undefined || event.agent_id === agentId)
+  );
+}
+
 /** The heartbeat receipt filter over events a caller already read. */
 export function heartbeatReceiptsFromEvents(
   events: readonly JsonObject[],
   goalId: string,
   agentId?: string | null,
 ): JsonObject[] {
-  return events.filter((event) =>
-    event.event_kind === HEARTBEAT_RECEIPT_EVENT_KIND &&
-    event.goal_id === goalId &&
-    // A failed invocation without a real Turn identity is an audit, not a
-    // receipt that can grant host writeback or supersede an admitted Turn.
-    typeof event.run_id === "string" && event.run_id.trim().length > 0 &&
-    (agentId === undefined || event.agent_id === agentId)
-  );
+  return events.filter((event) => isHeartbeatReceiptEvent(event, goalId, agentId));
 }
 
 /** A receipt without an exact Goal instance belongs to the legacy goal scope. */
@@ -197,31 +231,6 @@ export function receiptMatchesGoalRef(event: JsonObject, goalRef: JsonObject | n
   return eventGoalRef !== null &&
     eventGoalRef.goal_id === goalRef.goal_id &&
     eventGoalRef.goal_instance_id === goalRef.goal_instance_id;
-}
-
-/**
- * One qualified receipt view for both originating and superseding reads.
- *
- * The originating Turn and every candidate successor must come from the same
- * set: a heartbeat receipt with a real Turn identity in this Goal/Agent and
- * this exact Goal instance scope. Diagnostic audit rows and rows from another
- * Goal lifetime therefore cannot renew or retire this transaction.
- */
-function scopedHeartbeatReceipts(
-  snapshot: GoalRolloutEventSnapshot,
-  goalId: string,
-  agentId: string,
-  goalRef: JsonObject | null,
-): JsonObject[] {
-  if (snapshot.goalId !== goalId) {
-    throw new EffectRuntimeRequestError(
-      "rollout event snapshot does not belong to the requested goal",
-      "rollout_event_snapshot_scope_mismatch",
-    );
-  }
-  return heartbeatReceiptsFromEvents(snapshot.events, goalId, agentId).filter(
-    (event) => receiptMatchesGoalRef(event, goalRef),
-  );
 }
 
 const ADMISSION_IDENTITY_MEMBERS = [
@@ -369,26 +378,34 @@ export async function heartbeatReceiptStatus(params: {
     params.goalId,
   );
   if (snapshot === null) return "missing";
-  const receipts = scopedHeartbeatReceipts(
-    snapshot,
-    params.goalId,
-    params.agentId,
-    goalRef,
-  );
+  assertGoalSnapshotScope(snapshot, params.goalId);
+  // One pass over the parsed events matches the exact qualified receipt scope
+  // (real Turn identity, Goal/Agent, Goal instance, committed line) without
+  // allocating wrapper objects or quadratic includes() checks on large logs.
   // An unterminated final row never committed; the next append drops those
   // bytes, so it can neither be this Turn's receipt nor supersede it.
-  const receiptLines = snapshot.events
-    .map((event, index) => ({ event, line: snapshot.eventLines[index] }))
-    .filter(({ line }) => line !== snapshot.unterminatedRecordLine)
-    .filter(({ event }) => receipts.includes(event));
-  const firstIndex = receiptLines.findIndex(
-    ({ event }) => event.run_id === params.turnInstanceId,
-  );
-  if (firstIndex < 0) return "missing";
-  const originatingLine = receiptLines[firstIndex].line;
-  const laterReceipt = receiptLines.slice(firstIndex + 1).some(
-    ({ event }) => event.run_id !== params.turnInstanceId,
-  );
+  let originatingLine: number | null = null;
+  for (let index = 0; index < snapshot.events.length; index++) {
+    const line = snapshot.eventLines[index];
+    if (line === snapshot.unterminatedRecordLine) continue;
+    const event = snapshot.events[index];
+    if (
+      !isHeartbeatReceiptEvent(event, params.goalId, params.agentId) ||
+      !receiptMatchesGoalRef(event, goalRef)
+    ) {
+      continue;
+    }
+    if (originatingLine === null) {
+      if (event.run_id === params.turnInstanceId) {
+        originatingLine = line;
+      }
+      continue;
+    }
+    if (event.run_id !== params.turnInstanceId) {
+      return "stale";
+    }
+  }
+  if (originatingLine === null) return "missing";
   const laterAdmission = snapshot.malformedLines.some((damaged) => {
     if (damaged.line <= originatingLine) return false;
     const admitted = committedSuccessor(
@@ -401,5 +418,5 @@ export async function heartbeatReceiptStatus(params: {
     // An unreadable admission of this scope still retires the old Turn.
     return true;
   });
-  return laterReceipt || laterAdmission ? "stale" : "fresh";
+  return laterAdmission ? "stale" : "fresh";
 }

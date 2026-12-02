@@ -32,14 +32,18 @@ a private, session-scoped transactional ledger:
   safe to publish), claim lineage, precise contradiction pairs with sides-with
   adjudication, stop/close decisions, and the citation report. It works
   standalone — with no LoopX goal and no explore opt-in.
-- explore keeps the canonical, reusable projection. Any future bridge is a
-  one-way, idempotent, public-safe derivation: explore receives sanitized,
-  opaque evidence refs only; it never reads the raw deep-research ledger or
-  report, never dual-writes research state, and a graph node resolving never
-  closes (or reopens) a research run.
+- Explore owns the Goal projection. With the matching Research wheel installed,
+  preview eligible citations for an existing node in an Explore-enabled Goal:
 
-In short: deep-research is the only writer of `.loopx/deepresearch/`, and
-public surfaces only ever see derived, reconstructable projections.
+  ```sh
+  loopx explore import-citations --project PROJECT --goal-id GOAL --node NODE
+  ```
+
+  Add `--execute` to append findings. Only claims cited by answered questions
+  and free of open contradictions are eligible. Findings carry opaque claim
+  and source references. Raw source locators, claim text and report prose stay
+  in the project ledger and report. Repeating the same import adds no findings.
+  Deep-research retains sole authority to change the ledger or close the run.
 
 One ledger invariant spans every transition that adjudicates a contradiction:
 no resolution — inside `resolve-question` or standalone
@@ -70,3 +74,9 @@ Recorded claims carry caller-declared provenance: `--tool` records the tool the
 caller says produced the evidence. The CLI records that provenance; it does not
 attest that the tool actually ran — execution receipts belong to a future
 host/harness bridge, not this ledger.
+
+For HTTP(S) source deduplication, scheme and host are case-insensitive, and an
+empty path is equivalent to `/`. Paths, queries, fragments, user information
+and non-root trailing slashes remain significant. The recorded locator is never
+rewritten. Local and opaque references keep their existing comparison behavior;
+receipt-backed sources keep their exact-locator and evidence-replay rules.

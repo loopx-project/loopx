@@ -9,19 +9,57 @@ stop decision belongs to the packet, not the model's mood.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
-def _run_cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
-        cwd=cwd,
-        check=False,
-        text=True,
-        capture_output=True,
+from loopx.capabilities.deep_research.runtime import add_source, load_state, start_research
+from loopx.cli import main as cli_main
+from loopx.control_plane.effect_runtime import restart_effect_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _run_cli(
+    *args: str,
+    cwd: Path,
+    via_subprocess: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if via_subprocess:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json", *args],
+            cwd=cwd,
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+    argv = ["--format", "json", *args]
+    out, err = io.StringIO(), io.StringIO()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli_main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        os.chdir(prev_cwd)
+    return subprocess.CompletedProcess(
+        args=[sys.executable, "-m", "loopx.cli", *argv],
+        returncode=rc,
+        stdout=out.getvalue(),
+        stderr=err.getvalue(),
     )
 
 
@@ -59,12 +97,8 @@ def _add_source(
     )
 
 
-def _seed_contradiction(tmp_path: Path) -> None:
-    """c1 (supports) then c2 (contradicts c1) — leaves open contradiction x1."""
-    _add_source(
-        tmp_path, "https://a.example/x", [{"text": "gate runs per turn", "stance": "supports"}]
-    )
-    _add_source(
+def _add_contradicting_source(tmp_path):
+    return _add_source(
         tmp_path,
         "https://b.example/y",
         [
@@ -75,6 +109,14 @@ def _seed_contradiction(tmp_path: Path) -> None:
             }
         ],
     )
+
+
+def _seed_contradiction(tmp_path: Path) -> None:
+    """c1 (supports) then c2 (contradicts c1) — leaves open contradiction x1."""
+    _add_source(
+        tmp_path, "https://a.example/x", [{"text": "gate runs per turn", "stance": "supports"}]
+    )
+    _add_contradicting_source(tmp_path)
 
 
 def _resolve_question(
@@ -103,7 +145,10 @@ def _resolve_question(
 
 
 def test_full_round_trip_resolves_question_and_writes_report(tmp_path: Path) -> None:
-    _start(tmp_path)
+    _payload(_run_cli(
+        "deepresearch", "start", "--project", ".", "--question",
+        "How does loopx gate agent loops?", cwd=tmp_path, via_subprocess=True,
+    ))
     added = _payload(
         _run_cli(
             "deepresearch",
@@ -177,6 +222,87 @@ def test_duplicate_source_is_rejected_so_claims_are_reused(tmp_path: Path) -> No
     data = json.loads(duplicate.stdout)
     assert data["ok"] is False
     assert "already recorded as s1" in data["error"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("https://example.org/Report", "https://example.org/report"),
+        ("https://example.org/?Key=value", "https://example.org/?key=value"),
+        ("https://example.org/?key=Value", "https://example.org/?key=value"),
+        ("https://example.org/#Section", "https://example.org/#section"),
+        ("https://example.org/report", "https://example.org/report/"),
+        ("https://example.org/?key=value", "https://example.org/?key=value/"),
+        ("https://example.org/#section", "https://example.org/#section/"),
+        ("https://User@example.org/report", "https://user@example.org/report"),
+        ("https://example.org/report", "https://example.org/report?"),
+        ("https://example.org/report", "https://example.org/report#"),
+    ],
+)
+def test_distinct_http_sources_preserve_locator_and_claim_lineage(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    start_research(tmp_path, question="Compare sources", max_sources=3, max_subquestions=0)
+    for index, ref in enumerate((first, second), start=1):
+        result = add_source(
+            tmp_path, url_or_path=ref, tool="fixture", title=None,
+            claims=[{"text": f"Observation {index}"}],
+        )
+        assert result["source_id"] == f"s{index}"
+        assert result["claim_ids"] == [f"c{index}"]
+    state = load_state(tmp_path)
+    assert state is not None
+    assert [source["url_or_path"] for source in state["sources"]] == [first, second]
+    assert [claim["source_id"] for claim in state["claims"]] == ["s1", "s2"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("HTTPS://EXAMPLE.ORG/Report", "https://example.org/Report"),
+        ("HTTP://EXAMPLE.ORG/Report", "http://example.org/Report"),
+        ("https://example.org", "https://example.org/"),
+        ("https://example.org?Key=Value", "https://EXAMPLE.ORG/?Key=Value"),
+        ("https://example.org#Section", "https://EXAMPLE.ORG/#Section"),
+        ("https://User@EXAMPLE.ORG:8443/Report", "https://User@example.org:8443/Report"),
+        ("https://example.org/report?", "https://example.org/report?"),
+        ("https://example.org/report#", "https://example.org/report#"),
+        ("Docs/Report.md/", "docs/report.md"),
+    ],
+)
+def test_equivalent_sources_are_rejected_without_mutating_the_ledger(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    start_research(tmp_path, question="Compare sources", max_sources=3, max_subquestions=0)
+    add_source(
+        tmp_path, url_or_path=first, tool="fixture", title=None,
+        claims=[{"text": "Original observation"}],
+    )
+    before = load_state(tmp_path)
+    with pytest.raises(ValueError, match="already recorded as s1"):
+        add_source(
+            tmp_path, url_or_path=second, tool="fixture", title=None,
+            claims=[{"text": "Duplicate observation"}],
+        )
+    assert load_state(tmp_path) == before
+
+
+def test_cli_records_case_sensitive_sources_in_the_report(tmp_path: Path) -> None:
+    _start(tmp_path)
+    refs = ("https://example.org/Report", "https://example.org/report")
+    for index, ref in enumerate(refs, start=1):
+        added = _add_source(tmp_path, ref, [{"text": f"Observation {index}"}])
+        assert added["source_id"] == f"s{index}"
+    _payload(_resolve_question(
+        tmp_path, question_id="q1", answer="The sources are distinct.",
+        evidence=["c1", "c2"],
+    ))
+    report = _payload(_run_cli("deepresearch", "report", "--project", ".", cwd=tmp_path))
+    content = Path(report["report_path"]).read_text(encoding="utf-8")
+    assert all(ref in content for ref in refs)
+    state = load_state(tmp_path)
+    assert state is not None
+    assert [claim["source_id"] for claim in state["claims"]] == ["s1", "s2"]
 
 
 def test_answers_without_ledger_evidence_are_rejected(tmp_path: Path) -> None:
@@ -487,17 +613,7 @@ def test_standalone_resolution_cannot_overrule_answered_evidence(tmp_path: Path)
         [{"text": "gate runs per turn", "stance": "supports"}],
     )
     _payload(_resolve_question(tmp_path, question_id="q1", answer="Per turn.", evidence=["c1"]))
-    _add_source(
-        tmp_path,
-        "https://b.example/y",
-        [
-            {
-                "text": "gate runs per hour only",
-                "stance": "contradicts",
-                "relates_claim": "c1",
-            }
-        ],
-    )
+    _add_contradicting_source(tmp_path)
 
     overruled = _run_cli(
         "deepresearch",
@@ -549,17 +665,7 @@ def test_in_call_resolution_cannot_overrule_other_answered_question(tmp_path: Pa
         [{"text": "gate runs per turn", "stance": "supports"}],
     )
     _payload(_resolve_question(tmp_path, question_id="q1", answer="Per turn.", evidence=["c1"]))
-    _add_source(
-        tmp_path,
-        "https://b.example/y",
-        [
-            {
-                "text": "gate runs per hour only",
-                "stance": "contradicts",
-                "relates_claim": "c1",
-            }
-        ],
-    )
+    _add_contradicting_source(tmp_path)
     _payload(
         _run_cli(
             "deepresearch",

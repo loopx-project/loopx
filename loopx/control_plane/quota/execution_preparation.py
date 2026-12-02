@@ -49,6 +49,7 @@ def project_selected_todo_execution_preparation(
     goal_id: str,
     selected_todo: Mapping[str, Any],
     agent_id: str | None,
+    registry_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Read the selected Todo's canonical lease and project one preparation step.
 
@@ -63,21 +64,29 @@ def project_selected_todo_execution_preparation(
         return None
     try:
         snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
-        facts = _execution_facts(snapshot, goal_id, todo_id, safe_agent_id)
+        facts = _execution_facts(
+            snapshot,
+            goal_id,
+            todo_id,
+            safe_agent_id,
+            runtime_root=Path(runtime_root).expanduser().resolve(strict=False),
+            registry_path=registry_path,
+            projected_status=str(selected_todo.get("status") or "") or None,
+        )
     except (OSError, RuntimeError, TypeError, ValueError):
         facts = _unavailable_facts(goal_id=goal_id, todo_id=todo_id, agent_id=safe_agent_id)
     return _project_execution_facts(facts)
 
 
 def _read_execution_snapshot(
-    runtime_root: str | Path, goal_id: str, todo_id: str,
+    runtime_root: str | Path, goal_id: str, todo_id: str, *, include_takeover_basis: bool = False,
 ) -> dict[str, Any] | None:
     response = effect_runtime_result(
         "todo.read",
         {"schema_version": "todo_read_request_v0", "kind": "execution_preparation_source",
          "source": {"runtime_root": str(Path(runtime_root).expanduser().resolve(strict=False)),
                     "goal_id": goal_id},
-         "todo_id": todo_id},
+         "todo_id": todo_id, **({"include_takeover_basis": True} if include_takeover_basis else {})},
         timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
     )
     snapshot = (
@@ -98,11 +107,36 @@ def _read_execution_snapshot(
 
 
 def _execution_facts(
-    snapshot: dict[str, Any] | None, goal_id: str, todo_id: str, agent_id: str,
+    snapshot: dict[str, Any] | None,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str,
+    *,
+    runtime_root: Path | None = None,
+    registry_path: Path | None = None,
+    projected_status: str | None = None,
 ) -> dict[str, Any]:
     if snapshot is None:
         return _unavailable_facts(goal_id=goal_id, todo_id=todo_id, agent_id=agent_id)
     todo = snapshot["todo"]
+    effective_status = todo.get("status")
+    if (
+        effective_status == "deferred"
+        and projected_status == "open"
+        and runtime_root is not None
+        and registry_path is not None
+    ):
+        from ..turn_driver.replan_successor_publication import (
+            is_settled_unpublished_replan_successor_todo,
+        )
+
+        if is_settled_unpublished_replan_successor_todo(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            todo_id=todo_id,
+        ):
+            effective_status = "open"
     leases = []
     for lease in snapshot["leases"]:
         if not isinstance(lease, dict) or lease.get("todo_id") != todo_id:
@@ -124,7 +158,7 @@ def _execution_facts(
         "authority_available": True,
         "selected_todo": {
             "todo_id": todo_id,
-            "status": todo.get("status"),
+            "status": effective_status,
             "claimed_by": normalize_todo_claimed_by(todo.get("claimed_by")),
         },
         "leases": leases,
@@ -292,6 +326,31 @@ def _clamp_admitted_lease_version(
         and fields["prepared_lease_version"] > admitted_version
     ):
         fields["prepared_lease_version"] = admitted_version
+
+
+def active_task_lease_matches_prepared_receipt(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    todo_id: str,
+    agent_id: str,
+    prepared_lease: Mapping[str, Any] | None,
+    allow_same_generation_lease_renewal: bool = True,
+) -> bool:
+    """Check that the admitted generation still grants live execution."""
+    if not prepared_lease:
+        return False
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+    if snapshot is None or snapshot.get("handoff_mode") != "hard_lease":
+        return False
+    current = _project_execution_facts(_execution_facts(snapshot, goal_id, todo_id, agent_id))
+    if current.get("state") != "ready":
+        return False
+    epoch = current.get("lease_epoch") if "prepared_lease_epoch" in prepared_lease else None
+    observed = prepared_lease_receipt_fields(current["lease_proof"], lease_epoch=epoch)
+    if allow_same_generation_lease_renewal:
+        _clamp_admitted_lease_version(observed, prepared_lease=prepared_lease)
+    return observed == prepared_lease
 
 
 def _recovery_lease_bound(
@@ -584,11 +643,13 @@ def apply_selected_todo_execution_preparation(
     # facts retain the existing preparation checks for ordinary delivery.
     if obligation is not None and obligation.get("delivery_allowed") is False:
         return
+    raw_registry = payload.get("registry")
     preparation = project_selected_todo_execution_preparation(
         runtime_root=runtime_root,
         goal_id=goal_id,
         selected_todo=selected,
         agent_id=agent_id,
+        registry_path=Path(raw_registry) if isinstance(raw_registry, str) and raw_registry else None,
     )
     # Existing receipt-bound recovery predates this projection and may be
     # reconstructed without canonical lease authority in synthetic/legacy

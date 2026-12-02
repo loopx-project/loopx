@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.goals.configure_goal_service import (
     configure_goal_with_global_sync,
 )
@@ -219,7 +222,50 @@ def configure_goal_preview_id(payload: dict[str, Any]) -> str:
     return hashlib.sha256(stable.encode("utf-8")).hexdigest()[:24]
 
 
-class StatusHTTPServer(ThreadingHTTPServer):
+_DISCONNECT_ERRNOS = frozenset({
+    errno.EPIPE,
+    errno.ECONNRESET,
+    errno.ECONNABORTED,
+    errno.ESHUTDOWN,
+})
+_HTTP_RESPONSE_CHUNK_BYTES = 65536
+
+
+def is_client_disconnect_error(exc: BaseException | None) -> bool:
+    """Return True when exc represents a peer closing its HTTP socket early."""
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+        return True
+    return isinstance(exc, OSError) and exc.errno in _DISCONNECT_ERRNOS
+
+
+def send_http_response(handler: BaseHTTPRequestHandler, body: bytes | None = None) -> bool:
+    """Flush response headers and write body chunks, absorbing peer disconnects cleanly."""
+    try:
+        handler.end_headers()
+        if body:
+            for offset in range(0, len(body), _HTTP_RESPONSE_CHUNK_BYTES):
+                handler.wfile.write(body[offset : offset + _HTTP_RESPONSE_CHUNK_BYTES])
+        flush = getattr(handler.wfile, "flush", None)
+        if callable(flush):
+            flush()
+    except OSError as exc:
+        if is_client_disconnect_error(exc):
+            handler.close_connection = True
+            return False
+        raise
+    return True
+
+
+class DisconnectSafeHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses tracebacks for benign client disconnects."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if is_client_disconnect_error(sys.exc_info()[1]):
+            return
+        super().handle_error(request, client_address)
+
+
+class StatusHTTPServer(DisconnectSafeHTTPServer):
     allow_reuse_address = True
 
     registry_path: Path
@@ -370,14 +416,13 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
         self.send_header("Cache-Control", "no-store")
         for key, value in cors_response_headers(self.headers.get("Origin")).items():
             self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(body)
+        send_http_response(self, body)
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
         for key, value in cors_response_headers(self.headers.get("Origin")).items():
             self.send_header(key, value)
-        self.end_headers()
+        send_http_response(self)
 
     def _read_json_body(self) -> dict[str, Any]:
         content_length = int(self.headers.get("Content-Length") or "0")
@@ -1039,6 +1084,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
             "reason": reason,
         }
 
+    @effect_runtime_request_scope()
     def do_GET(self) -> None:
         parsed_url = urlparse(self.path)
         path = parsed_url.path
@@ -1144,6 +1190,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
 
         self._send_json(payload)
 
+    @effect_runtime_request_scope()
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path == self.server.reward_dry_run_path:

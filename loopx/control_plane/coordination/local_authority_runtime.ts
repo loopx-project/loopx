@@ -61,6 +61,7 @@ import {
 import {
   COORDINATION_TODO_CLAIM_RESULT_SCHEMA,
   executeCoordinationTodoClaim,
+  unqualifiedGoalRefClaimFailure,
 } from "./todo_claim.ts";
 import {
   COORDINATION_TODO_CREATE_RESULT_SCHEMA,
@@ -1048,6 +1049,11 @@ export async function claimLocalCoordinationTodo(
   let sourceAuthority = "file_v0";
   try {
     const input = requireJsonObject(value, "local coordination Todo claim request");
+    // Wire integrity lives before the field whitelist: an explicit goal_ref
+    // must be rejected, not silently dropped, on every claim wire version.
+    const scopeFailure = unqualifiedGoalRefClaimFailure(input);
+    if (scopeFailure !== null) return {...scopeFailure, source_authority: null,
+      decision_read_from_provider: false, legacy_fallback_used: false};
     const reviewed = input.schema_version === REVIEWED_MANAGED_CLAIM_REQUEST_SCHEMA;
     const managed = reviewed || input.schema_version === LOCAL_COORDINATION_TODO_MANAGED_CLAIM_REQUEST_SCHEMA;
     if (input.schema_version !== LOCAL_COORDINATION_TODO_CLAIM_REQUEST_SCHEMA &&
@@ -1204,6 +1210,7 @@ export async function createLocalCoordinationTodo(
         dry_run: input.dry_run === true,
         ...(expectedRevision === undefined ? {} : {expected_provider_revision: expectedRevision}),
         now: claimObservedAt(input.observed_at),
+        observed_at: input.observed_at as string,
       }, authoritySourcesCurrent);
       return {
         ...result,
@@ -1276,8 +1283,14 @@ export async function updateLocalCoordinationTodo(
       observationUpdate || completionUpdate || validationRevisionUpdate ||
       input.schema_version === COORDINATION_TODO_REVIEWED_UPDATE_REQUEST_SCHEMA;
     if (!reviewed && ["lifecycle_grants", "authority_reason", "registry_source",
-      "expected_provider_revision", "expected_registry_sha256"].some(field => Object.hasOwn(input, field))) {
+      "expected_provider_revision", "expected_registry_sha256",
+      "active_goal_registry_path"].some(field => Object.hasOwn(input, field))) {
       throw new TypeError("Todo update admission and revision fields require request v2");
+    }
+    const activeGoalRegistryPath = input.active_goal_registry_path;
+    if (activeGoalRegistryPath !== undefined &&
+        (typeof activeGoalRegistryPath !== "string" || !isAbsolute(activeGoalRegistryPath))) {
+      throw new TypeError("active_goal_registry_path must be an absolute path");
     }
     const grants = reviewed ? input.lifecycle_grants : [];
     if (!Array.isArray(grants)) throw new TypeError("lifecycle_grants must be an array");
@@ -1307,6 +1320,8 @@ export async function updateLocalCoordinationTodo(
             expected_provider_revision: requireAuthorityStoreId(input.expected_provider_revision, "expected_provider_revision")}),
           ...(input.expected_registry_sha256 == null ? {} : {
             expected_registry_sha256: claimAgentValue(input.expected_registry_sha256, "expected_registry_sha256")}),
+          ...(activeGoalRegistryPath === undefined ? {} : {
+            active_goal_registry_path: activeGoalRegistryPath}),
         } : {}),
         lease_idempotency_key: input.lease_idempotency_key == null ? null :
           requireAuthorityStoreId(input.lease_idempotency_key, "lease_idempotency_key"),
@@ -1455,6 +1470,7 @@ export async function terminalLifecycleLocalCoordinationTodo(
           ? true : Boolean(input.auto_archive_completed),
         dry_run: input.dry_run as boolean,
         now: claimObservedAt(input.observed_at),
+        observed_at: input.observed_at as string,
       }, async () => await authoritySourcesCurrent() && researchEvidence.current(),
         researchEvidence.qualify, request => verifyReentrySettlement(root, request), observeWorkspace), ...providerEvidence};
       } finally {await researchEvidence.close();}

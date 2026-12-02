@@ -468,3 +468,99 @@ def test_python_facade_rejects_unsafe_goal_before_filesystem_effect(
             execute=True,
         )
     assert not (tmp_path / "goals").exists()
+
+
+def test_unsettled_host_turn_recovery_shares_effect_runtime_request_scope_and_unwind(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.control_plane.quota.unsettled_host_turn as unsettled_mod
+
+    runtime_root = tmp_path / "runtime"
+    (runtime_root / "goals" / "goal-scoped" / "runs").mkdir(parents=True)
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"schema_version": 1, "common_runtime_root": str(runtime_root), "goals": []}),
+        encoding="utf-8",
+    )
+
+    fingerprint_calls = 0
+
+    def counting_fingerprint() -> str:
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return "fp-quota-scoped"
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", counting_fingerprint)
+
+    raise_on_recover = False
+
+    def fake_rpc(method: str, _params: dict, **_kwargs):
+        assert effect_runtime._runtime_fingerprint_for_request() == "fp-quota-scoped"
+        if method == "quota.prior_host_turn_closeout.preflight":
+            return {
+                "schema_version": "loopx_prior_host_turn_closeout_preflight_result_v0",
+                "status": "candidate",
+                "turns_validated": 1,
+                "candidate": {
+                    "prior_turn_instance_id": "turn-0",
+                    "event_id": "evt-0",
+                    "binding_kind": "todo",
+                    "binding_id": "todo_missing",
+                    "settlement_effect_id": "eff-0",
+                },
+                "missing_receipts": ["durable_writeback_receipt"],
+                "recovery_admissions": {"count": 0, "owner_action_id": None, "checkpoint": {}},
+            }
+        if method == unsettled_mod.UNSETTLED_HOST_TURN_RECOVERY_METHOD:
+            if raise_on_recover:
+                raise RuntimeError("synthetic recovery failure")
+            return {
+                "schema_version": unsettled_mod.UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA,
+                "status": "none",
+            }
+        raise AssertionError(f"unexpected method: {method}")
+
+    for target in (effect_runtime, unsettled_mod):
+        monkeypatch.setattr(target, "effect_runtime_result", fake_rpc)
+    monkeypatch.setattr(
+        unsettled_mod,
+        "_bound_todo_item",
+        lambda **_k: {"todo_id": "todo_missing", "status": "open"},
+    )
+
+    # 1. unsettled recovery preflight -> recover chain shares one request scope
+    payload: dict[str, object] = {"should_run": True, "blocked_priority_fallback": False}
+    assert (
+        unsettled_mod.apply_unsettled_host_turn_recovery_if_required(
+            payload,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id="goal-scoped",
+            agent_id="antigravity",
+            current_turn_instance_id="turn-1",
+            available_capabilities=[],
+            project_scheduler_hint=lambda *_a, **_k: {},
+            scheduler_execution_context=None,
+        )
+        is False
+    )
+    assert fingerprint_calls == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    # 2. exception during recovery unwinds request scope cleanly
+    raise_on_recover = True
+    with pytest.raises(RuntimeError, match="synthetic recovery failure"):
+        unsettled_mod.apply_unsettled_host_turn_recovery_if_required(
+            payload,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id="goal-scoped",
+            agent_id="antigravity",
+            current_turn_instance_id="turn-2",
+            available_capabilities=[],
+            project_scheduler_hint=lambda *_a, **_k: {},
+            scheduler_execution_context=None,
+        )
+    assert fingerprint_calls == 2
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

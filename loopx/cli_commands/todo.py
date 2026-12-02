@@ -29,11 +29,18 @@ from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     capture_first_party_host_goal_ref,
 )
+from ..control_plane.goals.planning_batch import (
+    DirectPlanningBatchBackend,
+    apply_planning_batch,
+    product_planning_batch_schema,
+    render_planning_batch_markdown,
+)
 from ..control_plane.goals.source_session_registry_state import exact_goal_ref
 from ..control_plane.goals.task_planning import (
     build_task_planning_packet,
     render_task_planning_packet,
 )
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.todos.completion_result import read_completion_result
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.markdown import render_todo_markdown
@@ -58,6 +65,7 @@ from .todo_argument_validation import (
     validate_todo_claim_options,
     validate_todo_complete_options,
     validate_todo_execution_recovery_options,
+    validate_todo_plan_batch_options,
     validate_todo_plan_options,
     validate_todo_project_markdown_options,
     validate_todo_receipt_options,
@@ -178,10 +186,10 @@ def handle_todo_command(
     renderer = render_todo_markdown
     if args.todo_command == "plan":
         renderer = render_task_planning_packet
+    elif args.todo_command == "plan-batch":
+        renderer = render_planning_batch_markdown
     elif args.todo_command == "receipt":
         renderer = _render_todo_receipt
-    elif args.todo_command == "result-read":
-        renderer = itemgetter("text")
     goal_ref: dict[str, str] | None = None
     settlement_identity: SettlementIdentity | None = None
     try:
@@ -193,6 +201,8 @@ def handle_todo_command(
             )
         if args.todo_command == "claim":
             validate_todo_claim_options(args)
+        elif args.todo_command == "plan-batch":
+            validate_todo_plan_batch_options(args)
         validate_shared_todo_options(args)
         validate_todo_execution_recovery_options(args)
         validate_capability_gap_options(args)
@@ -218,8 +228,41 @@ def handle_todo_command(
                 text=args.text,
                 project=Path(args.project).expanduser() if args.project else None,
             )
+        elif args.todo_command == "plan-batch":
+            import json
+
+            if getattr(args, "schema", False):
+                payload = {
+                    "ok": True,
+                    "dry_run": True,
+                    **product_planning_batch_schema(
+                        registry_path=registry_path,
+                        goal_id=getattr(args, "goal_id", None),
+                        agent_id=getattr(args, "agent_id", None),
+                        text=getattr(args, "text", None),
+                    ),
+                }
+            else:
+                proposal = json.loads(Path(args.document).expanduser().read_text(encoding="utf-8"))
+                payload = apply_planning_batch(
+                    proposal=proposal,
+                    backend=DirectPlanningBatchBackend(
+                        registry_path=registry_path,
+                        runtime_root_arg=runtime_root_arg,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        project=Path(args.project).expanduser() if args.project else None,
+                        text=args.text,
+                    ),
+                    execute=bool(args.execute) and not bool(args.dry_run),
+                    require_input_digest=bool(args.text),
+                    operation_id=args.operation_id,
+                )
         elif args.todo_command == "receipt":
             validate_todo_receipt_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             runtime_root = resolve_runtime_root(
                 load_registry(registry_path), runtime_root_arg
             )
@@ -248,6 +291,9 @@ def handle_todo_command(
             }
         elif args.todo_command == "result-read":
             validate_todo_result_read_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             registry = load_registry(registry_path)
             payload = read_completion_result(
                 registry_path=registry_path,
@@ -255,6 +301,7 @@ def handle_todo_command(
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
             )
+            renderer = itemgetter("text")
         elif args.todo_command == "project-markdown":
             validate_todo_project_markdown_options(args)
             registry = load_registry(registry_path)
@@ -496,7 +543,7 @@ def handle_todo_command(
                 payload["instruction"] = (
                     "Continue the task. Use this original claim reference for progress "
                     "or completion; pass --ttl-seconds on claim (1..86400) for long "
-                    "(>45m) execution wakes or renew via `loopx task-lease renew` "
+                    "(>3h) execution wakes or renew via `loopx task-lease renew` "
                     "before lease_expires_at, and retain normal Turn settlement "
                     "(omitting --next-action on completed-Todo semantic_closeout "
                     "refresh-state)."

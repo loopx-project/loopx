@@ -10,9 +10,9 @@ export const turnStepsScenario = {
   id: "turn-steps",
   async run({ browser, collectCoverage, url }) {
     let sequence = 0;
-    const event = (kind, payload) => {
+    const event = (kind, payload, metadata = {}) => {
       sequence += 1;
-      return `id: ${sequence}\nevent: ${kind}\ndata: ${JSON.stringify({ event_id: String(sequence), sequence, kind, payload })}\n\n`;
+      return `id: ${sequence}\nevent: ${kind}\ndata: ${JSON.stringify({ event_id: String(sequence), sequence, kind, payload, ...metadata })}\n\n`;
     };
     const phase = (label, step) => event("agent.phase", { label, method: "item/started", ...(step ? { step } : {}) });
     let live;
@@ -59,11 +59,11 @@ export const turnStepsScenario = {
       assert.match(await steps.locator(":scope > summary").textContent(), /执行过程\s*6\s*1 步失败/);
       const texts = (await rows.locator("summary, .personal-turn-step-head").allTextContents()).map(text => text.replace(/\s+/g, " ").trim());
       assert.deepEqual(texts, [
-        "推理摘要Compare the release owners4.2 秒",
-        "搜索release owner",
-        "调用loopx · todo_list1.8 秒",
+        "推理摘要Compare the release owners已结束 · 4.2 秒",
+        "搜索release owner已结束",
+        "调用loopx · todo_list已结束 · 1.8 秒",
         "运行npm run check:release失败 · 退出码 2 · 3.1 秒",
-        "修改docs/releases/owners.md2 个文件",
+        "修改docs/releases/owners.md已结束 · 2 个文件",
         "处理进行中",
       ]);
       const search = rows.nth(1);
@@ -83,6 +83,9 @@ export const turnStepsScenario = {
       await page.screenshot({ path: resolve(outputDir, "turn-steps-mobile.png"), animations: "disabled" });
       await page.setViewportSize({ width: 1512, height: 982 });
 
+      const lastRunning = phase("Agent 正在调用工具", { id: "tool_offline", kind: "tool", state: "running", title: "Review materials" });
+      live.write(lastRunning);
+      await rows.filter({hasText: "Review materials"}).waitFor({state: "attached"});
       const turn = api.turnRequests.at(-1);
       const answer = "两位负责人都保留，中英文分别择时发布。";
       const runtime = page.__loopxRuntime;
@@ -91,11 +94,16 @@ export const turnStepsScenario = {
         message_id: `${turn.turnId}-assistant`, turn_id: turn.turnId, role: "assistant", text: answer,
         created_at: await page.evaluate(() => new Date().toISOString()),
       });
-      live.end(event("turn.completed", { response: { schema_version: "loopx_chat_agent_response_v0", message: answer, proposals: [], gate: null } }));
+      const terminal = event("turn.completed", { response: { schema_version: "loopx_chat_agent_response_v0", message: answer, proposals: [], gate: null } },
+        { step_outcomes: [{ id: "tool_offline", kind: "tool", state: "failed", exit_code: 7 }] });
+      live.end(terminal + terminal + lastRunning);
       await page.getByRole("button", { name: "中断本轮", exact: true }).waitFor({ state: "detached" });
       const done = page.locator(".personal-message .personal-turn-steps").last();
-      assert.equal(await done.locator("li.personal-turn-step").count(), 6, "steps stay readable after the turn ends");
-      assert.equal(await done.getByText("未结束", { exact: true }).count(), 1, "an unfinished step is not shown as live after the turn ends");
+      assert.equal(await done.locator("li.personal-turn-step").count(), 7, "the checkpoint updates the original row");
+      assert.match(await done.locator('li[data-state="failed"]').filter({hasText: "Review materials"}).textContent(), /退出码 7/);
+      assert.equal(await done.getByText("结果未确认", { exact: true }).count(), 1);
+      assert.equal(await done.locator('li[data-state="running"]').count(), 0);
+      assert.equal(await page.locator(".personal-channel-timeline").getByText(answer, {exact: true}).count(), 1);
       return { coverageEntries: context.coverageEntries, note: "Steps merge per host item, expand on demand, mark failures, drop malformed payloads and stop looking live after the Turn ends." };
     } finally {
       live?.destroy();

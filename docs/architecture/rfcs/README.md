@@ -201,6 +201,12 @@ Paired diffs do not certify translation accuracy.
     Existing Core/request/session owners retain authority, identity and recovery.
     C1–C9 connect concrete refactors, real host adoption and complete-cost
     qualification without changing defaults or launching experiments.
+- [Verifier Hook Co-Design v0](verifier-hook-co-design-v0.md)
+  ([中文版](verifier-hook-co-design-v0.zh-CN.md))
+  - **Delivery on `main`:** Bilingual RFC, TypeScript interface and executable contract fixture.
+  - **Current boundary:** The first live acceptance slice connects one verified child
+    return to the existing history working-set reader. It covers original receipt
+    readback, missing evidence, native recovery and exact C1 settlement replay.
 - [Recoverable History Working Sets and Context Policy Extensions v0](history-working-set-context-policy-v0.md)
   ([中文版](history-working-set-context-policy-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal only; tracking [#8450](https://github.com/loopx-project/loopx/issues/8450).
@@ -327,6 +333,11 @@ Paired diffs do not certify translation accuracy.
     worktree comparisons and native/passive/governed outcome/cost attribution.
     Filesystem checkpoints do not qualify complete research-state continuation.
 
+- [Provider-Neutral Sandbox Snapshot and Fork SPI v0](provider-neutral-sandbox-snapshot-fork-spi-v0.md)
+  ([中文版](provider-neutral-sandbox-snapshot-fork-spi-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal; M0 contract conformance suite in pytest over shipped `ReplayPointRegistry` and `counterfactual_runtime` owners, with zero microVM provider runtime change.
+  - **Current boundary:** Optional, default-off, extension-hosted 4-op SPI (`pause`, `resume`, `snapshot`, `fork`, plus `destroy`) keeping control-plane authority externalized outside guest VMs and mapping declared fidelity onto `ReplayFidelity`; M1–M3 live provider integration and controlled trials remain open.
+
 - [Goal-scoped Capability Portfolio and Connector Lifecycle v0](goal-scoped-capability-portfolio-v0.md)
   ([中文版](goal-scoped-capability-portfolio-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal; catalog, Agent-context hooks and connector
@@ -409,6 +420,19 @@ Paired diffs do not certify translation accuracy.
     Cross-session restoration, execution takeover and automatic return are specified
     separately, reusing #4094 with optional Obelisk gap recall under its own scope.
     Full runtime-profile qualification and generic handoff migration remain open.
+- [Steward Unified Entry — Extending the Steward Across Every Session and LoopX Goal v0](steward-unified-entry-v0.md)
+  ([中文版](steward-unified-entry-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal (reuses shipped `#9320` `turn_context_cache.py`
+    and `steward.background.<binding_id>` Goal monitor foundations).
+  - **Current boundary:** Extends the shipped App/Workbench and Lark Steward
+    across non-Goal Workbench threads and self-opened local sessions: an open-work
+    ledger with CJK/ASCII 2/3-gram + FTS session lookup, fenced `session_handoff`
+    with per-directory FIFO write serialization and caller-credential socket ACL,
+    explicit Lark `root_id` Topic Lanes (`lobby` deterministic default) and
+    effect-fenced preemption, anchor-reset `steward.background` supervision with
+    a hard `question`-only auto-answer boundary, exact-quote triage and `concern`
+    closure, and progressive promotion into LoopX Goals (`Vision/Replan` escalation,
+    heartbeat, `quota/stride`). S1–S4 and A1–A10 define delivery and acceptance.
 - [Manager Runtime Profile v0](manager-runtime-profile-v0.md)
   ([中文版](manager-runtime-profile-v0.zh-CN.md))
   - **Delivery on `main`:** Partial; the explicit persistent `restricted` /
@@ -496,6 +520,21 @@ Paired diffs do not certify translation accuracy.
     the Desktop frontends RFC, local service lifecycle with the daemon RFC, and
     continuation with the manager RFC. Optional preview hosts, session
     rotation, and host promotion remain unapproved.
+- [Session and Quota Fabric for Single-Workbench Convergence v0](session-and-quota-fabric-v0.md)
+  ([中文版](session-and-quota-fabric-v0.zh-CN.md))
+  - **Delivery on `main`:** Partial; the shipped M0 L0 contracts — typed codecs,
+    fail-closed `ssh_host_catalog_v0` readiness projection, opaque `profile_id`
+    privacy boundary, and Turn/lease-fenced handover guards in
+    `loopx/control_plane/collaboration/session_quota_fabric.ts` — remain active
+    and reusable on `main`.
+  - **Current boundary:** The frontend convergence direction targeting
+    `apps/presentation/dashboard` and rejecting `apps/workbench` is superseded
+    by [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1
+    Single-Workbench Convergence, which establishes the `apps/workbench`
+    persistent TypeScript daemon and unified React Web frontend as the sole
+    local interaction and control-plane host under Core write authority and the
+    [`steward-unified-entry-v0`](steward-unified-entry-v0.md#56-progressive-promotion-to-long-horizon-loopx-goals)
+    §5.6 single-owner promotion fence.
 - [Goal Channel Collaboration v0](goal-channel-collaboration-v0.md)
   ([中文版](goal-channel-collaboration-v0.zh-CN.md))
   - **Delivery on `main`:** Lark vertical implemented.
@@ -508,6 +547,17 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** LoopX, IM, and OpenViking have adjacent
     implementations, but this three-owner collaboration contract has not
     shipped as an integrated path.
+- [SQLite-Backed Multi-Agent Collaboration Inbox and Outbox v0](sqlite-collaboration-mailbox-v0.md)
+  ([中文版](sqlite-collaboration-mailbox-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; candidate Core peer mailbox SQLite
+    storage, offline bidirectional conversion, and bounded recovery/latency
+    measurements are under review in open PR
+    [#9880](https://github.com/loopx-project/loopx/pull/9880) (not yet merged
+    to `main`).
+  - **Current boundary:** Single-host Core peer requests and result returns
+    with rollback journaling and FULL synchronization remain proposed; live
+    admission fencing, production-scale migration, WAL concurrency
+    qualification, and default promotion remain open.
 
 ## Operator Experience And Observability
 
@@ -568,6 +618,12 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Experiment-board rows and benchmark-native scores
     remain authoritative; the study manifest, upload/readback envelope, and
     campaign-to-run dashboard projection are proposed but not implemented.
+- [Offline Evaluation of Human Attention Feedback v0](human-attention-feedback-evaluation-v0.md)
+  ([中文版](human-attention-feedback-evaluation-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only.
+  - **Current boundary:** Reviewed interventions become private decision tests.
+    A held-out comparison against a simple Goal check gates the proposed
+    scoped trial for net human attention savings.
 - [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.md)
   ([中文版](long-horizon-harness-benchmark-research-program-v0.zh-CN.md))
   - **Delivery on `main`:** Active research and engineering program.

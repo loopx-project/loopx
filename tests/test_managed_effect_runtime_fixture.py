@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -187,6 +188,71 @@ def test_pytest_stops_before_fixtures_on_low_disk(tmp_path, nested_pytest_enviro
     assert "LoopX pytest temporary storage is low" in result.stdout
     assert "case must not start" not in result.stdout
     assert not list(base.glob("**/effect-runtime*"))
+
+
+@pytest.mark.parametrize("warm", [True, False], ids=["warm", "cold-read-only"])
+def test_pytest_preserves_the_callers_tokenizer_cache(tmp_path, nested_pytest_environment, warm):
+    pytest.importorskip("xdist")
+    caller_temp = tmp_path / "caller-temp"
+    caller_cache = caller_temp / "data-gym-cache"
+    caller_cache.mkdir(parents=True)
+    blob = "https://example.invalid/vocabulary"
+    vocabulary = b"YQ== 0"
+    if warm:
+        # Some Windows users cannot create directory symlinks.
+        try:
+            (tmp_path / "cache-link-probe").symlink_to(caller_cache, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"Directory symlinks unavailable: {exc}")
+        (caller_cache / hashlib.sha1(blob.encode()).hexdigest()).write_bytes(vocabulary)
+    env = {**nested_pytest_environment, "TMPDIR": str(caller_temp)}
+    env.pop("TIKTOKEN_CACHE_DIR", None)
+    env.pop("DATA_GYM_CACHE_DIR", None)
+    probe = tmp_path / "test_tokenizer_cache.py"
+    probe.write_text(textwrap.dedent(f"""
+        import os
+        from pathlib import Path
+        import tempfile
+
+        from tiktoken import load
+
+        def test_cache_and_runtime_roots(monkeypatch, tmp_path_factory):
+            runtime_root = Path(tempfile.gettempdir())
+            assert runtime_root.parent == tmp_path_factory.getbasetemp()
+            blob = {blob!r}
+            vocabulary = {vocabulary!r}
+
+            source_reads = []
+            def read_source(path):
+                source_reads.append(path)
+                return vocabulary
+            monkeypatch.setattr(load, "read_file", read_source)
+
+            cache_writes = []
+            makedirs = os.makedirs
+            def read_only_cache(path, *args, **kwargs):
+                if Path(path).name == "data-gym-cache":
+                    cache_writes.append(path)
+                    raise PermissionError("cache is read-only")
+                return makedirs(path, *args, **kwargs)
+            monkeypatch.setattr(os, "makedirs", read_only_cache)
+
+            ranks = load.load_tiktoken_bpe(blob, expected_hash={hashlib.sha256(vocabulary).hexdigest()!r})
+            assert ranks == {{b"a": 0}}
+            if {warm!r}:
+                assert source_reads == cache_writes == []
+            else:
+                assert source_reads == [blob]
+                assert len(cache_writes) == 1
+            assert "TIKTOKEN_CACHE_DIR" not in os.environ
+            assert "DATA_GYM_CACHE_DIR" not in os.environ
+    """), encoding="utf-8")
+    result = subprocess.run([
+        sys.executable, "-m", "pytest", "-q", "-p", "conftest", "-n", "2", "--dist", "each",
+        "--basetemp", str(tmp_path / "runtime-temp"), str(probe),
+    ], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
 
 
 def _has_exited(pid):

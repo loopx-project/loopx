@@ -1,4 +1,5 @@
 """Public synthetic provider/native Core journeys, never private credentials."""
+from contextlib import closing
 import json
 import re
 import sys
@@ -80,7 +81,7 @@ def test_private_steward_holds_original_request_during_executor_adoption(tmp_pat
 
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, capture, _ = next(fixture)
-    try:
+    with closing(fixture):
         event = provider.event("steward-app", "steward-original", "Read the original conversation")
         transport.admit("steward-app", event)
         original_ref = identity_ref(binding["provider_ref"], event["message_id"])
@@ -154,21 +155,19 @@ def test_private_steward_holds_original_request_during_executor_adoption(tmp_pat
             assert provider.writes == writes
             assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_text().splitlines()) == 2
         assert original_path.read_bytes() == original_delivery
-    finally:
-        fixture.close()
 
 
 @pytest.mark.parametrize("change", ["executor", "scope", "revoked", "second_publication", "closed",
                                     "source_unavailable", "source_changed"])
 def test_private_steward_admission_rechecks_same_owner_executor_publication(tmp_path, monkeypatch, change):
     from test_native_steward_private import finish, steward
-    from loopx import chat_ingress
+    from loopx.chat import ingress
     from loopx.capabilities.native_chat import conversation_bindings
     from loopx.file_lock import exclusive_file_lock
 
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, capture, _ = next(fixture)
-    try:
+    with closing(fixture):
         def source_reads(message_id):
             return sum("+messages-mget" in args and message_id in args for args in provider.calls)
 
@@ -219,7 +218,7 @@ def test_private_steward_admission_rechecks_same_owner_executor_publication(tmp_
                     assert runtime.close_session(sid)
             return exclusive_file_lock(path, **kwargs)
 
-        monkeypatch.setattr(chat_ingress, "exclusive_file_lock", publish_at_scope_fence)
+        monkeypatch.setattr(ingress, "exclusive_file_lock", publish_at_scope_fence)
         monkeypatch.setattr(conversation_bindings, "exclusive_file_lock", publish_at_scope_fence)
         pending_ref = identity_ref(binding["provider_ref"], pending_id)
         pending_path = transport.root / f"{pending_ref}.json"
@@ -266,8 +265,6 @@ def test_private_steward_admission_rechecks_same_owner_executor_publication(tmp_
             assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_text().splitlines()) == 2
         assert [row["session_id"] for row in store.list_sessions()] == [sid]
         assert original_path.read_bytes() == original_delivery
-    finally:
-        fixture.close()
 
 
 def test_historical_context_is_explicitly_bounded_and_never_decodes_unread_attachments():
@@ -312,7 +309,7 @@ def test_history_answer_uses_original_context_and_original_worker_corrects_legac
         '        result = {"data": [{"id": "original-native", "status": "completed"}], "nextCursor": None}\n'
         '    elif method == "thread/backgroundTerminals/list":\n        result = {"data": [], "nextCursor": None}\n'
         '    elif method == "turn/start":'))
-    try:
+    with closing(fixture):
         transport.admit("steward-app", provider.event("steward-app", "context-seed", "Explain the current work"))
         seed = transport.core.pending()[0]
         assert finish(runtime, seed)["status"] == "completed"
@@ -418,8 +415,6 @@ def test_history_answer_uses_original_context_and_original_worker_corrects_legac
         transport.observe_ingress()
         transport.reconcile()
         assert len(capture.read_text().splitlines()) == count
-    finally:
-        fixture.close()
 
 
 @pytest.mark.parametrize("fault", [None, "original-worker", "formatted-time", "uncaptured-stop", "project-source", "busy", "stop", "before-session", "source-change", "queue-crash", "reservation-crash", "ordinary-capture", "background", "background-unavailable", "native-active", "revoked"])
@@ -441,7 +436,7 @@ def test_uncaptured_history_has_one_answer_only_review_not_a_business_replay(tmp
         f'        result = {{"data": [{{"id": "original-native", "status": {("inProgress" if fault == "native-active" else "completed")!r}}}], "nextCursor": None}}\n'
         '    elif method == "thread/backgroundTerminals/list":\n        result = {"data": [], "nextCursor": None}\n'
         '    elif method == "turn/start":'))
-    try:
+    with closing(fixture):
         seed = provider.event("steward-app", "history-seed", "Explain this workspace")
         assert transport.admit("steward-app", seed)["status"] == "durably_accepted"
         first = transport.core.pending()[0]
@@ -588,8 +583,6 @@ def test_uncaptured_history_has_one_answer_only_review_not_a_business_replay(tmp
             assert normal["session_id"] == first["session_id"] and not normal.get("context_recovery")
             assert finish(runtime, normal)["status"] == "completed"
             assert store.load_session(normal["session_id"])["answer_review"] is False
-    finally:
-        fixture.close()
 
 
 @pytest.mark.parametrize("fault", [None, "admission-crash", "source-image", "source-caption", "saved-image", "extra-native-event", "revoked", "stop"])
@@ -611,7 +604,7 @@ def test_original_post_image_preflight_recovery_keeps_images_source_and_failed_t
         raise ValueError("attachments currently require the Codex Agent endpoint")
 
     monkeypatch.setattr(runtime_module, "start_attachment_turn", old_preflight)
-    try:
+    with closing(fixture):
         event = provider.event("steward-app", "original-image-preflight", "Explain this image\n![Image](img_example)", kind="post")
         assert transport.admit("steward-app", event)["status"] == "durably_accepted"
         row = transport.core.pending()[0]
@@ -686,8 +679,6 @@ def test_original_post_image_preflight_recovery_keeps_images_source_and_failed_t
         transport.reconcile()
         assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_text().splitlines()) == 1
         assert len([call for call in provider.calls if "+messages-resources-download" in call]) == 1
-    finally:
-        fixture.close()
 
 
 @pytest.mark.parametrize("fault", [None, "stop", "source-changed", "later-source", "no-capacity", "native-tool",
@@ -1110,7 +1101,7 @@ def test_completed_local_reply_images_use_original_turn_and_provider(ordinary, s
     )
     fake.write_text(source.replace(anchor, native + anchor).replace(
         '"message": "Runtime response.",', '"message": authored,', 1))
-    try:
+    with closing(runtime):
         source = provider.event("notes-app", "local-answer-images",
             f"Show the requested figures, including {public_url}" if fault == "none" else "Show the requested figures")
         assert transport.admit("notes-app", source)["status"] == "durably_accepted"
@@ -1168,8 +1159,6 @@ def test_completed_local_reply_images_use_original_turn_and_provider(ordinary, s
         assert restarted.reconcile_request(path) == 0
         assert provider.writes == before
         assert sum(json.loads(line).get("method") == "turn/start" for line in capture.read_text().splitlines()) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fault", ["none", "foreign_source", "unlisted_image", "changed_request",
@@ -1295,7 +1284,7 @@ def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeh
         return io(args, cwd, timeout)
 
     transport.runner = media
-    try:
+    with closing(runtime):
         source = provider.event("notes-app", "answer-with-original-image", "Read https://source.example/article")
         transport.admit("notes-app", source)
         original = transport.core.pending()[0]
@@ -1393,8 +1382,6 @@ def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeh
         packets = [json.loads(line) for line in capture.read_text().splitlines()]
         assert sum(packet.get("method") == "turn/start" for packet in packets) == expected_turns
         assert any(row["text"].endswith(authored) for row in store.messages(sid) if row["role"] == "agent")
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fault", ["readback", "raw_paired_post", "edited_source", "edited_original_reply", "edit_on_image_get",
@@ -1550,7 +1537,7 @@ def test_original_worker_queues_only_media_for_a_verified_legacy_answer(ordinary
         return LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
                                         runner=runner, cli_bin="lark-cli")
 
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "historical-image-answer", f"Read {origin}")
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         original = transport.core.pending()[0]
@@ -1749,8 +1736,6 @@ def test_original_worker_queues_only_media_for_a_verified_legacy_answer(ordinary
         assert json.loads(path.read_text())["deliveries"]["terminal"] == terminal
         assert core == (transport.core.read_request(ref), store.load_turn(sid, tid), store.messages(sid))
         assert sum(json.loads(line).get("method") == "turn/start" for line in ordinary[4].read_text().splitlines()) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fault", [
@@ -1774,7 +1759,7 @@ def test_legacy_local_reply_images_are_recovered_only_by_the_original_worker(ord
     answer = "Original explanation.\n\nFirst figure\n\nSecond figure"
     marker = '"message": "Runtime response.",'
     fake.write_text(fake.read_text().replace(marker, f'"message": {answer!r},', 1))
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "historical-captured-images", "Read the requested figures.")
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         request = transport.core.pending()[0]
@@ -1853,8 +1838,6 @@ def test_legacy_local_reply_images_are_recovered_only_by_the_original_worker(ord
         assert sum(json.loads(line).get("method") == "turn/start" for line in capture.read_text().splitlines()) == 1
         if fault != "stopped":
             assert core_before == (transport.core.read_request(ref), store.load_turn(sid, tid), store.messages(sid))
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("source_change", ["edited", "recalled", "recalled_before_send", "recalled_after_unavailable"])
@@ -1869,7 +1852,7 @@ def test_private_delivery_keeps_retired_steward_cards_out_of_image_recovery(
     workspace = runtime.project_contexts.available()[0]["project_ref"]
     binding = bindings.configure(transport_ref="steward-app", project_ref=workspace,
                                  executor_endpoint_id="codex", context_kind="steward")
-    try:
+    with closing(runtime):
         event = provider.event("steward-app", "retired-card-before-image-repair", "/triage")
         assert transport.admit("steward-app", event)["status"] == "triage_queued"
         ref = identity_ref(binding["provider_ref"], event["message_id"])
@@ -1929,8 +1912,6 @@ def test_private_delivery_keeps_retired_steward_cards_out_of_image_recovery(
         assert json.loads(card.read_text()) == retired
         assert not store.list_sessions()
         assert not provider.writes
-    finally:
-        runtime.close()
 
 
 def assert_recovered_reply_waits_for_original_source(transport, provider, path, source_id, fault, monkeypatch):
@@ -1974,7 +1955,7 @@ def test_original_worker_recovers_native_result_without_replay(tmp_path, languag
     store, runtime, provider, transport, binding, _, workspace = next(fixture)
     historical = case.startswith("historical")
     fault = case.removeprefix("historical-") if case != "historical" else "normal"
-    try:
+    with closing(fixture):
         binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
             executor_endpoint_id="antigravity", context_kind="steward")
         original = AntigravityAdapter.start_turn
@@ -2084,8 +2065,6 @@ def test_original_worker_recovers_native_result_without_replay(tmp_path, languag
         assert store._turn_path(row["session_id"], row["turn_id"]).read_bytes() == failed_bytes
         assert len(list(store._turn_path(row["session_id"], row["turn_id"]).parent.glob("*.json"))) == (2 if historical else 1)
         assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == (2 if historical else 1)
-    finally:
-        fixture.close()
 
 
 @pytest.mark.parametrize("case", ["normal", "source-changed", "closed", "lost-ack", "message-crash", "non-prefix", "action-change"])
@@ -2098,7 +2077,7 @@ def test_original_queue_recovers_historical_truncated_answer_without_execution(t
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, *_ = next(fixture)
-    try:
+    with closing(fixture):
         binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
             executor_endpoint_id="antigravity", context_kind="steward")
         complete = "Original `<loopx-review-json>` is a literal marker. The complete original answer."
@@ -2194,8 +2173,6 @@ def test_original_queue_recovers_historical_truncated_answer_without_execution(t
         assert store._event_path(row["session_id"], row["turn_id"]).read_bytes() == event_bytes
         assert len(list(store._turn_path(row["session_id"], row["turn_id"]).parent.glob("*.json"))) == 2
         assert [item for item in language_server["calls"] if item[0] in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}] == calls
-    finally:
-        fixture.close()
 
 
 @pytest.mark.parametrize("case", ["normal", "provider-unavailable", "closed", "source-changed", "wrong-native-turn", "wrong-anchor",
@@ -2210,7 +2187,7 @@ def test_original_queue_retains_completed_answer_across_native_cleanup(tmp_path,
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, *_ = next(fixture)
-    try:
+    with closing(fixture):
         binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
             executor_endpoint_id="antigravity", context_kind="steward")
         complete = "Original `<loopx-review-json>` is literal.\n\n" + "完整原答复包含中文和🙂。\n" * 200 + "Original final paragraph."
@@ -2297,8 +2274,6 @@ def test_original_queue_retains_completed_answer_across_native_cleanup(tmp_path,
         assert store._event_path(row["session_id"], row["turn_id"]).read_bytes() == events_bytes
         assert result_path.read_bytes() == retained_bytes
         assert [item for item in language_server["calls"] if item[0] in {"StartCascade", "SendUserCascadeMessage", "CancelCascadeInvocation"}] == calls
-    finally:
-        fixture.close()
 
 
 def test_original_queue_recovers_long_retained_answer_without_raw_response_bloat(tmp_path, language_server, monkeypatch):  # noqa: F811 - imported pytest fixture
@@ -2313,7 +2288,7 @@ def test_original_queue_recovers_long_retained_answer_without_raw_response_bloat
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, _, workspace = next(fixture)
-    try:
+    with closing(fixture):
         binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
             executor_endpoint_id="antigravity", context_kind="steward")
         complete = "Original `<loopx-review-json>` is literal.\n\n" + "完整原答复包含中文和🙂。\n" * 30000 + "Original final paragraph."
@@ -2436,8 +2411,6 @@ def test_original_queue_recovers_long_retained_answer_without_raw_response_bloat
         assert reviewed["status"] == "completed", reviewed
         entries = pending(runtime.coordination_runtime_root, "work", "worker")["items"]
         assert len(entries) == 1 and entries[0]["source_id"] == meta_ref
-    finally:
-        fixture.close()
 
 
 def test_native_capture_io_failure_preserves_the_primary_answer(tmp_path, language_server, monkeypatch, caplog):  # noqa: F811 - imported pytest fixture
@@ -2447,7 +2420,7 @@ def test_native_capture_io_failure_preserves_the_primary_answer(tmp_path, langua
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, *_ = next(fixture)
-    try:
+    with closing(fixture):
         binding = transport.bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
             executor_endpoint_id="antigravity", context_kind="steward")
         retain = store.retain_native_result
@@ -2474,8 +2447,6 @@ def test_native_capture_io_failure_preserves_the_primary_answer(tmp_path, langua
         warning = [record.getMessage() for record in caplog.records if record.name == "loopx.chat_runtime"]
         assert any("Native completion capture unavailable: FileExistsError" in message for message in warning)
         assert all(str(tmp_path) not in message for message in warning)
-    finally:
-        fixture.close()
 
 
 def test_active_original_reply_does_not_wait_for_older_native_result_probes(tmp_path, language_server, monkeypatch):  # noqa: F811
@@ -2724,7 +2695,7 @@ def test_completed_invalid_metadata_uses_one_original_format_review(tmp_path, la
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, _, workspace = next(fixture)
-    try:
+    with closing(fixture):
         registry = json.loads(runtime.registry_path.read_text())
         registry["goals"] = [{"id": "work", "repo": str(workspace), "coordination": {
             "registered_agents": ["worker", "other-worker"] if fault == "link-inputs-ungranted" else ["worker"]}}]
@@ -3005,8 +2976,6 @@ def test_completed_invalid_metadata_uses_one_original_format_review(tmp_path, la
             assert observed["session_id"] == session["session_id"]
             assert len(store.list_sessions(channel_id=session["channel_id"])) == 1
             assert len(codex_sends) == 1
-    finally:
-        fixture.close()
 
 
 def connect_group(fixture):
@@ -3037,7 +3006,7 @@ def test_delivered_quota_failure_stays_pending_across_restart_without_replaying(
     fake.write_text(fake.read_text().replace('"codexErrorInfo": "cyberPolicy"',
         f'"codexErrorInfo": "{info}"').replace(
         '            print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": "Partial answer."}}), flush=True)\n', ''))
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "quota-pending",
             "typed terminal failure" if info else "A normal successful request")
         transport.admit("notes-app", event)
@@ -3060,8 +3029,6 @@ def test_delivered_quota_failure_stays_pending_across_restart_without_replaying(
         assert restarted.health()[row["binding_id"]] == {"pending_count": pending, "recovery_count": 0}
         assert (ordinary[4].read_bytes(), provider.writes) == before
         assert store.load_turn(row["session_id"], row["turn_id"]) == failed
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("command", ["stop", "new"])
@@ -3079,7 +3046,7 @@ def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(ordin
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_turn", timeout_after_start)
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "timeout-pending", "Complete this request."))
         row = transport.core.pending()[0]
         failed = runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
@@ -3102,8 +3069,6 @@ def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(ordin
         transport.reconcile()
         assert transport.health()[row["binding_id"]]["pending_count"] == 0
         assert len(starts) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("command", ["stop", "new"])
@@ -3117,7 +3082,7 @@ def test_delivered_unfinished_work_remains_visible_without_admitting_recovery(or
     end = source.index('        print(json.dumps({"method": "item/agentMessage/delta"', start)
     fake.write_text(source[:start] + f"        response = {partial!r}\n" + source[end:])
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "unfinished-visible", "Finish this synthetic request.")
         transport.admit("notes-app", event)
         row = transport.core.pending()[0]
@@ -3138,8 +3103,6 @@ def test_delivered_unfinished_work_remains_visible_without_admitting_recovery(or
         transport.admit("notes-app", provider.event("notes-app", "retire-unfinished", f"/{command}"))
         transport.reconcile()
         assert transport.health()[row["binding_id"]]["pending_count"] == 0
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("command", ["stop", "new"])
@@ -3153,7 +3116,7 @@ def test_original_quota_recovery_with_gate_remains_pending_after_verified_reply(
     source = source.replace('            print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": "Partial answer."}}), flush=True)\n', '')
     fake.write_text(source)
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "quota-gate-visible", "typed terminal failure")
         transport.admit("notes-app", event)
         row = transport.core.pending()[0]
@@ -3202,8 +3165,6 @@ def test_original_quota_recovery_with_gate_remains_pending_after_verified_reply(
         transport.admit("notes-app", provider.event("notes-app", "retire-quota-gate", f"/{command}"))
         transport.reconcile()
         assert transport.health()[row["binding_id"]]["pending_count"] == 0
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fault", [None, "pool-exhausted", "native-effect", "unknown-native", "source-changed", "stop", "stale-capacity"])
@@ -3229,7 +3190,7 @@ def test_original_steward_quota_recovery_uses_its_api_pool_not_subscription(tmp_
         f'            open({str(marker)!r}, "w").close()')
     source = source.replace('            print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": "Partial answer."}}), flush=True)\n', '')
     fake.write_text(source)
-    try:
+    with closing(fixture):
         event = provider.event("steward-app", "api-quota-original", "typed terminal failure")
         transport.admit("steward-app", event)
         row = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
@@ -3291,8 +3252,6 @@ def test_original_steward_quota_recovery_uses_its_api_pool_not_subscription(tmp_
         assert actual["chat_id"] == event["chat_id"] and actual["sender"]["id"] == provider.profile_apps["steward-app"]
         restarted.reconcile()
         assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_text().splitlines()) == 2
-    finally:
-        fixture.close()
 
 
 def test_large_original_images_do_not_block_pending_work_or_connection_health(ordinary, monkeypatch):  # noqa: F811
@@ -3342,13 +3301,11 @@ def test_large_original_images_do_not_block_pending_work_or_connection_health(or
         before = durable_state()
         writes = list(provider.writes)
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", "/api/chat/lark/private-conversations")
             response = connection.getresponse()
             assert response.status == 200
             result = json.loads(response.read())
-        finally:
-            connection.close()
         binding = next(item for item in result["connections"] if item["binding_id"] == row["binding_id"])
         assert binding["pending_count"] == 1 and binding["recovery_count"] == 0
         assert transport.core.quota_backlog_pending(row)
@@ -3375,7 +3332,7 @@ def test_health_reads_source_controls_once_and_keeps_fresh_recovery(ordinary, mo
     fake.write_text(fake.read_text().replace('"codexErrorInfo": "cyberPolicy"',
         '"codexErrorInfo": "usageLimitExceeded"').replace(
         '            print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": "Partial answer."}}), flush=True)\n', ''))
-    try:
+    with closing(runtime):
         binding = transport._binding("notes-app")
         rows = []
         for index in range(8):
@@ -3442,8 +3399,6 @@ def test_health_reads_source_controls_once_and_keeps_fresh_recovery(ordinary, mo
         assert transport.health()[binding["binding_id"]]["pending_count"] == 1  # undelivered control
         assert all(not transport.core.quota_backlog_pending(row) for row in rows)
         assert all(not transport.core.context_recovery_candidate(row["request_ref"]) for row in rows)
-    finally:
-        runtime.close()
 
 
 def test_settings_health_reuses_core_correlation_but_observes_current_work(tmp_path, monkeypatch):
@@ -3569,13 +3524,11 @@ def test_settings_health_uses_current_session_for_each_batch(ordinary, monkeypat
 
     def request(method, path):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request(method, path)
             response = connection.getresponse()
             assert response.status == 200
             return json.loads(response.read())
-        finally:
-            connection.close()
 
     def close():
         assert request("DELETE", f"/api/chat/sessions/{sid}") == {
@@ -3997,7 +3950,7 @@ def test_unreadable_private_delivery_does_not_hold_other_original_replies(ordina
 
     _store, runtime, provider, transport = connect(ordinary)
     originals = {}
-    try:
+    with closing(runtime):
         for profile in ("notes-app", "steward-app"):
             event = provider.event(profile, f"independent-{profile}", f"Complete the original {profile} request")
             transport.admit(profile, event)
@@ -4045,8 +3998,6 @@ def test_unreadable_private_delivery_does_not_hold_other_original_replies(ordina
         transport.reconcile()
         assert provider.writes == sent
         assert ordinary[4].read_bytes() == requests
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("source_link", ["original", "negative", "larksuite", "foreign", "non_integer", "unavailable"])
@@ -4084,7 +4035,7 @@ def test_app_messages_and_answers_reach_the_original_chat_once_without_new_execu
         return {**response, "stdout": json.dumps(payload, ensure_ascii=False)}
 
     transport.runner = with_source_links
-    try:
+    with closing(runtime):
         _drain_app_projection(transport, lambda: len(provider.writes) >= before + len(canonical))
         projected = provider.writes[before:]
         assert len(projected) == len(canonical)
@@ -4124,8 +4075,6 @@ def test_app_messages_and_answers_reach_the_original_chat_once_without_new_execu
         # Completed App inputs retain receipt feedback, never a processing
         # reaction on the assistant mirror or a different original request.
         assert {ref for _profile, ref, _emoji in provider.reaction_creates if ref.startswith("om_out_")} == user_mirrors
-    finally:
-        runtime.close()
 
 
 def test_app_projection_discovers_a_restored_transcript_with_the_same_size_and_mtime(ordinary):  # noqa: F811
@@ -4136,7 +4085,7 @@ def test_app_projection_discovers_a_restored_transcript_with_the_same_size_and_m
     transcript = store.sessions_root / sid / "messages.jsonl"
     canonical = [message for message in store.messages(sid) if message.get("turn_id") in turns]
     starts = ordinary[4].read_bytes()
-    try:
+    with closing(runtime):
         full = transcript.read_bytes()
         old = b"".join(line for line in full.splitlines(keepends=True)
                        if json.loads(line).get("turn_id") not in turns)
@@ -4170,8 +4119,6 @@ def test_app_projection_discovers_a_restored_transcript_with_the_same_size_and_m
         transport.reconcile()
         assert len(provider.writes) == before + len(canonical)
         assert ordinary[4].read_bytes() == starts and transcript.read_bytes() == full
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("recovery", ["readback", "revoked"])
@@ -4182,7 +4129,7 @@ def test_app_failed_turn_mirrors_only_its_terminal_notice_to_the_original_chat(o
     transport.admit(profile, event)
     original = transport.core.pending()[0]
     sid = original["session_id"]
-    try:
+    with closing(runtime):
         runtime.wait_for_turn(session_id=sid, turn_id=original["turn_id"], timeout_sec=10)
         transport.reconcile()
         with monkeypatch.context() as queued:
@@ -4247,8 +4194,6 @@ def test_app_failed_turn_mirrors_only_its_terminal_notice_to_the_original_chat(o
         assert ordinary[4].read_bytes() == turns_before
         assert (store.sessions_root / sid / "messages.jsonl").read_bytes() == transcript
         assert len(store.list_sessions()) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("terminal", ["completed", "failed", "interrupted"])
@@ -4343,7 +4288,7 @@ def test_app_mirror_feedback_tracks_turn_only_changes_and_separate_sessions(ordi
 def test_app_projection_recovers_original_receipt_and_revocation_blocks_remaining_messages(ordinary):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     provider.verify_replies = False
-    try:
+    with closing(runtime):
         _drain_app_projection(transport, lambda: len(provider.writes) > before)
         attempted = list(provider.writes)
         transport.reconcile()
@@ -4359,14 +4304,12 @@ def test_app_projection_recovers_original_receipt_and_revocation_blocks_remainin
             transport.reconcile()
         assert provider.writes == revoked_writes
         assert len(store.list_sessions()) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("unreadable", [b'{"status":', b"\xff"])
 def test_unreadable_app_mirror_does_not_hold_other_private_replies(ordinary, unreadable):  # noqa: F811
     store, runtime, provider, transport, original, turns, _ = _app_projection_journey(ordinary)
-    try:
+    with closing(runtime):
         transport._web_projection_scan_at = 0
         [mirror] = transport._web_projection_paths()
         complete_receipt = mirror.read_bytes()
@@ -4407,8 +4350,6 @@ def test_unreadable_app_mirror_does_not_hold_other_private_replies(ordinary, unr
         restarted.reconcile()
         assert provider.writes == sent
         assert ordinary[4].read_bytes() == requests
-    finally:
-        runtime.close()
 
 
 def test_app_long_return_keeps_all_parts_and_does_not_repeat_identical_parts(ordinary):  # noqa: F811
@@ -4419,7 +4360,7 @@ def test_app_long_return_keeps_all_parts_and_does_not_repeat_identical_parts(ord
     # Discover the committed result immediately. This case exercises delivery,
     # including recovery of repeated parts, independently of scan cadence.
     transport._web_projection_scan_at = 0
-    try:
+    with closing(runtime):
         _drain_app_projection(transport, lambda: any("UNIQUE FINAL END" in t for _, t in provider.writes[before:]))
         # Each canonical character survives transport splitting; an identical
         # paragraph in different parts cannot reuse the same provider UUID.
@@ -4431,14 +4372,12 @@ def test_app_long_return_keeps_all_parts_and_does_not_repeat_identical_parts(ord
         sent = list(provider.writes)
         transport.reconcile()
         assert provider.writes == sent
-    finally:
-        runtime.close()
 
 
 def test_app_projection_does_not_retry_a_write_without_a_provider_locator(ordinary):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     provider.lose_next_reply = True
-    try:
+    with closing(runtime):
         _drain_app_projection(transport, lambda: len(provider.writes) > before)
         attempted = list(provider.writes)
         requests = ordinary[4].read_text()
@@ -4449,22 +4388,18 @@ def test_app_projection_does_not_retry_a_write_without_a_provider_locator(ordina
         assert provider.writes == attempted
         assert ordinary[4].read_text() == requests
         assert restarted.health()[original["binding_id"]]["recovery_count"] == 1
-    finally:
-        runtime.close()
 
 
 def test_app_projection_refuses_a_replaced_provider_identity(ordinary):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     provider.profile_apps["notes-app"] = "cli_replaced_app"
-    try:
+    with closing(runtime):
         restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
             runner=provider, cli_bin="lark-cli")
         for _ in range(3):
             restarted.reconcile()
         assert len(provider.writes) == before
         assert len(store.list_sessions()) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fault", ["revoked", "provider_changed", "body_changed"])
@@ -4495,7 +4430,7 @@ def test_app_projection_checks_current_authority_after_reading_original_source(o
             changed = True
         return result
 
-    try:
+    with closing(runtime):
         starts = ordinary[4].read_bytes()
         monkeypatch.setattr(Provider, "__call__", change_after_source_read)
         transport._web_projection_scan_at = 0
@@ -4504,8 +4439,6 @@ def test_app_projection_checks_current_authority_after_reading_original_source(o
         assert changed and len(provider.writes) == before
         assert ordinary[4].read_bytes() == starts
         assert not any(phase.get("started") for phase in transport._read_web_projection_journal(path)["deliveries"].values())
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("lock_at", ["read", "writeback"])
@@ -4515,7 +4448,7 @@ def test_busy_app_body_does_not_delay_feedback_for_another_session(ordinary, mon
     from loopx.file_lock import exclusive_file_lock, lock_incident_path
 
     _store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         for profile in ("notes-app", "steward-app"):
             event = provider.event(profile, f"feedback-source-{profile}", "Admit the original private conversation")
             transport.admit(profile, event)
@@ -4565,8 +4498,6 @@ def test_busy_app_body_does_not_delay_feedback_for_another_session(ordinary, mon
         assert all(provider.reaction_creates.count(target) == 1 for target in targets.values())
         busy_phase, = transport._read_web_projection_journal(busy)["deliveries"].values()
         assert busy_phase["feedback"]["ok"]
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fault", ["revoked", "app", "source", "session", "turn", "context_recovery"])
@@ -4604,14 +4535,12 @@ def test_app_feedback_rechecks_exact_source_and_turn_after_mirror_delivery(ordin
 
         monkeypatch.setattr(transport, "_web_projection_feedback", wrong_turn)
     monkeypatch.setattr(transport, "_deliver", changed)
-    try:
+    with closing(runtime):
         transport._web_projection_scan_at = 0
         transport.reconcile()
         assert len(provider.writes) == before + 1
         assert provider.reaction_creates == baseline
         assert ordinary[4].read_bytes() == starts
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -4621,7 +4550,7 @@ def test_app_feedback_failure_or_opt_out_does_not_block_frozen_messages(ordinary
     transport.reaction_feedback = not disabled
     provider.fail_reaction_create = not disabled
     starts = ordinary[4].read_bytes()
-    try:
+    with closing(runtime):
         _drain_app_projection(transport, lambda: len(provider.writes) == before + 4)
         transport.reconcile()
         sent = list(provider.writes)
@@ -4632,15 +4561,13 @@ def test_app_feedback_failure_or_opt_out_does_not_block_frozen_messages(ordinary
         assert provider.writes == sent and provider.reaction_creates == baseline
         assert ordinary[4].read_bytes() == starts
         assert len(store.messages(original["session_id"])) == 6
-    finally:
-        runtime.close()
 
 
 def test_app_long_input_feedback_uses_its_last_verified_post(ordinary):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     text = "Long App input with complete source.\n" * 900 + "END_APP_INPUT"
     sid = original["session_id"]
-    try:
+    with closing(runtime):
         status, turn = ordinary[3](f"/api/chat/sessions/{sid}/turns",
             {"message": text, "client_turn_id": "long-app-feedback"})
         assert status == 202
@@ -4653,8 +4580,6 @@ def test_app_long_input_feedback_uses_its_last_verified_post(ordinary):  # noqa:
                 if "Long App input" in json.dumps(message.get("body", {})) or "END_APP_INPUT" in json.dumps(message.get("body", {}))}
         last = next(ref for ref in refs if "END_APP_INPUT" in json.dumps(provider.messages[ref]))
         assert [entry for entry in provider.reaction_creates if entry[1] in refs] == [("notes-app", last, "Get")]
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("question_parts", ["available", "empty", "missing_parts", "missing_attempt"])
@@ -4664,7 +4589,7 @@ def test_app_long_input_mirror_delivers_answer_when_question_parts_unavailable(o
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     text = "Long App input with complete source.\n" * 900 + "END_APP_INPUT"
     sid = original["session_id"]
-    try:
+    with closing(runtime):
         status, turn = ordinary[3](f"/api/chat/sessions/{sid}/turns",
             {"message": text, "client_turn_id": f"long-app-mirror-{question_parts}"})
         assert status == 202
@@ -4715,8 +4640,6 @@ def test_app_long_input_mirror_delivers_answer_when_question_parts_unavailable(o
         assert len(provider.writes) == writes + 1
         assert state_path.read_bytes() == frozen_parts
         assert ordinary[4].read_bytes() == original_requests
-    finally:
-        runtime.close()
 
 
 def test_app_mirror_negative_link_persists_before_send_recovers_and_downgrades(ordinary, monkeypatch):  # noqa: F811
@@ -4733,7 +4656,7 @@ def test_app_mirror_negative_link_persists_before_send_recovers_and_downgrades(o
     assert runtime.wait_for_turn(session_id=original["session_id"], turn_id=original["turn_id"], timeout_sec=10)["status"] == "completed"
     transport.reconcile()
     sid = original["session_id"]
-    try:
+    with closing(runtime):
         with monkeypatch.context() as queued:
             queued.setattr(runtime, "resume_session_queue", lambda **_: None)
             status, turn = ordinary[3](f"/api/chat/sessions/{sid}/turns",
@@ -4822,15 +4745,13 @@ def test_app_mirror_negative_link_persists_before_send_recovers_and_downgrades(o
         assert final_phase["attempt"] == attempted["attempt"]
         assert provider.writes == writes_after
         assert ordinary[4].read_bytes() == requests_before
-    finally:
-        runtime.close()
 
 
 def test_enabling_app_feedback_does_not_backfill_old_finished_mirrors(ordinary, monkeypatch):  # noqa: F811
     store, runtime, provider, transport, original, turns, before = _app_projection_journey(ordinary)
     transport.reaction_feedback = False
     baseline = list(provider.reaction_creates)
-    try:
+    with closing(runtime):
         _drain_app_projection(transport, lambda: len(provider.writes) == before + 4)
         transport.reconcile()
         sent = list(provider.writes)
@@ -4854,8 +4775,6 @@ def test_enabling_app_feedback_does_not_backfill_old_finished_mirrors(ordinary, 
             for _ in range(3):
                 restarted.reconcile_app_feedback()
         assert provider.writes == sent and provider.reaction_creates == baseline
-    finally:
-        runtime.close()
 
 
 def test_app_feedback_refuses_a_changed_input_with_an_old_verified_mirror(ordinary, monkeypatch):  # noqa: F811
@@ -4879,14 +4798,12 @@ def test_app_feedback_refuses_a_changed_input_with_an_old_verified_mirror(ordina
         return result
 
     monkeypatch.setattr(transport, "_deliver", amend_after_send)
-    try:
+    with closing(runtime):
         _drain_app_projection(transport, lambda: len(provider.writes) == before + 4)
         transport.reconcile()
         assert changed_target
         assert not any(ref == changed_target[0] for _, ref, _ in provider.reaction_creates)
         assert ordinary[4].read_bytes() == captured
-    finally:
-        runtime.close()
 
 
 def finish_group_turn(runtime, transport, *, message):
@@ -4982,7 +4899,7 @@ def test_abandoned_capture_recovers_only_with_current_binding(ordinary, monkeypa
     def unavailable(**kwargs):
         raise OSError("owned failure before any Core admission")
 
-    try:
+    with closing(runtime):
         monkeypatch.setattr(transport.core, "admit", unavailable)
         with pytest.raises(OSError, match="before any Core admission"):
             transport.admit("notes-app", event)
@@ -5019,30 +4936,36 @@ def test_abandoned_capture_recovers_only_with_current_binding(ordinary, monkeypa
             packets = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
             assert sum(packet["method"] == "turn/start" for packet in packets) == 1
             assert transport.reconcile() == 0
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("unavailable", ["bot_ready", "owner_ready"])
 def test_owner_event_survives_identity_outage_and_recovers_once(ordinary, unavailable):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     event = provider.event("notes-app", "identity_outage", "Explain this project")
-    try:
+    with closing(runtime):
         setattr(provider, unavailable, False)
-        assert transport.admit("notes-app", event)["status"] == "audience_rejected"
+        expected_status = "owner_login_unavailable" if unavailable == "owner_ready" else "audience_rejected"
+        assert transport.admit("notes-app", event)["status"] == expected_status
         path = next(transport.root.glob("*.json"))
         captured = json.loads(path.read_text())
         assert captured["status"] == "captured" and captured["event"] == event
         assert transport.pending_delivery_paths() == [path]
         assert store.list_sessions() == [] and transport.core.pending() == []
-        assert provider.writes == [] and provider.reaction_creates == []
+        assert provider.reaction_creates == []
+        if unavailable == "bot_ready":
+            assert provider.writes == []
+        else:
+            assert captured["deliveries"]["owner_login_unavailable"]["verified"] is True
+            assert len(provider.writes) == 1
         assert transport.reconcile_request(path) == 0
         assert json.loads(path.read_text()) == captured
 
-        # The normal scanner can recover the same receipt after a restart;
-        # no source-history replay or second event consumer is involved.
+        # The normal scanner retains outage deduplication across restarts and can
+        # recover the same receipt once relogin completes without second execution.
         restored = LarkPrivateConversations(controller=runtime, runtime_root=store.root.parent,
             runner=provider, cli_bin="lark-cli")
+        assert restored.reconcile_request(path) == 0
+        assert len(provider.writes) == (0 if unavailable == "bot_ready" else 1)
         setattr(provider, unavailable, True)
         restored.reconcile_request(path)
         row = restored.core.pending()[0]
@@ -5061,19 +4984,19 @@ def test_owner_event_survives_identity_outage_and_recovers_once(ordinary, unavai
         assert provider.messages == provider_messages and provider.writes == provider_writes
         packets = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(packet["method"] == "turn/start" for packet in packets) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("change", ["revoked", "source_sender_changed", "owner_changed"])
 def test_unverified_owner_receipt_does_not_grant_later_execution(ordinary, monkeypatch, change):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     event = provider.event("notes-app", "unverified_boundary", "Explain this project")
-    try:
+    with closing(runtime):
         provider.owner_ready = False
-        assert transport.admit("notes-app", event)["status"] == "audience_rejected"
+        assert transport.admit("notes-app", event)["status"] == "owner_login_unavailable"
         path = next(transport.root.glob("*.json"))
         captured = json.loads(path.read_text())
+        writes_during_outage = list(provider.writes)
+        assert len(writes_during_outage) == 1 and provider.reaction_creates == []
         provider.owner_ready = True
         if change == "revoked":
             transport.bindings.disconnect(captured["binding_id"],
@@ -5086,10 +5009,8 @@ def test_unverified_owner_receipt_does_not_grant_later_execution(ordinary, monke
                 **observe(profile), "operator_ref": "f" * 24})
         assert transport.reconcile_request(path) == 0
         assert store.list_sessions() == [] and transport.core.pending() == []
-        assert provider.writes == [] and provider.reaction_creates == []
+        assert provider.writes == writes_during_outage and provider.reaction_creates == []
         assert json.loads(path.read_text())["status"] == "captured"
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("group", [False, True])
@@ -5099,20 +5020,18 @@ def test_identity_outage_does_not_precapture_groups_or_other_owners(ordinary, gr
         "notes-app", "unverified_other_owner", "Explain this project")
     if not group:
         event["sender_id"] = "ou_other"
-    try:
+    with closing(runtime):
         provider.bot_ready = False
         assert transport.admit("notes-app", event)["status"] == "audience_rejected"
         assert list(transport.root.glob("*.json")) == []
         assert store.list_sessions() == [] and transport.core.pending() == []
         assert provider.writes == [] and provider.reaction_creates == []
-    finally:
-        runtime.close()
 
 
 def test_rejected_source_returns_notice_without_creating_core_execution(ordinary, monkeypatch):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     event = provider.event("notes-app", "rejected_before_core", "Explain this project")
-    try:
+    with closing(runtime):
         admit = transport.core.admit
         def reject(**_kwargs):
             raise ValueError("identity changed before Core admission")
@@ -5136,8 +5055,6 @@ def test_rejected_source_returns_notice_without_creating_core_execution(ordinary
         assert transport.admit("notes-app", event)["status"] == "command_rejected"
         assert not native_path.exists() and store.list_sessions() == []
         assert len(provider.writes) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("group", [False, True])
@@ -5189,7 +5106,7 @@ def test_completion_during_processing_receipt_returns_final_without_stale_draft(
 
 def test_completed_group_queue_keeps_a_stopped_host_stopped(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         event = provider.topic("idle-host", "Explain this project")
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         row = transport.core.pending()[0]
@@ -5220,8 +5137,6 @@ def test_completed_group_queue_keeps_a_stopped_host_stopped(ordinary):  # noqa: 
         assert store.load_turn(row["session_id"], row["turn_id"]) == before
         assert len(provider.writes) == 1 and provider.writes[0][1] == result["response"]["message"]
         assert transport.reconcile() == 0
-    finally:
-        runtime.close()
 
 
 def test_group_receipt_reuses_only_the_fresh_bindings_display_observation(ordinary, monkeypatch):  # noqa: F811
@@ -5245,7 +5160,7 @@ def test_group_receipt_reuses_only_the_fresh_bindings_display_observation(ordina
             checking_source.clear()
     monkeypatch.setattr(transport.bindings, "observe", observed)
     monkeypatch.setattr(transport, "_source_verified", verified)
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         row = next(row for row in transport.core.pending() if row["message"] == root["content"])
         runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)
@@ -5258,8 +5173,6 @@ def test_group_receipt_reuses_only_the_fresh_bindings_display_observation(ordina
         assert "_inbox" not in calls
         assert all(topic == root["message_id"] for _, topic, _ in provider.topic_writes)
         assert len(store.list_sessions()) == 1
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("command", ["/status", "/stop", "/help"])
@@ -5267,7 +5180,7 @@ def test_completed_command_recovery_leaves_provenance_to_delivery(ordinary, comm
     store, runtime, provider, transport = connect_group(ordinary)
     root = provider.topic("command-root", "/help")
     event = provider.topic("completed-command", command, root=root["message_id"])
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
         path = next(path for path in transport.root.glob("*.json")
                     if json.loads(path.read_text())["event"]["message_id"] == event["message_id"])
@@ -5302,15 +5215,13 @@ def test_completed_command_recovery_leaves_provenance_to_delivery(ordinary, comm
         assert json.loads(native_path.read_text())["delivery_verified"] is True
         assert len(provider.writes) == 1
         assert provider.topic_writes[0][:2] == (event["chat_id"], root["message_id"])
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fault", [None, "changed-source", "provider-unavailable", "revoked"])
 def test_completed_answer_delivery_does_not_prepare_another_execution(ordinary, monkeypatch, fault):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     event = provider.event("notes-app", "completed-original", "Complete this original request.")
-    try:
+    with closing(runtime):
         transport.admit("notes-app", event)
         native = next(row for row in transport.core.pending() if row["message"] == event["content"])
         sid, tid = native["session_id"], native["turn_id"]
@@ -5366,8 +5277,6 @@ def test_completed_answer_delivery_does_not_prepare_another_execution(ordinary, 
             assert delivery_followup == queued_before
         packets = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert len([row for row in packets if row["method"] == "turn/start"]) == 1
-    finally:
-        runtime.close()
 
 
 def test_private_delivery_recovers_saved_answer_after_claim_release(ordinary, monkeypatch):  # noqa: F811
@@ -5386,7 +5295,7 @@ def test_private_delivery_recovers_saved_answer_after_claim_release(ordinary, mo
         return write(path, value, **kwargs)
 
     monkeypatch.setattr(chat_store, "_atomic_write_json", fail_final_status)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", event)
         native, = transport.core.pending()
         sid, tid = native["session_id"], native["turn_id"]
@@ -5406,8 +5315,6 @@ def test_private_delivery_recovers_saved_answer_after_claim_release(ordinary, mo
         assert [m["text"] for m in store.messages(sid) if m["role"] == "agent"] == ["Runtime response."]
         packets = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(row["method"] == "turn/start" for row in packets) == 1
-    finally:
-        runtime.close()
 
 
 def test_unexecuted_request_still_uses_original_queue_recovery(ordinary, monkeypatch):  # noqa: F811
@@ -5415,7 +5322,7 @@ def test_unexecuted_request_still_uses_original_queue_recovery(ordinary, monkeyp
     resumes = []
     monkeypatch.setattr(runtime, "resume_session_queue", lambda **kw: resumes.append(kw))
     event = provider.event("notes-app", "not-completed", "A completed-looking title is still new work.")
-    try:
+    with closing(runtime):
         transport.admit("notes-app", event)
         native = next(row for row in transport.core.pending() if row["message"] == event["content"])
         assert store.load_turn(native["session_id"], native["turn_id"])["status"] == "queued"
@@ -5426,8 +5333,6 @@ def test_unexecuted_request_still_uses_original_queue_recovery(ordinary, monkeyp
         assert any("auth" in call for call in provider.calls)
         assert provider.writes == []
         assert store.load_turn(native["session_id"], native["turn_id"])["status"] == "queued"
-    finally:
-        runtime.close()
 
 
 def test_lark_transport_recovery_returns_on_original_admission_without_model_replay(ordinary, monkeypatch):  # noqa: F811
@@ -5437,7 +5342,7 @@ def test_lark_transport_recovery_returns_on_original_admission_without_model_rep
     store, runtime, provider, transport = connect(ordinary)
     monkeypatch.setattr(runtime.closed, "wait", lambda _: False)
     event = provider.event("notes-app", "recover-original", "transport recovery")
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         record = next(row for row in transport.core.pending() if row["message"] == event["content"])
         sid, tid = record["session_id"], record["turn_id"]
@@ -5460,13 +5365,11 @@ def test_lark_transport_recovery_returns_on_original_admission_without_model_rep
         reply = next(row for row in provider.messages.values()
                      if "Runtime response." in row.get("body", {}).get("content", ""))
         assert reply["chat_id"] == event["chat_id"]
-    finally:
-        runtime.close()
 
 
 def test_group_topics_share_members_but_isolate_topics_apps_and_native_host(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("community-root", "Explain this public project")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         first = finish_group_turn(runtime, transport, message=root["content"])
@@ -5498,16 +5401,12 @@ def test_group_topics_share_members_but_isolate_topics_apps_and_native_host(ordi
         from loopx.chat_runtime import ChatRuntimeController
         restarted = ChatRuntimeController(store=store, codex_bin=str(ordinary[-2]), project_contexts=runtime.project_contexts)
         restarted.codex_home = runtime.codex_home
-        try:
+        with closing(restarted):
             reopened, resumed = restarted.open_session(goal_id=None, agent_id="codex", work_dir=ordinary[-1],
                 objective="continue", conversation_binding_id=context["binding_id"],
                 source_context=lark_private_source(provider_ref=context["provider_ref"], event=root),
                 mode="resume_latest")
             assert resumed and reopened["session_id"] == first["session_id"]
-        finally:
-            restarted.close()
-    finally:
-        runtime.close()
 
 
 def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(ordinary, monkeypatch):  # noqa: F811
@@ -5522,7 +5421,7 @@ def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(ordinary,
     monkeypatch.setattr(CodexAppServerAdapter, "start_turn", untrusted_response)
     monkeypatch.setattr("loopx.chat_runtime.apply_context_handoff",
         lambda *_, **__: pytest.fail("workspace Chat must reject before any private Goal read or dispatch"))
-    try:
+    with closing(runtime):
         root = provider.topic("untrusted-handoff", "Explain this public project")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         row = transport.core.pending()[0]
@@ -5530,14 +5429,12 @@ def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(ordinary,
         assert turn["status"] == "failed"
         assert "cannot hand off" in json.dumps(turn)
         assert not (store.root.parent / "manager-context").exists()
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("mentioned_stop", [False, True])
 def test_group_progress_queue_and_stop_remain_in_the_original_topic(ordinary, mentioned_stop):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         roots = [provider.topic(f"running-{i}", "wait for interrupt") for i in range(2)]
         for root in roots:
             assert transport.admit("notes-app", root)["status"] == "durably_accepted"
@@ -5568,14 +5465,12 @@ def test_group_progress_queue_and_stop_remain_in_the_original_topic(ordinary, me
         finish_group_turn(runtime, transport, message=queued["content"])
         assert any("+messages-edit" in call for call in provider.calls)
         assert all(root in {row["message_id"] for row in roots} for _, root, _ in provider.topic_writes)
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("command", ["/status", "/help", "/new"])
 def test_group_mentioned_controls_bypass_model_turns(ordinary, command):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("control-topic", "Explain this public project")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         row = finish_group_turn(runtime, transport, message=root["content"])
@@ -5587,14 +5482,12 @@ def test_group_mentioned_controls_bypass_model_turns(ordinary, command):  # noqa
             mentions=[{"key": "@_user_1", "name": "Renamed assistant", "id": {"app_id": "cli_notes_app"}}])
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
         assert sorted(turns.glob("*.json")) == before
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("command", ["/stop", "/status", "/help", "/new"])
 def test_admitted_topic_mentioned_control_uses_verified_pair(ordinary, command):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("mentioned-fast-root",
                               "Explain the project" if command == "/new" else "wait for interrupt")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
@@ -5627,8 +5520,6 @@ def test_admitted_topic_mentioned_control_uses_verified_pair(ordinary, command):
         # message; replay still reads current authority and the same raw pair.
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
         assert transport.core.read_request(request["request_ref"]) == request
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("canonical_text,identity,expected", [
@@ -5640,7 +5531,7 @@ def test_admitted_topic_mention_hint_cannot_supply_control_authority(
     ordinary, canonical_text, identity, expected,  # noqa: F811
 ):
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("untrusted-fast-root", "Explain this public project")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         event = provider.topic("untrusted-fast-control", "@Renamed assistant /stop", root=root["message_id"])
@@ -5654,8 +5545,6 @@ def test_admitted_topic_mention_hint_cannot_supply_control_authority(
             transport._binding("notes-app")["provider_ref"], event["message_id"]))
         assert request["command"] == expected
         assert request["command"] != "stop"
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("raw_text,identity,key", [
@@ -5669,7 +5558,7 @@ def test_admitted_topic_mention_hint_cannot_supply_control_authority(
 ])
 def test_group_mention_text_does_not_invent_a_control(ordinary, raw_text, identity, key):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("ordinary-topic", "Explain this public project")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         finish_group_turn(runtime, transport, message=root["content"])
@@ -5681,8 +5570,6 @@ def test_group_mention_text_does_not_invent_a_control(ordinary, raw_text, identi
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         row = finish_group_turn(runtime, transport, message=rendered)
         assert row["message"].endswith(f"\n\nCurrent user message:\n{rendered}")
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("text,command", [("/stop", "stop"), ("/status", "status"),
@@ -5690,7 +5577,7 @@ def test_group_mention_text_does_not_invent_a_control(ordinary, raw_text, identi
 @pytest.mark.parametrize("followup", [False, True])
 def test_group_control_does_not_require_display_service(ordinary, text, command, followup):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("canonical-control-root", "/help") if followup else None
         event = provider.topic("canonical-control", text, root=root["message_id"] if root else None)
 
@@ -5710,13 +5597,11 @@ def test_group_control_does_not_require_display_service(ordinary, text, command,
         provider.messages[(root or event)["message_id"]]["mentions"] = []
         assert transport.admit("notes-app", event)["status"] == "source_verification_failed"
         assert not provider.writes
-    finally:
-        runtime.close()
 
 
 def test_group_old_rendered_control_keeps_exact_native_replay(ordinary):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         event = provider.topic("old-rendered-control", "/stop")
         message = provider.messages[event["message_id"]]
         message.update(content="Earlier thread context\n/stop", body={"content": '{"text":"/stop"}'})
@@ -5728,34 +5613,28 @@ def test_group_old_rendered_control_keeps_exact_native_replay(ordinary):  # noqa
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
         assert transport.core.read_request(request_ref) == original
         assert any("+messages-mget" in args for args in provider.calls)
-    finally:
-        runtime.close()
 
 
 def test_group_control_hint_cannot_override_canonical_ordinary_text(ordinary):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         event = provider.topic("forged-control-hint", "/stop")
         provider.messages[event["message_id"]]["content"] = "Explain the public project"
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         request = transport.core.pending()[0]
         assert request["command"] is None and request["message"] == "Explain the public project"
         assert any("+messages-mget" in args for args in provider.calls)
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("body", ["invalid json", "{}", '{"text":null}', '{"text":"  "}'])
 def test_group_display_cannot_supply_a_control_missing_from_canonical_text(ordinary, body):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         event = provider.topic("invalid-control-source", "/stop")
         provider.messages[event["message_id"]]["body"] = {"content": body}
         assert transport.admit("notes-app", event)["status"] == "source_verification_failed"
         assert not transport.core.pending() and not store.list_sessions()
         assert not list(transport.root.glob("*.json")) and not provider.writes
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("group", [False, True])
@@ -5763,7 +5642,7 @@ def test_group_display_cannot_supply_a_control_missing_from_canonical_text(ordin
 def test_completed_control_reply_precedes_optional_received_reaction(ordinary, monkeypatch, group, command):  # noqa: F811
     store, runtime, provider, transport = (connect_group if group else connect)(ordinary)
     original = Provider.__call__
-    try:
+    with closing(runtime):
         def reaction_after_reply(self, args, cwd=None, timeout=None):
             if "reactions" in args and "create" in args:
                 assert self.writes, "optional receipt feedback must not delay the control result"
@@ -5780,13 +5659,11 @@ def test_completed_control_reply_precedes_optional_received_reaction(ordinary, m
         transport.reconcile()
         assert len(provider.writes) == 1 and len(provider.reaction_creates) == 1
         assert store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 def test_group_provenance_and_revocation_prevent_private_or_wrong_topic_delivery(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         for event in [provider.event("notes-app", "private", "private query"),
                       provider.topic("foreign", "foreign", chat="oc_not_selected"),
                       provider.topic("unaddressed", "ordinary community conversation", addressed=False)]:
@@ -5804,8 +5681,6 @@ def test_group_provenance_and_revocation_prevent_private_or_wrong_topic_delivery
         transport.reconcile()
         assert provider.writes == []  # Even a completed result needs current source authority.
         assert transport.admit("notes-app", root)["status"] == "audience_rejected"
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("mentions", [
@@ -5816,7 +5691,7 @@ def test_group_provenance_and_revocation_prevent_private_or_wrong_topic_delivery
 ])
 def test_group_root_requires_this_apps_provider_mention_before_capture(ordinary, mentions):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("wrong-recipient", "Explain this project")
         message = provider.messages[root["message_id"]]
         message["mentioned"] = True
@@ -5827,14 +5702,12 @@ def test_group_root_requires_this_apps_provider_mention_before_capture(ordinary,
         assert transport.admit("notes-app", root)["status"] == "source_verification_failed"
         assert not store.list_sessions() and not list(transport.root.glob("*.json"))
         assert provider.writes == []
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("identity", [{"open_id": "ou_notes_app_bot"}, {"app_id": "cli_notes_app"}])
 def test_group_provider_mention_survives_a_bot_rename_and_topic_followup(ordinary, identity):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("renamed-bot", "Explain this project")
         provider.messages[root["message_id"]]["mentions"] = [{"name": "Renamed project assistant", "id": identity}]
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
@@ -5844,14 +5717,12 @@ def test_group_provider_mention_survives_a_bot_rename_and_topic_followup(ordinar
         second = finish_group_turn(runtime, transport, message=followup["content"])
         assert second["session_id"] == first["session_id"]
         assert all(topic == root["message_id"] for _, topic, _ in provider.topic_writes)
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("is_reply", [False, True])
 def test_group_readback_accepts_null_event_fields_and_provider_enriched_thread(ordinary, is_reply):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("compact-topic", "Explain this project")
         # The CLI event projection emits null for absent fields; mget can
         # supply the topic's thread id even when the event did not carry it.
@@ -5866,22 +5737,18 @@ def test_group_readback_accepts_null_event_fields_and_provider_enriched_thread(o
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         finish_group_turn(runtime, transport, message=event["content"])
         assert all(topic == root["message_id"] for _, topic, _ in provider.topic_writes)
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("field,value", [("parent_id", "om_wrong_parent"), ("thread_id", "omt_wrong_thread")])
 def test_group_readback_rejects_supplied_conflicting_ancestry(ordinary, field, value):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("conflicting-topic", "Explain this project")
         event = provider.topic("conflicting-reply", "Continue", root=root["message_id"])
         event[field] = value
         assert transport.admit("notes-app", event)["status"] == "source_verification_failed"
         assert not store.list_sessions() and not list(transport.root.glob("*.json"))
         assert provider.writes == []
-    finally:
-        runtime.close()
 
 
 def test_group_reply_uses_raw_ancestry_when_display_readback_omits_it(ordinary):  # noqa: F811
@@ -5902,7 +5769,7 @@ def test_group_reply_uses_raw_ancestry_when_display_readback_omits_it(ordinary):
         return result
 
     transport.runner = rendered_provider
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         first = finish_group_turn(runtime, transport, message=root["content"])
         assert transport.admit("notes-app", reply)["status"] == "durably_accepted"
@@ -5910,8 +5777,6 @@ def test_group_reply_uses_raw_ancestry_when_display_readback_omits_it(ordinary):
         assert second["session_id"] == first["session_id"]
         assert all(topic == root["message_id"] for _, topic, _ in provider.topic_writes)
         assert len([text for _, _, text in provider.topic_writes if text == "Runtime response."]) == 2
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "code_error", "wrong_sender", "wrong_chat", "wrong_type", "wrong_root"])
@@ -5938,12 +5803,10 @@ def test_group_raw_readback_failure_cannot_fall_back_to_display_authority(ordina
         return result
 
     transport.runner = conflicting_provider
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", reply)["status"] == "source_verification_failed"
         assert not store.list_sessions() and not list(transport.root.glob("*.json"))
         assert not provider.writes and not provider.reaction_creates
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("kind", ["image", "post"])
@@ -5973,7 +5836,7 @@ def test_group_raw_provenance_preserves_rendered_media_and_original_topic(ordina
         return result
 
     transport.runner = raw_media_provider
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         first = finish_group_turn(runtime, transport, message=root["content"])
         assert transport.admit("notes-app", media)["status"] == "durably_accepted"
@@ -5981,13 +5844,11 @@ def test_group_raw_provenance_preserves_rendered_media_and_original_topic(ordina
         assert second["session_id"] == first["session_id"]
         assert second["attachments"][0]["data_url"] == PNG_DATA_URL
         assert all(topic == root["message_id"] for _, topic, _ in provider.topic_writes)
-    finally:
-        runtime.close()
 
 
 def test_group_status_and_recipient_commands_cannot_expose_private_sessions(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("status-root", "/status")
         assert transport.admit("notes-app", root)["status"] == "command_recorded"
         help_event = provider.topic("help", "/help", root=root["message_id"])
@@ -6000,8 +5861,6 @@ def test_group_status_and_recipient_commands_cannot_expose_private_sessions(ordi
         assert str(ordinary[-1]) not in replies and "此 Bot" in replies
         assert "不能选择个人 Agent" in replies
         assert all(root_id == root["message_id"] for _, root_id, _ in provider.topic_writes)
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("owner_ready", [True, False])
@@ -6011,7 +5870,7 @@ def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_w
 ):
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
-    import loopx.chat_lark_api as api
+    import loopx.chat.lark_api as api
 
     store, runtime, provider, transport = connect(ordinary)
     monkeypatch.setattr(api, "build_lark_goal_topic_runtime_snapshot", lambda **_: {"goals": []})
@@ -6029,13 +5888,11 @@ def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_w
 
     def request(path, body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET" if body is None else "POST", path,
                 None if body is None else json.dumps(body), headers={"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     path = "/api/chat/lark/private-conversations"
     connect_path = f"{path}?response=minimal" if response_form == "minimal" else path
@@ -6155,7 +6012,7 @@ def test_http_stop_recovery_reuses_source_revision_without_reusing_turn_state(or
         revision_reads.clear()
         queue_selections.clear()
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", path)
             response = connection.getresponse()
             assert response.status == 200
@@ -6163,8 +6020,6 @@ def test_http_stop_recovery_reuses_source_revision_without_reusing_turn_state(or
             assert len(revision_reads) <= 1  # At most one source inventory, rather than one per Session.
             assert len(queue_selections) == 1 and queue_selections[0] > 0
             return result
-        finally:
-            connection.close()
 
     try:
         assert snapshot()["stop_recoveries"] == [{"binding_id": revoked,
@@ -6209,13 +6064,11 @@ def test_http_listener_health_belongs_to_each_bound_transport(ordinary):  # noqa
 
     def snapshot():
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", "/api/chat/lark/private-conversations")
             response = connection.getresponse()
             assert response.status == 200
             return {row["app_ref"]: row for row in json.loads(response.read())["connections"]}
-        finally:
-            connection.close()
 
     def unavailable():
         raise OSError("provider credential must not be exposed")
@@ -6248,7 +6101,7 @@ def test_http_listener_health_belongs_to_each_bound_transport(ordinary):  # noqa
 
 def test_bot_only_group_continues_after_user_logout_but_rejects_private_and_app_drift(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         provider.owner_ready = False
         root = provider.topic("bot-only-root", "Explain the project")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
@@ -6266,8 +6119,6 @@ def test_bot_only_group_continues_after_user_logout_but_rejects_private_and_app_
         provider.profile_apps["notes-app"] = "cli_rotated_app"
         changed = provider.topic("rotated-app", "Explain config", root=root["message_id"])
         assert transport.admit("notes-app", changed)["status"] == "audience_rejected"
-    finally:
-        runtime.close()
 
 
 def test_group_identity_requires_verified_bot_and_private_identity_requires_verified_user():
@@ -6285,7 +6136,7 @@ def test_group_identity_requires_verified_bot_and_private_identity_requires_veri
 
 def test_group_outbound_source_verification_reads_fresh_envelopes_without_display_projection(ordinary):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("outbound-root", "/status")
         event = provider.topic("outbound-follow", "/status", root=root["message_id"])
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
@@ -6301,14 +6152,12 @@ def test_group_outbound_source_verification_reads_fresh_envelopes_without_displa
         provider.messages[root["message_id"]]["mentions"] = []
         assert not transport._source_verified(record)
         assert not provider.writes
-    finally:
-        runtime.close()
 
 
 @pytest.fixture
 def completed_group_stop(ordinary):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("batch-root", "wait for interrupt")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
         request = transport.core.pending()[0]
@@ -6325,8 +6174,6 @@ def completed_group_stop(ordinary):  # noqa: F811
         assert transport.core.read_request(record["request_ref"])["target_recorded"]
         provider.calls.clear()
         yield runtime, provider, transport, root, event, record
-    finally:
-        runtime.close()
 
 
 def test_completed_stop_batches_its_core_bound_source_and_root_with_one_current_identity(completed_group_stop):
@@ -6723,7 +6570,7 @@ def test_private_reply_keeps_the_exact_quote_when_thread_id_is_optional(ordinary
     child = provider.messages[reply_id]
     child.update(parent_id=parent_id, root_id=parent_id, thread_id=thread_id, thread_message_position=0)
     provider.messages[parent_id].update(thread_id=thread_id, thread_message_position=-1, thread_replies=[child])
-    try:
+    with closing(runtime):
         assert transport.admit(profile, reply)["status"] == "durably_accepted"
         request, = transport.core.pending()
         sid, tid = request["session_id"], request["turn_id"]
@@ -6745,8 +6592,6 @@ def test_private_reply_keeps_the_exact_quote_when_thread_id_is_optional(ordinary
         assert visible["text"] == original["text"] == request["message"]
         transport.reconcile()
         assert provider.topic_writes == [(reply["chat_id"], parent_id, "Runtime response.")]
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("event_shape", ["compact", "full", "provider_without_thread"])
@@ -6767,7 +6612,7 @@ def test_nested_private_reply_deduplicates_when_thread_history_is_unavailable(or
         child.update(thread_id=thread_id, thread_message_position=-1)
     if event_shape == "full":
         reply["thread_id"] = thread_id
-    try:
+    with closing(runtime):
         assert transport.admit(profile, reply)["status"] == "durably_accepted"
         request, = transport.core.pending()
         sid, tid = request["session_id"], request["turn_id"]
@@ -6794,13 +6639,11 @@ def test_nested_private_reply_deduplicates_when_thread_history_is_unavailable(or
         transport.reconcile()
         replies = [args for args in provider.calls if "+messages-reply" in args and "--dry-run" not in args]
         assert sum(args[args.index("--message-id") + 1] == reply_id for args in replies) == 1
-    finally:
-        runtime.close()
 
 
 def test_group_admission_source_reads_overlap_but_keep_rendered_model_input(ordinary, monkeypatch):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("overlap-root", "Explain the project")
         event = provider.topic("overlap-follow", "@notes-app Explain config", root=root["message_id"])
         provider.messages[event["message_id"]]["body"] = {
@@ -6836,13 +6679,11 @@ def test_group_admission_source_reads_overlap_but_keep_rendered_model_input(ordi
         assert row["source"]["topic_ref"] == lark_private_source(
             provider_ref=identity_ref("cli_notes_app"), event=event)["topic_ref"]
         assert not provider.writes
-    finally:
-        runtime.close()
 
 
 def test_group_admission_identity_is_not_cached_between_requests(ordinary, monkeypatch):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         observed = []
         admission_thread = threading.get_ident()
         original_observe = transport.bindings.observe
@@ -6868,14 +6709,12 @@ def test_group_admission_identity_is_not_cached_between_requests(ordinary, monke
         assert observed == ["notes-app"] * (first_request_observations + 1)
         assert len(list(transport.root.glob("*.json"))) == 1
         assert not provider.writes and not provider.reaction_creates
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("change", ["bot_unavailable", "app_replaced", "binding_revoked"])
 def test_group_admission_joins_fresh_identity_and_core_rechecks_source_changes(ordinary, change):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         event = provider.topic("admission-change", "Explain the project")
         binding = next(row for row in transport.bindings.read()["bindings"]
                        if row["transport_ref"] == "notes-app")
@@ -6898,8 +6737,6 @@ def test_group_admission_joins_fresh_identity_and_core_rechecks_source_changes(o
         assert transport.core.pending() == []
         assert store.list_sessions() == []
         assert not provider.writes and not provider.reaction_creates
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("drift", [
@@ -6908,7 +6745,7 @@ def test_group_admission_joins_fresh_identity_and_core_rechecks_source_changes(o
 ])
 def test_group_outbound_envelopes_fail_closed_on_source_or_grant_drift(ordinary, drift):  # noqa: F811
     _, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         root = provider.topic("fence-root", "/status")
         event = provider.topic("fence-follow", "/status", root=root["message_id"])
         assert transport.admit("notes-app", event)["status"] == "command_recorded"
@@ -6947,13 +6784,11 @@ def test_group_outbound_envelopes_fail_closed_on_source_or_grant_drift(ordinary,
         if drift in {"sender", "chat", "type", "root", "parent", "thread"}:
             assert not any("GET" in args and args[args.index("GET") + 1].endswith(root["message_id"])
                            for args in provider.calls)
-    finally:
-        runtime.close()
 
 
 def test_legacy_group_principal_and_native_home_are_not_migrated_during_observation(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect_group(ordinary)
-    try:
+    with closing(runtime):
         group_observer = transport.bindings._observe_group
         transport.bindings._observe_group = None
         binding = next(row for row in transport.bindings.read()["bindings"] if row["transport_ref"] == "notes-app")
@@ -6975,15 +6810,13 @@ def test_legacy_group_principal_and_native_home_are_not_migrated_during_observat
         provider.owner_ready = False
         assert transport.admit("notes-app", provider.topic("legacy-logout", "Compare", root=root["message_id"]))["status"] == "audience_rejected"
         assert transport.bindings.read() == frozen
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("profile", ["notes-app", "steward-app"])
 def test_private_native_mention_steers_original_busy_turn(ordinary, profile):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     capture = ordinary[4]
-    try:
+    with closing(runtime):
         original = provider.event(profile, "mention-original", "wait for steer")
         assert transport.admit(profile, original)["status"] == "durably_accepted"
         first, = transport.core.pending()
@@ -7017,8 +6850,6 @@ def test_private_native_mention_steers_original_busy_turn(ordinary, profile):  #
         row = next(row for row in transport.core.pending() if row["request_ref"] != first["request_ref"])
         assert row["session_id"] == sid and row["turn_id"] == tid
         assert row["mention_delivery"]["action"] == "delivered"
-    finally:
-        runtime.close()
 
 
 def _private_mention_event(provider, profile, name, text):
@@ -7039,7 +6870,7 @@ def _wait_private_upstream(store, row):
 @pytest.mark.parametrize("addressing", ["prose", "other_member", "other_app", "same_name", "quoted", "hint"])
 def test_private_non_native_mentions_keep_normal_queue(ordinary, addressing):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "ordinary-busy", "wait for steer"))
         original, = transport.core.pending()
         _wait_private_upstream(store, original)
@@ -7057,13 +6888,11 @@ def test_private_non_native_mentions_keep_normal_queue(ordinary, addressing):  #
         assert [turn["message"] for turn in store.queued_turns(original["session_id"])] == [body]
         calls = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert not any(call["method"] == "turn/steer" for call in calls)
-    finally:
-        runtime.close()
 
 
 def test_private_idle_native_mention_uses_original_queue(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = _private_mention_event(provider, "notes-app", "idle-mention", "@notes-app\nAn ordinary question.")
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         row, = transport.core.pending()
@@ -7073,13 +6902,11 @@ def test_private_idle_native_mention_uses_original_queue(ordinary):  # noqa: F81
         calls = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(call["method"] == "turn/start" for call in calls) == 1
         assert not any(call["method"] == "turn/steer" for call in calls)
-    finally:
-        runtime.close()
 
 
 def test_private_mentions_keep_two_busy_app_sessions_isolated(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         originals = {}
         for profile in ("notes-app", "steward-app"):
             transport.admit(profile, provider.event(profile, "busy-" + profile, "wait for steer"))
@@ -7100,8 +6927,6 @@ def test_private_mentions_keep_two_busy_app_sessions_isolated(ordinary):  # noqa
         captured = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(call["method"] == "turn/start" for call in captured) == 2
         assert sum(call["method"] == "turn/steer" for call in captured) == 2
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("fault", ["turn_switched", "revoked", "source_changed", "host_unavailable"])
@@ -7159,7 +6984,7 @@ def test_private_mention_keeps_frozen_target_across_failed_admission(ordinary, m
 @pytest.mark.parametrize("phase", ["identity", "message"])
 def test_private_mention_does_not_target_turn_started_during_provider_read(ordinary, monkeypatch, phase):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "intake-busy", "wait for steer"))
         original, = transport.core.pending()
         sid, tid = original["session_id"], original["turn_id"]
@@ -7187,8 +7012,6 @@ def test_private_mention_does_not_target_turn_started_during_provider_read(ordin
         assert row["mention_delivery"]["action"] == "reject"
         calls = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert not any(call["method"] == "turn/steer" for call in calls)
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("queued", [False, True], ids=["composer", "queued-input"])
@@ -7207,13 +7030,11 @@ def test_private_steward_app_steering_delivers_once_to_the_original_turn(tmp_pat
 
     def request(method, path, body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request(method, path, None if body is None else json.dumps(body),
                                headers={"Content-Type": "application/json"})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     try:
         event = provider.event("steward-app", "original-private-input", "wait for steer")
@@ -7585,7 +7406,7 @@ def test_private_steward_distinct_topic_keeps_its_own_request(tmp_path, monkeypa
 
 def test_private_steward_mention_requires_current_active_turn_authorization(tmp_path):
     from test_native_steward_private import steward
-    from loopx.chat_manager_context import manager_authorization_scope_is_current
+    from loopx.chat.manager_context import manager_authorization_scope_is_current
 
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, capture, _ = next(fixture)
@@ -7621,7 +7442,7 @@ def test_private_mention_keeps_images_instead_of_steering_text_alone(ordinary): 
 
     store, runtime, provider, transport = connect(ordinary)
     transport.runner = image_runner(provider)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "image-busy", "wait for steer"))
         original, = transport.core.pending()
         _wait_private_upstream(store, original)
@@ -7637,15 +7458,13 @@ def test_private_mention_keeps_images_instead_of_steering_text_alone(ordinary): 
         calls = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert not any(call["method"] == "turn/steer" for call in calls)
         assert sum(call["method"] == "turn/start" for call in calls) == 1
-    finally:
-        runtime.close()
 
 
 def test_private_mention_lost_native_ack_waits_for_exact_readback_without_resending(ordinary, monkeypatch):  # noqa: F811
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "uncertain-busy", "wait for steer"))
         original, = transport.core.pending()
         sid = original["session_id"]
@@ -7697,13 +7516,11 @@ def test_private_mention_lost_native_ack_waits_for_exact_readback_without_resend
         assert sum(call["method"] == "turn/steer" for call in packets) == 1
         assert sum(call["method"] == "turn/start" for call in packets) == 1
         assert len(packets) >= before and not store.queued_turns(sid)
-    finally:
-        runtime.close()
 
 
 def test_native_private_admission_queue_other_app_stop_and_verified_delivery(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         first = provider.event("notes-app", "slow", "wait for interrupt")
         assert transport.admit("notes-app", first)["status"] == "durably_accepted"
         canonical = ChatExternalConversations(runtime).pending()[0]
@@ -7751,8 +7568,6 @@ def test_native_private_admission_queue_other_app_stop_and_verified_delivery(ord
         assert not any("chats" in call for call in provider.calls)
         assert not any("schema_version" in text for _, text in provider.writes)
         assert all(row["goal_id"] is None for row in store.list_sessions())
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("profile", ["notes-app", "steward-app"])
@@ -7763,7 +7578,7 @@ def test_model_capacity_failure_keeps_session_and_original_delivery(ordinary, pr
     fake.write_text(fake.read_text().replace('"codexErrorInfo": "cyberPolicy"',
         f'"codexErrorInfo": {json.dumps(info)}').replace('private-fixture-upstream-detail',
         'private-fixture Selected model is at capacity serverOverloaded'))
-    try:
+    with closing(runtime):
         event = provider.event(profile, "busy-model", "typed terminal failure")
         assert transport.admit(profile, event)["status"] == "durably_accepted"
         row = transport.core.pending()[0]
@@ -7791,8 +7606,6 @@ def test_model_capacity_failure_keeps_session_and_original_delivery(ordinary, pr
         assert runtime.wait_for_turn(session_id=sid, turn_id=following["turn_id"], timeout_sec=10)["status"] == "completed"
         assert store.load_session(sid)["upstream_thread_id"] == thread
         assert len(store.list_sessions()) == 1 and store.load_session(sid)["goal_id"] is None
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("profile", ["notes-app", "steward-app"])
@@ -7872,7 +7685,7 @@ def test_disconnect_failure_returns_original_retry_evidence_without_manual_statu
 def test_bound_app_history_keeps_original_unsupported_media_without_a_turn(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     profile = "steward-app"
-    try:
+    with closing(runtime):
         assert transport.admit(profile, provider.event(profile, "original-text", "Original text."))["status"] == "durably_accepted"
         request, = transport.core.pending()
         sid, tid = request["session_id"], request["turn_id"]
@@ -7950,15 +7763,13 @@ def test_bound_app_history_keeps_original_unsupported_media_without_a_turn(ordin
         binding = next(row for row in current["bindings"] if row["transport_ref"] == profile)
         transport.bindings.disconnect(binding["binding_id"], expected_revision=current["revision"])
         assert notice["message_id"] not in {row["message_id"] for row in snapshot()[1]["messages"]}
-    finally:
-        runtime.close()
 
 
 def test_bound_app_history_isolates_unreadable_media_receipts_and_recovers(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
     request = ordinary[3]
     histories = {}
-    try:
+    with closing(runtime):
         for profile, kind in (("steward-app", "audio"), ("notes-app", "file")):
             event = provider.event(profile, f"{profile}-message", f"Original {profile} text")
             assert transport.admit(profile, event)["status"] == "durably_accepted"
@@ -8005,13 +7816,11 @@ def test_bound_app_history_isolates_unreadable_media_receipts_and_recovers(ordin
         assert view("steward-app") == good
         assert not provider.writes
         assert sum(json.loads(line)["method"] == "turn/start" for line in ordinary[-3].read_text().splitlines()) == 2
-    finally:
-        runtime.close()
 
 
 def test_source_rejection_unsupported_file_notice_and_ambiguous_reply_readback(ordinary):  # noqa: F811
     _, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         image = provider.event("notes-app", "file", "", kind="file")
         assert transport.admit("notes-app", {**image, "sender_type": "app"})["status"] == "audience_rejected"
         assert transport.admit("steward-app", image)["status"] == "audience_rejected"
@@ -8026,8 +7835,6 @@ def test_source_rejection_unsupported_file_notice_and_ambiguous_reply_readback(o
         assert runtime.store.list_sessions() == []
         with pytest.raises(ValueError, match="non-default"):
             observe_lark_conversation_identity(profile="default", runner=provider, cli_bin="lark-cli")
-    finally:
-        runtime.close()
 
 
 def test_existing_consumer_dispatches_private_admission_without_waiting_for_model():
@@ -8051,7 +7858,7 @@ def test_private_answer_repairs_presentation_and_recovers_exact_receipt(ordinary
     store, runtime, provider, transport = connect(ordinary)
     fake, capture = ordinary[-2], ordinary[-3]
     fake.write_text(fake.read_text().replace('"Runtime response."', json.dumps(answer)))
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "quoted-source", "Read the source.")
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         native = transport.core.pending()[0]
@@ -8075,8 +7882,6 @@ def test_private_answer_repairs_presentation_and_recovers_exact_receipt(ordinary
         assert store.load_turn(native["session_id"], native["turn_id"])["response"]["message"] == answer
         calls = [json.loads(line) for line in capture.read_text().splitlines()]
         assert sum(row.get("method") == "turn/start" for row in calls) == 1
-    finally:
-        runtime.close()
 
 
 def test_private_answer_keeps_preexisting_attempt_text_on_recovery(ordinary, monkeypatch):  # noqa: F811
@@ -8085,7 +7890,7 @@ def test_private_answer_keeps_preexisting_attempt_text_on_recovery(ordinary, mon
     fake, capture = ordinary[-2], ordinary[-3]
     answer = "Existing\r\nanswer."
     fake.write_text(fake.read_text().replace('"Runtime response."', json.dumps(answer)))
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "old-reply-intent", "Continue the answer.")
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         native = transport.core.pending()[0]
@@ -8107,13 +7912,11 @@ def test_private_answer_keeps_preexisting_attempt_text_on_recovery(ordinary, mon
         assert recovered.reconcile() == 0 and provider.writes == before
         assert store.load_turn(native["session_id"], native["turn_id"])["response"]["message"] == answer
         assert sum(json.loads(line).get("method") == "turn/start" for line in capture.read_text().splitlines()) == 1
-    finally:
-        runtime.close()
 
 
 def test_new_session_replay_cannot_close_a_later_session(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.admit("notes-app", provider.event("notes-app", "first", "first"))
         first = next(row for row in transport.core.pending() if row["message"] == "first")
         runtime.wait_for_turn(session_id=first["session_id"], turn_id=first["turn_id"], timeout_sec=10)
@@ -8135,8 +7938,6 @@ def test_new_session_replay_cannot_close_a_later_session(ordinary):  # noqa: F81
         assert recovered["session_id"] == first["session_id"] and recovered["turn_id"] == first["turn_id"]
         assert store.turn_for_client(second["session_id"], f"external-{first['request_ref']}") is None
         runtime.wait_for_turn(session_id=second["session_id"], turn_id=second["turn_id"], timeout_sec=10)
-    finally:
-        runtime.close()
 
 
 def test_private_setup_companion_verifies_each_app_and_redacts_subjects(ordinary, tmp_path):  # noqa: F811
@@ -8163,7 +7964,7 @@ def test_private_setup_companion_verifies_each_app_and_redacts_subjects(ordinary
             self.result = {"error": value, **kwargs}
 
     handler = Handler()
-    try:
+    with closing(runtime):
         handler._private_conversations()
         assert len(handler.result["connections"]) == 2
         assert all(row["context_available"] for row in handler.result["connections"])
@@ -8178,8 +7979,6 @@ def test_private_setup_companion_verifies_each_app_and_redacts_subjects(ordinary
         handler.body["revision"] = transport.bindings.read()["revision"]
         handler._private_conversation_disconnect()
         assert handler.result["ok"] and len(handler.result["connections"]) == 1 and updates == [True]
-    finally:
-        runtime.close()
 
 
 def test_http_authorization_read_does_not_wait_for_bot_health_or_delivery_history(ordinary, monkeypatch):  # noqa: F811
@@ -8207,12 +8006,10 @@ def test_http_authorization_read_does_not_wait_for_bot_health_or_delivery_histor
 
     def read(query="?view=authorization"):
         connection = http.client.HTTPConnection(*server.server_address, timeout=5)
-        try:
+        with closing(connection):
             connection.request("GET", "/api/chat/lark/private-conversations" + query)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     try:
         status, snapshot = read()
@@ -8282,14 +8079,12 @@ def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostic
 
     def read(query, *, method="GET", body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request(method, "/api/chat/lark/private-conversations" + query,
                                body=json.dumps(body) if body is not None else None,
                                headers={"Content-Type": "application/json"} if body is not None else {})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
 
     detail_url = f"?view=diagnostics&revision={revision}"
     try:
@@ -8346,7 +8141,7 @@ def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostic
 
 def test_rendered_cli_text_is_preserved_and_source_type_must_agree(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         literal = '{"text":"this is literal user text"}'
         event = provider.event("notes-app", "rendered", literal)
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
@@ -8355,12 +8150,10 @@ def test_rendered_cli_text_is_preserved_and_source_type_must_agree(ordinary):  #
         provider.messages[mismatched["message_id"]]["msg_type"] = "image"
         assert transport.admit("notes-app", mismatched)["status"] == "source_conflict"
         assert len(transport.core.pending()) == 1
-    finally:
-        runtime.close()
 
 
 def test_private_app_alias_guard_rejects_unknown_or_unverified_identity():
-    from loopx.chat_lark_api import _app_identity_for_private_guard
+    from loopx.chat.lark_api import _app_identity_for_private_guard
     provider = Provider()
     assert _app_identity_for_private_guard("notes-app", provider, "lark-cli") == "cli_notes_app"
     for data in [{}, {"appId": "cli_notes_app"}, {"appId": "malformed", "identities": {"bot": {
@@ -8375,7 +8168,7 @@ def test_private_app_alias_guard_rejects_unknown_or_unverified_identity():
 
 def test_revocation_during_source_read_prevents_native_admission(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         event = provider.event("notes-app", "revoked", "must not execute")
         binding = transport.bindings.read()["bindings"][0]
 
@@ -8391,8 +8184,6 @@ def test_revocation_during_source_read_prevents_native_admission(ordinary):  # n
         assert transport.core.pending() == []
         assert store.list_sessions() == []
         assert provider.writes == []
-    finally:
-        runtime.close()
 
 
 def test_private_admission_reuses_the_effect_runtime_revision_for_one_event(ordinary, monkeypatch):  # noqa: F811
@@ -8413,7 +8204,7 @@ def test_private_admission_reuses_the_effect_runtime_revision_for_one_event(ordi
         return value
 
     monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", fingerprint)
-    try:
+    with closing(runtime):
         assert transport.admit("notes-app", event)["status"] == "durably_accepted"
         assert len(fingerprints) == 1
         admitted = transport.core.read_request(ref)
@@ -8424,8 +8215,6 @@ def test_private_admission_reuses_the_effect_runtime_revision_for_one_event(ordi
         assert len(fingerprints) == 2
         assert transport.core.read_request(ref)["turn_id"] == turn_id
         assert len([row for row in store.messages(session_id) if row["role"] == "user"]) == 1
-    finally:
-        runtime.close()
 
 
 def test_core_admission_verifies_once_inside_both_fences_including_replay(ordinary, monkeypatch):  # noqa: F811
@@ -8457,7 +8246,7 @@ def test_core_admission_verifies_once_inside_both_fences_including_replay(ordina
 
     monkeypatch.setattr(external_conversations, "exclusive_file_lock", track_lock)
     transport.bindings.observe = observe
-    try:
+    with closing(runtime):
         args = {"binding_id": binding["binding_id"], "source": source,
                 "request_ref": "b" * 24, "message": "/help", "command": "help"}
         first = transport.core.admit(**args)
@@ -8469,8 +8258,6 @@ def test_core_admission_verifies_once_inside_both_fences_including_replay(ordina
         with pytest.raises(ValueError):
             transport.core.admit(**args)
         assert store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("field", ["binding_id", "source_ref"])
@@ -8491,13 +8278,11 @@ def test_invalid_source_lock_path_is_rejected_before_file_access(ordinary, monke
         pytest.fail("invalid references must not reach filesystem locks")
 
     monkeypatch.setattr(external_conversations, "exclusive_file_lock", unexpected_lock)
-    try:
+    with closing(runtime):
         with pytest.raises(ValueError, match="invalid external conversation source reference"):
             transport.core.admit(binding_id=binding_id, source=source,
                                  request_ref="b" * 24, message="must not execute")
         assert not transport.core.root.exists()
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("change", ["disconnect", "owner_change"])
@@ -8522,14 +8307,12 @@ def test_authority_changed_while_waiting_for_source_fence_blocks_admission(ordin
             yield
 
     monkeypatch.setattr(external_conversations, "exclusive_file_lock", change_before_acquiring_source_fence)
-    try:
+    with closing(runtime):
         with pytest.raises(ValueError):
             transport.core.admit(binding_id=binding["binding_id"], source=source,
                                  request_ref="b" * 24, message="must not execute")
         assert transport.core.pending() == []
         assert store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 
@@ -8541,7 +8324,7 @@ def test_listener_discovery_is_separate_from_current_owner_authorization(ordinar
             raise ValueError("this App owner is no longer verified")
         return original(profile)
     transport.bindings.observe = observe
-    try:
+    with closing(runtime):
         provider = transport.runner
         provider.calls.clear()
         assert set(transport.profiles()) == {"notes-app", "steward-app"}
@@ -8553,8 +8336,6 @@ def test_listener_discovery_is_separate_from_current_owner_authorization(ordinar
                     "chat_type": "p2p", "sender_type": "user", "message_type": "text", "content": "unverified"}
         assert transport.admit("steward-app", rejected)["status"] == "audience_rejected"
         assert transport.admit("notes-app", provider.event("notes-app", "healthy", "/status"))["status"] == "command_recorded"
-    finally:
-        runtime.close()
 
 
 
@@ -8562,7 +8343,7 @@ def test_listener_lease_uses_current_app_and_detects_removal_or_retarget(ordinar
     import hashlib
 
     _, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         profiles = transport.profiles()
         assert profiles["notes-app"]["consumer_ref"] == hashlib.sha256(b"cli_notes_app").hexdigest()[:32]
         # A new App under the old profile must not run under the old App's lease.
@@ -8574,8 +8355,6 @@ def test_listener_lease_uses_current_app_and_detects_removal_or_retarget(ordinar
         binding = transport._binding("notes-app")
         transport.bindings.disconnect(binding["binding_id"], expected_revision=transport.bindings.read()["revision"])
         assert set(transport.profiles()) == {"steward-app"}
-    finally:
-        runtime.close()
 
 
 
@@ -8586,12 +8365,10 @@ def test_listener_lease_uses_current_app_and_detects_removal_or_retarget(ordinar
 ])
 def test_unreadable_local_profile_inventory_is_unknown_not_removed(ordinary, result):  # noqa: F811
     _, runtime, _, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         transport.runner = lambda *_args: result
         with pytest.raises(OSError, match="configuration could not be read"):
             transport.profiles()
-    finally:
-        runtime.close()
 
 
 
@@ -8792,6 +8569,8 @@ def test_private_discovery_skips_unchanged_bodies_but_not_new_work_or_core_check
         "turn_id": "failed", "event": {"chat_type": "p2p", "text": "private-body-marker" * 10000},
         "deliveries": {"terminal": {"text": "private-body-marker" * 10000}}})
     _atomic_write_json(pending, {"status": "pending"})
+    cached_after = old.stat().st_ctime_ns + 3_000_000_000
+    monkeypatch.setattr("loopx.extensions.lark.private_delivery_discovery.time_ns", lambda: cached_after)
     assert transport.pending_delivery_paths() == [pending]
     reads.clear()
     assert transport.pending_delivery_paths() == [pending] and reads == [pending]
@@ -8814,6 +8593,7 @@ def test_private_discovery_skips_unchanged_bodies_but_not_new_work_or_core_check
 def test_private_discovery_detects_same_size_updates_with_preserved_mtime(tmp_path, monkeypatch, replace):
     import os
     from loopx.chat_store import _atomic_write_json
+    from loopx.extensions.lark import private_delivery_discovery as discovery
 
     transport = LarkPrivateConversations.__new__(LarkPrivateConversations)
     transport.root = tmp_path
@@ -8823,8 +8603,13 @@ def test_private_discovery_detects_same_size_updates_with_preserved_mtime(tmp_pa
     transport.core = SimpleNamespace(context_recovery_observer=lambda: lambda _: False)
     path = tmp_path / "original.json"
     _atomic_write_json(path, {"status": "delivered"})
-    assert transport.pending_delivery_paths() == []
     before = path.stat()
+    if not replace:
+        # A filesystem may give multiple writes an identical change time.
+        observed = (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_size)
+        monkeypatch.setattr(discovery, "file_change_fingerprint", lambda _path: observed)
+        monkeypatch.setattr(discovery, "time_ns", lambda: before.st_ctime_ns + 1)
+    assert transport.pending_delivery_paths() == []
     body = path.read_bytes().replace(b'delivered', b'uncertain')
     if replace:
         other = tmp_path / "replacement.tmp"
@@ -9374,7 +9159,7 @@ def test_private_scanner_recovers_inside_its_live_pool_without_restarting_reques
 
 def test_completed_command_recovery_defers_app_probe_and_revocation_blocks_reply(ordinary):  # noqa: F811
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         for profile in ["notes-app", "steward-app"]:
             transport.admit(profile, provider.event(profile, profile, "/status"))
         first = next(row for row in transport.core.pending()
@@ -9388,8 +9173,6 @@ def test_completed_command_recovery_defers_app_probe_and_revocation_blocks_reply
         transport.bindings.disconnect(first["binding_id"], expected_revision=binding["revision"])
         assert transport.reconcile_request(transport.root / f"{first['request_ref']}.json") == 0
         assert provider.writes == [] and store.list_sessions() == []
-    finally:
-        runtime.close()
 
 
 def test_original_reply_is_delivered_while_historical_recovery_discovery_waits(ordinary, monkeypatch):  # noqa: F811
@@ -9729,7 +9512,7 @@ def test_project_workspace_write_recovers_loopback_relay_auth_once_ready(
 
     ordinary[2].workspace_grant = "workspace_write"
     store, runtime, provider, transport = connect(ordinary)
-    try:
+    with closing(runtime):
         capture, fake = ordinary[-3:-1]
         binding = next(row for row in transport.bindings.read()["bindings"] if row["transport_ref"] == "notes-app")
         assert binding["grant"] == "workspace_write"
@@ -9813,5 +9596,147 @@ def test_project_workspace_write_recovers_loopback_relay_auth_once_ready(
         assert delivered["deliveries"][presentation_phase(row, "terminal")]["verified"]
         starts = [json.loads(line) for line in capture.read_text().splitlines() if json.loads(line).get("method") == "turn/start"]
         assert len(starts) == 2
-    finally:
-        runtime.close()
+
+
+def test_private_owner_login_unavailable_fails_closed_for_non_owner_app_drift_and_cooldown(ordinary):  # noqa: F811
+    store, runtime, provider, transport = connect(ordinary)
+    with closing(runtime):
+        provider.owner_ready = False
+        fail_next_send = [False]
+        pause_send = threading.Event()
+        send_entered = threading.Event()
+        release_send = threading.Event()
+
+        def guarded_runner(args, cwd=None, timeout=None):
+            if ("+messages-send" in args or "+messages-reply" in args) and "--dry-run" not in args:
+                if fail_next_send[0]:
+                    fail_next_send[0] = False
+                    return {"returncode": 1, "stdout": '{"ok": false}', "stderr": "transient send error"}
+                if pause_send.is_set():
+                    pause_send.clear()
+                    send_entered.set()
+                    assert release_send.wait(timeout=5)
+            return provider(args, cwd, timeout)
+
+        guarded = LarkPrivateConversations(controller=runtime, runtime_root=store.root.parent,
+            runner=guarded_runner, cli_bin="lark-cli")
+
+        # 1. Non-owner sender and rotated App stay rejected with zero unauthorized capture or bot writes.
+        other = provider.event("notes-app", "non-owner-during-outage", "Explain this project")
+        other["sender_id"] = "ou_other"
+        provider.messages[other["message_id"]]["sender"]["id"] = "ou_other"
+        assert guarded.admit("notes-app", other)["status"] == "audience_rejected"
+        assert list(guarded.root.glob("*.json")) == [] and provider.writes == []
+        provider.profile_apps["notes-app"] = "cli_rotated_app"
+        rotated_ev = provider.event("notes-app", "rotated-outage", "Hello")
+        assert guarded.admit("notes-app", rotated_ev)["status"] == "audience_rejected"
+        assert provider.writes == []
+        (guarded.root / f"{identity_ref(identity_ref('cli_notes_app'), rotated_ev['message_id'])}.json").unlink(missing_ok=True)
+        provider.profile_apps["notes-app"] = "cli_notes_app"
+
+        # 2. Deleted source or transient bot write failure releases the claim so later owner messages still notify.
+        deleted = provider.event("notes-app", "deleted-outage", "Deleted before bot read")
+        provider.messages[deleted["message_id"]]["deleted"] = True
+        assert guarded.admit("notes-app", deleted)["status"] == "owner_login_unavailable"
+        assert provider.writes == []
+        gate_dir = guarded.root / "owner-login-notices"
+        assert not gate_dir.exists() or list(gate_dir.glob("*.json")) == []
+
+        failed_msg = provider.event("notes-app", "failed-send-outage", "Message during bot glitch")
+        fail_next_send[0] = True
+        assert guarded.admit("notes-app", failed_msg)["status"] == "owner_login_unavailable"
+        assert provider.writes == []
+        assert not gate_dir.exists() or list(gate_dir.glob("*.json")) == []
+
+        # 3. Two concurrent owner messages claim atomically per binding: only one bot notice is sent while both stay captured.
+        first = provider.event("notes-app", "owner-first-outage", "First message during outage")
+        second = provider.event("notes-app", "owner-second-outage", "Second message during outage")
+        pause_send.set()
+        first_res: list[dict[str, str]] = []
+        second_res: list[dict[str, str]] = []
+        t1 = threading.Thread(target=lambda: first_res.append(guarded.admit("notes-app", first)))
+        t1.start()
+        assert send_entered.wait(timeout=5)
+        t2 = threading.Thread(target=lambda: second_res.append(guarded.admit("notes-app", second)))
+        t2.start()
+        t2.join(timeout=5)
+        assert not t2.is_alive()
+        release_send.set()
+        t1.join(timeout=5)
+        assert first_res == [{"status": "owner_login_unavailable"}]
+        assert second_res == [{"status": "owner_login_unavailable"}]
+        assert len(provider.writes) == 1
+        assert provider.writes[0][0] == "notes-app"
+        assert "lark-cli --profile notes-app auth login" in provider.writes[0][1]
+        assert len(list(gate_dir.glob("*.json"))) == 1
+
+        # 4. Restart / fresh transport instance inherits the persisted 30-min cooldown without extra bot spam.
+        restarted = LarkPrivateConversations(controller=runtime, runtime_root=store.root.parent,
+            runner=provider, cli_bin="lark-cli")
+        third = provider.event("notes-app", "owner-third-outage", "Third message after restart")
+        assert restarted.admit("notes-app", third)["status"] == "owner_login_unavailable"
+        assert len(provider.writes) == 1
+        assert transport.core.pending() == []
+
+        # 5. Once owner relogs in, cooldown gate clears and all valid captured messages complete & deliver automatically.
+        provider.owner_ready = True
+        restarted.reconcile()
+        assert list(gate_dir.glob("*.json")) == []
+        for row in restarted.core.pending():
+            assert runtime.wait_for_turn(session_id=row["session_id"], turn_id=row["turn_id"], timeout_sec=10)["status"] == "completed"
+        restarted.reconcile()
+        for ev in (failed_msg, first, second, third):
+            req_path = restarted.root / f"{identity_ref(identity_ref('cli_notes_app'), ev['message_id'])}.json"
+            row = json.loads(req_path.read_text())
+            assert row["status"] == "delivered" and row["deliveries"]["terminal"]["verified"] is True
+
+        # 6. A subsequent OAuth drop after recovery triggers a fresh bot notice.
+        writes_before_second_outage = len(provider.writes)
+        provider.owner_ready = False
+        fourth = provider.event("notes-app", "owner-fourth-outage", "Message during later outage")
+        assert restarted.admit("notes-app", fourth)["status"] == "owner_login_unavailable"
+        assert len(provider.writes) == writes_before_second_outage + 1
+
+
+@pytest.mark.parametrize("auto_topic_lane", [False, True])
+def test_private_progress_edit_and_close_preserve_auto_topic_lane_placement(ordinary, auto_topic_lane):  # noqa: F811
+    store, runtime, provider, transport = connect(ordinary)
+    with closing(runtime):
+        ev = provider.event("notes-app", f"progress-lane-{int(auto_topic_lane)}", "Explain progress editing")
+        assert transport.admit("notes-app", ev)["status"] == "durably_accepted"
+        req_ref = identity_ref(identity_ref("cli_notes_app"), ev["message_id"])
+        req_path = transport.root / f"{req_ref}.json"
+        record = json.loads(req_path.read_text())
+        if auto_topic_lane:
+            record["auto_topic_lane"] = True
+        else:
+            record.pop("auto_topic_lane", None)
+        req_path.write_text(json.dumps(record))
+
+        def inbox():
+            return transport._inbox(record)
+        assert transport._deliver(req_path, record, "progress", "⏳ **正在读取当前工作状态**", inbox=inbox) is True
+        progress = record["deliveries"]["progress"]
+        record["stream"] = {
+            "confirmed_text": progress["text"],
+            "confirmed_attempt": progress["attempt"],
+        }
+        req_path.write_text(json.dumps(record))
+        if auto_topic_lane:
+            assert provider.topic_writes and provider.topic_writes[-1][1] == ev["message_id"]
+        else:
+            assert provider.topic_writes == []
+
+        updated = "⏳ **正在思考**\n\n**思考摘要**\n• **Inspecting live progress**"
+        assert transport._edit_progress(req_path, record, updated, inbox=inbox) is True
+        saved = json.loads(req_path.read_text())
+        assert saved["stream"]["blocker"] is None
+        assert saved["stream"]["edit_attempts"] == 1
+        assert "Inspecting live progress" in saved["stream"]["confirmed_text"]
+
+        assert transport._close_progress(req_path, saved, inbox=inbox) is True
+        closed = json.loads(req_path.read_text())
+        assert closed["stream"]["blocker"] is None
+        assert closed["stream"]["closed"] is True
+        assert closed["stream"]["edit_attempts"] == 2
+        assert closed["stream"]["confirmed_text"] == "回答已生成，完整结果将单独发送。"

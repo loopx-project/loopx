@@ -18,7 +18,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import cast
 
 from ..cli_transport import (
     DEFAULT_CLI_BIN,
@@ -82,6 +82,14 @@ from .explore_visual_sink import (
     sync_explore_visual_to_lark as sync_explore_visual_to_lark,
     sync_explore_visuals_to_lark as sync_explore_visuals_to_lark,
 )
+from .explore_singleflight import (
+    DEFAULT_EXPLORE_BASE_NAME,
+    EXPLORE_TABLE_KEYS,
+    EXPLORE_TABLE_NAMES,
+    TABLE_EDGES,
+    TABLE_FINDINGS,
+    TABLE_NODES,
+)
 from .message_card import build_lark_markdown_reply_card
 from .sink_visibility import SINK_VISIBILITY_OWNER_ONLY, SINK_VISIBILITY_SHARED, SINK_VISIBILITIES
 
@@ -91,21 +99,26 @@ LARK_EXPLORE_SYNC_VERSION = "loopx_lark_explore_sync_v0"
 LARK_EXPLORE_READBACK_VERSION = "loopx_lark_explore_readback_v0"
 LARK_EXPLORE_CARD_VERSION = "loopx_lark_explore_card_v0"
 
-DEFAULT_EXPLORE_BASE_NAME = "LoopX Exploration Results"
 
-TABLE_NODES = "nodes"
-TABLE_EDGES = "edges"
-TABLE_FINDINGS = "findings"
-EXPLORE_TABLE_KEYS = (TABLE_NODES, TABLE_EDGES, TABLE_FINDINGS)
-EXPLORE_TABLE_NAMES = {
-    TABLE_NODES: "Nodes",
-    TABLE_EDGES: "Edges",
-    TABLE_FINDINGS: "Findings",
-}
+def _as_dict(value: object) -> dict[str, object]:
+    """Return ``value`` when it is a dict, else an empty dict."""
+
+    return value if isinstance(value, dict) else {}
 
 
+def _as_mapping(value: object) -> Mapping[str, object]:
+    """Return ``value`` when it is a mapping, else an empty dict."""
 
-def _number_field(name: str, *, precision: int) -> dict[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _as_list(value: object) -> list[object]:
+    """Return ``value`` as a list when it is a list or tuple, else an empty list."""
+
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _number_field(name: str, *, precision: int) -> dict[str, object]:
     return {
         "name": name,
         "type": "number",
@@ -118,15 +131,15 @@ def _number_field(name: str, *, precision: int) -> dict[str, Any]:
     }
 
 
-def _text_field(name: str) -> dict[str, Any]:
+def _text_field(name: str) -> dict[str, object]:
     return {"name": name, "type": "text", "style": {"type": "plain"}}
 
 
-def _link_field(name: str, *, link_table: str) -> dict[str, Any]:
+def _link_field(name: str, *, link_table: str) -> dict[str, object]:
     return {"name": name, "type": "link", "link_table": link_table}
 
 
-def _select_field(name: str, options: list[str]) -> dict[str, Any]:
+def _select_field(name: str, options: list[str]) -> dict[str, object]:
     return {
         "name": name,
         "type": "select",
@@ -145,7 +158,7 @@ _LINEAGE_FIELDS = [
 ]
 
 
-def lark_explore_field_definitions(table_key: str) -> list[dict[str, Any]]:
+def lark_explore_field_definitions(table_key: str) -> list[dict[str, object]]:
     if table_key == TABLE_NODES:
         return [
             _text_field("Title"),
@@ -211,7 +224,7 @@ def lark_explore_field_definitions(table_key: str) -> list[dict[str, Any]]:
     raise ValueError(f"unknown explore table key: {table_key}")
 
 
-def lark_explore_schema_payload() -> dict[str, Any]:
+def lark_explore_schema_payload() -> dict[str, object]:
     return {
         "ok": True,
         "schema_version": LARK_EXPLORE_SCHEMA_VERSION,
@@ -255,7 +268,7 @@ class LarkExploreConfig:
         return table_id
 
 
-def read_lark_explore_local_config(path: Path) -> dict[str, Any]:
+def read_lark_explore_local_config(path: Path) -> dict[str, object]:
     config_path = path.expanduser()
     if not config_path.exists():
         return {
@@ -292,7 +305,7 @@ def read_lark_explore_local_config(path: Path) -> dict[str, Any]:
     return payload
 
 
-def write_lark_explore_local_config(path: Path, payload: dict[str, Any]) -> None:
+def write_lark_explore_local_config(path: Path, payload: dict[str, object]) -> None:
     config_path = path.expanduser()
     to_write = dict(payload)
     to_write.pop("ok", None)
@@ -304,13 +317,13 @@ def write_lark_explore_local_config(path: Path, payload: dict[str, Any]) -> None
 
 
 def lark_explore_config_from_payload(
-    payload: Mapping[str, Any],
+    payload: Mapping[str, object],
 ) -> LarkExploreConfig | None:
     board = payload.get("board")
     if not isinstance(board, dict):
         return None
     base_token = str(board.get("base_token") or "").strip()
-    tables = board.get("tables") if isinstance(board.get("tables"), dict) else {}
+    tables = _as_dict(board.get("tables"))
     table_ids = {str(key): str(value).strip() for key, value in tables.items() if str(value or "").strip()}
     if not base_token or not table_ids:
         return None
@@ -322,7 +335,7 @@ def lark_explore_config_from_payload(
     )
 
 
-def _record_json_args(values: Mapping[str, Any]) -> str:
+def _record_json_args(values: Mapping[str, object]) -> str:
     return json.dumps(dict(values), ensure_ascii=False, separators=(",", ":"))
 
 
@@ -331,7 +344,7 @@ def _build_upsert_command(
     *,
     table_id: str,
     record_id: str | None,
-    values: Mapping[str, Any],
+    values: Mapping[str, object],
 ) -> list[str]:
     safe_values = _credential_safe_lark_values(dict(values))
     args = [
@@ -384,7 +397,7 @@ def _build_record_list_command(
     ]
 
 
-def _record_list_has_more(payload: Mapping[str, Any]) -> bool:
+def _record_list_has_more(payload: Mapping[str, object]) -> bool:
     data = payload.get("data") if isinstance(payload.get("data"), Mapping) else payload
     return bool(data.get("has_more")) if isinstance(data, Mapping) else False
 
@@ -399,7 +412,7 @@ def _record_scan_goal_ids(goal_id: str, *, public_safe: bool) -> tuple[str, ...]
     return desired_goal_id, legacy_shared_goal_id
 
 
-def _normalize_lark_value(value: Any) -> Any:
+def _normalize_lark_value(value: object) -> object:
     if value is None or value == "":
         return ""
     if isinstance(value, Mapping):
@@ -414,14 +427,14 @@ def _normalize_lark_value(value: Any) -> Any:
     return value
 
 
-def _lark_values_match(values: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+def _lark_values_match(values: Mapping[str, object], record: Mapping[str, object]) -> bool:
     return all(
         _normalize_lark_value(record.get(field_name)) == _normalize_lark_value(expected)
         for field_name, expected in values.items()
     )
 
 
-def _skipped_sync_command() -> dict[str, Any]:
+def _skipped_sync_command() -> dict[str, object]:
     return {
         "command": "",
         "executed": False,
@@ -439,15 +452,15 @@ def _persist_lark_explore_record_map(
     config: LarkExploreConfig,
     *,
     config_path: Path | None,
-    local: Mapping[str, Any],
+    local: Mapping[str, object],
     record_map: Mapping[str, str],
 ) -> None:
     if not config_path:
         return
-    existing_records = dict(local.get("result_records") or {}) if isinstance(local.get("result_records"), dict) else {}
+    existing_records = dict(_as_dict(local.get("result_records")))
     if existing_records == dict(record_map) and bool(local.get("exists")):
         return
-    board = local.get("board") if isinstance(local.get("board"), dict) else {}
+    board = _as_dict(local.get("board"))
     if not board:
         board = {
             "base_token": config.base_token,
@@ -461,7 +474,7 @@ def _persist_lark_explore_record_map(
             "schema_version": LARK_EXPLORE_LOCAL_CONFIG_VERSION,
             "board": board,
             "result_records": dict(record_map),
-            "card": local.get("card") if isinstance(local.get("card"), dict) else {},
+            "card": _as_dict(local.get("card")),
         }
     )
     write_lark_explore_local_config(config_path, updated)
@@ -477,14 +490,14 @@ def setup_lark_explore_board(
     identity: str = "user",
     execute: bool = False,
     runner: CommandRunner = default_subprocess_runner,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Create (or complete) the three-table exploration result board."""
 
-    commands: list[dict[str, Any]] = []
+    commands: list[dict[str, object]] = []
     warnings: list[str] = []
     existing = read_lark_explore_local_config(config_path)
-    existing_board = existing.get("board") if isinstance(existing.get("board"), dict) else {}
-    existing_tables = existing_board.get("tables") if isinstance(existing_board.get("tables"), dict) else {}
+    existing_board = _as_dict(existing.get("board"))
+    existing_tables = _as_dict(existing_board.get("tables"))
     parsed_url = parse_lark_base_url(base_url) if base_url else {}
     effective_base_token = str(
         base_token or parsed_url.get("base_token") or existing_board.get("base_token") or ""
@@ -496,7 +509,7 @@ def setup_lark_explore_board(
         if str(existing_tables.get(key) or "").strip()
     }
 
-    def failure(error: str | None = None) -> dict[str, Any]:
+    def failure(error: str | None = None) -> dict[str, object]:
         return {
             "ok": False,
             "schema_version": LARK_EXPLORE_SCHEMA_VERSION,
@@ -526,12 +539,8 @@ def setup_lark_explore_board(
             effective_base_token = _extract_base_token(create.get("json")) or ""
             if not effective_base_token:
                 return failure("base-create did not return a usable Base token")
-            create_data = create.get("json", {}).get("data") if isinstance(create.get("json"), dict) else {}
-            create_base = (
-                create_data.get("base")
-                if isinstance(create_data, dict) and isinstance(create_data.get("base"), dict)
-                else {}
-            )
+            create_data = _as_dict(_as_dict(create.get("json")).get("data"))
+            create_base = _as_dict(create_data.get("base"))
             effective_base_url = str(create_base.get("url") or effective_base_url).strip()
         else:
             effective_base_token = "<base-token-from-create>"
@@ -582,9 +591,9 @@ def setup_lark_explore_board(
                 "schema_version": LARK_EXPLORE_LOCAL_CONFIG_VERSION,
                 "board": board,
                 "result_records": (
-                    existing.get("result_records") if isinstance(existing.get("result_records"), dict) else {}
+                    _as_dict(existing.get("result_records"))
                 ),
-                "card": existing.get("card") if isinstance(existing.get("card"), dict) else {},
+                "card": _as_dict(existing.get("card")),
             }
         )
         write_lark_explore_local_config(
@@ -611,16 +620,16 @@ def setup_lark_explore_board(
     }
 
 
-def _public_safe_values(values: dict[str, Any]) -> dict[str, Any]:
+def _public_safe_values(values: dict[str, object]) -> dict[str, object]:
     return _public_safe_lark_values(values)
 
 
 def _with_edge_link_values(
-    values: dict[str, Any],
+    values: dict[str, object],
     *,
     record_map: Mapping[str, str],
     goal_id: str,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Add linked-record cells so the Lark Base itself represents the graph.
 
     The plain text node ids remain as readable stable keys. The link fields are
@@ -639,7 +648,7 @@ def _with_edge_link_values(
     return linked
 
 
-def _row_result_key(goal_id: str, table_key: str, values: Mapping[str, Any]) -> tuple[str, str]:
+def _row_result_key(goal_id: str, table_key: str, values: Mapping[str, object]) -> tuple[str, str]:
     result_id = str(values.get(_RESULT_ID_FIELD) or "").strip()
     return result_id, f"{goal_id}:{table_key}:{result_id}"
 
@@ -647,15 +656,15 @@ def _row_result_key(goal_id: str, table_key: str, values: Mapping[str, Any]) -> 
 def _scan_explore_goal_records(
     config: LarkExploreConfig,
     *,
-    rows_by_table: Mapping[str, list[dict[str, Any]]],
+    rows_by_table: Mapping[str, list[dict[str, object]]],
     goal_id: str,
     scan_goal_ids: tuple[str, ...],
     expected_keys: set[str],
     record_map: dict[str, str],
-    commands: list[dict[str, Any]],
+    commands: list[dict[str, object]],
     runner: CommandRunner,
-) -> tuple[dict[str, dict[str, Any]], int, list[tuple[str, str]]]:
-    found: dict[str, dict[str, Any]] = {}
+) -> tuple[dict[str, dict[str, object]], int, list[tuple[str, str]]]:
+    found: dict[str, dict[str, object]] = {}
     duplicate_rows = 0
     failures: list[tuple[str, str]] = []
     for table_key in EXPLORE_TABLE_KEYS:
@@ -678,7 +687,7 @@ def _scan_explore_goal_records(
                 if not list_result.get("ok"):
                     failures.append((table_key, "failed"))
                     break
-                payload = list_result.get("json") if isinstance(list_result.get("json"), dict) else {}
+                payload = _as_dict(list_result.get("json"))
                 page_records = lark_record_rows(payload)
                 for record in page_records:
                     result_id = str(record.get(_RESULT_ID_FIELD) or "").strip()
@@ -706,12 +715,12 @@ def _scan_explore_goal_records(
 def sync_explore_results_to_lark(
     config: LarkExploreConfig,
     *,
-    projection: Mapping[str, Any],
+    projection: Mapping[str, object],
     config_path: Path | None = None,
     sink_visibility: str = SINK_VISIBILITY_OWNER_ONLY,
     execute: bool = False,
     runner: CommandRunner = default_subprocess_runner,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     if not isinstance(projection, Mapping):
         raise ValueError("projection must be a JSON object")
     if projection.get("schema_version") != EXPLORE_RESULT_PROJECTION_VERSION:
@@ -724,20 +733,20 @@ def sync_explore_results_to_lark(
         raise ValueError("projection is missing goal_id")
     source_id = f"loopx-explore:{goal_id}"
 
-    rows_by_table: dict[str, list[dict[str, Any]]] = {
+    rows_by_table: dict[str, list[dict[str, object]]] = {
         TABLE_NODES: [
             _node_record_values(item, goal_id=goal_id, source_id=source_id)
-            for item in projection.get("nodes") or []
+            for item in _as_list(projection.get("nodes"))
             if isinstance(item, Mapping)
         ],
         TABLE_EDGES: [
             _edge_record_values(item, goal_id=goal_id, source_id=source_id)
-            for item in projection.get("edges") or []
+            for item in _as_list(projection.get("edges"))
             if isinstance(item, Mapping)
         ],
         TABLE_FINDINGS: [
             _finding_record_values(item, goal_id=goal_id, source_id=source_id)
-            for item in projection.get("findings") or []
+            for item in _as_list(projection.get("findings"))
             if isinstance(item, Mapping)
         ],
     }
@@ -753,10 +762,10 @@ def sync_explore_results_to_lark(
     scan_goal_ids = _record_scan_goal_ids(goal_id, public_safe=public_safe)
 
     local = read_lark_explore_local_config(config_path) if config_path else {}
-    record_map = dict(local.get("result_records") or {}) if isinstance(local.get("result_records"), dict) else {}
-    commands: list[dict[str, Any]] = []
+    record_map = cast(dict[str, str], dict(_as_dict(local.get("result_records"))))
+    commands: list[dict[str, object]] = []
     warnings: list[str] = []
-    remote_records: dict[str, dict[str, Any]] = {}
+    remote_records: dict[str, dict[str, object]] = {}
     duplicate_remote_rows = 0
     expected_keys = {
         _row_result_key(goal_id, table_key, values)[1]
@@ -790,7 +799,7 @@ def sync_explore_results_to_lark(
             record_map=record_map,
         )
 
-    results: list[dict[str, Any]] = []
+    results: list[dict[str, object]] = []
     ok = True
     skipped_rows = 0
     written_rows = 0
@@ -847,7 +856,7 @@ def sync_explore_results_to_lark(
                 for values in rows_by_table[TABLE_EDGES]
             ]
 
-    readback_records: dict[str, dict[str, Any]] = {}
+    readback_records: dict[str, dict[str, object]] = {}
     readback_duplicate_rows = 0
     readback_failed_tables: list[str] = []
     readback_source = "not_performed"
@@ -956,7 +965,7 @@ def sync_issue_fix_explore_on_material_change(
     execute: bool = False,
     external_sink_delivery_authorized: bool = True,
     runner: CommandRunner = default_subprocess_runner,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Sync changed graph digests after the canonical Explore log is updated.
     Failed/interrupted Lark writes remain retryable; advance the stored sink digest only after successful remote sync.
     """
@@ -992,40 +1001,30 @@ def sync_issue_fix_explore_on_material_change(
     local = read_lark_explore_local_config(config_path)
     config = lark_explore_config_from_payload(local) if local.get("ok") else None
     sync_state = (
-        local.get("automatic_projection_sync") if isinstance(local.get("automatic_projection_sync"), dict) else {}
+        _as_dict(local.get("automatic_projection_sync"))
     )
-    prior = sync_state.get(goal_id) if isinstance(sync_state.get(goal_id), dict) else {}
+    prior = _as_dict(sync_state.get(goal_id))
     digest = str(projection_result.get("semantic_digest") or "")
     prior_digest = str(prior.get("canonical_rows_semantic_digest") or prior.get("semantic_digest") or "")
     prior_row_readback_digest = str(prior.get("canonical_rows_readback_semantic_digest") or "")
     source_projection_guard = source_projection_coverage_guard(
         local=local,
-        projection=projection_result.get("projection")
-        if isinstance(projection_result.get("projection"), Mapping)
-        else {},
+        projection=_as_mapping(projection_result.get("projection")),
         goal_id=goal_id,
     )
-    visual_sinks = (
-        local.get("visual_sinks")
-        if isinstance(local.get("visual_sinks"), dict) and local.get("visual_sinks")
-        else None
-    )
+    visual_sinks = _as_dict(local.get("visual_sinks")) or None
     visual_sink = (
         local.get("visual_sink")
         if visual_sinks is None and isinstance(local.get("visual_sink"), dict)
         else None
     )
     prior_visual_digest = str(prior.get("visual_semantic_digest") or "")
-    prior_visual_delivery_digests = (
-        prior.get("visual_delivery_digests")
-        if isinstance(prior.get("visual_delivery_digests"), dict)
-        else {}
-    )
+    prior_visual_delivery_digests = _as_dict(prior.get("visual_delivery_digests"))
     needs_row_sync = bool(digest and (digest != prior_digest or digest != prior_row_readback_digest))
     needs_visual_sync = bool(
         (visual_sinks or visual_sink) and digest and digest != prior_visual_digest
     )
-    visual_preview: dict[str, Any] | None = None
+    visual_preview: dict[str, object] | None = None
     expected_visual_delivery_digests: dict[str, str] = {}
     needs_sync = needs_row_sync or needs_visual_sync
 
@@ -1038,9 +1037,9 @@ def sync_issue_fix_explore_on_material_change(
         row_sync: bool | None = None,
         vis_sync: bool | None = None,
         readback_verified: bool | None = False,
-        lark_sync: dict[str, Any] | None = None,
-        **extra: Any,
-    ) -> dict[str, Any]:
+        lark_sync: dict[str, object] | None = None,
+        **extra: object,
+    ) -> dict[str, object]:
         return {
             "ok": ok,
             "schema_version": "issue_fix_explore_lark_material_sync_v0",
@@ -1102,7 +1101,10 @@ def sync_issue_fix_explore_on_material_change(
             digest
             and (
                 not visual_preview.get("ok")
-                or any(bool(view.get("reconciliation", {}).get("required")) for view in visual_preview.get("views", {}).values())
+                or any(
+                    bool(_as_dict(_as_dict(view).get("reconciliation")).get("required"))
+                    for view in _as_dict(visual_preview.get("views")).values()
+                )
                 or any(
                     prior_visual_delivery_digests.get(role) != delivery_digest
                     for role, delivery_digest in expected_visual_delivery_digests.items()
@@ -1183,8 +1185,8 @@ def sync_issue_fix_explore_on_material_change(
     row_readback_verified = bool(
         lark_sync is None
         or (
-            isinstance(lark_sync.get("readback"), Mapping)
-            and lark_sync["readback"].get("verified") is True
+            isinstance(readback := lark_sync.get("readback"), Mapping)
+            and readback.get("verified") is True
         )
     )
     row_ok = row_ok and row_readback_verified
@@ -1235,9 +1237,9 @@ def sync_issue_fix_explore_on_material_change(
         visual_preview=visual_preview,
         visual_sync=visual_sync,
     )
-def build_explore_card_markdown(projection: Mapping[str, Any]) -> str:
-    counts = projection.get("counts") if isinstance(projection.get("counts"), dict) else {}
-    by_status = counts.get("nodes_by_status") if isinstance(counts.get("nodes_by_status"), dict) else {}
+def build_explore_card_markdown(projection: Mapping[str, object]) -> str:
+    counts = _as_dict(projection.get("counts"))
+    by_status = _as_dict(counts.get("nodes_by_status"))
     status_parts = [
         f"{by_status.get(status, 0)} {label}"
         for status, label in (
@@ -1257,20 +1259,20 @@ def build_explore_card_markdown(projection: Mapping[str, Any]) -> str:
         ),
         "",
     ]
-    stuck = [item for item in projection.get("stuck") or [] if isinstance(item, Mapping)]
+    stuck = [item for item in _as_list(projection.get("stuck")) if isinstance(item, Mapping)]
     if stuck:
         lines.append("**Blocked**")
         for node in stuck:
             reason = str(node.get("blocked_reason") or "").strip()
             lines.append(f"- {node.get('title')}" + (f" - {reason}" if reason else ""))
         lines.append("")
-    findings = [item for item in projection.get("findings") or [] if isinstance(item, Mapping)]
+    findings = [item for item in _as_list(projection.get("findings")) if isinstance(item, Mapping)]
     if findings:
         lines.append("**Latest findings**")
         for finding in findings[:5]:
             lines.append(f"- [{finding.get('status')}] {finding.get('finding')}")
         lines.append("")
-    frontier = [item for item in projection.get("frontier") or [] if isinstance(item, Mapping)]
+    frontier = [item for item in _as_list(projection.get("frontier")) if isinstance(item, Mapping)]
     if frontier:
         lines.append("**Exploring now**")
         for node in frontier[:5]:
@@ -1279,12 +1281,12 @@ def build_explore_card_markdown(projection: Mapping[str, Any]) -> str:
 
 
 def build_explore_result_card(
-    projection: Mapping[str, Any],
+    projection: Mapping[str, object],
     *,
     title: str | None = None,
     template: str = "blue",
     message_id: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     if not isinstance(projection, Mapping):
         raise ValueError("projection must be a JSON object")
     if projection.get("schema_version") != EXPLORE_RESULT_PROJECTION_VERSION:

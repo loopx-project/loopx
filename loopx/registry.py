@@ -144,6 +144,9 @@ def _registry_git_probe(path: Path) -> dict[str, Any]:
         }
 
     def run_git(*args: str, cwd: Path = probe_dir) -> subprocess.CompletedProcess[str] | None:
+        # Select the OS transport only when a probe actually launches a child.
+        from .extensions.process_runtime import no_console_creationflags
+
         # A probe that times out must retire everything it started. `run` kills
         # only the leader, so a Git that fanned out into a helper, a hook or a
         # remote would outlive the deadline on every later status read.
@@ -159,6 +162,7 @@ def _registry_git_probe(path: Path) -> dict[str, Any]:
                 start_new_session=os.name == "posix",
                 creationflags=(
                     int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP"))
+                    | no_console_creationflags()
                     if os.name == "nt" else 0
                 ),
             )
@@ -557,7 +561,19 @@ def render_registry_markdown(payload: dict[str, Any]) -> str:
     ]
     if payload.get("error"):
         lines.append(f"- error: {payload.get('error')}")
-        return "\n".join(lines)
+        # Selection may fail after a complete inspection. Keep its global
+        # counts and diagnostics; only source-load failures lack that evidence.
+        if "goal_count" not in payload:
+            return "\n".join(lines)
+
+    selection = payload.get("selection")
+    if isinstance(selection, dict):
+        lines.extend([
+            f"- matching Goals: `{selection.get('matched_goal_count')}`",
+            f"- returned Goals: `{selection.get('returned_goal_count')}` (offset `{selection.get('offset')}`)",
+            f"- next offset: `{selection.get('next_offset')}`",
+            "- Goal totals, status counts and diagnostics below cover the entire registry.",
+        ])
 
     lines.extend(
         [

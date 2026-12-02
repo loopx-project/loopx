@@ -2,6 +2,7 @@
  * Turns the daemon's event log into the items the thread view renders.
  * Pure: no React, no I/O, so it can be unit-tested directly.
  */
+import type { ContextReference } from './context-references';
 import { diffStats } from './diff';
 import { IMAGE_FILE, relativePath } from './paths';
 import type { TurnChannel, TurnPart, VideoRef } from './api';
@@ -246,7 +247,7 @@ export type Item =
    */
   | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
-  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel }
+  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel }
   /** The turn's answer: the text after everything the agent did. */
   | { kind: 'assistant'; key: string; turnId: string; text: string; done: boolean }
   /**
@@ -373,6 +374,8 @@ export interface Note {
   /** The earlier conversation of a handover chain the passage was picked out of. The agent cannot
    * see that one, so the note says where to read it; the person sees the note as any other. */
   source?: NoteSource;
+  /** The visible note owns this permission; it is not kept as an unrelated hidden attachment. */
+  reference?: ContextReference;
 }
 
 /** Where a passage came from: the earlier part of a handover chain, or (`elsewhere`) another thread. */
@@ -560,7 +563,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   };
 
   /** Ends the open turn's items. A turn that ended gets its duration; one that was cut off keeps its last sign of life. */
-  const closeTurn = (endedAt?: string) => {
+  const closeTurn = (endedAt?: string, keepNotes = false) => {
     const { answer, plan } = open;
     // A card that asked the user something ended the block above it, so a turn can hold several
     // work blocks. All of them are finished here; only the last can hand its closing remark over
@@ -576,7 +579,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       if (endedAt) work.endedAt = endedAt;
     }
     const last = works.at(-1);
-    if (last && !answer && !last.stopped) {
+    if (last && !answer && !last.stopped && !keepNotes) {
       // A turn whose last act was a tool call still said something: its last remark is the answer.
       const noteAt = last.entries.map((e) => e.kind).lastIndexOf('note');
       if (noteAt >= 0) {
@@ -658,6 +661,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           ...(Array.isArray(ev.data.videos) && ev.data.videos.length ? { videos: ev.data.videos } : {}),
           ...(ev.data.fromTerminal ? { fromTerminal: true } : {}),
           ...(ev.data.scheduled ? { scheduled: true } : {}),
+          ...(ev.data.optimistic ? { optimistic: true } : {}),
           ...(ev.data.source === 'background' ? { background: true } : {}),
           ...(delivered ? { coordination: delivered.note } : {}),
           ...(turnChannel(ev.data.channel) ? { channel: turnChannel(ev.data.channel)! } : {}),
@@ -904,11 +908,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       case 'turn.done':
         if (ev.data.stopReason === 'cancelled') {
           stopped.add(turn);
-          if (open.answer?.text.trim()) {
-            // A stopped turn has no final answer. Text produced before the stop is process
-            // output, so keep it under the stopped work disclosure instead of a copyable answer.
-            workBlock(key, ev.ts).stopped = true;
-          } else if (open.work) open.work.stopped = true;
+          if (open.work) open.work.stopped = true;
           else {
             const line: Item = { kind: 'stopped', key, turnId: turn, startedAt: open.startedAt || ev.ts, endedAt: ev.ts, timed: !imported.has(turn) };
             // Above whatever the agent had said, where a work block would stand.
@@ -917,7 +917,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
             else items.push(line);
           }
         }
-        closeTurn(ev.ts);
+        closeTurn(ev.ts, Boolean(ev.data.workDetail));
         finished.set(turn, ev.data.imported || ev.data.fromTerminal ? undefined : ev.ts);
         running = false;
         break;
@@ -927,7 +927,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         break;
 
       case 'turn.error':
-        closeTurn(ev.ts);
+        closeTurn(ev.ts, Boolean(ev.data.workDetail));
         items.push({ kind: 'error', key, turnId: turn, message: errorText(ev.data), summary: errorSummary(ev.data), detail: String(ev.data.message ?? ''), ...(ev.data.code === 'plan_exhausted' ? { planExhausted: true } : {}) });
         running = false;
         break;
@@ -1220,6 +1220,24 @@ export function workSections(entries: WorkEntry[]): WorkSection[] {
   return out;
 }
 
+const entryIdentity = (entry: WorkEntry): string =>
+  entry.kind === 'step' ? `s:${entry.step.id}` : entry.kind === 'thought' ? `t:${entry.thought.key}` : `${entry.kind}:${entry.key}`;
+
+/** Keep any local note folded from a pre-snapshot answer that a stale work snapshot omitted. */
+export function mergeWorkEntries(loaded: WorkEntry[], local: WorkEntry[]): WorkEntry[] {
+  const missing = local.filter((e) => e.kind === 'note' && !loaded.some((x) => x.kind === 'note' && x.key === e.key));
+  if (!missing.length) return loaded;
+  const out = [...loaded];
+  for (const note of missing) {
+    const next = local.slice(local.indexOf(note) + 1).find((e) => e.kind !== 'note');
+    const nextId = next ? entryIdentity(next) : null;
+    const at = nextId ? out.findIndex((x) => entryIdentity(x) === nextId) : -1;
+    if (at >= 0) out.splice(at, 0, note);
+    else out.push(note);
+  }
+  return out;
+}
+
 /** Rebuild the work rows already received live while the lazy historical detail is loading. */
 export function liveWorkFromEvents(item: Extract<Item, { kind: 'work' }>): Extract<Item, { kind: 'work' }> | undefined {
   const live = item.liveEvents ?? [];
@@ -1343,6 +1361,22 @@ export function turnPreviews(items: Item[]): Map<string, TurnPreview> {
     out.set(group.turnId, { question: question.text.trim(), answer });
   }
   return out;
+}
+
+/**
+ * Whether a work block is followed by later output from the same turn (e.g. a streamed answer,
+ * proposal, plan or subsequent work block). Once later output exists, the trailing thought inside
+ * this work block is already over and must not stay labelled "Thinking".
+ */
+export function workHasFollowingOutput(list: readonly Item[], index: number, turnId: string): boolean {
+  if (!turnId) return false;
+  for (let i = index + 1; i < list.length; i++) {
+    const it = list[i];
+    if (it.turnId !== turnId) continue;
+    if (it.kind === 'assistant' && it.text.trim()) return true;
+    if (it.kind === 'proposal' || it.kind === 'plan' || it.kind === 'work') return true;
+  }
+  return false;
 }
 
 /** The conversation as Markdown, for "copy conversation". Tool output is left out; file changes are listed. */

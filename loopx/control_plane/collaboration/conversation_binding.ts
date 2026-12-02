@@ -735,7 +735,8 @@ function parseCorePreparationEvents(rawEvents: unknown[], failed: JsonObject, la
   if (!ids.every(isNonEmptyStr) || !allUnique(ids) || events[0].kind !== "turn.queued"
       || terminal.kind !== "turn.failed" || terminal.error_code !== failed.error_code
       || events.slice(1, -1).some(item => item.kind !== "manager.context"
-        && !(item.kind === "agent.phase" && item.phase === "manager_context"))) return null;
+        && !(item.kind === "agent.phase"
+          && (item.phase === "manager_context" || item.phase === "native_conversation_active")))) return null;
   return events;
 }
 
@@ -847,7 +848,11 @@ function planContextRecovery(params: JsonObject, row: JsonObject, current: JsonO
   // Once preparation has dispatched, a different terminal category must not
   // switch recovery families and start a fresh business retry budget.
   if ((row.context_recovery != null && requireJsonObject(row.context_recovery, "preparation reservation").preparation_attempt != null)
-      || hasPriorHistory("prior preparation recovery", item => item.preparation_attempt != null)) return NO_RECOVERY;
+      || hasPriorHistory("prior preparation recovery", item => item.preparation_attempt != null)) {
+    if (steward && current.agent_id === "antigravity" && failed.error_code === "antigravity_step_error")
+      return planNativeQuotaRecovery(recovery, row, current, failed, version);
+    return NO_RECOVERY;
+  }
   if (current.agent_id === "antigravity") {
     // Parsing/presentation can fail after native work. This route admits
     // only a restricted review of independently read original evidence;
@@ -1078,35 +1083,53 @@ function planNativeMetadataReview(recovery: JsonObject, row: JsonObject, current
 function planNativeQuotaRecovery(recovery: JsonObject, row: JsonObject, current: JsonObject,
   failed: JsonObject, version: number): JsonObject {
   const originalClient = `external-${ref(row.request_ref, "original request")}`;
+  const previous = row.context_recovery == null ? null : requireJsonObject(row.context_recovery, "quota reservation");
+  const lineage = row.context_recovery_history ?? [];
+  if (!Array.isArray(lineage) || lineage.length > 1 || (lineage.length && !previous)) return NO_RECOVERY;
+  const preparation = previous?.preparation_attempt != null ? previous : jsonObject(lineage[0]);
+  const attempt = preparation ? 2 : 1;
+  const base = recoveryClientBase(row, version);
+  const client = `${base}-quota-${attempt}`;
+  if (preparation) {
+    // Only the first reserved zero-dispatch preparation can precede this
+    // account-credit failure. Both share the original attempt budget.
+    const observation = jsonObject(preparation.preparation_observation);
+    const events = observation?.events;
+    if (preparation.preparation_attempt !== 1 || hasConflictingRecoveryKey(preparation, "preparation_attempt")
+        || preparation.version !== version || preparation.client_turn_id !== `${base}-preparation-1`
+        || !isNonEmptyStr(preparation.failed_turn_id) || preparation.failed_turn_id === failed.turn_id
+        || observation?.kind !== "core_runtime_preparation_failure" || observation.session_id !== current.session_id
+        || observation.turn_id !== preparation.failed_turn_id || !Array.isArray(events) || events.length !== 2
+        || !parseCorePreparationEvents(events, {error_code: "resume_failed"}, "original preparation event")
+        || events[0]?.kind !== "turn.queued" || events[0]?.delivery_mode !== "session_queue"
+        || events[1]?.kind !== "turn.failed" || events[1]?.error_code !== "resume_failed"
+        || (previous === preparation ? lineage.length !== 0 : lineage.length !== 1)) return NO_RECOVERY;
+  } else if (lineage.length) return NO_RECOVERY;
   if (!matchesFailedTurnBase(recovery, row, current, failed,
       {sameInput: true, sameOrigin: true, zeroDelta: true, requireUpstream: true, noAttachments: true})
-      || failed.client_turn_id !== originalClient) return NO_RECOVERY;
-  const client = `${originalClient}-recovery-${version}-quota-1`;
-  const previous = row.context_recovery == null ? null : requireJsonObject(row.context_recovery, "quota reservation");
-  if (row.context_recovery_history != null
-      && (!Array.isArray(row.context_recovery_history) || row.context_recovery_history.length)
-      || previous !== null && (previous.quota_attempt !== 1 || !matchesReservation(previous, version, failed.turn_id, client)
-        || hasConflictingRecoveryKey(previous, "quota_attempt"))) {
-    return NO_RECOVERY;
-  }
-  if (recovery.admitted_turn != null && previous !== null) {
+      || failed.client_turn_id !== (preparation?.client_turn_id ?? originalClient)) return NO_RECOVERY;
+  const reserved = previous !== null && previous !== preparation;
+  if (reserved && (previous.quota_attempt !== attempt || !matchesReservation(previous, version, failed.turn_id, client)
+      || hasConflictingRecoveryKey(previous, "quota_attempt"))) return NO_RECOVERY;
+  if (recovery.admitted_turn != null && reserved) {
     return admittedRecoveryResult(recovery, row, current, failed.turn_id, client, NO_RECOVERY, "admitted quota Turn");
   }
   const notBefore = cooldownNotBefore(recovery, current, failed.completed_at, {requireNoStop: true});
   if (recovery.later_source_input_present !== false || !notBefore
       || !validNativeAnchor(recovery.native_input, current.upstream_thread_id)) return NO_RECOVERY;
   const anchor = recovery.native_input as JsonObject;
-  const candidate = {...NO_RECOVERY, recovery_candidate: true, quota_attempt: 1, client_turn_id: client,
+  const candidate = {...NO_RECOVERY, recovery_candidate: true, quota_attempt: attempt, client_turn_id: client,
     not_before: notBefore, failed_turn_id: failed.turn_id, session_id: current.session_id,
     native_thread_ids: [current.upstream_thread_id]};
   const proof = recovery.native_observation as JsonObject | null | undefined;
   if (!proof) return candidate;
   const nowSec = Date.parse(String(recovery.observed_at)) / 1000;
-  if (!matchesNativeProofBase(proof, current, row, failed)
+  if (preparation && proof.quota_scope !== "account_credits" || !matchesNativeProofBase(proof, current, row, failed)
       || proof.start_step_index !== anchor.start_step_index || proof.input_sha256 !== anchor.input_sha256
       || proof.total_steps !== Number(anchor.start_step_index) + 2 || proof.latest_input_verified !== true
       || proof.pre_execution_quota_failure !== true || proof.only_original_user_item !== true
-      || proof.model_id !== (current.agent_model_id ?? "gemini-4-argon-high")
+      || !(proof.model_id === (current.agent_model_id ?? "gemini-4-argon-high")
+        || proof.quota_scope === "account_credits" && proof.model_id === undefined)
       || !isFreshEpochSeconds(proof.observed_at, nowSec)) return candidate;
   return nativeRecoveryCapacity(recovery, row, current, candidate);
 }
@@ -1131,20 +1154,24 @@ function nativeRecoveryCapacity(recovery: JsonObject, row: JsonObject, current: 
   const alternate = capacity?.alternate_executor as JsonObject | undefined;
   const allocation = alternate?.allocation as JsonObject | undefined;
   const configuration = recovery.executor_configuration as JsonObject | undefined;
+  const codexRoute = allocation?.configured_endpoint === "antigravity"
+    ? allocation.allocation_reason === "flexible_availability_fallback"
+    : allocation?.configured_endpoint === "codex" && allocation.allocation_reason === "flexible_primary_available";
   if (alternate && isFreshEpochSeconds(alternate.observed_at, now)
-      && allocation?.selection_policy === "flexible" && allocation.configured_endpoint === "antigravity"
+      && allocation?.selection_policy === "flexible" && codexRoute
       && allocation.executor_endpoint === "codex" && allocation.available === true
       && isEligibleEndpointPair(allocation)
       && allocation.schema_version === "manager_executor_allocation_v0"
-      && allocation.allocation_reason === "flexible_availability_fallback"
       && configuration?.status === "ready" && configuration.selection_policy === "flexible"
-      && configuration.executor_endpoint === "antigravity" && isEligibleEndpointPair(configuration)
+      && configuration.executor_endpoint === allocation.configured_endpoint && isEligibleEndpointPair(configuration)
       && isNonEmptyStr(allocation.configuration_revision)
       && allocation.configuration_revision === configuration.configuration_revision) {
     return {...candidate, recovery_eligible: true,
       ...(candidate.metadata_review === true ? {metadata_executor: "codex"}
         : candidate.answer_review === true ? {answer_executor: "codex"} : {quota_executor: "codex"})};
   }
+  // Model allowance cannot prove replenishment of an account-wide credit balance.
+  if (jsonObject(recovery.native_observation)?.quota_scope === "account_credits") return candidate;
   if (!capacity || capacity.model_id !== (current.agent_model_id ?? "gemini-4-argon-high")
       || !isValidQuotaRecord(capacity) || !isFreshEpochSeconds(capacity.observed_at, now)
       || typeof capacity.quota_exhausted !== "boolean" || typeof capacity.normal_completion !== "boolean") return candidate;

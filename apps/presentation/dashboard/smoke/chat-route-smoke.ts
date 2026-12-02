@@ -635,7 +635,7 @@ async function checkActiveTurnStreamRecoveryContract() {
       requests[0]?.endsWith("/api/chat/sessions/session-active/turns/turn-active/events") === true,
       "active Turn recovery should use the persisted Session and Turn ids",
     );
-    check(requests[1]?.endsWith("/events?after=1") === true, "SSE reconnect should continue after the last event id");
+    check(requests[1]?.endsWith("/events?after=1&recover=terminal") === true, "the pending reader resumes at its last event and requests the durable terminal");
 
     globalThis.fetch = (async () => new Response("", {
       headers: { "Content-Type": "text/event-stream" },

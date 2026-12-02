@@ -12,7 +12,7 @@ import {
   type DeliveryOutcome,
 } from "../work_items/delivery_outcome.ts";
 
-import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
+import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_META_GOAL_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
 import lifecycle from "../goal_vision_lifecycle.json" with {type: "json"};
 
 export const VISION_REFRESH_REQUEST_SCHEMA = "loopx_vision_refresh_request_v0";
@@ -189,9 +189,9 @@ const BASIC_CREDENTIAL_VALUE =
 // value shape. The tie between the quantifier and OPAQUE_VALUE_MIN_LENGTH is
 // asserted in the corpus test instead of built into the pattern here.
 export const CONNECTED_CREDENTIAL_VALUE_SHAPE =
-  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]\s*|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s+)\s*(?:(?=[A-Za-z0-9._~+\/=-]*[0-9+\/=])[A-Za-z0-9._~+\/=-]+|[A-Za-z]{16,})/i;
+  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*(?:(?=[A-Za-z0-9._~+\/=-]*[0-9+\/=])[A-Za-z0-9._~+\/=-]+|[A-Za-z]{16,})/i;
 export const QUOTED_CREDENTIAL_VALUE_SHAPE =
-  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]\s*|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s+)\s*["'][^"'\n]+["']/i;
+  /\b(?:Bearer|token|password|secret)(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*["'][^"'\n]+["']/i;
 const LABELED_CREDENTIAL_ASSIGNMENT = /\b(?:Bearer|token|password|secret)["']?\s*[:=]/i;
 // Ported from the Python owner's two in-policy shape detectors, so one corpus
 // yields one verdict in both runtimes (Refs #5136, direction 4). The third
@@ -832,6 +832,9 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
       fieldLimits[`stride_decision.axes.${axis}.reason`] = STRIDE_REASON_LIMIT;
     }
     if (strideDecision.previous_review) fieldLimits["stride_decision.previous_review.lesson"] = STRIDE_REVIEW_LIMIT;
+    if (strideDecision.meta_goal) for (const [field, limit] of Object.entries(STRIDE_META_GOAL_LIMITS)) {
+      if (Object.hasOwn(strideDecision.meta_goal as JsonObject, field)) fieldLimits[`stride_decision.meta_goal.${field}`] = limit;
+    }
     if (strideDecision.explore_review) fieldLimits["stride_decision.explore_review.reason"] = STRIDE_REVIEW_LIMIT;
   }
   fieldLimits["fallback_declarations"] = VISION_FALLBACK_DECLARATION_ENTRY_LIMIT;

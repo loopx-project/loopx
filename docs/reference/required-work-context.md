@@ -295,6 +295,14 @@ evidence and the complete operation/settlement contract before depending on them
 The original SHA-bound full recovery remains available; a selected page's EOF
 does not prove complete source delivery, model retention or fresh authority.
 
+If the local Effect runtime is unavailable during selection, the verified
+capture remains readable in full. The error returns a `recovery_command` that
+retries the original capture, selection and cursor after the runtime is
+restored. A native session can advance without changing the retry's source.
+
+选读时若本地 Effect 运行时不可用，仍可按原摘要读取完整捕获。运行时恢复后，使用返回的
+`recovery_command` 从原捕获、原选读范围和游标重试。原生会话推进后，重试仍读取原捕获。
+
 For an exact complete Turn bound to a Todo whose dated resume condition has
 fired, the starting selection puts the existing reopen and same-Turn guard
 commands and the current plan's obligations before the longer work context.
@@ -489,8 +497,10 @@ These reads do not enter the guard, update authority, or spend quota.
 For supporting fields folded by the existing native Progressive owner,
 `context_details.unread_context_index` contains the current complete
 `projection.json` source path/digest and exact `pointers`. The initial reader
-shows that index; a file-backed warm delta repeats it in full even when its
-pointers are unchanged. Each pointer uses the ordinary `context-read`
+and file-backed warm delta show the current source and read obligations.
+The delta encodes the pointer list using the same lossless rules as other fields.
+Use this capture's `recovery.command` with `--select /context_details/unread_context_index`
+to discover the exact current list without the baseline. Each pointer uses the ordinary `context-read`
 `--capture-file`, `--capture-sha256` and `--select` route, independently of any
 previous packet, retained model input or patch chain. These addresses belong to
 the complete source, not the derived `required-context.json` recovery view.
@@ -509,7 +519,9 @@ cross-host rollout and trusted coverage observation remain C1/C2 work.
 
 中文：现有原生 Progressive owner 折叠的支持字段，在
 `context_details.unread_context_index` 中列出当前完整 `projection.json` 的路径、
-摘要和精确 `pointers`。首读呈现该索引；文件 warm delta 即使指针未变也完整重发。
+摘要和精确 `pointers`。首读和基于文件的暖差分都显示当前完整源地址及读取义务。
+差分中的地址清单沿用其他字段的无损编码。无需基线，可在本次捕获的
+`recovery.command` 加 `--select /context_details/unread_context_index` 读回当前清单。
 各指针通过普通 `context-read --capture-file ... --capture-sha256 ... --select ...`
 独立读取，不依赖旧包、模型保留或补丁链；它们属于完整源，不属于派生 required view。
 `coverage_confirmed=false` 表示没有可信模型可见覆盖见证，选读、EOF或文件回执不会
@@ -960,6 +972,33 @@ Explicit selection and stateless readers keep the literal body.
 中文：同一任务、同一原生上下文周期内，首读可以标记已完整交付且未变化的
 `vision_authoring`。本轮前提、命令和结算身份仍读取当前值。如果无法使用完整
 说明，在编写 Vision 前从本次捕获取回该字段。显式选择和无会话读取保留原文。
+
+A ready progressive view can keep the Vision rules and settlement commands
+inline and give the complete authoring instructions a `supporting_material_pointer`.
+Use `context_details.command_template` with that pointer before composing a
+Vision or using a deferred optional Explore attachment. The pointer addresses the
+complete instructions in this Turn's immutable capture. This deferral applies only
+when the native reader can reduce its initial selection, including navigation and
+any opening plus remainder. Ordinary selection still works with the original
+authoring fields when their deferred view offers no measured reduction.
+`quota should-run --include-detail vision` and saved-capture initial reads
+(`quota context-project --initial-read` after an explicit Vision guard or with
+`--include-detail vision`) deliver the complete Vision and settlement
+attachments through their initial read and page continuations, falling back to
+bounded digest-verified full-capture pages when a selection sidecar cannot be
+written. Existing Explore guidance references keep their target in the same view.
+
+`quota should-run --include-detail vision` 以及保存捕获的初读（显式请求 Vision 的
+guard 延后呈现后执行 `quota context-project --initial-read`，或在恢复时传入
+`--include-detail vision`）均在首读和后续分页中交付完整的 Vision 编写说明及结算
+附件；若无法写入选择游标附页，则沿既有摘要校验回退为有界完整捕获分页。已有 Explore
+指引引用仍可在同一视图中解析。
+
+就绪的渐进视图可以内联 Vision 规则与结算命令，并通过
+`supporting_material_pointer` 指向完整编写说明。在编写 Vision 或使用按需
+读取的可选 Explore 附件前，将该指针填入 `context_details.command_template`，
+从本轮不可变捕获中读取完整说明。原生读者的实际选择视图（含导航和可能的开场、剩余页）
+能缩小时才启用按需读取。没有节省时，原有编写字段仍可通过普通选读取得。
 
 Each progressive `context_details.source_path` names this Turn's complete immutable
 `projection.json`, including when a warm wire omits unchanged material. The current
@@ -1625,6 +1664,16 @@ spend receipt. Repair capture privacy or read the same operation without the
 output option; a delivery failure does not prove that the effect failed to commit.
 Never rerun admission or change the original Turn/effect identity to recover
 output. This transport change alone does not prove model retention or savings.
+A plan-composed `refresh-state --settle-turn --settlement-receipt` command is
+different: it carries no output option, so the budget is implicit and the caller
+has nothing to remove. When the host cannot validate private captures, that
+composed settlement keeps the already evaluated result inline, reports the
+skipped capture as `result_delivery_error`
+(`quota_decision_capture_unsupported`), and lets the evaluated outcome decide
+the exit code. A committed settlement therefore exits 0 with its identity and
+receipts; a refused one still exits nonzero with its recovery step. Read the
+original Turn receipts to confirm commitment, and never repeat admission or the
+spend for this Turn.
 
 Codex App heartbeat 有原生会话，且当前 Todo 已准入并就绪时，可能收到合并结算计划。
 同一 Turn 先领取再复查就绪，升级后的回执与计划匹配时也适用。
@@ -1653,6 +1702,12 @@ reader reference 在该平台也安全拒绝，不能用 mode bits 代替 Window
 信息，不保证展示预算；被拒绝的操作不一定存在 spend receipt。修复捕获权限或以
 原身份读取无输出预算的结果，不能据投递失败认定效果未提交。恢复不重新准入或
 更换原 Turn／effect 身份。此传输变化本身不证明模型保留或成本收益。
+计划给出的合并命令 `refresh-state --settle-turn --settlement-receipt` 不同：
+它本身不带输出选项，预算由内部给定，调用方没有可移除的参数。平台无法校验私有
+捕获时，该合并结算保留已求值的结果内联返回，把跳过的捕获记为
+`result_delivery_error`（`quota_decision_capture_unsupported`），退出码仍按已求值的
+结果决定。已提交的结算因此以 0 退出并带回身份与回执；被拒绝的结算仍以非零退出并
+带回恢复步骤。核对原 Turn 回执确认提交，不要为此重复准入或扣额。
 
 ### Saved context cache / 已保存上下文缓存
 

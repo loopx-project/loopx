@@ -47,7 +47,7 @@ def test_live_scope_reads_a_real_provider_absent_from_the_turn_index(tmp_path, m
 
 
 def test_portfolio_pages_current_permitted_inventory_before_collection(tmp_path, monkeypatch):
-    import loopx.chat_manager_context as context
+    import loopx.chat.manager_context as context
     registry = tmp_path / "registry.json"
     ids = [f"goal-{i:03}" for i in range(145)]
     registry.write_text(json.dumps({"goals": [{"id": gid} for gid in ids]}))
@@ -105,3 +105,92 @@ def test_unreadable_inventory_is_not_an_empty_authorized_portfolio(tmp_path):
             registry.write_text(content)
         result = reader.read(TOOL_NAME, {"view": "portfolio"})
         assert result["ok"] is False and result["error"] == "goal_inventory_unavailable"
+
+
+def test_manager_context_configure_and_inspection_reuse_effect_runtime_request_scope(
+    tmp_path, monkeypatch,
+):
+    from loopx.capabilities.manager_context import (
+        configure_delivery_scope,
+        configure_delivery_target,
+        configure_evidence_scope,
+    )
+    from loopx.control_plane import effect_runtime
+
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    {"id": "goal-a", "repo": str(tmp_path), "coordination": {"registered_agents": ["worker"]}},
+                    {"id": "goal-b", "repo": str(tmp_path), "coordination": {"registered_agents": ["peer"]}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    policy = _root(tmp_path) / "policy.json"
+    policy.parent.mkdir(parents=True, exist_ok=True)
+    policy.write_text(
+        json.dumps({"schema_version": POLICY_SCHEMA, "sources": {CHANNEL: {"sender_ids": ["owner"]}}}),
+        encoding="utf-8",
+    )
+
+    fingerprint_calls = 0
+    rpc_calls: list[str] = []
+    real_fingerprint = effect_runtime._runtime_fingerprint
+    real_rpc = effect_runtime.effect_runtime_request
+
+    def spy_fingerprint():
+        nonlocal fingerprint_calls
+        fingerprint_calls += 1
+        return real_fingerprint()
+
+    def spy_rpc(method, params=None, *args, **kwargs):
+        rpc_calls.append(method)
+        return real_rpc(method, params, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", spy_fingerprint)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_rpc)
+
+    fingerprint_calls = 0
+    rpc_calls.clear()
+    ev_res = configure_evidence_scope(
+        tmp_path, registry, channel=CHANNEL, goal_ids=["goal-a"], goal_scope="selected", execute=True,
+    )
+    assert ev_res["ok"] is True
+    assert len(rpc_calls) >= 2
+    assert fingerprint_calls == 1
+
+    fingerprint_calls = 0
+    rpc_calls.clear()
+    scope_res = configure_delivery_scope(
+        tmp_path, channel=CHANNEL, local_delivery_scope="selected", execute=True,
+    )
+    assert scope_res["ok"] is True
+    assert len(rpc_calls) >= 2
+    assert fingerprint_calls == 1
+
+    fingerprint_calls = 0
+    rpc_calls.clear()
+    target_res = configure_delivery_target(
+        tmp_path, registry, channel=CHANNEL, goal_id="goal-a", agent_id="worker", grant=True, execute=True,
+    )
+    assert target_res["ok"] is True
+    assert len(rpc_calls) >= 2
+    assert fingerprint_calls == 1
+
+    reader = ManagerInspection(
+        context={"scope": "owner_global", "goals": []},
+        registry_path=registry,
+        runtime_root=tmp_path,
+        owner_scope=True,
+        scope_valid=lambda: True,
+        record=lambda _: None,
+    )
+    fingerprint_calls = 0
+    rpc_calls.clear()
+    portfolio = reader.read(TOOL_NAME, {"view": "portfolio", "limit": 2})
+    assert portfolio["ok"] is True and len(portfolio["rows"]) == 2
+    assert len(rpc_calls) >= 2
+    assert fingerprint_calls == 1

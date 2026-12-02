@@ -5,7 +5,10 @@ import { App, type AppStart } from './App';
 import { loadToken, saveToken } from './api';
 import { loadHost, saveHost } from './hosts';
 import { localeTag } from './i18n';
+import 'katex/dist/katex.min.css';
 import './styles.css';
+import './liquid-glass.css';
+import './markdown-html.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
 document.documentElement.lang = localeTag();

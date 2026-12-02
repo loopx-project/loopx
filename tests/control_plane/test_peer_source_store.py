@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
 from loopx.capabilities.manager_context import POLICY_SCHEMA, _hash, _root, _write, register_ingress
 from loopx.chat.coordination import apply_context_handoff
 from loopx.chat_store import ChatSessionStore
@@ -66,7 +66,7 @@ def source_request(tmp_path, monkeypatch, *, provider="file", colocated=False):
                      message=turn["message"], source_id="lark:fixture-source")
     # The host authorization scope is a separate boundary; recipient/source
     # grants and all collaboration admission below use the real typed owner.
-    monkeypatch.setattr("loopx.chat_manager_context.manager_authorization_scope_is_current",
+    monkeypatch.setattr("loopx.chat.manager_context.manager_authorization_scope_is_current",
                         lambda *args, **kwargs: True)
     controller = SimpleNamespace(store=store, coordination_runtime_root=root,
                                  registry_path=registry, manager_scope_resolver=None)

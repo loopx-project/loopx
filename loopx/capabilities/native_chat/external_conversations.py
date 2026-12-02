@@ -19,7 +19,7 @@ from typing import Any
 
 from ...chat.attachments import normalize_chat_image_attachments
 
-from ...chat_ingress import (
+from ...chat.ingress import (
     STEWARD_BINDING_ADOPTION_PENDING as STEWARD_BINDING_ADOPTION_PENDING,
     ensure_external_admission_scope,
     resolve_external_admission_source,
@@ -28,6 +28,7 @@ from ...chat_store import (
     ChatSessionStore,
     _atomic_write_json as _atomic_write_json,
     _read_json as _read_json,
+    public_chat_turn,
     RESUMABLE_SESSION_STATES,
 )
 from ...control_plane import effect_runtime
@@ -43,6 +44,7 @@ from .file_discovery import (
     QuotaBacklogObservationCache,
     _DeferredBacklogRequest,
     _RecoveryDiscoveryReads,
+    _iso_datetime,
     _preparation_image_identity,
     _project_source_request_digest,
     _project_user_message_hint,
@@ -242,7 +244,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 "failure_notice_receipt_unknown": bool(failure_notice_receipt_unknown),
                 "later_source_input_present": any(item.get("binding_id") == row["binding_id"]
                     and item.get("source") == row["source"] and item.get("command") is None
-                    and datetime.fromisoformat(item["created_at"]) > datetime.fromisoformat(row["created_at"])
+                    and _iso_datetime(item["created_at"]) > datetime.fromisoformat(row["created_at"])
                     for item in read_source_controls()) if turn.get("error_code") == "antigravity_step_error" else None,
                 "native_input": anchors[0] if len(anchors) == 1 else None,
                 **({"retained_result_review": retained_review} if retained_review is not None else {}),
@@ -723,20 +725,73 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         # A local queue hint does not perform this fallible authority read.
         # Fresh admission must establish the current manager scope before
         # spending a preparation attempt; dispatch checks the scope again.
-        from ...chat_manager_context import manager_authorization_scope_id_for_registry
+        from ...chat.manager_context import manager_authorization_scope_id_for_registry
 
         try:
             if runtime_preparation:
                 # Preparation never starts a model request. Check the same
                 # optional transport owner before reserving a bounded retry.
-                if session.get("agent_id") == "antigravity":
-                    from .antigravity_adapter import discover_antigravity_language_server, probe_cascade_idle
+                endpoint = session.get("agent_id")
+                model = session.get("requested_agent_model_id") or session.get("agent_model_id")
+                route = None
+                if session.get("steward_context") is not None:
+                    from ...chat_manager import manager_session_quota_route
+                    route = manager_session_quota_route(self.controller, session)
+                    if route:
+                        endpoint = route["allocation"]["executor_endpoint"]
+                        model = route["allocation"]["model"]
+                if endpoint == "antigravity":
+                    from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
+                    from ..steward_executor import allocation as alloc
+                    from .antigravity_adapter import (
+                        _discovered_model_configs,
+                        discover_antigravity_language_server,
+                        probe_cascade_idle,
+                        resolve_antigravity_model_placeholder,
+                    )
+                    from .model_settings import native_adapter_configuration
 
-                    discovered = discover_antigravity_language_server(deadline=time.monotonic() + 3.0)
+                    discovered = discover_antigravity_language_server(
+                        deadline=time.monotonic() + 3.0,
+                        include_model_config=True,
+                    )
                     if discovered is None:
                         return False
+                    allocation = (
+                        route["allocation"] if route else manager_session_model_allocation(self.controller, session)
+                        if session.get("steward_context") is not None
+                        else None
+                    )
+                    executor_model = (
+                        alloc.manager_executor_model(allocation)
+                        if allocation is not None and allocation.get("executor_endpoint") == "antigravity"
+                        else alloc.restored_executor_model(session)
+                    )
+                    last_model = model if route else session.get("agent_model_id")
+                    agent_config = {
+                        **(session.get("codex_chat_configuration") or {}),
+                        **({"model": last_model} if last_model else {}),
+                        **({"reasoning_effort": session["requested_agent_reasoning_effort"]}
+                           if session.get("requested_agent_reasoning_effort") else {}),
+                    }
+                    goal_id = MANAGER_AGENT_GOAL_ID if session.get("steward_context") is not None else session.get("goal_id")
+                    _profile, _obj, model_config = native_adapter_configuration(
+                        self.controller,
+                        agent_id="antigravity",
+                        goal_id=goal_id,
+                        objective="",
+                        manager_runtime=None,
+                        executor_model=executor_model,
+                        agent_config=agent_config or None,
+                        execution_mode=str(session.get("channel_id") or "").startswith("task."),
+                    )
+                    resolve_antigravity_model_placeholder(
+                        model_config.get("model"),
+                        model_config.get("reasoning_effort"),
+                        dynamic_configs=_discovered_model_configs(discovered),
+                    )
                     cascade_id = str(session.get("upstream_thread_id") or "").strip()
-                    if cascade_id and not probe_cascade_idle(
+                    if session.get("agent_id") == "antigravity" and cascade_id and not probe_cascade_idle(
                         str(discovered["url"]), str(discovered["csrf_token"]), cascade_id, timeout=2.5,
                     ):
                         return False
@@ -745,7 +800,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     native_api_transport(self.controller.coordination_runtime_root,
                         checked_session_home(self.controller.codex_home, session),
                         consumer="worker" if session.get("project_context") is not None else "steward",
-                        model=session.get("requested_agent_model_id") or session.get("agent_model_id"))
+                        model=model)
             if session.get("project_context") is not None:
                 # Resolve the existing project grant again; a project assistant
                 # has no manager portfolio scope to borrow.
@@ -986,6 +1041,8 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         preparation = match[2] is not None and match[2].startswith("preparation-")
         if (row.get("session_id") == session["session_id"] and recovery
                 and recovery["client_turn_id"] == turn["client_turn_id"]):
+            if match[2] and match[2].startswith("quota-") and recovery.get("quota_attempt") != int(match[2][-1]):
+                raise ValueError("reserved quota attempt changed")
             review_preparation = (match[2] == "preparation-1" and recovery.get("legacy_result_review") is True
                 and recovery.get("read_only_review") is True and recovery.get("review_preparation_attempt") == 1)
             if (match[2] == "review-1" or review_preparation) != (recovery.get("read_only_review") is True):
@@ -1229,7 +1286,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     "summary": "本次纠正历史补答的上下文；原请求所欠实际工作或独立验收不据此结清。", "next_action": ""}}
             if answer_review.get("history_review") is True:
                 prefix = "更正之前的补答：" if answer_review.get("context_correction") else "补答你之前的问题："
-                response = {**response, "message": prefix + "\n\n" + response["message"]}
+                response = {**response, "message": prefix + "\n\n" + str(response["message"])}
             return response
         review_input = external.prepare_metadata_review_input(session, turn)
         if review_input is None:
@@ -1602,11 +1659,11 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             observations["background_turn_ids"] = completed_turn_ids(controller, current["session_id"])
         if row["command"] in {"status", "help"}:
             active_id = current.get("active_turn_id") if current else None
+            active = public_chat_turn(controller.store.load_turn(current["session_id"], active_id)) if active_id else None
             observations = {"context": selected["context"],
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "queued_count": len(controller.store.queued_turns(current["session_id"])) if current else 0,
-                "active_turn": ({key: value for key, value in controller.store.load_turn(current["session_id"], active_id).items()
-                    if key != "attachments"} if active_id else None)}
+                "active_turn": ({key: value for key, value in active.items() if key != "attachments"} if active else None)}
             if row["command"] == "status" and target:
                 observations["automation_cadence"] = self._automation_cadence_observation(target)
         # Routing needs presence, not private image bytes. Persisted attachments
@@ -1730,7 +1787,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
                 scope_current = True
                 if current.get("steward_context") and capture.get("target_turn_id"):
-                    from ...chat_manager_context import manager_authorization_scope_is_current
+                    from ...chat.manager_context import manager_authorization_scope_is_current
                     scope_current = manager_authorization_scope_is_current(
                         controller.registry_path, controller.manager_scope_resolver, current,
                         current.get("manager_authorization_scope_id"), runtime_root=controller.coordination_runtime_root)

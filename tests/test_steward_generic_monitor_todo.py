@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+from time import sleep
 
 import pytest
 
@@ -66,6 +67,44 @@ def _set_signal_source_policy(runtime, session: dict, binding: dict, *, goal_id:
     })
 
 
+def _mark_watch_due(runtime, actor, created_todo_id):
+    return edit_local_watch(
+        runtime,
+        actor,
+        created_todo_id,
+        "--next-due-at",
+        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+    )
+
+
+def _defer_default_watch(runtime, actor, default_watch):
+    return edit_local_watch(
+        runtime,
+        actor,
+        default_watch["todo_id"],
+        "--next-due-at",
+        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+    )
+
+
+def _prepare_session_binding(managed, binding, sid, plan):
+    return managed.prepare(
+        binding["binding_id"],
+        session_id=sid,
+        expected_plan_id=plan["plan_id"],
+        execute=True,
+    )
+
+
+def _enable_monitor(monitor, binding, enable_plan):
+    return monitor.configure(
+        binding["binding_id"],
+        operation="enable",
+        execute=True,
+        expected_plan_id=enable_plan["plan_id"],
+    )
+
+
 def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     steward, tmp_path, monkeypatch,
 ) -> None:
@@ -75,12 +114,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     session = store.load_session(sid)
     _set_signal_source_policy(runtime, session, binding, goal_id="peer-project", agent_id="peer-builder")
 
@@ -88,20 +122,9 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     # then enroll a generic natural-language signal monitor via ChatActionService.monitor.create.
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     actions = transport.core.actions
     preview = actions.preview({
@@ -130,13 +153,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     assert monitor_row["watch_only"] == "true"
 
     # Make custom monitor due immediately.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
 
     pr_state = {
         "status": "ok",
@@ -291,13 +308,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     assert len([row for row in user_todos_after if str(row.get("title") or "").startswith("[pr-9050-external-review]")]) == 1
 
     # 4. Unchanged poll #2 advances next_due_at cleanly with material_change=False and zero model calls.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     calls_before_poll2 = capture.read_bytes()
     poll2 = pump_steward_monitors(runtime)
     assert len(poll2) == 1
@@ -315,13 +326,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
 
     # 5. Unavailable external probe fails closed without corrupting result_hash or waking model.
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {"status": "unavailable", "repository": repo})
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     calls_before_poll3 = capture.read_bytes()
     poll3 = pump_steward_monitors(runtime)
     assert len(poll3) == 1
@@ -329,6 +334,17 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     assert poll3_done["status"] == "failed"
     assert capture.read_bytes() == calls_before_poll3
     assert local_watch_row(runtime, actor, created_todo_id)["result_hash"] == first_hash
+
+
+def _exact_head_approval():
+    return {
+        "effective_verdict": "APPROVE",
+        "has_review_conflict": False,
+        "stale_review_count": 0,
+        "exact_head_reviews": [
+            {"author_login": "bob", "reviewer_declaration": "GPT-5.4", "verdict": "APPROVE", "valid_verdict_review": True, "state": "APPROVED"},
+        ],
+    }
 
 
 def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos(
@@ -339,30 +355,14 @@ def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     store.load_session(sid)
 
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     actions = transport.core.actions
     scope_spec = {
@@ -402,13 +402,7 @@ def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos
     persisted_scope = json.loads(scope_file.read_text(encoding="utf-8"))
     assert persisted_scope == preview["normalized_parameters"]["signal_scope"]
 
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
 
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
     from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
@@ -433,14 +427,7 @@ def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos
                 "author": {"login": "alice"},
                 "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
                 "bypassed_gates": [],
-                "review_summary": {
-                    "effective_verdict": "APPROVE",
-                    "has_review_conflict": False,
-                    "stale_review_count": 0,
-                    "exact_head_reviews": [
-                        {"author_login": "bob", "reviewer_declaration": "GPT-5.4", "verdict": "APPROVE", "valid_verdict_review": True, "state": "APPROVED"},
-                    ],
-                },
+                "review_summary": _exact_head_approval(),
             },
             {
                 "number": 9102,
@@ -575,6 +562,40 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
     assert _normalize_steward_advancement_kernel_candidate({"work_evidence": "not-a-list"})["work_evidence"] == "not-a-list"
 
 
+def _pull_request_watch(actor):
+    return {
+        "goal_id": actor["goal_id"],
+        "agent_id": actor["agent_id"],
+        "target": "Track mergeable approved PRs on acme/widgets and emit one aggregated report.",
+        "target_key": "steward-gpt-mergeable-pr-monitor",
+        "task_repository": "acme/widgets",
+        "cadence": "every_2_hours",
+        "timezone": "Asia/Shanghai",
+        "stop_condition": "watch_only",
+        "signal_scope": {
+            "schema_version": "steward_signal_monitor_scope_v0",
+            "include_portfolio": False,
+            "include_inbox": False,
+            "pr_filter": {
+                "exclude_drafts": True,
+                "exclude_conflicting": True,
+                "effective_verdicts": ["APPROVE"],
+                "required_approver_declarations": ["GPT", "OpenAI"],
+            },
+        },
+    }
+
+
+def _failed_validation(*, result_kind, receipt):
+    return {
+        "ok": False,
+        "status": "failed",
+        "result_kind": result_kind,
+        "receipt": receipt,
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+    }
+
+
 def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retry_unwedges_once(
     steward, tmp_path, monkeypatch,
 ) -> None:
@@ -583,68 +604,26 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     store.load_session(sid)
 
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     actions = transport.core.actions
     preview = actions.preview({
         "action_kind": "monitor.create",
         "summary": "Track mergeable approved PRs on acme/widgets and send one aggregated report",
-        "normalized_parameters": {
-            "goal_id": actor["goal_id"],
-            "agent_id": actor["agent_id"],
-            "target": "Track mergeable approved PRs on acme/widgets and emit one aggregated report.",
-            "target_key": "steward-gpt-mergeable-pr-monitor",
-            "task_repository": "acme/widgets",
-            "cadence": "every_2_hours",
-            "timezone": "Asia/Shanghai",
-            "stop_condition": "watch_only",
-            "signal_scope": {
-                "schema_version": "steward_signal_monitor_scope_v0",
-                "include_portfolio": False,
-                "include_inbox": False,
-                "pr_filter": {
-                    "exclude_drafts": True,
-                    "exclude_conflicting": True,
-                    "effective_verdicts": ["APPROVE"],
-                    "required_approver_declarations": ["GPT", "OpenAI"],
-                },
-            },
-        },
+        "normalized_parameters": _pull_request_watch(actor),
         "context": {"kind": "goal", "goal_id": actor["goal_id"]},
         "idempotency_key": "create-gpt-mergeable-pr-monitor-retry",
     })
     assert preview["status"] == "preview_ready"
     created_todo_id = actions.apply(preview["proposal_id"])["proposal"]["receipt"]["resource_ids"]["todo_id"]
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
 
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
     from loopx.capabilities.native_chat.steward_monitor import (
@@ -668,18 +647,7 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
             "author": {"login": "alice"},
             "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
             "bypassed_gates": [],
-            "review_summary": {
-                "effective_verdict": "APPROVE",
-                "has_review_conflict": False,
-                "stale_review_count": 0,
-                "exact_head_reviews": [{
-                    "author_login": "bob",
-                    "reviewer_declaration": "GPT-5.4",
-                    "verdict": "APPROVE",
-                    "valid_verdict_review": True,
-                    "state": "APPROVED",
-                }],
-            },
+            "review_summary": _exact_head_approval(),
         }],
     })
     poll_turns = pump_steward_monitors(runtime)
@@ -704,13 +672,10 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
         "status": "completed",
         "completed_at": recent_completed,
         "response": {
-            "native_loopx": {
-                "ok": False,
-                "status": "failed",
-                "result_kind": "validation_failed",
-                "receipt": {"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
-                "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
-            },
+            "native_loopx": _failed_validation(
+                result_kind="validation_failed",
+                receipt={"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
+            ),
         },
     }
     monkeypatch.setattr(store, "turn_for_client", lambda s, cid: simulated_failed_turn if (s == actor["session_id"] and cid == base_client) else None)
@@ -752,13 +717,10 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
         status="completed",
         completed_at=completed_ts,
         response={
-            "native_loopx": {
-                "ok": False,
-                "status": "failed",
-                "result_kind": "validation_failed",
-                "receipt": {"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
-                "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
-            },
+            "native_loopx": _failed_validation(
+                result_kind="validation_failed",
+                receipt={"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
+            ),
         },
     )
     store.release_active_turn(sid, failed_turn["turn_id"], last_activity_at=completed_ts, last_error_code=None)
@@ -855,18 +817,10 @@ def test_resolve_advancement_turn_id_handles_selection_deferral_and_precommit_re
         "status": "completed",
         "completed_at": old_completed,
         "response": {
-            "native_loopx": {
-                "ok": False,
-                "status": "failed",
-                "result_kind": "validation_failed",
-                "receipt": {"commit_eligibility": {"writeback": False}},
-                "effects": {
-                    "host_invoked": True,
-                    "state_written": False,
-                    "quota_spent": False,
-                    "scheduler_acknowledged": False,
-                },
-            },
+            "native_loopx": _failed_validation(
+                result_kind="validation_failed",
+                receipt={"commit_eligibility": {"writeback": False}},
+            ),
         },
     }
 
@@ -876,16 +830,23 @@ def test_resolve_advancement_turn_id_handles_selection_deferral_and_precommit_re
         _FakeStore({base_cid: deferred_turn, adm_cid: precommit_turn}), actor, todo, now=now_after_cooldown
     ) == (adm_tok + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
 
+    host_effects = {
+        **deferred_turn["response"]["native_loopx"]["effects"],
+        "host_invoked": True,
+    }
     host_invoked_deferred = {
         **deferred_turn,
         "response": {
             "native_loopx": {
                 **deferred_turn["response"]["native_loopx"],
-                "effects": {**deferred_turn["response"]["native_loopx"]["effects"], "host_invoked": True},
+                "effects": host_effects,
             },
         },
     }
-    assert resolve_advancement_turn_id(_FakeStore({base_cid: host_invoked_deferred}), actor, todo, now=now_after_cooldown) is None
+    host_invoked_store = _FakeStore({base_cid: host_invoked_deferred})
+    assert resolve_advancement_turn_id(host_invoked_store, actor, todo, now=now_after_cooldown) == pre_tok
+    host_effects["state_written"] = True
+    assert resolve_advancement_turn_id(host_invoked_store, actor, todo, now=now_after_cooldown) is None
 
     # Pre-commit failure on base followed by zero-effect deferral on .precommit-retry unlocks .precommit-retry.admission-retry once.
     store_after_precommit_deferred = _FakeStore({base_cid: precommit_turn, pre_cid: deferred_turn})
@@ -902,12 +863,7 @@ def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_foll
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     store.load_session(sid)
 
     from loopx.configure_goal import configure_goal
@@ -920,46 +876,15 @@ def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_foll
 
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     actions = transport.core.actions
     preview = actions.preview({
         "action_kind": "monitor.create",
         "summary": "Track mergeable approved PRs on acme/widgets and send one aggregated report",
-        "normalized_parameters": {
-            "goal_id": actor["goal_id"],
-            "agent_id": actor["agent_id"],
-            "target": "Track mergeable approved PRs on acme/widgets and emit one aggregated report.",
-            "target_key": "steward-gpt-mergeable-pr-monitor",
-            "task_repository": "acme/widgets",
-            "cadence": "every_2_hours",
-            "timezone": "Asia/Shanghai",
-            "stop_condition": "watch_only",
-            "signal_scope": {
-                "schema_version": "steward_signal_monitor_scope_v0",
-                "include_portfolio": False,
-                "include_inbox": False,
-                "pr_filter": {
-                    "exclude_drafts": True,
-                    "exclude_conflicting": True,
-                    "effective_verdicts": ["APPROVE"],
-                    "required_approver_declarations": ["GPT", "OpenAI"],
-                },
-            },
-        },
+        "normalized_parameters": _pull_request_watch(actor),
         "context": {"kind": "goal", "goal_id": actor["goal_id"]},
         "idempotency_key": "create-gpt-mergeable-pr-monitor-inline-replan",
     })
@@ -980,18 +905,7 @@ def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_foll
             "author": {"login": "alice"},
             "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
             "bypassed_gates": [],
-            "review_summary": {
-                "effective_verdict": "APPROVE",
-                "has_review_conflict": False,
-                "stale_review_count": 0,
-                "exact_head_reviews": [{
-                    "author_login": "bob",
-                    "reviewer_declaration": "GPT-5.4",
-                    "verdict": "APPROVE",
-                    "valid_verdict_review": True,
-                    "state": "APPROVED",
-                }],
-            },
+            "review_summary": _exact_head_approval(),
         }
 
     # Route governance replan vs advancement responses in fake_codex via a clean helper module.
@@ -1098,13 +1012,7 @@ def route(params):
         runtime.adapters.pop(sid).close_session()
 
     # Turn 1: settle first advancement so periodic_review_due threshold=1 is reached.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
         "status": "ok", "repository": repo, "items": [_pr_item(9101)],
     })
@@ -1114,13 +1022,7 @@ def route(params):
     assert first_adv_done["response"]["native_loopx"]["status"] == "committed"
 
     # Turn 2: new material change creates a second advancement Todo while periodic_review_due is active.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
         "status": "ok", "repository": repo, "items": [_pr_item(9102)],
     })
@@ -1167,12 +1069,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     session = store.load_session(sid)
 
     assert configure_goal(
@@ -1235,45 +1132,14 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
     actions = transport.core.actions
     preview = actions.preview({
         "action_kind": "monitor.create",
         "summary": "Track mergeable approved PRs on acme/widgets and send one aggregated report",
-        "normalized_parameters": {
-            "goal_id": actor["goal_id"],
-            "agent_id": actor["agent_id"],
-            "target": "Track mergeable approved PRs on acme/widgets and emit one aggregated report.",
-            "target_key": "steward-gpt-mergeable-pr-monitor",
-            "task_repository": "acme/widgets",
-            "cadence": "every_2_hours",
-            "timezone": "Asia/Shanghai",
-            "stop_condition": "watch_only",
-            "signal_scope": {
-                "schema_version": "steward_signal_monitor_scope_v0",
-                "include_portfolio": False,
-                "include_inbox": False,
-                "pr_filter": {
-                    "exclude_drafts": True,
-                    "exclude_conflicting": True,
-                    "effective_verdicts": ["APPROVE"],
-                    "required_approver_declarations": ["GPT", "OpenAI"],
-                },
-            },
-        },
+        "normalized_parameters": _pull_request_watch(actor),
         "context": {"kind": "goal", "goal_id": actor["goal_id"]},
         "idempotency_key": "create-gpt-mergeable-pr-ag-replan",
     })
@@ -1419,28 +1285,11 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
             "author": {"login": "alice"},
             "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
             "bypassed_gates": [],
-            "review_summary": {
-                "effective_verdict": "APPROVE",
-                "has_review_conflict": False,
-                "stale_review_count": 0,
-                "exact_head_reviews": [{
-                    "author_login": "bob",
-                    "reviewer_declaration": "GPT-5.4",
-                    "verdict": "APPROVE",
-                    "valid_verdict_review": True,
-                    "state": "APPROVED",
-                }],
-            },
+            "review_summary": _exact_head_approval(),
         }
 
     # Turn 1: settle first advancement so periodic_review_due threshold=1 is reached.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
         "status": "ok", "repository": repo, "items": [_pr_item(9101)],
     })
@@ -1450,13 +1299,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
     assert first_adv["response"]["native_loopx"]["status"] == "committed"
 
     # Turn 2: inline .replan + resumed primary advancement on AntigravityAdapter must keep sole native_result.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
         "status": "ok", "repository": repo, "items": [_pr_item(9102)],
     })
@@ -1506,12 +1349,7 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable", cadence_minutes=30)["plan"]
     monitor.configure(
@@ -1522,13 +1360,7 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
         execute=True,
     )
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
     from loopx.capabilities.native_chat.steward_monitor import (
@@ -1608,18 +1440,10 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     base_token = advancement_turn_id(adv_todo)
     aged_completed = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
     zero_write_failure = {
-        "native_loopx": {
-            "ok": False,
-            "status": "failed",
-            "result_kind": "host_failure",
-            "receipt": {"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
-            "effects": {
-                "host_invoked": True,
-                "state_written": False,
-                "quota_spent": False,
-                "scheduler_acknowledged": False,
-            },
-        },
+        "native_loopx": _failed_validation(
+            result_kind="host_failure",
+            receipt={"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
+        ),
     }
     for tok in (base_token, base_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
         cid = native_steward_client_id(actor, tok)
@@ -1688,9 +1512,20 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
             return native(controller, argv)
 
         monkeypatch.setattr(monitor_mod, "native_command", contend)
-    try:
+    def make_next_poll_due() -> str:
+        # The fixture advances an hourly cadence immediately. Let the next
+        # distinct observation use a later clock second than the persisted one.
+        previous = datetime.fromisoformat(local_watch_row(runtime, actor, monitor_todo_id)["last_checked_at"])
+        next_second = previous + timedelta(seconds=1)
+        delay = (next_second - datetime.now(timezone.utc)).total_seconds()
+        if delay > 0:
+            sleep(delay)
         due = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
         edit_local_watch(runtime, actor, monitor_todo_id, "--next-due-at", due)
+        return due
+
+    try:
+        due = make_next_poll_due()
         watched, = pump_steward_monitors(runtime)
         observed = finish(runtime, watched)
         assert observed["status"] == "completed", observed.get("error")
@@ -1713,8 +1548,7 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
 
     # A committed update already enabled advancement. An uncommitted one retries at its next cadence.
     if conflict_at != "release":
-        edit_local_watch(runtime, actor, monitor_todo_id, "--next-due-at",
-                         (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat())
+        make_next_poll_due()
         next_poll, = pump_steward_monitors(runtime)
         assert next_poll["loopx_request"]["work_kind"] == "monitor"
         assert finish(runtime, next_poll)["status"] == "completed"

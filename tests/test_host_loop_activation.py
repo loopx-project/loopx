@@ -263,14 +263,6 @@ def test_pi_is_an_exact_host_type_with_visible_goal_extension_activation() -> No
     )
 
 
-def test_pi_is_not_a_native_goal_host() -> None:
-    # Pi's visible loop is extension-driven and gated by LoopX quota, so it is
-    # not part of the native goal host family (like opencode, unlike codex-cli).
-    assert scheduler_command_binding_for_agent_type("pi") == {
-        "runtime_profile": "generic_cli"
-    }
-
-
 def test_deepseek_harness_is_an_exact_host_type_with_external_loop_activation() -> None:
     assert normalize_agent_type("dsh") == "deepseek-harness"
     assert normalize_agent_type("DeepSeek Harness") == "deepseek-harness"
@@ -290,7 +282,7 @@ def test_deepseek_harness_is_an_exact_host_type_with_external_loop_activation() 
     assert packet["activation_method"] == "external_loop_driver", packet
     assert "--runtime-profile generic_cli" in packet["commands"]["heartbeat_prompt"], packet
     assert "--host dsh" in packet["entry_command_hint"], packet
-    assert "loopx.dsh_goal_mode" in packet["entry_command_hint"], packet
+    assert "loopx.hosts.dsh" in packet["entry_command_hint"], packet
     # The historical launcher stays a documented compatibility path.
     assert "scripts/dsh_turn_host_adapter.py" in packet["entry_command_hint"], packet
 
@@ -315,7 +307,7 @@ def test_deepseek_harness_native_is_distinct_same_session_host() -> None:
     assert packet["activation_method"] == "same_session_plugin_driver"
     assert packet["host_mutation"]["host_loop_primitive"] == "exact live Agent.followup"
     assert "/loopx-init" in packet["entry_command_hint"]
-    assert "loopx.dsh_goal_mode" not in packet["entry_command_hint"]
+    assert "loopx.hosts.dsh" not in packet["entry_command_hint"]
 
     from loopx.agent_onboarding import _skill_delivery_contract
 
@@ -326,6 +318,14 @@ def test_deepseek_harness_native_is_distinct_same_session_host() -> None:
     assert skill_delivery["entry_host_surface"] == "deepseek-harness-native"
 
 
+def _thin_heartbeat_prompt(*, goal_id, runtime_profile):
+    return build_heartbeat_prompt(
+        goal_id=goal_id,
+        thin=True,
+        runtime_profile=runtime_profile,
+    )
+
+
 @pytest.mark.parametrize(
     "runtime_profile",
     ("ark_managed_agent_goal", "codex_app_ssh_goal"),
@@ -333,11 +333,7 @@ def test_deepseek_harness_native_is_distinct_same_session_host() -> None:
 def test_goal_hosts_delegate_spend_to_live_settlement_not_static_templates(
     runtime_profile: str,
 ) -> None:
-    payload = build_heartbeat_prompt(
-        goal_id="goal-spend-attribution-fixture",
-        thin=True,
-        runtime_profile=runtime_profile,
-    )
+    payload = _thin_heartbeat_prompt(goal_id="goal-spend-attribution-fixture", runtime_profile=runtime_profile)
     task_body = payload["task_body"]
     refresh_command = f"`{payload['progress_refresh_state_command']}`"
     spend_command = f"`{payload['quota_spend_command']}`"
@@ -398,11 +394,7 @@ def test_heartbeat_prompt_commands_keep_explicit_runtime_root() -> None:
 def test_goal_hosts_enter_live_contract_without_a_mandatory_skill_detour(
     runtime_profile: str,
 ) -> None:
-    payload = build_heartbeat_prompt(
-        goal_id="goal-runtime-routing-fixture",
-        thin=True,
-        runtime_profile=runtime_profile,
-    )
+    payload = _thin_heartbeat_prompt(goal_id="goal-runtime-routing-fixture", runtime_profile=runtime_profile)
     task_body = " ".join(payload["task_body"].split())
 
     assert "Use current `interaction_contract`" in task_body
@@ -460,21 +452,9 @@ def test_goal_hosts_reuse_thin_dispatch_and_stay_compact() -> None:
 
 
 def test_native_codex_goal_wait_rule_matches_blocked_resume_contract() -> None:
-    ssh_body = build_heartbeat_prompt(
-        goal_id="ssh-wait-fixture",
-        thin=True,
-        runtime_profile="codex_app_ssh_goal",
-    )["task_body"]
-    cli_body = build_heartbeat_prompt(
-        goal_id="cli-wait-fixture",
-        thin=True,
-        runtime_profile="codex_cli",
-    )["task_body"]
-    managed_body = build_heartbeat_prompt(
-        goal_id="managed-wait-fixture",
-        thin=True,
-        runtime_profile="ark_managed_agent_goal",
-    )["task_body"]
+    ssh_body = _thin_heartbeat_prompt(goal_id="ssh-wait-fixture", runtime_profile="codex_app_ssh_goal")["task_body"]
+    cli_body = _thin_heartbeat_prompt(goal_id="cli-wait-fixture", runtime_profile="codex_cli")["task_body"]
+    managed_body = _thin_heartbeat_prompt(goal_id="managed-wait-fixture", runtime_profile="ark_managed_agent_goal")["task_body"]
 
     for body in (ssh_body, cli_body):
         assert "call `update_goal` with `status=blocked`" in body
@@ -563,11 +543,7 @@ def test_trae_app_activation_uses_host_automation_and_stays_distinct_from_cli() 
         for criterion in packet["success_criteria"]
     )
 
-    prompt = build_heartbeat_prompt(
-        goal_id="trae_app-prompt-fixture",
-        thin=True,
-        runtime_profile="trae_app",
-    )
+    prompt = _thin_heartbeat_prompt(goal_id="trae_app-prompt-fixture", runtime_profile="trae_app")
     assert "--trae_app" in prompt["quota_guard_command"]
     assert "--trae_app" in prompt["task_body"]
     rendered = render_heartbeat_prompt_markdown(prompt)
@@ -654,9 +630,11 @@ def test_standalone_project_previews_use_their_declared_runtime_when_defaults_co
         paths.global_registry_path(root).write_text('{"goals": []}', encoding="utf-8")
     assert paths.default_runtime_route()["status"] == "conflict"
 
+    enclosing_checkout = tmp_path / "enclosing-checkout"
+    subprocess.run(["git", "init", "--quiet", str(enclosing_checkout)], check=True, capture_output=True)
     goal_id = "standalone-route"
     project, _ = _write_onboarding_goal(
-        tmp_path, goal_id=goal_id, registered_agents=["local-agent", "other-agent"],
+        enclosing_checkout, goal_id=goal_id, registered_agents=["local-agent", "other-agent"],
     )
     registry = project / ".loopx" / "registry.json"
     configured = json.loads(registry.read_text(encoding="utf-8"))
@@ -686,6 +664,11 @@ def test_standalone_project_previews_use_their_declared_runtime_when_defaults_co
         else:
             argv = shlex.split(guard)
             assert Path(argv[argv.index("--registry") + 1]) == registry.resolve()
+            activate = shlex.split(packet["host_loop_activation"]["activation_input_command"])
+            assert main(activate[1:]) == 0
+            heartbeat = json.loads(capsys.readouterr().out)
+            assert heartbeat["ok"] is True
+            assert heartbeat["goal_id"] == goal_id and heartbeat["agent_id"] == "local-agent"
     assert registry.read_bytes() == original
 
     unconnected = tmp_path / "unconnected"
@@ -730,11 +713,7 @@ def test_explicit_identity_preserves_existing_agent_continuation() -> None:
 
 
 def test_codex_app_thin_prompt_embeds_profile_only_in_quota_command() -> None:
-    prompt = build_heartbeat_prompt(
-        goal_id="fixture-goal",
-        thin=True,
-        runtime_profile="codex_app_heartbeat",
-    )
+    prompt = _thin_heartbeat_prompt(goal_id="fixture-goal", runtime_profile="codex_app_heartbeat")
 
     assert "--codex-app" in prompt["quota_guard_command"]
     assert "--codex-app" in prompt["task_body"]
@@ -1280,11 +1259,7 @@ def test_traex_activation_omits_unused_plaintext_visible_goal_command() -> None:
 
 
 def test_generic_cli_prompt_does_not_imply_traex_visible_goal() -> None:
-    payload = build_heartbeat_prompt(
-        goal_id="generic-cli-fixture",
-        thin=True,
-        runtime_profile="generic_cli",
-    )
+    payload = _thin_heartbeat_prompt(goal_id="generic-cli-fixture", runtime_profile="generic_cli")
 
     assert payload["interface_budget"]["mode"] == "thin"
     assert "--turn-instance-id" in payload["quota_guard_command"]

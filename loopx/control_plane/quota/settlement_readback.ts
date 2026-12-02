@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 import {isDeepStrictEqual} from "node:util";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
@@ -26,7 +25,6 @@ import {
   type SettlementResult,
 } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { hasMonitorPollTransaction } from "./monitor_poll_commit.ts";
 import { readQuotaSpendEventFromRun } from "./accounting_artifact_transaction.ts";
 import {
@@ -68,6 +66,7 @@ import {
   selectAdmissionHeartbeatReceipt,
   selectEffectiveHeartbeatReceipt,
   heartbeatWorkRequalification,
+  validateHeartbeatTakeoverParent,
   heartbeatPreparedLease,
   heartbeatPreparedWorkAdmission,
   isHeartbeatLeaseReadiness,
@@ -76,7 +75,7 @@ import {
 
 import {
   candidateReadbackBinding,
-  missingCloseoutReceipts,
+  assessCloseoutReceipts,
   selectCloseoutCandidates,
   type PriorHostTurnCloseoutCandidate,
 } from "./prior_turn_closeout.ts";
@@ -84,10 +83,11 @@ import { refreshExternalDelivery } from "./refresh_external_delivery.ts";
 import { BLOCKED_WAIT_REQUEST_SCHEMA, prepareBlockedWait, RECEIPT_BOUND_WAIT_REQUEST_SCHEMA, projectReceiptBoundWait, isMonitorUnavailableWait } from "./blocked_wait.ts";
 import {nativeChildReportAdmission} from "../capabilities/native_child_admission.ts";
 import {
-  AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
-  AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
-  AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION,
-} from "../work_items/replan_semantics.ts";
+  projectSemanticReplanGuard,
+  SEMANTIC_REPLAN_GUARD_SCHEMA,
+} from "./semantic_replan_guard.ts";
+
+export { projectSemanticReplanGuard, SEMANTIC_REPLAN_GUARD_SCHEMA };
 import {
   parseQuotaAccountingOwner,
   quotaGoalRef,
@@ -95,13 +95,13 @@ import {
   withBorrowedQuotaAccountingOwner,
   withQuotaAccountingOwner,
   type QuotaAccountingOwner,
+  type QuotaProjectionScope,
 } from "./source_admission.ts";
 
 export const QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA =
   "loopx_quota_settlement_readback_request_v0";
 export const QUOTA_SETTLEMENT_READBACK_RESULT_SCHEMA =
   "loopx_quota_settlement_readback_result_v0";
-export const SEMANTIC_REPLAN_GUARD_SCHEMA = "semantic_replan_guard_v0";
 
 // Where the guard compiles the repair for an owed prior Turn. The repair lane
 // depends on the bound Todo's facts, which this read model does not read, so
@@ -133,7 +133,7 @@ interface ReadbackRequest {
   tolerate_malformed_history: boolean;
   refresh_retry: RefreshRetryRequest | null;
   heartbeat_reentry_guard: JsonObject | null;
-  owner: QuotaAccountingOwner;
+  owner: QuotaProjectionScope;
 }
 
 export interface QuotaSettlementReadbackSnapshot {
@@ -234,7 +234,7 @@ function normalizeAgentId(value: unknown): string | null {
 function decodeRequest(
   value: unknown,
   admittedOwner?: QuotaAccountingOwner,
-): ReadbackRequest {
+): ReadbackRequest & {owner: QuotaAccountingOwner} {
   const request = requireJsonObject(value, "quota settlement readback request");
   if (request.schema_version !== QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA) {
     throw new EffectRuntimeRequestError(
@@ -408,7 +408,16 @@ function indexSettlementSnapshot(
       ),
       run,
     );
-    appendIndexed(runsByEffectRef, optionalString(run.effect_ref), run);
+    const ref = optionalString(run.effect_ref);
+    appendIndexed(runsByEffectRef, ref, run);
+    const effect = optionalString(jsonObject(run.settlement_identity)?.effect_id);
+    const step = run.classification === "quota_slot_spent" ? "quota_spend" : "durable_writeback";
+    const nestedRef = effect ? `${effect}#${step}` : null;
+    if (nestedRef !== ref) appendIndexed(runsByEffectRef, nestedRef, run);
+    if (step === "quota_spend") {
+      const debitRef = optionalString(jsonObject(run.quota_spend_commit)?.effect_id);
+      if (debitRef !== ref && debitRef !== nestedRef) appendIndexed(runsByEffectRef, debitRef, run);
+    }
   }
   return {
     runtimeRoot,
@@ -489,7 +498,7 @@ function indexedRuns(
 export function committedMonitorPollFromSnapshot(
   snapshot: QuotaSettlementReadbackSnapshot,
   identity: Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id" | "todo_id">,
-  owner: QuotaAccountingOwner = {kind: "alias"},
+  owner: QuotaProjectionScope = {kind: "alias"},
 ): JsonObject | null {
   if (snapshot.goalId !== identity.goal_id) {
     throw new EffectRuntimeRequestError("monitor poll snapshot scope mismatch");
@@ -522,6 +531,49 @@ function spendCandidateRuns(
       (snapshot.runPositions.get(left) ?? -1) -
       (snapshot.runPositions.get(right) ?? -1),
   );
+}
+
+function contradictsBinding(record: JsonObject | null, identity: SettlementIdentity): boolean {
+  if (!record) return false;
+  if (record.request_subject != null && !isDeepStrictEqual(record.request_subject, identity.request_subject)) return true;
+  const fields = ["goal_id", "agent_id", "turn_instance_id", "todo_id", "replan_obligation_id", "binding_kind", "binding_id"] as const;
+  for (const field of fields) {
+    const raw = record[field];
+    if (raw == null) continue;
+    if (typeof raw !== "string") return true;
+    const value = raw.trim();
+    if (!value) continue;
+    if (field === "agent_id") {
+      if (normalizeAgentId(value) !== identity.agent_id) return true;
+    } else if (field === "todo_id") {
+      if (value.toLowerCase() !== identity.todo_id) return true;
+    } else if (value !== identity[field]) return true;
+  }
+  return false;
+}
+
+/** A legacy row can omit its binding, but a claimed effect cannot name two different Turns. */
+function conflictingRunBinding(snapshot: QuotaSettlementReadbackSnapshot, identity: SettlementIdentity,
+  owner: QuotaProjectionScope, turnRuns: readonly JsonObject[]): boolean {
+  const writebacks = new Set(snapshot.runsByEffectRef.get(`${identity.effect_id}#durable_writeback`) ?? []);
+  const candidates = new Set(turnRuns.filter(run => runMatchesBinding(run, identity)));
+  for (const step of ["durable_writeback", "quota_spend"]) {
+    for (const run of snapshot.runsByEffectRef.get(`${identity.effect_id}#${step}`) ?? []) candidates.add(run);
+  }
+  for (const run of candidates) {
+    if (!quotaOwnerOwnsProjection(owner, run.goal_ref)) continue;
+    const spend = run.classification === "quota_slot_spent";
+    if (!spend && !isTurnScopedSettlementOutcome(run.delivery_outcome, run.progress_observation, identity.binding_id)) {
+      const observedWorkItem = optionalString(jsonObject(run.progress_observation)?.work_item_id);
+      if (writebacks.has(run) && isTurnScopedSettlementOutcome(
+        run.delivery_outcome, run.progress_observation, observedWorkItem,
+      )) return true;
+      continue;
+    }
+    if (!runEffectMatches(run, identity, spend ? "quota_spend" : "durable_writeback")) return true;
+    if (contradictsBinding(run, identity) || contradictsBinding(jsonObject(run.settlement_identity), identity)) return true;
+  }
+  return false;
 }
 
 function persistedIdentityMatches(
@@ -560,85 +612,6 @@ function runEffectMatches(
       quotaSpendMetadataMatches(run.quota_spend_commit, effectRef, expectedEffectRef));
 }
 
-export function projectSemanticReplanGuard(
-  receiptDetails: JsonObject,
-): JsonObject {
-  const hasCapability = ["semantic_replan_capability_id", "semantic_replan_gap_id", "semantic_replan_frontier_revision"]
-    .some(field => Object.hasOwn(receiptDetails, field));
-  const hasReview = ["semantic_replan_review_kind", "semantic_replan_review_stop_condition",
-    "semantic_replan_review_stop_condition_sha256", "semantic_replan_review_stop_contract_id"]
-    .some(field => Object.hasOwn(receiptDetails, field));
-  if (hasCapability && hasReview) throw new EffectRuntimeRequestError(
-    "a review source cannot replace a capability guard", "malformed_settlement_state");
-  if (!Object.hasOwn(receiptDetails, "semantic_replan_obligation_id")) {
-    if (hasCapability) throw new EffectRuntimeRequestError("a capability guard requires a selected obligation", "malformed_settlement_state");
-    if (hasReview) throw new EffectRuntimeRequestError("a review source requires a selected obligation", "malformed_settlement_state");
-    return {
-      schema_version: SEMANTIC_REPLAN_GUARD_SCHEMA,
-      scope: "legacy_unscoped",
-      selected_obligation_id: null,
-    };
-  }
-  const rawObligationId = receiptDetails.semantic_replan_obligation_id;
-  if (rawObligationId === "" || rawObligationId === null) {
-    if (hasCapability) throw new EffectRuntimeRequestError("a capability guard requires a selected obligation", "malformed_settlement_state");
-    if (hasReview) throw new EffectRuntimeRequestError("a review source requires a selected obligation", "malformed_settlement_state");
-    return {
-      schema_version: SEMANTIC_REPLAN_GUARD_SCHEMA,
-      scope: "turn_guard",
-      selected_obligation_id: null,
-    };
-  }
-  const selectedObligationId = normalizeReplanObligationId(rawObligationId);
-  if (selectedObligationId === null) {
-    throw new EffectRuntimeRequestError(
-      "heartbeat receipt semantic replan guard is malformed",
-      "malformed_settlement_state",
-    );
-  }
-  const reviewKind = hasReview ? requireNonEmptyString(receiptDetails.semantic_replan_review_kind, "receipt review kind") : null;
-  const stop = Object.hasOwn(receiptDetails, "semantic_replan_review_stop_condition")
-    ? requireNonEmptyString(receiptDetails.semantic_replan_review_stop_condition, "receipt review stop condition") : null;
-  const stopDigest = Object.hasOwn(receiptDetails, "semantic_replan_review_stop_condition_sha256")
-    ? requireNonEmptyString(receiptDetails.semantic_replan_review_stop_condition_sha256,
-      "receipt review stop condition digest") : null;
-  const stopContractId = Object.hasOwn(receiptDetails, "semantic_replan_review_stop_contract_id")
-    ? requireNonEmptyString(receiptDetails.semantic_replan_review_stop_contract_id,
-      "receipt review stop contract id") : null;
-  if (hasReview && stop === null && stopDigest === null) throw new EffectRuntimeRequestError(
-    "a receipt review requires a stop condition or digest", "malformed_settlement_state");
-  if (stop && stop.length > 240) throw new EffectRuntimeRequestError(
-    "receipt review stop condition exceeds scalar metadata bounds", "malformed_settlement_state");
-  if (stopDigest !== null && !BARE_SHA256_PATTERN.test(stopDigest)) throw new EffectRuntimeRequestError(
-    "receipt review stop condition digest is malformed", "malformed_settlement_state");
-  if (stopContractId !== null &&
-      (stopContractId !== AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID || stopDigest === null ||
-       createHash("sha256").update(AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION, "utf8").digest("hex") !== stopDigest)) {
-    throw new EffectRuntimeRequestError(
-      "receipt review stop contract does not match its digest", "malformed_settlement_state");
-  }
-  if (stop !== null && stopDigest !== null &&
-      stop !== AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION &&
-      createHash("sha256").update(stop, "utf8").digest("hex") !== stopDigest) {
-    throw new EffectRuntimeRequestError(
-      "receipt review stop condition digest does not match its value", "malformed_settlement_state");
-  }
-  return {
-    schema_version: SEMANTIC_REPLAN_GUARD_SCHEMA,
-    scope: "turn_guard",
-    selected_obligation_id: selectedObligationId,
-    ...(hasReview ? {selected_review_source: {kind: reviewKind,
-      ...(stop === null ? {} : {stop_condition: stop}),
-      ...(stopDigest === null ? {} : {stop_condition_sha256: stopDigest}),
-      ...(stopContractId === null ? {} : {stop_contract_id: stopContractId})}} : {}),
-    ...(hasCapability ? {
-      selected_capability_guard: decodeCapabilityGuard({schema_version: "semantic_replan_capability_guard_v0",
-        capability_id: receiptDetails.semantic_replan_capability_id, gap_id: receiptDetails.semantic_replan_gap_id,
-        frontier_revision: receiptDetails.semantic_replan_frontier_revision}),
-    } : {}),
-  };
-}
-
 /** Upgrade a legacy bound review receipt without changing its Turn identity.
  *
  * Older receipts retained the selected replan obligation but not the review
@@ -653,6 +626,7 @@ function requalifyHeartbeatReceipt(
   identity: SettlementIdentity,
   replayPhase: ReceiptBoundReplayPhase,
   closeoutStarted: boolean,
+  completedTurnEvent: JsonObject | null = null,
 ): JsonObject {
   const work = heartbeatWorkRequalification(
     heartbeatReceipt,
@@ -660,6 +634,7 @@ function requalifyHeartbeatReceipt(
     identity,
     replayPhase,
     closeoutStarted,
+    completedTurnEvent,
   );
   if (work.append === true || replayPhase !== "open" || closeoutStarted ||
       identity.binding_kind !== "autonomous_replan") return work;
@@ -679,18 +654,6 @@ function requalifyHeartbeatReceipt(
   }
   upgraded.settlement_receipt_revision = "review_guard_upgrade";
   return {append: true, details: upgraded};
-}
-
-function decodeCapabilityGuard(value: unknown): JsonObject {
-  const guard = jsonObject(value);
-  if (!guard || guard.schema_version !== "semantic_replan_capability_guard_v0"
-    || typeof guard.capability_id !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(guard.capability_id)
-    || typeof guard.gap_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(guard.gap_id)
-    || typeof guard.frontier_revision !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(guard.frontier_revision)
-    || Object.keys(guard).some(key => !["schema_version", "capability_id", "gap_id", "frontier_revision"].includes(key))) {
-    throw new EffectRuntimeRequestError("heartbeat receipt capability guard is malformed", "malformed_settlement_state");
-  }
-  return guard;
 }
 
 function runMatchesBinding(run: JsonObject, identity: SettlementIdentity): boolean {
@@ -797,7 +760,10 @@ function heartbeatValidationEvent(
   receipt: JsonObject,
   identity: SettlementIdentity,
 ): JsonObject | null {
-  if (!isHeartbeatLeaseReadiness(receipt)) return receipt;
+  const continuation = (event: JsonObject): boolean => isHeartbeatLeaseReadiness(event)
+    || details(event).settlement_receipt_revision === "lease_takeover"
+    || details(event).settlement_receipt_revision === "completed_lease_takeover";
+  if (!continuation(receipt)) return receipt;
   // Readiness appends to the same Turn; only its original positive work
   // admission can serve as validation. Follow durable links toward that root.
   let validation = receipt;
@@ -812,7 +778,8 @@ function heartbeatValidationEvent(
         event.goal_id !== identity.goal_id || event.agent_id !== identity.agent_id ||
         fact.run_id !== identity.turn_instance_id || fact.todo_id !== identity.todo_id ||
         !effectIdsMatch(fact.settlement_effect_id, identity.effect_id)) return null;
-    if (!isHeartbeatLeaseReadiness(event)) return event;
+    validateHeartbeatTakeoverParent(validation, event, identity);
+    if (!continuation(event)) return event;
     validation = event;
   }
   return null;
@@ -1305,7 +1272,9 @@ function owedPriorTurnFromSnapshot(
     turnInstanceId,
     options,
   );
-  for (const {candidate: selected, requireWritebackForRecovery} of candidates) {
+  const closeoutScope = {runtimeRoot: request.runtime_root, goalId: request.goal_id, agentId};
+  for (const check of candidates) {
+    const selected = check.candidate;
     // A committed monitor poll is its own exact no-spend closeout. This is the
     // same acceptance rule the next-Turn preflight applies; using only the
     // advancement writeback/spend chain here incorrectly made every later
@@ -1319,7 +1288,7 @@ function owedPriorTurnFromSnapshot(
       }, request.owner)
       : null;
     const missingReceipts = monitorPoll === null
-      ? missingCloseoutReceipts(readQuotaSettlementFromRequest(
+      ? assessCloseoutReceipts(readQuotaSettlementFromRequest(
         {
           ...request,
           agent_id: agentId,
@@ -1333,7 +1302,7 @@ function owedPriorTurnFromSnapshot(
         },
         snapshot,
         false,
-      ), requireWritebackForRecovery)
+      ), check, closeoutScope)?.missingReceipts
       : null;
     if (missingReceipts != null) {
       return { ...selected, missing_receipts: missingReceipts };
@@ -1468,9 +1437,15 @@ function readQuotaSettlementFromRequest(
     );
   }
   const receiptDetails = details(heartbeatReceipt);
+  if (receiptDetails.takeover_original_event_id !== undefined && heartbeatValidationEvent(events, heartbeatReceipt, identity) === null) {
+    throw new EffectRuntimeRequestError("lease takeover original admission is unavailable", "malformed_settlement_state");
+  }
   const preparedLease = heartbeatPreparedLease(receiptDetails);
   if (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true) {
     throw new EffectRuntimeRequestError("Turn readiness requirement is malformed", "malformed_settlement_state");
+  }
+  if (conflictingRunBinding(snapshot, identity, request.owner, runs)) {
+    return failedReadback(failedIdentity("a Run claiming this effect names a different settlement binding", "identity_mismatch"));
   }
   const writebackRun = findWriteback(runs, identity);
   const writebackEvent = findStepEvent(events, identity, "refresh_state");
@@ -1487,6 +1462,12 @@ function readQuotaSettlementFromRequest(
     matchedSpend.admissionSource = receiptDetails.quota_spend_source;
   }
   const completionEvent = findStepEvent(events, identity, "todo_complete");
+  if (
+    receiptDetails.settlement_receipt_revision === "completed_lease_takeover" &&
+    (completionEvent === null || receiptDetails.takeover_completion_event_id !== completionEvent.event_id)
+  ) {
+    throw new EffectRuntimeRequestError("completed lease takeover completion receipt mismatch", "malformed_settlement_state");
+  }
   const supersedeEvent = findStepEvent(events, identity, "todo_supersede");
   const executionLoss = writebackRun !== null && (
     writebackRun.classification === "execution_loss_closeout" ||
@@ -1527,8 +1508,9 @@ function readQuotaSettlementFromRequest(
         "malformed_settlement_state");
     }
   }
-  const closeoutStarted = [writebackRun, writebackEvent, spendRun, spendEvent, completionEvent, supersedeEvent]
+  const accountingStarted = [writebackRun, writebackEvent, spendRun, spendEvent, supersedeEvent]
     .some((receipt) => receipt !== null);
+  const closeoutStarted = accountingStarted || completionEvent !== null;
 
   const writeback = writebackResult(identity, writebackRun, writebackEvent);
   const spend = spendResult(identity, spendRun, spendEvent);
@@ -1699,7 +1681,8 @@ function readQuotaSettlementFromRequest(
     ),
     ...(request.heartbeat_reentry_guard === null ? {} : {
       heartbeat_reentry_qualification: requalifyHeartbeatReceipt(heartbeatReceipt,
-        request.heartbeat_reentry_guard, identity, replayPhase, closeoutStarted),
+        request.heartbeat_reentry_guard, identity, replayPhase, closeoutStarted,
+        !accountingStarted ? completionEvent : null),
     }),
   };
 }
@@ -1716,6 +1699,27 @@ export function readQuotaSettlementFromSnapshot(
     );
   }
   return readQuotaSettlementFromRequest(request, snapshot);
+}
+
+/** Qualify the actual writeback for a Todo Turn from an immutable history
+ * snapshot. A history scope only filters receipts and grants no admission. */
+export function settledTodoWritebackFromSnapshot(
+  snapshot: QuotaSettlementReadbackSnapshot,
+  owner: QuotaProjectionScope,
+  identity: SettlementIdentity,
+): JsonObject | null {
+  if (identity.binding_kind !== "todo") return null;
+  const request = decodeRequest({
+    schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+    runtime_root: snapshot.runtimeRoot, goal_id: identity.goal_id, agent_id: identity.agent_id,
+    todo_id: identity.todo_id, turn_instance_id: identity.turn_instance_id,
+    infer_turn_instance_id: false, allow_unbound_binding: false,
+  });
+  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, false);
+  if (jsonObject(readback.progress)?.state !== "settled" ||
+      readback.replay_phase !== "settled" || readback.monitor_phase === "settled") return null;
+  const run = jsonObject(readback.writeback_run);
+  return jsonObject(run?.settlement_identity)?.effect_id === identity.effect_id ? run : null;
 }
 
 /** Read under a source admission already adopted by the enclosing transaction. */

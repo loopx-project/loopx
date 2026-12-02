@@ -226,25 +226,15 @@ export interface CoordinationMessage {
   resultFile?: { name: string; size: number; truncated?: boolean };
 }
 export interface HandoverTarget { agent: string; model?: string }
-/** How another account of the same agent takes over: a copy of the conversation, or a brief. Absent on older daemons. */
-export type HandoverMethod = 'resume' | 'summary';
-export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean; method?: HandoverMethod }
-/** Quota-aware context compression ahead of the handover: another agent (a third-party bridge,
- *  say) reads the hub's transcript and writes the brief, so official-account quota buys no summarizing.
- *  `agents` are asked in order, the next when one is unavailable or fails; none means a native
- *  /compact in place. Absent on older daemons. */
-export interface AutoCompactSettings { enabled: boolean; threshold: number; agents: HandoverTarget[]; minChars: number; chunkChars: number; maxChars: number }
-export interface AutoCompactStatus { last?: { threadId: string; successorId?: string; native: boolean; chars: number; chunks: number; at: string }; error?: { threadId: string; message: string; at: string }; skipped?: { threadId: string; reason: string; chars: number; at: string } }
+export interface HandoverSettings { enabled: boolean; threshold: number; orders: Record<string, HandoverTarget[]>; resume?: boolean }
 /** A watch waiting for the thread's agent quota to reset; the daemon then resends the failed turn. */
 export interface ResumeView { origin: 'user' | 'global'; resetsAt: string | null; nextCheckAt: string; lastError?: string }
 /** A transient failure the daemon is retrying by itself (`turn.retry` marks each attempt). */
 export interface AutoRetryView { attempts: number; max: number; nextAt: string }
 export interface AutoHandoverView {
   enabled: boolean; source: 'thread' | 'collaboration' | 'global'; override: boolean | null;
-  state?: 'checking' | 'preparing' | 'countdown' | 'stopped' | 'failed';
-  target?: HandoverTarget; deadline?: string; reason?: 'near' | 'exhausted'; error?: string;
-  /** Where a preparing handover is; all but `summary` are past the point of calling it off. */
-  step?: 'summary' | 'switch' | 'copy' | 'handover';
+  state?: 'checking' | 'forking' | 'forked' | 'preparing' | 'countdown' | 'stopped' | 'failed';
+  target?: HandoverTarget; deadline?: string; reason?: 'near' | 'exhausted'; forkedThreadId?: string; error?: string;
   /** Present when this thread waits for its quota to come back; absent on older daemons. */
   resume?: ResumeView | null;
 }
@@ -282,6 +272,12 @@ export interface Thread {
   sectionId: string | null;
   /** The thread this one was forked from, if it is a fork. */
   forkedFrom: string | null;
+  /** Root thread id of a grouped fork family, if this thread is a grouped sub-conversation. */
+  forkGroup?: string | null;
+  /** Kind of derived thread nested under a topic: native fork, new-session handoff, or side-chat ask. */
+  forkKind?: 'fork' | 'handoff' | 'ask' | null;
+  /** Short purpose tag for a forked sub-conversation (e.g. "analyze one-pager", "write code"). */
+  forkTag?: string | null;
   handover?: { sourceId: string; title: string; agent: string; mode?: 'continue' | 'branch'; automatic?: boolean; detached?: boolean; method?: 'resume' | 'summary'; sourceSeq?: number; sourceMoved?: boolean } | null;
   /**
    * The git worktree the thread runs in, when a fork was given one. `of` is the directory it would
@@ -295,6 +291,8 @@ export interface Thread {
   projectGone?: boolean;
   /** A turn finished and nobody has looked at the result yet. */
   unread: boolean;
+  /** The person asked not to be bothered about this thread until this time; null when off. Missing from older daemons. */
+  snoozedUntil?: string | null;
   /** The newest thing the user asked, shown under the title. Null until the first ask. */
   preview: string | null;
   /** The scheduled task that started this thread, if any. Missing from older daemons. */
@@ -572,12 +570,13 @@ export interface SignalMaterialRead {
   material: SignalMaterial;
   content: string | null;
 }
-/** A signal the channel kept on a matter, and where it went. */
+export interface SignalReviewCursor { at: string; key: string }
+/** A signal the channel archived, and where it went. */
 export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router'; reason?: string; pending?: boolean };
+  disposition: { outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'withdrawn'; reason?: string; pending?: boolean };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;
@@ -1340,13 +1339,24 @@ export class Api {
   larkStatus(): Promise<LarkChannelStatus> { return this.request('GET', '/api/personal/channels/lark/status'); }
   runLark(): Promise<LarkChannelStatus> { return this.request('POST', '/api/personal/channels/lark/run'); }
   searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]> { return this.request('GET', `/api/personal/channels/lark/search?kind=${kind}&q=${encodeURIComponent(q)}`); }
+  signalReviewCount(): Promise<{ count: number }> {
+    return this.request('GET', '/api/personal/signals?outcome=unconfirmed&view=count');
+  }
+  signalReviewPage(after?: SignalReviewCursor): Promise<{ signals: MatterSignal[]; nextCursor: SignalReviewCursor | null }> {
+    const query = new URLSearchParams({ outcome: 'unconfirmed' });
+    if (after) { query.set('afterAt', after.at); query.set('afterKey', after.key); }
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
+  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition'] }> {
+    return this.request('POST', `/api/personal/signals/${encodeURIComponent(key)}/reconcile`, {});
+  }
   matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }
   /** The desk's companion: whether its frames are here yet. Always this hub's own, never another machine's. */
   pet(): Promise<PetStatus> { return this.send('GET', `${this.base}/api/pets`); }
   installPet(): Promise<PetStatus> { return this.send('POST', `${this.base}/api/pets/install`); }
-  petSay(text: string): Promise<{ threadId: string }> { return this.request('POST', '/api/personal/say', { text }); }
+  petSay(text: string, references: string[] = []): Promise<{ threadId: string }> { return this.request('POST', '/api/personal/say', { text, references }); }
   petRouter(): Promise<{ threadId: string | null; status: 'idle' | 'running' | 'error' | null; lastReply: string | null; lastReplyAt: string | null }> {
     return this.request('GET', '/api/personal/router');
   }
@@ -1459,17 +1469,12 @@ export class Api {
   }
 
   /** `forward` reads the eight turns after `after`, from the conversation's beginning on; otherwise the newest eight before `before`. */
-  historyPage(id: string, before?: number, after?: number, chain = false, signal?: AbortSignal, forward = false): Promise<HistoryPage> {
+  historyPage(id: string, before?: number, after?: number, signal?: AbortSignal, forward = false): Promise<HistoryPage> {
     const params = new URLSearchParams();
     if (before) params.set('before', String(before));
     if (after) params.set('after', String(after));
-    if (chain) params.set('chain', '1');
     if (forward) params.set('forward', '1');
     return this.request('GET', `/api/threads/${id}/history${params.size ? `?${params}` : ''}`, undefined, { signal });
-  }
-
-  historyHandover(id: string, full = false): Promise<{ source: { sourceId: string; agent: string; title: string }; method: 'resume' | 'summary' | null; turnId: string | null; reason: string | null; size: number; preview: string; text?: string }> {
-    return this.request('GET', `/api/threads/${id}/history/handover${full ? '?text=1' : ''}`);
   }
 
   historySummary(id: string, turn: string, cursor?: number, version?: number): Promise<{ prompt: string; text: string; snapshotSeq: number; nextOffset: number | null }> {
@@ -1480,8 +1485,8 @@ export class Api {
     return this.request('GET', `/api/threads/${id}/history?head=1`);
   }
 
-  historyWork(id: string, ref: DetailRef, cursor?: number, chain = false): Promise<HistoryWork> {
-    return this.request('GET', `/api/threads/${id}/history/work?${chain ? 'chain=1&' : ''}turn=${encodeURIComponent(ref.turnId)}&id=${ref.id}${cursor ? `&cursor=${cursor}&version=${ref.version}` : ''}`);
+  historyWork(id: string, ref: DetailRef, cursor?: number): Promise<HistoryWork> {
+    return this.request('GET', `/api/threads/${id}/history/work?turn=${encodeURIComponent(ref.turnId)}&id=${ref.id}${cursor ? `&cursor=${cursor}&version=${ref.version}` : ''}`);
   }
 
   historyDetail(id: string, ref: DetailRef, cursor?: number, path?: string): Promise<HistoryDetail> {
@@ -1524,6 +1529,10 @@ export class Api {
     worktree?: boolean;
     /** In no project: the hub gives the thread a scratch folder of its own; `cwd` is ignored. */
     scratch?: boolean;
+    /** Optional parent topic id to nest this derived thread under in the sidebar. */
+    forkGroup?: string | null;
+    /** Kind of derived thread nested under a parent topic. */
+    forkKind?: 'fork' | 'handoff' | 'ask' | null;
   }): Promise<Thread> {
     return this.request('POST', '/api/threads', input);
   }
@@ -1540,7 +1549,7 @@ export class Api {
   deleteTeam(id: string): Promise<void> { return this.request('DELETE', `/api/teams/${id}`); }
   importTeam(value: unknown): Promise<TeamDefinition> { return this.request('POST', '/api/teams/import', value); }
   exportTeam(id: string): Promise<TeamDefinition> { return this.request('GET', `/api/teams/${id}/export`); }
-  dispatchTeam(id: string, text: string, cwd: string, images: OutgoingImage[] = []): Promise<{ taskId: string; threadId: string }> { return this.request('POST', `/api/teams/${id}/tasks`, { text, ...(images.length ? { images } : {}), cwd, source: { kind: 'web' } }); }
+  dispatchTeam(id: string, text: string, cwd: string, images: OutgoingImage[] = [], references: string[] = []): Promise<{ taskId: string; threadId: string }> { return this.request('POST', `/api/teams/${id}/tasks`, { text, ...(images.length ? { images } : {}), references, cwd, source: { kind: 'web' } }); }
 
   coordination(id: string): Promise<Coordination | null> { return this.request('GET', `/api/threads/${id}/coordination`); }
   /** Turns of any thread on this machine, archived ones too, in which the words were said. */
@@ -1582,7 +1591,7 @@ export class Api {
     threadId: string,
     text: string,
     images: OutgoingImage[] = [],
-    opts: { queue?: boolean; collaboration?: { directories?: string[]; defaults?: Record<string, MemberDefault>; permission?: string }; mentions?: AgentMention[]; videos?: string[]; workMode?: WorkMode } = {},
+    opts: { queue?: boolean; collaboration?: { directories?: string[]; defaults?: Record<string, MemberDefault>; permission?: string }; mentions?: AgentMention[]; videos?: string[]; workMode?: WorkMode; references?: string[] } = {},
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
     return this.request('POST', `/api/threads/${threadId}/turns`, {
       text,
@@ -1592,6 +1601,7 @@ export class Api {
       ...(opts.mentions?.length ? { mentions: opts.mentions } : {}),
       ...(opts.videos?.length ? { videos: opts.videos } : {}),
       ...(opts.workMode ? { workMode: opts.workMode } : {}),
+      ...(opts.references !== undefined ? { references: opts.references } : {}),
     });
   }
 
@@ -1789,9 +1799,17 @@ export class Api {
       /** null takes the thread out of its section. */
       sectionId?: string | null;
       unread?: boolean;
+      /** A future ISO time the thread goes quiet until (no attention, no pushes); null wakes it. */
+      snoozedUntil?: string | null;
       done?: boolean;
       /** Places the thread on the board by hand; clears done. */
       stage?: ProgressReport['stage'];
+      /** Root topic id to nest under, or null to promote out to a standalone topic. */
+      forkGroup?: string | null;
+      /** Kind of derived thread nested under a topic. */
+      forkKind?: 'fork' | 'handoff' | 'ask' | null;
+      /** Short purpose tag for a grouped forked sub-conversation. */
+      forkTag?: string | null;
     },
   ): Promise<Thread> {
     return this.request('PATCH', `/api/threads/${threadId}`, updates);
@@ -1802,8 +1820,8 @@ export class Api {
    * `worktree` removes the git worktree the thread runs in as well. Work that exists nowhere else
    * stops that with an ApiError whose details say how much (`code: 'worktree_dirty'`), until `force`.
    */
-  deleteThread(threadId: string, opts: { agentSession?: boolean; worktree?: boolean; force?: boolean } = {}): Promise<void> {
-    const query = [opts.agentSession && 'agentSession=1', opts.worktree && 'worktree=1', opts.force && 'force=1'].filter(Boolean).join('&');
+  deleteThread(threadId: string, opts: { agentSession?: boolean; worktree?: boolean; force?: boolean; ifEmpty?: boolean } = {}): Promise<void> {
+    const query = [opts.agentSession && 'agentSession=1', opts.worktree && 'worktree=1', opts.force && 'force=1', opts.ifEmpty && 'ifEmpty=1'].filter(Boolean).join('&');
     return this.request('DELETE', `/api/threads/${threadId}${query ? `?${query}` : ''}`);
   }
 
@@ -1838,14 +1856,47 @@ export class Api {
    * the copy ends where that turn ended.
    */
   /** With `turnId` the copy ends where that turn ended; with `worktree` it runs in a git worktree of its own. */
-  forkThread(threadId: string, opts: { turnId?: string; worktree?: boolean } = {}): Promise<Thread> {
-    const body = { ...(opts.turnId ? { turnId: opts.turnId } : {}), ...(opts.worktree ? { worktree: true } : {}) };
+  forkThread(
+    threadId: string,
+    opts: {
+      turnId?: string;
+      worktree?: boolean;
+      agent?: string;
+      model?: string | null;
+      effort?: string | null;
+      speed?: string | null;
+      grouped?: boolean;
+      lightweight?: boolean;
+      continueFromSource?: boolean;
+      forkKind?: 'fork' | 'handoff' | 'ask' | null;
+      forkTag?: string | null;
+      firstMessage?: string;
+      images?: OutgoingImage[];
+      references?: string[];
+    } = {},
+  ): Promise<Thread> {
+    const body = {
+      ...(opts.turnId ? { turnId: opts.turnId } : {}),
+      ...(opts.agent ? { agent: opts.agent } : {}),
+      ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
+      ...(opts.speed !== undefined ? { speed: opts.speed } : {}),
+      ...(opts.worktree ? { worktree: true } : {}),
+      ...(opts.grouped ? { grouped: true } : {}),
+      ...(opts.lightweight ? { lightweight: true } : {}),
+      ...(opts.continueFromSource ? { continueFromSource: true } : {}),
+      ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
+      ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
+      ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
+      ...(opts.images?.length ? { images: opts.images } : {}),
+      ...(opts.references?.length ? { references: opts.references } : {}),
+    };
     return this.request('POST', `/api/threads/${threadId}/fork`, Object.keys(body).length ? body : undefined);
   }
 
   /** What forking this thread can offer besides a copy in the same directory. */
-  forkOptions(threadId: string): Promise<ForkOptions> {
-    return this.request('GET', `/api/threads/${threadId}/fork-options`);
+  forkOptions(threadId: string, opts: { lightweight?: boolean } = {}): Promise<ForkOptions> {
+    return this.request('GET', `/api/threads/${threadId}/fork-options${opts.lightweight ? '?lightweight=1' : ''}`);
   }
 
   /** Pulls in turns the terminal added to this thread's session. */
@@ -1866,8 +1917,6 @@ export class Api {
   /** Creates an empty successor in the same directory and worktree, without starting an agent turn. */
   handoverSettings(): Promise<HandoverSettings> { return this.request('GET', '/api/handover-settings'); }
   saveHandoverSettings(value: HandoverSettings): Promise<HandoverSettings> { return this.request('PUT', '/api/handover-settings', value); }
-  autoCompactSettings(): Promise<{ settings: AutoCompactSettings; status: AutoCompactStatus }> { return this.request('GET', '/api/autocompact-settings'); }
-  saveAutoCompactSettings(value: AutoCompactSettings): Promise<AutoCompactSettings> { return this.request('PUT', '/api/autocompact-settings', value); }
   autoHandover(id: string): Promise<AutoHandoverView & { targets: HandoverTarget[] }> { return this.request('GET', `/api/threads/${id}/auto-handover`); }
   /** The thread's native goal, for the goal card above the input. */
   threadGoal(id: string): Promise<{ goal: GoalView | null }> { return this.request('GET', `/api/threads/${id}/goal`); }
@@ -1878,32 +1927,9 @@ export class Api {
   cancelAutoHandover(id: string): Promise<AutoHandoverView> { return this.request('DELETE', `/api/threads/${id}/auto-handover`); }
   setCollaborationHandover(id: string, enabled: boolean): Promise<Coordination> { return this.request('PATCH', `/api/threads/${id}/collaboration-handover`, { enabled }); }
 
-  createHandoverThread(threadId: string, agent: string, model?: string, mode?: 'continue' | 'branch', takeTeam?: boolean): Promise<Thread> {
-    return this.request('POST', `/api/threads/${threadId}/handover-thread`, { agent, model, mode, ...(takeTeam === false ? { takeTeam: false } : {}) });
-  }
-  /** Hands the thread to `target` now: its conversation, queue and any collaboration lead. */
-  takeOver(threadId: string, target: string | HandoverTarget, note?: string): Promise<Thread> {
-    const body: HandoverTarget & { note?: string } = typeof target === 'string' ? { agent: target } : { ...target };
-    if (note !== undefined) body.note = note;
-    return this.request('POST', `/api/threads/${threadId}/takeover`, body);
-  }
-  detachAutomaticHandover(threadId: string): Promise<{ detached: string[]; thread: Thread }> {
-    return this.request('DELETE', `/api/threads/${threadId}/handover-link`);
-  }
-
-  /** Asks the thread's agent to write a handover summary for another agent, in its own session. */
-  startHandover(threadId: string, target: string): Promise<{ turnId: string }> {
-    return this.request('POST', `/api/threads/${threadId}/handover`, { target });
-  }
-
-  /** The handover summary: `{ pending: true }` while the handover turn is still running. */
-  handoverSummary(
-    threadId: string,
-    turn = '',
-    target = '',
-  ): Promise<{ pending: true } | { summary: string; source: 'agent' | 'log' }> {
-    const q = `turn=${encodeURIComponent(turn)}&target=${encodeURIComponent(target)}`;
-    return this.request('GET', `/api/threads/${threadId}/handover?${q}`);
+  /** Read-only 0-token handover brief for copying to another tool or agent. */
+  handoverSummary(threadId: string): Promise<{ summary: string; source: 'log' }> {
+    return this.request('GET', `/api/threads/${threadId}/handover`);
   }
 
   /** CLIs on PATH that look like another copy of a known agent, offered for adding. */
@@ -2204,7 +2230,11 @@ export class Api {
     return this.request('GET', `/api/directories?path=${encoded}`);
   }
 
-  createReference(input: { kind: 'thread'; sourceId: string } | { kind: 'directory'; path: string }
+  referenceMachine(): Promise<{ machineId: string }> {
+    return this.request('GET', '/api/context-references/machine');
+  }
+
+  createReference(input: { kind: 'thread'; sourceId: string; machineId?: string; portable?: boolean; pointer?: boolean; turnId?: string } | { kind: 'directory'; path: string }
     | { kind: 'message'; text: string; title: string; path: string; sourceId?: string; turnId?: string }): Promise<ContextReference> {
     return this.request('POST', '/api/context-references', input);
   }

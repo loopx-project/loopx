@@ -2,7 +2,6 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { startDaemon, launchBrowser, openUi, api } from '../harness.mjs';
 
 let hub, browser, thread;
@@ -109,45 +108,3 @@ for (const phone of [false, true]) for (const colorScheme of ['light', 'dark']) 
     finally { await context.close(); }
   });
 }
-
-test('overview chain jumps read the handover boundary and explicitly expose follow-ups', async () => {
-  const source = await json('/api/threads', { agent: 'claude', cwd: hub.workdir, title: '交接前的工作' });
-  const next = await json(`/api/threads/${source.id}/handover-thread`, { agent: 'pi', mode: 'continue' });
-  const db = new DatabaseSync(join(hub.dataDir, 'hub.db'));
-  const insert = db.prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)');
-  let seq = Number(db.prepare('SELECT MAX(seq) AS n FROM events').get().n ?? 0);
-  const event = (id, turn, type, data) => insert.run(id, ++seq, turn, type, new Date(1760000000000 + seq * 1000).toISOString(), JSON.stringify(data));
-  for (let n = 1; n <= 12; n++) {
-    event(source.id, `old-${n}`, 'turn.started', { text: `交接前问题 ${n}` });
-    event(source.id, `old-${n}`, 'message.delta', { text: `交接前回答 ${n}` });
-    event(source.id, `old-${n}`, 'turn.done', {});
-  }
-  const boundary = seq;
-  db.prepare("UPDATE threads SET handover=json_set(handover, '$.sourceSeq', ?) WHERE id=?").run(boundary, next.id);
-  event(source.id, 'later', 'turn.started', { text: '交接后的补充' });
-  event(source.id, 'later', 'message.delta', { text: '后续结果应按需查看' });
-  event(source.id, 'later', 'turn.done', {});
-  event(next.id, 'new', 'turn.started', { text: '继续工作' });
-  event(next.id, 'new', 'message.delta', { text: '接手后的回答' });
-  event(next.id, 'new', 'turn.done', {});
-  db.close();
-  for (const phone of [false, true]) {
-    const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 960 }, isMobile: phone, hasTouch: phone });
-    const page = await context.newPage(); page.setDefaultTimeout(12_000);
-    const requests = []; page.on('request', req => requests.push(req.url()));
-    try {
-      await openUi(page, hub);
-      await page.evaluate(id => { location.hash = `#/thread/${id}`; }, next.id);
-      await page.getByText('接手后的回答', { exact: true }).waitFor();
-      await openGroup(page, '接力');
-      await page.locator('.overview-details-page .overview-member[title="交接前的工作"]').click();
-      await page.getByText('交接前回答 12', { exact: true }).waitFor();
-      assert.equal(await page.getByText('后续结果应按需查看', { exact: true }).count(), 0);
-      assert.ok(requests.some(url => url.includes(`/threads/${source.id}/history?`) && new URL(url).searchParams.get('before') === String(boundary + 1)));
-      if (!phone) await page.locator('.dock-panel .overview-member[aria-current=true]', { hasText: source.title }).waitFor();
-      await page.getByRole('button', { name: '查看交接后的后续消息', exact: true }).click();
-      await page.getByText('后续结果应按需查看', { exact: true }).waitFor();
-    } catch (error) { await capture(page, `chain-${phone}-failure`); throw error; }
-    finally { await context.close(); }
-  }
-});

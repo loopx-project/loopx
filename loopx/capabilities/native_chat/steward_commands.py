@@ -9,7 +9,7 @@ import argparse
 from collections.abc import Mapping
 from datetime import timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .steward_triage import (
     StewardFastPathError,
@@ -18,6 +18,13 @@ from .steward_triage import (
     parse_steward_fast_path_intent,
     resolve_all_registered_goal_ids,
 )
+
+class _GoalSourceController(Protocol):
+    @property
+    def registry_path(self) -> Path | None: ...
+
+    @property
+    def coordination_runtime_root(self) -> Path: ...
 
 
 class NativeStewardCommandError(ValueError):
@@ -73,6 +80,23 @@ def native_fast_path_triage(
     )
 
 
+def native_goal_source(controller: _GoalSourceController, goal_id: str) -> tuple[Path, Path]:
+    """Use the command owner's declared Goal source for native work."""
+    from ...control_plane.projects.registry_codec import load_project_registry
+    from ...control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+    from .project_context import goal_runtime_root_override
+
+    registry_path = controller.registry_path
+    if registry_path is None:
+        raise ValueError("the native Goal registry is unavailable")
+    registry = load_project_registry(registry_path)
+    route = resolve_goal_source_runtime_route(
+        registry_path=registry_path, goal_id=goal_id, registry=registry,
+        runtime_root_override=goal_runtime_root_override(registry, controller.coordination_runtime_root),
+    )
+    return Path(route["source_registry"]), Path(route["source_runtime_root"])
+
+
 def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
     if argv and argv[0] == "triage":
         try:
@@ -98,17 +122,25 @@ def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
                 {"ok": False, "error_code": error_code, "error": str(exc)}
             ) from exc
 
-    from ...cli import build_parser
+    if not argv or argv[0] not in {"quota", "todo", "task-lease"}:
+        raise ValueError("unsupported native steward operation")
+
+    from ...cli_runtime import _build_selected_parser
     from ...cli_rollout import append_cli_rollout_event
     from ...cli_commands.quota import handle_quota_command
     from ...cli_commands.todo import handle_todo_command
     from ...cli_commands.task_lease import handle_task_lease_command
 
-    args = build_parser().parse_args(["--format", "json", *argv])
+    args = _build_selected_parser(argv[0]).parse_args(["--format", "json", *argv])
+    goal_id = getattr(args, "goal_id", None)
+    if goal_id:
+        registry_path, runtime_root = native_goal_source(controller, goal_id)
+    else:
+        registry_path, runtime_root = controller.registry_path, controller.coordination_runtime_root
     code: int | None
     result: dict[str, Any] = {}
-    kwargs: dict[str, Any] = {"registry_path": controller.registry_path,
-        "runtime_root_arg": str(controller.coordination_runtime_root),
+    kwargs: dict[str, Any] = {"registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
         "print_payload": lambda payload, *_args: result.update(payload)}
     if args.command == "todo":
         code = handle_todo_command(args, **kwargs, format_name="json",
@@ -116,13 +148,53 @@ def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
     elif args.command == "quota":
         code = handle_quota_command(args, **kwargs,
             append_cli_rollout_event=append_cli_rollout_event)
-    elif args.command == "task-lease":
-        code = handle_task_lease_command(args, **kwargs, output_format=lambda *_a, **_kw: "json")
     else:
-        raise ValueError("unsupported native steward operation")
+        code = handle_task_lease_command(args, **kwargs, output_format=lambda *_a, **_kw: "json")
     if code or result.get("ok") is not True:
         raise NativeStewardCommandError(result)
     return result
+
+
+def acquire_steward_task_lease(
+    controller: Any,
+    request: Mapping[str, Any],
+    turn_id: str,
+    *,
+    recovery: bool,
+    admission_retry: bool,
+    claim_args: list[str] | None,
+) -> dict[str, Any]:
+    """Use the original claim or lease for native Steward work."""
+    actor = request["actor"]
+    goal_args = ["--goal-id", actor["goal_id"]]
+    todo_args = [*goal_args, "--todo-id", request["todo_id"]]
+    if claim_args is not None:
+        operation_id = f"todo-claim:native-turn:{turn_id}"
+        claim = native_command(controller, [*claim_args, "--claim-operation-id", operation_id])
+        if claim.get("claim_operation_id") != operation_id:
+            raise ValueError("native task preparation did not return its original claim")
+        receipts = native_command(controller, ["todo", "receipt", *goal_args, "--operation-id", operation_id])["receipts"]
+        lease = receipts[0]["result"].get("lease") if len(receipts) == 1 else None
+        if not isinstance(lease, dict):
+            raise ValueError("native task preparation could not read back its original lease")
+        return lease
+
+    observed = native_command(controller, ["task-lease", "inspect", *todo_args])
+    retained = observed.get("lease")
+    if request.get("resume_turn_key") and not recovery:
+        # The launch guard independently verifies the original generation.
+        if (observed.get("active") is not True or not isinstance(retained, dict)
+                or retained.get("owner") != actor["agent_id"]
+                or retained.get("idempotency_key") != request["turn_instance_id"]):
+            raise ValueError("the original report launch lease is no longer active")
+        return retained
+
+    version = retained["version"] if retained else 0
+    suffix = (".validation-recovery." + str(version) if recovery else
+        ".admission-retry." + turn_id if admission_retry else "")
+    return native_command(controller, ["task-lease", "acquire", *todo_args, "--owner", actor["agent_id"],
+        "--idempotency-key", request["turn_instance_id"] + suffix, "--ttl-seconds", "3600",
+        "--expected-version", str(version)])["lease"]
 
 
 _AUDIENCE_KEYS = ("binding_id", "source_ref", "provider_ref", "operator_ref", "project_ref")

@@ -1,5 +1,7 @@
 import { referencePreview, splitReferences, withReferences } from '../context-references';
+import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips } from './ContextReferences';
+import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { ApiError, type Api } from '../api';
@@ -8,10 +10,13 @@ import { Children, createContext, Fragment, isValidElement, memo, useCallback, u
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { remarkLatexMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
 import { highlightLanguage, languageName } from '../code-language';
 import { enlargeMermaidDiagram, renderMermaidDiagram } from '../mermaid';
-import { copyRich, copyText, quoteMarkdown, rememberCopiedQuote } from '../clipboard';
+import { conversationPointer, copiedQuoteText, copyRich, copyText, quoteMarkdown, rememberCopiedQuote } from '../clipboard';
+import { useReferenceMachine } from '../reference-input';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { diffLines, numberLines } from '../diff';
@@ -41,7 +46,9 @@ import {
   stepCommand,
   stepTitle,
   stepStatusLabel,
+  workHasFollowingOutput,
   workSections,
+  mergeWorkEntries,
   type ApprovalOption,
   type CoordinationNote,
   type DeliveredState,
@@ -67,12 +74,12 @@ interface Props {
   /** Where a matter waiting for confirmation is looked at, when not the plans page: her desk's new finds. */
   onOpenFinds?: () => void;
   beforeItems?: ReactNode;
-  chain?: boolean;
   observeOlder?: boolean;
   olderLabel?: string;
   olderError?: string;
   historyApi?: Api;
   historyThreadId?: string;
+  historyTitle?: string;
   items: Item[];
   /** Every spelling of the thread's directory (as stored, and resolved), so paths can be shown relative to it. */
   roots: string[];
@@ -89,8 +96,10 @@ interface Props {
   revealTurnId?: string;
   loadingOlder?: boolean;
   onLoadOlder?: () => void;
-  /** Copies the thread as it stands and opens the copy. Missing when the agent cannot fork, or there is no session yet. */
-  onFork?: (turnId: string) => void;
+  /** Codex-style 1-click native fork (omitting turnId on the latest reply), falling back to handoff while running. */
+  onFork?: (turnId?: string) => void;
+  /** Opens the "Continue in new chat" composer sheet from the reply's overflow / context menu. */
+  onHandoff?: () => void;
   onQuote?: (text: string, turnId: string, threadId?: string) => void;
   onMessageContext?: (text: string, turnId: string, threadId?: string) => Promise<void>;
   onHandToAssistant?: (text: string, turnId: string, threadId?: string) => Promise<void>;
@@ -145,17 +154,28 @@ const MAX_DIFF_LINES = 400;
 const RECENT_TURNS = 30;
 /** Scrolling up to within this distance of the top unfolds or fetches the earlier turns. */
 const NEAR_TOP_PX = 600;
+/** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
+const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+  const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
+  const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ text: string; turnId: string; element: HTMLElement; x: number; y: number; nonce: number } | null>(null);
   useEffect(() => { setSelection(null); setContextMenu(null); }, [historyThreadId]);
   const actionsFor = (text: string, turnId: string, element?: HTMLElement): MessageAction[] => [
     { key: 'copy', label: t('view.copyAnswer'), icon: IconCopy, run: async () => { if (!await copyText(text)) throw new Error(t('view.copyFailed')); } },
-    { key: 'copyQuote', label: t('view.copyQuote'), icon: IconClipboard, run: async () => { if (!await copyRich(quoteMarkdown(text), quoteHtml(text))) throw new Error(t('view.copyFailed')); rememberCopiedQuote({ text, turnId, host: historyApi?.host ?? null, ...(historyThreadId ? { threadId: historyThreadId } : {}) }); } },
+    { key: 'copyQuote', label: t('view.copyQuote'), icon: IconClipboard, run: async () => {
+      if (historyThreadId && !machineId) throw new Error(t('references.copyUnavailable'));
+      const quote = { text, turnId, host: historyApi?.host ?? null, ...(historyThreadId ? { threadId: historyThreadId } : {}), ...(machineId ? { machineId } : {}) };
+      const pointer = historyThreadId && machineId ? conversationPointer({ id: historyThreadId, title: sourceTitle }, turnId, machineId) : undefined;
+      if (!await copyRich(copiedQuoteText(quote, sourceTitle), quoteHtml(text, pointer))) throw new Error(t('view.copyFailed'));
+      rememberCopiedQuote(quote);
+    } },
     ...(onQuote ? [{ key: 'quote', label: t('references.quote'), icon: IconQuote, run: () => onQuote(text, turnId, historyThreadId) }] : []),
     ...(onHandToAssistant ? [{ key: 'assistant', label: t('messageActions.assistant'), icon: IconSparkle, run: () => onHandToAssistant(text, turnId, historyThreadId) }] : []),
     ...(onMessageContext ? [{ key: 'context', label: t('messageActions.context'), icon: IconPaperclip, run: () => onMessageContext(text, turnId, historyThreadId) }] : []),
+    ...(onHandoff ? [{ key: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, run: () => onHandoff() }] : []),
     { key: 'select', label: t('messageActions.select'), icon: IconRead, run: () => setSelection({ text, turnId }) },
     ...(element?.querySelector('.message-edit-btn') ? [{ key: 'edit', label: t('view.editMessage'), icon: IconEdit, run: () => element.querySelector<HTMLButtonElement>('.message-edit-btn')?.click() }] : []),
   ];
@@ -175,9 +195,9 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
     if (!historyApi || !historyThreadId) return undefined;
     const client = new HistoryClient(historyApi, historyThreadId, (ref, work) => {
       if (work.files) setLoadedFiles(previous => ({ client, files: new Map(previous.client === client ? previous.files : []).set(`${ref.turnId}:e${ref.id}`, work.files!) }));
-    }, chain);
+    });
     return client;
-  }, [historyApi, historyThreadId, chain]);
+  }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
   const [lightbox, setLightbox] = useState<{ url: string; name?: string } | null>(null);
   const show = useCallback((url: string, name?: string) => setLightbox({ url, name }), []);
@@ -221,9 +241,10 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
   // starts at the top and is pinned down) and the scroll restore after a load trigger nothing.
   const threadRef = useRef<HTMLDivElement | null>(null);
   const restoreFromBottom = useRef<number | null>(null);
+  const expandAnchor = useRef<ReadingAnchor | null>(null);
   const expand = () => {
-    const scroller = threadRef.current?.closest<HTMLElement>('.scroller');
-    if (scroller) restoreFromBottom.current = scroller.scrollHeight - scroller.scrollTop;
+    const scroller = threadRef.current?.closest<HTMLElement>(THREAD_SCROLLER);
+    if (scroller) { expandAnchor.current = captureReadingAnchor(scroller); restoreFromBottom.current = scroller.scrollHeight - scroller.scrollTop; }
     setExpandedFor({ key: threadKey, value: true });
   };
   const reachTop = useRef(() => {});
@@ -234,12 +255,13 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
   };
   // Unfolded turns land above the viewport; keep the same content in view.
   useLayoutEffect(() => {
-    const scroller = threadRef.current?.closest<HTMLElement>('.scroller');
-    if (scroller && restoreFromBottom.current !== null) scroller.scrollTop = scroller.scrollHeight - restoreFromBottom.current;
+    const scroller = threadRef.current?.closest<HTMLElement>(THREAD_SCROLLER);
+    if (scroller && restoreFromBottom.current !== null && restoreReadingAnchor(scroller, expandAnchor.current) === null) scroller.scrollTop = scroller.scrollHeight - restoreFromBottom.current;
+    expandAnchor.current = null;
     restoreFromBottom.current = null;
   }, [expanded]);
   useEffect(() => {
-    const scroller = threadRef.current?.closest<HTMLElement>('.scroller');
+    const scroller = threadRef.current?.closest<HTMLElement>(THREAD_SCROLLER);
     if (!scroller) return;
     let lastTop = scroller.scrollTop;
     let touchY = 0;
@@ -247,7 +269,6 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
     // A prepend or collapsing a long handover can move the scrollbar too. Only user navigation
     // may cross another segment; consume each gesture before inserting the next page.
     const reach = () => {
-      if (chain && !upward) return;
       upward = false;
       reachTop.current();
     };
@@ -256,21 +277,17 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       if (top < lastTop && top < NEAR_TOP_PX) reach();
       lastTop = top;
     };
-    const nestedScrollConsumesUp = (target: EventTarget | null) => {
-      if (!chain) return false;
-      for (let el = target instanceof Element ? target : null; el && el !== scroller; el = el.parentElement) {
-        if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight) return true;
-      }
-      return false;
-    };
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY >= 0 || nestedScrollConsumesUp(e.target)) return;
+      if (e.deltaY >= 0) return;
       upward = true;
       if (scroller.scrollTop < NEAR_TOP_PX) reach();
     };
     const onTouchStart = (e: TouchEvent) => void (touchY = e.touches[0]?.clientY ?? 0);
     const onTouchMove = (e: TouchEvent) => {
-      if ((e.touches[0]?.clientY ?? 0) <= touchY + 10 || nestedScrollConsumesUp(e.target)) return;
+      const y = e.touches[0]?.clientY;
+      if (y === undefined) return;
+      if (y < touchY) { touchY = y; return; }
+      if (y <= touchY + 10) return;
       upward = true;
       if (scroller.scrollTop < NEAR_TOP_PX) reach();
     };
@@ -295,15 +312,13 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       scroller.removeEventListener('keydown', onKeyDown);
       scroller.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [chain]);
-  // A fork from the last answer copies the whole thread; it is offered while that answer is the
-  // last thing in it. Where the agent can end a copy at an earlier turn, every answer offers one.
-  // The mark a fork starts with is not part of the conversation: the answer above it is still the last.
-  const tail = [...items].reverse().find((it) => it.kind !== 'fork');
-  const lastKey = tail?.kind === 'actions' ? tail.key : null;
+  }, []);
+  // A fork from the last answer copies the whole thread (or opens handoff while a newer turn is
+  // running). Where the agent can end a copy at an earlier turn, every answer offers one.
+  const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;
 
   const renderItems = (list: Item[]) =>
-    list.map((item) => {
+    list.map((item, idx) => {
       switch (item.kind) {
         case 'voice-recap': return <VoiceRecap key={item.key} item={item} render={renderItems} />;
         case 'handover-summary': return <HandoverSummary key={item.key} item={item} />;
@@ -331,11 +346,10 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
             : <div key={`${item.key}:${index}`} className="row channel-note" data-turn={item.turnId}><IconTray size={13} /><span>{row.text}</span></div>);
           if (item.coordination) return <DeliveredNote key={item.key} turnId={item.turnId} note={item.coordination} text={item.text} memberThreadId={memberThreadId} onOpenMemberThread={onOpenMemberThread} />;
           // Notes (and the older single quote) ride in the message text; drawn apart here.
-          const noted = splitNotes(item.text);
-          const referenced = splitReferences(noted.body);
-          const { quote, body } = noted.notes.length ? { quote: null, body: referenced.body } : splitUserQuote(referenced.body);
+          const draft = parseReferenceDraft(item.text);
+          const { quote, body } = draft.notes.length ? { quote: null, body: draft.text } : splitUserQuote(draft.text);
           return (
-            <div key={item.key} className={`row user${item.voice ? ' voice' : ''}${item.streaming ? ' draft' : ''}`} data-turn={item.turnId} data-message-key={item.key}>
+            <div key={item.key} className={`row user${item.voice ? ' voice' : ''}${item.streaming ? ' draft' : ''}`} data-turn={item.turnId} data-message-key={item.key} {...(item.optimistic ? { 'data-optimistic': 'true' } : {})}>
               {item.images.length > 0 && (
                 <div className="sent-images">
                   {item.images.map((img) => (
@@ -343,8 +357,8 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
                   ))}
                 </div>
               )}
-              <ReferenceChips references={referenced.references} />
-              {noted.notes.length > 0 && <SentNotes notes={noted.notes} />}
+              <ReferenceChips references={draft.references} />
+              {draft.notes.length > 0 && <SentNotes notes={draft.notes} />}
               {item.videos?.map(video => <SentVideo key={video.id} video={video} load={loadImage} />)}
               {quote !== null && (
                 <div className="bubble-quote" title={quote}>
@@ -366,7 +380,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
                 </div>
               )}
               <div className="user-message-actions">
-              {onEdit && (body || item.images.length > 0 || referenced.references.length > 0) && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
+              {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
                 <EditMessage
                   text={item.text}
                   imageIds={item.images.map((img) => img.id)}
@@ -401,7 +415,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
-          return <WorkGroup key={item.key} item={item} roots={roots} />;
+          return <WorkGroup key={item.key} item={item} roots={roots} thoughtLive={!item.done && !workHasFollowingOutput(list, idx, item.turnId)} />;
         case 'waiting':
           return <TurnWaiting key={item.key} item={item} />;
         case 'approval':
@@ -422,13 +436,13 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
               <CopyButton text={item.text} label={t('view.copyAnswer')} />
               {onQuote && <button type="button" className="quiet-btn" aria-label={t('references.quote')} title={t('references.quote')} onClick={() => onQuote(item.text, item.turnId, historyThreadId)}><IconQuote size={15} /></button>}
               {actionsFor(item.text, item.turnId).filter(action => action.key === 'assistant' || action.key === 'context').map(action => <MessageActionButton key={action.key} action={action} />)}
-              {onFork && (forkAnyTurn || item.key === lastKey) && (
+              {onFork && (forkAnyTurn || item.key === lastActionsKey) && (
                 <button
                   type="button"
                   className="quiet-btn"
                   aria-label={t('sidebar.fork')}
-                  title={item.key === lastKey ? t('view.forkLast') : t('view.forkHere')}
-                  onClick={() => onFork(item.turnId)}
+                  title={item.key === lastActionsKey ? t('view.forkLast') : t('view.forkHere')}
+                  onClick={() => onFork(item.key === lastActionsKey ? undefined : item.turnId)}
                 >
                   <IconFork size={15} />
                 </button>
@@ -445,7 +459,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
           <ErrorNotice key={item.key} item={item}>
             {item.planExhausted && item === items[items.length - 1] && (takeover || resume) && <div className="exhausted-actions">
               {takeover?.go && takeover.label && <button className="exhausted-hand" onClick={takeover.go} disabled={takeover.busy}>
-                {takeover.busy ? t('view.handingOver') : t('view.handTo', takeover.label)}
+                {takeover.busy ? t('actions.forking') : t('view.forkContinueWith', takeover.label)}
                 <IconArrowRight size={14} />
               </button>}
               {takeover && <button className="exhausted-quiet" onClick={takeover.choose} disabled={takeover.busy}>{t('view.chooseOtherShort')}</button>}
@@ -1057,19 +1071,25 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
 }
 
 const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode };
-const MARKDOWN_PLUGINS = [remarkGfm, trimAutolinkJunk];
+const MARKDOWN_PLUGINS = [remarkGfm, remarkLatexMath, trimAutolinkJunk, preserveNonHtmlTags];
+const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
 /**
  * A message as a block quote for another app's editor. Plain Markdown, none of this page's own
  * blocks (copy buttons, highlighting, previews), drawn synchronously so the copy keeps the click.
  */
-function quoteHtml(text: string): string {
+function quoteHtml(text: string, pointer?: string): string {
   const box = document.createElement('div');
   const root = createRoot(box);
-  flushSync(() => root.render(<Markdown remarkPlugins={[remarkGfm]}>{text.trim()}</Markdown>));
+  flushSync(() => root.render(<Markdown remarkPlugins={QUOTE_REMARK_PLUGINS} rehypePlugins={MARKDOWN_SANITIZE_PLUGINS}>{text.trim()}</Markdown>));
   const html = box.innerHTML;
   root.unmount();
-  return `<blockquote style="margin:0;padding-left:12px;border-left:3px solid #d0d7de">${html}</blockquote>`;
+  const heading = document.createElement('p');
+  pointer?.split('\n').forEach((line, index) => {
+    if (index) heading.append(document.createElement('br'));
+    heading.append(document.createTextNode(line));
+  });
+  return `${pointer ? heading.outerHTML : ''}<blockquote style="margin:0;padding-left:12px;border-left:3px solid #d0d7de">${html}</blockquote>`;
 }
 /**
  * Markdown drops addresses it does not know, `file://` among them, leaving a link that reloads
@@ -1106,7 +1126,7 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
     <div className="row assistant" data-message-key={messageKey}>
       <div className="markdown">
         <FileImages.Provider value={images}>
-          <Markdown remarkPlugins={plugins} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+          <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
             {text}
           </Markdown>
         </FileImages.Provider>
@@ -1119,7 +1139,7 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
 export function Prose({ text, className = '' }: { text: string; className?: string }) {
   return (
     <div className={`markdown ${className}`.trim()}>
-      <Markdown remarkPlugins={MARKDOWN_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+      <Markdown remarkPlugins={MARKDOWN_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
         {text}
       </Markdown>
     </div>
@@ -1384,7 +1404,7 @@ function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
   return <span className="work-label">{label}</span>;
 }
 
-function WorkGroup({ item, roots }: { item: Extract<Item, { kind: 'work' }>; roots: string[] }) {
+function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<Item, { kind: 'work' }>; roots: string[]; thoughtLive?: boolean }) {
   // Open while the turn runs so progress is visible. Stopped turns stay open:
   // their interrupted thoughts are the user's history, not a completed work summary.
   const [open, setOpen] = useState(item.stopped || (!item.done && !item.deferred));
@@ -1417,12 +1437,16 @@ function WorkGroup({ item, roots }: { item: Extract<Item, { kind: 'work' }>; roo
   const local = useMemo(() => liveWorkFromEvents(item), [item]);
   const loaded = useMemo(() => resource.value ? buildTimeline(hydrateWork(resource.value.events, item.liveEvents ?? [], resource.value.version)).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work') : undefined, [resource.value, item.liveEvents]);
   const count = item.count ?? item.steps.length;
-  const sections = workSections(loaded?.entries ?? local?.entries ?? item.entries);
+  const entries = loaded ? mergeWorkEntries(loaded.entries, item.entries) : (local?.entries ?? item.entries);
+  const sections = workSections(entries);
+  const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
+  const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
   return (
     <div className="row work">
       <button className="work-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
         <WorkLabel item={item} />
         {count > 0 && <span className="muted">· {t('view.steps', count)}</span>}
+        {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
         <IconChevron size={14} open={open} />
       </button>
       {open && (
@@ -1437,8 +1461,8 @@ function WorkGroup({ item, roots }: { item: Extract<Item, { kind: 'work' }>; roo
                 <span>{compactionLabel(section)}</span>
               </div>
             ) : (
-              // Only the stretch at the end of a running turn is still going on.
-              <StepRun key={section.key} run={section} live={!item.done && i === sections.length - 1} roots={roots} fold={!item.stopped} openThoughts={!!item.stopped} />
+              // Only the trailing thought stretch (with no answer emitted after it yet) is live; any still-running tool stays visible across sections.
+              <StepRun key={section.key} run={section} live={thoughtLive && i === sections.length - 1} running={running} roots={roots} fold={!item.stopped} openThoughts={!!item.stopped} />
             ),
           )}
           {!running && <ResourceMore resource={resource} />}
@@ -1452,7 +1476,7 @@ function WorkGroup({ item, roots }: { item: Extract<Item, { kind: 'work' }>; roo
 const WorkNote = memo(function WorkNote({ text }: { text: string }) {
   return (
     <div className="work-note markdown">
-      <Markdown remarkPlugins={MARKDOWN_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+      <Markdown remarkPlugins={MARKDOWN_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
         {text}
       </Markdown>
     </div>
@@ -1532,12 +1556,12 @@ const RUN_FOLD_MIN = 2;
  * the calls themselves. In a run that is still going on, what is in flight stays on screen as
  * itself; only what is over is folded.
  */
-function StepRun({ run, live, roots, fold, openThoughts = false }: { run: Extract<WorkSection, { kind: 'run' }>; live: boolean; roots: string[]; fold: boolean; openThoughts?: boolean }) {
+function StepRun({ run, live, running = live, roots, fold, openThoughts = false }: { run: Extract<WorkSection, { kind: 'run' }>; live: boolean; running?: boolean; roots: string[]; fold: boolean; openThoughts?: boolean }) {
   const [open, setOpen] = useState(false);
   const last = run.entries.length - 1;
   const inFlight = (i: number) => {
     const entry = run.entries[i];
-    return live && (entry.kind === 'step' ? stepActive(entry.step) : i === last);
+    return entry.kind === 'step' ? running && stepActive(entry.step) : live && i === last;
   };
   const row = (i: number) => {
     const entry = run.entries[i];

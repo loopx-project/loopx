@@ -126,6 +126,10 @@ and unchanged head, and refresh the review packet (Drafts are excluded from the
 review queue). A reviewer must obey the packet's action authority and may not
 mark another author's Draft ready without authorization. Keep exact-head review,
 required validation, first-screen evidence and merge authorization separate.
+Agents/subagents must not wait on or poll remote CI during development, review or
+readiness when local gates pass (`wait_for_ci=false`); see
+[local-first CI](docs/development/testing-and-quality.md#local-first-premerge-gate-vs-asynchronous-ci--本地优先门禁与异步-ci)
+and [two-tier CI](docs/development/ci-impact-selection.md).
 
 ### DCO Sign-Off
 
@@ -177,13 +181,13 @@ permissions/authority, persisted state/receipts, quota/scheduler/todo rules, and
 CLI/API contracts) require explicit maintainer merge authorization. Propose and
 review the exact head, pass required validation, and run merge-readiness
 (`uv run --extra test loopx pr-review --check-merge-readiness NUMBER@HEAD_OID`,
-plus `--goal-id GOAL` for Goal-managed work) for that unchanged head. A
-`ready=true` result permits the normal path. Explicit maintainer authorization
-may use admin bypass to override a `ready=false` readiness or GitHub policy
-hold, but never missing exact-head review, required validation, unresolved
-findings or threads, a changed head, an unmergeable conflict, or absent merge
-authority. Small diffs, green CI or published reviews do not grant merge
-authority; without authorization, leave the merge to the maintainer.
+plus `--goal-id GOAL` for Goal-managed work) for that unchanged head.
+Normal merge requires `ready=true` and `admin_bypass_required=false`.
+With explicit maintainer authorization, admin bypass may override a
+`ready=false` readiness or GitHub policy hold, but never missing exact-head
+review, required validation, unresolved findings or threads, a changed head,
+an unmergeable conflict, or absent merge authority. Without authorization, defer to the maintainer regardless of diff size,
+CI, or published reviews.
 
 For author-owned PRs, GitHub blocks formal self-approval: publish a `COMMENTED`
 review on the exact head carrying the approval conclusion and an English verdict.

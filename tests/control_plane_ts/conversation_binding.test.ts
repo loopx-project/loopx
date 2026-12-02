@@ -623,6 +623,26 @@ test("an anchored pre-execution Argon quota failure resumes only through fresh o
     assert.notEqual(planBoundConversationRequest({...packet,
       context_recovery: {...packet.context_recovery, ...change}}).recovery_eligible, true);
   }
+  const prep = {version: 22, failed_turn_id: "first", preparation_attempt: 1,
+    client_turn_id: `external-${ref}-recovery-22-preparation-1`, preparation_observation: {
+      kind: "core_runtime_preparation_failure", session_id: "original", turn_id: "first",
+      events: [{event_id: "queued", kind: "turn.queued", delivery_mode: "session_queue"},
+        {event_id: "failed", kind: "turn.failed", error_code: "resume_failed"}]}};
+  const primary = {...allocation, configured_endpoint: "codex", allocation_reason: "flexible_primary_available"};
+  const credits = {...packet.context_recovery, failed_turn: {...failed, client_turn_id: prep.client_turn_id},
+    native_observation: {...proof, model_id: undefined, quota_scope: "account_credits"},
+    executor_configuration: {...configuration, executor_endpoint: "codex"},
+    metadata_capacity: {...capacity, alternate_executor: {allocation: primary, observed_at: at}}};
+  const retry = (change = {}, source = {}) => planBoundConversationRequest({...packet,
+    request: {...packet.request, context_recovery: prep, ...source}, context_recovery: {...credits, ...change}});
+  assert.equal(retry().client_turn_id, `external-${ref}-recovery-22-quota-2`);
+  assert.equal(retry().quota_executor, "codex");
+  for (const changed of [{native_observation: proof}, {stop_observed: true}, {later_source_input_present: true},
+    {native_observation: {...credits.native_observation, only_original_user_item: false}},
+    {metadata_capacity: {...capacity, remaining_fraction: 1, alternate_executor: null}}]) {
+    assert.notEqual(retry(changed).recovery_eligible, true);
+  }
+  assert.notEqual(retry({}, {context_recovery_history: [prep]}).recovery_eligible, true);
   const reserved = {...packet.request, context_recovery: {version: 22, failed_turn_id: "failed",
     quota_attempt: 1, client_turn_id: plan.client_turn_id}};
   const admitted = {session_id: "original", turn_id: "continued", client_turn_id: plan.client_turn_id, message, origin: "lark"};
@@ -2203,6 +2223,7 @@ test("antigravity steward pre-dispatch active-cascade resume_failed after manage
       {event_id: "1", kind: "turn.queued", delivery_mode: "session_queue"},
       {event_id: "2", kind: "agent.phase", phase: "manager_context"},
       {event_id: "3", kind: "manager.context", schema_version: "manager_turn_context_v1"},
+      {event_id: "3b", kind: "agent.phase", phase: "native_conversation_active"},
       {event_id: "4", kind: "turn.failed", error_code: failed.error_code, message: activeError},
     ]};
   const packet = {
@@ -2232,5 +2253,8 @@ test("antigravity steward pre-dispatch active-cascade resume_failed after manage
   }
   assert.equal(planBoundConversationRequest({...packet,
     context_recovery: {...packet.context_recovery,
-      preparation_observation: {...proof, events: [proof.events[0], proof.events[1], proof.events[3]]}}}).recovery_candidate, false);
+      preparation_observation: {...proof, events: [proof.events[0], proof.events[1], proof.events[4]]}}}).recovery_candidate, false);
+  assert.equal(planBoundConversationRequest({...packet,
+    context_recovery: {...packet.context_recovery,
+      preparation_observation: {...proof, events: [proof.events[0], proof.events[1], proof.events[2], proof.events[4]]}}}).recovery_candidate, true);
 });

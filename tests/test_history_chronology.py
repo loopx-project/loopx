@@ -30,6 +30,15 @@ def _write_history_fixture(
     return registry_path, runtime_root
 
 
+def _collect_goal_history(registry_path, runtime_root, *, goal_id, limit):
+    return collect_history(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        limit=limit,
+    )
+
+
 def test_collect_history_orders_goal_runs_by_utc_instant(tmp_path: Path) -> None:
     registry_path, runtime_root = _write_history_fixture(
         tmp_path,
@@ -51,12 +60,7 @@ def test_collect_history_orders_goal_runs_by_utc_instant(tmp_path: Path) -> None
         },
     )
 
-    history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-        limit=10,
-    )
+    history = _collect_goal_history(registry_path, runtime_root, goal_id="goal-a", limit=10)
 
     goal = history["goals"][0]
     assert [run["classification"] for run in goal["latest_runs"]] == [
@@ -89,12 +93,7 @@ def test_collect_history_orders_runs_across_goals_by_utc_instant(
         },
     )
 
-    history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=None,
-        limit=1,
-    )
+    history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=1)
 
     assert [run["classification"] for run in history["runs"]] == ["utc-later"]
 
@@ -123,12 +122,7 @@ def test_collect_history_does_not_resort_unbounded_global_history(
         return chronology_key(value)
 
     monkeypatch.setattr(history_module, "_chronology_key", count_chronology)
-    history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=None,
-        limit=1,
-    )
+    history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=1)
 
     assert history["run_count"] == 100
     assert len(history["runs"]) == 1
@@ -189,12 +183,7 @@ def test_collect_history_filters_stopped_goals_before_reading_run_indexes(
     assert loaded_indexes == ["goal-active"]
 
     loaded_indexes.clear()
-    full_history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=None,
-        limit=10,
-    )
+    full_history = _collect_goal_history(registry_path, runtime_root, goal_id=None, limit=10)
     assert {goal["id"] for goal in full_history["goals"]} == {
         "goal-active",
         "goal-legacy-runtime",
@@ -234,12 +223,7 @@ def test_collect_history_keeps_invalid_legacy_timestamps_below_valid_runs(
         },
     )
 
-    history = collect_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-        limit=10,
-    )
+    history = _collect_goal_history(registry_path, runtime_root, goal_id="goal-a", limit=10)
 
     classifications = [
         run["classification"] for run in history["goals"][0]["latest_runs"]

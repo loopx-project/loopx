@@ -279,7 +279,7 @@ def apply_context_handoff(
     if scope["kind"] == "unavailable":
         raise ValueError("context handoff requires a scoped conversation")
     from ..capabilities.manager_context.execution import handoff_response
-    from ..chat_manager_context import manager_authorization_scope_is_current
+    from .manager_context import manager_authorization_scope_is_current
 
     expected_scope_id = context.get("authorization_scope_id")
     if scope["kind"] == "external_audience" and expected_scope_id is None:
@@ -318,7 +318,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
 
     session_id = session["session_id"]
     runtime_root = getattr(controller, "coordination_runtime_root", controller.store.root.parent)
-    from ..chat_manager_context import collect_manager_turn_context
+    from .manager_context import collect_manager_turn_context
     observation_only = getattr(adapter, "observation_only", False) is True
     turn = controller.store.load_turn(session_id, turn_id) or {}
     interactive_reader = isinstance(adapter, CodexAppServerAdapter) and not observation_only
@@ -347,7 +347,11 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
     )
     if scope.get("bound_steward") is True and isinstance(context.get("bound_steward"), dict):
         from ..capabilities.native_chat.external_conversations import ChatExternalConversations
+        from ..capabilities.native_chat.steward_managed_mode import bound_steward_managed_monitors
         context["bound_steward"]["executions"] = ChatExternalConversations(controller).commission_evidence(session)
+        managed_steward = bound_steward_managed_monitors(controller, session)
+        if managed_steward is not None:
+            context["bound_steward"]["managed_steward"] = managed_steward
         if not observation_only:
             from ..capabilities.steward_memory.runtime import recall_steward_memory_for_turn
             recalled_memory = recall_steward_memory_for_turn(runtime_root=runtime_root, session=session, scope=scope, turn=turn, message=str(turn.get("message") or ""))
@@ -429,7 +433,7 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
     )
     if isinstance(adapter, CodexAppServerAdapter) or antigravity_report:
         from ..capabilities.manager_context.inspection import ManagerInspection, manager_index
-        from ..chat_manager_context import manager_authorization_scope_is_current
+        from .manager_context import manager_authorization_scope_is_current
         expected_scope_id = context.get("authorization_scope_id")
         def scope_valid() -> bool:
             if scope["kind"] == "owner_portfolio":

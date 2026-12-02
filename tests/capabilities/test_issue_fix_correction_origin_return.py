@@ -12,7 +12,8 @@ from test_issue_fix_maintainer_correction_admission import (
     Harness, GOAL_ID, AGENT_ID, PR_URL, ROOT, _event, _metadata, _correction_v1,
 )
 from loopx.domain_packs.issue_fix import default_issue_fix_domain_state_ledger_path
-from loopx.control_plane.collaboration.inbox import acknowledge
+from loopx.control_plane.collaboration.inbox import _read, acknowledge, result_paths
+from scripts.convert_peer_mailbox import convert
 from loopx.control_plane.collaboration.peers import request as peer_request
 from loopx.control_plane.collaboration.request_control_source import execute_request_control
 from loopx.capabilities.issue_fix.correction_settlement import _settle_maintainer_correction_entries
@@ -81,7 +82,14 @@ class OriginHarness(Harness):
         return result
 
     def replies(self):
-        return list((self.runtime / ".local/manager-context/replies" / self.request_id).glob("conclusion*.json"))
+        return result_paths(self.runtime / ".local/manager-context/replies" / self.request_id)
+
+    def use_file_snapshot(self):
+        # These fault injections specifically exercise legacy file corruption.
+        owner = self.runtime / ".local/manager-context"
+        snapshot = owner.with_name("cold-snapshot")
+        owner.rename(snapshot)
+        convert(snapshot, owner, "file")
 
 
 BoundHarness.run = OriginHarness.run
@@ -118,7 +126,7 @@ def test_return_head_prefix_collision(h):
     returns = h.entries()[0]["returns"]
     assert len(h.replies()) == len(returns) == 3
     assert len({r["update_id"] for r in returns}) == 3
-    replies = [json.loads(path.read_text()) for path in h.replies()]
+    replies = [_read(path) for path in h.replies()]
     assert len({r.get("update_id") for r in replies}) == 3
 
 
@@ -220,7 +228,7 @@ def test_return_once_per_head(h):
     assert packet["return_delivery"][0]["status"] == "queued"
     assert str(h.origin_registry) not in json.dumps(packet)
     assert str(h.runtime) not in json.dumps(packet)
-    reply = json.loads(h.replies()[0].read_text())
+    reply = _read(h.replies()[0])
     assert PR_URL in reply["text"] and "bbbbbbbbbbbb" in reply["text"]
     assert str(h.origin_registry) not in reply["text"]
     assert str(h.runtime) not in reply["text"]
@@ -266,6 +274,7 @@ def test_two_entry_crash_recovery(legacy):
 def test_unreadable_request_fails_closed(h, damage):
     event = _event("308")
     h.run_json(metadata=observation([event]), correction=None, origin=h.request_id)
+    h.use_file_snapshot()
     path = next((h.runtime / ".local/manager-context/entries").glob(f"*/{h.request_id}.json"))
     if damage == "delete":
         path.unlink()
@@ -346,6 +355,7 @@ def test_invalid_origin_write_nothing(h, invalid):
     ("recipient", "origin_request_unsupported_target"),
 ])
 def test_invalid_request_entry_writes_nothing(h, damage, error):
+    h.use_file_snapshot()
     path = next((h.runtime / ".local/manager-context/entries").glob(f"*/{h.request_id}.json"))
     if damage == "duplicate":
         duplicate = path.parent.parent / "duplicate" / path.name
@@ -390,7 +400,7 @@ def test_return_ledger_failure_replays_the_immutable_publication(h, monkeypatch,
             settle(h, packet)
     assert len(h.replies()) == len(prior_replies) + 1
     published_path, = set(h.replies()) - prior_replies
-    published_reply = json.loads(published_path.read_text())
+    published_reply = _read(published_path)
     pending = h.entries()[0]
     assert pending.get("returns", []) == prior_returns
     publication = pending["pending_return"]
@@ -411,7 +421,7 @@ def test_return_ledger_failure_replays_the_immutable_publication(h, monkeypatch,
     else:
         retry_observation["headRefOid"] = "c" * 40
     h.run_json(metadata=retry_observation, correction=None)
-    assert json.loads(published_path.read_text()) == published_reply
+    assert _read(published_path) == published_reply
     assert published_reply["text"] == publication["text"]
     settled = h.entries()[0]
     assert settled["pending_return"] is None
@@ -429,3 +439,35 @@ def test_return_ledger_failure_replays_the_immutable_publication(h, monkeypatch,
         # Advance the head without also reactivating a completed checks monitor.
         h.run_json(metadata={**retry_observation, "headRefOid": "c" * 40}, correction=None)
         assert len(h.replies()) == len(h.entries()[0]["returns"]) == 2
+
+
+def test_temporary_unreadable_origin_request_preserves_saved_return_delivery(h):
+    event = _event("314")
+    h.run_json(metadata=observation([event]), correction=_correction_v1(event), origin=h.request_id)
+    h.mark_done(h.entries()[0]["todo_id"])
+    first = h.run_json(metadata=observation([event], "b" * 40), correction=None)
+    assert len(h.replies()) == len(h.entries()[0]["returns"]) == 1
+    assert first["return_delivery"] == [
+        {
+            "operation_id": h.entries()[0]["operation_id"],
+            "update_id": h.entries()[0]["returns"][0]["update_id"],
+            "status": "queued",
+        }
+    ]
+    saved_returns = list(h.entries()[0]["returns"])
+
+    h.use_file_snapshot()
+    req_path = next((h.runtime / ".local/manager-context/entries").glob(f"*/{h.request_id}.json"))
+    req_bytes = req_path.read_bytes()
+    req_path.unlink()
+
+    replayed = h.run_json(metadata=observation([event], "c" * 40), correction=None)
+    assert len(h.replies()) == 1
+    assert h.entries()[0]["returns"] == saved_returns
+    assert replayed["return_delivery"] == first["return_delivery"]
+
+    req_path.write_bytes(req_bytes)
+    restored = h.run_json(metadata=observation([event], "c" * 40), correction=None)
+    assert len(h.replies()) == len(h.entries()[0]["returns"]) == 2
+    assert [r["head_sha"] for r in h.entries()[0]["returns"]] == ["b" * 40, "c" * 40]
+    assert [r["status"] for r in restored["return_delivery"]] == ["queued", "queued"]

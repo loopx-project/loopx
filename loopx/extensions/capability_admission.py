@@ -13,7 +13,7 @@ from ..history import load_registry
 from ..registry import find_registry_goal
 from .manifest import EXTERNAL_CAPABILITY_PROFILE_SCHEMA_VERSION
 from .runtime import (
-    execute_extension_runtime_binding,
+    _execute_extension_runtime_binding,
     extension_catalog_entries,
     resolve_extension_runtime_binding,
 )
@@ -125,7 +125,7 @@ def resolve_external_capability_binding(
             f"multiple enabled, doctor-ready external providers expose "
             f"`{capability_id}`: {providers}"
         )
-    extension_id, capability, profile = matches[0]
+    extension_id, matched_capability, profile = matches[0]
     operation_profile = _operation_from_profile(profile, operation)
     permission = _token(
         operation_profile.get("required_permission"),
@@ -143,7 +143,7 @@ def resolve_external_capability_binding(
         "capability_id": capability_id,
         "operation": deepcopy(operation_profile),
         "integration_profile_digest": _token(
-            capability.get("integration_profile_digest"),
+            matched_capability.get("integration_profile_digest"),
             "external capability integration_profile_digest",
         ),
     }
@@ -661,7 +661,7 @@ def invoke_external_capability(
     }
     if not execute:
         return receipt
-    provider_result = execute_extension_runtime_binding(
+    provider_result = _execute_extension_runtime_binding(
         binding,
         request=request,
         environment=environment,

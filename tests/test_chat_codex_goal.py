@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat_agent import CodexChatAgentError, CodexChatAgentSession
-from loopx.chat_codex_goal import (
+from loopx.chat.codex_goal import (
     CodexGoalDriver,
     parse_native_goal_command,
     validate_goal_chat,
@@ -300,6 +300,14 @@ def test_stop_during_event_wait_does_not_deliver_late_turn_or_resume_context(
     assert not host.closed
 
 
+def _create_native_goal_session(store, host):
+    return store.create_session(
+        goal_id="fixture", agent_id="codex", adapter_kind="codex_app_server",
+        upstream_thread_id=host.session.thread_id, upstream_mode="chat_native_goal",
+        channel_id="goal.fixture",
+    )
+
+
 def test_cold_recovery_rejects_ack_without_pause_effect(tmp_path, monkeypatch):
     host = Host(tmp_path, monkeypatch, goal=native_goal("active"))
     request = host.request
@@ -312,11 +320,7 @@ def test_cold_recovery_rejects_ack_without_pause_effect(tmp_path, monkeypatch):
     monkeypatch.setattr(host.session, "_request", ack_only)
     store = ChatSessionStore(tmp_path / "runtime")
     controller = ChatRuntimeController(store=store, codex_bin="codex")
-    session = store.create_session(
-        goal_id="fixture", agent_id="codex", adapter_kind="codex_app_server",
-        upstream_thread_id=host.session.thread_id, upstream_mode="chat_native_goal",
-        channel_id="goal.fixture",
-    )
+    session = _create_native_goal_session(store, host)
     monkeypatch.setattr(controller, "_start_adapter", lambda **kw: CodexAppServerAdapter(host.session))
     with pytest.raises(CodexChatAgentError, match="could not be restored"):
         controller.resume_session(session_id=session["session_id"], work_dir=tmp_path, objective="Research")
@@ -421,14 +425,7 @@ def test_runtime_records_owner_resume_only_after_native_resume_activation(
     controller = ChatRuntimeController(
         store=store, registry_path=registry_path, codex_bin="codex"
     )
-    session = store.create_session(
-        goal_id="fixture",
-        agent_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id=host.session.thread_id,
-        upstream_mode="chat_native_goal",
-        channel_id="goal.fixture",
-    )
+    session = _create_native_goal_session(store, host)
     sid = session["session_id"]
     controller.adapters[sid] = CodexAppServerAdapter(
         host.session, goal_driver=host.driver
@@ -481,14 +478,7 @@ def test_runtime_delegation_wake_does_not_advance_owner_resume(
     controller = ChatRuntimeController(
         store=store, registry_path=registry_path, codex_bin="codex"
     )
-    session = store.create_session(
-        goal_id="fixture",
-        agent_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id=host.session.thread_id,
-        upstream_mode="chat_native_goal",
-        channel_id="goal.fixture",
-    )
+    session = _create_native_goal_session(store, host)
     sid = session["session_id"]
     original_load_turn = store.load_turn
 
@@ -548,14 +538,7 @@ def test_runtime_goal_resume_preserves_owner_stopped_state(
     controller = ChatRuntimeController(
         store=store, registry_path=registry_path, codex_bin="codex"
     )
-    session = store.create_session(
-        goal_id="fixture",
-        agent_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id=host.session.thread_id,
-        upstream_mode="chat_native_goal",
-        channel_id="goal.fixture",
-    )
+    session = _create_native_goal_session(store, host)
     sid = session["session_id"]
     controller.adapters[sid] = CodexAppServerAdapter(
         host.session, goal_driver=host.driver
@@ -583,14 +566,7 @@ def test_recovery_pauses_exact_thread_without_forking_or_resetting_goal(
     host = Host(tmp_path, monkeypatch, goal=native_goal("active"))
     store = ChatSessionStore(tmp_path / "runtime")
     controller = ChatRuntimeController(store=store, codex_bin="codex")
-    session = store.create_session(
-        goal_id="fixture",
-        agent_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id=host.session.thread_id,
-        upstream_mode="chat_native_goal",
-        channel_id="goal.fixture",
-    )
+    session = _create_native_goal_session(store, host)
     starts = []
 
     def start(**kwargs):

@@ -6,15 +6,39 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 # New benchmark runs and the product both default to six settled work Turns.
 DEFAULT_REPLAN_AFTER_TURNS = 6
 LOOPX_BENCHMARK_CLAIM_TTL_ENV = "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS"
+LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV = "LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_JSON"
+LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV = "LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE"
+CONTEXT_STRATEGY_MODES = ("off", "auto")
 _MAX_CLAIM_TTL_SECONDS = 86400
+
+
+def normalize_semantic_unit_fold_json(value: str | None) -> str | None:
+    """Validate optional opt-in semantic-unit fold JSON object string."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("semantic_unit_fold_json must be a JSON object string")
+    text = value.strip()
+    if not text:
+        raise ValueError("semantic_unit_fold_json must be a JSON object string")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("semantic_unit_fold_json must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("semantic_unit_fold_json must be a JSON object")
+    if "enabled" in parsed and type(parsed["enabled"]) is not bool:
+        raise ValueError("semantic_unit_fold_json 'enabled' must be a boolean")
+    return text
 
 
 def normalize_claim_ttl_seconds(value: int | None) -> int | None:
@@ -42,6 +66,98 @@ MODES = ("plain", "native-goal", "heartbeat", "turn", "loopx-goal")
 CONTEXTS = ("fresh", "resume")
 TASK_ENTRIES = ("seeded-todo", "loopx-planned")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+OFFICIAL_STOP_HOOK_MODES = ("simple", "todo_checklist")
+
+
+def _finite_nonneg(value: Any) -> float | None:
+    if (
+        isinstance(value, (int, float))
+        and type(value) is not bool
+        and math.isfinite(value)
+        and value >= 0.0
+    ):
+        return float(value)
+    return None
+
+
+def summarize_control_telemetry(
+    *,
+    hook_prepare_seconds: float,
+    control_overhead_seconds: float,
+    work_wall_seconds: float,
+) -> dict[str, float]:
+    """Summarize monotonic hook, control-plane overhead, and work timings."""
+    hook_s = max(0.0, float(hook_prepare_seconds))
+    work_s = max(0.0, float(work_wall_seconds))
+    control_s = max(hook_s, float(control_overhead_seconds))
+    total_s = control_s + work_s
+    tax_ratio = (control_s / total_s) if total_s > 0.0 else 0.0
+    return {
+        "hook_prepare_seconds": round(hook_s, 6),
+        "control_overhead_seconds": round(control_s, 6),
+        "work_wall_seconds": round(work_s, 6),
+        "control_tax_ratio": round(tax_ratio, 6),
+    }
+
+
+def aggregate_control_telemetry(
+    records: Iterable[Mapping[str, Any]],
+    *,
+    extra_control_seconds: float = 0.0,
+    missing_receipts: int = 0,
+) -> dict[str, float | bool | str | None]:
+    """Aggregate worker telemetry; preserve unknown work/ratio when timing coverage is incomplete."""
+    record_list = list(records)
+    missing_count = (
+        missing_receipts
+        if isinstance(missing_receipts, int)
+        and not isinstance(missing_receipts, bool)
+        and missing_receipts > 0
+        else 0
+    )
+    extra_s = _finite_nonneg(extra_control_seconds) or 0.0
+    hook_s = 0.0
+    control_s = extra_s
+    work_s = 0.0
+    for record in record_list:
+        hook_val = _finite_nonneg(record.get("hook_prepare_seconds"))
+        control_val = _finite_nonneg(record.get("control_overhead_seconds"))
+        work_val = _finite_nonneg(record.get("work_wall_seconds"))
+        if hook_val is not None:
+            hook_s += hook_val
+        if control_val is not None:
+            control_s += control_val
+        if work_val is not None:
+            work_s += work_val
+    all_wakes_timed = bool(record_list) and missing_count == 0 and all(
+        _finite_nonneg(record.get("work_wall_seconds")) is not None
+        and _finite_nonneg(record.get("control_overhead_seconds")) is not None
+        for record in record_list
+    )
+    if not all_wakes_timed:
+        normalized_control = max(hook_s, control_s)
+        return {
+            "hook_prepare_seconds": round(hook_s, 6),
+            "control_overhead_seconds": round(normalized_control, 6),
+            "work_wall_seconds": None,
+            "control_tax_ratio": None,
+            "control_telemetry_verified": False,
+            "control_telemetry_status": (
+                "missing_receipt"
+                if (not record_list or missing_count > 0)
+                else "untimed_receipt"
+            ),
+        }
+    summary = summarize_control_telemetry(
+        hook_prepare_seconds=hook_s,
+        control_overhead_seconds=control_s,
+        work_wall_seconds=work_s,
+    )
+    return {
+        **summary,
+        "control_telemetry_verified": True,
+        "control_telemetry_status": "verified",
+    }
 
 
 @dataclass(frozen=True)
@@ -57,8 +173,15 @@ class Execution:
     native_child_limit: int | None = None
     complete_turn: bool = False
     official_stop_hook: bool = False
+    official_stop_hook_mode: str | None = None
+    semantic_unit_fold_json: str | None = None
+    context_strategy_mode: str = "off"
 
     def __post_init__(self) -> None:
+        if type(self.context_strategy_mode) is not str or self.context_strategy_mode not in CONTEXT_STRATEGY_MODES:
+            raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")
+        if self.context_strategy_mode != "off" and self.mode != "turn":
+            raise ValueError("context_strategy_mode=auto requires mode=turn")
         if self.native_child_limit is not None and (
             type(self.native_child_limit) is not int or self.native_child_limit < 1
         ):
@@ -73,6 +196,18 @@ class Execution:
             raise ValueError("Historical turn_envelope and complete_turn treatments require the recorded product and runner revisions")
         if type(self.official_stop_hook) is not bool or (self.official_stop_hook and self.mode != "plain"):
             raise ValueError("official_stop_hook requires plain execution and a boolean opt-in")
+        if self.official_stop_hook_mode is not None:
+            if (
+                type(self.official_stop_hook_mode) is not str
+                or self.official_stop_hook_mode not in OFFICIAL_STOP_HOOK_MODES
+            ):
+                raise ValueError(
+                    f"official_stop_hook_mode supports only {OFFICIAL_STOP_HOOK_MODES}"
+                )
+            if not self.official_stop_hook or self.mode != "plain":
+                raise ValueError(
+                    "official_stop_hook_mode requires official_stop_hook=True and plain execution"
+                )
         if self.mode not in MODES or self.context not in CONTEXTS:
             raise ValueError("unsupported execution mode or iteration context")
         if self.task_entry is None:
@@ -98,12 +233,25 @@ class Execution:
             raise ValueError("mode=turn requires an independent validation_command")
         if self.mode != "turn" and self.validation_command:
             raise ValueError("validation_command is only used by mode=turn")
+        normalized_fold = normalize_semantic_unit_fold_json(self.semantic_unit_fold_json)
+        object.__setattr__(self, "semantic_unit_fold_json", normalized_fold)
+        if normalized_fold is not None and self.mode != "turn":
+            raise ValueError("semantic_unit_fold_json requires mode=turn")
 
     def validation_receipt(self) -> dict[str, str]:
         if self.mode != "turn":
             return {}
         encoded = json.dumps(self.validation_command, separators=(",", ":")).encode()
         return {"validation_argv_sha256": hashlib.sha256(encoded).hexdigest()}
+
+    def semantic_unit_fold_receipt(self) -> dict[str, str]:
+        if self.semantic_unit_fold_json is None:
+            return {}
+        return {
+            "semantic_unit_fold_sha256": hashlib.sha256(
+                self.semantic_unit_fold_json.encode("utf-8")
+            ).hexdigest(),
+        }
 
     @property
     def uses_loopx(self) -> bool:
@@ -350,9 +498,22 @@ def _prepend_existing_runtime_dirs(env: dict[str, str]) -> None:
 
 
 def process_environment(
-    home: Path, *, base: Mapping[str, str] | None = None
+    home: Path,
+    *,
+    base: Mapping[str, str] | None = None,
+    semantic_unit_fold_json: str | None = None,
+    context_strategy_mode: str | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     env["CODEX_HOME"] = str(home)
+    normalized_fold = normalize_semantic_unit_fold_json(semantic_unit_fold_json)
+    if normalized_fold is not None:
+        env[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV] = normalized_fold
+    else:
+        env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
+    if context_strategy_mode is not None:
+        if type(context_strategy_mode) is not str or context_strategy_mode not in CONTEXT_STRATEGY_MODES:
+            raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")
+        env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] = context_strategy_mode
     _prepend_existing_runtime_dirs(env)
     return env

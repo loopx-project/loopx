@@ -1,3 +1,5 @@
+import {withFileMutationLock} from "../effect_runtime_io.ts";
+import {isRegistryGoalActive} from "../scheduler/heartbeat_commit.ts";
 import {claimExecutionProof, maintainClaimExecution, type ClaimWorkspaceObserver} from "./claim_execution.ts";
 import {claimExecutionRecovery} from "./claim_execution_recovery.ts";
 import {canonicalTaskLease} from "./task_lease_state.ts";
@@ -348,16 +350,22 @@ export async function executeCoordinationTodoUpdate(
   // The provider CAS covers Todo/lease state. Registry configuration is a
   // separate source witness, not part of a distributed transaction.
   if (!await authoritySourcesCurrent()) return sourceChanged();
-  if (input.dry_run) return {schema_version: COORDINATION_TODO_UPDATE_RESULT_SCHEMA,
-    status: changed ? "planned" : "no_change", changed, todo_id: input.todo_id,
-    provider_revision: head.provider_revision, cursor: head.cursor, dry_run: true,
-    ...(prepared.monitorTransition ? {monitor_poll_transition: prepared.monitorTransition} : {}),
-    ...(completionValidationRevisionReceipt === null ? {} :
-      {completion_validation_revision: completionValidationRevisionReceipt}),
-    ...(cycle.transition === null ? {} : {monitor_lifecycle_transition: cycle.transition}),
-    ...deferredTransition,
-    ...workRequirementsTransition,
-    ...(blockedCycle?.transition == null ? {} : {blocked_lifecycle_transition: blockedCycle.transition})};
+  if (input.dry_run) {
+    if (input.active_goal_registry_path !== undefined &&
+        !(await isRegistryGoalActive(input.active_goal_registry_path, input.goal_id))) {
+      return rejection("goal_stopped", "Goal is stopped; cannot mutate Todo");
+    }
+    return {schema_version: COORDINATION_TODO_UPDATE_RESULT_SCHEMA,
+      status: changed ? "planned" : "no_change", changed, todo_id: input.todo_id,
+      provider_revision: head.provider_revision, cursor: head.cursor, dry_run: true,
+      ...(prepared.monitorTransition ? {monitor_poll_transition: prepared.monitorTransition} : {}),
+      ...(completionValidationRevisionReceipt === null ? {} :
+        {completion_validation_revision: completionValidationRevisionReceipt}),
+      ...(cycle.transition === null ? {} : {monitor_lifecycle_transition: cycle.transition}),
+      ...deferredTransition,
+      ...workRequirementsTransition,
+      ...(blockedCycle?.transition == null ? {} : {blocked_lifecycle_transition: blockedCycle.transition})};
+  }
   commit.receipts = [{schema_version: COORDINATION_TODO_UPDATE_RECEIPT_SCHEMA,
     operation_id: input.operation_id, goal_id: input.goal_id,
     todo_id: input.todo_id, request_sha256: requestSha, changed,
@@ -368,5 +376,15 @@ export async function executeCoordinationTodoUpdate(
     ...deferredTransition,
     ...workRequirementsTransition,
     ...(blockedCycle?.transition == null ? {} : {blocked_lifecycle_transition: blockedCycle.transition})}];
-  return receipt.commit(store, commit);
+  if (input.active_goal_registry_path === undefined) {
+    return receipt.commit(store, commit);
+  }
+  const activeGoalRegistryPath = input.active_goal_registry_path;
+  return await withFileMutationLock(activeGoalRegistryPath, async () => {
+    if (!await authoritySourcesCurrent()) return sourceChanged();
+    if (!(await isRegistryGoalActive(activeGoalRegistryPath, input.goal_id))) {
+      return rejection("goal_stopped", "Goal is stopped; cannot mutate Todo");
+    }
+    return await receipt.commit(store, commit);
+  });
 }

@@ -4,7 +4,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ...chat_store import CHAT_STORE_SCHEMA_VERSION
+from ...chat_store import CHAT_STORE_SCHEMA_VERSION, public_chat_turn
 from ...status_server import is_loopback_host
 from .queued_admission import unbound_input_source_denial
 
@@ -26,7 +26,8 @@ class ChatQueueRequestMixin:
                 if set(body) - {"agent_id", "operation_id", "todo_id"}:
                     raise ValueError("unsupported managed Turn arguments")
                 turn, created = service.submit(session_id, **body)
-                return self._send_json({"ok": True, "session_id": session_id, "turn": turn, "created": created}, status=202)
+                return self._send_json({"ok": True, "session_id": session_id,
+                    "turn": public_chat_turn(turn), "created": created}, status=202)
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             sources = query.get("calendar_task_sources", ["false"])
             if sources not in (["true"], ["false"]):
@@ -98,6 +99,8 @@ class ChatQueueRequestMixin:
             self._send_error("chat session was not found", status=404)
         except ValueError as exc:
             self._send_error(str(exc), status=400)
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except (OSError, RuntimeError):
             self._send_error("Queued messages are temporarily unavailable", status=503)
 

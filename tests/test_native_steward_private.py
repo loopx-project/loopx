@@ -14,7 +14,7 @@ import pytest
 from test_lark_private_conversations import connect
 from loopx.chat_action_store import ChatActionStore
 from loopx.chat_actions import ChatActionService, ProtectedActionGate
-from loopx.chat_manager_context import collect_manager_turn_context, manager_turn_context
+from loopx.chat.manager_context import collect_manager_turn_context, manager_turn_context
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
@@ -78,7 +78,7 @@ def finish(runtime, row):
 
 def _steward_inspection(steward):
     from loopx.capabilities.manager_context.inspection import ManagerInspection
-    from loopx.chat_manager_context import (
+    from loopx.chat.manager_context import (
         manager_authorization_scope_id_for_registry,
         manager_authorization_scope_is_current,
     )
@@ -273,7 +273,7 @@ def test_existing_scanner_automatically_continues_legacy_failure_and_returns_ori
     elif fault == "steered":
         store.append_event(row["session_id"], row["turn_id"], kind="turn.steered", payload={"client_ingress_id": "correction"})
     elif fault == "native-goal":
-        from loopx.chat_codex_goal import UPSTREAM_MODE
+        from loopx.chat.codex_goal import UPSTREAM_MODE
         store.update_session(row["session_id"], upstream_mode=UPSTREAM_MODE)
     elif fault == "current-context":
         store.update_session(row["session_id"], manager_context_version=MANAGER_CONTEXT_VERSION)

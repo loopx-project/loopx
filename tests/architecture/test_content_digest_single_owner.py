@@ -41,6 +41,12 @@ from typing import Any
 
 import pytest
 
+from tests.architecture._repo_ast_cache import (
+    iter_python_sources,
+    may_split_or_escape_literal,
+    read_text_cached,
+)
+
 from loopx.control_plane import content_digest
 from loopx.control_plane.content_digest import (
     BARE_SHA256_PATTERN,
@@ -183,6 +189,7 @@ CONSUMER_MODULES = (
     "loopx.chat.result_files_api",
     "loopx.chat.action_normalization",
     "loopx.capabilities.manager_context.chat_history",
+    "loopx.cli_commands.context_delivery_retention_scan",
     "loopx.cli_commands.quota_capture",
     "loopx.cli_commands.quota_context_reader",
     "loopx.cli_commands.update_artifact",
@@ -229,6 +236,7 @@ CONSUMER_MODULES = (
     "loopx.presentation.chat_bundle",
     "loopx.presentation.content_media_api",
     "loopx.presentation.static_site",
+    "loopx.self_update",
 )
 
 # A consumer that hands `re` a pattern this file cannot fold. Folding reads
@@ -784,38 +792,68 @@ def _analyse(source: str, name: str = "<module>") -> dict[str, Any]:
 
 _REPO_SCAN: list[dict[str, Any]] | None = None
 
+_CONTENT_DIGEST_IMPORT_RE = re.compile(
+    r"\b(?:from\s+[\w.]*content_digest\b|import\s+(?:[^\n]*|\([^)]*)\bcontent_digest\b)"
+)
+
+
+def _needs_digest_scan(source: str) -> bool:
+    if "content_digest" in source and _CONTENT_DIGEST_IMPORT_RE.search(source) is not None:
+        return True
+    if may_split_or_escape_literal(source, include_plus=True):
+        return True
+    if (
+        "{" in source
+        and "}" in source
+        and ("64}" in source or "{64" in source or '"6"' in source or "'6'" in source)
+        and ("a-f" in source or "0-9" in source or "f0" in source or "9a" in source)
+    ):
+        return True
+    return False
+
+
+def _dotted_module(path: Path) -> str:
+    return ".".join(path.with_suffix("").relative_to(PACKAGE_ROOT.parent).parts)
+
+
+def _scan_module(path: Path) -> dict[str, Any]:
+    source = read_text_cached(path)
+    if _needs_digest_scan(source):
+        entry = _analyse(source, str(path))
+    else:
+        entry = {
+            "statements": [],
+            "constructions": [],
+            "owner_imports": {},
+            "owner_text_reads": [],
+            "loaded": set(),
+        }
+    entry["path"] = path
+    entry["relative"] = f"loopx/{path.relative_to(PACKAGE_ROOT).as_posix()}"
+    entry["dotted"] = _dotted_module(path)
+    return entry
+
 
 def _repo_scan() -> list[dict[str, Any]]:
-    """One pass over every module under `loopx/`, shared by all four layers.
-
-    Cache the consumed read model once per session, not the temporary syntax trees,
-    scopes or raw source. Every layer still sees the same complete analysed snapshot.
-    """
+    """Read every module under `loopx/` once for repository-wide assertions."""
 
     global _REPO_SCAN
     if _REPO_SCAN is None:
-        entries: list[dict[str, Any]] = []
-        for path in sorted(
-            candidate
-            for candidate in PACKAGE_ROOT.rglob("*.py")
-            if "__pycache__" not in candidate.parts
-        ):
-            source = path.read_text(encoding="utf-8")
-            entry = _analyse(source, str(path))
-            entry["path"] = path
-            entry["relative"] = f"loopx/{path.relative_to(PACKAGE_ROOT).as_posix()}"
-            parts = list(path.relative_to(PACKAGE_ROOT.parent).parts)
-            parts[-1] = parts[-1][: -len(".py")]
-            entry["dotted"] = ".".join(parts)
-            entries.append(entry)
-        _REPO_SCAN = entries
+        _REPO_SCAN = [_scan_module(path) for path in iter_python_sources(PACKAGE_ROOT)]
     return _REPO_SCAN
 
 
 def _module_of(dotted: str) -> dict[str, Any]:
-    for entry in _repo_scan():
-        if entry["dotted"] == dotted:
-            return entry
+    # An isolated shard may only run an assertion about named modules. Use
+    # the same scan for those files without parsing the rest of the corpus.
+    if _REPO_SCAN is None:
+        for path in iter_python_sources(PACKAGE_ROOT):
+            if _dotted_module(path) == dotted:
+                return _scan_module(path)
+    else:
+        for entry in _REPO_SCAN:
+            if entry["dotted"] == dotted:
+                return entry
     raise AssertionError(f"{dotted} is no longer a module under loopx/")
 
 
@@ -876,11 +914,11 @@ def test_owner_module_defines_each_shape_exactly_once() -> None:
 def test_deferred_sites_are_still_the_ones_this_branch_recorded() -> None:
     for relative, reason in DEFERRED_WHOLE_VALUE_SITES.items():
         assert reason, relative
-        entry = next(
-            (item for item in _repo_scan() if item["relative"] == relative), None
+        path = PACKAGE_ROOT.parent / relative
+        assert path in iter_python_sources(PACKAGE_ROOT), (
+            f"{relative} moved or vanished; update the allowlist"
         )
-        assert entry is not None, f"{relative} moved or vanished; update the allowlist"
-        assert entry["statements"], f"{relative} no longer restates the shape"
+        assert _scan_module(path)["statements"], f"{relative} no longer restates the shape"
 
 
 # --- layer 1 self-check: the scan is judged by value, never by spelling -----------------
@@ -1795,3 +1833,17 @@ def test_benchmark_dynamic_regex_exemption_stays_in_the_marker_reader() -> None:
     assert len(unreadable) == 1, "the marker exception must not hide another matcher"
     assert marker_reader.lineno <= unreadable[0]["line"] <= marker_reader.end_lineno
     assert unreadable[0]["construction"] == "search", "not a whole-value reader"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'import re\nPAT = re.compile(r"^[0-9a-f]{6" r"4}$")\n',
+        'import re\nPAT = re.compile(\n    r"^[0-9a-f]{"\n    # wrapped across lines\n    r"64}$"\n)\n',
+        'import re\nPAT = re.compile(\n    r"^sha"\n    # wrapped comment\n    r"256:[0-9a-f]{64}$"\n)\n',
+    ],
+)
+def test_digest_prescreen_retains_implicit_split_literals(source: str) -> None:
+    assert _needs_digest_scan(source) is True
+    analysis = _analyse(source)
+    assert analysis["constructions"]

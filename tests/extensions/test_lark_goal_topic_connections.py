@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from loopx.chat_lark_api import LarkChatRequestMixin
+from loopx.chat.lark_api import LarkChatRequestMixin
 from loopx.control_plane.quota.goal_boundary import goal_boundary
 from loopx.extensions.lark.goal_channel_contracts import (
     GOAL_CHANNEL_BINDING_SCHEMA_VERSION,
@@ -832,25 +832,36 @@ def test_two_goals_share_one_connection_with_distinct_topics(tmp_path: Path) -> 
     assert "om_" not in json.dumps(rows)
 
 
-def test_listening_connection_without_received_events_is_not_reply_ready(
-    tmp_path: Path,
+def _connect_mentions_channel(tmp_path, target_path, binding_path, runner):
+    return _connect_registered_agent(
+        registry=_registry(tmp_path),
+        goal_id="goal-alpha",
+        target_path=target_path,
+        binding_path=binding_path,
+        app_ref="mew",
+        chat_id=CHAT_ID,
+        chat_name="Product group",
+        incoming_mode="mentions",
+        runner=runner,
+        cli_bin="fake-lark",
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_error"),
+    [
+        ("listening", "lark_event_delivery_unverified"),
+        ("starting", "lark_event_listener_starting"),
+    ],
+)
+def test_listener_without_verified_delivery_is_not_reply_ready(
+    tmp_path: Path, status: str, expected_error: str,
 ) -> None:
     state: dict[str, Any] = {}
     runner = _runner(state)
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    connected = _connect_mentions_channel(tmp_path, target_path, binding_path, runner)
     assert connected["ok"] is True
 
     rows = list_lark_connections(
@@ -861,7 +872,7 @@ def test_listening_connection_without_received_events_is_not_reply_ready(
         cli_bin="fake-lark",
         runtime_health={
             "mew": {
-                "status": "listening",
+                "status": status,
                 "error_code": None,
                 "event_count": 0,
                 "replied_count": 0,
@@ -870,50 +881,9 @@ def test_listening_connection_without_received_events_is_not_reply_ready(
         },
     )
 
-    assert rows[0]["listener_status"] == "listening"
+    assert rows[0]["listener_status"] == status
     assert rows[0]["reply_ready"] is False
-    assert rows[0]["health_error_code"] == "lark_event_delivery_unverified"
-
-
-def test_starting_listener_is_not_presented_as_reply_ready(tmp_path: Path) -> None:
-    state: dict[str, Any] = {}
-    runner = _runner(state)
-    target_path = tmp_path / "goal-channel-targets.json"
-    binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
-    assert connected["ok"] is True
-
-    rows = list_lark_connections(
-        registry=_registry(tmp_path),
-        target_path=target_path,
-        binding_paths={"goal-alpha": binding_path},
-        runner=runner,
-        cli_bin="fake-lark",
-        runtime_health={
-            "mew": {
-                "status": "starting",
-                "error_code": None,
-                "event_count": 0,
-                "replied_count": 0,
-                "last_event_status": None,
-            }
-        },
-    )
-
-    assert rows[0]["listener_status"] == "starting"
-    assert rows[0]["reply_ready"] is False
-    assert rows[0]["health_error_code"] == "lark_event_listener_starting"
+    assert rows[0]["health_error_code"] == expected_error
 
 
 def test_profile_alias_uses_the_same_app_listener_health(tmp_path: Path) -> None:
@@ -921,18 +891,7 @@ def test_profile_alias_uses_the_same_app_listener_health(tmp_path: Path) -> None
     runner = _runner(state)
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    connected = _connect_mentions_channel(tmp_path, target_path, binding_path, runner)
     assert connected["ok"] is True
     targets = json.loads(target_path.read_text(encoding="utf-8"))
     alias = json.loads(json.dumps(next(iter(targets["targets"].values()))))
@@ -1015,18 +974,7 @@ def test_connection_health_reports_received_event_processing_blocker(
     runner = _runner(state)
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    result = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    result = _connect_mentions_channel(tmp_path, target_path, binding_path, runner)
     assert result["ok"] is True
 
     rows = list_lark_connections(
@@ -1069,18 +1017,7 @@ def test_connection_health_reports_ambiguous_topic_context(tmp_path: Path) -> No
     runner = _runner(state)
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    result = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    result = _connect_mentions_channel(tmp_path, target_path, binding_path, runner)
     assert result["ok"] is True
 
     rows = list_lark_connections(
@@ -1104,11 +1041,8 @@ def test_connection_health_reports_ambiguous_topic_context(tmp_path: Path) -> No
     assert rows[0]["health_error_code"] == "topic_context_ambiguous"
 
 
-def test_connection_health_reports_safe_topic_route_mismatch(tmp_path: Path) -> None:
-    state: dict[str, Any] = {}
-    target_path = tmp_path / "goal-channel-targets.json"
-    binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
+def _connect_product_group(tmp_path, target_path, binding_path, state):
+    return _connect_registered_agent(
         registry=_registry(tmp_path),
         goal_id="goal-alpha",
         target_path=target_path,
@@ -1120,6 +1054,13 @@ def test_connection_health_reports_safe_topic_route_mismatch(tmp_path: Path) -> 
         runner=_runner(state),
         cli_bin="fake-lark",
     )
+
+
+def test_connection_health_reports_safe_topic_route_mismatch(tmp_path: Path) -> None:
+    state: dict[str, Any] = {}
+    target_path = tmp_path / "goal-channel-targets.json"
+    binding_path = tmp_path / "goal-channel.json"
+    connected = _connect_product_group(tmp_path, target_path, binding_path, state)
     assert connected["ok"] is True
 
     rows = list_lark_connections(
@@ -1149,18 +1090,7 @@ def test_connection_health_drops_unknown_route_reason(tmp_path: Path) -> None:
     state: dict[str, Any] = {}
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    connected = _connect_product_group(tmp_path, target_path, binding_path, state)
     assert connected["ok"] is True
 
     rows = list_lark_connections(
@@ -1184,6 +1114,21 @@ def test_connection_health_drops_unknown_route_reason(tmp_path: Path) -> None:
     assert rows[0]["last_event_reason"] is None
 
 
+def _connect_default_product_group(tmp_path, runner):
+    return _connect_registered_agent(
+        registry=_registry(tmp_path),
+        goal_id="goal-alpha",
+        target_path=tmp_path / "goal-channel-targets.json",
+        binding_path=tmp_path / "goal-channel.json",
+        app_ref="mew",
+        chat_id=CHAT_ID,
+        chat_name="Product group",
+        incoming_mode="mentions",
+        runner=runner,
+        cli_bin="fake-lark",
+    )
+
+
 def test_connect_uses_bot_chat_access_when_member_listing_is_unavailable(
     tmp_path: Path,
 ) -> None:
@@ -1200,18 +1145,7 @@ def test_connect_uses_bot_chat_access_when_member_listing_is_unavailable(
             }
         return base_runner(args, cwd, timeout)
 
-    result = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=tmp_path / "goal-channel-targets.json",
-        binding_path=tmp_path / "goal-channel.json",
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    result = _connect_default_product_group(tmp_path, runner)
 
     assert result["ok"] is True
     assert any("+chat-members-list" in call for call in state["calls"])
@@ -1241,18 +1175,7 @@ def test_existing_member_readback_failure_does_not_claim_external_write(
                 }
         return base_runner(args, cwd, timeout)
 
-    result = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=tmp_path / "goal-channel-targets.json",
-        binding_path=tmp_path / "goal-channel.json",
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    result = _connect_default_product_group(tmp_path, runner)
 
     assert result["ok"] is False
     assert result["blocker"] == "channel_membership_unverified"
@@ -1335,18 +1258,7 @@ def test_connect_stops_before_topic_write_when_bot_add_fails(tmp_path: Path) -> 
             return {"returncode": 1, "stdout": "", "stderr": "denied"}
         return base_runner(args, cwd, timeout)
 
-    result = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=tmp_path / "goal-channel-targets.json",
-        binding_path=tmp_path / "goal-channel.json",
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    result = _connect_default_product_group(tmp_path, runner)
 
     assert result["ok"] is False
     assert result["blocker"] == "provider_api_failed"
@@ -1391,49 +1303,41 @@ def test_existing_target_cli_bin_has_priority_for_connection(tmp_path: Path) -> 
     assert {call[0] for call in state["calls"]} == {"target-lark-cli"}
 
 
+def _unaddressed_result(*, reason):
+    return {
+        "matched": False,
+        "reason": reason,
+        "route": None,
+    }
+
+
+def _topic_message(*, chat_id, root_id, mentioned):
+    return {
+        "chat_id": chat_id,
+        "root_id": root_id,
+        "message_id": "om_incoming",
+        "mentioned": mentioned,
+    }
+
+
 def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> None:
     state: dict[str, Any] = {}
     runner = _runner(state)
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    _connect_mentions_channel(tmp_path, target_path, binding_path, runner)
 
     unmentioned_decision = decide_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
         binding_payloads={"goal-alpha": read_goal_channel_binding(binding_path)},
-        event={
-            "chat_id": CHAT_ID,
-            "root_id": "om_topic_alpha",
-            "message_id": "om_incoming",
-            "mentioned": False,
-        },
+        event=_topic_message(chat_id=CHAT_ID, root_id="om_topic_alpha", mentioned=False),
     )
-    assert unmentioned_decision == {
-        "matched": False,
-        "reason": "not_addressed",
-        "route": None,
-    }
+    assert unmentioned_decision == _unaddressed_result(reason="not_addressed")
 
     unmentioned = route_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
         binding_payloads={"goal-alpha": read_goal_channel_binding(binding_path)},
-        event={
-            "chat_id": CHAT_ID,
-            "root_id": "om_topic_alpha",
-            "message_id": "om_incoming",
-            "mentioned": False,
-        },
+        event=_topic_message(chat_id=CHAT_ID, root_id="om_topic_alpha", mentioned=False),
     )
     assert unmentioned is None
 
@@ -1454,11 +1358,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
             "content": "@LoopX Mew hello",
         },
     )
-    assert invalid == {
-        "matched": False,
-        "reason": "invalid_routing_state",
-        "route": None,
-    }
+    assert invalid == _unaddressed_result(reason="invalid_routing_state")
 
     # Legacy bindings without capture_scope still derive it from incoming_mode.
     all_binding = read_goal_channel_binding(binding_path)
@@ -1472,12 +1372,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
     unmentioned_all_mode = route_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
         binding_payloads={"goal-alpha": all_binding},
-        event={
-            "chat_id": CHAT_ID,
-            "root_id": "om_topic_alpha",
-            "message_id": "om_incoming",
-            "mentioned": False,
-        },
+        event=_topic_message(chat_id=CHAT_ID, root_id="om_topic_alpha", mentioned=False),
     )
     assert unmentioned_all_mode is not None
     assert unmentioned_all_mode["goal_id"] == "goal-alpha"
@@ -1508,11 +1403,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
             "mentions": [{"name": "Alice", "id": "ou_alice_999"}],
         },
     )
-    assert other_user_decision == {
-        "matched": False,
-        "reason": "not_addressed",
-        "route": None,
-    }
+    assert other_user_decision == _unaddressed_result(reason="not_addressed")
 
     all_mention_decision = decide_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
@@ -1525,11 +1416,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
             "mentions": [{"key": "@_all", "name": "所有人"}],
         },
     )
-    assert all_mention_decision == {
-        "matched": False,
-        "reason": "not_addressed",
-        "route": None,
-    }
+    assert all_mention_decision == _unaddressed_result(reason="not_addressed")
 
     unrelated_mentions_decision = decide_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
@@ -1542,11 +1429,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
             "mentions": [{"name": "Bob", "id": "ou_bob_888"}],
         },
     )
-    assert unrelated_mentions_decision == {
-        "matched": False,
-        "reason": "not_addressed",
-        "route": None,
-    }
+    assert unrelated_mentions_decision == _unaddressed_result(reason="not_addressed")
 
     route = route_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
@@ -1661,18 +1544,7 @@ def test_provider_bot_open_id_is_persisted_and_routes_tokenized_mentions(
 
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    connected = _connect_mentions_channel(tmp_path, target_path, binding_path, runner)
 
     assert connected["ok"] is True
     targets = read_goal_channel_targets(target_path)
@@ -1716,39 +1588,18 @@ def test_topic_route_decision_reports_safe_reason_codes(tmp_path: Path) -> None:
     state: dict[str, Any] = {}
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    _connect_product_group(tmp_path, target_path, binding_path, state)
     targets = read_goal_channel_targets(target_path)
     bindings = {"goal-alpha": read_goal_channel_binding(binding_path)}
 
     cases = [
         ({"chat_id": CHAT_ID}, "invalid_event"),
         (
-            {
-                "chat_id": "oc_other_fixture",
-                "root_id": "om_topic_alpha",
-                "message_id": "om_incoming",
-                "mentioned": True,
-            },
+            _topic_message(chat_id="oc_other_fixture", root_id="om_topic_alpha", mentioned=True),
             "chat_mismatch",
         ),
         (
-            {
-                "chat_id": CHAT_ID,
-                "root_id": "om_other_topic",
-                "message_id": "om_incoming",
-                "mentioned": True,
-            },
+            _topic_message(chat_id=CHAT_ID, root_id="om_other_topic", mentioned=True),
             "topic_mismatch",
         ),
         (
@@ -1877,11 +1728,7 @@ def test_configured_chat_all_fails_closed_when_multiple_goal_routes_match(
         },
     )
 
-    assert decision == {
-        "matched": False,
-        "reason": "route_ambiguous",
-        "route": None,
-    }
+    assert decision == _unaddressed_result(reason="route_ambiguous")
 
 
 def test_disconnect_removes_only_the_selected_goal_topic(tmp_path: Path) -> None:
@@ -2262,11 +2109,7 @@ def test_connection_readback_and_event_route_share_persisted_mode_rules(
     if expected is None:
         assert rows[0]["reply_ready"] is False
         assert rows[0]["health_error_code"] == "invalid_routing_state"
-        assert decision == {
-            "matched": False,
-            "reason": "invalid_routing_state",
-            "route": None,
-        }
+        assert decision == _unaddressed_result(reason="invalid_routing_state")
     else:
         assert rows[0]["reply_ready"] is True
         assert decision["matched"] is True
@@ -2276,6 +2119,21 @@ def test_connection_readback_and_event_route_share_persisted_mode_rules(
             assert rows[0][key] == value
             assert decision["route"][key] == value
     assert binding_path.read_bytes() == before
+
+
+def _connect_alpha_agent(registry, target_path, binding_path, state):
+    return _connect_registered_agent(
+        registry=registry,
+        goal_id="goal-alpha",
+        target_path=target_path,
+        binding_path=binding_path,
+        app_ref="mew",
+        chat_id=CHAT_ID,
+        chat_name="Product group",
+        agent_id="agent-alpha",
+        runner=_runner(state),
+        cli_bin="fake-lark",
+    )
 
 
 def test_reconnect_after_upgrade_reuses_legacy_topic_root_without_resend(
@@ -2291,18 +2149,7 @@ def test_reconnect_after_upgrade_reuses_legacy_topic_root_without_resend(
     state: dict[str, Any] = {
         "sent": {"om_legacy_root": "Old title\nGoal ID: goal-alpha"}
     }
-    result = _connect_registered_agent(
-        registry=registry,
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        agent_id="agent-alpha",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    result = _connect_alpha_agent(registry, target_path, binding_path, state)
     assert result["ok"] is True
     sends = [call for call in state["calls"] if "+messages-send" in call]
     assert sends == []
@@ -2332,18 +2179,7 @@ def test_reconnect_with_mismatched_target_ref_sends_new_topic(
         ),
     )
     state: dict[str, Any] = {}
-    result = _connect_registered_agent(
-        registry=registry,
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        agent_id="agent-alpha",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    result = _connect_alpha_agent(registry, target_path, binding_path, state)
     assert result["ok"] is True
     sends = [call for call in state["calls"] if "+messages-send" in call]
     assert len(sends) == 1
@@ -2489,18 +2325,7 @@ def test_reconnect_isolates_other_agent_target(tmp_path: Path) -> None:
         },
     )
     state: dict[str, Any] = {"sent": {"om_existing": "Old title\nGoal ID: goal-alpha"}}
-    result = _connect_registered_agent(
-        registry=registry,
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        agent_id="agent-alpha",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    result = _connect_alpha_agent(registry, target_path, binding_path, state)
     assert result["ok"] is True
     assert result["external_write_performed"] is False
     assert result["readback_verified"] is True
@@ -2812,6 +2637,14 @@ def test_manager_routes_structured_mentions_without_fabricating_a_topic(
     assert context_decision["route"]["capture_scope"] == "configured_chat_all"
 
 
+def _manager_mention(*, message_id):
+    return {
+        "chat_id": CHAT_ID,
+        "message_id": message_id,
+        "mentions": [{"id": APP_ID}],
+    }
+
+
 def test_manager_waits_for_actual_turn_in_its_own_audience_session(
     tmp_path: Path,
 ) -> None:
@@ -2822,11 +2655,7 @@ def test_manager_waits_for_actual_turn_in_its_own_audience_session(
     decision = decide_lark_topic_event(
         target_payload=read_goal_channel_targets(kwargs["target_path"]),
         binding_payloads={"goal-alpha": bindings},
-        event={
-            "chat_id": CHAT_ID,
-            "message_id": "om_manager_request",
-            "mentions": [{"id": APP_ID}],
-        },
+        event=_manager_mention(message_id="om_manager_request"),
     )
     route = {
         **decision["route"],
@@ -2909,11 +2738,7 @@ def test_ambiguous_manager_does_not_fan_out(tmp_path: Path) -> None:
         binding_payloads={
             "goal-alpha": read_goal_channel_binding(kwargs["binding_path"])
         },
-        event={
-            "chat_id": CHAT_ID,
-            "message_id": "om_request",
-            "mentions": [{"id": APP_ID}],
-        },
+        event=_manager_mention(message_id="om_request"),
     )
     assert decision == {"matched": False, "reason": "route_ambiguous", "route": None}
 
@@ -3059,11 +2884,7 @@ def test_manager_read_scope_follows_live_authorized_connection(tmp_path, mutatio
     decision = decide_lark_topic_event(
         target_payload=targets,
         binding_payloads={"goal-alpha": bindings},
-        event={
-            "chat_id": CHAT_ID,
-            "message_id": "om_scope_read",
-            "mentions": [{"id": APP_ID}],
-        },
+        event=_manager_mention(message_id="om_scope_read"),
     )
     route = decision["route"]
     session = {
@@ -3162,11 +2983,7 @@ def test_a_manager_connection_runs_on_the_executor_this_machine_selected(
         return decide_lark_topic_event(
             target_payload=read_goal_channel_targets(kwargs["target_path"]),
             binding_payloads={"goal-alpha": bindings},
-            event={
-                "chat_id": CHAT_ID,
-                "message_id": "om_manager_machine_endpoint",
-                "mentions": [{"id": APP_ID}],
-            },
+            event=_manager_mention(message_id="om_manager_machine_endpoint"),
             runtime_root=runtime_root,
         )["route"]
 
@@ -3240,11 +3057,7 @@ def test_an_authorized_manager_session_must_run_on_the_machine_executor(
     route = decide_lark_topic_event(
         target_payload=targets,
         binding_payloads={"goal-alpha": bindings},
-        event={
-            "chat_id": CHAT_ID,
-            "message_id": "om_manager_stale_session",
-            "mentions": [{"id": APP_ID}],
-        },
+        event=_manager_mention(message_id="om_manager_stale_session"),
         runtime_root=runtime_root,
     )["route"]
     snapshot = {"target_payload": targets, "binding_payloads": {"goal-alpha": bindings}}

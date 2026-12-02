@@ -15,6 +15,26 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_invalid_byoc_mode_blocks_execution_and_keeps_doctor_readable() -> None:
+    environment = {"LOOPX_BYOC_ZERO_EGRESS": "unrecognized", "LOOPX_USAGE_PING": "1"}
+    refused = run_cli_main("loopx.entrypoint", ["--format", "json", "version"], environment=environment)
+    assert refused.returncode == 2
+    assert "invalid_mode" in refused.stderr
+    assert not refused.stdout
+
+    diagnosis = run_cli_main("loopx.entrypoint", ["--format", "json", "doctor"], environment=environment)
+    assert diagnosis.returncode == 1, diagnosis.stderr
+    assert json.loads(diagnosis.stdout) == {
+        "ok": False,
+        "byoc_zero_egress": {"ready": False, "reason": "invalid_mode", "telemetry_suppressed": True},
+    }
+
+    ordinary = run_cli_main("loopx.entrypoint", ["--format", "json", "version"],
+                            environment={"LOOPX_BYOC_ZERO_EGRESS": "0", "LOOPX_USAGE_PING": "0"})
+    assert ordinary.returncode == 0, ordinary.stderr
+    assert json.loads(ordinary.stdout)["ok"] is True
+
+
 @pytest.mark.parametrize("preview", [False, True])
 def test_goal_start_does_not_load_unselected_issue_fix_execution(tmp_path, preview):
     arguments = ["start-goal", "--help"]
@@ -526,6 +546,7 @@ assert payload["groups"]
 		(["global-gates", "--help"], "loopx.cli_commands.summary_all_registration", "loopx.cli_commands.summary_all"),
 		(["global-todos", "--help"], "loopx.cli_commands.summary_all_registration", "loopx.cli_commands.summary_all"),
 		(["global-risks", "--help"], "loopx.cli_commands.summary_all_registration", "loopx.cli_commands.summary_all"),
+		(["global-lifecycle", "--help"], "loopx.cli_commands.summary_all_registration", "loopx.cli_commands.summary_all"),
 		(["turn", "--help"], "loopx.cli_commands.turn_registration", "loopx.cli_commands.turn"),
 		(["turn", "run-once", "--help"], "loopx.cli_commands.turn_registration", "loopx.cli_commands.turn"),
 		*[( [command, "--help"], "loopx.cli_commands.project_lifecycle", "loopx.cli_commands.project_lifecycle")
@@ -596,7 +617,7 @@ assert "loopx.todos" not in sys.modules
 assert "loopx.control_plane.todos.provider_update" not in sys.modules
 assert "loopx.control_plane.todos.provider_create" not in sys.modules
 assert "loopx.control_plane.turn_driver.executor" not in sys.modules
-assert "loopx.dsh_goal_mode.turn_host_adapter" not in sys.modules
+assert "loopx.hosts.dsh.turn_host_adapter" not in sys.modules
 assert "loopx.cli_commands.turn_managed_step" not in sys.modules
 assert "loopx.control_plane.quota.slot_accounting" not in sys.modules
 assert "loopx.control_plane.quota.void_commit" not in sys.modules
@@ -921,6 +942,18 @@ def test_quota_accounting_routes_skip_should_run_composition(tmp_path, monkeypat
 		assert payload.get("appended") is not True
 
 
+def test_selected_handler_renders_usage_without_full_fallback(tmp_path: Path) -> None:
+	row_path = tmp_path / "row.json"
+	row_path.write_text("[]", encoding="utf-8")
+	arguments = ["benchmark", "experiment-board-upsert", "--goal-id", "fixture",
+		"--project", str(tmp_path), "--row-json", str(row_path), "--format", "json"]
+	selected = run_cli_main("loopx.entrypoint", arguments, forbidden_modules=("loopx.cli",))
+	full = run_cli_main("loopx.cli", arguments)
+	assert selected.returncode == full.returncode == 2, selected.stderr
+	assert "invalid benchmark experiment board input" in full.stderr
+	assert (selected.stdout, selected.stderr) == (full.stdout, full.stderr)
+
+
 def test_selected_parser_matches_full_help_and_diagnostics() -> None:
 	argv_cases = [
 		*[[command, flag] for command in ("bootstrap", "connect", "configure-goal")
@@ -990,7 +1023,10 @@ def test_selected_parser_matches_full_help_and_diagnostics() -> None:
 		["quota", "unknown-command"],
 		["--format", "unknown", "status"],
 	]
-	for command in ("goal-portfolio", "global-summary", "global-gates", "global-todos", "global-risks"):
+	for command in (
+		"goal-portfolio", "global-summary", "global-gates", "global-todos",
+		"global-risks", "global-lifecycle",
+	):
 		argv_cases.extend([[command, "--help"], [command, "--unknown-option"], [command, "--limit", "invalid"]])
 	argv_cases.append(["goal-portfolio", "--manager-view", "unknown"])
 	for command in ("agent-context", "agent-directory", "agent-capabilities"):
@@ -2035,6 +2071,7 @@ def test_console_native_scheduler_followup_fails_closed_without_node(
 
 @pytest.mark.parametrize("command", [
 	"goal-portfolio", "global-summary", "global-gates", "global-todos", "global-risks",
+	"global-lifecycle",
 ])
 def test_global_read_preserves_empty_coverage_without_loading_full_cli(tmp_path, command):
 	registry, runtime = tmp_path / "registry.json", tmp_path / "runtime"
@@ -2286,3 +2323,282 @@ def test_guided_core_preview_matches_complete_owner_without_writes(tmp_path):
     assert packet['goal_text'] == 'Report "inventory" and 总计.'
     assert packet['guided_transaction']['writes_now'] is False
     assert not list(project.iterdir()) and not (tmp_path / 'runtime').exists()
+
+
+def test_cli_commands_package_loads_submodules_lazily():
+    script = """
+import sys
+import loopx.cli_commands as cmds
+
+assert len(cmds.__all__) == 98
+assert "handle_postgres_command" not in cmds.__all__
+assert "register_postgres_commands" not in cmds.__all__
+for mod in ("loopx.cli_commands.benchmark_dispatch", "loopx.cli_commands.quota", "loopx.cli_commands.explore"):
+    assert mod not in sys.modules, f"eager import leaked {mod}"
+
+handler = cmds.handle_version_command
+assert callable(handler)
+assert "loopx.cli_commands.benchmark_dispatch" not in sys.modules
+assert "loopx.cli_commands.quota" not in sys.modules
+
+try:
+    getattr(cmds, "nonexistent_command_handler")
+except AttributeError:
+    pass
+else:
+    raise AssertionError("expected AttributeError for unknown cli_commands export")
+"""
+    result = run_isolated_script(script)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("arguments", [
+    ["explore", "--help"],
+    ["explore", "turn-context", "--help"],
+    ["heartbeat-prequota", "--help"],
+])
+def test_selected_explore_and_heartbeat_prequota_help_match_without_full_cli(arguments):
+    selected = run_cli_main(
+        "loopx.entrypoint",
+        arguments,
+        forbidden_modules=(
+            "loopx.cli",
+            "loopx.chat",
+            "loopx.canary",
+            "loopx.history",
+            "loopx.capabilities.explore.worker_branch_plan",
+            "loopx.capabilities.explore.todo_branch_plan",
+            "loopx.extensions.lark.presentation.explore_results",
+            "loopx.extensions.lark.presentation.kanban",
+        ),
+    )
+    full = run_cli_main("loopx.cli", arguments)
+    assert (selected.returncode, selected.stdout, selected.stderr) == (full.returncode, full.stdout, full.stderr)
+    assert selected.returncode == 0
+
+
+def test_selected_explore_turn_context_and_heartbeat_prequota_match_full_cli_lazily(tmp_path):
+    registry, runtime = write_command_fixture(tmp_path)
+    explore_args = [
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "explore", "turn-context",
+        "--goal-id", "perf-goal", "--agent-id", "perf-agent",
+    ]
+    selected_explore = run_cli_main(
+        "loopx.entrypoint",
+        explore_args,
+        forbidden_modules=(
+            "loopx.cli",
+            "loopx.chat",
+            "loopx.canary",
+            "loopx.history",
+            "loopx.capabilities.explore.worker_branch_plan",
+            "loopx.capabilities.explore.todo_branch_plan",
+            "loopx.capabilities.explore.research_evidence",
+            "loopx.extensions.lark.presentation.explore_results",
+            "loopx.extensions.lark.presentation.kanban",
+        ),
+    )
+    full_explore = run_cli_main("loopx.cli", explore_args)
+    assert selected_explore.returncode == full_explore.returncode == 0, (selected_explore.stderr, full_explore.stderr)
+    assert json.loads(selected_explore.stdout) == json.loads(full_explore.stdout)
+
+    prequota_args = [
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "--format", "json", "heartbeat-prequota",
+        "--goal-id", "perf-goal", "--agent-id", "perf-agent",
+    ]
+    selected_prequota = run_cli_main(
+        "loopx.entrypoint",
+        prequota_args,
+        forbidden_modules=(
+            "loopx.cli",
+            "loopx.chat",
+            "loopx.canary",
+            "loopx.history",
+            "loopx.heartbeat_prompt",
+            "loopx.cli_commands.quota",
+            "loopx.cli_commands.benchmark_dispatch",
+            "loopx.cli_commands.explore",
+        ),
+    )
+    full_prequota = run_cli_main("loopx.cli", prequota_args)
+    assert selected_prequota.returncode == full_prequota.returncode == 0, (selected_prequota.stderr, full_prequota.stderr)
+    assert json.loads(selected_prequota.stdout) == json.loads(full_prequota.stdout)
+
+
+def test_standalone_core_keeps_explore_turn_context_and_refuses_research_workflows(tmp_path, monkeypatch, capsys):
+    import builtins
+    import loopx.cli_runtime as cli_runtime
+    from loopx.capabilities.deep_research import catalog_entry
+
+    monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
+    monkeypatch.setattr(catalog_entry, "research_workflows_installed", lambda **kwargs: False)
+    assert "explore" not in cli_runtime._available_selected_commands()
+
+    real_import = builtins.__import__
+
+    def _missing_full_cli(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "cli" and level == 1 and (globals or {}).get("__package__") == "loopx":
+            raise ModuleNotFoundError("No module named 'loopx.cli'", name="loopx.cli")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _missing_full_cli)
+    for argv in (["explore", "--help"], ["explore", "summary", "--goal-id", "g"]):
+        with pytest.raises(SystemExit) as exc:
+            cli_runtime.main(argv)
+        assert exc.value.code == 2
+        error = capsys.readouterr().err
+        assert "unavailable in the standalone core" in error
+        assert "loopx-capability-research" in error
+
+    registry = tmp_path / "registry.json"
+    registry.write_text('{"goals": []}', encoding="utf-8")
+    assert cli_runtime.main([
+        "--registry", str(registry), "--runtime-root", str(tmp_path / "runtime"), "--format", "json",
+        "explore", "turn-context", "--goal-id", "g", "--agent-id", "a",
+    ]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema_version"] == "loopx_explore_error_v0"
+    assert payload["ok"] is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "canary",
+        "pr-review",
+        "benchmark",
+        "issue-fix",
+        "deepresearch",
+        "external-evidence",
+        "agent-turn-recall",
+        "chat",
+        "chat-endpoint",
+        "dashboard",
+    ],
+)
+def test_full_install_selected_command_help_matches_full_cli_without_loading_cli(
+    command: str,
+) -> None:
+    argv = [command, "--help"]
+    selected = run_cli_main(
+        "loopx.entrypoint",
+        argv,
+        forbidden_modules=("loopx.cli",),
+        environment={"LOOPX_USAGE_PING": "0"},
+    )
+    full = run_cli_main("loopx.cli", argv, environment={"LOOPX_USAGE_PING": "0"})
+    assert (selected.returncode, selected.stdout, selected.stderr) == (
+        full.returncode,
+        full.stdout,
+        full.stderr,
+    )
+    assert selected.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["canary", "--unknown-flag"],
+        ["pr-review", "--unknown-flag"],
+        ["benchmark", "--unknown-flag"],
+        ["canary", "profiles", "--format", "json"],
+    ],
+)
+def test_full_install_selected_commands_keep_canonical_diagnostics_and_functional_parity(
+    argv: list[str],
+) -> None:
+    forbidden = ("loopx.cli",) if "--unknown-flag" not in argv else ()
+    selected = run_cli_main(
+        "loopx.entrypoint",
+        argv,
+        forbidden_modules=forbidden,
+        environment={"LOOPX_USAGE_PING": "0"},
+    )
+    full = run_cli_main("loopx.cli", argv, environment={"LOOPX_USAGE_PING": "0"})
+    assert (selected.returncode, selected.stdout, selected.stderr) == (
+        full.returncode,
+        full.stdout,
+        full.stderr,
+    )
+    if "--unknown-flag" in argv:
+        assert selected.returncode == 2
+    else:
+        assert selected.returncode == 0
+
+
+def test_standalone_core_keeps_canary_excluded_and_refused(monkeypatch, capsys) -> None:
+    import builtins
+    import loopx.cli_runtime as cli_runtime
+
+    monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
+    assert "canary" not in cli_runtime._available_selected_commands()
+
+    real_import = builtins.__import__
+
+    def _missing_full_cli(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "cli" and level == 1 and (globals or {}).get("__package__") == "loopx":
+            raise ModuleNotFoundError("No module named 'loopx.cli'", name="loopx.cli")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _missing_full_cli)
+    with pytest.raises(SystemExit) as exc:
+        cli_runtime.main(["canary", "--help"])
+    assert exc.value.code == 2
+    assert "unavailable in the standalone core" in capsys.readouterr().err
+
+
+def test_lazy_project_lifecycle_and_todo_bypass_unrelated_subcommand_imports(tmp_path: Path) -> None:
+    refresh_help = run_cli_main(
+        "loopx.entrypoint",
+        ["refresh-state", "--help"],
+        forbidden_modules=(
+            "loopx.cli",
+            "loopx.operator_gate",
+            "loopx.project_map",
+            "loopx.cli_commands.project_lifecycle_sinks",
+            "loopx.extensions.lark.goal_channel_lifecycle",
+            "loopx.capabilities.periodic_report.post_writeback_hook",
+        ),
+        environment={"LOOPX_USAGE_PING": "0"},
+    )
+    assert refresh_help.returncode == 0, refresh_help.stderr
+
+    for lifecycle_cmd, extra_forbidden in (
+        ("reward", ("loopx.state_refresh", "loopx.operator_gate", "loopx.project_map")),
+        ("operator-gate", ("loopx.state_refresh", "loopx.project_map")),
+        ("read-only-map", ("loopx.operator_gate",)),
+    ):
+        res = run_cli_main(
+            "loopx.entrypoint",
+            [lifecycle_cmd, "--help"],
+            forbidden_modules=(
+                "loopx.cli",
+                "loopx.cli_commands.project_lifecycle_refresh_state",
+                "loopx.cli_commands.project_lifecycle_sinks",
+                "loopx.capabilities.periodic_report.post_writeback_hook",
+                *extra_forbidden,
+            ),
+            environment={"LOOPX_USAGE_PING": "0"},
+        )
+        assert res.returncode == 0, (lifecycle_cmd, res.stderr)
+
+    todo_schema = run_cli_main(
+        "loopx.entrypoint",
+        [
+            "--runtime-root",
+            str(tmp_path / "rt"),
+            "--format",
+            "json",
+            "todo",
+            "plan-batch",
+            "--schema",
+        ],
+        forbidden_modules=(
+            "loopx.cli",
+            "loopx.capabilities.periodic_report.post_writeback_hook",
+        ),
+        environment={"LOOPX_USAGE_PING": "0"},
+    )
+    assert todo_schema.returncode == 0, todo_schema.stderr

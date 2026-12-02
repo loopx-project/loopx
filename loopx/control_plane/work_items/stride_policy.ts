@@ -5,8 +5,9 @@ import schema from "../stride_strategy_schema.json" with {type: "json"};
 import decisionSchema from "../stride_decision_schema.json" with {type: "json"};
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import type {JsonObject} from "../effect_program.ts";
-import {requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
+import {jsonObject, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 import {EXPLORE_RESULT_PAGE_MAX, normalizeExploreResultPages} from "../capabilities/explore_result_page.ts";
+import {normalizeMetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
 import {PLANNING_TODO_ID} from "./planning_relations.ts";
 
 /** The only live strategy. "off" stays decodable for historical records only. */
@@ -39,6 +40,7 @@ const decisionValueReview = {
 
 export const STRIDE_DECISION_SCHEMA = decisionSchema.schema_version;
 export const STRIDE_PROBE_LIMITS = decisionSchema.probe_field_limits;
+export const STRIDE_META_GOAL_LIMITS = decisionSchema.meta_goal_field_limits;
 export const STRIDE_AXIS_NAMES = decisionSchema.axis_names;
 export const STRIDE_PLAN_LIMIT = decisionSchema.axis_plan_limit;
 export const STRIDE_REASON_LIMIT = decisionSchema.axis_reason_limit;
@@ -62,6 +64,34 @@ function refs(value: unknown, label: string): string[] {
     throw new EffectRuntimeRequestError(`${label} requires at most ${STRIDE_REVIEW_REFERENCE_LIMIT} distinct public-safe evidence references`);
   }
   return value as string[];
+}
+function normalizeMetaGoal(value: unknown, checked: BoundedText, usage: Record<string, number>): JsonObject {
+  const label = "stride_decision.meta_goal";
+  const input = requireJsonObject(value, label);
+  exactFields(input, ["todo_id", "objective", "resolution_criterion", "previous_decision_ref", "evidence_refs", "resolution", "measurement_basis"], label);
+  const todoId = requireNonEmptyString(input.todo_id, `${label}.todo_id`);
+  if (!PLANNING_TODO_ID.test(todoId)) throw new EffectRuntimeRequestError(`${label} requires an exact Todo id`);
+  const prior = input.previous_decision_ref;
+  if (prior !== undefined && (typeof prior !== "string" || !/^replan-decision-[a-f0-9]{24}$/.test(prior))) {
+    throw new EffectRuntimeRequestError(`${label} requires a recorded previous decision reference`);
+  }
+  const evidence = prior && input.evidence_refs === undefined ? undefined : refs(input.evidence_refs, `${label}.evidence_refs`);
+  if ((!prior && (evidence?.length || input.resolution !== undefined)) ||
+      (input.resolution !== undefined && evidence?.length === 0)) {
+    throw new EffectRuntimeRequestError(`${label} resolution and evidence require a previous decision and subsequent Todo evidence`);
+  }
+  usage[`${label}.todo_id`] = todoId.length;
+  if (typeof prior === "string") usage[`${label}.previous_decision_ref`] = prior.length;
+  if (evidence) usage[`${label}.evidence_refs`] = evidence.join("").length;
+  const definition = prior && input.objective === undefined && input.resolution_criterion === undefined ? {} : {
+    objective: checked("meta_goal.objective", input.objective, STRIDE_META_GOAL_LIMITS.objective),
+    resolution_criterion: checked("meta_goal.resolution_criterion", input.resolution_criterion, STRIDE_META_GOAL_LIMITS.resolution_criterion),
+  };
+  const measurement = input.measurement_basis === undefined ? undefined : normalizeMetaGoalMeasurementBasis(input.measurement_basis);
+  if (measurement) usage[`${label}.measurement_basis`] = JSON.stringify(measurement).length;
+  return {todo_id: todoId, ...definition, ...(measurement ? {measurement_basis: measurement} : {}),
+    ...(prior ? {previous_decision_ref: prior} : {}), ...(evidence ? {evidence_refs: evidence} : {}),
+    ...(input.resolution !== undefined ? {resolution: checked("meta_goal.resolution", input.resolution, STRIDE_META_GOAL_LIMITS.resolution)} : {})};
 }
 function selectedCandidate(value: unknown): JsonObject {
   const input = requireJsonObject(value, "explore_review.selected_candidate");
@@ -105,7 +135,7 @@ export function normalizeStrideDecision(value: unknown, bounded: BoundedText = t
   const historical = input.schema_version === RECORDED_STRIDE_SCHEMA;
   if (historical && input.axis_reasons === undefined) return normalizeHistoricalStrideDecision(input, bounded);
   exactFields(input, ["schema_version", "strategy_version", "reference_context_id", "reference_obligation_id", "basis",
-    "axes", ...(historical ? ["axis_reasons"] : ["action"]), "next_probe", "previous_review", "explore_review"], "stride_decision");
+    "axes", ...(historical ? ["axis_reasons"] : ["action", "meta_goal"]), "next_probe", "previous_review", "explore_review"], "stride_decision");
   if ((!historical && input.schema_version !== decisionSchema.schema_version) || normalizeStrideStrategy(input.strategy_version) !== "evidence_conditioned_v1") {
     throw new EffectRuntimeRequestError("stride_decision requires stride_decision_v2 and evidence_conditioned_v1; v1 is historical only");
   }
@@ -154,6 +184,7 @@ export function normalizeStrideDecision(value: unknown, bounded: BoundedText = t
     basis: input.basis, ...(historical ? {axes: {...axes}, axis_reasons: axisReasons}
       : {action: input.action, axes: axisPlans}), next_probe: normalized};
   for (const key of ["strategy_version", "reference_context_id", "reference_obligation_id", "basis"]) usage[`stride_decision.${key}`] = String(input[key]).length;
+  if (Object.hasOwn(input, "meta_goal")) output.meta_goal = normalizeMetaGoal(input.meta_goal, checked, usage);
   if (input.previous_review != null) {
     const review = requireJsonObject(input.previous_review, "stride_decision.previous_review");
     exactFields(review, ["reference_decision_ref", "adoption", "information_gain", "goal_gain", "evidence_refs", "lesson"], "previous_review");
@@ -282,6 +313,7 @@ export function projectStrideExploreBasis(value: unknown, goal: string, agent: s
     ...(graph?.measurement_feedback_page ? {measurement_feedback_page: graph.measurement_feedback_page} : {}),
     ...(typeof graph?.omitted_measurement_feedback === "number" && graph.omitted_measurement_feedback > 0
       ? {omitted_measurement_feedback: graph.omitted_measurement_feedback} : {}),
+    ...(graph?.work_yardstick_capture ? {yardstick_enabled: true} : {}),
     ...(workYardsticks.length ? {work_yardsticks: workYardsticks} : {}),
     ...(typeof graph?.omitted_work_yardsticks === "number" && graph.omitted_work_yardsticks > 0
       ? {omitted_work_yardsticks: graph.omitted_work_yardsticks} : {}),
@@ -345,7 +377,7 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
     }
     if (hasDeclaredWork && (review.adoption === "executed" || review.adoption === "partially_executed" || review.goal_gain !== "unknown")
       && !cited.some(ref => linked.has(ref))) {
-      return "Execution and goal-gain claims require subsequent evidence for the declared work; unrelated activity is insufficient.";
+      return 'Execution and goal-gain claims require subsequent evidence for the declared work tied to reference_decision_ref; unrelated activity is insufficient (use "unknown" for adoption and goal_gain if closing a different track).';
     }
   }
   const basis = context.explore_basis as JsonObject | undefined;
@@ -393,6 +425,11 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = (follow?.previous_decision as JsonObject | undefined)?.evidence_ref ?? null;
   const basis = context.explore_basis as JsonObject | undefined;
+  const openMetaGoals = Array.isArray(context.todo_meta_goals) ? context.todo_meta_goals.flatMap(row => {
+    const goal = jsonObject(jsonObject(row)?.meta_goal);
+    return goal !== null && goal.resolution === undefined ? [goal] : [];
+  }) : [];
+  const hasMeasuredQuestion = openMetaGoals.some(goal => jsonObject(goal.measurement_basis)?.verification != null);
   const example: JsonObject = {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
@@ -416,6 +453,21 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     decision_value_review: {...decisionValueReview},
     review_text_limit: decisionSchema.review_text_limit,
     review_reference_limit: STRIDE_REVIEW_REFERENCE_LIMIT,
+    ...(openMetaGoals.length ? {meta_goal_option: {
+      attachment: "agent_vision.stride_decision.meta_goal",
+      required_fields: ["todo_id", "objective", "resolution_criterion", "evidence_refs"],
+      continuation_required_fields: ["todo_id", "previous_decision_ref"],
+      field_limits: STRIDE_META_GOAL_LIMITS,
+      rule: "Carry the original question and criterion using the Todo id and its exact previous_decision_ref from todo_meta_goals. " +
+        (hasMeasuredQuestion
+          ? "Omit evidence_refs to reuse applicable citations from path_delta and previous_review. " +
+            "Changing action while the question stays open and textual resolution require same-Todo work settled since the last decision. " +
+            "To resolve a measured question, cite a candidate's latest settled verification under the original criterion that meets its threshold. "
+          : "Omit evidence_refs to reuse subsequent settled same-Todo citations from path_delta and previous_review. " +
+            "Changing action or resolving the question requires that evidence. ") +
+        "Set resolution only when answered. Reuse shared facts and citations.",
+    }} : {}),
+    ...(basis?.yardstick_enabled === true ? {meta_goal_measurement: "For a measured question, optionally declare meta_goal.measurement_basis with the authoritative Yardstick profile, an optional shared acceptance_ref and optional verification {evaluation_ref, threshold}. For a pass condition, use the independent evaluator and original inclusive bound. Link the Yardstick target and settled verification to the question_ref or shared acceptance_ref."} : {}),
     previous_decision_ref: previous,
     ...(follow ? {decision_followthrough: follow} : {}),
     previous_review_options: {adoption: decisionSchema.adoption_options, information_gain: decisionSchema.information_options, goal_gain: decisionSchema.gain_options},
@@ -432,7 +484,9 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     attachment: "agent_vision.stride_decision", requires_evidence_linked_path: true,
     required_on_periodic_review: true,
     rule: "Enabled periodic and observed-stall reviews require a current evidence-linked Vision path and stride decision before any settlement, including progress/successor/blocker/terminal exits. " +
-      "Each axis needs plan/reason: grow useful completed scope on a supported route; switch names reference method and changed mechanism; verify resolves a grow-or-switch question. Apply these plans to the actual Todo scope and acceptance using the existing Todo authoring/update commands, then record the verified IDs in todo_delta. Retain unfinished useful work; do not create successor microtasks merely to count progress. On grow, consolidate fragmented setup, implementation, integration and decisive validation into a coherent accepted deliverable or complete interpretable experiment, including engineering/maintenance. The next admitted work must execute that scope, method and validation plan; changing review frequency or repeating the proposal is not adoption. Keep the configured review interval and preserve dependencies, acceptance, risk, authority and per-Turn settlement boundaries. " +
+      "Each axis needs plan/reason: grow useful completed scope on a supported route; switch names reference method and changed mechanism; verify resolves a grow-or-switch question. Apply plans to the actual Todo scope and acceptance via existing Todo authoring/update commands. Record verified IDs in todo_delta. Retain unfinished useful work (retain:<todo_id>); do not create successor microtasks merely to count progress. " +
+      "Optional open Todo meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. " +
+      "On grow, consolidate fragmented setup, implementation, integration and decisive validation into a coherent accepted deliverable or complete interpretable experiment, including engineering/maintenance. The next admitted work must execute that scope, method and validation plan; changing review frequency or repeating the proposal is not adoption. Keep the configured review interval and preserve dependencies, acceptance, risk, authority and per-Turn settlement boundaries. " +
       "Review the exact previous decision's adoption/information/goal gain and delivered Explore sources in their review fields. Apply review_reference_limit separately to previous_review.evidence_refs and explore_review.considered_refs. Missing/omitted/unread/unprojected evidence stays unknown, not exhausted. Guidance adds no fields/gates; the example is syntax, not an action recommendation. Claims certify no authority, execution or utility. Other legal outcomes cannot bypass a due review.",
   };
 }

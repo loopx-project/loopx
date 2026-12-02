@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
-from ..agent_registry import normalize_registered_agents
+from ..agent_registry import agent_registration_tokens, normalize_registered_agents
 from ..capabilities.multi_subagent import (
     apply_codex_subagent_capacity,
     plan_codex_subagent_capacity,
@@ -121,6 +121,93 @@ def _fresh_agent_collision_payload(
     }
 
 
+_AGENT_REGISTRATION_CONTINUATION = (
+    "continue when the execute result reports ok=true and every requested id "
+    "appears in registered_agents; an already-registered id is an idempotent "
+    "success with changed=false and written=false, while a newly added id also "
+    "requires changed=true, written=true and registration_readback.verified=true"
+)
+
+
+def _empty_agent_request_payload(
+    *,
+    execute: bool,
+    goal_id: str,
+    global_path: Path,
+    source_registry_path: Path,
+    existing_agents: list[str],
+) -> dict[str, object]:
+    return {
+        "ok": False,
+        "dry_run": not execute,
+        "execute": execute,
+        "goal_id": goal_id,
+        "global_registry": str(global_path),
+        "source_registry": str(source_registry_path),
+        "existing_agents": existing_agents,
+        "requested_agents": [],
+        "rejected_agents": [],
+        "registered_agents": existing_agents,
+        "changed": False,
+        "written": False,
+        "error_kind": "agent_identity_empty",
+        "error": (
+            "register-agent requires at least one agent id; --agent-id contained "
+            "only empty or delimiter-only values"
+        ),
+        "recommended_action": (
+            "rerun with at least one lowercase public-safe agent id per token "
+            "(letters, digits, dot, underscore, colon, at-sign or hyphen); use "
+            "configure-goal --registered-agent to replace or clear an existing roster; "
+            "drop --require-new when the corrected id is already registered; "
+            f"{_AGENT_REGISTRATION_CONTINUATION}"
+        ),
+    }
+
+
+def _rejected_agent_preview(value: str, limit: int = 80) -> str:
+    """Keep one rejected token readable on one CLI line."""
+    return value[:limit].replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _invalid_agent_identity_payload(
+    *,
+    execute: bool,
+    goal_id: str,
+    global_path: Path,
+    source_registry_path: Path,
+    existing_agents: list[str],
+    requested_agents: list[str],
+    rejected_agents: list[str],
+) -> dict[str, object]:
+    previews = ", ".join(repr(_rejected_agent_preview(value)) for value in rejected_agents)
+    return {
+        "ok": False,
+        "dry_run": not execute,
+        "execute": execute,
+        "goal_id": goal_id,
+        "global_registry": str(global_path),
+        "source_registry": str(source_registry_path),
+        "existing_agents": existing_agents,
+        "requested_agents": requested_agents,
+        "rejected_agents": rejected_agents,
+        "registered_agents": existing_agents,
+        "changed": False,
+        "written": False,
+        "error_kind": "agent_identity_invalid",
+        "error": (
+            "registered agents must be public-safe tokens such as "
+            f"codex-main-control; rejected: {previews}"
+        ),
+        "recommended_action": (
+            "rerun with one lowercase public-safe agent id per token (letters, "
+            "digits, dot, underscore, colon, at-sign or hyphen) and inspect "
+            "rejected_agents; drop --require-new when the corrected id is already "
+            f"registered; {_AGENT_REGISTRATION_CONTINUATION}"
+        ),
+    }
+
+
 def _agent_registration_readback(
     *,
     source_registry_path: Path,
@@ -168,7 +255,27 @@ def register_agent_via_source_registry(
     source_registry_path = Path(str(source_registry)).expanduser()
     source_goal = _registry_goal(source_registry_path, goal_id)
     existing_agents = _goal_registered_agents(source_goal)
-    requested_agents = normalize_registered_agents(agent_ids)
+    requested_agents, rejected_agents = agent_registration_tokens(agent_ids)
+    if not requested_agents and not rejected_agents:
+        # An empty parsed request would otherwise configure the Goal with an empty
+        # roster (and peer_v1) and report written=true from no usable input.
+        return _empty_agent_request_payload(
+            execute=execute,
+            goal_id=goal_id,
+            global_path=global_path,
+            source_registry_path=source_registry_path,
+            existing_agents=existing_agents,
+        )
+    if rejected_agents:
+        return _invalid_agent_identity_payload(
+            execute=execute,
+            goal_id=goal_id,
+            global_path=global_path,
+            source_registry_path=source_registry_path,
+            existing_agents=existing_agents,
+            requested_agents=requested_agents,
+            rejected_agents=rejected_agents,
+        )
     collisions = [agent_id for agent_id in requested_agents if agent_id in existing_agents]
     if require_new and collisions:
         return _fresh_agent_collision_payload(
@@ -394,7 +501,40 @@ def register_registry_admin_commands(subparsers: argparse._SubParsersAction) -> 
     )
     bind_thread_parser.add_argument(
         "--cli-bin",
-        help="LoopX CLI executable path/name recorded in hooks.json when using --with-agy-hooks.",
+        help="LoopX CLI executable path/name recorded in hooks.json and launchd plist when using --with-agy-hooks or --with-agy-watchdog.",
+    )
+    bind_thread_parser.add_argument(
+        "--with-agy-watchdog",
+        action="store_true",
+        help="Also preview or install/load the per-session macOS LaunchAgent watchdog (`install-launchd`).",
+    )
+    bind_thread_parser.add_argument(
+        "--launch-agents-dir",
+        help="Override ~/Library/LaunchAgents when using --with-agy-watchdog.",
+    )
+    bind_thread_parser.add_argument(
+        "--watchdog-state-dir",
+        help="Override ~/.loopx/host-state/antigravity when using --with-agy-watchdog.",
+    )
+    bind_thread_parser.add_argument(
+        "--watchdog-interval-seconds",
+        type=int,
+        help="Override LaunchAgent StartInterval seconds when using --with-agy-watchdog.",
+    )
+    bind_thread_parser.add_argument(
+        "--watchdog-long-idle-seconds",
+        type=int,
+        help="Override long-idle wake threshold seconds when using --with-agy-watchdog.",
+    )
+    bind_thread_parser.add_argument(
+        "--watchdog-cooldown-seconds",
+        type=int,
+        help="Override minimum stall-wake cooldown seconds when using --with-agy-watchdog.",
+    )
+    bind_thread_parser.add_argument(
+        "--no-load",
+        action="store_true",
+        help="Write or remove the LaunchAgent plist without invoking launchctl when using --with-agy-watchdog.",
     )
 
     unbind_thread_parser = subparsers.add_parser(
@@ -406,6 +546,37 @@ def register_registry_admin_commands(subparsers: argparse._SubParsersAction) -> 
     unbind_thread_parser.add_argument("--host-surface", required=True, help="Host surface such as codex-app.")
     unbind_thread_parser.add_argument("--agent-id", required=True, help="Expected registered public-safe agent id.")
     unbind_thread_parser.add_argument("--execute", action="store_true", help="Remove the binding; otherwise preview only.")
+    unbind_thread_parser.add_argument(
+        "--with-agy-hooks",
+        action="store_true",
+        help="Also preview or retire only this thread's Antigravity Stop recovery hook from hooks.json.",
+    )
+    unbind_thread_parser.add_argument(
+        "--agy-home",
+        help="Antigravity config home for --with-agy-hooks (defaults to AGY_HOME or ~/.gemini/config).",
+    )
+    unbind_thread_parser.add_argument(
+        "--cli-bin",
+        help="LoopX CLI executable path/name passed to Antigravity hook/watchdog teardown.",
+    )
+    unbind_thread_parser.add_argument(
+        "--with-agy-watchdog",
+        action="store_true",
+        help="Also preview or uninstall/unload this session's macOS LaunchAgent watchdog.",
+    )
+    unbind_thread_parser.add_argument(
+        "--launch-agents-dir",
+        help="Override ~/Library/LaunchAgents when using --with-agy-watchdog.",
+    )
+    unbind_thread_parser.add_argument(
+        "--watchdog-state-dir",
+        help="Override ~/.loopx/host-state/antigravity when using --with-agy-watchdog.",
+    )
+    unbind_thread_parser.add_argument(
+        "--no-load",
+        action="store_true",
+        help="Remove the LaunchAgent plist without invoking launchctl when using --with-agy-watchdog.",
+    )
 
     register_registry_lifecycle_commands(subparsers)
     register_registry_authority_commands(subparsers)
@@ -642,13 +813,15 @@ def handle_registry_admin_command(
 
     if args.command in {"bind-agent-thread", "unbind-agent-thread"}:
         try:
-            with_agy_hooks = bool(
-                args.command == "bind-agent-thread"
-                and getattr(args, "with_agy_hooks", False)
-            )
+            with_agy_hooks = bool(getattr(args, "with_agy_hooks", False))
+            with_agy_watchdog = bool(getattr(args, "with_agy_watchdog", False))
             if with_agy_hooks and args.host_surface not in {"agy", "antigravity-app"}:
                 raise ValueError(
                     "--with-agy-hooks requires --host-surface agy or antigravity-app"
+                )
+            if with_agy_watchdog and args.host_surface not in {"agy", "antigravity-app"}:
+                raise ValueError(
+                    "--with-agy-watchdog requires --host-surface agy or antigravity-app"
                 )
             global_path = explicit_global_registry(args.runtime_root)
             global_goal = _registry_goal(global_path, args.goal_id)
@@ -745,28 +918,18 @@ def handle_registry_admin_command(
                     payload["error_kind"] = "thread_agent_binding_readback_failed"
             else:
                 payload["global_sync"] = {"enabled": bool(args.execute), "wrote": False}
-            if with_agy_hooks:
-                from ..slash_command_install import sync_antigravity_hooks
+            if with_agy_hooks or with_agy_watchdog:
+                from ..hosts.agy.hooks_sync import sync_antigravity_thread_binding
 
-                cli_bin = (
-                    getattr(args, "cli_bin", None)
-                    or getattr(args, "control_cli_bin", None)
-                    or "loopx"
-                )
-                hooks_result = sync_antigravity_hooks(
-                    cli_bin=cli_bin,
-                    agy_home=getattr(args, "agy_home", None),
-                    execute=bool(args.execute and payload.get("ok")),
-                    goal_id=args.goal_id,
-                    agent_id=args.agent_id,
+                sync_antigravity_thread_binding(
+                    args=args,
+                    payload=payload,
+                    source_path=source_path,
                     runtime_root=str(global_path.parent),
-                    conversation_id=args.thread_id,
-                    registry=str(source_path),
+                    with_hooks=with_agy_hooks,
+                    with_watchdog=with_agy_watchdog,
+                    uninstall=(args.command == "unbind-agent-thread"),
                 )
-                payload["antigravity_hooks"] = hooks_result
-                if hooks_result["status"].startswith(("blocked_", "skipped_")):
-                    payload["ok"] = False
-                    payload["error_kind"] = hooks_result["status"]
         except Exception as exc:
             payload = {
                 "ok": False,

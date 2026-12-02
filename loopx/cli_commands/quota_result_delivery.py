@@ -7,14 +7,21 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..control_plane.agents.agent_scope_frontier import AgentScopeFrontierAction
 from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
 )
+from ..control_plane.scheduler.execution_context import HostSurface
 from ..control_plane.turn_driver.decision_capture import (
     context_capture_read_command,
     project_captured_context,
 )
+from ..control_plane.turn_driver.native_context_profile import (
+    ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES,
+    native_context_page_budget,
+)
+from .context_delivery_retention import maybe_prune_context_delivery_root
 from .quota_capture import (
     bind_capture_selection_transport,
     budgeted_settlement_result,
@@ -41,6 +48,66 @@ PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
     None,
 ]
+
+
+def _prune_ephemeral_context_delivery(
+    args: argparse.Namespace,
+    *,
+    context: QuotaCommandContext | None,
+    capture_directory: Path | None,
+) -> None:
+    try:
+        if getattr(args, "dry_run", False) is True:
+            return
+        runtime_root = (
+            context.runtime_root
+            if context is not None
+            else getattr(args, "_progressive_context_runtime", None)
+        )
+        if not isinstance(runtime_root, (str, Path)):
+            return
+        resolved_runtime = Path(runtime_root).expanduser().resolve()
+        managed_root = resolved_runtime / "context-delivery"
+        capture_parent: Path | None = None
+        if isinstance(capture_directory, Path):
+            try:
+                capture_parent = capture_directory.expanduser().resolve().parent
+            except OSError:
+                capture_parent = capture_directory.expanduser().absolute().parent
+        protected = (
+            frozenset({capture_directory.name})
+            if capture_directory is not None and capture_parent == managed_root
+            else frozenset()
+        )
+        maybe_prune_context_delivery_root(
+            managed_root,
+            runtime_root=resolved_runtime,
+            protected_names=protected,
+        )
+    except Exception:  # noqa: BLE001 - best-effort retention pruning never blocks emission.
+        return
+
+
+def _emit_and_prune_result(
+    payload: dict[str, object],
+    args: argparse.Namespace,
+    *,
+    renderer: Callable[[dict[str, object]], str],
+    print_payload: PrintPayload,
+    context: QuotaCommandContext | None,
+    capture_directory: Path | None,
+    exit_code: int,
+) -> int:
+    print_payload(payload, args.format, renderer)
+    try:
+        _prune_ephemeral_context_delivery(
+            args,
+            context=context,
+            capture_directory=capture_directory,
+        )
+    except Exception:  # noqa: BLE001 - stdout already emitted; never emit a second error payload.
+        pass
+    return exit_code
 
 
 def _emit_bounded_settlement(
@@ -257,9 +324,35 @@ def _publish_quota_result(
             heartbeat_turn_id=heartbeat_turn_id,
             attach_recall=False,
         )
+    receipt = payload.get("heartbeat_receipt")
+    if (
+        args.quota_command == "should-run"
+        and context is not None
+        and payload.get("ok") is True
+        and payload.get("effective_action") == AgentScopeFrontierAction.AGENT_SCOPE_WAIT.value
+        and isinstance(receipt, Mapping)
+        and heartbeat_turn_id is not None
+        and receipt.get("turn_instance_id") == heartbeat_turn_id
+        and receipt.get("stall_observation") in ("appended", "replayed")
+    ):
+        # The original guard was built before the no-spend receipt existed.
+        from ..control_plane.work_items.interaction_contract import build_interaction_contract
+
+        payload["interaction_contract"] = build_interaction_contract(
+            payload, available_capabilities=args.available_capabilities,
+            scheduler_execution_context=context.scheduler_context,
+            turn_instance_id=heartbeat_turn_id,
+            registry_path=str(registry_path), runtime_root=str(context.runtime_root),
+        )
+
     # Compose optional capability guidance after recovery has chosen the plan,
     # before capture/compaction. The quota decision owner stays capability-neutral.
-    cli = (payload.get("interaction_contract") or {}).get("cli_channel")
+    interaction_contract = payload.get("interaction_contract")
+    cli = (
+        interaction_contract.get("cli_channel")
+        if isinstance(interaction_contract, Mapping)
+        else None
+    )
     if isinstance(cli, dict) and isinstance(cli.get("settlement_plan"), Mapping):
         from ..capabilities.explore.turn_context import project_settlement_attachment
 
@@ -288,6 +381,12 @@ def _publish_quota_result(
         )
     assert activation is not None
     context_delivery_enabled = activation["enabled"]
+    if (
+        activation.get("scenario") == HostSurface.ANTIGRAVITY_APP.value
+        and args.format == "json"
+        and getattr(args, "max_page_output_bytes", None) is None
+    ):
+        args.max_page_output_bytes = ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES
     bind_capture_selection_transport(payload, args, capture_directory=capture_directory)
     delivery_request = None
     if capture_directory is not None and payload.get("replan_action_packet"):
@@ -311,15 +410,24 @@ def _publish_quota_result(
         getattr(args, "codex_context_dir", None)
         or getattr(args, "codex_context_root", None)
     )
+    captured_file_host = activation.get("captured_file_host")
     scheduler_context = context.scheduler_context if context is not None else None
     if (capture_directory is not None and args.quota_command == "should-run"
             and isinstance(payload.get("interaction_contract"), Mapping)):
         # Bind the existing immutable reader route before signing. Its sidecar
         # receives the final byte digest after publication, avoiding a self-hash.
         source = capture_directory / "decision.json"
+        existing_detail_ref = payload.get("detail_ref")
+        detail_ref = (
+            dict(existing_detail_ref)
+            if isinstance(existing_detail_ref, Mapping)
+            else {}
+        )
+        page_bytes, output_bytes = native_context_page_budget(getattr(args, "max_page_output_bytes", None))
         payload = {**payload, "detail_ref": {
-            **payload.get("detail_ref", {}),
+            **detail_ref,
             "full_decision": context_capture_read_command(source, "",
+                page_bytes=page_bytes, max_page_output_bytes=output_bytes,
                 reference_file=source.with_suffix(".reader.json"), reader_argv=reader_argv),
         }}
     pre_contract_decision = payload
@@ -377,12 +485,15 @@ def _publish_quota_result(
             prepared_capture_reference,
         )
 
-        print_payload(
+        return _emit_and_prune_result(
             prepared_capture_reference(payload, captured_digest),
-            args.format,
-            _quota_renderer(args),
+            args,
+            renderer=_quota_renderer(args),
+            print_payload=print_payload,
+            context=context,
+            capture_directory=capture_directory,
+            exit_code=0,
         )
-        return 0
     if (
         payload.get("ok") is False
         and context_delivery_enabled
@@ -390,16 +501,19 @@ def _publish_quota_result(
         and args.format == "json"
         and not getattr(args, "defer_context_presentation", False)
     ):
-        print_payload(
+        return _emit_and_prune_result(
             quota_module._export("captured_quota_failure_view")(
                 payload,
                 capture_directory=capture_directory,
                 max_page_output_bytes=getattr(args, "max_page_output_bytes", None),
             ),
-            args.format,
-            _quota_renderer(args, failure=True),
+            args,
+            renderer=_quota_renderer(args, failure=True),
+            print_payload=print_payload,
+            context=context,
+            capture_directory=capture_directory,
+            exit_code=1,
         )
-        return 1
     if payload.get("ok") is True:
         delivery_request = handoff_decision(
             capture_directory,
@@ -411,6 +525,7 @@ def _publish_quota_result(
     decision_identity = ("", "")
     if (
         delivery_request is not None
+        or captured_file_host is not None
         or getattr(args, "codex_context_dir", None)
         or getattr(args, "codex_context_root", None)
     ):
@@ -453,6 +568,9 @@ def _publish_quota_result(
             goal_id=decision_identity[0],
             agent_id=decision_identity[1],
             surface=quota_context_surface(captured_payload),
+            include_vision_detail="vision" in detail_sections,
+            include_goal_acceptance_detail="goal_acceptance" in detail_sections,
+            include_agent_todos_detail="agent-todos" in detail_sections,
         )
     if (
         not deferred_context
@@ -461,6 +579,7 @@ def _publish_quota_result(
         and args.quota_command == "should-run"
         and activation["progressive_enabled"]
         and not native_context
+        and captured_file_host is None
         and delivery_request is None
     ):
         payload = progressive_context_or_current(
@@ -477,7 +596,7 @@ def _publish_quota_result(
         and args.format == "json"
         and succeeded
         and capture_directory
-        and native_context
+        and (native_context or captured_file_host is not None)
     ):
         assert captured_digest is not None  # Native publication requires the captured original.
         try:
@@ -489,10 +608,18 @@ def _publish_quota_result(
                 decision_identity=decision_identity,
                 progressive_enabled=activation["progressive_enabled"],
                 reader_argv=reader_argv,
+                captured_file_host=captured_file_host,
             )
         except (OSError, ValueError) as exc:
             raise QuotaDecisionTransportError(
                 "Current context recovery could not be prepared. Read the saved original decision and receipt."
             ) from exc
-    print_payload(payload, args.format, _quota_renderer(args, failure=not succeeded))
-    return 0 if succeeded else 1
+    return _emit_and_prune_result(
+        payload,
+        args,
+        renderer=_quota_renderer(args, failure=not succeeded),
+        print_payload=print_payload,
+        context=context,
+        capture_directory=capture_directory,
+        exit_code=0 if succeeded else 1,
+    )

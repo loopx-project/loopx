@@ -7,13 +7,14 @@ existing worker and sandbox; private steward preparation remains distinct.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 from pathlib import Path
 import re
 from typing import Any
 
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...chat_store import _atomic_write_json
+from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
 
@@ -273,17 +274,19 @@ class ManagedSessionTurn:
               selection_recovery: dict[str, Any] | None = None,
               frozen_contract_recovery: dict[str, Any] | None = None) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
+        from .steward_commands import native_goal_source
         from .steward_turn import StewardTurnHost
         if self.controller.closed.is_set():
             raise ValueError("the original Chat host is stopped")
         actor = request["actor"]
         session = self.store.load_session(actor["session_id"])
-        goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
+        registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+        goal = load_goal_from_registry(registry_path, actor["goal_id"])
         monitor, report = None, {}
         if request.get("work_kind") == "monitor":
             from ...control_plane.todos.list_readback import list_goal_todos
-            readback = list_goal_todos(registry_path=self.controller.registry_path,
-                runtime_root_arg=str(self.controller.coordination_runtime_root),
+            readback = list_goal_todos(registry_path=registry_path,
+                runtime_root_arg=str(runtime_root),
                 goal_id=actor["goal_id"], todo_id=request.get("todo_id"), role="agent")
             monitor = readback.get("todo")
         if request.get("work_kind") == "report":
@@ -310,7 +313,7 @@ class ManagedSessionTurn:
                 "current_original_task": facts["current_original_task"]}
         return ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
-            "goal": StewardManagedMode(self.controller, None)._goal(actor["goal_id"]),
+            "goal": _registered_goal_identity(goal),
             "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
             "monitor_todo": monitor, **report, **creation,
             **({"report_settlement_recovery": settlement_recovery} if settlement_recovery is not None else {}),
@@ -335,7 +338,7 @@ class ManagedSessionTurn:
             if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
                 raise ValueError("invalid operation identity")
             # Readback of an accepted/unknown request is not another execution.
-            result["turn"] = self.store.turn_for_client(session_id, "managed." + operation_id)
+            result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id))
         try:
             self.admit(self._request(session_id, agent_id or session.get("managed_agent_id") or "", "preview"))
             result["available"] = True
@@ -387,8 +390,10 @@ class ManagedSessionTurn:
                     raise ValueError("the original creation operation belongs to another managed request")
                 unavailable["creation_turn"] = retained_turn
             self.admit(request)
-            basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
-                runtime_root=str(self.controller.coordination_runtime_root), goal_id=actor["goal_id"],
+            from .steward_commands import native_goal_source
+            registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+            basis = inspect_goal_acceptance(registry_path=registry_path,
+                runtime_root=str(runtime_root), goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], validation_workspace_path=Path(actor["workspace_path"]))
             selected = effect_runtime_result("goal.task.creation_selection", {"basis": basis})
             if selected["todo_id"] is None:
@@ -434,6 +439,7 @@ class ManagedSessionTurn:
                scheduled_window: dict[str, Any] | None = None,
                _creation_request: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
+        from .steward_commands import native_goal_source
         controller = self.controller
         with controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
@@ -504,8 +510,9 @@ class ManagedSessionTurn:
                     resumed = self.store.turn_for_client(session_id, client_id)
                     if resumed is not None:
                         return resumed, False
+            registry_path, _ = native_goal_source(controller, request["actor"]["goal_id"])
             commit = managed_session_goal_commit(store=self.store,
-                registry_path=controller.registry_path, session_id=session_id)
+                registry_path=registry_path, session_id=session_id)
             with commit():
                 admitted = self.admit(request, selection_recovery=selection_recovery)
                 if _creation_request is not None:
@@ -552,32 +559,34 @@ class ManagedSessionTurn:
     def consume_creation_request(self, creation: dict[str, Any]) -> bool:
         """Consume one saved request through the existing managed acceptance owner."""
         from ...attached_session import managed_session_goal_commit
+        from ...control_plane.effect_runtime import effect_runtime_request_scope
         from .creation_queue import queued_turn_unstarted
-        session_id = creation["session_id"]
-        request = self._request(session_id, creation["agent_id"], creation["operation_id"], creation["todo_id"])
-        request["creation_request"] = creation
-        with self.controller._session_adapter_lock(session_id):
-            existing = self.store.turn_for_client(session_id, "managed." + creation["operation_id"])
-            if existing is not None:
-                if existing.get("loopx_request") != request:
-                    raise ValueError("the original creation operation belongs to another managed request")
-                if not queued_turn_unstarted(existing):
-                    return False  # Unknown, failed and completed operations are never re-executed.
-                with managed_session_goal_commit(store=self.store, registry_path=self.controller.registry_path,
-                        session_id=session_id)():
-                    admitted = self.admit(request, turn=existing)
-                    self._validation_source(request, creation["todo_id"])
-                    if not self._creation_allowance(request):
-                        return True
-                self._dispatch_accepted_turn(existing, admitted)
-                return True
-            self.admit(request)
-            self._validation_source(request, creation["todo_id"])
-            if not self._creation_allowance(request):
-                return True
-        self.submit(session_id, agent_id=creation["agent_id"], operation_id=creation["operation_id"],
-            todo_id=creation["todo_id"], _creation_request=creation)
-        return True
+        with effect_runtime_request_scope():
+            session_id = creation["session_id"]
+            request = self._request(session_id, creation["agent_id"], creation["operation_id"], creation["todo_id"])
+            request["creation_request"] = creation
+            with self.controller._session_adapter_lock(session_id):
+                existing = self.store.turn_for_client(session_id, "managed." + creation["operation_id"])
+                if existing is not None:
+                    if existing.get("loopx_request") != request:
+                        raise ValueError("the original creation operation belongs to another managed request")
+                    if not queued_turn_unstarted(existing):
+                        return False  # Unknown, failed and completed operations are never re-executed.
+                    with managed_session_goal_commit(store=self.store, registry_path=self.controller.registry_path,
+                            session_id=session_id)():
+                        admitted = self.admit(request, turn=existing)
+                        self._validation_source(request, creation["todo_id"])
+                        if not self._creation_allowance(request):
+                            return True
+                    self._dispatch_accepted_turn(existing, admitted)
+                    return True
+                self.admit(request)
+                self._validation_source(request, creation["todo_id"])
+                if not self._creation_allowance(request):
+                    return True
+            self.submit(session_id, agent_id=creation["agent_id"], operation_id=creation["operation_id"],
+                todo_id=creation["todo_id"], _creation_request=creation)
+            return True
 
     def _creation_allowance(self, request: dict[str, Any]) -> bool:
         """Read the existing typed selected-work admission, without binding or effects.
@@ -590,57 +599,66 @@ class ManagedSessionTurn:
         from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
         from ...control_plane.work_items.action_selection_contract import current_action_selection_admission
         from ...control_plane.goals.first_party_host_admission import capture_first_party_host_goal_ref
+        from .steward_commands import native_goal_source
         actor = request["actor"]
-        root = self.controller.coordination_runtime_root
-        status = collect_status(registry_path=self.controller.registry_path,
+        registry_path, root = native_goal_source(self.controller, actor["goal_id"])
+        status = collect_status(registry_path=registry_path,
             runtime_root_override=str(root), limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
             goal_id=actor["goal_id"], agent_lane_id=actor["agent_id"],
             available_capabilities=None, include_presentation_projections=False)
         decision = build_live_quota_should_run_decision(status,
             goal_id=actor["goal_id"], agent_id=actor["agent_id"], available_capabilities=None,
             include_scheduler_detail=False, codex_app_current_rrule=None,
-            registry_path=self.controller.registry_path, runtime_root=root,
+            registry_path=registry_path, runtime_root=root,
             requested_action_todo_id=request["todo_id"], turn_instance_id=request["turn_instance_id"],
             workspace_path=Path(actor["workspace_path"]),
-            goal_ref=capture_first_party_host_goal_ref(registry_path=self.controller.registry_path,
+            goal_ref=capture_first_party_host_goal_ref(registry_path=registry_path,
                 goal_id=actor["goal_id"]),
             scheduler_execution_context=scheduler_execution_context_for_turn(
                 host="codex-app-server", execution_mode="isolated-headless"))
-        agent = (decision.get("interaction_contract") or {}).get("agent_channel") or {}
+        interaction = decision.get("interaction_contract")
+        raw_agent = interaction.get("agent_channel") if isinstance(interaction, dict) else None
+        agent = raw_agent if isinstance(raw_agent, dict) else {}
         _, admitted = current_action_selection_admission(decision,
             requested_todo_id=request["todo_id"], agent_must_attempt=agent.get("must_attempt") is True,
             agent_delivery_allowed=agent.get("delivery_allowed"))
         return admitted
 
     def _validation_source(self, request: dict[str, Any], todo_id: str) -> dict[str, Any]:
-        from ...control_plane.effect_runtime import effect_runtime_result
+        from ...control_plane.effect_runtime import (
+            effect_runtime_request_scope,
+            effect_runtime_result,
+        )
         from ...control_plane.goals.acceptance import inspect_goal_acceptance, validation_effect_files_current
         from ...control_plane.todos.completion_validation import resolve_private_completion_validation_declaration
         from ...materials import goal_state_path
-        actor = request["actor"]
-        workspace = Path(actor["workspace_path"])
-        basis = inspect_goal_acceptance(registry_path=self.controller.registry_path,
-            runtime_root=str(self.controller.coordination_runtime_root), goal_id=actor["goal_id"],
-            agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
-        todo = basis.get("todo")
-        goal = load_goal_from_registry(self.controller.registry_path, actor["goal_id"])
-        if not isinstance(todo, dict) or goal is None:
-            raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
-        declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
-            state_file=goal_state_path(goal), runtime_root=self.controller.coordination_runtime_root,
-            registry_path=self.controller.registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
-            role=todo.get("role"), persist_if_resolved=False)
-        # Only the existing owner can resolve acceptance to explicit null.
-        # Applicable unbound/stale checks and failed reads must never fall back.
-        plan = effect_runtime_result("goal.task.validation_plan", {
-            "todo_id": todo_id, "basis": basis, "declaration": declaration})
-        if plan["state"] != "ready":
-            raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
-        if not validation_effect_files_current(effects=plan["effects"],
-                registry_path=self.controller.registry_path, goal_id=actor["goal_id"],
-                validation_workspace_path=workspace):
-            raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
-        return {**todo, "plan": plan}
+        from .steward_commands import native_goal_source
+        with effect_runtime_request_scope():
+            actor = request["actor"]
+            workspace = Path(actor["workspace_path"])
+            registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
+            basis = inspect_goal_acceptance(registry_path=registry_path,
+                runtime_root=str(runtime_root), goal_id=actor["goal_id"],
+                agent_id=actor["agent_id"], todo_id=todo_id, validation_workspace_path=workspace)
+            todo = basis.get("todo")
+            goal = load_goal_from_registry(registry_path, actor["goal_id"])
+            if not isinstance(todo, dict) or goal is None:
+                raise ManagedTaskValidationUnavailable("the selected task's canonical validation source is unavailable")
+            declaration = resolve_private_completion_validation_declaration(canonical_todo=todo,
+                state_file=goal_state_path(goal), runtime_root=runtime_root,
+                registry_path=registry_path, goal_id=actor["goal_id"], todo_id=todo_id,
+                role=todo.get("role"), persist_if_resolved=False)
+            # Only the existing owner can resolve acceptance to explicit null.
+            # Applicable unbound/stale checks and failed reads must never fall back.
+            plan = effect_runtime_result("goal.task.validation_plan", {
+                "todo_id": todo_id, "basis": basis, "declaration": declaration})
+            if plan["state"] != "ready":
+                raise ManagedTaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
+            if not validation_effect_files_current(effects=plan["effects"],
+                    registry_path=registry_path, goal_id=actor["goal_id"],
+                    validation_workspace_path=workspace):
+                raise ManagedTaskValidationUnavailable("the selected task's declared verifier files changed or are unavailable")
+            return {**todo, "plan": plan}
 
     def prepare_validation(self, request: dict[str, Any], native_request: dict[str, Any], *,
                            _checked_work_identity: dict[str, str] | None = None) -> None:
@@ -729,3 +747,127 @@ class ManagedSessionTurn:
             return receipt
 
         return validate
+
+
+def _compact_managed_monitor_entry(
+    row: Mapping[str, Any],
+    *,
+    signal_scope: Mapping[str, Any] | None,
+    protected_paths: list[Path],
+) -> dict[str, Any]:
+    """Build a bounded, path-redacted summary row for one managed monitor Todo."""
+    from ...chat import redact_local_paths
+
+    raw_title = str(row.get("title") or row.get("text") or "").strip()
+    entry: dict[str, Any] = {
+        "todo_id": str(row["todo_id"]),
+        "target_key": row.get("target_key"),
+        "task_class": row.get("task_class"),
+        "status": row.get("status"),
+        "cadence": row.get("cadence"),
+        "last_checked_at": row.get("last_checked_at"),
+        "next_due_at": row.get("next_due_at"),
+        "title": redact_local_paths(raw_title, protected_paths=protected_paths)[:240],
+    }
+    if row.get("unblocks_todo_id"):
+        entry["unblocks_todo_id"] = row["unblocks_todo_id"]
+    if isinstance(signal_scope, Mapping):
+        entry["signal_scope"] = dict(signal_scope)
+    return entry
+
+
+def bound_steward_managed_monitors(
+    controller: Any, session: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Project the managed Steward's own monitor status and open monitor Todos read-only."""
+    steward_context = session.get("steward_context")
+    if not isinstance(steward_context, Mapping):
+        return None
+    binding_id = str(steward_context.get("binding_id") or "").strip()
+    if not binding_id:
+        return None
+    project_contexts = getattr(controller, "project_contexts", None)
+    bindings = getattr(project_contexts, "conversation_bindings", None) if project_contexts is not None else None
+    if bindings is None:
+        return None
+    try:
+        rows = bindings.read().get("bindings") or []
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    binding = next(
+        (row for row in rows if isinstance(row, Mapping) and row.get("binding_id") == binding_id),
+        None,
+    )
+    if binding is None:
+        return None
+    actor = binding.get("managed_actor")
+    if not isinstance(actor, Mapping):
+        return None
+    goal_id = str(actor.get("goal_id") or "")
+    agent_id = str(actor.get("agent_id") or "")
+    try:
+        health = StewardManagedMode(controller, bindings).health(binding_id)
+    except (KeyError, OSError, ValueError, TypeError):
+        health = {"available": False, "error_code": "managed_steward_identity_unavailable"}
+    if not health.get("available"):
+        return {
+            "available": False,
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "error_code": str(health.get("error_code") or "managed_steward_identity_unavailable"),
+            "monitors": [],
+        }
+
+    from ...control_plane.runtime.time import chronology_key
+    from .steward_monitor import FOLLOWUP_TARGET_PREFIX, StewardMonitor, read_steward_monitor_scope
+
+    try:
+        raw_todos = StewardMonitor(controller).todos(actor)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        raw_todos = []
+    open_items = [
+        row for row in raw_todos
+        if isinstance(row, Mapping)
+        and row.get("status") == "open"
+        and (
+            row.get("task_class") == "continuous_monitor"
+            or (
+                row.get("task_class") == "advancement_task"
+                and str(row.get("target_key") or "").startswith(FOLLOWUP_TARGET_PREFIX)
+            )
+        )
+    ]
+    open_items.sort(
+        key=lambda row: (
+            0 if row.get("task_class") == "continuous_monitor" else 1,
+            chronology_key(row.get("next_due_at")),
+            str(row.get("todo_id") or ""),
+        )
+    )
+    runtime_root = getattr(controller, "coordination_runtime_root", controller.store.root.parent)
+    protected_paths: list[Path] = [Path(controller.store.root), Path(runtime_root)]
+    monitors: list[dict[str, Any]] = []
+    for row in open_items[:16]:
+        target_key = row.get("target_key")
+        signal_scope: Mapping[str, Any] | None = None
+        if row.get("task_class") == "continuous_monitor" and isinstance(target_key, str) and target_key:
+            try:
+                signal_scope = read_steward_monitor_scope(runtime_root, goal_id, target_key)
+            except (OSError, ValueError, TypeError):
+                signal_scope = None
+        monitors.append(
+            _compact_managed_monitor_entry(
+                row,
+                signal_scope=signal_scope,
+                protected_paths=protected_paths,
+            )
+        )
+    return {
+        "available": True,
+        "goal_id": goal_id,
+        "agent_id": agent_id,
+        "goal_active": bool(health.get("goal_active")),
+        "scheduling_enabled": bool(health.get("scheduling_enabled")),
+        "monitor_count": len(monitors),
+        "monitors": monitors,
+    }

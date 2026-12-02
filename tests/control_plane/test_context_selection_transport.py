@@ -2,11 +2,21 @@
 import argparse
 import hashlib
 import json
+import os
+import shlex
+import tempfile
 
 import pytest
 
+from loopx import cli
 from loopx.cli_commands.quota_capture import read_context_capture
 from loopx.control_plane.quota import turn_envelope
+from loopx.control_plane.turn_driver.decision_capture import (
+    context_capture_read_command,
+    context_selection_binding,
+    write_context_read_reference,
+    write_decision_capture,
+)
 
 
 def captured_reader(tmp_path, value, **options):
@@ -116,3 +126,88 @@ def test_full_reader_stays_independent_of_selection_runtime(tmp_path, transporte
     page = read_context_capture(args)
     assert page["ok"] and page["eof"] and page["content"].encode() == raw
     assert transported_contexts == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="execute the emitted POSIX reader command")
+@pytest.mark.parametrize("mode", ["explicit_cursor", "legacy_pinned_cursor", "session_lookup"])
+def test_selection_runtime_outage_retries_the_original_capture(tmp_path, monkeypatch, capsys, mode):
+    value = {"stop": "Keep the original requirement. 保留原约束🙂 " * 24, "other": 42}
+    path, raw, capture = captured_reader(tmp_path, value)
+    digest = capture.capture_sha256
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+
+    def read_args(command):
+        words = shlex.split(command)
+        return words[words.index("--format"):]
+
+    def run(command):
+        code = cli.main(read_args(command))
+        return code, json.loads(capsys.readouterr().out)
+
+    page_size, output_limit = 256, 12000
+    first = context_capture_read_command(
+        path, digest, select=["/stop"], page_bytes=page_size,
+        max_page_output_bytes=output_limit,
+    )
+    pieces = []
+    if mode == "session_lookup":
+        context = tmp_path / "context"
+        context.mkdir(mode=0o700)
+        session_state = context / "session.json"
+        session = {"session_id": "fixture-session", "cwd": str(tmp_path), "recovery": {
+            "path": str(path), "sha256": digest, "goal_id": "fixture-goal", "agent_id": "fixture-agent",
+        }}
+        write_decision_capture(session_state, session)
+        session_before = session_state.read_bytes()
+        monkeypatch.setenv("CODEX_THREAD_ID", session["session_id"])
+        selected = shlex.join(["loopx", "--format", "json", "quota", "context-read",
+            "--codex-context-dir", str(context), "--goal-id", "fixture-goal", "--agent-id", "fixture-agent",
+            "--select", "/stop", "--page-bytes", str(page_size), "--max-page-output-bytes", str(output_limit)])
+    else:
+        code, page = run(first)
+        assert code == 0 and page["offset"] == 0 and not page["eof"]
+        pieces.append(page["content"])
+        selected = page["next_command"]
+        if mode == "legacy_pinned_cursor":
+            # Historical descriptors pin the digest without materialized paths.
+            # Current descriptors can read their verified paths without the RPC.
+            selection = context_selection_binding(["/stop"], list_fields=False, list_depth=None,
+                sha256=page["selection_sha256"])
+            reference = write_context_read_reference(path, digest, selection=selection)
+            selected = context_capture_read_command(
+                path, digest, offset=page["next_offset"], page_bytes=page_size,
+                max_page_output_bytes=output_limit, reference_file=reference,
+            )
+
+    def unavailable_tempdir():
+        raise FileNotFoundError("private-directory-name")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tempfile, "gettempdir", unavailable_tempdir)
+        code, failure = run(selected)
+    assert code == 1 and failure["ok"] is False
+    assert failure["diagnostic_code"] == "runtime_request_failed"
+    assert "temporary directory" in failure["reason"]
+    assert "private-directory-name" not in json.dumps(failure)
+    assert "content" not in failure
+    retry = failure["recovery_command"]
+
+    if mode == "session_lookup":
+        assert session_state.read_bytes() == session_before
+        other = tmp_path / "other.json"
+        other_digest = write_decision_capture(other, {"stop": "Current session has advanced."})
+        session["recovery"].update(path=str(other), sha256=other_digest)
+        write_decision_capture(session_state, session, publish=os.replace)
+        assert read_args(retry) == read_args(first)
+    else:
+        assert read_args(retry) == read_args(selected)
+
+    while retry:
+        code, page = run(retry)
+        assert code == 0 and page["content"]
+        assert page["offset"] == sum(len(piece.encode()) for piece in pieces)
+        pieces.append(page["content"])
+        retry = page.get("next_command")
+    assert page["eof"]
+    assert json.loads("".join(pieces))["selections"] == [{"pointer": "/stop", "value": value["stop"]}]
+    assert path.read_bytes() == raw

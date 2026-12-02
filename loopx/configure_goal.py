@@ -10,7 +10,11 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .agent_registry import normalize_registered_agents, registered_agent_ids_for_goal
+from .agent_registry import (
+    agent_registration_tokens,
+    normalize_registered_agents,
+    registered_agent_ids_for_goal,
+)
 from .boundary_authority import (
     build_checkpointed_boundary_authority_entry,
     checkpointed_boundary_authority_summary,
@@ -222,19 +226,11 @@ def _clean_domains(values: list[str] | None) -> list[str] | None:
 def _clean_registered_agents(values: list[str] | None) -> list[str] | None:
     if values is None:
         return None
-    agents: list[str] = []
-    for value in values:
-        for part in str(value).split(","):
-            raw_agent = part.strip()
-            if not raw_agent:
-                continue
-            agent = normalize_todo_claimed_by(raw_agent)
-            if not agent:
-                raise ValueError(
-                    "registered agents must be public-safe tokens such as codex-main-control"
-                )
-            if agent not in agents:
-                agents.append(agent)
+    agents, rejected = agent_registration_tokens(values)
+    if rejected:
+        raise ValueError(
+            "registered agents must be public-safe tokens such as codex-main-control"
+        )
     return agents
 
 
@@ -675,7 +671,13 @@ def configure_goal(
         quota_window_hours, field="quota_window_hours"
     )
     max_children = _non_negative_int(max_children, field="max_children")
+    requested_domain_values = allowed_domains
     allowed_domains = _clean_domains(allowed_domains)
+    if requested_domain_values and not allowed_domains:
+        raise ValueError(
+            "--allowed-domain contained only empty or delimiter-only values; pass at "
+            "least one domain, or use --clear-allowed-domains to clear them"
+        )
     if multi_subagent_feature == "off":
         if max_children not in (None, 0):
             raise ValueError(
@@ -685,7 +687,15 @@ def configure_goal(
             raise ValueError(
                 "--multi-subagent-feature off cannot be combined with --allowed-domain"
             )
+    requested_agent_values = registered_agents
     registered_agents = _clean_registered_agents(registered_agents)
+    if requested_agent_values and not registered_agents:
+        # Same rule as register-agent: values that parse to no usable id are an
+        # error, not an implicit request to clear the roster.
+        raise ValueError(
+            "--registered-agent contained only empty or delimiter-only values; pass at "
+            "least one agent id, or use --clear-registered-agents to clear the roster"
+        )
     if peer_task_coordinator is not None:
         peer_task_coordinator = normalize_todo_claimed_by(peer_task_coordinator)
         if not peer_task_coordinator:

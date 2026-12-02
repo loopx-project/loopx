@@ -983,6 +983,7 @@ export function PersonalWorkspacePage({
   const managerChatOpen = selectedWorkspaceRef !== null || selectedGoalTab === "chat";
   const workspaceUnavailable = selectedWorkspaceRef !== null && workspaceConversations?.projects != null && !selectedWorkspaceProject;
   const workspaceTitle = selectedWorkspaceRef ? selectedWorkspaceProject?.title ?? t("workspace.unknownTitle") : null;
+  const [verificationVisit, setVerificationVisit] = useState<{scope: string; count: number} | null>(null);
   function setSelectedGoalTab(view: WorkspaceGoalTab) {
     if (view === "chat" && originalConversation && workspaceConversations?.onOpenOriginal) {
       workspaceConversations.onOpenOriginal(originalConversation.target);
@@ -1023,6 +1024,11 @@ export function PersonalWorkspacePage({
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const channelScrollRef = useRef<HTMLDivElement>(null);
   const followConversationRef = useRef(true);
+  const [followingConversation, setFollowingConversation] = useState(true);
+  const setConversationFollowing = useCallback((following: boolean) => {
+    followConversationRef.current = following;
+    setFollowingConversation(following);
+  }, []);
   const readReturnRef = useRef<string | undefined>(undefined);
   const conversationScrollTopRef = useRef(0);
   const [showLatestMessage, setShowLatestMessage] = useState(false);
@@ -1470,7 +1476,7 @@ export function PersonalWorkspacePage({
   }, [timelineKey, goalDraftTargetChanged]);
   const conversationOpen = (!agentWorkActive || managedWorkActive) && (selectedGoal ? selectedGoalTab === "chat" : managerChatOpen);
   const boundHistory = Boolean(originalConversation);
-  const onReadTimelineMessage = useCallback(() => { followConversationRef.current = false; }, []);
+  const onReadTimelineMessage = useCallback(() => { setConversationFollowing(false); }, [setConversationFollowing]);
   const historyPositionScope = JSON.stringify([selectionScope, conversationKey, selectedAgentId,
     conversationMessageFocus?.sessionId, conversationMessageFocus?.messageId]);
   const [positionedHistoryScope, setPositionedHistoryScope] = useState<string | null>(null);
@@ -1485,7 +1491,7 @@ export function PersonalWorkspacePage({
   const latestMessage = managerMessages.at(-1);
   const latestMessageTextLength = latestMessage?.text.length ?? 0;
   function scrollToLatestMessage() {
-    followConversationRef.current = true;
+    setConversationFollowing(true);
     setShowLatestMessage(false);
     const scroller = channelScrollRef.current;
     if (scroller) {
@@ -1499,7 +1505,7 @@ export function PersonalWorkspacePage({
     const start = scroller ? returnedAnswerStart(scroller) : null;
     if (!scroller || !start || start.key === readReturnRef.current) return false;
     readReturnRef.current = start.key;
-    followConversationRef.current = false;
+    setConversationFollowing(false);
     scroller.scrollTop = start.top;
     conversationScrollTopRef.current = scroller.scrollTop;
     setShowLatestMessage(false);
@@ -1507,7 +1513,7 @@ export function PersonalWorkspacePage({
   }
   useLayoutEffect(() => {
     readReturnRef.current = undefined;
-    followConversationRef.current = !conversationMessageFocus;
+    setConversationFollowing(!conversationMessageFocus);
     conversationScrollTopRef.current = channelScrollRef.current?.scrollTop ?? 0;
     setPositionedHistoryScope(null);
     setShowLatestMessage(false);
@@ -1540,7 +1546,7 @@ export function PersonalWorkspacePage({
     const readQuote = (event: Event) => {
       const details = event.target;
       if (!(details instanceof HTMLDetailsElement) || !details.open || !details.classList.contains("conversation-reply-context")) return;
-      followConversationRef.current = false;
+      setConversationFollowing(false);
       window.cancelAnimationFrame(frame);
       frame = window.requestAnimationFrame(() => details.querySelector("summary")?.scrollIntoView({block: "nearest"}));
     };
@@ -1710,7 +1716,7 @@ export function PersonalWorkspacePage({
     if (selection?.kind === "attention") return { kind: "attention", item: refreshAttention(selection.item, model.attentionHistory ?? model.userTodos) };
     if (selection?.kind === "goal") {
       const currentGoal = workspaceGoals.find((goal) => goal.goalId === selection.item.goalId);
-      return currentGoal ? { item: currentGoal, kind: "goal" } : selection;
+      return currentGoal ? { ...selection, item: currentGoal } : selection;
     }
     if (selection?.kind === "todo") {
       const goal = workspaceGoals.find((goal) => goal.goalId === selection.item.goalId);
@@ -2615,7 +2621,7 @@ export function PersonalWorkspacePage({
       return;
     }
     if (sending) return;
-    followConversationRef.current = true;
+    setConversationFollowing(true);
     setShowLatestMessage(false);
     if (loopxMode?.session_id === conversationSessionId && loopxMode?.enabled && loopxMode.active_turn_id && conversationSessionId) {
       if (pendingImages.length) {
@@ -2938,7 +2944,14 @@ export function PersonalWorkspacePage({
     ? <GoalResearchWorkbench goalId={selectedGoal.goalId} goals={workspaceGoals} onSelectGoal={id => selectGoal(id, "research")}
         onOpenTasks={() => setSelectedGoalTab("tasks")} active={!settingsOpen && selectedGoalTab === "research"}
         zh={locale === "zh-CN"} refreshRevision={historyRefreshRevision} readSourceUrl={researchReadSourceUrl}
-        directoryReadSourceUrl={directoryReadSourceUrl} statusNotice={goalStatusNotice} />
+        directoryReadSourceUrl={directoryReadSourceUrl} statusNotice={goalStatusNotice}
+        showVerification={verificationVisit?.scope === selectionScope ? verificationVisit.count : undefined}
+        verification={{
+          acceptance: workspaceReview.usable ? workspaceReview.snapshot?.acceptance ?? selectedGoal.acceptanceObservation
+            : selectedGoal.acceptanceObservation,
+          lifecycle: selectedGoal.artifactLifecycle,
+          liveAcceptance: !readOnly && !selectedGoal.sourceAccess,
+        }} />
     : goalStatusNotice ?? <ContextHelp label={locale === "zh-CN" ? "来源无研究读取入口" : "Research source unavailable"} icon={CircleHelp}><p role="status">{locale === "zh-CN" ? "此来源尚未提供研究记录的读取入口。" : "This source does not provide a research history endpoint."}</p></ContextHelp>;
   return (
     <>
@@ -3021,7 +3034,7 @@ export function PersonalWorkspacePage({
             mobileNavigationOpen={mobileSidebarOpen}
             allWorkOpen={railScope === selectionScope}
             onOpenAllWork={selectedGoal ? () => {setSelectedGoalTab("overview"); setRailScope(selectionScope);} : undefined}
-            onOpenGoalDetails={selectedGoal ? () => setSelection({ kind: "goal", item: selectedGoal }) : undefined}
+            onOpenGoalDetails={selectedGoal ? (openingControl) => setSelection({ kind: "goal", item: selectedGoal, openingControl }) : undefined}
             onOpenGoalCapabilities={selectedGoal && !readOnly ? () => openSettings({ goalId: selectedGoal.goalId, kind: "settings", tab: "capabilities" }) : undefined}
             onOpenManagerSettings={!readOnly ? () => openSettings({ kind: "settings", tab: "steward" }) : undefined}
             onRefresh={callbacks.onRefresh && !runtimeSourceUnavailable ? () => void refreshWorkspace() : undefined}
@@ -3068,13 +3081,17 @@ export function PersonalWorkspacePage({
               onExecute={(operation, settings) => callbacks.onStartLoopX?.(operation, selectedAgentId, selectedGoalId, settings)}
             /> : null}
           <div className="personal-channel-scroll" data-agent-work={agentWorkActive && !managedWorkActive || undefined} data-active-goal-view={selectedGoal ? selectedGoalTab : undefined} ref={channelScrollRef}
+            // The app owns return/latest anchoring while following. Browser
+            // anchoring can otherwise look like an upward reader scroll when
+            // native history grows. Restore native anchoring while reading.
+            style={conversationOpen && followingConversation ? {overflowAnchor: "none"} : undefined}
             onScroll={(event) => {
               if (!conversationOpen) return;
               const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
               const nearBottom = scrollHeight - scrollTop - clientHeight < 64;
               // Growing content or a shorter viewport is not a reader moving up.
-              if (nearBottom) followConversationRef.current = true;
-              else if (scrollTop < conversationScrollTopRef.current) followConversationRef.current = false;
+              if (nearBottom) setConversationFollowing(true);
+              else if (scrollTop < conversationScrollTopRef.current) setConversationFollowing(false);
               conversationScrollTopRef.current = scrollTop;
               setShowLatestMessage(!nearBottom);
             }}>
@@ -3111,7 +3128,10 @@ export function PersonalWorkspacePage({
                   overview: null, tasks: null, research: researchPanel, files: null, chat: null,
                 } : {
                   overview: <GoalOverview sinceYouLooked={sinceYouLooked?.goalId === selectedGoal.goalId ? sinceYouLooked.delta : null} onMarkSeen={markSeen} onOpenAgentConversation={callbacks.onSelectWorkAgent} railOpen={railScope === selectionScope} onCloseRail={() => setRailScope(null)} digest={workspaceDigest} review={workspaceReview} active={!settingsOpen && selectedGoalTab === "overview"} goal={selectedGoal} items={items} userTodos={model.userTodos} readOnly={readOnly}
-                    onOpenDetails={() => setSelection({ kind: "goal", item: selectedGoal })} onSelect={setSelection} onView={setSelectedGoalTab}
+                    onOpenDetails={(openingControl) => setSelection({ kind: "goal", item: selectedGoal, openingControl })} onSelect={setSelection} onView={setSelectedGoalTab} onOpenVerification={() => {
+                      setVerificationVisit(previous => ({scope: selectionScope, count: (previous?.count ?? 0) + 1}));
+                      setSelectedGoalTab("research");
+                    }}
                     selectedTodoId={drawerSelection?.kind === "todo" ? drawerSelection.item.todoId : null}
                     board={taskBoard(!settingsOpen && selectedGoalTab === "overview")}
                     historyRefreshRevision={historyRefreshRevision} proposals={proposals} onPreview={createPreview} />,

@@ -29,7 +29,8 @@ function relativeLookLabel(iso: string, locale: string): string {
   return new Intl.DateTimeFormat(locale === "zh-CN" ? "zh-CN" : "en", { month: "short", day: "numeric" }).format(then);
 }
 
-export function GoalOverview({ active, goal, items, userTodos, readOnly, onOpenDetails, onSelect, onView, selectedTodoId, board, proposals, onPreview, historyRefreshRevision, review, digest, railOpen, onCloseRail, onOpenAgentConversation, sinceYouLooked, onMarkSeen }: {
+export function GoalOverview({ active, goal, items, userTodos, readOnly, onOpenDetails, onSelect, onView, onOpenVerification, selectedTodoId, board, proposals, onPreview, historyRefreshRevision, review, digest, railOpen, onCloseRail, onOpenAgentConversation, sinceYouLooked, onMarkSeen }: {
+  onOpenVerification: () => void;
   onOpenAgentConversation?: (agentId: string) => void;
   /** Material changes since the owner's last acknowledged look; null when none. */
   sinceYouLooked?: SinceYouLookedDelta | null; onMarkSeen?: () => void;
@@ -38,7 +39,7 @@ export function GoalOverview({ active, goal, items, userTodos, readOnly, onOpenD
   active: boolean; goal: WorkspaceGoal; items: WorkspaceTimelineItem[]; userTodos: WorkspaceModel["userTodos"];
   selectedTodoId: string | null; board: ReactNode; historyRefreshRevision: number;
   proposals: Record<string, WorkspaceActionPreview>; onPreview: (request: WorkspaceActionPreviewRequest) => Promise<WorkspaceActionPreview>;
-  readOnly: boolean; onOpenDetails: () => void; onSelect: (selection: WorkspaceDrawerSelection | null) => void; onView: (view: WorkspaceGoalTab) => void;
+  readOnly: boolean; onOpenDetails: (openingControl: HTMLButtonElement) => void; onSelect: (selection: WorkspaceDrawerSelection | null) => void; onView: (view: WorkspaceGoalTab) => void;
 }) {
   const { t, locale } = useWorkspaceI18n();
   const copy = locale === "zh-CN" ? {
@@ -88,7 +89,7 @@ export function GoalOverview({ active, goal, items, userTodos, readOnly, onOpenD
           {progressNote ? <div className="goal-overview-agent-note"><h3>{copy.agentSummary}</h3><p className="goal-overview-note">{progressNote}</p></div> : null}
         </details> : null}
         <div className="goal-overview-heading">
-          <button onClick={onOpenDetails} type="button"><Info aria-hidden size={14} />{copy.details}</button>
+          <button onClick={(event) => onOpenDetails(event.currentTarget)} type="button"><Info aria-hidden size={14} />{copy.details}</button>
           {run ? <button className="goal-overview-run" type="button" onClick={() => onSelect({ kind: "run", item: run.run })}>{copy.execution}<ArrowRight aria-hidden size={15} /></button> : null}
         </div>
         <WorkerReadback goal={goal} zh={locale === "zh-CN"} onViewTasks={() => onView("tasks")}/>
@@ -109,8 +110,14 @@ export function GoalOverview({ active, goal, items, userTodos, readOnly, onOpenD
         {moreAttention ? <button className="goal-overview-more" type="button" onClick={() => onView("tasks")}>{copy.tasks}{totalAttention !== null ? ` (${totalAttention})` : ""}<ArrowRight aria-hidden size={14} /></button> : null}
       </section> : null}
       map={readOnly ? <ContextHelp label={locale === "zh-CN" ? "来源读取范围" : "Source reading scope"} icon={CircleHelp}><p className="goal-work-scope">{copy.remote}</p></ContextHelp> : <DeliveryWorkMap goal={goal} userTodos={userTodos} review={review} onSelect={onSelect} selectedTodoId={selectedTodoId}/>}/>
-    {readOnly ? <GoalAcceptanceObservationCard goal={goal} overview />
+    {readOnly ? <><GoalAcceptanceObservationCard goal={goal} overview />
+      {goal.sourceAccess ? <button className="goal-overview-more" type="button" onClick={onOpenVerification}>
+        {locale === "zh-CN" ? "在研究中查看验证证据" : "Read verification evidence in Research"}<ArrowRight size={14} aria-hidden />
+      </button> : null}</>
       : <OverviewDeliveryEvidence key={`delivery:${goal.goalId}`} review={review} zh={locale === "zh-CN"}>
+        <button className="goal-overview-more" type="button" onClick={onOpenVerification}>
+          {locale === "zh-CN" ? "在研究中查看验证证据" : "Read verification evidence in Research"}<ArrowRight size={14} aria-hidden />
+        </button>
         <DeliveryReviewContent review={review} hideWorkMap hideAcceptanceContract active={active} goal={goal} items={items} userTodos={userTodos} onSelect={onSelect} />
       </OverviewDeliveryEvidence>}
   </section>;

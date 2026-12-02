@@ -3,6 +3,7 @@ import {execFileSync} from "node:child_process";
 import {mkdtemp, readFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {resolve} from "node:path";
+import {setTimeout as delay} from "node:timers/promises";
 import {resolveTestPython} from "../../scripts/test-python.mjs";
 import {outputDir, packaged, repoRoot} from "./fixture.mjs";
 import {startHistoryOwner} from "./research-history.mjs";
@@ -40,9 +41,11 @@ from loopx.capabilities.explore.result_log import build_explore_node_event, buil
 goal='synthetic-record-search'
 events=[build_explore_node_event(goal_id=goal,node_id='question',title='Synthetic candidate comparison',recorded_at='2026-01-01T00:00:00Z')]
 for index in range(75):
+    recorded_at={68:'2026-03-03T01:15+0200',69:'2026-03-03T01:20:30+0200',70:'2026-03-02T10:15',71:'2026-03-02T10:15Z',72:'2026-03-03T01:05+02:00',73:'2026-02-30T16:00:00Z',74:'2026-03-03T01:00:00+02:00'}.get(index,'2026-01-01T01:00:00Z')
+    refs={68:['synthetic:compact-minute'],69:['synthetic:compact-second'],70:['synthetic:unzoned'],71:['synthetic:minute-z'],72:['synthetic:minute-offset'],73:['synthetic:invalid-calendar'],74:['synthetic:valid-offset']}.get(index,[])
     events.append(build_explore_finding_event(goal_id=goal,node_id='question',finding_id=f'finding-{index}',
         title=f'Candidate {index} — '+('研究问题与完整原始结论 / original question and retained evidence. '*3)+'END OF ORIGINAL TITLE',summary='Original observation; complete costs remain unknown.',
-        status='tentative',recorded_at='2026-01-01T01:00:00Z'))
+        status='tentative',recorded_at=recorded_at,evidence_refs=refs))
 measurement=dict(metric='Synthetic score', unit='points', higher_is_better=True, comparison_scope='synthetic:fixed', input_revision='input:v1', evaluation_ref='method:v1', candidate_ref='candidate:amber', evidence_ref='result:amber')
 events.append(build_explore_finding_event(goal_id=goal,node_id='question',finding_id='retained-finding',
     title='Earlier negative observation',summary='质量下降 — original negative evidence for candidate amber.',
@@ -88,18 +91,27 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       const search = history.getByRole("searchbox", {name: "Search research records"});
       const results = history.locator(".research-record-search");
       const downloadButton = results.getByRole("button", {name: "Download matches (JSON)", exact: true});
+      // Chromium admits ten rapid downloads per frame in a one-second burst.
+      // Pace actual test inputs so recovery exercises the same document and
+      // every export still crosses the real browser download boundary.
+      const minimumDownloadIntervalMs = 110;
+      let lastDownloadAt = -Infinity;
+      const downloadAfter = async trigger => {
+        const remaining = Math.ceil(lastDownloadAt + minimumDownloadIntervalMs - performance.now());
+        if (remaining > 0) await delay(remaining);
+        const [file] = await Promise.all([page.waitForEvent("download"), trigger()]);
+        lastDownloadAt = performance.now();
+        return file;
+      };
       const download = async () => {
-        const received = page.waitForEvent("download");
-        await downloadButton.click();
-        const file = await received;
+        const file = await downloadAfter(() => downloadButton.click());
         assert.match(file.suggestedFilename(), /^report-research-synthetic-[a-z-]+-readback\.json$/);
         return JSON.parse(await readFile(await file.path(), "utf8"));
       };
       const report = async () => {
         await results.getByRole("combobox", {name: "Download format"}).selectOption("md");
-        const received = page.waitForEvent("download");
-        await results.getByRole("button", {name: "Download reading report", exact: true}).click();
-        const file = await received;
+        const button = results.getByRole("button", {name: "Download reading report", exact: true});
+        const file = await downloadAfter(() => button.click());
         assert.match(file.suggestedFilename(), /-readback\.md$/);
         const text = await readFile(await file.path(), "utf8");
         await results.getByRole("combobox", {name: "Download format"}).selectOption("json");
@@ -141,11 +153,64 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.equal(all.goal_id, "synthetic-record-search");
       assert.equal(all.records.length, 79, "Download includes matches beyond both HTTP and display paging");
       assert.deepEqual(all.coverage, {loaded_records: 79, exported_records: 79, history_complete: true, refresh_failed: false});
+      // A date slice must find originals beyond the 50-row display page and
+      // use the same selection in both downloads, without losing the read scope.
+      await results.getByLabel("Recorded from (UTC)").fill("2026-01-02");
+      await results.getByLabel("Recorded through (UTC)").fill("2026-01-03");
+      const dateSlice = await download();
+      assert.equal(dateSlice.records.length, 2);
+      assert.deepEqual(dateSlice.filters, {query: "", status: "", from: "2026-01-02", to: "2026-01-03"});
+      assert.equal(dateSlice.coverage.loaded_records, 79);
+      assert(dateSlice.records.every(row => row.result_id === "retained-finding"));
+      const dateReport = await report();
+      assert.match(dateReport, /Recorded dates.*UTC/);
+      assert.equal((dateReport.match(/^## \d+\./gm) ?? []).length, 2);
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({width, height: 900});
+        await results.evaluate(element => element.scrollIntoView({block: "start"}));
+        assert(await results.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+        await page.screenshot({path: resolve(outputDir, `research-record-dates-${width}.png`), animations: "disabled"});
+      }
+      await page.reload();
+      await results.getByLabel("Recorded from (UTC)").waitFor();
+      assert.equal(await results.getByLabel("Recorded from (UTC)").inputValue(), "2026-01-02");
+      assert.equal((await download()).records.length, 2);
+      await results.getByLabel("Recorded from (UTC)").fill("2026-01-04");
+      await results.getByRole("alert").getByText("The start date must not be after the end date.").waitFor();
+      assert(await downloadButton.isDisabled());
+      await results.getByRole("button", {name: "Clear filters", exact: true}).click();
+      await page.setViewportSize({width: 1440, height: 900});
+      // Validate original calendar fields before converting offsets: February
+      // 30 must not be silently read as March 2 in the drawer or either export.
+      await results.getByLabel("Recorded from (UTC)").fill("2026-03-02");
+      await results.getByLabel("Recorded through (UTC)").fill("2026-03-02");
+      await results.getByRole("status", {name: /^5 matches in 79 loaded records/}).waitFor();
+      const strictDates = await download();
+      assert.equal(strictDates.records.length, 5);
+      assert.deepEqual(strictDates.records.map(row => row.recorded_at).sort(), ["2026-03-02T10:15Z", "2026-03-03T01:00:00+02:00", "2026-03-03T01:05+02:00", "2026-03-03T01:15+0200", "2026-03-03T01:20:30+0200"]);
+      assert.deepEqual(strictDates.records.flatMap(row => row.evidence_refs).sort(), ["synthetic:compact-minute", "synthetic:compact-second", "synthetic:minute-offset", "synthetic:minute-z", "synthetic:valid-offset"]);
+      const strictReport = await report();
+      assert.equal((strictReport.match(/^## \d+\./gm) ?? []).length, 5);
+      assert.match(strictReport, /synthetic:valid-offset/);
+      assert.match(strictReport, /synthetic:compact-minute/);
+      assert.match(strictReport, /synthetic:compact-second/);
+      assert.match(strictReport, /synthetic:minute-z/);
+      assert.match(strictReport, /synthetic:minute-offset/);
+      assert.doesNotMatch(strictReport, /synthetic:invalid-calendar|synthetic:unzoned|2026-02-30/);
+      await results.getByRole("button", {name: "Clear filters", exact: true}).click();
+      const unfilteredDates = await download();
+      assert(unfilteredDates.records.some(row => row.recorded_at === "2026-02-30T16:00:00Z"));
+      assert(unfilteredDates.records.some(row => row.recorded_at === "2026-03-02T10:15"));
       const fullReport = await report();
       assert.equal((fullReport.match(/^## \d+\./gm) ?? []).length, 79);
       assert.match(fullReport, /\*\*Value:\*\* Unknown/);
       assert.match(fullReport, /\*\*Value:\*\* 0/);
       assert.match(fullReport, /candidate:amber-v3/);
+      assert.match(fullReport.replaceAll("\\", ""), /2026-02-30T16:00:00Z/);
+      assert.match(fullReport, /synthetic:invalid-calendar/);
+      assert.match(fullReport, /synthetic:unzoned/);
+      await results.getByLabel("Recorded from (UTC)").fill("2026-01-02");
+      await results.getByLabel("Recorded through (UTC)").fill("2026-01-03");
       await search.fill("AMBER-V1 run:old");
       await results.getByRole("status", {name: /^1 matches in 79 loaded records/}).waitFor();
       assert.equal(await results.locator("li").count(), 1, "Search reaches beyond both the display limit and HTTP page boundary");
@@ -166,7 +231,7 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       await results.getByRole("status", {name: /^1 matches in 79 loaded records/}).waitFor();
       await results.locator(".research-history-records > li > details > summary").click();
       const selected = await download();
-      assert.deepEqual(selected.filters, {query: "AMBER-V1 run:old", status: "refuted"});
+      assert.deepEqual(selected.filters, {query: "AMBER-V1 run:old", status: "refuted", from: "2026-01-02", to: "2026-01-03"});
       assert.equal(selected.records.length, 1);
       assert.equal(selected.records[0].summary, "质量下降 — original negative evidence for candidate amber.");
       assert.deepEqual(selected.records[0].evidence_refs, ["candidate:amber-v1"]);
@@ -195,10 +260,40 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.match(await comparison.innerText(), /candidate:amber-v2/);
       assert.deepEqual(await comparison.locator(".explore-measurement-reading strong").allTextContents(), ["Not measured", "0"]);
       const versionSelect = comparison.getByRole("combobox", {name: "Compare with"});
+      const comparisonDownload = async (format = "json") => {
+        const button = comparison.getByRole("button", {name: format === "json" ? "Download comparison (JSON)" : "Download comparison report (Markdown)", exact: true});
+        const file = await downloadAfter(() => button.click());
+        assert.match(file.suggestedFilename(), /research-comparison-.*-readback\.(json|md)$/);
+        const text = await readFile(await file.path(), "utf8");
+        return format === "json" ? JSON.parse(text) : text;
+      };
+      const pair = await comparisonDownload();
+      assert.deepEqual(pair.selected_record, selected.records[0]);
+      assert.equal(pair.comparison_record.run_id, "run:new", "The comparison outside the search is exported");
+      assert.equal(pair.selected_record.measurements[0].value, null);
+      assert.equal(pair.comparison_record.measurements[0].value, 0);
+      assert.deepEqual(pair.coverage, {loaded_records: 79, exported_records: 2, history_complete: true, refresh_failed: false});
+      assert(pair.changed_fields.includes("measurements"));
       await versionSelect.selectOption({index: 1});
       await comparison.getByText("Unmeasured follow-up", {exact: true}).waitFor();
       assert.match(await comparison.innerText(), /candidate:amber-v3/);
       assert.doesNotMatch(await comparison.innerText(), /candidate:amber-v2/);
+      const alternate = await comparisonDownload();
+      assert.equal(alternate.comparison_record.run_id, "run:follow-up");
+      assert.deepEqual(alternate.selected_record, pair.selected_record);
+      const comparisonReport = await comparisonDownload("md");
+      assert.match(comparisonReport, /质量下降|original negative evidence/);
+      assert.match(comparisonReport, /candidate:amber-v3/);
+      assert.doesNotMatch(comparisonReport, /candidate:amber-v2/);
+      assert.match(comparisonReport, /not matched evaluations/);
+      await page.evaluate(() => {
+        const original = URL.createObjectURL;
+        URL.createObjectURL = () => {URL.createObjectURL = original; throw new Error("Synthetic comparison download interruption");};
+      });
+      await comparison.getByRole("button", {name: "Download comparison (JSON)", exact: true}).click();
+      await comparison.getByRole("alert").waitFor();
+      assert.deepEqual((await comparisonDownload()).comparison_record, alternate.comparison_record);
+      assert.equal(await comparison.getByRole("alert").count(), 0);
       await versionSelect.selectOption({index: 0});
       await comparison.getByText("Later observation", {exact: true}).waitFor();
       const includeUnchanged = comparison.getByRole("checkbox", {name: "Include unchanged fields"});
@@ -253,6 +348,13 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       assert.equal(await results.locator("li").count(), 1);
       const stale = await download();
       assert.equal(stale.coverage.refresh_failed, true);
+      await comparisonSummary.click();
+      const stalePair = await comparisonDownload();
+      assert.equal(stalePair.coverage.refresh_failed, true);
+      assert.deepEqual(stalePair.selected_record, pair.selected_record);
+      assert.match(await comparisonDownload("md"), /Failed; previously read records retained/);
+      await comparisonSummary.click();
+      assert.deepEqual(stale.filters, selected.filters);
       assert.equal(await history.locator(".research-phase").count(), 3, "A failed refresh retains the last complete time range");
       assert.match(await report(), /Failed; previously read records retained/);
       await comparisonSummary.click();
@@ -361,7 +463,17 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       // Revisit an earlier row while several entries remain open. The order
       // they were expanded and the position of the keyboard reader can differ.
       const otherSummaries = results.locator(".research-record-entry > summary");
-      for (const index of [0, 1, 2]) await otherSummaries.nth(index).press("Enter");
+      await otherSummaries.first().press("Enter");
+      const expansion = await otherSummaries.evaluateAll(summaries => {
+        for (const summary of summaries.slice(1)) summary.click();
+        summaries[1].focus();
+        const state = JSON.parse(new URL(location.href).searchParams.get("research_records"));
+        return {
+          expected: summaries.map(summary => summary.closest("[data-research-record]").dataset.researchRecord),
+          persisted: state.expanded,
+        };
+      });
+      assert.deepEqual(expansion.persisted, expansion.expected, "Reload can recover every activated entry immediately");
       const readingSummary = otherSummaries.nth(1);
       await readingSummary.focus();
       const readingId = await readingSummary.evaluate(el => el.closest("[data-research-record]").dataset.researchRecord);
@@ -447,15 +559,13 @@ Path(sys.argv[2]).write_text(json.dumps({'goal_id':other,'display_name':'Other s
       await page.screenshot({path: resolve(outputDir, "research-record-sources-390.png"), animations: "disabled"});
       await results.getByRole("button", {name: "清除筛选"}).click();
       const chineseDownload = results.getByRole("button", {name: "下载匹配记录（JSON）", exact: true});
-      const received = page.waitForEvent("download");
       await chineseDownload.focus();
-      await page.keyboard.press("Enter");
-      assert.equal(JSON.parse(await readFile(await (await received).path(), "utf8")).records.length, 79);
+      const chineseFile = await downloadAfter(() => page.keyboard.press("Enter"));
+      assert.equal(JSON.parse(await readFile(await chineseFile.path(), "utf8")).records.length, 79);
       await results.getByRole("combobox", {name: "下载格式"}).selectOption("md");
-      const chineseReport = page.waitForEvent("download");
       await results.getByRole("button", {name: "下载阅读报告", exact: true}).focus();
-      await page.keyboard.press("Enter");
-      const reportText = await readFile(await (await chineseReport).path(), "utf8");
+      const chineseReport = await downloadAfter(() => page.keyboard.press("Enter"));
+      const reportText = await readFile(await chineseReport.path(), "utf8");
       assert.match(reportText, /^# 研究记录报告/);
       assert.match(reportText, /\*\*数值:\*\* 未知/);
       assert.match(reportText, /\*\*数值:\*\* 0/);

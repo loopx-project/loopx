@@ -101,6 +101,40 @@ the effect projection, scheduler/automation execution data and
 `interaction_contract.cli_channel` remain with the outer executor. The model
 view resolves existing replan authoring and Explore guidance references before
 hiding their outer owner, preserving the original scalar values and text.
+Operators can read release readiness and completed Todo archive warnings in
+quota/status and the original capture. The built-in Worker view omits these
+maintenance directions.
+Recognized unconfigured recall keeps its Goal, Agent and disabled status.
+Known empty pre-turn observations keep their hook, capability and status.
+The full readbacks stay with the executor. Available context, failed
+observations, required reads and extended readbacks reach the Worker intact.
+Work-context delivery keeps scoped Todo records, their provider revision and
+record digest. The canonical Todo reader supplies the field dictionary for
+both registered read formats. Unknown formats retain their supplied metadata.
+For ordinary admitted work, matching recognized ready lease preparations stay
+with the launcher and settlement reader. The Worker retains the admitted task,
+scope, required reads and validation conditions. Unready, differing and
+extended preparations stay in the task view.
+When admitted `steering_audit_then_one_step` carries the standard mixed
+accounting clause, that clause stays with the executor and the TypeScript
+source check enables the built-in work-segment guidance in the Worker prompt:
+check direction, then choose the largest coherent work segment it can reliably
+complete and verify given its capabilities, budget, admitted task, scope and
+execution profile (`one_step` is a work segment, not a single operation, and a
+Todo groups related steps toward one verifiable outcome). Unrecognized policy
+text stays in the task view untouched without substituting that guidance,
+because it can carry additional constraints.
+When admitted ordinary work carries the standard owner-only blocker rule in
+`todo_write_hint`, command templates and queue section headings remain with the
+outer executor while the TypeScript source check enables the Todo rules owner's
+Worker disposition requirements in the prompt: report verified owner-only
+blockers for `user_gate` even when noted in Next Action (non-blocking requests
+belong in `user_action`), split mixed work and isolate the smallest blocked Todo,
+give the owner the exact action and verification check, and continue runnable
+independent work or identify a useful independent successor from Goal acceptance
+before yielding. Custom `todo_write_hint.rule` text and non-ordinary turns
+retain the original `rule` in `task_context` (still isolating CLI templates and
+section headers) without substituting the built-in guidance.
 The model receives the original `source_decision_hash`, reader references and
 `source_schema_version`; that hash commits the original source, not the task
 view. Inline task context does not require a filesystem read of a private
@@ -120,7 +154,27 @@ reader when needed.
 范围、执行要求和未知新增信息。来源绑定、effect projection、scheduler/automation
 执行数据及 `interaction_contract.cli_channel` 留在外层执行器。
 来源中指向外层 owner 的 replan 编写和 Explore 指导引用在隐藏该 owner 前展开，
-保留原始标量和文本。模型仍收到原始
+保留原始标量和文本。操作方在 quota/status 和原始 capture 中读取发布资格和已完成
+Todo 归档提醒。内置 Worker 视图省略这两条维护指令。能识别的未配置召回保留
+Goal、Agent 和停用状态。已知的空观察
+保留钩子、能力和状态。完整回执留在外层执行器。有可用上下文、观察失败、必需读取
+或扩展回执时，Worker 仍收到完整内容。工作上下文保留作用域内的 Todo、读取版本和记录摘要。
+两种已登记格式的字段表由 canonical Todo 读取入口提供，未知格式保留其元数据。
+普通任务准入后，完全一致且可识别的就绪租约记录留在启动和结算入口。Worker 保留已准入
+任务、范围、必需读取与验证条件。未就绪、有差异或带扩展字段的记录继续交付给 Worker。
+当获准执行的 `steering_audit_then_one_step` 携带标准混合扣额条款时，该条款
+留在执行器，由 TypeScript 来源校验开启内置提示中的工作段指导：先核对方向，再按
+自身能力、预算、已准入任务、范围和执行要求，选择能可靠完成并验证的最大连贯工作段
+（`one_step` 指一个工作段而非单次操作，同一可验证结果的相关操作归在一个 Todo）。
+无法识别的策略原文继续完整交付给 Worker 且不以该指导替代，因为它可能带有额外约束。
+当普通任务准入后的 `todo_write_hint` 携带标准所有者阻塞处置规则时，写入命令
+模板与队列标题留在外层执行器，TypeScript 来源校验通过 Todo 规则 owner 在内置
+Worker 提示中保留阻塞报告与继续工作的必要条件：确认属于所有者的阻塞时立即作为
+`user_gate` 报告（即使已在 Next Action 记述；非阻塞请求归入 `user_action`），拆分混合工作并
+隔离最小受阻 Todo，向所有者提供具体动作与验真检查，并在交还前继续独立可做的工作或从
+Goal acceptance 中识别独立后继；自定义 `todo_write_hint.rule` 文本及非普通模式保留原
+`rule`（同时继续隔离命令模板与标题）而不以内置提示替代。
+模型仍收到原始
 `source_decision_hash`、reader 引用和 `source_schema_version`；该 hash 绑定原始
 来源，不绑定任务视图。已内联的任务上下文不要求 sandbox 读取不可访问的私有 capture，
 缺少必需证据仍暂停依赖该证据的工作。此呈现不是 adapter 请求，也不授予权限、结算或
@@ -135,11 +189,24 @@ plan** JSON block retains the complete source contract, session and transaction
 that the same explicit JSON detail view exposes. Read the full source for
 requirements or evidence beyond the summary; neither view authorizes execution.
 The default short Markdown view and recorded v0 rendering remain unchanged.
+Both detail formats include `host.supported_capabilities` when the selected
+Turn host has a registered descriptor. Read current launchability from
+`managed_executor` and the planned session action from `session`.
+Without an explicit `--execution-mode`, the selected host sets the plan's
+mode. DSH and `generic-cli` default to `isolated-headless`. Codex CLI and
+Claude Code default to `interactive-visible`. For headless Claude execution,
+select `generic-cli` and supply a typed adapter to `turn run-once`.
 
 使用 `loopx turn plan --include-transaction-detail --format markdown` 检查是否应运行、
 有效动作、原因及已选工作的摘要。**Full plan** JSON 块保留同一显式 JSON 详情视图中的
 完整来源合同、session 与 transaction。摘要之外的要求与证据须查看完整来源；两种视图
 均不授予执行权限。默认简短 Markdown 视图与历史 v0 呈现保持原样。
+所选 Turn 宿主有已注册描述符时，两种详情均包含 `host.supported_capabilities`。
+当前能否启动见 `managed_executor`，本轮会话动作见 `session`。
+省略 `--execution-mode` 时，计划按所选宿主决定默认模式。DSH 和 `generic-cli`
+默认使用 `isolated-headless`。Codex CLI 和 Claude Code 默认使用
+`interactive-visible`。如需无头执行 Claude，选择 `generic-cli`，并向
+`turn run-once` 提供符合契约的适配器。
 
 The example uses the repository's TraeX adapter and an integration-supplied
 validator. The two programs separate the executor's completion claim from
@@ -172,10 +239,26 @@ Turn request/result objects and that CLI's prompt, session, and output model.
 Raw transcript text, process exit zero, and the host's own completion claim are
 never sufficient validation.
 
+For Claude Code, use the native `/loop` path for an attached session. For
+headless `turn run-once`, select `generic-cli` and supply a Claude adapter that
+implements the typed stdin/stdout contract above.
+
+Claude Code 的附着会话通过原生 `/loop` 运行。用 `turn run-once` 无头执行时，
+选择 `generic-cli`，并提供实现上述标准输入输出契约的 Claude 适配器。
+
 The TraeX reference adapter (`traex exec`) renders the checked complete
 request and accepts the shared typed result fields. LoopX owns Goal and Todo
-authority, independent validation, writeback and quota. For another generic
-adapter, verify that the installed version accepts v1 before declaring it with
+authority, independent validation, writeback and quota. For the public TRAE
+CLI, add `"--traex-bin","traecli"` to the adapter command array. The selected
+binary must support `exec -` for reading the complete prompt from stdin,
+`--output-schema`, and `--output-last-message`.
+
+公版 TRAE CLI 可在适配器命令数组中加 `"--traex-bin","traecli"`。
+所选版本须支持通过 `exec -` 从标准输入读取完整提示，以及
+`--output-schema` 和 `--output-last-message`。
+
+For another generic adapter, verify that the installed version accepts v1
+before declaring it with
 `--host-adapter-request-schema`. A missing or incompatible declaration stops
 a v1 invocation before the adapter process starts.
 
@@ -184,8 +267,31 @@ the adapter, use a v0-compatible adapter and omit the declaration or pass
 `loopx_turn_host_request_v0`. Recovery with a saved typed result continues
 without launching an adapter.
 
-A DeepSeek Harness adapter lives in the `loopx.dsh_goal_mode` subpackage
-(run with `python -m loopx.dsh_goal_mode`; the legacy
+New generic and built-in Codex CLI v1 Turns on POSIX bind the original
+capture's byte digest in
+`detail_ref.captured_decision.sha256`. The shared model renderer exposes
+`detail_ref.context_read` for details needed during the Turn. Add one
+`--select '<pointer>'` per known field in the same command. If a pointer is
+rejected, use `recovery_command` to locate it in the same capture and correct
+the selection. Follow `next_command` through the remaining pages when needed.
+In a restricted built-in Codex CLI session, the shell uses the existing local
+stdio transport for the reader and its continuation commands.
+The reader checks the digest on every read. If the capture is missing or its
+digest differs, restore the original before dependent work. The v1 adapter
+still receives its complete inline `work_contract`, and
+`detail_ref.full_decision` still returns the original JSON for existing readers.
+
+POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
+绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
+细节。在同一命令中为每个已知字段加一个 `--select '<pointer>'`。路径定位失败时，
+按 `recovery_command` 在同一份捕获中查找并修正选择。必要时沿 `next_command`
+读取余页。受沙箱限制的内置 Codex CLI shell 用现有的本地 stdio 传输运行读命令和续读命令。
+读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
+v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
+`detail_ref.full_decision` 读取原始 JSON。
+
+A DeepSeek Harness adapter lives in the `loopx.hosts.dsh` subpackage
+(run with `python -m loopx.hosts.dsh`; the legacy
 `scripts/dsh_turn_host_adapter.py` launcher still works); it uses
 the optional `deepseek-harness-sdk` Python client to run one bounded dsh session
 and parses the final assistant JSON message into the same typed Turn result.
@@ -610,11 +716,17 @@ does not bypass controller completion validation, lease conflicts or quota gates
 Pre-execution failures retain known Turn-start hook writes without claiming Host
 execution. Normal successful/replayed `effects` remain invocation-scoped.
 
+When a prior unsettled Turn blocks `run-once`, `resume_turn_instance_id` names
+the original Turn with a verified dispatch journal. Receipt-only recovery keeps
+the owning guard or typed closeout instructions in `next_cli_actions`.
+
 中文：`recorded_effects` 是原 Turn 的持久观察，不是本次检查或恢复又发生了副作用。
 `null` 表示未知：已登记 Host attempt 不等于模型已启动，`prepared` 不等于写回或扣额
 已提交。异常返回保留原错误/恢复身份，以同一 TS owner 的只读 `journal_observation`
 区分本次调用与原 Turn；读回失败不猜测“没有执行”。按原恢复判定和 provider 回执
 继续，不能因 CLI 报错新建任务重跑模型，也不放松验收、租约或扣额门禁。
+原 Turn 未结算而阻止 `run-once` 时，`resume_turn_instance_id` 指向已核实派发日志
+的原 Turn。只有准入回执的恢复沿 `next_cli_actions` 提供的原准入或类型化收口指引继续。
 检查与写入共用原 TS prepared-intent 合同，校验步骤、形状、状态、effect 身份和
 阶段绑定。未知或畸形 intent 阻断原恢复判定，不能建议重调 Host；保留合法身份与
 阶段已经证明的执行事实，其余返回未知而非 `false`。不放松原 writer 的空 map
@@ -1177,6 +1289,39 @@ Host invocation. Use a fresh instance ID for a new admission.
 当前校验与写回后恢复流程保持；失败重试仍受既有有界策略约束。若包含 key 的回包丢失，可用
 `--resume-turn-instance-id ID` 按原 Goal、Agent 和轮次定位唯一 journal，再进入相同
 恢复流程。历史缺失、不可读或不唯一时停在 Host 调用前。新准入使用新轮次 ID。
+
+When opted in with `--context-strategy-mode auto` (default `off`; an explicit `off`
+from the CLI or benchmark worker overrides any Goal-level policy), the
+continuation/settlement Turn piggybacks an optional
+`context_strategy_proposal_json` field onto the existing host result without an
+extra model call. Read-only planning (`turn plan --include-transaction-detail`)
+opens existing SQLite stores in read-only mode without creating tables or
+mutating database bytes. The Agent may leave the field empty (`KeepRaw`,
+preserving live prefix KV-cache reuse) or propose `KeepRaw`, `FoldToReceipt`, or
+`EpochReset` with bounded failure facts, open obligations, and an optional
+read-only `next_command`. LoopX records the Agent's proposal, the selected
+host's physical `HostCapabilities` carrier, and Core's verified adoption
+separately: active raw-trace dependencies, unsettled or repair outcomes, native
+resumes that retain prior history without replacement, unsafe/failed prefetch
+probes, or net token savings below cold-prefix amortization deterministically
+retain `KeepRaw`. Before dispatching a staged `EpochReset`, both planning and
+`run-once` revalidate the current scope, staged source digest, and native
+session/rollout provenance—retaining `resume` and omitting the rejected handoff
+if the source moved—and failed-candidate rollback restores the backed-up
+binding under the native session lock only if the persisted binding is still
+that candidate.
+
+中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
+显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
+`context_strategy_proposal_json`，不增加独立模型调用；只读规划预览（`turn plan
+--include-transaction-detail`）以只读连接访问既有 SQLite 库，不建表、不改数据库字节。Agent
+可留空以维持 `KeepRaw`（保持当前前缀与 KV cache 复用），或在边界处提议 `KeepRaw`、
+`FoldToReceipt` 或 `EpochReset`，附带受界失败事实、未结义务与可选只读 `next_command`。
+LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式与 Core 核验采用结果：凡存在
+原始反例依赖、未结算或待修复结果、原生续跑仍保留旧历史、预取探测不安全／失败，或扣减冷前缀摊销后的净
+token 节省不足时，一律回退 `KeepRaw`。在投递已暂存 `EpochReset` 前，规划与 `run-once` 共用来源
+核验（校验当前作用域、来源摘要及原生会话／rollout 一致性），来源失效时续用原会话并省去已拒交接；新会话
+候选若校验失败，仅在原生会话锁下确认当前绑定仍为本次候选时才恢复备份，保留并发提交的较新绑定。
 
 ## Adapter Requirements
 

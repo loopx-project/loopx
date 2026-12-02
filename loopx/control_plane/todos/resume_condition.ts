@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { completionDependencyCycles } from "./completion_dependency.ts";
 
-import { readGoalRolloutEventSnapshot } from "../rollout_receipt_log.ts";
+import { readGoalRolloutEventSnapshotWithStat } from "../rollout_receipt_log.ts";
+import type { ReceiptLogStat } from "../runtime/receipt_log_snapshot.ts";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { monitorScopeGeneration, normalizeMonitorChangeScope } from "./monitor_scope.ts";
 import {
+  jsonObject,
   optionalNonEmptyString,
   requireInteger,
   requireJsonObject,
@@ -459,21 +461,43 @@ export function compactTodoResumeMergeEvidence(items: unknown[], events: readonl
   return [...facts.values()];
 }
 
+export interface RolloutLogReadWitness {
+  readonly logPath: string;
+  readonly stat: ReceiptLogStat;
+  readonly stable: boolean;
+}
+
+export interface TodoResumeRolloutReadOptions {
+  readonly onRolloutLogRead?: (witness: RolloutLogReadWitness) => void;
+}
+
 /** Host transport supplies the existing Goal log location, never a display
  * tail as complete evidence. The pure evaluator and all non-local callers keep
  * their existing request shape and semantics. No Todo or log is written here.
  */
-export async function readTodoResumeRolloutEvents(request: JsonObject): Promise<readonly JsonObject[]> {
+export async function readTodoResumeRolloutEvents(
+  request: JsonObject,
+  options?: TodoResumeRolloutReadOptions,
+): Promise<readonly JsonObject[]> {
   if (request.rollout_event_source === undefined) {
     return Array.isArray(request.rollout_events) ? request.rollout_events as JsonObject[] : [];
   }
   const source = requireJsonObject(request.rollout_event_source, "rollout_event_source");
   const runtimeRoot = requireNonEmptyString(source.runtime_root, "runtime_root");
   const goalId = requireNonEmptyString(source.goal_id, "goal_id");
-  return (await readGoalRolloutEventSnapshot(runtimeRoot, goalId))?.events ?? [];
+  const result = await readGoalRolloutEventSnapshotWithStat(runtimeRoot, goalId);
+  options?.onRolloutLogRead?.({
+    logPath: result.logPath,
+    stat: result.stat,
+    stable: result.stable,
+  });
+  return result.snapshot?.events ?? [];
 }
 
-export async function evaluateTodoResumeConditionsFromSource(value: unknown): Promise<JsonObject> {
+export async function evaluateTodoResumeConditionsFromSource(
+  value: unknown,
+  options?: TodoResumeRolloutReadOptions,
+): Promise<JsonObject> {
   const request = requireJsonObject(value, "todo_resume_evaluation_request");
   const evaluated = evaluateTodoResumeConditions(request); // Reject bad input before IO.
   if (request.rollout_event_source === undefined) return evaluated;
@@ -481,7 +505,7 @@ export async function evaluateTodoResumeConditionsFromSource(value: unknown): Pr
   const waits = items.some(raw => parseResumeWhen(raw.resume_when)?.kind === "pr_merged");
   if (!waits) return evaluated;
   return evaluateTodoResumeConditions({...request, rollout_events: [
-    ...compactTodoResumeMergeEvidence(items, await readTodoResumeRolloutEvents(request)),
+    ...compactTodoResumeMergeEvidence(items, await readTodoResumeRolloutEvents(request, options)),
     ...(Array.isArray(request.rollout_events) ? request.rollout_events : []),
   ]});
 }
@@ -654,20 +678,42 @@ function diagnosedCondition(condition: JsonObject, waitingTodoId: string): JsonO
   };
 }
 
-/** Positive wait proof for consumers that may relax supervision. Historical
- * absence of an invalid marker is not proof of a valid, identified target. */
-export function resumeConditionHasKnownPendingTarget(condition: JsonObject, waitingTodo: JsonObject): boolean {
+function matchingResumeCondition(condition: JsonObject, waitingTodo: JsonObject): ResumeSpec | null {
   const spec = parseResumeWhen(waitingTodo.resume_when);
-  if (!spec || condition.resume_when !== spec.normalized || condition.kind !== spec.kind
-    || (condition.target !== undefined && condition.target !== spec.target)) return false;
-  if (condition.schema_version !== "todo_resume_condition_v0" || condition.satisfied !== false
+  return spec && condition.schema_version === "todo_resume_condition_v0"
+    && condition.resume_when === spec.normalized && condition.kind === spec.kind
+    && (condition.target === undefined || condition.target === spec.target) ? spec : null;
+}
+
+function runtimeResumeClock(condition: JsonObject, target: string) {
+  const scheduled = resumeTimestamp(target);
+  const evaluated = resumeTimestamp(String(condition.evaluated_at ?? ""));
+  return scheduled && evaluated && condition.clock_provider === "runtime_clock"
+    && condition.scheduled_for === scheduled.iso ? {scheduled, evaluated} : null;
+}
+
+/** The same clock deadline still identifies an earlier observation after it becomes due. */
+export function todoResumeClockDeadline(todo: JsonObject): bigint | null {
+  const condition = jsonObject(todo.resume_condition);
+  const spec = condition && matchingResumeCondition(condition, todo);
+  if (!condition || spec?.kind !== "resume_at"
+      || diagnoseTodoResumeCondition(condition, String(todo.todo_id)).state === "invalid") return null;
+  const clock = runtimeResumeClock(condition, spec.target);
+  return clock && condition.satisfied === (clock.evaluated.microseconds >= clock.scheduled.microseconds)
+    ? clock.scheduled.microseconds : null;
+}
+
+/** Validate the pending dependency facts used by a Turn's blocked receipt. */
+export function resumeConditionHasRegisteredPendingTarget(
+  condition: JsonObject, waitingTodo: JsonObject,
+): boolean {
+  const spec = matchingResumeCondition(condition, waitingTodo);
+  if (!spec || condition.satisfied !== false
     || diagnoseTodoResumeCondition(condition, String(waitingTodo.todo_id)).state !== "pending") return false;
   if ((spec.kind === "todo_done" || spec.kind === "monitor_changed")
     && (condition.target_todo_id !== spec.target || spec.target === waitingTodo.todo_id)) return false;
   switch (spec.kind) {
     case "todo_done":
-      // A blocked prerequisite is still identified unfinished work. Waiting
-      // for its completion neither resolves its blocker nor resumes its owner.
       return ["open", "deferred", "blocked"].includes(String(condition.target_status))
         && ["advancement_task", "user_gate", "user_action", "blocker"].includes(String(condition.target_task_class))
         && (condition.target_archive_state === null || condition.target_archive_state === "active");
@@ -691,18 +737,28 @@ export function resumeConditionHasKnownPendingTarget(condition: JsonObject, wait
       return false;
     }
     case "resume_at": {
-      const scheduled = resumeTimestamp(spec.target);
-      const evaluated = resumeTimestamp(String(condition.evaluated_at ?? ""));
-      return scheduled !== null && evaluated !== null
-        && condition.clock_provider === "runtime_clock"
-        && condition.scheduled_for === scheduled.iso
+      const clock = runtimeResumeClock(condition, spec.target);
+      return clock !== null && clock.evaluated.microseconds < clock.scheduled.microseconds
         && condition.material_change === false
         && condition.material_change_generation === 0
-        && condition.resume_receipt === null
-        && evaluated.microseconds < scheduled.microseconds;
+        && condition.resume_receipt === null;
     }
     default: return false;
   }
+}
+
+/** A blocked advancement target can defer supervision when another lane owns it. */
+export function resumeConditionHasKnownPendingTarget(
+  condition: JsonObject, waitingTodo: JsonObject, agentId: string | null = null,
+): boolean {
+  if (!resumeConditionHasRegisteredPendingTarget(condition, waitingTodo)) return false;
+  if (condition.kind !== "todo_done" || condition.target_status !== "blocked" ||
+      condition.target_task_class !== "advancement_task") return true;
+  const normAgent = (value: unknown) => typeof value === "string"
+    ? value.trim().toLowerCase().replaceAll(" ", "-") || null : null;
+  const owner = normAgent(agentId) ?? normAgent(waitingTodo.claimed_by);
+  const targetClaim = normAgent(condition.target_claimed_by);
+  return targetClaim !== null && targetClaim !== owner;
 }
 
 export function evaluateTodoResumeConditions(value: unknown): JsonObject {

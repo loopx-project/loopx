@@ -535,19 +535,23 @@ def test_validated_completion_continues_from_fresh_active_goal_frontier() -> Non
     _assert_markers(payload, "run_now")
 
 
+def _continue_after_receipt(receipt):
+    return decide_loop_disposition(
+        turn_receipt=receipt,
+        quota_decision=_envelope(
+            should_run=True,
+            predecessor_turn_key=receipt.turn_key,
+        ),
+    )
+
+
 def test_active_goal_completion_cannot_reselect_completed_todo() -> None:
     receipt = _validated_receipt(
         result_kind=LoopXTurnResultKind.VALIDATED_COMPLETION,
         continuation="active_goal",
     )
     with pytest.raises(ValueError, match="reselected the completed Todo"):
-        decide_loop_disposition(
-            turn_receipt=receipt,
-            quota_decision=_envelope(
-                should_run=True,
-                predecessor_turn_key=receipt.turn_key,
-            ),
-        )
+        _continue_after_receipt(receipt)
 
 
 def test_validated_progress_with_budget_runs_now() -> None:
@@ -593,22 +597,12 @@ def test_validated_progress_without_delivery_decision_waits() -> None:
 def test_validated_progress_without_bounded_budget_raises() -> None:
     receipt = _validated_receipt(result_kind=LoopXTurnResultKind.VALIDATED_PROGRESS)
     with pytest.raises(ValueError, match="bounded turn budget"):
-        decide_loop_disposition(
-            turn_receipt=receipt,
-            quota_decision=_envelope(
-                should_run=True, predecessor_turn_key=receipt.turn_key
-            ),
-        )
+        _continue_after_receipt(receipt)
 
 
 def test_repair_receipt_routes_to_repair() -> None:
     receipt = _validated_receipt(result_kind=LoopXTurnResultKind.REPAIR_REQUIRED)
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
     _assert_markers(payload, "repair")
 
 
@@ -645,12 +639,7 @@ def test_user_action_from_receipt_wins() -> None:
     receipt = _validated_receipt(
         result_kind=LoopXTurnResultKind.USER_ACTION_REQUIRED
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
     _assert_markers(payload, "user_action_required")
 
 
@@ -705,23 +694,13 @@ def test_validated_no_followup_wins_over_decision_user_action() -> None:
 
 def test_wait_receipt_waits() -> None:
     receipt = _validated_receipt(result_kind=LoopXTurnResultKind.WAIT)
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
     _assert_markers(payload, "wait")
 
 
 def test_iteration_failure_stops_without_retry_or_successor() -> None:
     receipt = _validated_receipt(result_kind=LoopXTurnResultKind.ITERATION_FAILED)
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "stop")
     assert payload["stop_scope"] == "iteration"
@@ -738,12 +717,7 @@ def test_iteration_failure_stops_without_retry_or_successor() -> None:
 def test_failure_receipts_route_to_repair(failure_kind: str) -> None:
     kind = LoopXTurnResultKind(failure_kind)
     receipt = _validated_receipt(result_kind=kind)
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
     _assert_markers(payload, "repair")
     assert failure_kind in str(payload["reason"])
 
@@ -764,12 +738,7 @@ def test_retryable_host_failure_waits_with_same_turn_backoff(
         result_kind=LoopXTurnResultKind.HOST_FAILURE,
         host_failure=build_host_failure_record(failure_kind, attempt=1),
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "wait")
     assert payload["retry_continuation"] == {
@@ -793,12 +762,7 @@ def test_exhausted_host_retry_budget_routes_to_repair(failure_kind: str) -> None
         result_kind=LoopXTurnResultKind.HOST_FAILURE,
         host_failure=build_host_failure_record(failure_kind, attempt=3),
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "repair")
     assert "exhausted" in str(payload["reason"])
@@ -814,12 +778,7 @@ def test_exhausted_quota_failure_routes_to_repair_without_retry_metadata() -> No
             "retryable": False,
         },
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True, predecessor_turn_key=receipt.turn_key
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "repair")
     assert "retry_continuation" not in payload
@@ -833,13 +792,7 @@ def test_output_budget_failure_routes_to_repair_without_retry_metadata() -> None
             attempt=1,
         ),
     )
-    payload = decide_loop_disposition(
-        turn_receipt=receipt,
-        quota_decision=_envelope(
-            should_run=True,
-            predecessor_turn_key=receipt.turn_key,
-        ),
-    )
+    payload = _continue_after_receipt(receipt)
 
     _assert_markers(payload, "repair")
     assert "retry_continuation" not in payload
@@ -1484,3 +1437,43 @@ def test_request_receipt_keeps_its_exact_subject_without_granting_todo_lineage()
         todo_id="todo-existing", turn_instance_id="request-turn")
     with pytest.raises(ValueError, match="original request identity"):
         ValidatedTurnReceipt.from_execution(execution, request_identity=todo_identity)
+
+
+def test_decide_loop_disposition_shares_single_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.turn_driver import loop_controller
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    orig_controller = loop_controller._controller_result
+
+    def spy_controller(operation: str, **facts: object) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_controller(operation, **facts)
+
+    monkeypatch.setattr(loop_controller, "_controller_result", spy_controller)
+
+    budget = BoundedTurnBudget(
+        lineage={"goal_id": "g1", "agent_id": "a1", "todo_id": "t1"},
+        max_turns=3,
+        completed_turns=0,
+    )
+    orig_to_mapping = BoundedTurnBudget.to_mapping
+
+    def spy_budget(self: BoundedTurnBudget) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_to_mapping(self)
+
+    monkeypatch.setattr(BoundedTurnBudget, "to_mapping", spy_budget)
+
+    payload = decide_loop_disposition(
+        turn_receipt=None,
+        quota_decision=_envelope(should_run=True),
+        bounded_turn_budget=budget,
+    )
+    assert payload["disposition"] == "run_now"
+    assert len(revisions) == 2
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

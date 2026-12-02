@@ -1,6 +1,7 @@
 /** Disposable parsing acceleration; the bytes on disk remain the authority. */
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
@@ -44,10 +45,13 @@ export interface ReceiptLogSnapshot {
   readonly unterminatedRecordLine: number | null;
 }
 
-interface Prefix extends ReceiptLogSnapshot {
+interface ParsedPrefix extends ReceiptLogSnapshot {
   readonly bytes: number;
-  readonly digest: string;
   readonly lines: number;
+}
+
+interface Prefix extends ParsedPrefix {
+  readonly digest: string;
 }
 
 // Bound retained source volume and the number of histories. This is not a
@@ -56,6 +60,7 @@ const MAX_RETAINED_BYTES = 128 * 1024 * 1024;
 const MAX_RETAINED_LOGS = 4;
 const prefixes = new Map<string, Prefix>();
 let retainedBytes = 0;
+const decoding = new Map<string, { bytes: Buffer; result: Promise<ReceiptLogSnapshot> }>();
 
 function digest(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -127,15 +132,224 @@ function decodeLine(line: string, schemaVersion?: string): JsonObject {
   return freezeRecord(record);
 }
 
+async function parseThrough(
+  bytes: Buffer, completeBytes: number, reusable: ParsedPrefix | null,
+  schemaVersion: string | undefined, recoveryKeys: readonly string[],
+): Promise<ParsedPrefix> {
+  const records = reusable ? [...reusable.records] : [];
+  const recordLines = reusable ? [...reusable.recordLines] : [];
+  const malformedLines = reusable ? [...reusable.malformedLines] : [];
+  let firstErrorLine = reusable?.firstErrorLine ?? null;
+  let lines = reusable?.lines ?? 0;
+  let offset = reusable?.bytes ?? 0;
+  let batchStart = offset;
+  // The append owner drops uncommitted torn bytes before it writes its own
+  // row, so this prefix can only end on a finished row. Any rewrite (including
+  // that drop) still fails the digest check and lands here as a cold read.
+  while (offset < completeBytes) {
+    const end = bytes.indexOf(10, offset);
+    const raw = bytes.subarray(offset, end);
+    const line = strictUtf8(raw);
+    lines += 1;
+    let record: JsonObject | null = null;
+    if (line === null) {
+      firstErrorLine ??= lines;
+      const recovered = jsonLineMembers(raw, recoveryKeys);
+      if (recovered.members.length > 0 || recovered.unreadable.length > 0 ||
+        recovered.ambiguous || recovered.lostKeyName) {
+        malformedLines.push(freezeMalformed({ line: lines, ...recovered }));
+      }
+    } else if (line.trim()) {
+      try {
+        record = decodeLine(line, schemaVersion);
+      } catch {
+        firstErrorLine ??= lines;
+        const recovered = jsonLineMembers(raw, recoveryKeys);
+        if (recovered.members.length > 0 || recovered.unreadable.length > 0 ||
+          recovered.ambiguous || recovered.lostKeyName) {
+          malformedLines.push(freezeMalformed({ line: lines, ...recovered }));
+        }
+      }
+    }
+    if (record !== null) {
+      records.push(record);
+      recordLines.push(lines);
+    }
+    offset = end + 1;
+    // Cold/rebuilt histories must let the shared server service other sockets.
+    if (offset - batchStart >= 1024 * 1024) {
+      await setImmediate();
+      batchStart = offset;
+    }
+  }
+  return Object.freeze({
+    records: Object.freeze(records),
+    recordLines: Object.freeze(recordLines),
+    malformedLines: Object.freeze(malformedLines),
+    firstErrorLine, lines, unterminatedRecordLine: null,
+    bytes: completeBytes,
+  });
+}
+
+export type ReceiptLogStat = {
+  readonly exists: boolean;
+  readonly dev: string | null;
+  readonly ino: string | null;
+  readonly size: number;
+  readonly mtime_ns: string | null;
+  readonly ctime_ns: string | null;
+  readonly mtime_ms: string | null;
+};
+
+export interface ReceiptLogSnapshotWithStat {
+  readonly snapshot: ReceiptLogSnapshot | null;
+  readonly stat: ReceiptLogStat;
+  readonly stable: boolean;
+}
+
+export const MISSING_RECEIPT_LOG_STAT: ReceiptLogStat = Object.freeze({
+  exists: false,
+  dev: null,
+  ino: null,
+  size: 0,
+  mtime_ns: null,
+  ctime_ns: null,
+  mtime_ms: null,
+});
+
+function formatReceiptLogStat(info: BigIntStats): ReceiptLogStat {
+  if (info.size < 0n || info.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("receipt log size exceeds safe integer range");
+  }
+  return Object.freeze({
+    exists: true,
+    dev: String(info.dev),
+    ino: String(info.ino),
+    size: Number(info.size),
+    mtime_ns: String(info.mtimeNs),
+    ctime_ns: String(info.ctimeNs),
+    mtime_ms: String(info.mtimeMs),
+  });
+}
+
+function bigIntStatsMatch(left: BigIntStats, right: BigIntStats): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+async function safePathStat(path: string): Promise<BigIntStats | null> {
+  try {
+    return await stat(path, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export function isReceiptLogStat(value: unknown): value is ReceiptLogStat {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.exists !== "boolean") return false;
+  if (typeof raw.size !== "number" || !Number.isSafeInteger(raw.size) || raw.size < 0) return false;
+  const optionalString = (item: unknown) => item === null || typeof item === "string";
+  return (
+    optionalString(raw.dev) &&
+    optionalString(raw.ino) &&
+    optionalString(raw.mtime_ns) &&
+    optionalString(raw.ctime_ns) &&
+    optionalString(raw.mtime_ms)
+  );
+}
+
+export function receiptLogStatsEqual(left: ReceiptLogStat, right: ReceiptLogStat): boolean {
+  return (
+    left.exists === right.exists &&
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtime_ns === right.mtime_ns &&
+    left.ctime_ns === right.ctime_ns &&
+    left.mtime_ms === right.mtime_ms
+  );
+}
+
+export async function statReceiptLog(path: string): Promise<ReceiptLogStat> {
+  const info = await safePathStat(path);
+  return info === null ? MISSING_RECEIPT_LOG_STAT : formatReceiptLogStat(info);
+}
+
 /**
- * Read fresh bytes on EVERY invocation. Only reuse a parsed newline-terminated
- * prefix after hashing those exact bytes. Rewrites, rotation, truncation and
- * same-size edits all remain observable, including edits to an old
- * identity-conflicting receipt.
+ * Read fresh bytes on EVERY invocation and bind the returned stat strictly to
+ * the exact open file descriptor snapshot consumed during parsing.
+ * Only reuse a parsed newline-terminated prefix after hashing those exact bytes.
+ * Rewrites, rotation, truncation and same-size edits all remain observable,
+ * including edits to an old identity-conflicting receipt.
  * Never cache an unterminated tail: an append can finish its UTF-8 character or
  * JSON token. The tail still participates in this read, including strict errors.
  * Cache loss/eviction/restart affects cost only, never the returned facts.
  */
+export async function readReceiptLogSnapshotWithStat(
+  path: string,
+  schemaVersion?: string,
+  recoveryKeys: readonly string[] = [],
+): Promise<ReceiptLogSnapshotWithStat> {
+  const key = JSON.stringify([resolve(path), schemaVersion ?? null, recoveryKeys]);
+  const pre = await safePathStat(path);
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(path);
+  } catch (error) {
+    forget(key);
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      const postMissing = await safePathStat(path);
+      return {
+        snapshot: null,
+        stat: MISSING_RECEIPT_LOG_STAT,
+        stable: pre === null && postMissing === null,
+      };
+    }
+    throw error;
+  }
+  const post = await safePathStat(path);
+  const stable =
+    pre !== null &&
+    post !== null &&
+    bigIntStatsMatch(pre, post) &&
+    BigInt(bytes.length) === pre.size;
+  const consumedStat = stable ? formatReceiptLogStat(pre) : MISSING_RECEIPT_LOG_STAT;
+  const snapshot = await decodeReceiptLogBytes(bytes, key, schemaVersion, recoveryKeys, stable);
+  return { snapshot, stat: consumedStat, stable };
+}
+
+async function decodeReceiptLogBytes(
+  bytes: Buffer,
+  key: string,
+  schemaVersion: string | undefined,
+  recoveryKeys: readonly string[],
+  stable: boolean,
+): Promise<ReceiptLogSnapshot> {
+  // Each caller owns a fresh read. Only coalesce large, byte-identical reads
+  // with the same decode contract while the original parse is still running.
+  if (!stable || bytes.length < 1024 * 1024 || bytes.length > MAX_RETAINED_BYTES) {
+    return parseSnapshot(bytes, key, schemaVersion, recoveryKeys, stable);
+  }
+  const active = decoding.get(key);
+  if (active && bytes.equals(active.bytes)) return active.result;
+  const result = parseSnapshot(bytes, key, schemaVersion, recoveryKeys, true);
+  if (active || decoding.size >= MAX_RETAINED_LOGS) return result;
+  decoding.set(key, { bytes, result });
+  try {
+    return await result;
+  } finally {
+    decoding.delete(key);
+  }
+}
+
 export async function readReceiptLogSnapshot(
   path: string,
   schemaVersion?: string,
@@ -150,80 +364,40 @@ export async function readReceiptLogSnapshot(
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
+  return decodeReceiptLogBytes(bytes, key, schemaVersion, recoveryKeys, true);
+}
+
+async function parseSnapshot(
+  bytes: Buffer, key: string, schemaVersion: string | undefined, recoveryKeys: readonly string[],
+  rememberPrefix = true,
+): Promise<ReceiptLogSnapshot> {
   const completeBytes = bytes.lastIndexOf(10) + 1;
   const prior = prefixes.get(key);
+  // The rollout log and run index are usually read together. When whole
+  // histories compete for the retained-byte budget, leave room for a peer.
+  // Preserve a larger already-resident prefix when the same log grows.
+  const otherBytes = retainedBytes - (prior?.bytes ?? 0);
+  const limit = otherBytes + completeBytes <= MAX_RETAINED_BYTES
+    ? completeBytes : Math.max(MAX_RETAINED_BYTES / 2, prior?.bytes ?? 0);
+  const retainedEnd = limit >= completeBytes ? completeBytes : bytes.lastIndexOf(10, limit - 1) + 1;
   let reusable: Prefix | null = null;
-  let completeDigest: string | undefined;
-  if (prior !== undefined && prior.bytes <= completeBytes) {
+  let retainedDigest: string | undefined;
+  if (prior !== undefined && prior.bytes <= retainedEnd) {
     const hash = createHash("sha256").update(bytes.subarray(0, prior.bytes));
-    const hasSuffix = prior.bytes < completeBytes;
-    // Check the current prefix before reusing decoded rows. If more rows follow,
-    // finalize a copy so the full digest can continue from those exact bytes.
+    const hasSuffix = prior.bytes < retainedEnd;
     const prefixDigest = (hasSuffix ? hash.copy() : hash).digest("hex");
     if (prefixDigest === prior.digest) reusable = prior;
-    completeDigest = hasSuffix
-      ? hash.update(bytes.subarray(prior.bytes, completeBytes)).digest("hex")
+    retainedDigest = hasSuffix
+      ? hash.update(bytes.subarray(prior.bytes, retainedEnd)).digest("hex")
       : prefixDigest;
   }
-  let prefix: Prefix;
-  if (reusable !== null && reusable.bytes === completeBytes) {
-    prefix = reusable;
-  } else {
-    const records = reusable ? [...reusable.records] : [];
-    const recordLines = reusable ? [...reusable.recordLines] : [];
-    const malformedLines = reusable ? [...reusable.malformedLines] : [];
-    let firstErrorLine = reusable?.firstErrorLine ?? null;
-    let lines = reusable?.lines ?? 0;
-    let offset = reusable?.bytes ?? 0;
-    let batchStart = offset;
-    // The append owner drops uncommitted torn bytes before it writes its own
-    // row, so this prefix can only end on a finished row. Any rewrite (including
-    // that drop) still fails the digest check and lands here as a cold read.
-    while (offset < completeBytes) {
-      const end = bytes.indexOf(10, offset);
-      const raw = bytes.subarray(offset, end);
-      const line = strictUtf8(raw);
-      lines += 1;
-      let record: JsonObject | null = null;
-      if (line === null) {
-        firstErrorLine ??= lines;
-        const recovered = jsonLineMembers(raw, recoveryKeys);
-        if (recovered.members.length > 0 || recovered.unreadable.length > 0 ||
-          recovered.ambiguous || recovered.lostKeyName) {
-          malformedLines.push(freezeMalformed({ line: lines, ...recovered }));
-        }
-      } else if (line.trim()) {
-        try {
-          record = decodeLine(line, schemaVersion);
-        } catch {
-          firstErrorLine ??= lines;
-          const recovered = jsonLineMembers(raw, recoveryKeys);
-          if (recovered.members.length > 0 || recovered.unreadable.length > 0 ||
-            recovered.ambiguous || recovered.lostKeyName) {
-            malformedLines.push(freezeMalformed({ line: lines, ...recovered }));
-          }
-        }
-      }
-      if (record !== null) {
-        records.push(record);
-        recordLines.push(lines);
-      }
-      offset = end + 1;
-      // Cold/rebuilt histories must let the shared server service other sockets.
-      if (offset - batchStart >= 1024 * 1024) {
-        await setImmediate();
-        batchStart = offset;
-      }
-    }
-    prefix = Object.freeze({
-      records: Object.freeze(records),
-      recordLines: Object.freeze(recordLines),
-      malformedLines: Object.freeze(malformedLines),
-      firstErrorLine, lines, unterminatedRecordLine: null,
-      bytes: completeBytes, digest: completeDigest ?? digest(bytes.subarray(0, completeBytes)),
-    });
-  }
-  remember(key, prefix);
+  const retained = reusable !== null && reusable.bytes === retainedEnd ? reusable : Object.freeze({
+    ...await parseThrough(bytes, retainedEnd, reusable, schemaVersion, recoveryKeys),
+    digest: retainedDigest ?? digest(bytes.subarray(0, retainedEnd)),
+  });
+  if (rememberPrefix) remember(key, retained);
+  const prefix = retainedEnd === completeBytes ? retained
+    : await parseThrough(bytes, completeBytes, retained, schemaVersion, recoveryKeys);
   const tail = strictUtf8(bytes.subarray(completeBytes));
   if (tail === null) {
     return Object.freeze({
