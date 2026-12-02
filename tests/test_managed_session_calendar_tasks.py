@@ -1180,10 +1180,16 @@ def test_lost_result_ack_requires_one_exact_readable_commit(steward, tmp_path, m
         assert store.load_turn(session["session_id"], failed["turn_id"]) == failed
 
 
-def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, tmp_path, monkeypatch):
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, "sqlite")
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, tmp_path, monkeypatch, provider):
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
+
+    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
     fixed_clock(monkeypatch)
     _, runtime, *_ = steward
+    source_root = runtime.coordination_runtime_root
+    spend_before = _spend_run_count(source_root, goal_id=actor["goal_id"])
+    assert spend_before > 0
     script = tmp_path / "calendar-model.py"
     script.write_text(script.read_text().replace('"result_kind": "validated_completion"', '"result_kind": "validated_progress"'))
     with settings_server(steward) as request:
@@ -1194,12 +1200,12 @@ def test_partial_progress_keeps_period_open_without_an_automatic_retry(steward, 
         # as a completed calendar period or permission to invoke it again.
         native = completed["response"]["native_loopx"]
         assert native["ok"] is False and native.get("status") != "committed", completed
-        assert native["journal_observation"]["recorded_effects"]["quota_spent"] is False
         service = SessionCalendarTasks(runtime)
         assert not service.health(session["session_id"])["completion_verified"]
         calls = capture.read_bytes()
         runtime._steward_monitor_next_check.clear()
         assert not pump_steward_monitors(runtime) and capture.read_bytes() == calls
+        assert _spend_run_count(source_root, goal_id=actor["goal_id"]) == spend_before
         journal = read_cadence_journal(runtime_root=runtime.coordination_runtime_root, goal_id=actor["goal_id"])
         assert not journal.get("task_completion") and journal["publication"] is None
         assert service._todo(service.selected(session["session_id"])["actor"], journal["window"])["status"] == "open"
