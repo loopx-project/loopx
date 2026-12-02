@@ -190,8 +190,6 @@ def handle_todo_command(
         renderer = render_planning_batch_markdown
     elif args.todo_command == "receipt":
         renderer = _render_todo_receipt
-    elif args.todo_command == "result-read":
-        renderer = itemgetter("text")
     goal_ref: dict[str, str] | None = None
     settlement_identity: SettlementIdentity | None = None
     try:
@@ -303,6 +301,7 @@ def handle_todo_command(
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
             )
+            renderer = itemgetter("text")
         elif args.todo_command == "project-markdown":
             validate_todo_project_markdown_options(args)
             registry = load_registry(registry_path)

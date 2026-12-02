@@ -265,6 +265,7 @@ override 继续优先。[链接收尾回归](../../../tests/test_quota_bound_wai
 
 从链接入口执行 `todo receipt` 和 `todo result-read` 时也解析该来源。
 来源恢复后，两个只读入口分别返回原操作回执和已验收的结果字节。
+来源缺失时，Markdown 和 JSON 都返回诊断。
 显式 runtime 选择优先。[File 和 SQLite 回读](../../../tests/control_plane/test_todo_completion_result_projection.py)
 
 App 和 Lark 返回原生报告或定时任务结果前，共用 Core 现有的 Turn 回执校验。成果回执须匹配原 Goal、Agent、Todo 和 Turn 的结算身份，涵盖同一份冻结报告从已保存候选稿恢复的路径。恢复若无需启动 Host 即可补齐剩余效果，从原 Turn 日志核对完整写回与扣额。App 日历的首次回复保留在原 Turn，待 Core 回执通过校验且唯一的原结果事件与回复一致后发布。回执暂时读不到时，日历配置仍可读。证明恢复后，由原 Turn 归档回复，沿用已经执行的 Host 结果。Chat 响应丢失后，Lark 可以从原事件读回已提交结果。发布仍校验冻结正文和原受众。

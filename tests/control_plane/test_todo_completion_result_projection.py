@@ -45,7 +45,10 @@ Narrative before the projection stays owner-authored.
 """
 
 
-def _cli(project_root: Path, registry: Path, runtime: Path | None, provider: str, *arguments: str):
+def _cli(
+    project_root: Path, registry: Path, runtime: Path | None, provider: str,
+    *arguments: str, markdown: bool = False,
+):
     env = dict(os.environ)
     env.setdefault("LOOPX_USAGE_PING", "0")
     if provider == "sqlite":
@@ -58,8 +61,7 @@ def _cli(project_root: Path, registry: Path, runtime: Path | None, provider: str
             "--registry",
             str(registry),
             *(("--runtime-root", str(runtime)) if runtime is not None else ()),
-            "--format",
-            "json",
+            *(() if markdown else ("--format", "json")),
             *arguments,
         ],
         cwd=project_root,
@@ -69,7 +71,7 @@ def _cli(project_root: Path, registry: Path, runtime: Path | None, provider: str
         check=False,
         env=env,
     )
-    return process.returncode, json.loads(process.stdout)
+    return process.returncode, process.stdout if markdown else json.loads(process.stdout)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -247,12 +249,16 @@ def test_completion_result_stays_canonical_and_projection_recovers(
             code, declined = _cli(REPO_ROOT, linked_registry, None, provider, *args)
             assert code == 1 and declined["ok"] is False, declined
             assert "source_registry is unavailable" in declined["error"], declined
+        code, error = _cli(REPO_ROOT, linked_registry, None, provider, *result_args, markdown=True)
+        assert code == 1 and "source_registry is unavailable" in error, error
     finally:
         hidden.rename(registry)
     assert [
         _cli(REPO_ROOT, linked_registry, None, provider, *args)
         for args in commands
     ] == direct_reads
+    code, rendered = _cli(REPO_ROOT, linked_registry, None, provider, *result_args, markdown=True)
+    assert (code, rendered) == (0, result_body + "\n")
     assert source_events.read_bytes() == before_events
     assert not rollout_event_log_path(projection_root, "goal-a").exists()
     assert state.read_text(encoding="utf-8") == displayed

@@ -273,8 +273,9 @@ replan. [Todo receipt regression](../../../tests/control_plane/test_quota_settle
 
 The linked `todo receipt` and `todo result-read` entries also resolve that
 source. Once it is reachable again, the commands return the original operation
-receipt and accepted result bytes through their read-only contracts. Explicit
-runtime selection takes precedence. [File and SQLite readback](../../../tests/control_plane/test_todo_completion_result_projection.py)
+receipt and accepted result bytes through their read-only contracts. A missing
+source returns a diagnostic in both Markdown and JSON. Explicit runtime
+selection takes precedence. [File and SQLite readback](../../../tests/control_plane/test_todo_completion_result_projection.py)
 
 App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.
 
