@@ -254,12 +254,26 @@ def test_independent_result_reconnects_and_revalidates_without_goal_binding(serv
     journals = []
 
     def complete_after_validation(row, binding):
+        assert row["status"] == "turn_returned"
         path = turn_journal_path(runner.root, goal_id=runner.goal_id, turn_key=row["turn_key"])
         before = load_turn_journal(path)
         assert before["status"] == "in_progress"
         assert before["task_validation"]["status"] == "passed"
         assert before["completed_phases"] == ["host_execute", "typed_result", "validation"]
         assert not demo.canonical_tasks(root)[todo_id]["done"]
+
+        premature = runner._run_turn_once(
+            runner.path("independent-1"), row, binding, "--resume-turn-key", row["turn_key"],
+        )
+        assert premature["status"] == "in_progress", premature
+        assert premature["resume_turn_key"] == row["turn_key"]
+        assert not any(premature["effects"].values())
+        retained = load_turn_journal(path)
+        assert retained["status"] == "in_progress"
+        assert retained["task_validation"] == before["task_validation"]
+        assert retained["completed_phases"] == before["completed_phases"]
+        assert not demo.canonical_tasks(root)[todo_id]["done"]
+
         journals.append(path)
         complete(row, binding)
 

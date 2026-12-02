@@ -1126,7 +1126,7 @@ def _task_validation_stage(
     journal: dict[str, Any],
     persist_journal: JournalPersist,
     effects: dict[str, bool],
-    defer_progress_settlement: bool,
+    defer_progress_settlement: Callable[[], bool] | None,
 ) -> tuple[list[str], dict[str, Any] | None]:
     turn = interpret_turn_result_packet(result)
     kind = LoopXTurnResultKind(turn.observation.decision)
@@ -1583,7 +1583,7 @@ def run_loopx_turn_once(
     scheduler: Scheduler | None = None,
     post_settlement: PostSettlement | None = None,
     settlement_admission: Callable[[], AbstractContextManager] | None = None,
-    defer_progress_settlement: bool = False,
+    defer_progress_settlement: Callable[[], bool] | None = None,
     admit_start: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     confirm_start: Callable[[], None] | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,

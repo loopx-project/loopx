@@ -953,7 +953,7 @@ def execute_turn_run_once(
 
         request_locator = payload.get("delegation_operation_locator")
         settlement_admission = None
-        defer_progress_settlement = False
+        defer_progress_settlement: Callable[[], bool] | None = None
         if settlement_identity.request_subject is not None:
             if not isinstance(request_locator, dict):
                 raise ValueError("request Turn is missing its original delegation locator")
@@ -966,10 +966,13 @@ def execute_turn_run_once(
         elif args.execute and settlement_identity.todo_id and isinstance(request_locator, dict):
             from ..control_plane.collaboration.delegation_context import awaiting_delegated_todo_completion
 
-            defer_progress_settlement = awaiting_delegated_todo_completion(
-                request_locator, settlement_identity,
-                registry_path=registry_path, runtime_root=runtime_root, workspace=project,
-            )
+            def defer_delegated_progress() -> bool:
+                return awaiting_delegated_todo_completion(
+                    request_locator, settlement_identity,
+                    registry_path=registry_path, runtime_root=runtime_root, workspace=project,
+                )
+
+            defer_progress_settlement = defer_delegated_progress
 
         if args.host == "codex-cli" and goal_admission is not None:
             request_lifetime = settlement_admission or nullcontext

@@ -1,7 +1,7 @@
 """Public execution readback shared by preview, settlement and recovery paths."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from . import subagent_execution_topology as subagent
@@ -21,14 +21,15 @@ def deferred_progress_payload(
     plan: Mapping[str, Any],
     journal: Mapping[str, Any],
     effects: Mapping[str, bool],
-    defer_progress_settlement: bool,
+    defer_progress_settlement: Callable[[], bool] | None,
 ) -> dict[str, Any] | None:
     if (
-        not defer_progress_settlement
+        defer_progress_settlement is None
         or journal.get("status") != "in_progress"
         or journal.get("result_kind") != LoopXTurnResultKind.VALIDATED_PROGRESS.value
         or journal.get("completed_phases") != list(TRANSACTION_PHASES[:3])
         or _mapping(journal.get("task_validation")).get("status") != "passed"
+        or not defer_progress_settlement()
     ):
         return None
     # The delegation owner completes the bound Todo under the original

@@ -215,10 +215,28 @@ def _operation_for_turn(locator: dict, identity, *, registry_path: Path, runtime
 
 
 def awaiting_delegated_todo_completion(locator: dict, identity, **context) -> bool:
-    _, _, row = _operation_for_turn(locator, identity, **context)
-    # A running worker first returns its validated Turn. After recording
-    # that return, the operation owner completes the Todo and resumes settlement.
-    return row["status"] == "running"
+    service, _, row = _operation_for_turn(locator, identity, **context)
+    if row["status"] == "running":
+        return True
+    if row["status"] != "turn_returned":
+        return False
+
+    from ..todos.contract import TODO_STATUS_DONE
+    from ..todos.list_readback import list_goal_todos
+
+    # Returning validation and completing the Todo are separate durable events.
+    # An exact resume in between them must leave the validated journal usable.
+    completion = list_goal_todos(
+        registry_path=service.registry, runtime_root_arg=str(service.root),
+        goal_id=identity.goal_id, todo_id=identity.todo_id,
+        include_archived=True, include_acceptance=False,
+    ).get("todo")
+    return not (
+        isinstance(completion, dict)
+        and completion.get("status") == TODO_STATUS_DONE
+        and completion.get("done") is True
+        and completion.get("completion_receipt_id")
+    )
 
 
 def require_current_request_operation(locator: dict, identity, **context) -> None:
