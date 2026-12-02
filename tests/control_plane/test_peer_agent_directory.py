@@ -680,3 +680,47 @@ def test_unavailable_source_does_not_resurrect_project_asset_or_hint() -> None:
     packet = build_peer_agent_directory(payload)
     assert _rows_by_agent(packet)[WORKING_AGENT]["work"] is None
     assert projected_agent_goals(payload)[GOAL_ID][WORKING_AGENT]["open_todo_ids"] == []
+
+
+def test_handle_agent_directory_enters_effect_runtime_request_scope(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from loopx.control_plane import effect_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, _runtime, _state = promoted_create_fixture(tmp_path, provider="sqlite")
+
+    real_request = effect_runtime.effect_runtime_request
+    seen: list[tuple[str, object]] = []
+
+    def spy_request(method, payload, **kwargs):
+        seen.append((method, effect_runtime._REQUEST_RUNTIME_REVISION.get()))
+        return real_request(method, payload, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", spy_request)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    code = cli_main(
+        [
+            "--registry",
+            str(registry),
+            "--format",
+            "json",
+            "agent-directory",
+            "--goal-id",
+            "goal-a",
+            "--agent-id",
+            "agent-a",
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+
+    assert code == 0, out
+    assert out["ok"] is True
+    assert seen
+    assert all(scope is not None for _, scope in seen)
+    assert len({id(scope) for _, scope in seen}) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

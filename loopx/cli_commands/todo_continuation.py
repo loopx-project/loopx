@@ -12,6 +12,7 @@ from ..paths import resolve_runtime_root
 from ..control_plane.effect_runtime import (
     CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
     CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
+    effect_runtime_request_scope,
     effect_runtime_result,
 )
 
@@ -125,6 +126,7 @@ def register_todo_continuation(
         help="Output format. 'digest' renders inspect as a readable handoff summary (inspect only).")
 
 
+@effect_runtime_request_scope()
 def handle_todo_continuation(
     args: argparse.Namespace, *, registry_path: Path, runtime_root_arg: str | None,
     output_format: Callable[[argparse.Namespace], str],
