@@ -109,7 +109,10 @@ def test_real_unresolved_replan_dispatches_once_across_return_and_restart(tmp_pa
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_replan(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("linked_after_ack", [False, True])
+def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_replan(
+    tmp_path, monkeypatch, provider, linked_after_ack,
+):
     call, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
     args = _args(fake_cli=Path(sys.executable).parent / "loopx", state_file=tmp_path / "worker-state.json",
                  wake_cmd="controlled-original-turn", quota_timeout_seconds=90)
@@ -145,6 +148,13 @@ def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_rep
     assert readback["read_status"] == "read"
     assert readback["rows"][0]["status"] == "replan_outcome_unknown"
     assert readback["rows"][0]["turn_instance_id"] == TURN
+    if linked_after_ack:
+        from loopx.global_registry import sync_project_registry_to_global
+
+        projection = sync_project_registry_to_global(registry_path=Path(args.registry),
+            runtime_root_override=str(tmp_path / "shared-runtime"), goal_id=GOAL)
+        assert projection["ok"], projection
+        args.registry, args.runtime_root = projection["global_registry"], None
     current_turn[0] = "current-work-after-lost-ack"
     # A changed current Turn / frontier cannot resolve the original debt.
     assert worker.run_worker(args) != 0
@@ -164,6 +174,7 @@ def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_rep
     assert state["replan_attempts"][0]["settlement_identity"] == recovery["identity"]
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
+    args.runtime_root = str(runtime)
     assert _worker_readback(args) is None
 
 

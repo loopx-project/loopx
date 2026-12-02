@@ -672,6 +672,17 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 重放、新 disabled 捕获拒绝及普通无证据结算现经公开 CLI 执行；此前结果保留
 其原有、更窄的覆盖范围。
 
+普通单 worker 路径保留同一状态文件，在项目注册表与全局链接之间切换时先核验已登记的
+Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_worker_observation_recovery_cli.py)
+覆盖双向切换后保留原未知尝试、来源缺失或变更时保持暂停，以及遵守 Core Stop。
+[原回执检查](../../../tests/control_plane/test_external_worker_replan_cli.py)
+验证精确的原结算和仅一次扣额后，才允许执行新准入的工作。
+
+停止写入且无活动租约时，File/SQLite 双向切换均能保留已准备的 C1 捕获。在隔离的
+软认领 Goal 中，经全局链接运行的 C4 worker 和 Turn 适配器读回原未结算操作的标识，
+并阻止启动新的 Host。捕获文件逐字节保留。原 Turn 结算扣额一次，重放零扣额，
+新 Turn 选中后继工作。
+
 后端名称也须有实际 provider 证据。共享的
 [本地 authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)
 现于存储或 writer-fence 副作用前拒绝不支持的 provider；
