@@ -6,6 +6,8 @@ import argparse
 import os
 import signal
 import socket
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +18,7 @@ import loopx.cli as cli_module
 import loopx.cli_runtime as cli_runtime_module
 import loopx.status_server as status_server_module
 from loopx.control_plane import effect_runtime
-from loopx.control_plane.runtime import tcp_pool
+from loopx.control_plane.runtime import child_reaper, tcp_pool
 
 
 def test_keepalive_pool_reuses_single_tcp_connection_and_cleans_up_on_shutdown(
@@ -121,12 +123,35 @@ def test_non_retryable_request_refreshes_cached_endpoint_after_idle_exit(
             while effect_runtime._pid_is_alive(first["pid"]) and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert not effect_runtime._pid_is_alive(first["pid"])
+            if os.name != "nt":
+                assert first["pid"] not in child_reaper._spawned_runtime_pids
+                with pytest.raises(ChildProcessError):
+                    os.waitpid(first["pid"], os.WNOHANG)
             second = effect_runtime.effect_runtime_result("runtime.ping", {}, retry_safe=False)
             assert second["ready"] is True
             assert second["pid"] != first["pid"]
     finally:
         effect_runtime.restart_effect_runtime(timeout=5.0, wait_for_exit=True)
         tcp_pool.close_all_pooled_connections()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX child reaping isolation")
+def test_pid_is_alive_does_not_reap_unrelated_child_processes() -> None:
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdout.write('done'); sys.stdout.flush(); sys.exit(7)"],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.read() == b"done"
+        # Wait briefly so the child enters zombie state before probing.
+        time.sleep(0.05)
+        effect_runtime._pid_is_alive(child.pid)
+        assert child.wait(timeout=5) == 7
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
 
 
 @pytest.mark.parametrize("retry_safe", [False, True])
@@ -171,25 +196,29 @@ def test_forked_client_discards_parent_sockets_and_lock(
     try:
         first = effect_runtime.effect_runtime_result("runtime.ping", {})
         assert tcp_pool._idle_sockets
-        # A parent thread can own the pool lock when another thread forks.
+        assert first["pid"] in child_reaper._spawned_runtime_pids
+        # A parent thread can own the pool and tracked-PID locks when another thread forks.
         parent_lock = tcp_pool._pool_lock
+        pid_lock = child_reaper._spawned_runtime_pids_lock
         parent_lock.acquire()
+        pid_lock.acquire()
         child_pid = -1
         try:
             child_pid = os.fork()
             if child_pid == 0:
                 signal.alarm(3)
                 try:
-                    inherited = bool(tcp_pool._idle_sockets)
+                    inherited = bool(tcp_pool._idle_sockets) or bool(child_reaper._spawned_runtime_pids)
                     result = effect_runtime.effect_runtime_result("runtime.ping", {})
                     os._exit(0 if not inherited and result["pid"] == first["pid"] else 1)
                 except BaseException:
                     os._exit(2)
         finally:
             if child_pid != 0:
+                pid_lock.release()
                 parent_lock.release()
         _, status = os.waitpid(child_pid, 0)
-        assert os.waitstatus_to_exitcode(status) == 0, "child inherited a live socket or locked pool"
+        assert os.waitstatus_to_exitcode(status) == 0, "child inherited a live socket, tracked pid, or locked pool"
         assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == first["pid"]
     finally:
         effect_runtime.restart_effect_runtime(timeout=5.0, wait_for_exit=True)

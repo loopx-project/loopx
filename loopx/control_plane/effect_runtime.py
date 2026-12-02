@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import atexit
-import errno
+import errno as errno
 import hashlib
 import json
 import math as math
@@ -30,6 +30,12 @@ from ..file_lock import (
     process_is_alive,
 )
 from .content_digest import BARE_SHA256_PATTERN
+from .runtime.child_reaper import (
+    linux_thread_group_is_zombie as _linux_thread_group_is_zombie,
+    reap_exited_runtime_child as _reap_exited_runtime_child,
+    reap_tracked_runtime_pid as _reap_tracked_runtime_pid,
+    track_spawned_runtime_pid as _track_spawned_runtime_pid,
+)
 from .runtime.effect_client_errors import (
     EffectRuntimeConflict as EffectRuntimeConflict,
     EffectRuntimeHostPermissionError as EffectRuntimeHostPermissionError,
@@ -563,6 +569,8 @@ def _uses_stdio_runtime() -> bool:
 
 
 def _pid_is_alive(value: object) -> bool:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        _reap_tracked_runtime_pid(value)
     if not process_is_alive(value):
         return False
     # Unreaped Linux zombies still satisfy kill(pid, 0), yet an all-zombie
@@ -580,51 +588,6 @@ def _recorded_pid_alive(value: object) -> bool | None:
         return _pid_is_alive(value)
     except OverflowError:
         return None
-
-
-def _reap_exited_runtime_child(info: Mapping[str, object] | None) -> bool:
-    """Let a dead directly spawned child fail the next non-signaling probe.
-
-    A stopped child can remain a zombie until its Python parent reaps it;
-    ``kill(pid, 0)`` still reports that zombie as present. Returns ``True``
-    only when POSIX ``waitpid`` confirms ``ECHILD`` (the target is not a child
-    of this process), and ``False`` otherwise.
-    """
-    if os.name == "nt" or not isinstance(info, Mapping):
-        return False
-    pid = info.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        return True
-    except OSError as exc:
-        return exc.errno == errno.ECHILD
-    return False
-
-
-def _linux_thread_group_is_zombie(pid: int) -> bool:
-    """Return True only when every Linux thread in ``pid`` has exited to ``Z``.
-
-    Detached runtimes spawned by short-lived CLI subprocesses reparent to
-    container PID 1 or a subreaper that may not reap orphans while running.
-    A zombie thread-group leader with any live worker thread returns False.
-    """
-    if sys.platform != "linux":
-        return False
-    task_dir = Path("/proc") / str(pid) / "task"
-    try:
-        tids = os.listdir(task_dir)
-        if not tids:
-            return False
-        for tid in tids:
-            stat_text = (task_dir / tid / "stat").read_text(encoding="utf-8")
-            if stat_text.rsplit(")", 1)[1].split()[0] != "Z":
-                return False
-        return set(os.listdir(task_dir)) <= set(tids)
-    except (OSError, IndexError, ValueError):
-        return False
 
 
 def _start_lock_holder_pid(path: Path) -> int | None:
@@ -1633,28 +1596,32 @@ def _start_runtime(*, fingerprint: str, info_path: Path) -> _RuntimeInfo:
                 ) from exc
             # Once the ready budget expires while the runtime still runs, give
             # it one more bounded window to publish a locator or computed diagnostic.
-            for budget, check_running in (
-                (STARTUP_READY_TIMEOUT_SECONDS, False),
-                (STARTUP_DIAGNOSTIC_GRACE_SECONDS, True),
-            ):
-                info = _await_startup_publication(
-                    process, startup_stderr, info_path=info_path, fingerprint=fingerprint,
-                    deadline=time.monotonic() + budget, check_running_diagnostic=check_running,
-                )
-                if info is not None:
-                    _cleanup_stale_runtime_descriptors(runtime_dir, exclude_path=info_path)
-                    return info
-            failure = _published_startup_failure(startup_stderr)
-            if failure is not None:
+            try:
+                for budget, check_running in (
+                    (STARTUP_READY_TIMEOUT_SECONDS, False),
+                    (STARTUP_DIAGNOSTIC_GRACE_SECONDS, True),
+                ):
+                    info = _await_startup_publication(
+                        process, startup_stderr, info_path=info_path, fingerprint=fingerprint,
+                        deadline=time.monotonic() + budget, check_running_diagnostic=check_running,
+                    )
+                    if info is not None:
+                        _cleanup_stale_runtime_descriptors(runtime_dir, exclude_path=info_path)
+                        return info
+                failure = _published_startup_failure(startup_stderr)
+                if failure is not None:
+                    if process.poll() is None:
+                        process.terminate()
+                    raise failure
                 if process.poll() is None:
                     process.terminate()
-                raise failure
-            if process.poll() is None:
-                process.terminate()
-            raise EffectRuntimeStartupError(
-                "TypeScript Effect runtime did not become ready before the startup deadline",
-                diagnostic_code="runtime_startup_timeout",
-            )
+                raise EffectRuntimeStartupError(
+                    "TypeScript Effect runtime did not become ready before the startup deadline",
+                    diagnostic_code="runtime_startup_timeout",
+                )
+            finally:
+                if getattr(process, "returncode", None) is None:
+                    _track_spawned_runtime_pid(process)
     finally:
         lock.unlink(missing_ok=True)
 
