@@ -17,7 +17,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.error
 import urllib.request
 from uuid import uuid4
@@ -112,38 +112,66 @@ def _admitted(args: argparse.Namespace) -> bool:
     return json.loads(read.stdout).get("should_run") is True
 
 
-def _probe_pending_inbox_attention(args: argparse.Namespace) -> Any:
+class _WatchdogRoute(NamedTuple):
+    registry: Path
+    runtime_root: Path
+    goal_instance_id: str | None
+
+
+def _watchdog_route(args: argparse.Namespace) -> _WatchdogRoute | None:
+    from ...agent_registry import registered_agent_ids_for_goal
+    from ...cli_runtime import resolve_cli_registry
+    from ...control_plane.collaboration.goal_instance_scope import goal_accepts_collaboration
+    from ...control_plane.projects.registry_codec import load_registry
+    from ...paths import default_registry_path, resolve_runtime_root
+    from ...registry import find_registry_goal
     from ...thread_agent_binding import resolve_registry_thread_agent_binding
+
+    configured_registry = getattr(args, "registry", None)
+    runtime_override = getattr(args, "runtime_root", None)
+    try:
+        registry_path, _ = resolve_cli_registry(
+            argparse.Namespace(
+                command="quota", quota_command="should-run",
+                registry=configured_registry or str(default_registry_path()), runtime_root=runtime_override,
+            ),
+            ["--registry", configured_registry] if configured_registry else [],
+        )
+        registry_path = registry_path.resolve()
+        snapshot = load_registry(registry_path)
+        goal = find_registry_goal(snapshot, args.goal_id)
+        if (
+            goal is None or not goal_accepts_collaboration(goal)
+            or args.agent_id not in registered_agent_ids_for_goal(goal)
+        ):
+            return None
+        binding = resolve_registry_thread_agent_binding(
+            registry_path=registry_path, registry_snapshot=snapshot,
+            host_surface="agy", thread_id=str(args.conversation_id),
+        )
+        if (
+            binding.get("status") != "bound"
+            or binding.get("goal_id") != args.goal_id
+            or binding.get("agent_id") != args.agent_id
+        ):
+            return None
+        runtime_root = resolve_runtime_root(snapshot, runtime_override, registry_path=registry_path).resolve()
+        return _WatchdogRoute(registry_path, runtime_root, goal.get("goal_instance_id"))
+    except (OSError, ValueError, TypeError, SystemExit):
+        return None
+
+
+def _probe_pending_inbox_attention(args: argparse.Namespace, route: _WatchdogRoute | None) -> Any:
     from .thread_activity import PendingInboxAttentionProbe, probe_pending_inbox_attention
 
-    if not getattr(args, "runtime_root", None) or not getattr(args, "registry", None):
-        return PendingInboxAttentionProbe(status="unavailable", digest=None)
-    registry_path = Path(str(args.registry)).expanduser()
-    try:
-        binding = resolve_registry_thread_agent_binding(
-            registry_path=registry_path,
-            host_surface="agy",
-            thread_id=str(args.conversation_id),
-        )
-    except (OSError, ValueError, TypeError):
-        return PendingInboxAttentionProbe(status="unavailable", digest=None)
-    if (
-        binding.get("status") != "bound"
-        or binding.get("goal_id") != args.goal_id
-        or binding.get("agent_id") != args.agent_id
-    ):
+    if route is None:
         return PendingInboxAttentionProbe(status="unavailable", digest=None)
     return probe_pending_inbox_attention(
-        runtime_root=Path(str(args.runtime_root)).expanduser(),
-        registry_path=registry_path,
+        runtime_root=route.runtime_root,
+        registry_path=route.registry,
         goal_id=str(args.goal_id),
         agent_id=str(args.agent_id),
     )
-
-
-def _pending_inbox_digest(args: argparse.Namespace) -> str | None:
-    probe = _probe_pending_inbox_attention(args)
-    return str(probe.digest) if getattr(probe, "status", None) == "pending" and probe.digest else None
 
 
 def bootstrap_prompt(args: argparse.Namespace) -> str:
@@ -748,7 +776,8 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     is_dry_run = bool(getattr(args, "dry_run", False))
 
     now = time.time()
-    inbox_probe = _probe_pending_inbox_attention(args)
+    route = _watchdog_route(args)
+    inbox_probe = _probe_pending_inbox_attention(args, route)
     inbox_digest = (
         str(inbox_probe.digest)
         if getattr(inbox_probe, "status", None) == "pending" and inbox_probe.digest
@@ -765,7 +794,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     )
     if reconciled_changed and not is_dry_run:
         with _state(args) as state:
-            locked_probe = _probe_pending_inbox_attention(args)
+            locked_probe = _probe_pending_inbox_attention(args, _watchdog_route(args))
             _reconcile_state_in_memory(
                 args,
                 state,
@@ -798,9 +827,16 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             "status": status,
         }
 
-    if not _admitted(args):
+    if route is None:
+        return {"ok": True, "action": "skipped", "reason": "conversation_not_bound", "status": status}
+    pinned_args = argparse.Namespace(
+        **{**vars(args), "registry": str(route.registry), "runtime_root": str(route.runtime_root)},
+    )
+    if not _admitted(pinned_args):
         return {"ok": True, "action": "skipped", "reason": "not_admitted", "status": status}
     if is_dry_run:
+        if _watchdog_route(args) != route:
+            return {"ok": True, "action": "skipped", "reason": "conversation_changed", "status": status}
         return {"ok": True, "action": "would_wake", "status": status, "ls_pid": ls_pid}
 
     latest = _probe_cascade_summary(url, token, args.conversation_id)
@@ -810,7 +846,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             "status": latest[0] if latest is not None else None,
         }
 
-    prompt_text = bootstrap_prompt(args)
+    prompt_text = bootstrap_prompt(pinned_args)
     reserved_reason: str | None = None
     locked_now = 0.0
     locked_inbox_digest: str | None = None
@@ -822,12 +858,14 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     with _state(args) as state:
         locked_now = time.time()
         if inbox_digest is not None:
-            locked_probe = _probe_pending_inbox_attention(args)
+            locked_probe = _probe_pending_inbox_attention(args, route)
             locked_inbox_digest = (
                 str(locked_probe.digest)
                 if getattr(locked_probe, "status", None) == "pending" and locked_probe.digest
                 else None
             )
+        if _watchdog_route(args) != route:
+            return {"ok": True, "action": "skipped", "reason": "conversation_changed", "status": status}
         reserved_reason = _wake_reason(
             state=state,
             now=locked_now,

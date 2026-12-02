@@ -205,10 +205,27 @@ def test_installed_core_antigravity_watchdog_uses_the_packaged_transport(core_py
     script = """
 import argparse, json, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from loopx.hosts.agy import host_runtime
+from loopx.paths import global_registry_path
 
 host_runtime._discover_endpoint = lambda: None
 assert host_runtime.heartbeat_tick(argparse.Namespace())['reason'] == 'language_server_unavailable'
+
+runtime = Path.cwd() / 'runtime'
+runtime.mkdir()
+registry = global_registry_path(runtime)
+registry.write_text(json.dumps({'goals': [{'id': 'review', 'repo': str(Path.cwd()), 'coordination': {
+    'registered_agents': ['reviewer'],
+    'thread_agent_bindings': [{'host_surface': 'agy', 'thread_id': 'fixture-thread', 'agent_id': 'reviewer'}],
+}}]}), encoding='utf-8')
+args = argparse.Namespace(registry='@host-global', runtime_root=str(runtime), goal_id='review',
+                          agent_id='reviewer', conversation_id='fixture-thread')
+route = host_runtime._watchdog_route(args)
+assert route.registry == registry and route.runtime_root == runtime
+args.conversation_id = 'unbound-thread'
+assert host_runtime._watchdog_route(args) is None
+
 received = []
 
 class LanguageServer(BaseHTTPRequestHandler):
