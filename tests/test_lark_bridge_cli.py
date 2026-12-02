@@ -60,6 +60,23 @@ def bridge(ordinary, monkeypatch):  # noqa: F811
     runtime.close()
 
 
+def test_cli_lists_native_projects_outside_checkout_with_two_registries(bridge, tmp_path, monkeypatch, capsys):
+    from loopx import paths
+
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    for name in ("DEFAULT_RUNTIME_ROOT", "LEGACY_RUNTIME_ROOT"):
+        root = tmp_path / name.lower()
+        root.mkdir()
+        paths.global_registry_path(root).write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(paths, name, root)
+    assert paths.default_runtime_route()["status"] == "conflict"
+
+    assert main(["lark-bridge", "list", "--endpoint", bridge.endpoint, "--format", "json"]) == 0
+    catalog = json.loads(capsys.readouterr().out)
+    assert catalog["projects"]["projects"][0]["project_ref"] == bridge.contexts.available()[0]["project_ref"]
+
+
 def test_cli_preview_connect_original_reply_duplicate_restart_and_revoke(bridge, capsys):
     b = bridge
     initial = b.contexts.conversation_bindings.read()
