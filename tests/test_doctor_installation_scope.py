@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 from importlib.metadata import PathDistribution, distributions
 import json
 import os
@@ -664,7 +666,7 @@ def test_core_install_detects_reverse_dependency_from_installed_metadata(
 ) -> None:
     core = tmp_path / "loopx_core-2.4.1.dist-info"
     core.mkdir()
-    (core / "METADATA").write_text("Name: loopx-core\nVersion: 2.4.1\n", encoding="utf-8")
+    (core / "METADATA").write_text("Metadata-Version: 2.1\nName: loopx-core\nVersion: 2.4.1\n", encoding="utf-8")
     (core / "INSTALLER").write_text("pip\n", encoding="utf-8")
     if requirement is not None:
         peer = tmp_path / "loopx_workspace-2.4.1.dist-info"
@@ -682,18 +684,31 @@ def test_core_install_detects_reverse_dependency_from_installed_metadata(
     assert installation["requires_matched_release"] is constrained
 
 
-@pytest.mark.parametrize("metadata_state", ["missing", "directory", "healthy"])
+@pytest.mark.parametrize(
+    "metadata_state", ["missing", "directory", "missing_version", "truncated", "changed", "healthy"],
+)
 def test_core_upgrade_with_peer_without_reported_dependencies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata_state: str,
 ) -> None:
     peer = tmp_path / "sample_peer-1.dist-info"
     peer.mkdir()
-    (peer / "RECORD").write_text("sample_peer.py,,\n", encoding="utf-8")
+    complete = b"Metadata-Version: 2.1\nName: sample-peer\nVersion: 1\n"
+    recorded = complete
+    if metadata_state in {"truncated", "changed"}:
+        recorded += b"Requires-Dist: loopx-core==2.4.1\n"
+    digest = base64.urlsafe_b64encode(hashlib.sha256(recorded).digest()).rstrip(b"=").decode()
+    (peer / "RECORD").write_text(
+        f"sample_peer.py,,\n{peer.name}/METADATA,sha256={digest},{len(recorded)}\n", encoding="utf-8",
+    )
     metadata = peer / "METADATA"
     if metadata_state == "directory":
         metadata.mkdir()
-    elif metadata_state == "healthy":
-        metadata.write_text("Name: sample-peer\nVersion: 1\n", encoding="utf-8")
+    elif metadata_state == "missing_version":
+        metadata.write_bytes(complete.rsplit(b"Version: ", 1)[0])
+    elif metadata_state == "changed":
+        metadata.write_bytes(recorded.replace(b"loopx-core", b"other-core"))
+    elif metadata_state != "missing":
+        metadata.write_bytes(complete)
     monkeypatch.setattr(python_install_owner, "distributions", lambda: distributions(path=[str(tmp_path)]))
 
     assert python_install_owner.core_upgrade_requires_matched_release() is (metadata_state != "healthy")

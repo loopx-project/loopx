@@ -7,7 +7,9 @@ string literal rather than a command; POSIX keeps shell quoting.
 
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 from dataclasses import dataclass
 from collections.abc import Callable
 from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution, distributions
@@ -281,17 +283,44 @@ def core_upgrade_requires_matched_release() -> bool:
     try:
         for installed in distributions():
             metadata = installed.metadata
-            if metadata is None or not metadata.get("Name"):
+            if metadata is None or any(
+                not isinstance(value, str) or not value.strip()
+                for value in (metadata.get("Metadata-Version"), metadata.get("Name"), metadata.get("Version"))
+            ):
                 return True
             if any(
                 _CORE_DEPENDENCY_CONSTRAINT.match(requirement) and _core_constraint_applies(requirement, installed)
                 for requirement in installed.requires or ()
             ):
                 return True
+            if not _recorded_metadata_matches(installed):
+                return True
         return False
-    except (OSError, UnicodeError):
+    except (OSError, ValueError, csv.Error):
         # Unreadable peer metadata may contain a constraint on Core.
         return True
+
+
+def _recorded_metadata_matches(installed: Distribution) -> bool:
+    # A truncated METADATA can still contain every required header. Check
+    # available wheel RECORD evidence before trusting an absent dependency.
+    record = installed.read_text("RECORD")
+    if record is None:
+        return True
+    for row in csv.reader(record.splitlines()):
+        if not row or not row[0].endswith(".dist-info/METADATA"):
+            continue
+        name, checksum, size = row
+        if checksum or size:
+            content = installed.locate_file(name).read_bytes()
+            if size and len(content) != int(size):
+                return False
+            if checksum:
+                algorithm, expected = checksum.split("=", 1)
+                digest = hashlib.new(algorithm, content).digest()
+                if base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii") != expected:
+                    return False
+    return True
 
 
 def _core_constraint_applies(requirement: str, installed: Distribution) -> bool:
