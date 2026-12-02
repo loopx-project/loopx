@@ -24,16 +24,15 @@ from ...control_plane.turn_driver.decision_capture import (
     read_context_capture_file,
 )
 from ...control_plane.turn_driver.journal_store import TURN_KEY_RE
+from ...control_plane.turn_driver.native_context_profile import native_context_page_budget
 from ...file_lock import _open_lock_descriptor, _try_acquire_kernel_lock, try_exclusive_file_lock
+from ..dsh_capabilities import DSH_CONTEXT_READ_OUTPUT_BYTES
 
 
 # The native SDK clips long individual lines. A 768-byte window leaves room
 # for JSON escaping (including backslashes in the source) and line numbers.
 _SOURCE_BYTES_PER_LINE = 768
 _LINES_PER_READ = 4
-# The SDK's shell tool can truncate longer JSON lines. Cap the encoded
-# response, including escaping and the next-page command.
-_RECOVERY_OUTPUT_BYTES = 22_000
 _MAX_REAP_ENTRIES = 48
 
 DSH_CAPTURE_RECOVERY_INSTRUCTION = (
@@ -155,8 +154,9 @@ def dsh_context_pages(
         yield None
         return
     path, digest = original
+    page_bytes, output_bytes = native_context_page_budget(DSH_CONTEXT_READ_OUTPUT_BYTES)
     reader = context_capture_read_command(
-        path, digest, page_bytes=_RECOVERY_OUTPUT_BYTES, max_page_output_bytes=_RECOVERY_OUTPUT_BYTES,
+        path, digest, page_bytes=page_bytes, max_page_output_bytes=output_bytes,
         reader_argv=current_loopx_cli_argv(),
     )
     with ExitStack() as cleanup:
