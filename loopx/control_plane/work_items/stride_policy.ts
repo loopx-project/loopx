@@ -425,10 +425,11 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = (follow?.previous_decision as JsonObject | undefined)?.evidence_ref ?? null;
   const basis = context.explore_basis as JsonObject | undefined;
-  const hasOpenMetaGoal = Array.isArray(context.todo_meta_goals) && context.todo_meta_goals.some(row => {
+  const openMetaGoals = Array.isArray(context.todo_meta_goals) ? context.todo_meta_goals.flatMap(row => {
     const goal = jsonObject(jsonObject(row)?.meta_goal);
-    return goal !== null && goal.resolution === undefined;
-  });
+    return goal !== null && goal.resolution === undefined ? [goal] : [];
+  }) : [];
+  const hasMeasuredQuestion = openMetaGoals.some(goal => jsonObject(goal.measurement_basis)?.verification != null);
   const example: JsonObject = {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
@@ -452,14 +453,19 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     decision_value_review: {...decisionValueReview},
     review_text_limit: decisionSchema.review_text_limit,
     review_reference_limit: STRIDE_REVIEW_REFERENCE_LIMIT,
-    ...(hasOpenMetaGoal ? {meta_goal_option: {
+    ...(openMetaGoals.length ? {meta_goal_option: {
       attachment: "agent_vision.stride_decision.meta_goal",
       required_fields: ["todo_id", "objective", "resolution_criterion", "evidence_refs"],
       continuation_required_fields: ["todo_id", "previous_decision_ref"],
       field_limits: STRIDE_META_GOAL_LIMITS,
       rule: "Carry the original question and criterion using the Todo id and its exact previous_decision_ref from todo_meta_goals. " +
-        "Omit evidence_refs to reuse subsequent settled same-Todo citations from path_delta and previous_review. " +
-        "Changing action or resolving the question requires that evidence. Set resolution only when answered. Reuse shared facts and citations.",
+        (hasMeasuredQuestion
+          ? "Omit evidence_refs to reuse applicable citations from path_delta and previous_review. " +
+            "Changing action while the question stays open and textual resolution require same-Todo work settled since the last decision. " +
+            "To resolve a measured question, cite a candidate's latest settled verification under the original criterion that meets its threshold. "
+          : "Omit evidence_refs to reuse subsequent settled same-Todo citations from path_delta and previous_review. " +
+            "Changing action or resolving the question requires that evidence. ") +
+        "Set resolution only when answered. Reuse shared facts and citations.",
     }} : {}),
     ...(basis?.yardstick_enabled === true ? {meta_goal_measurement: "For a measured question, optionally declare meta_goal.measurement_basis with the authoritative Yardstick profile, an optional shared acceptance_ref and optional verification {evaluation_ref, threshold}. For a pass condition, use the independent evaluator and original inclusive bound. Link the Yardstick target and settled verification to the question_ref or shared acceptance_ref."} : {}),
     previous_decision_ref: previous,

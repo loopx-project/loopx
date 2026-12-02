@@ -61,14 +61,14 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
                    packet["contract_binding"]["content_hash"], "--replan-stage", "review")
         return packet, view, page
 
-    def save(turn, packet, meta, error=None):
+    def save(turn, packet, meta, error=None, *, shared_ref=None):
         ctx = packet["autonomous_replan_obligation"]["replan_context"]
         stride = deepcopy(packet["replan_action_packet"]["stride_control"]["minimal_example"])
         stride["action"] = "verify"
         if meta is not None:
             stride["meta_goal"] = meta
         stride["next_probe"].update(scope="Replay the bounded batch.", adoption_criterion=criterion)
-        ref = ((meta or {}).get("evidence_refs") or [ctx["evidence"][0]["evidence_ref"]])[0]
+        ref = shared_ref or ((meta or {}).get("evidence_refs") or [ctx["evidence"][0]["evidence_ref"]])[0]
         authored = {**vision({"objective": "Qualify one build."}, ref), "stride_decision": stride, "todo_delta": [f"retain:{todo}"]}
         path = tmp_path / "vision.json"
         path.write_text(json.dumps(authored))
@@ -199,38 +199,53 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     [entry] = view["todo_meta_goals"]
     assert view["capabilities"]["explore"]["work_yardstick_reversal"]["acceptance_ref"] == basis["acceptance_ref"]
     save("formal-link", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "2", "--execute")
     verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], expected_reversal=True, previous_result=("second-over-budget", 125))
     verified("earlier-pass", question, [89, 96], build="retested-build", previous_result=("qualifying-build", 95))
-    verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("earlier-pass", 96))
     packet, view, page = review("compare-builds")
     [entry] = view["todo_meta_goals"]
     by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"]}
-    earlier, later = by_result["result:earlier-pass"], by_result["result:failed-retest"]
+    earlier = by_result["result:earlier-pass"]
     passed = by_result["result:qualifying-build"]
-    assert earlier["verification_result"]["candidate_ref"] == later["verification_result"]["candidate_ref"]
-    assert earlier["verification_result"]["value"] == 96 and later["verification_result"]["value"] == 114
+    assert earlier["verification_result"]["value"] == 96
     assert passed["verification_result"]["candidate_ref"] != earlier["verification_result"]["candidate_ref"]
     assert passed["verification_result"]["value"] == 95 and "method:batch" in page
-    save("compare-builds", packet, None)
-    assert detail()["decision_ref"] == entry["decision_ref"]
-    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "5", "--execute")
+    save("compare-builds", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"], evidence_refs=[]))
+    retained = detail()
+    assert retained["decision_ref"] != entry["decision_ref"] and retained["question_ref"] == question
+    assert retained["meta_goal"]["evidence_refs"] == []
+    assert retained["latest_verification"]["evidence_ref"] == earlier["evidence_ref"]
+
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "6", "--execute")
+    verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("earlier-pass", 96))
     for probe in range(5):
         verified(f"other-{probe}", "acceptance:different-question", [70 + probe])
     packet, view, page = review("resolve")
     [entry] = view["todo_meta_goals"]
+    by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"] if "verification_result" in row}
+    later = by_result["result:failed-retest"]
+    assert later["verification_result"]["candidate_ref"] == earlier["verification_result"]["candidate_ref"]
+    assert later["verification_result"]["value"] == 114
     assert len(entry["evidence"]) == 6
-    evidence = [row["evidence_ref"] for row in entry["evidence"] if row.get("verification_result")]
-    assert evidence == [later["evidence_ref"], passed["evidence_ref"]]
+    assert list(by_result) == ["result:failed-retest", "result:qualifying-build"]
+    carried = by_result["result:qualifying-build"]
+    assert carried["evidence_ref"] == passed["evidence_ref"]
+    assert carried["verification_result"] == passed["verification_result"]
     assert "result:failed-retest" in page and "result:qualifying-build" in page
     current = detail()
     assert current["latest_verification"]["evidence_ref"] == later["evidence_ref"]
     assert [row["evidence_ref"] for row in current["subsequent_evidence"]] == [row["evidence_ref"] for row in entry["evidence"]]
-    for citations in [[earlier["evidence_ref"]], [earlier["evidence_ref"], later["evidence_ref"]]]:
-        save("resolve", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"],
-            evidence_refs=citations, resolution="Adopt the retested build."), "original threshold")
-    save("resolve", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"],
-        evidence_refs=[passed["evidence_ref"]], resolution="Adopt the independently verified 95 MiB build."))
+    continuation = dict(todo_id=todo, previous_decision_ref=entry["decision_ref"])
+    save("resolve", packet, {**continuation, "evidence_refs": [passed["evidence_ref"]]}, "subsequent settled work")
+    for citations in ([earlier["evidence_ref"]], [earlier["evidence_ref"], later["evidence_ref"]],
+                      [earlier["evidence_ref"], passed["evidence_ref"]]):
+        save("resolve", packet, {**continuation, "evidence_refs": citations,
+            "resolution": "Adopt the retested build."}, "original threshold")
+    resolution = {**continuation, "resolution": "Adopt the independently verified 95 MiB build."}
+    if provider == "file":
+        save("resolve", packet, {**resolution, "evidence_refs": [passed["evidence_ref"]]})
+    else:
+        save("resolve", packet, resolution, shared_ref=passed["evidence_ref"])
     closed = detail()
     assert closed["meta_goal"]["resolution_criterion"] == criterion
     assert closed["evidence"][0]["verification_result"] == passed["verification_result"]

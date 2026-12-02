@@ -367,7 +367,7 @@ function hydrateMetaGoal(scoped: JsonObject[], index: number, current: MetaGoalD
   return {...result, goal: {...hydrated, evidence_refs: []}, evidenceUnavailable: true};
 }
 
-type MetaGoalWork = {ref: string; row: JsonObject; writeback: JsonObject};
+type MetaGoalWork = {ref: string; row: JsonObject; writeback: JsonObject; position: number};
 
 function* metaGoalWorkEvidence(
   scoped: JsonObject[], todoId: unknown, after: JsonObject, settled: SettledTodoWork | undefined,
@@ -382,27 +382,22 @@ function* metaGoalWorkEvidence(
         !MATERIAL_DELIVERY_OUTCOMES.some(outcome => outcome === row.delivery_outcome)) continue;
     const ref = settledTodoEvidenceRef(row);
     const writeback = ref ? settled.read(row) : null;
-    if (ref && writeback) yield {ref, row, writeback};
+    if (ref && writeback) yield {ref, row, writeback, position: order};
   }
 }
 
-/** Newest first. A failed retest supersedes an earlier pass for the same candidate. */
-function selectMetaGoalChecks(
-  work: MetaGoalWork[], questionRef: string, basis: MetaGoalMeasurementBasis,
-  settled: SettledTodoWork | undefined, cited?: readonly string[],
+/** Read in append order, newest first, for the lifetime of this question. */
+function* currentCandidateVerifications(
+  work: Iterable<MetaGoalWork>, questionRef: string, basis: MetaGoalMeasurementBasis,
+  settled: SettledTodoWork | undefined,
 ) {
   const seen = new Set<string>();
-  let latest: MetaGoalWork | undefined;
   for (const item of work) {
     const result = settledMetaGoalVerification(item.writeback, questionRef, basis, settled?.readExecutedMeasurements);
     if (!result || seen.has(result.candidate_ref)) continue;
     seen.add(result.candidate_ref);
-    latest ??= item;
-    if ((!cited || cited.includes(item.ref)) && passesMetaGoalVerification(result, basis)) {
-      return {latest, passing: item};
-    }
+    yield {item, result};
   }
-  return {latest, passing: undefined};
 }
 
 function sharedDecisionCitations(path: unknown, stride: JsonObject | null): string[] {
@@ -417,7 +412,27 @@ function metaGoalCitations(
 ): string[] {
   const work = [...metaGoalWorkEvidence(scoped, goal.todo_id, prior.row, settled)];
   const allowed = new Set(work.map(({ref}) => ref));
+  const basis = prior.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
+  const question = goal.resolution !== undefined && basis?.verification ? prior.question : undefined;
   let refs = goal.evidence_refs as string[] | undefined;
+  const shared = refs ? [] : sharedDecisionCitations(path, stride);
+  const passing = new Set<string>();
+  if (question && basis && (refs?.length ?? shared.length)) {
+    const requested = new Set(refs ?? shared);
+    const candidates = metaGoalWorkEvidence(scoped, goal.todo_id, question.row, settled);
+    for (const {item, result} of currentCandidateVerifications(candidates, question.ref, basis, settled)) {
+      if (!(requested.has(item.ref) || !refs && requested.has(workEvidenceRef(item.row))) ||
+          !passesMetaGoalVerification(result, basis)) continue;
+      passing.add(item.ref);
+      // Retain ordinary review scope. Only a current passing verification can
+      // enter measured resolution from an earlier review interval.
+      if (!allowed.has(item.ref)) {
+        work.push(item);
+        allowed.add(item.ref);
+      }
+      if (refs && passing.size === requested.size) break;
+    }
+  }
   if (!refs) {
     // A typed progress row can have an older replan reference as well as its
     // exact settlement reference. Resolve the citation through this scoped work.
@@ -427,23 +442,19 @@ function metaGoalCitations(
       const match = aliases.get(alias);
       aliases.set(alias, match === undefined || match === ref ? ref : null);
     }
-    const shared = sharedDecisionCitations(path, stride)
-      .map(ref => allowed.has(ref) ? ref : aliases.get(ref))
+    const resolved = shared.map(ref => allowed.has(ref) ? ref : aliases.get(ref))
       .filter((ref): ref is string => typeof ref === "string");
-    refs = [...new Set(shared)].slice(0, STRIDE_REVIEW_REFERENCE_LIMIT);
+    refs = [...new Set(resolved)].slice(0, STRIDE_REVIEW_REFERENCE_LIMIT);
   }
   if (refs.some(ref => !allowed.has(ref))) {
-    throw new EffectRuntimeRequestError("Meta-goal evidence must come from subsequent settled work on the same Todo");
+    const rule = "Meta-goal evidence must come from subsequent settled work on the same Todo";
+    throw new EffectRuntimeRequestError(question ? `${rule} or a current verification that meets the original threshold` : rule);
   }
   if ((stride.action !== prior.stride.action || goal.resolution !== undefined) && refs.length === 0) {
     throw new EffectRuntimeRequestError("Changing a meta-decision action or resolving the question requires subsequent settled work evidence on the same Todo");
   }
-  const basis = prior.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
-  const questionRef = prior.question?.ref;
-  if (goal.resolution !== undefined && basis?.verification && questionRef) {
-    if (!selectMetaGoalChecks(work, questionRef, basis, settled, refs).passing) {
-      throw new EffectRuntimeRequestError("Resolving this measured question requires a cited settled verification that meets its original threshold");
-    }
+  if (question && !refs.some(ref => passing.has(ref))) {
+    throw new EffectRuntimeRequestError("Resolving this measured question requires a cited settled verification that meets its original threshold");
   }
   return refs;
 }
@@ -480,31 +491,40 @@ function metaGoalEvidencePreview(
 ): JsonObject[] {
   if (recorded.goal.resolution) return [];
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
-  const work = [...metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled)];
-  let visible = work.slice(0, 6);
-  const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
-  const verification = (writeback: JsonObject) => basis?.verification && recorded.question
-    ? settledMetaGoalVerification(writeback, recorded.question.ref, basis, settled?.readExecutedMeasurements) : undefined;
-  if (work.length > visible.length && basis?.verification && recorded.question) {
-    // The review must be able to cite an eligible alternative even after a different build fails.
-    const {latest, passing} = selectMetaGoalChecks(work, recorded.question.ref, basis, settled);
-    const selected = new Set<MetaGoalWork>();
-    if (latest) selected.add(latest);
-    if (passing) selected.add(passing);
-    for (const item of visible) {
-      if (selected.size === visible.length) break;
-      selected.add(item);
-    }
-    visible = work.filter(item => selected.has(item));
+  const limit = 6;
+  let visible: MetaGoalWork[] = [];
+  for (const item of metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled)) {
+    visible.push(item);
+    if (visible.length === limit) break;
   }
-  return visible.map(({ref, row, writeback}) => {
+  const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
+  const question = basis?.verification ? recorded.question : undefined;
+  if (question && basis) {
+    const selected = new Map<string, MetaGoalWork>();
+    const work = metaGoalWorkEvidence(scoped, recorded.goal.todo_id, question.row, settled);
+    for (const {item, result} of currentCandidateVerifications(work, question.ref, basis, settled)) {
+      if (selected.size === 0) selected.set(item.ref, item);
+      if (passesMetaGoalVerification(result, basis)) {
+        selected.set(item.ref, item);
+        break;
+      }
+    }
+    for (const item of visible) {
+      if (selected.size === limit) break;
+      selected.set(item.ref, item);
+    }
+    visible = [...selected.values()].sort((a, b) => b.position - a.position);
+  }
+  const latestDecision = Number(objectOrNull(recorded.row._source_facts)?.history_position);
+  return visible.map(({ref, row, writeback, position}) => {
     const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
       result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
-    const result = verification(writeback);
+    const result = question && basis
+      ? settledMetaGoalVerification(writeback, question.ref, basis, settled?.readExecutedMeasurements) : undefined;
     if (result) preview.verification_result = result;
     // Only the writeback returned by the settlement owner can supply values.
     // A later standalone Explore finding can reuse its Turn ID.
-    const measurement = measurements && remainingBytes > 0
+    const measurement = measurements && position > latestDecision && remainingBytes > 0
       ? settledMeasurementPreview(writeback, remainingBytes, measurements) : undefined;
     if (measurement) {
       remainingBytes -= Buffer.byteLength(JSON.stringify(measurement)) + 1;
