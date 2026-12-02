@@ -255,6 +255,22 @@ def assert_bounded_delivery_state_machine_bundle(quota_payload: dict[str, Any]) 
     assert quota_payload["agent_lane_next_action"]["preserves_goal_next_action"] is True, quota_payload
 
 
+def _check_app_agent_quota(registry_path, runtime_root):
+    return run_cli(
+        registry_path,
+        runtime_root,
+        "quota",
+        "should-run",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--codex-app",
+    )
+
+
 def assert_scheduler_ack_state_machine(
     registry_path: Path,
     runtime_root: Path,
@@ -288,19 +304,7 @@ def assert_scheduler_ack_state_machine(
     assert ack_payload["mode"] == "scheduler-ack", ack_payload
     assert ack_payload["dry_run"] is False, ack_payload
 
-    steady_payload = run_cli(
-        registry_path,
-        runtime_root,
-        "quota",
-        "should-run",
-        "--context-delivery",
-        "off",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--codex-app",
-    )
+    steady_payload = _check_app_agent_quota(registry_path, runtime_root)
     steady_codex_app = steady_payload["scheduler_hint"]["app_automation"]
     assert steady_codex_app["stateful_backoff"]["apply_needed"] is False, steady_payload
     assert steady_codex_app["stateful_backoff"]["state_status"] == "same_identity", steady_payload
@@ -378,19 +382,7 @@ def assert_todo_completion_successor_state_machine(
     assert by_id[successor_id]["unblocks_todo_id"] == CANARY_TODO_ID, listed
     assert "todo_succession_warning" not in listed["agent_todos"], listed
 
-    routed = run_cli(
-        registry_path,
-        runtime_root,
-        "quota",
-        "should-run",
-        "--context-delivery",
-        "off",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--codex-app",
-    )
+    routed = _check_app_agent_quota(registry_path, runtime_root)
     assert routed["decision"] == "run", routed
     assert routed["effective_action"] == "normal_run", routed
     assert routed["agent_lane_next_action"]["todo_id"] == successor_id, routed
@@ -466,19 +458,7 @@ def assert_refresh_and_spend_state_machine(
     assert spend_payload["appended"] is True, spend_payload
     assert spend_payload["dry_run"] is False, spend_payload
 
-    spent_payload = run_cli(
-        registry_path,
-        runtime_root,
-        "quota",
-        "should-run",
-        "--context-delivery",
-        "off",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--codex-app",
-    )
+    spent_payload = _check_app_agent_quota(registry_path, runtime_root)
     assert spent_payload["quota"]["spent_slots"] == 1, spent_payload
     assert spent_payload["quota"]["state"] == "eligible", spent_payload
 
@@ -772,19 +752,7 @@ def run_fixture_canary(root: Path, *, provider: str) -> None:
         "canonical_path"
     ] == "attention_queue.items[].agent_todos", queue_item
 
-    quota_payload = run_cli(
-        registry_path,
-        runtime_root,
-        "quota",
-        "should-run",
-        "--context-delivery",
-        "off",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--codex-app",
-    )
+    quota_payload = _check_app_agent_quota(registry_path, runtime_root)
     assert quota_payload["ok"] is True, quota_payload
     assert quota_payload["should_run"] is True, quota_payload
     assert quota_payload["effective_action"] == "normal_run", quota_payload

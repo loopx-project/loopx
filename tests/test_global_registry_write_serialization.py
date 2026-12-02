@@ -86,6 +86,14 @@ def _configure_archivable_state(registry_path: Path) -> Path:
     return state_file
 
 
+def _sync_global_registry(registry_path, runtime_root):
+    return sync_project_registry_to_global(
+        registry_path=registry_path,
+        runtime_root_override=str(runtime_root),
+        dry_run=False,
+    )
+
+
 def test_sync_reads_and_writes_inside_the_global_registry_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -132,11 +140,7 @@ def test_sync_reads_and_writes_inside_the_global_registry_lock(
     monkeypatch.setattr(global_registry, "_load_global_registry", recording_load)
     monkeypatch.setattr(global_registry, "write_json", recording_write)
 
-    result = sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    result = _sync_global_registry(registry_path, runtime_root)
 
     assert result["ok"] is True, result
     assert result["wrote"] is True, result
@@ -241,11 +245,7 @@ def test_retire_reads_and_writes_inside_the_global_registry_lock(
 ) -> None:
     runtime_root = tmp_path / "runtime"
     registry_path = _project_registry(tmp_path, "alpha", runtime_root)
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
     global_path = global_registry_path(runtime_root)
 
     # Retirement refuses goals whose source registry or state file still exists.
@@ -316,11 +316,7 @@ def test_retire_rechecks_live_route_inside_the_global_registry_lock(
     runtime_root = tmp_path / "runtime"
     registry_path = _project_registry(tmp_path, "alpha", runtime_root)
     state_path = tmp_path / "alpha" / "ACTIVE_GOAL_STATE.md"
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
     registry_path.unlink()
     state_path.unlink()
     global_path = global_registry_path(runtime_root)
@@ -400,11 +396,7 @@ def test_sync_preserves_a_goal_committed_between_preview_and_write(
         global_registry, "probe_registry_write_path", probe_then_commit_concurrent_goal
     )
 
-    result = sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    result = _sync_global_registry(registry_path, runtime_root)
 
     assert calls, "the concurrent commit never ran; adjust the interleaving point"
     assert result["ok"] is True, result
@@ -423,11 +415,7 @@ def test_queued_sync_refreshes_source_after_acquiring_global_lock(
     runtime_root = tmp_path / "runtime"
     registry_path = _project_registry(tmp_path, "alpha", runtime_root)
     global_path = global_registry_path(runtime_root)
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
 
     worker_loaded_source = threading.Event()
     worker_results: list[dict[str, Any]] = []
@@ -446,11 +434,7 @@ def test_queued_sync_refreshes_source_after_acquiring_global_lock(
     def queued_sync() -> None:
         try:
             worker_results.append(
-                sync_project_registry_to_global(
-                    registry_path=registry_path,
-                    runtime_root_override=str(runtime_root),
-                    dry_run=False,
-                )
+                _sync_global_registry(registry_path, runtime_root)
             )
         except BaseException as exc:
             worker_errors.append(exc)
@@ -485,11 +469,7 @@ def test_project_uninstall_preserves_a_goal_committed_after_preview(
 ) -> None:
     runtime_root = tmp_path / "runtime"
     registry_path = _project_registry(tmp_path, "alpha", runtime_root)
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
     global_path = global_registry_path(runtime_root)
     real_copy_backup = project_uninstall_module._copy_backup
     injected: list[Path] = []
@@ -538,6 +518,17 @@ def test_project_uninstall_preserves_a_goal_committed_after_preview(
     assert [goal.get("id") for goal in remaining] == ["goal-beta"]
 
 
+def _uninstall_alpha(registry_path, runtime_root):
+    return uninstall_project(
+        registry_path=registry_path,
+        runtime_root_override=str(runtime_root),
+        goal_ids=["goal-alpha"],
+        archive_state=True,
+        remove_empty_registry=False,
+        execute=True,
+    )
+
+
 @pytest.mark.parametrize(
     "state_file_record",
     ["ACTIVE_GOAL_STATE.md", ".loopx/ACTIVE_GOAL_STATE.md"],
@@ -558,11 +549,7 @@ def test_project_uninstall_archives_only_the_state_file_when_archive_is_nested(
         registry_path.write_text(json.dumps(registry), encoding="utf-8")
     sentinel = project_root / "project-sentinel.txt"
     sentinel.write_text("keep\n", encoding="utf-8")
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
 
     preview = uninstall_project(
         registry_path=registry_path,
@@ -579,14 +566,7 @@ def test_project_uninstall_archives_only_the_state_file_when_archive_is_nested(
     assert state_file.read_text(encoding="utf-8") == "# state\n"
     assert not (registry_path.parent / "archived-project-state").exists()
 
-    result = uninstall_project(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        goal_ids=["goal-alpha"],
-        archive_state=True,
-        remove_empty_registry=False,
-        execute=True,
-    )
+    result = _uninstall_alpha(registry_path, runtime_root)
 
     action = result["state_actions"][0]
     archive_path = Path(action["archive_path"])
@@ -620,11 +600,7 @@ def test_project_uninstall_archives_only_state_through_outbound_archive_symlink(
         registry_path.write_text(json.dumps(registry), encoding="utf-8")
     sentinel = project_root / "project-sentinel.txt"
     sentinel.write_text("keep\n", encoding="utf-8")
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
     global_path = global_registry_path(runtime_root)
     external_archive = tmp_path / "external-archive"
     external_archive.mkdir()
@@ -778,11 +754,7 @@ def test_project_uninstall_archives_only_selected_state_in_a_shared_directory(
         }
     )
     registry_path.write_text(json.dumps(registry), encoding="utf-8")
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
 
     preview = uninstall_project(
         registry_path=registry_path,
@@ -799,14 +771,7 @@ def test_project_uninstall_archives_only_selected_state_in_a_shared_directory(
     assert selected_state.read_text(encoding="utf-8") == "# alpha state\n"
     assert retained_state.read_text(encoding="utf-8") == "# beta state\n"
 
-    result = uninstall_project(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        goal_ids=["goal-alpha"],
-        archive_state=True,
-        remove_empty_registry=False,
-        execute=True,
-    )
+    result = _uninstall_alpha(registry_path, runtime_root)
 
     state_action = result["state_actions"][0]
     assert state_action["action"] == "moved-state-file"
@@ -859,11 +824,7 @@ def test_project_uninstall_preserves_retained_state_through_an_external_symlink(
         }
     )
     registry_path.write_text(json.dumps(registry), encoding="utf-8")
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
     global_path = global_registry_path(runtime_root)
     registry_before_preview = registry_path.read_bytes()
     global_before_preview = global_path.read_bytes()
@@ -944,21 +905,10 @@ def test_project_uninstall_keeps_a_state_file_registered_by_a_retained_goal(
         }
     )
     registry_path.write_text(json.dumps(registry), encoding="utf-8")
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
     state_file = registry_path.parents[1] / "ACTIVE_GOAL_STATE.md"
 
-    result = uninstall_project(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        goal_ids=["goal-alpha"],
-        archive_state=True,
-        remove_empty_registry=False,
-        execute=True,
-    )
+    result = _uninstall_alpha(registry_path, runtime_root)
 
     assert state_file.read_text(encoding="utf-8") == "# state\n"
     assert result["state_actions"] == [
@@ -989,11 +939,7 @@ def test_project_uninstall_archive_waits_for_canonical_writer_guard(
     runtime_root = tmp_path / "runtime"
     registry_path = _project_registry(tmp_path, "alpha", runtime_root)
     state_file = _configure_archivable_state(registry_path)
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
     global_path = global_registry_path(runtime_root)
     original_local_registry = registry_path.read_bytes()
     original_global_registry = global_path.read_bytes()
@@ -1023,14 +969,7 @@ def test_project_uninstall_archive_waits_for_canonical_writer_guard(
     def uninstall() -> None:
         try:
             results.append(
-                uninstall_project(
-                    registry_path=registry_path,
-                    runtime_root_override=str(runtime_root),
-                    goal_ids=["goal-alpha"],
-                    archive_state=True,
-                    remove_empty_registry=False,
-                    execute=True,
-                )
+                _uninstall_alpha(registry_path, runtime_root)
             )
         except BaseException as error:
             errors.append(error)
@@ -1073,11 +1012,7 @@ def test_project_uninstall_archive_timeout_has_no_side_effects(
     runtime_root = tmp_path / "runtime"
     registry_path = _project_registry(tmp_path, "alpha", runtime_root)
     state_file = _configure_archivable_state(registry_path)
-    sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    _sync_global_registry(registry_path, runtime_root)
     global_path = global_registry_path(runtime_root)
     original_local_registry = registry_path.read_bytes()
     original_global_registry = global_path.read_bytes()
@@ -1090,14 +1025,7 @@ def test_project_uninstall_archive_timeout_has_no_side_effects(
 
     with _held_canonical_writer_guard(lock_path):
         with pytest.raises(LockAcquireTimeoutError):
-            uninstall_project(
-                registry_path=registry_path,
-                runtime_root_override=str(runtime_root),
-                goal_ids=["goal-alpha"],
-                archive_state=True,
-                remove_empty_registry=False,
-                execute=True,
-            )
+            _uninstall_alpha(registry_path, runtime_root)
 
     assert state_file.read_text(encoding="utf-8") == "# state\n"
     assert registry_path.read_bytes() == original_local_registry
@@ -1183,11 +1111,7 @@ def test_redundant_sync_does_not_rewrite_unchanged_global_registry(
     ticks = iter(["2026-11-02T07:41:00+00:00", "2026-11-02T07:41:53+00:00", "2026-11-02T07:42:10+00:00"])
     monkeypatch.setattr(global_registry, "now_local", lambda: next(ticks))
 
-    first = sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    first = _sync_global_registry(registry_path, runtime_root)
     assert first["ok"] is True
     before_bytes = global_path.read_bytes()
 
@@ -1200,11 +1124,7 @@ def test_redundant_sync_does_not_rewrite_unchanged_global_registry(
 
     monkeypatch.setattr(global_registry, "write_json", tracking_write)
 
-    second = sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    second = _sync_global_registry(registry_path, runtime_root)
     assert second["ok"] is True
     assert writes == []
     assert global_path.read_bytes() == before_bytes
@@ -1213,11 +1133,7 @@ def test_redundant_sync_does_not_rewrite_unchanged_global_registry(
     source_payload["goals"][0]["objective"] = "updated objective"
     registry_path.write_text(json.dumps(source_payload), encoding="utf-8")
 
-    third = sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    third = _sync_global_registry(registry_path, runtime_root)
     assert third["ok"] is True
     assert writes == [global_path]
     assert global_path.read_bytes() != before_bytes
@@ -1348,11 +1264,7 @@ def test_single_goal_sync_with_unchanged_siblings_skips_redundant_write(
     )
     monkeypatch.setattr(global_registry, "now_local", lambda: next(ticks))
 
-    first = sync_project_registry_to_global(
-        registry_path=registry_path,
-        runtime_root_override=str(runtime_root),
-        dry_run=False,
-    )
+    first = _sync_global_registry(registry_path, runtime_root)
     assert first["ok"] is True and first["wrote"] is True
     before_bytes = global_path.read_bytes()
 

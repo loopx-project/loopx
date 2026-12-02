@@ -270,10 +270,10 @@ test('restart retains results and request IDs, marks unfinished jobs interrupted
 });
 
 test('runtime environments discard inherited scopes and administrator tokens', () => {
-  const env = sessionEnvironment({ LOOCHAT_TOOLS_KEY: 'parent', LOOCHAT_TOOLS_SOCKET: 'parent', LOOCHAT_TOKEN: 'admin', LOOCHAT_TOKEN: 'admin' },
+  const env = sessionEnvironment({ LOOCHAT_TOOLS_KEY: 'parent', LOOCHAT_TOOLS_SOCKET: 'parent', LOOCHAT_TOKEN: 'admin' },
     { LOOCHAT_TOOLS_KEY: 'child', LOOCHAT_TOOLS_SOCKET: 'child', LOOCHAT_BIN_DIR: '/example/bin' });
   assert.equal(env.LOOCHAT_TOOLS_KEY, 'child');
-  assert.equal(env.LOOCHAT_TOKEN, undefined);
+  assert.equal(env.LOOCHAT_TOOLS_SOCKET, 'child');
   assert.equal(env.LOOCHAT_TOKEN, undefined);
   assert.ok(env.PATH?.startsWith('/example/bin:'));
 });
