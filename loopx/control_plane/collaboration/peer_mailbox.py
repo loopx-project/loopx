@@ -45,6 +45,11 @@ CREATE TABLE results (
 CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHERE consumed IS NULL;
 """
 
+
+class PeerMailboxBusyError(OSError):
+    """The local SQLite mailbox could not acquire a database lock."""
+
+
 _RECEIVER_INDEX_SCHEMA = (
     "ALTER TABLE requests ADD COLUMN receiver_decision TEXT",
     "ALTER TABLE requests ADD COLUMN receiver_settled INTEGER NOT NULL DEFAULT 0 CHECK (receiver_settled IN (0, 1))",
@@ -119,7 +124,10 @@ def _connection(path: Path, *, write: bool = False, create: bool = False):
     except sqlite3.Error as exc:
         error_name = getattr(exc, "sqlite_errorname", None)
         detail = f" ({error_name})" if error_name else ""
-        raise OSError(f"peer mailbox transaction failed{detail}") from exc
+        message = f"peer mailbox transaction failed{detail}"
+        if (write or create) and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY:
+            raise PeerMailboxBusyError(message) from exc
+        raise OSError(message) from exc
 
 
 def _body(value: dict) -> str:

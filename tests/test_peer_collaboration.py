@@ -1322,6 +1322,61 @@ def test_inbox_propagates_sqlite_contention_and_recovers(scenario):
     assert receipt.is_file()
 
 
+@pytest.mark.parametrize("during_backoff", ["release", "stop", "rebind", "keep_busy"])
+def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, monkeypatch, during_backoff):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox, peers
+    from loopx.control_plane.goals.activation import build_goal_activation
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    request(root, registry, "delivery", "builder", "reviewer", "seed-mailbox", brief)
+    database = _root(root) / peer_mailbox.DATABASE
+    attempts = []
+    with closing(sqlite3.connect(database)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+
+        def release_before_retry(delay):
+            attempts.append(delay)
+            with exclusive_cross_runtime_file_lock(guard_path(registry, "delivery"), timeout_seconds=0):
+                if during_backoff == "stop":
+                    document["goals"][0]["activation"] = build_goal_activation(
+                        state="stopped", updated_at="2025-01-01T00:00:00Z", reason="fixture")
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                elif during_backoff == "rebind":
+                    document["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                if during_backoff != "keep_busy":
+                    blocker.rollback()
+
+        monkeypatch.setattr(peers, "sleep", release_before_retry)
+        monkeypatch.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
+        payload = (root, registry, "delivery", "builder", "reviewer", "retry-publish", brief)
+        if during_backoff == "stop":
+            with pytest.raises(ValueError, match="stopped"):
+                request(*payload)
+        elif during_backoff == "rebind":
+            with pytest.raises(ValueError, match="Goal changed"):
+                request(*payload)
+        elif during_backoff == "keep_busy":
+            with pytest.raises(OSError, match="SQLITE_BUSY"):
+                request(*payload)
+        else:
+            first = request(*payload)
+            assert not first["replayed"]
+            assert request(*payload) == {**first, "replayed": True}
+        assert len(attempts) == (4 if during_backoff == "keep_busy" else 1)
+        assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2 if during_backoff == "release" else 1,)
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result

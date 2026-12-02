@@ -11,6 +11,8 @@ import re
 import stat
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from random import uniform
+from time import sleep
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -212,135 +214,161 @@ def request(
     if source_agent_id == target_agent_id:
         raise ValueError("a peer request requires a different receiving Agent")
     operation_id = require_operation_id(operation_id)
-    # An inherited source grant must remain current until its request is stored.
-    # Take the policy fence before Goal/request locks, as the source writer does.
-    with (
-        source_policy_fence(_root(root) / "policy.json")
-        if parent_request_id else nullcontext()
-    ), collaboration_goal_scope(
-        registry,
-        goal_id=goal_id,
-        agents=(source_agent_id, target_agent_id),
-        caller_goal_ref=caller_goal_ref,
-        require_active=True,
-    ) as goal_scope:
-        decide_collaboration_lifecycle(
-            goal_scope,
-            operation="request_create",
+    original_scope = None
+
+    def attempt():
+        nonlocal original_scope
+        # Take the source policy fence before the Goal and request locks.
+        with (
+            source_policy_fence(_root(root) / "policy.json")
+            if parent_request_id else nullcontext()
+        ), collaboration_goal_scope(
+            registry,
+            goal_id=goal_id,
+            agents=(source_agent_id, target_agent_id),
+            caller_goal_ref=caller_goal_ref,
+            require_active=True,
+        ) as goal_scope:
+            scope_identity = (goal_scope.profile_id, goal_scope.current_goal_ref)
+            if original_scope is not None and scope_identity != original_scope:
+                raise ValueError("collaboration Goal changed before the peer request could be published")
+            original_scope = scope_identity
+            return _publish_peer_request(
+                root, registry, goal_scope, source_agent_id, target_agent_id,
+                operation_id, normalized, parent_request_id, host_route,
+            )
+
+    # The attempt releases every fence before backoff and rechecks authority on entry.
+    for delay in (0.02, 0.06, 0.12, 0.20):
+        try:
+            return attempt()
+        except peer_mailbox.PeerMailboxBusyError:
+            sleep(uniform(delay / 2, delay))
+    return attempt()
+
+
+def _publish_peer_request(
+    root, registry, goal_scope, source_agent_id, target_agent_id,
+    operation_id, normalized, parent_request_id, host_route,
+):
+    goal_id = goal_scope.goal_id
+    decide_collaboration_lifecycle(
+        goal_scope,
+        operation="request_create",
+    )
+    if host_route is not None:
+        if (
+            not isinstance(host_route, dict)
+            or set(host_route) != {"host_surface", "thread_id"}
+        ):
+            raise ValueError("peer host route must contain one exact host task")
+        binding = resolve_thread_agent_binding(
+            goal_scope.goal,
+            host_surface=host_route["host_surface"],
+            thread_id=host_route["thread_id"],
         )
-        if host_route is not None:
-            if (
-                not isinstance(host_route, dict)
-                or set(host_route) != {"host_surface", "thread_id"}
-            ):
-                raise ValueError("peer host route must contain one exact host task")
-            binding = resolve_thread_agent_binding(
-                goal_scope.goal,
-                host_surface=host_route["host_surface"],
-                thread_id=host_route["thread_id"],
+        if (
+            binding["status"] != "bound"
+            or binding["agent_id"] != target_agent_id
+        ):
+            raise ValueError(
+                "peer host route is not bound to the receiving Agent"
             )
-            if (
-                binding["status"] != "bound"
-                or binding["agent_id"] != target_agent_id
-            ):
-                raise ValueError(
-                    "peer host route is not bound to the receiving Agent"
-                )
-        inherited = None
-        if parent_request_id:
-            parent = _entry(
-                root,
-                goal_id,
-                source_agent_id,
-                parent_request_id,
-                scope=goal_scope,
-            )
-            require_parent_context_access(
-                root, registry, parent, target_agent_id, scope=goal_scope
-            )
-            inherited = parent.get("inherited_context") or {
-                "request_id": parent_request_id,
-                "message": parent["message"],
-                **({"brief": parent["brief"]} if "brief" in parent else {}),
-            }
-        source_id, operation_path = _operation_address(root, goal_scope, source_agent_id, operation_id)
-        request_id = _hash(
-            [source_id, _target(goal_id, target_agent_id, goal_scope)]
+    inherited = None
+    if parent_request_id:
+        parent = _entry(
+            root,
+            goal_id,
+            source_agent_id,
+            parent_request_id,
+            scope=goal_scope,
         )
-        row = {
-            "schema_version": (
-                EXACT_ENTRY_SCHEMA if goal_scope.exact else ENTRY_SCHEMA
-            ),
-            **normalized,
-            **goal_scope.record_identity(),
-            "request_id": request_id,
-            "source_id": source_id,
-            "source_kind": "peer",
-            "source_agent_id": source_agent_id,
-            "parent_request_id": parent_request_id,
-            "inherited_context": inherited,
-            "message": normalized["brief"]["purpose"],
-            "instruction": PEER_INSTRUCTION,
+        require_parent_context_access(
+            root, registry, parent, target_agent_id, scope=goal_scope
+        )
+        inherited = parent.get("inherited_context") or {
+            "request_id": parent_request_id,
+            "message": parent["message"],
+            **({"brief": parent["brief"]} if "brief" in parent else {}),
         }
-        if host_route is not None:
-            row["host_route"] = {
-                "host_surface": binding["host_surface"],
-                "thread_id": binding["thread_id"],
-            }
-        path = (
-            _root(root)
-            / "entries"
-            / _hash(_target(goal_id, target_agent_id, goal_scope))
-            / (request_id + ".json")
-        )
-        with _publication_lock(root, request_id, goal_scope, operation_path):
-            prior_operation = _read(operation_path) if operation_path.exists() else peer_mailbox.operation(operation_path)
-            prior_entry = _read(path) if path.exists() else peer_mailbox.receiver_entry(path)
-            plan = plan_request_publication(row,
-                entry=prior_entry, operation=prior_operation)
-            route = {
-                key: row[key]
-                for key in (
-                    "request_id",
-                    "goal_id",
-                    "agent_id",
-                    "source_id",
-                    "source_agent_id",
-                    "goal_ref",
-                )
-                if key in row
-            }
-            route.update(kind="peer", channel_id="peer")
-            route_path = _root(root) / "roundtrips" / (request_id + ".json")
-            if route_path.exists() and _read(route_path) != route:
-                raise ValueError("peer return route identity conflict")
-            if not route_path.exists():
-                _write(route_path, route)
-            if _read(route_path) != route:
-                raise ValueError("peer return route readback failed")
-            expected_entry = plan["entry"]
-            if not plan["replayed"]:
-                expected_entry = expected_entry | {"delivered_at": _now()}
-            if prior_operation is None:
-                # Both addressed views become visible in this one SQLite commit.
-                peer_mailbox.publish(operation_path, plan["operation"], path.parent.name, expected_entry)
-            if not path.exists():
-                _write_file(path, expected_entry)
-            elif plan["replayed"] and not operation_path.exists():
-                _project_peer_entry(path, expected_entry)
-            if _read(path) != expected_entry:
-                raise ValueError("peer request readback failed")
-        return {
-            "ok": True,
-            "request_id": request_id,
-            "goal_id": goal_id,
-            "agent_id": target_agent_id,
-            "status": "delivered",
-            "replayed": plan["replayed"],
-            "todo_created": False,
-            "priority_changed": False,
-            "execution_interrupted": False,
+    source_id, operation_path = _operation_address(root, goal_scope, source_agent_id, operation_id)
+    request_id = _hash(
+        [source_id, _target(goal_id, target_agent_id, goal_scope)]
+    )
+    row = {
+        "schema_version": (
+            EXACT_ENTRY_SCHEMA if goal_scope.exact else ENTRY_SCHEMA
+        ),
+        **normalized,
+        **goal_scope.record_identity(),
+        "request_id": request_id,
+        "source_id": source_id,
+        "source_kind": "peer",
+        "source_agent_id": source_agent_id,
+        "parent_request_id": parent_request_id,
+        "inherited_context": inherited,
+        "message": normalized["brief"]["purpose"],
+        "instruction": PEER_INSTRUCTION,
+    }
+    if host_route is not None:
+        row["host_route"] = {
+            "host_surface": binding["host_surface"],
+            "thread_id": binding["thread_id"],
         }
+    path = (
+        _root(root)
+        / "entries"
+        / _hash(_target(goal_id, target_agent_id, goal_scope))
+        / (request_id + ".json")
+    )
+    with _publication_lock(root, request_id, goal_scope, operation_path):
+        prior_operation = _read(operation_path) if operation_path.exists() else peer_mailbox.operation(operation_path)
+        prior_entry = _read(path) if path.exists() else peer_mailbox.receiver_entry(path)
+        plan = plan_request_publication(row,
+            entry=prior_entry, operation=prior_operation)
+        route = {
+            key: row[key]
+            for key in (
+                "request_id",
+                "goal_id",
+                "agent_id",
+                "source_id",
+                "source_agent_id",
+                "goal_ref",
+            )
+            if key in row
+        }
+        route.update(kind="peer", channel_id="peer")
+        route_path = _root(root) / "roundtrips" / (request_id + ".json")
+        if route_path.exists() and _read(route_path) != route:
+            raise ValueError("peer return route identity conflict")
+        if not route_path.exists():
+            _write(route_path, route)
+        if _read(route_path) != route:
+            raise ValueError("peer return route readback failed")
+        expected_entry = plan["entry"]
+        if not plan["replayed"]:
+            expected_entry = expected_entry | {"delivered_at": _now()}
+        if prior_operation is None:
+            # Both addressed views become visible in this one SQLite commit.
+            peer_mailbox.publish(operation_path, plan["operation"], path.parent.name, expected_entry)
+        if not path.exists():
+            _write_file(path, expected_entry)
+        elif plan["replayed"] and not operation_path.exists():
+            _project_peer_entry(path, expected_entry)
+        if _read(path) != expected_entry:
+            raise ValueError("peer request readback failed")
+    return {
+        "ok": True,
+        "request_id": request_id,
+        "goal_id": goal_id,
+        "agent_id": target_agent_id,
+        "status": "delivered",
+        "replayed": plan["replayed"],
+        "todo_created": False,
+        "priority_changed": False,
+        "execution_interrupted": False,
+    }
 
 
 

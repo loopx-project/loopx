@@ -94,6 +94,8 @@ The same failure handling applies to the first request in an empty runtime. SQLi
 
 Under writer contention, Python mailbox connections wait at most 250 ms for each SQLite lock attempt. This bounds the time a competing writer holds the Goal and request fences while waiting for SQLite. The synchronous Inbox connection on the shared Effect runtime returns a retryable `io_busy` diagnostic with `SQLITE_BUSY` without waiting on the event loop. A contended Inbox request can be repeated after release. Request identity, the rollback journal and FULL synchronization still govern the commits.
 
+If the local peer write encounters SQLite `BUSY`, publication retries up to four times with the original operation key. Each attempt releases its Goal, source policy and request fences before waiting to retry. The next attempt rechecks current authority and keeps its original Goal instance. Stop or a change of instance prevents publication. The caller receives the underlying busy diagnostic if the write exhausts its attempts.
+
 An isolated local comparison used installed Core and eight bound MCP writers from independent Goals sharing one SQLite database. Three alternating trials per revision sent 384 requests each with FULL synchronization and a rollback journal. Every request committed once and receiver readback and integrity checks passed. Timing covered the actual SQL calls. The write window ran from the start of `INSERT` through `COMMIT`, including any lock wait inside `INSERT`.
 
 | Timing, p99 in ms | Median across trials, before → after | All 1,152 requests per revision, before → after |

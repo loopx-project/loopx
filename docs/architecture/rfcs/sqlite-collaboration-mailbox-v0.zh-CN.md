@@ -94,6 +94,8 @@ Core 将新的 peer 消息写入本地 runtime 私有目录 peer-mailbox-v1 的 
 
 发生写竞争时，Python mailbox 连接每次等待 SQLite 锁最多 250 ms，缩短竞争写者持有 Goal 和请求围栏的等待时间。共享 Effect runtime 的同步 Inbox 连接立即返回包含 `SQLITE_BUSY` 的可重试错误 `io_busy`，让其他调用继续处理。锁释放后可重试原 Inbox 操作。消息提交继续使用原请求身份、回滚日志和 FULL 同步。
 
+本地 peer 发件在 SQLite 写入时遇到 `BUSY`，用原操作键最多重试四次。每次尝试都在等待重试前释放 Goal、源授权和请求围栏，下一次重新检查权限并绑定原 Goal 实例。Goal 停止或实例发生变更时终止发布。尝试耗尽时，调用方收到原 SQLite busy 错误。
+
 本机隔离对照使用已安装的 Core，8 个独立 Goal 通过绑定 MCP 同时写入同一个 SQLite 库。每版交错跑三轮，每轮发 384 条请求，使用 FULL 同步和回滚日志。每条请求只提交一次，接收方读回和完整性检查均通过。计时覆盖真实 SQL 调用。写入窗口从 `INSERT` 开始计到 `COMMIT` 完成，包含 `INSERT` 内的等待。
 
 | 计时项，p99 单位为毫秒 | 各轮中位数，改前 → 改后 | 每版合并 1,152 条样本，改前 → 改后 |
