@@ -88,6 +88,8 @@ An older SQLite store is readable before the index is installed. A new eligible 
 
 A separate cold File-to-SQLite-to-File rehearsal used real CLI and bound MCP processes from both versions. It preserved three pending results and their read tokens. The pre-SQLite version then completed a request that had existed only in SQLite and ran a new exchange. The source database digest matched before and after export.
 
+A disk-exhaustion rehearsal with installed Core put only the mailbox database on a disposable 40 MiB volume. After the volume reported no free space, sending a request, reporting a result and acknowledging a return all failed with SQLite's `SQLITE_CANTOPEN` in this setup. After freeing space, the durable request and result rows matched the pre-failure snapshot and a fresh bound MCP session read the original token. Replaying all three operations preserved one row per message and one terminal consumption. A separate regression caps the database page count, verifies the `SQLITE_FULL` error name and checks that the partial write rolls back.
+
 A paired CLI comparison kept 100 pending requests at the tail of the same settled history and verified identical first-page IDs before and after offline indexing. The table reports p50 and nearest-rank p95 in milliseconds across six warm reads per layout on one local temporary volume. Each call started a fresh CLI and reused a running Effect worker.
 
 | Settled requests before 100 pending | Without index p50 / p95 | With index p50 / p95 |

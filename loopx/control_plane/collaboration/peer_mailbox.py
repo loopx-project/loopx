@@ -111,7 +111,9 @@ def _connection(path: Path, *, write: bool = False):
                 db.execute("PRAGMA synchronous=FULL")
             yield db
     except sqlite3.Error as exc:
-        raise OSError("peer mailbox transaction failed") from exc
+        error_name = getattr(exc, "sqlite_errorname", None)
+        detail = f" ({error_name})" if error_name else ""
+        raise OSError(f"peer mailbox transaction failed{detail}") from exc
 
 
 def _body(value: dict) -> str:

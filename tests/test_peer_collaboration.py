@@ -1252,6 +1252,28 @@ def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario,
     assert accept()["replay"] and receipt.exists()
 
 
+def test_mailbox_storage_full_preserves_error_code_and_rolls_back(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration import peer_mailbox
+
+    database = tmp_path / "mailbox.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE messages (body BLOB NOT NULL)")
+        db.execute("INSERT INTO messages VALUES ('committed')")
+
+    with pytest.raises(OSError, match=r"\bSQLITE_FULL\b"):
+        with peer_mailbox._connection(database, write=True) as db:
+            pages = db.execute("PRAGMA page_count").fetchone()[0]
+            db.execute(f"PRAGMA max_page_count={pages}")
+            db.execute("INSERT INTO messages VALUES ('uncommitted')")
+            db.execute("INSERT INTO messages VALUES (zeroblob(65536))")
+
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT body FROM messages").fetchall() == [("committed",)]
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
