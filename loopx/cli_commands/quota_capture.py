@@ -22,6 +22,7 @@ from ..control_plane.turn_driver.decision_capture import (
     write_initial_context_read_reference,
     validate_handoff_socket, context_capture_read_command,
     write_context_read_reference,
+    private_capture_supported,
     private_capture_uid as private_capture_uid,
     open_regular_capture as open_regular_capture,
 )
@@ -48,7 +49,12 @@ def native_context_activation(args: argparse.Namespace) -> dict[str, Any]:
     from ..control_plane.turn_driver.codex_context import context_delivery_for_arguments
 
     try:
-        return context_delivery_for_arguments(args)
+        activation = context_delivery_for_arguments(args)
+        if activation.get("captured_file_host") and args.quota_command != "should-run":
+            raise ValueError(
+                "This command requires a supported declared run mode with lifecycle hooks. "
+                "Use --context-delivery off here, or use quota should-run for Antigravity context delivery.")
+        return activation
     except ValueError as exc:
         raise QuotaCommandValidationError(str(exc)) from exc
 
@@ -74,10 +80,7 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
 
     if max_page_output_bytes is not None and max_page_output_bytes <= 0:
         raise QuotaDecisionTransportError("Native context output limit must be positive.")
-    page_bytes, output_bytes = native_context_page_budget()
-    if max_page_output_bytes is not None:
-        output_bytes = min(output_bytes, max_page_output_bytes)
-        page_bytes = min(page_bytes, output_bytes)
+    page_bytes, output_bytes = native_context_page_budget(max_page_output_bytes)
     # The generated opening crosses a tool boundary even when returned as a
     # command. Keep its inferred budget out of bulk and selection recovery.
     first_output_bytes = (output_bytes if max_page_output_bytes is not None
@@ -90,7 +93,19 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     ancestry = projected.get("ancestry", 0)
     publish_wire = captured_recovery is None and not (typed and mode == "full")
     wire = directory / "delivery.json"
-    raw = _native_output_bytes(projected) if publish_wire else b""
+    wire_payload = projected
+    if (publish_wire and context_directory is None and mode == "delta"
+            and projected.get("continuity_basis") == "captured_file"):
+        # Standalone file navigation already supplies both complete reader
+        # commands. Preserve their exact file bindings inside the change tree's
+        # envelope without repeating the commands and reader instructions.
+        wire_payload = dict(projected)
+        for key in ("recovery", "baseline_reference"):
+            pointer = projected.get(key)
+            if isinstance(pointer, dict):
+                wire_payload[key] = {name: value for name, value in pointer.items()
+                    if name not in ("command", "instruction")}
+    raw = _native_output_bytes(wire_payload) if publish_wire else b""
     reference = ({"path": str(wire), "sha256": hashlib.sha256(raw).hexdigest()}
         if publish_wire else captured_recovery or projected["recovery"])
     current = captured_recovery or (projected.get("recovery") if typed else None) or reference
@@ -206,7 +221,7 @@ def native_context_capture_view(projected: dict[str, Any], directory: Path, *,
     # A guard exposes only a small reference, after its immutable target exists.
     # Do not publish an unused delta or register two competing pending views.
     if publish_wire:
-        write_decision_capture(wire, projected)
+        write_decision_capture(wire, wire_payload)
     from ..control_plane.turn_driver.codex_context import register_native_context_view
 
     observed = register_native_context_view(context_directory,
@@ -275,7 +290,6 @@ def _saved_decision_reference(
     from ..control_plane.effect_runtime import MAX_REQUEST_BYTES
     from ..control_plane.turn_driver.decision_capture import (
         open_regular_capture,
-        private_capture_supported,
         private_capture_uid,
     )
 
@@ -311,17 +325,34 @@ def _saved_decision_reference(
 
 def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespace, *,
                                  capture_directory: Path, capture_id: str, decision_identity: tuple[str, str],
-                                 progressive_enabled: bool, reader_argv: list[str] | None) -> dict[str, Any]:
+                                 progressive_enabled: bool, reader_argv: list[str] | None,
+                                 captured_file_host: str | None = None) -> dict[str, Any]:
     """Prepare one already-decided native view; callers retain receipt failures."""
     from .quota_request import quota_detail_sections_from_args
     from ..control_plane.turn_driver.codex_context import (
-        NativeContextSessionUnavailable, codex_context_directory, prepare_codex_context,
+        NativeContextSessionUnavailable, captured_file_context_directory,
+        codex_context_directory, prepare_codex_context,
     )
-    try:
-        directory = codex_context_directory(directory=args.codex_context_dir,
-            root=getattr(args, "codex_context_root", None), create=True)
-    except NativeContextSessionUnavailable:
-        directory = None  # Current full input, no fabricated native journal.
+    directory = None
+    captured_file_session = None
+    if captured_file_host is not None:
+        from ..thread_agent_binding import ambient_host_thread_id, normalize_thread_id
+
+        try:
+            captured_file_session = normalize_thread_id(ambient_host_thread_id(captured_file_host))
+            if captured_file_session and all(decision_identity) and private_capture_supported():
+                directory = captured_file_context_directory(capture_directory.parent,
+                    host=captured_file_host, session=captured_file_session,
+                    goal_id=decision_identity[0], agent_id=decision_identity[1])
+        except (OSError, ValueError):
+            # A missing or unavailable cursor leaves the current capture readable.
+            directory = None
+    else:
+        try:
+            directory = codex_context_directory(directory=args.codex_context_dir,
+                root=getattr(args, "codex_context_root", None), create=True)
+        except NativeContextSessionUnavailable:
+            pass
     detail_sections = quota_detail_sections_from_args(args)
     decision_ref = (
         _saved_decision_reference(capture_directory, expected_sha256=capture_id)
@@ -334,13 +365,15 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
         capture_directory=capture_directory, goal_id=decision_identity[0], agent_id=decision_identity[1],
         surface=quota_context_surface(payload),
         capture_id=capture_id, continuity_generation=getattr(args, "_context_delivery_generation", None),
+        captured_file_session=captured_file_session,
         progressive_enabled=progressive_enabled,
         captured_decision=decision_ref,
         max_page_output_bytes=getattr(args, "max_page_output_bytes", None),
         include_goal_acceptance_detail="goal_acceptance" in detail_sections,
         include_agent_todos_detail="agent-todos" in detail_sections)
     recovery = prepared.delivery.get("recovery")
-    view = native_context_capture_view(prepared.delivery, capture_directory, context_directory=directory,
+    view = native_context_capture_view(prepared.delivery, capture_directory,
+        context_directory=None if captured_file_host is not None else directory,
         progressive_enabled=progressive_enabled, initial_read_plan=prepared.initial_read_plan,
         metadata={"capture_sha256": capture_id, **({"recovery": recovery} if recovery is not None else {})},
         include_work_opening=getattr(args, "quota_command", None) == "should-run",
@@ -452,13 +485,18 @@ def prepare_quota_capture(args: argparse.Namespace, directory: Path | None) -> P
 
 
 def prepare_decision_capture(args: argparse.Namespace) -> Path | None:
-    enabled = native_context_activation(args)["enabled"]
-    if enabled and not (getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None)
-                        or getattr(args, "decision_handoff_socket", None)):
-        raise QuotaCommandValidationError("context-delivery on requires a native context location or explicit host handoff")
+    activation = native_context_activation(args)
+    enabled = activation["enabled"]
+    codex_location = getattr(args, "codex_context_dir", None) or getattr(args, "codex_context_root", None)
     requested = getattr(args, "decision_output_dir", None)
     root = getattr(args, "decision_output_root", None)
     handoff = getattr(args, "decision_handoff_socket", None)
+    if activation.get("captured_file_host"):
+        if args.format != "json" or (requested is None and root is None) or codex_location or handoff:
+            raise QuotaCommandValidationError(
+                "Antigravity context delivery needs JSON and a capture destination without Codex context or socket options")
+    elif enabled and not (codex_location or handoff):
+        raise QuotaCommandValidationError("context-delivery on requires a native context location or explicit host handoff")
     if enabled and (getattr(args, "codex_context_dir", None) is not None
             or getattr(args, "codex_context_root", None) is not None) and (
             args.format != "json" or (requested is None and root is None)):
