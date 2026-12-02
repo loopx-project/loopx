@@ -72,7 +72,9 @@ These are implementation roles, not a new capability catalog or seven services t
 
 [`machine_defaults.py`](../../../loopx/capabilities/todo_replan_cadence/machine_defaults.py) gives Goals without an explicit cadence override review every **6 effective work Turns** and `evidence_conditioned_v1` Stride when machine configuration has not overridden them. Explicit off, machine settings and legacy configuration retain their meanings; the underlying schema's off is not the complete product default. Yardstick independently defaults to false; Explore is off without explicit/machine configuration. Progress-review, Reward Memory, Decision Context and Material Lifecycle retain their activation boundaries.
 
-| Original proposal / final head | Delivered on main | Remaining qualification |
+The replacement inventory was verified against [`6b12a4906eccdc9151de117e13abff69564fdf99`](https://github.com/loopx-project/loopx/commit/6b12a4906eccdc9151de117e13abff69564fdf99).
+
+| Original proposal / final head | Replacements at this checkpoint | Remaining qualification |
 | --- | --- | --- |
 | [C1 #8266, closed](https://github.com/loopx-project/loopx/pull/8266#issuecomment-7077914025) · `eb21cab8e2f2` | [Default C1 work contract](https://github.com/loopx-project/loopx/pull/8956), [Complete Turn default and legacy selector retirement](https://github.com/loopx-project/loopx/pull/9176) and [selected-scope native replay across epochs](https://github.com/loopx-project/loopx/pull/8942). | Finish ordinary caller migration and retire replaced writers with named history readers. |
 | [Turn #8484, closed](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [Batch planning](https://github.com/loopx-project/loopx/pull/9090) and [managed Codex Worker writeback isolation](https://github.com/loopx-project/loopx/pull/9129) support the single-Worker path. | Qualify the opt-in Controller/Worker session lifecycle through its actual callers and compare same-budget outcomes before promotion. |
@@ -758,13 +760,10 @@ The program bytes match those written by the first Host. Both original Turns
 committed with one debit each. Five model requests per Turn reconcile to the
 native counters.
 
-The original validator rejected an unrelated reference and modified output,
-while accepting a reversed assessment carrying the genuine finding. A supplemental
-offline check compared the typed assessment, exact plan recorded before execution
-and digest of the invoked program with the original tool record. The original plan
-and seven independent result checks passed. Reversing the assessment, changing the
-plan text or substituting an output-equivalent program failed the corresponding
-check. This qualifies the observed continuation for this case.
+Offline checks with the original validator reject an unrelated reference and
+modified output. The validator also accepts a contradictory plan carrying the
+genuine reference. The ordered native tool record establishes the observed
+method use, and the validator establishes the artifact result.
 [Run observations and validator replay](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
 
 **Author observation of captured feedback in the native Codex App route.** The route-comparison fixture

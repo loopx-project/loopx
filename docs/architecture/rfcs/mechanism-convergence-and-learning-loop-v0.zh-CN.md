@@ -72,7 +72,9 @@
 
 [`machine_defaults.py`](../../../loopx/capabilities/todo_replan_cadence/machine_defaults.py)在 Goal 无显式 cadence override、机器配置也未覆盖时，继承每 **6 个有效工作 Turn** 复盘及`evidence_conditioned_v1` Stride。显式 off、机器设置和旧配置各保留原意；底层 schema 的 off 不是产品整体默认。Yardstick 独立默认 false；Explore 无显式/机器配置时为 off。progress-review、Reward Memory、Decision Context、Material Lifecycle 保留各自启用边界。
 
-| 原提案 / 最终提交 | 已在主干交付 | 待验收 |
+替代项表的查证版本为 [`6b12a4906eccdc9151de117e13abff69564fdf99`](https://github.com/loopx-project/loopx/commit/6b12a4906eccdc9151de117e13abff69564fdf99)。
+
+| 原提案 / 最终提交 | 此查证版本包含的替代项 | 待验收 |
 | --- | --- | --- |
 | [C1 #8266，已关闭](https://github.com/loopx-project/loopx/pull/8266#issuecomment-7077914025) · `eb21cab8e2f2` | [默认 C1 工作契约](https://github.com/loopx-project/loopx/pull/8956)、[默认 Complete Turn 及旧选择参数退役](https://github.com/loopx-project/loopx/pull/9176)和[跨 epoch 保留原选定范围的原生重放](https://github.com/loopx-project/loopx/pull/8942)。 | 完成普通调用方迁移，退役已替换的 writer 并点名保留的历史 reader。 |
 | [Turn #8484，已关闭](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [批量计划](https://github.com/loopx-project/loopx/pull/9090)和[受管 Codex Worker 写回隔离](https://github.com/loopx-project/loopx/pull/9129)支撑单 Worker 路径。 | 通过真实调用方验证显式启用的 Controller/Worker 双会话生命周期，晋升前比较同预算成果。 |
@@ -610,10 +612,8 @@ Codex CLI 0.172.0 和 GPT-6.2-Sol。[当时的源码版本](https://github.com/l
 字节与首轮写入一致。两个原 Turn 都已提交，各扣额一次。每轮五次模型请求均能
 和原生累计计数对上。
 
-原验收器拒绝了无关引用和被修改的输出，也放过了保留真实 finding 的相反判断。
-补充离线复验按原生工具记录核对判断字段、执行前保存的完整计划及实际调用程序的摘要。
-原始计划与七条独立结果检查通过。改反判断、改写计划正文或换用输出相同的程序，
-分别触发对应的拒绝。这为该用例中观察到的续做提供验证。
+离线复验时，原验收器拒绝了无关引用和被修改的输出。保留真实引用并改为相反
+判断的计划仍会通过。原生工具调用顺序证明了实际方法采用，验收器验证了产物结果。
 [运行回读与验收器复验](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
 
 **Codex App 原生路径的捕获反馈（作者运行记录）。** 复用前述路线比较用例，从隔离 SQLite 硬租约下
