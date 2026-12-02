@@ -105,7 +105,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         exact = cli("history", "--goal-id", g, "--agent-id", a, "--evidence-ref", latest["evidence_ref"])["evidence"]
         assert exact["progress_observation"]["evidence_ids"] == [f"check:{name}"]
 
-    def work(turn, attachment, expected_reversal=None, previous_result=None, passing=None):
+    def work(turn, attachment, expected_reversal=None, previous_result=None, passing=None, expected_cue=None):
         packet = cli("quota", "should-run", "--codex-app", *identity, "--turn-instance-id", turn)
         if expected_reversal is not None or previous_result is not None:
             assert packet["effective_action"] == "normal_run"
@@ -119,6 +119,10 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
             [cue] = graph["work_yardsticks"]
             assert cue["todo_id"] == todo and cue["proxy_order_reversed"] is True
             assert ("proxy_order_reversed" in page) is expected_reversal
+            if expected_cue:
+                assert {field: cue.get(field) for field in expected_cue} == expected_cue
+                if expected_cue.get("rejected_candidate"):
+                    assert expected_cue["rejected_candidate"]["evidence_ref"] in page
         path = tmp_path / "observation.json"
         path.write_text(json.dumps(dict(schema_version="explore_result_attachment_v0", status="confirmed",
             question=turn, applicability="Use the declared input and evaluator.", input_revision="batch-v2",
@@ -132,36 +136,38 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
         spend(saved)
         return saved["explore_result_delivery"]["finding_id"]
 
-    def choice(turn, target, measured, previous=None):
+    def choice(turn, target, measured, previous=None, first_candidate="candidate:one"):
         proxy = {**measured, "evaluation_ref": "evaluator:screen"}
         rows = [{**p, "candidate_ref": candidate, "value": value, "evidence_ref": f"pair:{turn}"}
                 for p, scores in [(proxy, (4, 3)), (measured, (92, 119))]
-                for candidate, value in zip(("candidate:one", "candidate:two"), scores, strict=True)]
+                for candidate, value in zip((first_candidate, "candidate:two"), scores, strict=True)]
         return work(turn, dict(measurements=rows, evidence_refs=[f"pair:{turn}"],
             work_yardstick_decision=dict(schema_version="work_yardstick_decision_v0", target=dict(
                 summary="Choose a build", scope="batch", acceptance_ref=target), authoritative=measured, proxy=proxy,
                 prior_finding_id=previous, counterevidence_refs=[], next_action=dict(method_id="method:replay",
                     reason="Confirm on independent input.", cost_bound="One bounded replay."))))
 
-    def verified(turn, question_ref, samples, *, build=None, expected_reversal=None, previous_result=None, passing=None):
+    def verified(turn, question_ref, samples, *, build=None, expected_reversal=None, previous_result=None, passing=None,
+                 expected_cue=None):
         # The executable identifies the candidate. Repeat runs can observe different samples.
         build = build or turn
         candidate = tmp_path / f"{build}.py"
         candidate.write_text(f"# Synthetic build {build}\nimport json, sys\n"
                              "print(max(json.loads(line)['rss_mib'] for line in sys.stdin))\n")
         replay = subprocess.run([sys.executable, str(candidate)],
-            input="\n".join(json.dumps({"rss_mib": n}) for n in samples), text=True, capture_output=True, check=True)
-        peak = int(replay.stdout)
+            input="\n".join(json.dumps({"rss_mib": n}) for n in samples), text=True, capture_output=True, check=bool(samples))
+        assert bool(replay.returncode) == (not samples)
+        peak = None if replay.returncode else int(replay.stdout)
         digest = sha256(candidate.read_bytes()).hexdigest()
         result = f"result:{turn}"
         execution = dict(schema_version="explore_execution_observation_v0", input_revision="batch-v2",
             candidate_sha256=digest, planned_method_id="method:replay", executed_method_id="method:batch",
-            change_reason="Read peak RSS from the completed batch.", elapsed_seconds=None, limit_seconds=None,
+            change_reason="Read peak RSS from the batch.", elapsed_seconds=None, limit_seconds=None,
             search_iterations=1, stop_reason="completed", exit_code=replay.returncode, evidence_refs=[result],
             result_ref=result, result_candidate_sha256=digest)
         attachment = dict(execution_observation=execution, evidence_refs=[question_ref, result], measurements=[
             {**profile, "evaluation_ref": "evaluator:independent", "candidate_ref": f"sha256:{digest}", "evidence_ref": result, "value": peak}])
-        work(turn, attachment, expected_reversal, previous_result, passing)
+        work(turn, attachment, expected_reversal, previous_result, passing, expected_cue)
         return attachment
 
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "1", "--execute")
@@ -188,15 +194,22 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     save("reconsider", packet, {**carry, "resolution": "Adopt the measured build."}, "original threshold")
     save("reconsider", packet, carry)
 
-    previous = choice("memory", question, profile, previous)
+    rejected = {"candidate_ref": failed["verification_result"]["candidate_ref"], "evidence_ref": failed["evidence_ref"]}
+    previous = choice("memory", question, profile, previous, rejected["candidate_ref"])
     packet, view, page = review("confirm")
     [entry] = view["todo_meta_goals"]
     cue = view["capabilities"]["explore"]["work_yardstick_reversal"]
     assert entry["question_ref"] == question != entry["decision_ref"]
     assert cue["acceptance_ref"] == question and cue["method_id"] == "method:replay"
+    assert cue["rejected_candidate"] == rejected and "comparison_candidate_ref" not in cue
+    sources = packet["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+    [graph] = [source["content"]["graph"] for source in sources if source.get("kind") == "explore_turn_context"]
+    [expanded] = graph["work_yardsticks"]
+    assert expanded["rejected_candidate"] == rejected and "comparison_candidate_ref" not in expanded
     assert criterion in page and "proxy_order_reversed" in page
     save("confirm", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    verified("second-over-budget", question, [102, 125, 104], expected_reversal=True, previous_result=("over-budget", 114))
+    verified("second-over-budget", question, [102, 125, 104], expected_reversal=True, previous_result=("over-budget", 114),
+             expected_cue={"rejected_candidate": rejected, "comparison_candidate_ref": None})
     packet, view, _ = review("keep-open")
     [entry] = view["todo_meta_goals"]
     [second] = entry["evidence"]
@@ -204,15 +217,23 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     continuation = dict(todo_id=todo, previous_decision_ref=entry["decision_ref"], evidence_refs=[second["evidence_ref"]])
     save("keep-open", packet, {**continuation, "resolution": "Both candidates exceed 100 MiB."}, "original threshold")
     save("keep-open", packet, continuation)
-    choice("formal-memory", basis["acceptance_ref"], profile, previous)
+    choice("formal-memory", basis["acceptance_ref"], profile, previous, rejected["candidate_ref"])
     packet, view, _ = review("formal-link")
     [entry] = view["todo_meta_goals"]
-    assert view["capabilities"]["explore"]["work_yardstick_reversal"]["acceptance_ref"] == basis["acceptance_ref"]
+    cue = view["capabilities"]["explore"]["work_yardstick_reversal"]
+    assert cue["acceptance_ref"] == basis["acceptance_ref"]
+    assert cue["rejected_candidate"] == rejected and "comparison_candidate_ref" not in cue
     save("formal-link", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
-    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "2", "--execute")
-    verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], expected_reversal=True, previous_result=("second-over-budget", 125))
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
+    verified("no-measurement", question, [], build="over-budget", expected_reversal=True,
+             previous_result=("second-over-budget", 125),
+             expected_cue={"rejected_candidate": rejected, "comparison_candidate_ref": None})
+    verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], build="over-budget", expected_reversal=True,
+             previous_result=("no-measurement", None),
+             expected_cue={"rejected_candidate": rejected, "comparison_candidate_ref": None})
     earlier_proof = verified("earlier-pass", question, [89, 96], build="retested-build",
-                             previous_result=("qualifying-build", 95))
+                             expected_reversal=True, previous_result=("qualifying-build", 95),
+                             expected_cue={"rejected_candidate": None, "comparison_candidate_ref": rejected["candidate_ref"]})
     packet, view, page = review("compare-builds")
     [entry] = view["todo_meta_goals"]
     by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"]}

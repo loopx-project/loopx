@@ -12,7 +12,7 @@ import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
 import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
-import {passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMeasurementBasis,
+import {hasMetaGoalVerificationValue, matchesQuestionYardstick, passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMeasurementBasis,
   type MetaGoalVerification} from "./meta_goal_measurements.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
@@ -567,6 +567,31 @@ function metaGoalView(recorded: MetaGoalDecision): JsonObject {
     ...(recorded.evidenceUnavailable ? {evidence_unavailable: true} : {})};
 }
 
+/** Keep the sample evidence reachable when the same candidate's newer, settled check is outside the original limit. */
+function qualifyYardstickComparisons(
+  cues: unknown, question: JsonObject, verifications: ReadonlyMap<string, MetaGoalWorkVerification>,
+): unknown[] | undefined {
+  const goal = objectOrNull(question.meta_goal);
+  const basis = goal?.measurement_basis as MetaGoalMeasurementBasis | undefined;
+  if (!Array.isArray(cues) || !basis?.verification || !verifications.size || goal?.resolution) return undefined;
+  let changed = false;
+  const qualified = cues.map(raw => {
+    const cue = objectOrNull(raw);
+    if (!cue || cue.todo_id !== goal?.todo_id || typeof cue.comparison_candidate_ref !== "string"
+        || !matchesQuestionYardstick(question, cue)) return raw;
+    // An unavailable value or a process error cannot overturn a measured exclusion.
+    const observed = [...verifications.values()].find(({result}) =>
+      result.candidate_ref === cue.comparison_candidate_ref && hasMetaGoalVerificationValue(result));
+    if (!observed || passesMetaGoalVerification(observed.result, basis)) return raw;
+    const {item, result} = observed;
+    const {comparison_candidate_ref: _candidate, comparison_cue: _comparison, cue: _action, ...source} = cue;
+    changed = true;
+    return {...source, rejected_candidate: {candidate_ref: result.candidate_ref, evidence_ref: item.ref},
+      comparison_cue: "The sampled candidate is outside the original threshold in its latest completed verification."};
+  });
+  return changed ? qualified : undefined;
+}
+
 function todoMetaGoal(
   request: JsonObject, scoped: JsonObject[], goal: string, agent: string | null, settled: SettledTodoWork | undefined,
 ): JsonObject {
@@ -616,7 +641,8 @@ function todoMetaGoal(
       current.subsequent_evidence = metaGoalEvidencePreview(previous, scoped, settled, undefined, verifications);
       if (!settled && !previous.goal.resolution) current.evidence_unavailable = true;
     }
-    return {current};
+    const workYardsticks = qualifyYardstickComparisons(request.work_yardsticks, current, verifications);
+    return {current, ...(workYardsticks ? {work_yardsticks: workYardsticks} : {})};
   }
 
   const todo = requireJsonObject(request.todo, "canonical meta-goal Todo");
@@ -644,9 +670,9 @@ function todoMetaGoal(
 
 function projectTodoMetaGoals(
   rows: JsonObject[], request: JsonObject, goal: string, agent: string,
-  settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
-): JsonObject[] {
-  if (!rows.some(row => metaGoalTodoId(row) !== undefined)) return [];
+  settled: SettledTodoWork | undefined, measurements: ExploreMeasurements | undefined, workYardsticks: unknown,
+): {entries: JsonObject[]; workYardsticks?: unknown[]} {
+  if (!rows.some(row => metaGoalTodoId(row) !== undefined)) return {entries: []};
   const scoped = orderedDecisionRows(rows, request.goal_facts, true);
   const eligible = objects(request.todo_items, "Todo source").filter(todo => eligibleMetaGoalTodo(todo, goal, agent));
   const decisions = metaGoalDecisions(scoped, new Set(eligible.map(todo => todo.todo_id)), settled);
@@ -656,11 +682,16 @@ function projectTodoMetaGoals(
   if (preferred && !preferred.goal.resolution && !displayed.includes(preferred)) {
     displayed[displayed.length - 1] = preferred;
   }
-  return displayed.map(recorded => ({
-    ...metaGoalView(recorded),
-    evidence: metaGoalEvidencePreview(recorded, scoped, settled, measurements),
-    ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {}),
-  }));
+  let qualified: unknown[] | undefined;
+  const entries = displayed.map(recorded => {
+    const entry = metaGoalView(recorded);
+    const verifications = settledQuestionVerifications(recorded, scoped, settled);
+    qualified = qualifyYardstickComparisons(qualified ?? workYardsticks, entry, verifications) ?? qualified;
+    return {...entry,
+      evidence: metaGoalEvidencePreview(recorded, scoped, settled, measurements, verifications),
+      ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {})};
+  });
+  return {entries, workYardsticks: qualified};
 }
 
 /** Reserve one source-ordered observation per displayed planned Todo before
@@ -1237,8 +1268,9 @@ export function projectReplanContext(
   const exploreBasis = projectStrideExploreBasis(request.explore_context, goal, agent);
   const followthrough = agent
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
-  const todoMetaGoals = agent && request.todo_items != null
-    ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements) : [];
+  const metaGoalProjection = agent && request.todo_items != null
+    ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements, exploreBasis?.work_yardsticks) : undefined;
+  const todoMetaGoals = metaGoalProjection?.entries ?? [];
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
@@ -1263,7 +1295,8 @@ export function projectReplanContext(
   context.stride_strategy = strideStrategy;
   if (followthrough) context.decision_followthrough = followthrough;
   if (todoMetaGoals.length) context.todo_meta_goals = todoMetaGoals;
-  if (exploreBasis) context.explore_basis = exploreBasis;
+  if (exploreBasis) context.explore_basis = metaGoalProjection?.workYardsticks
+    ? {...exploreBasis, work_yardsticks: metaGoalProjection.workYardsticks} : exploreBasis;
   // Source-replayed supplemental pages qualify a proposal, not a new admission
   // context. They must not change the original context or bounded basis IDs.
   if (exploreBasis?.availability === "available" && request.explore_context != null) {

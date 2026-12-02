@@ -14,6 +14,7 @@ from ..effect_runtime import DEFAULT_REQUEST_TIMEOUT_SECONDS, effect_runtime_res
 from ..coordination.local_authority import LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS
 from ..goals.acceptance import inspect_goal_acceptance
 from ..goals.state_resolution import resolve_goal_state
+from ..quota.effective_action import EffectiveAction
 from ..todos.list_readback import list_goal_todos
 from ..todos.machine_region import find_todo_regions, visible_markdown_lines
 from ..todos.machine_section_projection import is_sqlite_archive_summary_pointer
@@ -98,10 +99,37 @@ def _user_context(
         "todos": inventory["todos"]}
 
 
+def _reuse_review_yardstick_corrections(
+    payload: dict[str, Any], work_graph: dict[str, Any], todo_id: str,
+) -> None:
+    # The same finding can also appear in an expanded work-source read.
+    # Carry the typed review's correction to that copy without reading history again.
+    review = (payload.get("autonomous_replan_obligation") or {}).get("replan_context") or {}
+    basis = review.get("explore_basis") or {}
+    cues = work_graph.get("work_yardsticks")
+    if not isinstance(cues, list) or basis.get("availability") != "available":
+        return
+    keys = ("todo_id", "source_finding_id", "node_id")
+    optional_scope = ("acceptance_ref", "authoritative")
+    for correction in basis.get("work_yardsticks") or []:
+        rejected = correction.get("rejected_candidate") if isinstance(correction, dict) else None
+        candidate = rejected.get("candidate_ref") if isinstance(rejected, dict) else None
+        if not isinstance(candidate, str) or correction.get("todo_id") != todo_id:
+            continue
+        for index, cue in enumerate(cues):
+            if (isinstance(cue, dict) and cue.get("comparison_candidate_ref") == candidate
+                    and all(cue.get(key) == correction.get(key) for key in keys)
+                    and all(key not in cue or cue[key] == correction.get(key) for key in optional_scope)):
+                cues[index] = {key: value for key, value in cue.items()
+                               if key not in ("comparison_candidate_ref", "cue")}
+                cues[index].update(rejected_candidate=rejected, comparison_cue=correction["comparison_cue"])
+
+
 def _attach_stride_meta_goal_context(
     payload: dict[str, Any], *, runtime_root: Path,
 ) -> None:
-    if not payload.get("should_run") or not payload.get("normal_delivery_allowed"):
+    review = payload.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+    if not payload.get("should_run") or not (review or payload.get("normal_delivery_allowed")):
         return
     selected = payload.get("selected_todo")
     agent = (payload.get("agent_identity") or {}).get("agent_id")
@@ -113,11 +141,28 @@ def _attach_stride_meta_goal_context(
     todo_id = selected.get("todo_id")
     if not isinstance(todo_id, str):
         return
+    work_graph = None
+    for source in context.get("sources") or []:
+        if (not isinstance(source, dict) or source.get("kind") != "explore_turn_context"
+                or source.get("capability_id") != "explore"):
+            continue
+        view = source.get("content")
+        if (isinstance(view, dict) and view.get("ok") is True and view.get("graph_enabled") is True
+                and view.get("goal_id") == goal_id and view.get("agent_id") == agent
+                and view.get("todo_id") in (None, todo_id) and isinstance(view.get("graph"), dict)):
+            work_graph = view["graph"]
+            break
+    if review:
+        if work_graph is not None:
+            _reuse_review_yardstick_corrections(payload, work_graph, todo_id)
+        return
+
     from .replan_context_codec import read_todo_stride_meta_goal
 
     try:
         record = read_todo_stride_meta_goal(runtime_root=runtime_root, goal_id=goal_id,
-            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"), include_evidence="latest_verification")
+            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"), include_evidence="latest_verification",
+            work_graph=work_graph)
     except (ValueError, OSError, RuntimeError):
         context["stride_meta_goal"] = {"unavailable": True}
         return

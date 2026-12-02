@@ -1229,8 +1229,11 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
   const question = openQuestion(scope);
   const index = explore.work_yardsticks.findIndex(value => {
     const cue = jsonObject(value);
+    const rejected = jsonObject(cue?.rejected_candidate);
     return cue?.todo_id === scope.todo && cue.proxy_order_reversed === true
-      && typeof cue.source_finding_id === "string" && typeof cue.comparison_candidate_ref === "string"
+      && typeof cue.source_finding_id === "string"
+      && (typeof cue.comparison_candidate_ref === "string"
+        || !!question && typeof rejected?.candidate_ref === "string" && typeof rejected.evidence_ref === "string")
       && (!question || matchesQuestionYardstick(question.entry, cue));
   });
   if (index < 0) return undefined;
@@ -1239,6 +1242,7 @@ export function scopedReplanYardstickReversal(decision: JsonObject) {
     "fidelity_status", "paired_candidates"].filter(field =>
     ["string", "boolean", "number"].includes(typeof cue[field]));
   if (question && typeof cue.method_id === "string") fields.push("method_id", "acceptance_ref");
+  if (jsonObject(cue.rejected_candidate)) fields.push("rejected_candidate", "comparison_cue");
   if (Array.isArray(cue.comparison_finding_ids) && cue.comparison_finding_ids.length > 0
       && cue.comparison_finding_ids.length <= 4 && cue.comparison_finding_ids.every(id => typeof id === "string")) {
     fields.push("comparison_finding_ids");
