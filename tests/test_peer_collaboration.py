@@ -1771,7 +1771,7 @@ def test_peer_inbox_indexes_only_verified_completions_and_reopens_on_update(scen
 
 
 @pytest.mark.parametrize("damage", ["result", "consumption", "linked_evidence"])
-def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scenario, damage):
+def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scenario, damage, monkeypatch):
     import sqlite3
     from contextlib import closing
 
@@ -1816,6 +1816,15 @@ def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scen
     turn = "sha256:" + "b" * 64
     consume("conclusion", turn, "deferred")
     assert item("builder")["step"] == "consume_peer_result"
+    if damage == "result":
+        def fail_agenda_write(*_args, **_kwargs):
+            raise OSError("interrupted before agenda commit")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(peer_mailbox, "_record_agenda_settlement", fail_agenda_write)
+            with pytest.raises(OSError, match="interrupted before agenda commit"):
+                consume("conclusion", turn)
+        assert item("builder")["step"] == "consume_peer_result"
     consume("conclusion", turn)
     assert item("builder") is None and item("reviewer") is None
     assert cli(root, registry, "reviewer", "read", "--request-id", rid)["items"][0]["inbox_state"] == "settled"
