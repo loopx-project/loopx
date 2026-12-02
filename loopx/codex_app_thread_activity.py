@@ -706,7 +706,7 @@ def _prompt_digest_of(text: str) -> str:
     return prompt_digest(text)
 
 
-def _thread_rollouts(
+def codex_thread_rollout_paths(
     thread_ids: Iterable[str], homes: list[Path] | None
 ) -> dict[str, Path]:
     """Map each thread this local store records to its rollout file."""
@@ -770,7 +770,7 @@ def codex_delivery_evidence(
             placements[scope] = entry
     if not placements:
         return {}
-    rollouts = _thread_rollouts(
+    rollouts = codex_thread_rollout_paths(
         (scope.thread_id or "" for scope in placements), homes
     )
     cache: dict[tuple[Path, str, str], str | None] = {}

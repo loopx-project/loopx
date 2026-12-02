@@ -291,10 +291,18 @@ function requireJournalTransition(
   if (operationId(asObject(existing.plan), previousNumbers) !== operationId(asObject(incoming.plan), nextNumbers)) {
     conflict("Turn journal transaction plan is immutable", "journal_plan_conflict");
   }
-  const previousRoles = asObject(asObject(existing.codex_role_observation).sessions);
-  const nextRoles = asObject(asObject(incoming.codex_role_observation).sessions);
+  const previousObservation = asObject(existing.codex_role_observation);
+  const nextObservation = asObject(incoming.codex_role_observation);
+  const previousRoles = asObject(previousObservation.sessions);
+  const nextRoles = asObject(nextObservation.sessions);
   if (Object.entries(previousRoles).some(([role, id]) => nextRoles[role] !== id)) {
     conflict("Original native role session observations are immutable");
+  }
+  if (previousObservation.controller_input_sha256 !== nextObservation.controller_input_sha256
+    && (typeof nextObservation.controller_input_sha256 !== "string" || !previousRoles.worker
+      || previous.status !== "in_progress" || next.status !== "in_progress"
+      || previous.completedPhases.length !== 0 || next.completedPhases.length !== 0)) {
+    conflict("Controller delivery can only advance before the original Host finishes");
   }
   if (terminalStatuses.has(previous.status)) {
     const auditOnly =

@@ -80,6 +80,13 @@ The replacement inventory was verified against [`6b12a4906eccdc9151de117e13abff6
 | [Turn #8484, closed](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [Batch planning](https://github.com/loopx-project/loopx/pull/9090) and [managed Codex Worker writeback isolation](https://github.com/loopx-project/loopx/pull/9129) support the single-Worker path. | Qualify the opt-in Controller/Worker session lifecycle through its actual callers and compare same-budget outcomes before promotion. |
 | [Method operators #8516, closed](https://github.com/loopx-project/loopx/pull/8516#issuecomment-7077915849) · `92c3d38d7adc` | [Todo meta-goal specification](https://github.com/loopx-project/loopx/pull/9209) and [persistence](https://github.com/loopx-project/loopx/pull/9214), the [verifier hook contract](https://github.com/loopx-project/loopx/pull/9262) and [opt-in staged prefetch](https://github.com/loopx-project/loopx/pull/9213) landed under their respective owners. | Qualify adoption and outcomes through each real caller. The Turn lifecycle keeps execution authority. |
 
+The [opt-in Codex CLI preview](https://github.com/loopx-project/loopx/pull/9941)
+uses two native sessions inside one C1 Turn. After Core exits before recording
+the result, the preview can recover a matching native Controller completion and
+continue independent validation and settlement on the same attempt. An open or
+ambiguous native attempt stays unresolved. Cross-Turn role continuity and
+same-budget product qualification remain open.
+
 ### 4.4 Composition this design adds
 
 Execution convergence belongs to C1/C4/C9. Stride already has `next_probe` predictions/adoption conditions and `previous_review`; local choices, execution observations and followthrough also exist. The gap cannot simply be described as having no loop. Inspect real callers to establish whether prior expectations inform work, feedback tests them, the next decision consumes the result, and multiple modules still interpret the same rule.

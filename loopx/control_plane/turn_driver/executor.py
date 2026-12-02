@@ -203,9 +203,10 @@ class LaunchFinalizingHostRunner:
 class JournaledRoleHostRunner:
     """The native role adapter reports its process observations to the Turn owner."""
 
-    run: Callable[[Mapping[str, Any], Callable[[str, str], None]], dict[str, Any]]
+    run: Callable[[Mapping[str, Any], Callable[[str, str], None], Callable[[str], None]], dict[str, Any]]
     profile_digest: str | None
     write_scope: str | None
+    recover: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any] | None]
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("native role preview requires a durable Turn journal")
@@ -953,11 +954,12 @@ def _run_host_runner(
     runner: HostRunner,
     finalize_request: HostRequestFinalizer | None = None,
     record_role_session: Callable[[str, str], None] | None = None,
+    record_controller_input: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     if isinstance(runner, JournaledRoleHostRunner):
-        if finalize_request is not None or record_role_session is None:
+        if finalize_request is not None or record_role_session is None or record_controller_input is None:
             raise ValueError("native role preview requires the original captured Turn and journal")
-        invoke = partial(runner.run, request, record_role_session)
+        invoke = partial(runner.run, request, record_role_session, record_controller_input)
     elif isinstance(runner, LaunchFinalizingHostRunner):
         invoke = partial(runner.run, request, finalize_request)
     else:
@@ -1059,6 +1061,10 @@ def _host_result_stage(
             sessions[role] = native_id
             persist_journal(journal)
 
+        def record_controller_input(digest: str) -> None:
+            journal["codex_role_observation"]["controller_input_sha256"] = digest
+            persist_journal(journal)
+
         try:
             with observe_goal_execution(
                 usage_runtime_root or project,
@@ -1070,7 +1076,7 @@ def _host_result_stage(
                         request,
                         runner=host_runner,
                         finalize_request=finalize_request,
-                        **({"record_role_session": record_role_session}
+                        **({"record_role_session": record_role_session, "record_controller_input": record_controller_input}
                            if isinstance(host_runner, JournaledRoleHostRunner) else {}),
                     )
                     if host_runner is not None
@@ -1613,6 +1619,30 @@ def _turn_transport_refusal(
     return None
 
 
+def _recover_original_role_result(
+    journal: dict[str, Any], plan: Mapping[str, Any], request: Mapping[str, Any], *,
+    runner: HostRunner | None, completion_lifecycle_configured: bool, persist_journal: JournalPersist,
+) -> bool:
+    host = plan.get("host")
+    original_profile = host.get("codex_role_preview") if isinstance(host, Mapping) else None
+    observation = journal.get("codex_role_observation")
+    if (not isinstance(runner, JournaledRoleHostRunner) or not original_profile
+            or runner.profile_digest != original_profile or not isinstance(observation, Mapping)):
+        return False
+    result = runner.recover(request, observation)
+    if result is None:
+        return False
+    validation = validate_loopx_turn_host_result(plan, result,
+        completion_lifecycle_configured=completion_lifecycle_configured)
+    if not validation.get("ok"):
+        return False
+    accepted = validation["result"]
+    journal.update(host_result=accepted, result_kind=accepted["result_kind"],
+        completed_phases=list(TRANSACTION_PHASES[:2]))
+    persist_journal(journal)
+    return True
+
+
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1702,6 +1732,9 @@ def run_loopx_turn_once(
             "executing run-once requires writeback, spend, and scheduler callbacks"
         )
 
+    completion_lifecycle_configured = all(callback is not None for callback in (
+        completion_writeback, completion_intent, terminal_closeout,
+    ))
     journal_path = turn_journal_path(runtime_root, goal_id=goal_id, turn_key=turn_key)
 
     def persist_journal(snapshot: Mapping[str, Any]) -> None:
@@ -1770,6 +1803,16 @@ def run_loopx_turn_once(
                 retry_failed=retry_failed,
                 session_binding_resolver=session_binding_resolver,
             )
+            if (assessment.decision.get("reason") == "host_outcome_unknown"
+                    and resume_existing_turn and task_validator is not None and recorded_plan is not None
+                    and _recover_original_role_result(journal, plan, request, runner=host_runner,
+                        completion_lifecycle_configured=completion_lifecycle_configured,
+                        persist_journal=persist_journal)):
+                needs_host = False
+                assessment = assess_existing_turn_recovery(
+                    journal, request, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
+                    retry_failed=retry_failed, session_binding_resolver=session_binding_resolver,
+                )
             recovery_decision = assessment.decision
             action = recovery_decision.get("action")
             if action == "return_existing":
@@ -1919,14 +1962,7 @@ def run_loopx_turn_once(
             usage_runtime_root=runtime_root,
             usage_goal_id=goal_id,
             argv=argv,
-            completion_lifecycle_configured=all(
-                callback is not None
-                for callback in (
-                    completion_writeback,
-                    completion_intent,
-                    terminal_closeout,
-                )
-            ),
+            completion_lifecycle_configured=completion_lifecycle_configured,
             project=project,
             timeout_seconds=timeout_seconds,
             journal=journal,

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,7 @@ def run_codex_roles(
     model: str | None, reasoning_effort: str | None, timeout_seconds: float, write_scope: str,
     profile_digest: str,
     admission: FirstPartyHostGoalAdmission, record_session: Callable[[str, str], None],
+    record_controller_input: Callable[[str], None],
 ) -> dict[str, Any]:
     """Keep role IO native and leave task acceptance and settlement with Core."""
     if request.get("schema_version") != "loopx_turn_host_request_v1":
@@ -218,5 +220,37 @@ def run_codex_roles(
             raise ValueError("Controller returned an invalid scoped instruction")
         returned = send("worker", instruction + "\nReturn a finding and workspace-relative artifact references.",
             _WORKER_RESULT)
-        message = "Worker return:\n" + _worker_report(returned, workspace)
+        report = _worker_report(returned, workspace)
+        # The exact native user message identifies this delivery even when
+        # successive Worker reports have identical content.
+        message = f"Worker return:\nDelivery reference: {uuid.uuid4().hex}\n{report}"
+        record_controller_input(hashlib.sha256(message.encode()).hexdigest())
         worker_returned = True
+
+
+def recover_codex_role_result(
+    request: Mapping[str, Any], observation: Mapping[str, Any], *, workspace: Path, home: Path,
+) -> dict[str, Any] | None:
+    """Observe a completed Controller delivery without sending or resuming a session."""
+    digest = observation.get("controller_input_sha256")
+    if not isinstance(digest, str):
+        return None
+    controller = observation["sessions"]["controller"]
+    from ...codex_app_thread_activity import codex_thread_rollout_paths
+    from ...hosts.codex_rollout_file import read_completed_exec_turn_message
+
+    path = codex_thread_rollout_paths([controller], [home]).get(controller)
+    if path is None:
+        return None
+    try:
+        message = read_completed_exec_turn_message(path, session_id=controller, workspace=str(workspace),
+            input_sha256=digest)
+        if message is None:
+            return None
+        decision = json.loads(message)
+        if (not isinstance(decision, dict) or set(decision) != {"instruction", "result"}
+                or decision["instruction"] is not None or not isinstance(decision["result"], dict)):
+            return None
+        return normalize_codex_result(request, decision["result"])
+    except (OSError, ValueError, BuiltInHostError):
+        return None

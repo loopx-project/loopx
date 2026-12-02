@@ -11,6 +11,7 @@ import pytest
 from loopx.cli_commands.turn_rendering import (
     render_loopx_turn_execution_markdown, render_loopx_turn_journal_inspection_markdown,
 )
+from loopx.control_plane.turn_driver import executor
 from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 from tests.control_plane.host_process_fixture import write_python_host_fixture
 
@@ -18,8 +19,10 @@ from tests.control_plane.host_process_fixture import write_python_host_fixture
 def _codex_fixture(root: Path, *, marker: str, expected: str, collide: bool) -> Path:
     source = r'''
 import json
+import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 
 args = sys.argv[1:]
@@ -42,7 +45,7 @@ if worker:
     result = {"finding": "The artifact is ready", "artifacts": [marker.as_posix()]}
 elif prompt.startswith("Worker return:"):
     assert "resume" in args and args[-2] == controller_session
-    packet = json.loads(prompt.split("\n", 1)[1])
+    packet = json.loads(prompt.rsplit("\n", 1)[1])
     assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
     schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
     final = {key: "" for key in schema["properties"]["result"]["anyOf"][0]["properties"]}
@@ -54,6 +57,21 @@ elif prompt.startswith("Worker return:"):
         vision_unchanged_reason="The original fixture objective remains",
         work_evidence=["artifact:marker"], validation_evidence=["check:independent-marker"])
     result = {"instruction": None, "result": final}
+    home = Path(os.environ["CODEX_HOME"])
+    home.mkdir(exist_ok=True)
+    path = home / "rollout.jsonl"
+    records = [
+        ("session_meta", {"id": session, "cwd": str(Path.cwd()), "source": "exec"}),
+        ("event_msg", {"type": "task_started", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
+            "turn_attribution": {"turn_id": "provider-finish", "root_turn_id": "provider-finish", "turn_trigger": "exec"}}),
+        ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}),
+        ("event_msg", {"type": "task_complete", "turn_id": "provider-finish", "root_turn_id": "provider-finish",
+            "last_agent_message": json.dumps(result)}),
+    ]
+    path.write_text("".join(json.dumps({"type": kind, "payload": data}) + "\n" for kind, data in records), encoding="utf-8")
+    with sqlite3.connect(home / "state_5.sqlite") as store:
+        store.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER)")
+        store.execute("INSERT INTO threads VALUES (?, ?, 0)", (session, str(path)))
 else:
     turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
     Path(__TURN_KEY__).write_text(turn_key)
@@ -77,7 +95,7 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("case", ["accepted", "rejected", "aliased_session", "scope_mismatch"])
+@pytest.mark.parametrize("case", ["accepted", "rejected", "aliased_session", "scope_mismatch", "recovered"])
 def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider, case):
     smoke = runpy.run_path(str(Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
     project, runtime, workspace, registry = smoke["_write_fixture"](tmp_path, turn_count=1)
@@ -100,7 +118,28 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     index = argv.index("--validation-command-json") + 1
     argv[index] = argv[index].replace(marker, "work/" + marker)
     preview = ["--iteration-context", "fresh", "--codex-controller-worker-preview", "work"]
-    code, completed = smoke["_run_cli"]([*argv, *preview, "--execute"])
+    if case == "recovered":
+        run_host = executor._run_host_runner
+
+        def interrupt_after_host(*args, **kwargs):
+            assert run_host(*args, **kwargs)["ok"]
+            raise SystemExit("Core lost before the original result checkpoint")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(executor, "_run_host_runner", interrupt_after_host)
+            with pytest.raises(SystemExit, match="before the original result checkpoint"):
+                smoke["_run_cli"]([*argv, *preview, "--execute"])
+        interrupted_journal, = (runtime / "goals" / goal / "turns").glob("*.json")
+        before = json.loads(interrupted_journal.read_bytes())
+        assert before["completed_phases"] == [] and before["host_attempt_count"] == 1
+        assert smoke["_quota_spend_count"](runtime) == 0
+        index = argv.index("--turn-instance-id")
+        code, completed = smoke["_run_cli"]([*argv[:index], *argv[index+2:], *preview,
+            "--resume-turn-key", before["turn_key"], "--execute"])
+        assert completed["recovery"]["planned"]["resume_from"] == "validation"
+        assert not completed["effects"]["host_invoked"]
+    else:
+        code, completed = smoke["_run_cli"]([*argv, *preview, "--execute"])
     activity = tmp_path / "native-actions.jsonl"
     if case == "scope_mismatch":
         assert code == 1 and "must match the admitted task and goal scope" in completed["error"]
@@ -114,7 +153,8 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     first = journal.read_bytes()
     assert "codex_role_observation" in json.loads(first), completed
     observed = json.loads(first)["codex_role_observation"]
-    scenarios = {"accepted": ("committed", 0, 1), "rejected": ("failed", 1, 0), "aliased_session": ("failed", 1, 0)}
+    scenarios = {"accepted": ("committed", 0, 1), "rejected": ("failed", 1, 0),
+        "aliased_session": ("failed", 1, 0), "recovered": ("committed", 0, 1)}
     status, exit_code, spent = scenarios[case]
     assert code == exit_code and completed["status"] == status, completed
     assert observed["attempt"] == 1 and smoke["_quota_spend_count"](runtime) == spent

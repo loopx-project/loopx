@@ -167,6 +167,14 @@ test("native role observations stay distinct and append-only in the original Hos
     await assert.rejects(commitTurnJournal({path,
       journal: observation({controller: "control", worker: "work"}, 2)}), /codex_role_observation_invalid/);
     assert.equal(await readFile(path, "utf8"), original);
+    const both = observation({controller: "control", worker: "work"});
+    const delivery = (digest: string) => ({
+      ...both, codex_role_observation: {...both.codex_role_observation, controller_input_sha256: digest},
+    });
+    await assert.rejects(commitTurnJournal({path, journal: delivery("unbound")}), /codex_role_observation_invalid/);
+    await commitTurnJournal({path, journal: delivery("a".repeat(64))});
+    await commitTurnJournal({path, journal: delivery("b".repeat(64))});
+    await assert.rejects(commitTurnJournal({path, journal: both}), /Controller delivery can only advance/);
   } finally {
     await rm(root, {recursive: true, force: true});
   }

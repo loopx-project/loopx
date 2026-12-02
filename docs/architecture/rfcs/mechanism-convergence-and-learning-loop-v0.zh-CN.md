@@ -80,6 +80,11 @@
 | [Turn #8484，已关闭](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [批量计划](https://github.com/loopx-project/loopx/pull/9090)和[受管 Codex Worker 写回隔离](https://github.com/loopx-project/loopx/pull/9129)支撑单 Worker 路径。 | 通过真实调用方验证显式启用的 Controller/Worker 双会话生命周期，晋升前比较同预算成果。 |
 | [方法算子 #8516，已关闭](https://github.com/loopx-project/loopx/pull/8516#issuecomment-7077915849) · `92c3d38d7adc` | [Todo meta-goal 定义](https://github.com/loopx-project/loopx/pull/9209)与[持久化](https://github.com/loopx-project/loopx/pull/9214)、[verifier hook 契约](https://github.com/loopx-project/loopx/pull/9262)和[显式启用的分阶段预取](https://github.com/loopx-project/loopx/pull/9213)已按各自归属合入。 | 沿各自真实调用方验证采用和成果。执行权由 Turn 生命周期管理。 |
 
+[显式启用的 Codex CLI 预览](https://github.com/loopx-project/loopx/pull/9941)
+在一个 C1 Turn 内使用两个原生会话。Core 在保存结果前退出时，可读回与原尝试匹配的
+Controller 完成记录，沿用原尝试继续独立校验和结算。原生尝试未结束或归属不明时继续
+挂起。跨 Turn 的角色连续性与同预算产品验收仍待完成。
+
 ### 4.4 本次设计要补的组合边界
 
 执行统一已有 C1/C4/C9 归属；Stride 已有 `next_probe` 的预测/采用条件及 `previous_review`，局部选择、执行观察和后续读回也已有实现。缺口不能一概描述为“没有闭环”。需要在真实调用方上核对：当时的预期是否进入工作、反馈是否检验它、下一决定是否消费结果，以及重复解释是否仍由多个模块维护。

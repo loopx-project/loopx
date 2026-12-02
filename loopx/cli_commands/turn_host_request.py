@@ -155,13 +155,18 @@ def bind_codex_role_preview(
 
 
 def build_codex_role_host_runner(options: dict[str, Any], admission: FirstPartyHostGoalAdmission) -> JournaledRoleHostRunner:
-    from ..control_plane.turn_driver.codex_roles import run_codex_roles
+    from ..control_plane.turn_driver.codex_roles import recover_codex_role_result, run_codex_roles
 
-    def run(request, record_session):
+    def run(request, record_session, record_controller_input):
         return run_codex_roles(request, admission=admission, record_session=record_session,
+            record_controller_input=record_controller_input,
             **{key: value for key, value in options.items() if key != "digest"})
 
-    return JournaledRoleHostRunner(run, options["digest"], options.get("write_scope"))
+    def recover(request, observation):
+        home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().resolve()
+        return recover_codex_role_result(request, observation, workspace=options["workspace"], home=home)
+
+    return JournaledRoleHostRunner(run, options["digest"], options.get("write_scope"), recover)
 
 
 def build_codex_cli_host_runner(

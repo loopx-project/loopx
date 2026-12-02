@@ -530,17 +530,25 @@ and disables native MCP tools for the preview.
 The original Turn journal records the profile and the opaque native sessions
 observed for its Host attempt. `turn inspect-journal` projects the attempt and
 observed roles without session IDs. During an attempt each native call resumes
-its own recorded role. Replay of a closed Turn uses its original receipt. A
-failed or unknown Host attempt requires reconciliation before another launch.
-Single-session execution remains the default for new Turns.
+its own recorded role. After a Core interruption, resume the original Turn with
+`--resume-turn-key`, its original preview options, Codex profile and independent
+validator. Core can recover a final Controller result when the current native
+record shows that the exact Worker return reached that Controller and the
+matching native Turn completed. Recovery starts at independent validation and
+reuses the original attempt and quota identity. Missing, unfinished or later
+native Turns leave the original outcome unknown. A closed Turn replays its
+original receipt. Single-session execution remains the default for new Turns.
 
 `--codex-controller-worker-preview <subdir>` 是显式选择的隔离源码预览。通过现有
 `turn run-once --host codex-cli` 入口，使用 isolated-headless、fresh、workspace-write、
 有限超时和独立校验。共享子目录须与原准入 Goal 和 Todo 的写入范围一致。Controller 接收
 完整 C1 输入。Worker 接收有范围的指令，返回发现和工作区相对产物引用。
 原 Turn 日志保存 profile 和本次 Host 尝试观察到的原生会话。`turn inspect-journal` 可以
-读回尝试序号与角色，省略会话 ID。每次角色调用恢复自己的会话。已关闭的 Turn 重放原回执，
-失败或状态不明的 Host 尝试须核对原执行再派发。新 Turn 仍默认单会话。
+读回尝试序号与角色，省略会话 ID。每次角色调用恢复自己的会话。Core 中断后，用
+`--resume-turn-key` 和原预览参数、Codex profile、独立校验器恢复原 Turn。只有原生记录
+能证明同一 Controller 收到本次 Worker 回传、相同原生 Turn 已结束且已有最终结果，
+才继续独立校验，沿用原尝试与额度身份。原生记录缺失、仍在执行或已有后继 Turn 时，
+原尝试继续保持状态不明。已关闭的 Turn 重放原回执。新 Turn 仍默认单会话。
 
 The repository includes an opt-in end-to-end qualification that creates an
 ephemeral LoopX project and workspace. Its default mode uses a no-model Codex

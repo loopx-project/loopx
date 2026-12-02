@@ -591,7 +591,11 @@ function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boole
   const observation = asObject(journal.codex_role_observation);
   const sessions = asObject(observation.sessions);
   const keys = Object.keys(sessions);
-  return Object.keys(observation).length === 2
+  const hasControllerInput = Object.hasOwn(observation, "controller_input_sha256");
+  return Object.keys(observation).length === (hasControllerInput ? 3 : 2)
+    && (!hasControllerInput || (Object.hasOwn(sessions, "worker")
+      && typeof observation.controller_input_sha256 === "string"
+      && /^[0-9a-f]{64}$/.test(observation.controller_input_sha256)))
     && Number.isSafeInteger(observation.attempt) && observation.attempt === 1
     && observation.attempt === journal.host_attempt_count
     && Object.hasOwn(sessions, "controller")
