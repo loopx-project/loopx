@@ -15,6 +15,7 @@ from loopx.control_plane.turn_driver.driver import (
 )
 from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
 from loopx.control_plane.turn_driver.host_candidate import complete_host_input
+from loopx.control_plane.turn_driver.host_process_transport import serialize_generic_cli_host_input
 from tests.control_plane.test_turn_host_decision_capture import (
     complete_host_request as complete_host_request,
 )
@@ -162,7 +163,10 @@ def test_original_capture_publication_keeps_the_complete_request_version(
     published = staged.publish()
     assert request["schema_version"] == "loopx_turn_host_request_v1"
     assert "turn_envelope" not in request
-    assert request == complete_host_input(build_loopx_turn_host_request(published))
+    assert request == build_loopx_turn_host_request(published)
+    assert serialize_generic_cli_host_input(request) == json.dumps(
+        request, ensure_ascii=False, separators=(",", ":"),
+    )
     assert request["work_contract"] == contract
     detail = request["detail_ref"]["captured_decision"]
     assert detail["turn_key"] == request["turn_key"]
@@ -188,6 +192,9 @@ def test_original_historical_capture_restores_its_version_without_a_current_sour
     assert "work_contract" not in restored and "source_decision_hash" not in restored
     assert "detail_ref" not in restored
     assert restored["turn_envelope"] == staged.plan["turn_envelope"]
+    assert serialize_generic_cli_host_input(restored) == json.dumps(
+        restored, ensure_ascii=False, separators=(",", ":"),
+    )
     assert json.loads(staged.path.read_text()) == historical
 
 

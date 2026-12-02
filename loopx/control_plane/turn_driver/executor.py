@@ -39,11 +39,7 @@ from .command_validation import (
     normalize_reward_memory_reflection_validation,
     reward_memory_reflection_digest,
 )
-from ..quota.turn_envelope import (
-    COMPLETE_TURN_HOST_REQUEST_SCHEMA,
-    captured_turn_host_input,
-    turn_plan_host_source,
-)
+from ..quota.turn_envelope import turn_plan_host_source
 from .driver import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     selected_turn_todo, turn_host_lineage,
@@ -260,14 +256,10 @@ def _complete_loopx_turn_host_request(request: dict[str, Any]) -> dict[str, Any]
 def _build_staged_dispatch_request(plan: Mapping[str, Any]) -> dict[str, Any]:
     """Assemble staged input for the immediate mandatory dispatch check."""
     request = _assemble_loopx_turn_host_request(plan)
-    if (plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION
-            and request.get("schema_version") == COMPLETE_TURN_HOST_REQUEST_SCHEMA
-            and "work_contract" in request and "turn_envelope" not in request):
-        # All assembly guards and projections still run on the staged aliases.
-        # This carrier's existing conversion only copies the top-level mapping;
-        # host_context returns no facts used by it. The caller checks this exact
-        # source with host_dispatch_context before admission or publication.
-        return captured_turn_host_input(request)
+    if plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+        # The builder already emits the v1 carrier. Dispatch checks its source
+        # before admission or publication.
+        return request
     return _complete_loopx_turn_host_request(request)
 
 
