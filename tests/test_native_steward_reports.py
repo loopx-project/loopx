@@ -3,6 +3,7 @@
 These tests certify mechanics and original-audience readback, not the quality
 of a live Agent's report or a natural production deadline.
 """
+from contextlib import closing
 from datetime import datetime, timedelta
 import inspect
 import json
@@ -88,7 +89,7 @@ def test_review_ready_recovers_after_queue_failure_without_repeating_original_mo
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    try:
+    with closing(restarted):
         assert not pump_steward_monitors(restarted)
         scope = dict(registry_path=runtime.registry_path, runtime_root=reports.root, goal_id=session["goal_id"])
         rows = review.report_review_inventory(**scope)
@@ -98,8 +99,6 @@ def test_review_ready_recovers_after_queue_failure_without_repeating_original_mo
         assert readback["source_session_id"] == sid
         assert len([row for row in store.messages(sid) if row["text"] == body]) == 1
         assert steward[5].read_bytes() == calls and bot.writes == writes
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -248,7 +247,7 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    try:
+    with closing(restarted):
         assert not pump_steward_monitors(restarted)
         assert store.load_turn(sid, first["turn_id"]) == original_turn
         assert len([row for row in store.messages(sid) if row["text"] == body]) == 1
@@ -256,8 +255,6 @@ def test_local_report_restart_reads_back_unknown_publication_without_model_or_du
             goal_id=session["goal_id"], agent_id=session["managed_agent_id"])
         assert cursor["generation_id"] == validate_private_generation(folder)["generation_id"]
         assert steward[5].read_bytes() == calls and bot.writes == writes
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1697,13 +1694,11 @@ def test_report_http_preview_apply_is_original_source_bound_and_failure_is_revie
 
     def post(body, origin=None):
         client = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(client):
             headers = {"Content-Type": "application/json", **({"Origin": origin} if origin else {})}
             client.request("POST", route, json.dumps(body), headers)
             reply = client.getresponse()
             return reply.status, json.loads(reply.read())
-        finally:
-            client.close()
 
     body = {"binding_id": binding["binding_id"], "operation": "enable", "schedule": schedule}
     before = runtime.registry_path.read_bytes(), store.messages(sid), capture.read_bytes(), list(provider.writes)
@@ -2012,7 +2007,7 @@ def test_contradicted_report_failure_proof_stays_held_after_restart_and_history_
     contradicted_items.unlink()
     history_unavailable.touch()
     restarted = _restart_steward_runtime(store, runtime)
-    try:
+    with closing(restarted):
         restarted_reports = ManagedSessionReports(restarted) if local_session else StewardReports(restarted)
         restarted_host = StewardTurnHost(restarted)
         assert wake(restarted) == []
@@ -2031,8 +2026,6 @@ def test_contradicted_report_failure_proof_stays_held_after_restart_and_history_
         assert StewardMonitor(restarted).todos(actor) == original_todos
         assert [path.read_bytes() for path in old_artifacts] == original_bytes
         assert bot.writes == sent
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -2086,14 +2079,12 @@ def test_contradicted_quota_observation_and_active_thread_hold_safely(
     history_unavailable.touch()
     clock["now"] += timedelta(days=3)
     restarted = _restart_steward_runtime(store, runtime)
-    try:
+    with closing(restarted):
         restarted_reports = ManagedSessionReports(restarted) if local_session else StewardReports(restarted)
         assert wake(restarted) == []
         assert starts() == original_starts
         assert json.loads(cadence.read_text()) == previous
         assert restarted_reports.current_window(ctx["owner"])[1]["window_id"] == old["window_id"]
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -2152,7 +2143,7 @@ def test_contradiction_write_failure_invalidates_prior_proof_across_restart(
     contradicted_items.unlink()
     history_unavailable.touch()
     restarted = _restart_steward_runtime(store, runtime)
-    try:
+    with closing(restarted):
         restarted_reports = ManagedSessionReports(restarted) if local_session else StewardReports(restarted)
         restarted_host = StewardTurnHost(restarted)
         assert wake(restarted) == []
@@ -2174,8 +2165,6 @@ def test_contradiction_write_failure_invalidates_prior_proof_across_restart(
         assert json.loads(cadence.read_text()) == previous
         assert [path.read_bytes() for path in old_artifacts] == original_bytes
         assert bot.writes == sent
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -2242,7 +2231,7 @@ def test_contradiction_unlink_permission_error_stays_held_after_restart_and_hist
     contradicted_items.unlink()
     history_unavailable.touch()
     restarted = _restart_steward_runtime(store, runtime)
-    try:
+    with closing(restarted):
         restarted_reports = ManagedSessionReports(restarted) if local_session else StewardReports(restarted)
         restarted_host = StewardTurnHost(restarted)
         assert wake(restarted) == []
@@ -2259,8 +2248,6 @@ def test_contradiction_unlink_permission_error_stays_held_after_restart_and_hist
         assert StewardMonitor(restarted).todos(actor) == original_todos
         assert [path.read_bytes() for path in old_artifacts] == original_bytes
         assert bot.writes == sent
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

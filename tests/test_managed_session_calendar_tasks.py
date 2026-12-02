@@ -4,7 +4,7 @@ The model is a synthetic app-server that computes an independently checked
 artifact. These cases do not qualify live-model understanding or production
 deadlines, and do not enroll any user's existing conversation.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import http.client
 import json
@@ -42,15 +42,13 @@ def settings_server(steward):
     thread.start()
     def request(path, body, origin=None, *, method="POST"):
         connection = http.client.HTTPConnection(*server.server_address, timeout=20)
-        try:
+        with closing(connection):
             headers = {"Content-Type": "application/json"}
             if origin:
                 headers["Origin"] = origin
             connection.request(method, path, None if body is None else json.dumps(body), headers=headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
-        finally:
-            connection.close()
     try:
         yield request
     finally:
@@ -571,12 +569,10 @@ def test_completed_task_and_original_body_reconcile_after_runtime_restart(stewar
     before = capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)
     recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    try:
+    with closing(recovered):
         assert SessionCalendarTasks(recovered).frontier(session["session_id"]) == (None, False)
         assert SessionCalendarTasks(recovered).health(session["session_id"])["completion_verified"]
         assert (capture.read_bytes(), recovered.store.messages(session["session_id"]), list(bot.writes)) == before
-    finally:
-        recovered.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -645,7 +641,7 @@ def test_calendar_first_reply_waits_for_original_core_receipt(steward, tmp_path,
 
     recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    try:
+    with closing(recovered):
         assert recovered.store.load_turn(sid, tid) == pending
         assert not pump_steward_monitors(recovered)
         service = SessionCalendarTasks(recovered)
@@ -663,8 +659,6 @@ def test_calendar_first_reply_waits_for_original_core_receipt(steward, tmp_path,
             replies = [row for row in recovered.store.messages(sid) if row.get("turn_id") == tid and row["role"] == "agent"]
             assert [row["text"] for row in replies] == [pending["response"]["message"]]
         assert capture.read_bytes() == calls and bot.writes == writes
-    finally:
-        recovered.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -707,7 +701,7 @@ def test_same_calendar_task_lifecycle_retains_results_and_rejects_late_dispatch(
     transport = LarkPrivateConversations(controller=recovered, runtime_root=store.root.parent,
         runner=bot, cli_bin="lark-cli")
     resumed = (recovered.store, recovered, bot, transport, binding, capture, original_workspace)
-    try:
+    with closing(recovered):
         service = SessionCalendarTasks(recovered)
         assert service.selected(sid)["actor"] == actor
         assert service.health(sid)["completion"] == completion and not service.health(sid)["enabled"]
@@ -773,8 +767,6 @@ def test_same_calendar_task_lifecycle_retains_results_and_rejects_late_dispatch(
                 replies = [row for row in messages if row["role"] == "agent" and row.get("turn_id") == turn["turn_id"]]
                 assert len(replies) == 1 and replies[0]["text"] == turn["response"]["message"]
             assert bot.writes == initial[2]
-    finally:
-        recovered.close()
 
 
 def _resume_calendar_process(request):
@@ -796,7 +788,7 @@ def _resume_calendar_process(request):
         project_contexts=ChatProjectContexts([Path(request["workspace"])]))
     sid, actor = request["session_id"], request["actor"]
     capture = Path(request["capture"])
-    try:
+    with closing(runtime):
         service = SessionCalendarTasks(runtime)
         assert service.selected(sid)["actor"] == actor
         before = capture.read_bytes(), runtime.store.messages(sid)
@@ -822,8 +814,6 @@ def _resume_calendar_process(request):
         else:
             assert not service.health(sid).get("enabled")
         print(json.dumps(result))
-    finally:
-        runtime.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -937,7 +927,7 @@ def test_calendar_completion_requires_complete_unambiguous_original_return(
     runtime.close()
     recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
-    try:
+    with closing(recovered):
         service = SessionCalendarTasks(recovered)
         assert service.frontier(sid) == (None, False)
         receipt = read_cadence_journal(runtime_root=recovered.coordination_runtime_root,
@@ -952,8 +942,6 @@ def test_calendar_completion_requires_complete_unambiguous_original_return(
         assert finish(recovered, turn)["response"]["native_loopx"]["status"] == "committed"
         assert json.loads((workspace / "total.json").read_text()) == {"total": 42}
         assert bot.writes == writes
-    finally:
-        recovered.close()
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

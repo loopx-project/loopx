@@ -1,5 +1,6 @@
 """One delegation automatically returns a conclusion without a second question."""
 
+from contextlib import closing
 import json
 import os
 import threading
@@ -97,7 +98,7 @@ def private_snapshot(frozen_private_reply, tmp_path):
 
     def read(*, expected_status=200, session_id=session["session_id"], headers=None, path=None, raw=False, **query):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", path or f"/api/chat/sessions/{session_id}?{urlencode(query)}",
                                headers=headers or {})
             response = connection.getresponse()
@@ -107,8 +108,6 @@ def private_snapshot(frozen_private_reply, tmp_path):
             payload = json.loads(body)
             assert response.status == expected_status, payload
             return payload
-        finally:
-            connection.close()
 
     try:
         yield read
@@ -1384,12 +1383,10 @@ def returned_file_http(returned_file_history):
 
     def get(path, headers=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
-        try:
+        with closing(connection):
             connection.request("GET", path, headers=headers or {})
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
-        finally:
-            connection.close()
 
     try:
         yield get
@@ -2063,10 +2060,8 @@ def test_background_service_delivers_without_another_agent_or_query(flow, monkey
 
     service = ReturnService(root, registry, store, transport)
     service.start()
-    try:
+    with closing(service):
         assert sent.wait(timeout=5)
-    finally:
-        service.close()
     state = json.loads(
         (_root(root) / "replies" / rid / "conclusion.delivery.json").read_text()
     )
@@ -2119,10 +2114,8 @@ def test_host_recovery_returns_the_original_result_once(flow, monkeypatch):
     service = ReturnService(root, registry, store, transport)
     service.start()
     service.start()
-    try:
+    with closing(service):
         assert sent.wait(10)
-    finally:
-        service.close()
     drain(root, registry, store, transport)
     assert sends == [True]
     assert starts == [True], "Step recovery must retain its scope instead of replaying startup discovery"
@@ -2156,10 +2149,8 @@ def test_host_recovery_retains_the_queued_source_probe_backoff(flow, monkeypatch
     monkeypatch.setattr(execution, "QueuedSourcePump", make_pump)
     service = ReturnService(root, registry, store, lambda *_: pytest.fail("No send is authorized"))
     service.start()
-    try:
+    with closing(service):
         assert recovered.wait(10)
-    finally:
-        service.close()
     assert len(created) == 1 and deadlines[0] == deadlines[1]
     assert store.list_sessions() == [], "Host recovery cannot enroll a new Turn"
 

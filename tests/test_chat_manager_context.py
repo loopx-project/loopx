@@ -1,5 +1,6 @@
 """Manager scope, restart migration and per-turn Core evidence contracts."""
 
+from contextlib import closing
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1211,7 +1212,7 @@ def test_legacy_manager_migrates_without_project_and_refreshes_each_turn(
         return snapshot
 
     monkeypatch.setattr(context, "manager_turn_context", fresh)
-    try:
+    with closing(runtime):
         for index in range(2):
             turn, created = runtime.submit_turn(
                 session_id=session["session_id"],
@@ -1240,8 +1241,6 @@ def test_legacy_manager_migrates_without_project_and_refreshes_each_turn(
             for m in store.messages(session["session_id"])
             if m["role"] == "user"
         )
-    finally:
-        runtime.close()
 
 
 def test_external_session_anchor_never_supplies_read_authority(monkeypatch, tmp_path):
@@ -1415,7 +1414,7 @@ def test_empty_external_authority_never_reaches_the_model(monkeypatch, tmp_path)
         codex_home=str(runtime.codex_home),
     )
     runtime.adapters[session["session_id"]] = adapter
-    try:
+    with closing(runtime):
         turn, _ = runtime.submit_turn(
             session_id=session["session_id"],
             client_turn_id="revoked-scope",
@@ -1429,8 +1428,6 @@ def test_empty_external_authority_never_reaches_the_model(monkeypatch, tmp_path)
         assert done["status"] == "failed"
         assert done["error_code"] == "manager_authorization_unavailable"
         assert adapter.messages == []
-    finally:
-        runtime.close()
 
 
 def test_changed_external_scope_rotates_upstream_before_model_call(
@@ -1484,7 +1481,7 @@ def test_changed_external_scope_rotates_upstream_before_model_call(
         ),
     )
     runtime.adapters[session["session_id"]] = old_adapter
-    try:
+    with closing(runtime):
         turn, _ = runtime.submit_turn(
             session_id=session["session_id"],
             client_turn_id="changed-scope",
@@ -1519,8 +1516,6 @@ def test_changed_external_scope_rotates_upstream_before_model_call(
         assert retried["status"] == "completed"
         assert len(starts) == 1
         assert len(replacement.messages) == 2
-    finally:
-        runtime.close()
 
 
 def test_external_handoff_rechecks_the_exact_goal_scope_after_model_return(
@@ -1599,7 +1594,7 @@ def test_external_handoff_rechecks_the_exact_goal_scope_after_model_return(
         manager_authorization_scope_id=scope_id,
     )
     runtime.adapters[session["session_id"]] = adapter
-    try:
+    with closing(runtime):
         turn, _ = runtime.submit_turn(
             session_id=session["session_id"],
             client_turn_id="same-alias-handoff",
@@ -1614,8 +1609,6 @@ def test_external_handoff_rechecks_the_exact_goal_scope_after_model_return(
         )
         assert done["status"] == "completed"
         assert checks == [False]
-    finally:
-        runtime.close()
 
 
 def test_current_external_scope_is_fresh_and_excludes_other_labels(
