@@ -683,23 +683,38 @@ def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: floa
     if ok is True and handoff_sha256 is not None and receipt.get("recovery_handoff_sha256") != handoff_sha256:
         _log("status=recovery_handoff_unconfirmed next=original_host_recovery")
         ok = None
+    prior_session_id = attempt.get("session_id") or None
+    attempt_text = format(Decimal(count), "f") if type(count) is int else None
     observed = effect_runtime_result("host_failure.observe", {
         "expected_attempt_id": expected_attempt_id, "receipt_attempt_id": receipt_attempt_id,
-        "session_id": session_id, "prior_session_id": attempt.get("session_id") or None,
+        "session_id": session_id, "prior_session_id": prior_session_id,
         "ok": ok if type(ok) is bool else None,
         "timed_out": bool(receipt.get("timed_out")), "error_kind": bool(receipt.get("error_kind")),
         "has_host_failure": "host_failure" in receipt, "native_failure": native_failure,
         "transport_ok": result.failure_kind is None, "exit_zero": result.returncode == 0,
-        "attempt_text": format(Decimal(int(count)), "f") if isinstance(count, int) and not isinstance(count, bool) else None,
+        "attempt_text": attempt_text,
     })
-    if not isinstance(observed, dict) or "failure" not in observed:
+    same_attempt = receipt_attempt_id == expected_attempt_id
+    expected_session_id = prior_session_id or (session_id if same_attempt else None)
+    try:
+        if not isinstance(observed, dict) or observed["session_id"] != expected_session_id:
+            raise ValueError("Host observation has no matching session")
+        failure = observed["failure"]
+        if failure is None:
+            if not same_attempt or not session_id or observed["session_id"] != session_id or ok is not True:
+                raise ValueError("Host observation does not confirm the original receipt")
+            return None
+        if not isinstance(failure, dict):
+            raise ValueError("Host observation failure is not a record")
+        wire_attempt = failure.get("attempt")
+        if type(wire_attempt) not in (int, str) or wire_attempt not in (count, attempt_text):
+            raise ValueError("Host observation failure has the wrong attempt")
+        # The typed owner emits exact integers beyond JavaScript's safe range as strings.
+        failure = normalize_host_failure_record({**failure, "attempt": count})
+    except (KeyError, TypeError, ValueError) as exc:
         raise EffectRuntimeInternalError(
             "Native Host observation is unavailable", diagnostic_code="invalid_host_observation_result",
-        )
-    failure = observed["failure"]
-    if failure is None:
-        return None
-    failure["attempt"] = count
+        ) from exc
     return {**attempt, "status": "failed", "host_failure": failure,
             "session_id": observed["session_id"],
             "not_before": now + failure.get("retry", {}).get("backoff_seconds", 0)}

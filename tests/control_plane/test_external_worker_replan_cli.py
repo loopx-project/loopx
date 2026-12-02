@@ -207,6 +207,7 @@ def _worker_http_readback(args, *, registry_path=None):
 @pytest.mark.parametrize("receipt_case", [
     "current-attempt", "foreign-attempt", "current-handoff", "missing-handoff", "wrong-handoff",
     "unavailable-observer", "internal-observer", "rejected-observer", "invalid-observer",
+    "partial-success-observer", "foreign-session-observer", "partial-failure-observer",
 ])
 def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, capsys, provider, receipt_case):
     _, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
@@ -258,7 +259,13 @@ def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, 
                 "request_id": json.loads(encoded)["request_id"],
             }
             if error_kind is None:
-                response.update(ok=True, result={})
+                result = {
+                    "invalid-observer": {},
+                    "partial-success-observer": {"failure": None},
+                    "foreign-session-observer": {"failure": None, "session_id": "other-session"},
+                    "partial-failure-observer": {"failure": {"attempt": 1}, "session_id": "replan-session"},
+                }[receipt_case]
+                response.update(ok=True, result=result)
             else:
                 response.update(ok=False, error={
                     "kind": error_kind, "code": "fixture_observation_failure", "message": "observation failed",
