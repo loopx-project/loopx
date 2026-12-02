@@ -189,11 +189,24 @@ plan** JSON block retains the complete source contract, session and transaction
 that the same explicit JSON detail view exposes. Read the full source for
 requirements or evidence beyond the summary; neither view authorizes execution.
 The default short Markdown view and recorded v0 rendering remain unchanged.
+Both detail formats include `host.supported_capabilities` when the selected
+Turn host has a registered descriptor. Read current launchability from
+`managed_executor` and the planned session action from `session`.
+Without an explicit `--execution-mode`, the selected host sets the plan's
+mode. DSH and `generic-cli` default to `isolated-headless`. Codex CLI and
+Claude Code default to `interactive-visible`. For headless Claude execution,
+select `generic-cli` and supply a typed adapter to `turn run-once`.
 
 使用 `loopx turn plan --include-transaction-detail --format markdown` 检查是否应运行、
 有效动作、原因及已选工作的摘要。**Full plan** JSON 块保留同一显式 JSON 详情视图中的
 完整来源合同、session 与 transaction。摘要之外的要求与证据须查看完整来源；两种视图
 均不授予执行权限。默认简短 Markdown 视图与历史 v0 呈现保持原样。
+所选 Turn 宿主有已注册描述符时，两种详情均包含 `host.supported_capabilities`。
+当前能否启动见 `managed_executor`，本轮会话动作见 `session`。
+省略 `--execution-mode` 时，计划按所选宿主决定默认模式。DSH 和 `generic-cli`
+默认使用 `isolated-headless`。Codex CLI 和 Claude Code 默认使用
+`interactive-visible`。如需无头执行 Claude，选择 `generic-cli`，并向
+`turn run-once` 提供符合契约的适配器。
 
 The example uses the repository's TraeX adapter and an integration-supplied
 validator. The two programs separate the executor's completion claim from
@@ -228,8 +241,17 @@ never sufficient validation.
 
 The TraeX reference adapter (`traex exec`) renders the checked complete
 request and accepts the shared typed result fields. LoopX owns Goal and Todo
-authority, independent validation, writeback and quota. For another generic
-adapter, verify that the installed version accepts v1 before declaring it with
+authority, independent validation, writeback and quota. For the public TRAE
+CLI, add `"--traex-bin","traecli"` to the adapter command array. The selected
+binary must support `exec -` for reading the complete prompt from stdin,
+`--output-schema`, and `--output-last-message`.
+
+公版 TRAE CLI 可在适配器命令数组中加 `"--traex-bin","traecli"`。
+所选版本须支持通过 `exec -` 从标准输入读取完整提示，以及
+`--output-schema` 和 `--output-last-message`。
+
+For another generic adapter, verify that the installed version accepts v1
+before declaring it with
 `--host-adapter-request-schema`. A missing or incompatible declaration stops
 a v1 invocation before the adapter process starts.
 
@@ -664,11 +686,17 @@ does not bypass controller completion validation, lease conflicts or quota gates
 Pre-execution failures retain known Turn-start hook writes without claiming Host
 execution. Normal successful/replayed `effects` remain invocation-scoped.
 
+When a prior unsettled Turn blocks `run-once`, `resume_turn_instance_id` names
+the original Turn with a verified dispatch journal. Receipt-only recovery keeps
+the owning guard or typed closeout instructions in `next_cli_actions`.
+
 中文：`recorded_effects` 是原 Turn 的持久观察，不是本次检查或恢复又发生了副作用。
 `null` 表示未知：已登记 Host attempt 不等于模型已启动，`prepared` 不等于写回或扣额
 已提交。异常返回保留原错误/恢复身份，以同一 TS owner 的只读 `journal_observation`
 区分本次调用与原 Turn；读回失败不猜测“没有执行”。按原恢复判定和 provider 回执
 继续，不能因 CLI 报错新建任务重跑模型，也不放松验收、租约或扣额门禁。
+原 Turn 未结算而阻止 `run-once` 时，`resume_turn_instance_id` 指向已核实派发日志
+的原 Turn。只有准入回执的恢复沿 `next_cli_actions` 提供的原准入或类型化收口指引继续。
 检查与写入共用原 TS prepared-intent 合同，校验步骤、形状、状态、effect 身份和
 阶段绑定。未知或畸形 intent 阻断原恢复判定，不能建议重调 Host；保留合法身份与
 阶段已经证明的执行事实，其余返回未知而非 `false`。不放松原 writer 的空 map

@@ -135,14 +135,18 @@ def test_planning_and_recovery_retain_historical_selected_work_codec(primary, ex
         assert recovered["session"]["binding_status"] == "failed_turn_recovery"
 
 
-def test_turn_plan_projects_ready_route_without_side_effects() -> None:
-    envelope = _envelope()
-
-    payload = build_loopx_turn_plan(
+def _interactive_codex_plan(envelope):
+    return build_loopx_turn_plan(
         envelope,
         host="codex-cli",
         execution_mode="interactive-visible",
     )
+
+
+def test_turn_plan_projects_ready_route_without_side_effects() -> None:
+    envelope = _envelope()
+
+    payload = _interactive_codex_plan(envelope)
 
     assert payload["ok"] is True
     assert payload["schema_version"] == "loopx_turn_plan_v0"
@@ -460,11 +464,7 @@ def test_turn_plan_rejects_incomplete_child_lane_without_blocking_parent() -> No
         }
     )
 
-    payload = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    payload = _interactive_codex_plan(envelope)
 
     assert payload["ok"] is True
     assert payload["route"]["kind"] == LoopXTurnRoute.READY_FOR_HOST.value
@@ -499,11 +499,7 @@ def test_turn_plan_falls_back_to_serial_when_every_child_packet_is_incomplete() 
     assert isinstance(defaults, dict)
     defaults.pop("acceptance")
 
-    payload = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    payload = _interactive_codex_plan(envelope)
 
     assert payload["ok"] is True
     assert payload["route"]["kind"] == LoopXTurnRoute.READY_FOR_HOST.value
@@ -540,11 +536,7 @@ def test_turn_plan_rejects_excess_child_lane_without_blocking_admitted_sibling()
         }
     )
 
-    payload = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    payload = _interactive_codex_plan(envelope)
 
     assert payload["ok"] is True
     assert [item["todo_id"] for item in payload["child_operations"]] == [
@@ -571,11 +563,7 @@ def test_turn_plan_exposes_forked_snapshot_only_when_explicitly_selected() -> No
         "allowed": ["fresh", "forked_snapshot"],
     }
 
-    payload = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    payload = _interactive_codex_plan(envelope)
 
     operation = payload["child_operations"][0]
     assert operation["recommended_context"] == "forked_snapshot"
@@ -605,11 +593,7 @@ def test_turn_plan_keeps_declared_validation_with_registered_parent() -> None:
         validation_label="child regression",
     )
 
-    payload = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    payload = _interactive_codex_plan(envelope)
 
     validation = payload["child_operations"][0]["task_packet"]["validation"]
     assert validation == {
@@ -667,11 +651,7 @@ def test_turn_plan_rejects_resume_without_child_session_binding() -> None:
         "allowed": ["fresh", "resume"],
     }
 
-    payload = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    payload = _interactive_codex_plan(envelope)
 
     assert payload["ok"] is True
     assert "child_operations" not in payload
@@ -685,11 +665,7 @@ def test_turn_plan_rejects_resume_without_child_session_binding() -> None:
 def test_task_packet_digest_is_independent_of_host_adapter() -> None:
     envelope = _adaptive_envelope()
 
-    codex = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    codex = _interactive_codex_plan(envelope)
     claude = build_loopx_turn_plan(
         envelope,
         host="claude-code",
@@ -1744,11 +1720,7 @@ def test_turn_plan_fails_closed_on_action_signature_drift() -> None:
     envelope = _envelope()
     envelope["action_signature"] = {"matches": False}
 
-    payload = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    payload = _interactive_codex_plan(envelope)
 
     assert payload["ok"] is False
     assert payload["route"]["kind"] == LoopXTurnRoute.CONTRACT_ERROR.value
@@ -1759,11 +1731,7 @@ def test_turn_plan_preserves_route_on_budget_warning() -> None:
     envelope = _envelope()
     envelope["compaction"] = {"within_budget": False}
 
-    payload = build_loopx_turn_plan(
-        envelope,
-        host="codex-cli",
-        execution_mode="interactive-visible",
-    )
+    payload = _interactive_codex_plan(envelope)
 
     assert payload["ok"] is True
     assert payload["route"]["kind"] == LoopXTurnRoute.READY_FOR_HOST.value
@@ -1915,6 +1883,10 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch)
             assert cli_main([*argv, *context_flags]) == 0
         plan = json.loads(output.getvalue())
         assert plan["effects"]["host_invoked"] is False
+        assert plan["host"]["kind"] == "dsh"
+        assert set(plan["host"]["supported_capabilities"]) == {
+            "local_file_pointer_read", "session_identity_binding",
+        }
         return plan["session"]["action"]
 
     assert session_action() == "start_new"
@@ -1941,6 +1913,54 @@ def test_dsh_plan_and_launch_keep_both_session_transports(tmp_path, monkeypatch)
     assert session_action("--iteration-context", "fresh") == "start_new"
     assert operation_path.read_bytes() == original_operation
     assert load_codex_cli_session(runtime, lineage=lineage, host="dsh")["session_id"] == "operation-session"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receipt_only_original_turn_keeps_its_quota_recovery_route(tmp_path, provider):
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    location = {"registry_path": registry, "runtime_root": runtime, "cwd": project}
+    scope = ("--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture")
+    guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope)
+    prior = "original-app-heartbeat"
+    code, admitted = run_json_cli_result(
+        *guard, "--turn-instance-id", prior, "--decision-output-dir", str(tmp_path / "capture"), **location,
+    )
+    assert code == 0 and admitted["should_run"] is True
+    journal_dir = runtime / "goals" / "loopx-turn-fixture" / "turns"
+    assert not list(journal_dir.glob("*.json"))
+
+    host_started = tmp_path / "unexpected-host-start"
+    codex = tmp_path / "codex"
+    codex.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\n"
+        f"Path({str(host_started)!r}).touch()\nraise SystemExit(2)\n"
+    )
+    codex.chmod(0o700)
+    execute = ("turn", "run-once", "--host", "codex-cli", *scope,
+               "--project", str(project), "--codex-bin", str(codex), "--no-global-sync", "--execute")
+    code, blocked = run_json_cli_result(*execute, "--turn-instance-id", prior, **location)
+    assert code == 1
+    assert not host_started.exists()
+    assert blocked["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == prior
+    assert blocked["effects"] == dict.fromkeys(("host_invoked", "state_written", "scheduler_acknowledged", "quota_spent"), False)
+    assert "resume_turn_instance_id" not in blocked and "resume_turn_key" not in blocked
+    assert "--resume-turn-instance-id" not in render_loopx_turn_execution_markdown(blocked)
+
+    code, planned = run_json_cli_result(
+        "turn", "plan", "--host", "generic-cli", "--execution-mode", "isolated-headless",
+        *scope, "--turn-instance-id", prior, **location,
+    )
+    assert code == 0
+    assert planned["route"]["effective_action"] == "unsettled_host_turn_recovery"
+    assert planned["route"]["would_invoke_host"] is False
+
+    command = next(action for action in blocked["next_cli_actions"] if f"--turn-instance-id {prior}" in action)
+    argv = shlex.split(command)
+    assert argv[0] == "loopx" and "quota should-run" in command
+    args = argv[argv.index("quota"):]
+    code, reentry = run_json_cli_result(*args, **location)
+    assert code == 0 and reentry["selected_todo"]["todo_id"] == admitted["selected_todo"]["todo_id"]
+    assert not list(journal_dir.glob("*.json"))
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -2054,6 +2074,15 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
         assert quota.get("effective_action") == "normal_run", quota
     assert len(submissions) == 1
     assert _turn_journal(runtime) == original
+    if outcome == "unknown-outcome":
+        (journal_path,) = (runtime / "goals" / "loopx-turn-fixture" / "turns").glob("*.json")
+        journal_path.unlink()
+        unresolved = observe(*execute, "--turn-instance-id", "missing-journal")
+        assert unresolved["unsettled_host_turn_recovery"]["prior_turn_instance_id"] == "original-dsh-turn"
+        assert "resume_turn_instance_id" not in unresolved
+        assert any("--turn-instance-id original-dsh-turn" in action for action in unresolved["next_cli_actions"])
+        assert unresolved["effects"]["host_invoked"] is False and unresolved["effects"]["quota_spent"] is False
+        assert len(submissions) == 1
 
 
 def _link_fixture_goal_source(tmp_path: Path, source_registry: Path) -> tuple[Path, Path]:
@@ -2462,6 +2491,54 @@ def test_turn_cli_consumes_live_state_without_writes(
     assert before == after
 
 
+@pytest.mark.parametrize(
+    ("configured_host", "selected_host", "execution_mode"),
+    [
+        ("dsh", "claude-code", "interactive-visible"),
+        ("dsh", "codex-cli", "interactive-visible"),
+        ("codex-cli", "dsh", "isolated-headless"),
+        ("codex-cli", "generic-cli", "isolated-headless"),
+    ],
+)
+def test_turn_plan_defaults_follow_selected_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    configured_host: str, selected_host: str, execution_mode: str,
+) -> None:
+    monkeypatch.setenv("LOOPX_TURN_HOST", configured_host)
+    _, runtime, registry = _write_live_fixture(tmp_path)
+    code = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", selected_host, "--include-transaction-detail",
+    ])
+    plan = json.loads(capsys.readouterr().out)
+    assert code == 0, plan
+    assert plan["host"]["kind"] == selected_host
+    assert plan["host"]["execution_mode"] == execution_mode
+    assert not any(plan["effects"].values())
+
+
+@pytest.mark.parametrize("command", ["plan", "run-once"])
+def test_turn_cli_guides_unsupported_headless_claude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    monkeypatch.setenv("LOOPX_TURN_HOST", "claude-code")
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    tail = (["--host", "claude-code", "--include-transaction-detail"] if command == "plan"
+            else ["--project", str(project)])
+    code = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", command, "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--execution-mode", "isolated-headless", *tail,
+    ])
+    refused = json.loads(capsys.readouterr().out)
+    assert code == 1 and refused["ok"] is False
+    assert "--host generic-cli" in refused["error"]
+    assert "--host-adapter-command-json" in refused["error"]
+    assert not any(refused["effects"].values())
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("transaction_detail", [False, True])
 def test_turn_cli_inspection_cannot_become_execution(
@@ -2508,6 +2585,8 @@ def test_turn_cli_inspection_cannot_become_execution(
         body, _, _ = read_pinned_cli_body(inspection["detail_ref"]["command"])
         recovered = json.loads(body)
         assert "future_fixture_observation" not in inspection["work_contract"]
+    if not transaction_detail:
+        assert "supported_capabilities" not in inspection["host"]
     assert json.dumps(recovered, sort_keys=True) == json.dumps(
         original_plans[0]["work_contract"], sort_keys=True)
     assert recovered["future_fixture_observation"]["numbers"][-1] == 2**60 + 1
@@ -2528,6 +2607,25 @@ def test_turn_cli_inspection_cannot_become_execution(
     request = build_loopx_turn_host_request(original_plans[0])
     assert request["work_contract"]["schema_version"] == "loopx_turn_envelope_v1"
     assert request["work_contract"] == original_plans[0]["work_contract"]
+
+
+def _run_fixture_turn_plan(registry, runtime):
+    return cli_main(
+        [
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "--format",
+            "json",
+            "turn",
+            "plan",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+        ]
+    )
 
 
 def test_turn_cli_resolves_its_decision_through_the_shared_owner(
@@ -2557,22 +2655,7 @@ def test_turn_cli_resolves_its_decision_through_the_shared_owner(
     output = io.StringIO()
 
     with contextlib.redirect_stdout(output):
-        exit_code = cli_main(
-            [
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                "--format",
-                "json",
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-            ]
-        )
+        exit_code = _run_fixture_turn_plan(registry, runtime)
 
     payload = json.loads(output.getvalue())
     assert exit_code == 0, payload
@@ -2659,22 +2742,7 @@ def test_turn_cli_binds_advisory_primary_without_hiding_portfolio(
     output = io.StringIO()
 
     with contextlib.redirect_stdout(output):
-        exit_code = cli_main(
-            [
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                "--format",
-                "json",
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-            ]
-        )
+        exit_code = _run_fixture_turn_plan(registry, runtime)
 
     payload = json.loads(output.getvalue())
     assert exit_code == 0, payload
@@ -2752,22 +2820,7 @@ def test_turn_cli_omits_transaction_detail_by_default(tmp_path: Path) -> None:
     output = io.StringIO()
 
     with contextlib.redirect_stdout(output):
-        exit_code = cli_main(
-            [
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                "--format",
-                "json",
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-            ]
-        )
+        exit_code = _run_fixture_turn_plan(registry, runtime)
 
     payload = json.loads(output.getvalue())
     assert exit_code == 0
@@ -3308,6 +3361,145 @@ def run_dsh_turn(**kwargs):
     assert state_path.read_text(encoding="utf-8") == before_state
 
 
+@pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
+@pytest.mark.parametrize("mode", ["off", "active", "epoch", "stage_unavailable", "missing", "changed", "wrong_turn"])
+def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypatch, capsys, mode):
+    from hashlib import sha256
+    from shlex import split
+    from loopx.cli_commands import turn_dsh_host
+    from loopx.control_plane.turn_driver import host_binding
+    from loopx.hosts.dsh import context_pages, turn_host_adapter
+
+    monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-dsh-context-pages")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    state = project / ".codex/goals/loopx-turn-fixture/ACTIVE_GOAL_STATE.md"
+    witness = "原始观察🙂" * 200
+    state.write_text(state.read_text(encoding="utf-8") + "\n## Goal Notes\n" + witness + "\n",
+                     encoding="utf-8")
+    original_host = turn_dsh_host.run_dsh_host
+    checked = {}
+    if mode == "stage_unavailable":
+        def refuse_staging(_capture_dir):
+            raise OSError("fixture page staging unavailable")
+
+        monkeypatch.setattr(context_pages, "_attempt_directory", refuse_staging)
+
+    def intercept(request, *, config, prepare_session=None, before_prompt=None):
+        capture = request["detail_ref"]["captured_decision"]
+        source = Path(capture["path"])
+        checked["source"] = source
+        checked["original"] = source.read_bytes()
+        if mode == "wrong_turn":
+            request = {**request, "detail_ref": {**request["detail_ref"],
+                "captured_decision": {**capture, "turn_key": "sha256:" + "0" * 64}}}
+        elif mode == "missing":
+            source.unlink()
+        elif mode == "changed":
+            source.write_bytes(checked["original"] + b" ")
+        try:
+            return original_host(
+                request, config=config, prepare_session=prepare_session, before_prompt=before_prompt,
+            )
+        finally:
+            if mode in {"missing", "changed"}:
+                source.write_bytes(checked["original"])
+                source.chmod(0o600)
+
+    def runner(*, prompt, before_prompt, **_options):
+        before_prompt()
+        model_input, _ = json.JSONDecoder().raw_decode(prompt.split("\nTurn request:\n", 1)[1])
+        detail = model_input["detail_ref"]
+        assert model_input["task_context"]["selected_todo"]["todo_id"] == "todo_fixture0001"
+        reader = split(detail["full_decision"])
+        if mode == "off":
+            assert reader == ["cat", "--", str(checked["source"])]
+            assert "with --select '<pointer>'" not in prompt
+        else:
+            command = reader.index("quota")
+            assert reader[command:command + 2] == ["quota", "context-read"]
+            assert reader[reader.index("--capture-file") + 1] == str(checked["source"])
+            assert reader[reader.index("--capture-sha256") + 1] == sha256(checked["original"]).hexdigest()
+            assert "with --select '<pointer>'" in prompt
+        if mode in {"active", "epoch"}:
+            reference = detail["dsh_read"]
+            path = checked["pages"] = Path(reference["file_path"])
+            assert path.stat().st_mode & 0o077 == 0
+            lines = path.read_text(encoding="utf-8").split("\n")
+            for name in ("initial", "original"):
+                bounds = reference[name]
+                start = bounds["offset"] - 1
+                raw = bytearray()
+                for line in lines[start:start + bounds["line_count"]]:
+                    assert len(line.encode("utf-8")) < 1800
+                    page = json.loads(line.removesuffix(","))
+                    assert page["offset"] == len(raw)
+                    raw.extend(page["content"].encode("utf-8"))
+                assert sha256(raw).hexdigest() == bounds["sha256"]
+                if name == "initial":
+                    entries = {entry["pointer"]: entry["value"] for entry in json.loads(raw)["selections"]}
+                    assert entries["/goal_id"] == "loopx-turn-fixture"
+                else:
+                    assert raw == checked["original"]
+                    assert witness.encode("utf-8") in raw
+        else:
+            assert "dsh_read" not in detail
+        return json.dumps({"result_kind": "iteration_failed", "classification": "fixture_stop",
+                           "next_action": "End this isolated read test."})
+
+    monkeypatch.setattr(turn_dsh_host, "run_dsh_host", intercept)
+    monkeypatch.setattr(turn_host_adapter, "run_dsh_turn", runner)
+    args = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+            "--host", "dsh", "--project", str(project), "--turn-instance-id", "fixture-read-pages",
+            "--iteration-context", "fresh", "--no-global-sync", "--execute"]
+    if mode != "off":
+        args.append("--dsh-context-pages")
+    if mode == "epoch":
+        raw = json.dumps({"summary": "ok", "history": ["long history row " * 5] * 120})
+        baseline = tmp_path / "previous-context.json"
+        baseline.write_text(raw, encoding="utf-8")
+        digest = sha256(raw.encode("utf-8")).hexdigest()
+        selected = '{"summary":"ok"}'
+        page = tmp_path / "prefetch-page.json"
+        page.write_text(json.dumps({
+            "ok": True,
+            "schema_version": "context_capture_selection_page_v1",
+            "sha256": digest,
+            "offset": 0,
+            "next_offset": None,
+            "total_bytes": len(selected),
+            "eof": True,
+            "content": selected,
+        }), encoding="utf-8")
+        args += ["--epoch-prefetch-json", json.dumps({
+            "enabled": True,
+            "context_epoch": "fixture-with-dsh-pages",
+            "prefetch_command": ["cat", str(page)],
+            "source_ref": {"path": str(baseline), "sha256": digest},
+            "baseline_bytes": len(raw.encode("utf-8")),
+            "timeout_ms": 2000,
+            "max_output_bytes": 4096,
+        })]
+    code = cli_main(args)
+    result = json.loads(capsys.readouterr().out)
+    if mode == "wrong_turn":
+        assert code == 1 and result["host_failure"]["kind"] == "contract_rejected"
+        assert result["effects"]["quota_spent"] is False
+        return
+    assert code == 0 and result["status"] == "stopped", json.dumps(result, ensure_ascii=False)
+    assert result["effects"]["quota_spent"] is False
+    if mode in {"active", "epoch"}:
+        assert not checked["pages"].exists()
+    if mode == "epoch":
+        epoch = result["epoch_prefetch"]
+        assert epoch["operator"] == "KeepRaw"
+        assert epoch["fallback_reason"] == "host_input_unmeasurable"
+        assert "rendered_prompt_delivered_bytes" not in epoch
+        assert "rendered_prompt_delivered_tokens" not in epoch
+
+
 @pytest.mark.parametrize("malformed_packet", [False, True], ids=["material-replan", "invalid-json-array"])
 def test_turn_run_once_cli_dsh_preserves_material_path_delta(
     tmp_path: Path, malformed_packet: bool,
@@ -3567,14 +3759,7 @@ raise SystemExit(0 if artifact.read_text(encoding="utf-8") == "completed" else 7
     assert not any(replayed["effects"].values())
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_promoted_turn_completion_replays_after_commit_before_journal_crash(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    provider: str,
-) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+def _isolated_completion_argv(project, runtime, registry):
     host_project = project / "isolated-host-workspace"
     host_project.mkdir()
     host_script, validation_script = _completion_host_and_validation_scripts()
@@ -3585,6 +3770,18 @@ def test_promoted_turn_completion_replays_after_commit_before_journal_crash(
         host_script,
         validation_script,
     )
+    return argv
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_promoted_turn_completion_replays_after_commit_before_journal_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    argv = _isolated_completion_argv(project, runtime, registry)
     real_completion = turn_run_once_command.write_turn_validated_completion
     committed_results: list[dict[str, object]] = []
 
@@ -3738,16 +3935,7 @@ def test_turn_run_once_cli_repairs_committed_quota_spend_after_receipt_crash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project, runtime, registry = _write_live_fixture(tmp_path)
-    host_project = project / "isolated-host-workspace"
-    host_project.mkdir()
-    host_script, validation_script = _completion_host_and_validation_scripts()
-    argv = _turn_run_once_completion_argv(
-        host_project,
-        runtime,
-        registry,
-        host_script,
-        validation_script,
-    )
+    argv = _isolated_completion_argv(project, runtime, registry)
     append_rollout_event = turn_run_once_command.append_cli_rollout_event
 
     def crash_before_quota_receipt(
@@ -3919,16 +4107,7 @@ def test_turn_run_once_cli_terminal_recovery_ignores_stale_display_identity(
         todo_metadata_extra="no_followup=true",
         provider=provider,
     )
-    host_project = project / "isolated-host-workspace"
-    host_project.mkdir()
-    host_script, validation_script = _completion_host_and_validation_scripts()
-    argv = _turn_run_once_completion_argv(
-        host_project,
-        runtime,
-        registry,
-        host_script,
-        validation_script,
-    )
+    argv = _isolated_completion_argv(project, runtime, registry)
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         exit_code = cli_main(argv)
@@ -4097,16 +4276,7 @@ def test_turn_run_once_cli_replays_declared_successor_after_interruption(
             "task_class=advancement_task priority=P2 -->",
         ),
     )
-    host_project = project / "isolated-host-workspace"
-    host_project.mkdir()
-    host_script, validation_script = _completion_host_and_validation_scripts()
-    argv = _turn_run_once_completion_argv(
-        host_project,
-        runtime,
-        registry,
-        host_script,
-        validation_script,
-    )
+    argv = _isolated_completion_argv(project, runtime, registry)
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         exit_code = cli_main(argv)
@@ -4148,6 +4318,23 @@ def test_turn_run_once_cli_replays_declared_successor_after_interruption(
         "todo_id": "todo_fixture0001",
         "continuation": "successor",
         "successor_todo_ids": ["todo_fixture0002"],
+    }
+
+
+def _validated_progress(result):
+    return {
+        "status": "progress",
+        "validator_kind": "fixture",
+        "summary": "intermediate fixture progress is independently valid",
+        "exit_code": 10,
+        "reward_memory_reflection_validation": {
+            "schema_version": "reward_memory_reflection_validation_v0",
+            "status": "validated",
+            "reflection_digest": reward_memory_reflection_digest(
+                result["reward_memory_reflection_json"]
+            ),
+            "evidence_refs": ["artifact:fixture-validation"],
+        },
     }
 
 
@@ -4236,20 +4423,7 @@ def test_turn_run_once_commits_independently_validated_progress(
         goal_id="fixture-goal",
         timeout_seconds=10,
         execute=True,
-        task_validator=lambda _plan, result: {
-            "status": "progress",
-            "validator_kind": "fixture",
-            "summary": "intermediate fixture progress is independently valid",
-            "exit_code": 10,
-            "reward_memory_reflection_validation": {
-                "schema_version": "reward_memory_reflection_validation_v0",
-                "status": "validated",
-                "reflection_digest": reward_memory_reflection_digest(
-                    result["reward_memory_reflection_json"]
-                ),
-                "evidence_refs": ["artifact:fixture-validation"],
-            },
-        },
+        task_validator=lambda _plan, result: _validated_progress(result),
         writeback=lambda _result: {"ok": True, "appended": True},
         spend=lambda: {"ok": True, "appended": True, "slots": 1},
         scheduler=lambda _spend: {
@@ -4286,20 +4460,7 @@ def test_turn_run_once_commits_independently_validated_progress(
         goal_id="fixture-goal",
         timeout_seconds=10,
         execute=True,
-        task_validator=lambda _plan, result: {
-            "status": "progress",
-            "validator_kind": "fixture",
-            "summary": "intermediate fixture progress is independently valid",
-            "exit_code": 10,
-            "reward_memory_reflection_validation": {
-                "schema_version": "reward_memory_reflection_validation_v0",
-                "status": "validated",
-                "reflection_digest": reward_memory_reflection_digest(
-                    result["reward_memory_reflection_json"]
-                ),
-                "evidence_refs": ["artifact:fixture-validation"],
-            },
-        },
+        task_validator=lambda _plan, result: _validated_progress(result),
         writeback=lambda _result: {"ok": True, "appended": True},
         spend=lambda: {"ok": True, "appended": True, "slots": 1},
         scheduler=lambda _spend: {

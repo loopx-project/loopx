@@ -452,6 +452,30 @@ def test_native_input_uses_extended_timeout_for_large_trajectories(tmp_path, mon
     assert all(isinstance(t, (int, float)) and t >= 5.0 for _, t in timeouts)
 
 
+def _install_conversation_hooks(path, *, agent_id, conversation_id, execute):
+    return _merge_managed_hooks_json(
+        config_path=path,
+        cli_bin="loopx",
+        goal_id="g1",
+        agent_id=agent_id,
+        conversation_id=conversation_id,
+        uninstall=False,
+        execute=execute,
+        resolve_local_executable=False,
+    )
+
+
+def _preview_hook_removal(path, *, conversation_id, execute):
+    return _merge_managed_hooks_json(
+        config_path=path,
+        cli_bin="loopx",
+        conversation_id=conversation_id,
+        uninstall=True,
+        execute=execute,
+        resolve_local_executable=False,
+    )
+
+
 def test_hooks_multi_session_upsert_legacy_upgrade_and_per_session_uninstall(
     tmp_path, monkeypatch
 ):
@@ -462,29 +486,11 @@ def test_hooks_multi_session_upsert_legacy_upgrade_and_per_session_uninstall(
 
     # 1. Bind session A, then session B -> both Stop entries coexist in hooks.json and marker.
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            goal_id="g1",
-            agent_id="a1",
-            conversation_id="conv-alpha",
-            uninstall=False,
-            execute=True,
-            resolve_local_executable=False,
-        )
+        _install_conversation_hooks(path, agent_id="a1", conversation_id="conv-alpha", execute=True)
         == "written"
     )
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            goal_id="g1",
-            agent_id="a2",
-            conversation_id="conv-beta",
-            uninstall=False,
-            execute=True,
-            resolve_local_executable=False,
-        )
+        _install_conversation_hooks(path, agent_id="a2", conversation_id="conv-beta", execute=True)
         == "written"
     )
     hooks = json.loads(path.read_text(encoding="utf-8"))
@@ -515,29 +521,11 @@ def test_hooks_multi_session_upsert_legacy_upgrade_and_per_session_uninstall(
     )
     path.write_text(json.dumps(hooks), encoding="utf-8")
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            goal_id="g1",
-            agent_id="a1",
-            conversation_id="conv-alpha",
-            uninstall=False,
-            execute=False,
-            resolve_local_executable=False,
-        )
+        _install_conversation_hooks(path, agent_id="a1", conversation_id="conv-alpha", execute=False)
         == "would_write"
     )
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            goal_id="g1",
-            agent_id="a1",
-            conversation_id="conv-alpha",
-            uninstall=False,
-            execute=True,
-            resolve_local_executable=False,
-        )
+        _install_conversation_hooks(path, agent_id="a1", conversation_id="conv-alpha", execute=True)
         == "written"
     )
     upgraded = json.loads(path.read_text(encoding="utf-8"))
@@ -548,49 +536,21 @@ def test_hooks_multi_session_upsert_legacy_upgrade_and_per_session_uninstall(
 
     # 4. Per-session uninstall removes only session A, then removing B retires loopx cleanly.
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            conversation_id="conv-alpha",
-            uninstall=True,
-            execute=False,
-            resolve_local_executable=False,
-        )
+        _preview_hook_removal(path, conversation_id="conv-alpha", execute=False)
         == "would_retire"
     )
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            conversation_id="conv-alpha",
-            uninstall=True,
-            execute=True,
-            resolve_local_executable=False,
-        )
+        _preview_hook_removal(path, conversation_id="conv-alpha", execute=True)
         == "retired"
     )
     after_a = json.loads(path.read_text(encoding="utf-8"))
     assert [h["command"] for h in after_a["loopx"]["Stop"]] == [sibling_cmd]
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            conversation_id="conv-alpha",
-            uninstall=True,
-            execute=True,
-            resolve_local_executable=False,
-        )
+        _preview_hook_removal(path, conversation_id="conv-alpha", execute=True)
         == "absent"
     )
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            conversation_id="conv-beta",
-            uninstall=True,
-            execute=True,
-            resolve_local_executable=False,
-        )
+        _preview_hook_removal(path, conversation_id="conv-beta", execute=True)
         == "retired"
     )
     assert json.loads(path.read_text(encoding="utf-8")) == {"personal-hook": personal}
@@ -602,16 +562,7 @@ def test_hooks_multi_session_upsert_legacy_upgrade_and_per_session_uninstall(
     }
     path.write_text(json.dumps(custom), encoding="utf-8")
     assert (
-        _merge_managed_hooks_json(
-            config_path=path,
-            cli_bin="loopx",
-            goal_id="g1",
-            agent_id="a1",
-            conversation_id="conv-alpha",
-            uninstall=False,
-            execute=True,
-            resolve_local_executable=False,
-        )
+        _install_conversation_hooks(path, agent_id="a1", conversation_id="conv-alpha", execute=True)
         == "skipped_user_owned_hooks_entry"
     )
     assert json.loads(path.read_text(encoding="utf-8")) == custom

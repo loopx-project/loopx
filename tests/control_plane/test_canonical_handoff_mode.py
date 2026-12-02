@@ -1,4 +1,6 @@
 """Public mode commands must use the selected canonical snapshot after promotion."""
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -8,7 +10,39 @@ import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _cleanup_module_effect_runtime():
+    yield
+    restart_effect_runtime(wait_for_exit=True)
+
+
+def _invoke_loopx_module(module: str, argv: list[str]) -> tuple[int, str, str]:
+    if module == "loopx.entrypoint":
+        from loopx.entrypoint import main as target_main
+    elif module == "loopx.cli":
+        from loopx.cli import main as target_main
+    else:
+        raise ValueError(f"unsupported loopx CLI module: {module}")
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+        try:
+            exit_code = target_main(argv)
+        except SystemExit as exc:
+            code = exc.code
+            if code is None:
+                exit_code = 0
+            elif isinstance(code, int):
+                exit_code = code
+            else:
+                stderr_buf.write(str(code))
+                exit_code = 1
+    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
 @pytest.fixture(params=[
@@ -29,18 +63,26 @@ def canonical_mode(tmp_path, monkeypatch, request):
          "coordination": {"registered_agents": ["agent-a", "agent-b"]}}]}))
     projection = build_todo_runtime_shadow_projection(goal_id="mode-goal", handoff_mode="soft_claim", todos=[])
     initialize_canonical_authority(runtime, "mode-goal", projection, state_path=state, provider=provider)
-    def cli(*args, family="handoff-mode"):
-        result = subprocess.run([sys.executable, "-m", module, "--registry", str(registry),
-            "--format", "json", family, *args, "--goal-id", "mode-goal"],
-            capture_output=True, text=True, timeout=90)
-        if result.returncode:
+    def cli(*args, family="handoff-mode", via_subprocess: bool = False):
+        argv = ["--registry", str(registry), "--format", "json", family, *args, "--goal-id", "mode-goal"]
+        if via_subprocess:
+            result = subprocess.run([sys.executable, "-m", module, *argv],
+                capture_output=True, text=True, timeout=90)
+            returncode, stdout, stderr = result.returncode, result.stdout, result.stderr
+        else:
+            returncode, stdout, stderr = _invoke_loopx_module(module, argv)
+        if returncode:
             # Keep the complete native refusal in pytest's captured output;
             # an assertion's abbreviated dictionary cannot diagnose a failure.
-            print(f"handoff-mode {args!r} exited {result.returncode}\n"
-                  f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}")
-        assert result.stdout, result.stderr
-        return result.returncode, json.loads(result.stdout)
-    return state, runtime, cli
+            print(f"handoff-mode {args!r} exited {returncode}\n"
+                  f"stdout:\n{stdout}\nstderr:\n{stderr}")
+        assert stdout, stderr
+        return returncode, json.loads(stdout)
+    try:
+        yield state, runtime, cli
+    finally:
+        if provider == "sqlite":
+            restart_effect_runtime(wait_for_exit=True)
 
 
 def test_handoff_prepare_adopt_and_replay_keep_the_original_todo(canonical_mode):
@@ -55,7 +97,8 @@ def test_handoff_prepare_adopt_and_replay_keep_the_original_todo(canonical_mode)
     )
     todo_id = created["todo_id"]
     args = ["--todo-id", todo_id, "--agent-id", "agent-a", "--workspace", str(state.parent)]
-    code, initial = cli("inspect", *args, "--session-id", "source-session", family="handoff")
+    code, initial = cli("inspect", *args, "--session-id", "source-session", family="handoff",
+                        via_subprocess=(runtime.parent.joinpath("runtime.sqlite").exists() or any((runtime / "control-plane").glob("*.sqlite*"))))
     assert code == 0 and initial["note_state"] == "missing", initial
     code, prepared = cli(
         "prepare", *args, "--session-id", "source-session", "--operation-id", "prepare-source",
@@ -223,10 +266,12 @@ def test_reviewed_cli_migration_preserves_busy_assignment_and_backs_up(canonical
     assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="mode-goal", include_leases=True) == after
 
     def work(*args, expected_exit=0):
-        child = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
-            *args, "--goal-id", "mode-goal", "--todo-id", todo["todo_id"]], capture_output=True, text=True, timeout=90)
-        assert child.returncode == expected_exit, child.stdout + child.stderr
-        return json.loads(child.stdout)
+        code, stdout, stderr = _invoke_loopx_module("loopx.cli", [
+            "--registry", str(registry), "--format", "json",
+            *args, "--goal-id", "mode-goal", "--todo-id", todo["todo_id"],
+        ])
+        assert code == expected_exit, stdout + stderr
+        return json.loads(stdout)
     # Ordinary copy is administrative after migration; lease lineage stays intact.
     assert work("todo", "update", "--agent-id", "agent-a", "--text", "Continued work")["ok"]
     copied = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="mode-goal", include_leases=True)
@@ -322,10 +367,12 @@ def test_retired_policy_requires_release_and_reviewed_migration_before_execution
         return read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="mode-goal", include_leases=True)
 
     def work(*args, expected_exit=0):
-        child = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
-            *args, "--goal-id", "mode-goal", "--todo-id", todo["todo_id"]], capture_output=True, text=True, timeout=90)
-        assert child.returncode == expected_exit, child.stdout + child.stderr
-        return json.loads(child.stdout)
+        code, stdout, stderr = _invoke_loopx_module("loopx.cli", [
+            "--registry", str(registry), "--format", "json",
+            *args, "--goal-id", "mode-goal", "--todo-id", todo["todo_id"],
+        ])
+        assert code == expected_exit, stdout + stderr
+        return json.loads(stdout)
 
     before = read()
     inspected = work("task-lease", "inspect")
@@ -382,3 +429,87 @@ def test_retired_policy_requires_release_and_reviewed_migration_before_execution
     assert work("task-lease", "release", "--owner", "agent-a", "--idempotency-key", "new-execution",
                 "--expected-version", "5")["released"] is True
     assert state.exists()
+
+
+def test_research_checkpoint_canonical_context_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.hosts import research_checkpoint
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    def _fake_snapshot(*, rpc, **kwargs):
+        rpc("noop.one", {})
+        rpc("noop.two", {})
+        return {"status": "loaded"}
+
+    monkeypatch.setattr(research_checkpoint, "read_canonical_snapshot", _fake_snapshot)
+    monkeypatch.setattr(
+        research_checkpoint,
+        "effect_runtime_result",
+        lambda method, payload, **kw: revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {},
+    )
+    out = research_checkpoint.canonical_context(
+        {"LOOPX_RUNTIME_ROOT": str(tmp_path), "LOOPX_GOAL_ID": "mode-goal"},
+        deadline=9e12,
+    )
+    assert out["goal_id"] == "mode-goal"
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_chat_loopx_mode_snapshot_shares_request_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from loopx.chat_loopx_mode import ChatLoopXMode
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    mode = ChatLoopXMode(SimpleNamespace(store=SimpleNamespace(loopx_ingress=lambda sid: []), registry_path=Path("registry.json")))
+    monkeypatch.setattr(
+        mode,
+        "_session",
+        lambda sid: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"goal_id": "mode-goal"}),
+    )
+    monkeypatch.setattr(
+        mode,
+        "_goal",
+        lambda session: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"id": "mode-goal"}),
+    )
+    snap = mode.snapshot("sess-1")
+    assert snap["ok"] is True
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_chat_actions_preview_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.chat_action_store import ChatActionStore
+    from loopx.chat_actions import ChatActionService
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    svc = ChatActionService(store=ChatActionStore(tmp_path / "actions"), registry_path=tmp_path / "registry.json")
+    monkeypatch.setattr(
+        svc,
+        "_normalize",
+        lambda kind, params: (revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get()) or {"reason": "r"}),
+    )
+
+    def _stop_preview(**kwargs):
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        raise RuntimeError("spy-stop")
+
+    monkeypatch.setattr(svc, "_prepare_objective_preview", _stop_preview)
+    with pytest.raises(RuntimeError, match="spy-stop"):
+        svc.preview({
+            "action_kind": "goal.update",
+            "normalized_parameters": {"reason": "r"},
+            "context": {"kind": "goal", "goal_id": "mode-goal"},
+            "idempotency_key": "idem-1",
+        })
+    assert len(revisions) == 2 and all(rev is not None for rev in revisions)
+    assert len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

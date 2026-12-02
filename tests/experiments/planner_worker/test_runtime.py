@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,23 @@ from loopx.experiments.planner_worker.traex import (
     GitWorkspaceObserver,
     SubprocessValidationRunner,
 )
+
+
+def _commit_staged_fixture(tmp_path: Path) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=LoopX Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
 
 
 def executable_plan() -> dict:
@@ -136,6 +154,14 @@ class FixtureWorkspaceObserver:
         }
 
 
+def _role_models():
+    return {
+        "planner": {"model": "gpt-5.5", "effort": "high"},
+        "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
+        "strong_worker": {"model": "gpt-5.5", "effort": "high"},
+    }
+
+
 def test_runtime_executes_selected_step_validates_and_emits_receipt(tmp_path: Path) -> None:
     planner = FakePlanner(executable_plan())
     worker = FixtureWorker()
@@ -149,11 +175,7 @@ def test_runtime_executes_selected_step_validates_and_emits_receipt(tmp_path: Pa
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert planner.calls == 1
@@ -196,11 +218,7 @@ def test_runtime_validation_failure_cannot_report_delivery_success(tmp_path: Pat
         ),
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -222,11 +240,7 @@ def test_runtime_strong_step_uses_strong_model_route(tmp_path: Path) -> None:
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "completed"
@@ -281,11 +295,7 @@ def test_runtime_ineligible_step_does_not_call_worker(
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert worker.calls == 0
@@ -306,11 +316,7 @@ def test_runtime_rejects_worker_changes_outside_plan_scope(tmp_path: Path) -> No
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -332,11 +338,7 @@ def test_runtime_rejects_unapproved_planner_validation_before_worker(
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 approved.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert worker.calls == 0
@@ -350,7 +352,6 @@ def test_runtime_rejects_preexisting_symlink_escape_before_worker(
     symlink_kind: str,
 ) -> None:
     import os
-    import subprocess
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -411,11 +412,7 @@ def test_runtime_rejects_preexisting_symlink_escape_before_worker(
         ),
         workspace_observer=GitWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert worker.calls == 0
@@ -458,11 +455,7 @@ def test_runtime_revalidates_target_path_after_worker(tmp_path: Path) -> None:
         ),
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -475,27 +468,13 @@ def test_runtime_rejects_extra_symlink_when_extra_files_are_allowed(
     tmp_path: Path,
 ) -> None:
     import os
-    import subprocess
 
     outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
     outside.write_text("outside\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "result.txt").write_text("before\n", encoding="utf-8")
     subprocess.run(["git", "add", "--", "result.txt"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=LoopX Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    _commit_staged_fixture(tmp_path)
     plan = executable_plan()
     plan["steps"][0]["context_budget"]["allow_extra_files"] = True
     plan["steps"][0]["context_budget"]["max_files"] = 2
@@ -523,11 +502,7 @@ def test_runtime_rejects_extra_symlink_when_extra_files_are_allowed(
         validation_runner=fixture_validation,
         workspace_observer=GitWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -553,11 +528,7 @@ def test_runtime_audits_validation_changes_before_success(tmp_path: Path) -> Non
         validation_runner=mutating_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -595,26 +566,12 @@ def test_subprocess_validation_rejects_unbounded_command_shapes(
 def test_git_workspace_observer_detects_ignored_private_state_change(
     tmp_path: Path,
 ) -> None:
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / ".gitignore").write_text("private.txt\n", encoding="utf-8")
     (tmp_path / "private.txt").write_text("before\n", encoding="utf-8")
     subprocess.run(["git", "add", "--", ".gitignore"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=LoopX Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    _commit_staged_fixture(tmp_path)
     observer = GitWorkspaceObserver()
     observer.assert_clean(tmp_path)
 
@@ -626,26 +583,12 @@ def test_git_workspace_observer_detects_ignored_private_state_change(
 
 
 def test_git_workspace_observer_detects_file_mode_change(tmp_path: Path) -> None:
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     tracked = tmp_path / "tracked.txt"
     tracked.write_text("unchanged\n", encoding="utf-8")
     subprocess.run(["git", "add", "--", "tracked.txt"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=LoopX Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    _commit_staged_fixture(tmp_path)
     observer = GitWorkspaceObserver()
     observer.assert_clean(tmp_path)
 
@@ -659,27 +602,13 @@ def test_git_workspace_observer_detects_file_mode_change(tmp_path: Path) -> None
 def test_git_workspace_observer_detects_directory_mode_change(
     tmp_path: Path,
 ) -> None:
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     package = tmp_path / "pkg"
     package.mkdir()
     (package / "tracked.txt").write_text("unchanged\n", encoding="utf-8")
     subprocess.run(["git", "add", "--", "pkg/tracked.txt"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=LoopX Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    _commit_staged_fixture(tmp_path)
     observer = GitWorkspaceObserver()
     observer.assert_clean(tmp_path)
 
@@ -694,25 +623,11 @@ def test_git_workspace_observer_detects_directory_mode_change(
 def test_git_workspace_observer_reports_new_directory_by_leaf_file(
     tmp_path: Path,
 ) -> None:
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "tracked.txt").write_text("fixture\n", encoding="utf-8")
     subprocess.run(["git", "add", "--", "tracked.txt"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=LoopX Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    _commit_staged_fixture(tmp_path)
     observer = GitWorkspaceObserver()
     observer.assert_clean(tmp_path)
 
@@ -728,25 +643,11 @@ def test_git_workspace_observer_reports_new_directory_by_leaf_file(
 def test_git_workspace_observer_detects_worktree_mode_change(
     tmp_path: Path,
 ) -> None:
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "tracked.txt").write_text("fixture\n", encoding="utf-8")
     subprocess.run(["git", "add", "--", "tracked.txt"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=LoopX Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    _commit_staged_fixture(tmp_path)
     observer = GitWorkspaceObserver()
     observer.assert_clean(tmp_path)
 
@@ -762,25 +663,11 @@ def test_git_workspace_observer_detects_fifo_without_blocking(
     tmp_path: Path,
 ) -> None:
     import os
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "tracked.txt").write_text("fixture\n", encoding="utf-8")
     subprocess.run(["git", "add", "--", "tracked.txt"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=LoopX Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    _commit_staged_fixture(tmp_path)
     observer = GitWorkspaceObserver()
     observer.assert_clean(tmp_path)
 
@@ -794,7 +681,6 @@ def test_git_workspace_observer_detects_fifo_without_blocking(
 def test_git_workspace_observer_detects_unix_socket() -> None:
     import errno
     import socket
-    import subprocess
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="lx-pw-", dir="/tmp") as tmp:
@@ -838,25 +724,11 @@ def test_runtime_rejects_special_file_even_when_planner_targets_it(
     tmp_path: Path,
 ) -> None:
     import os
-    import subprocess
 
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "tracked.txt").write_text("fixture\n", encoding="utf-8")
     subprocess.run(["git", "add", "--", "tracked.txt"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=LoopX Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    _commit_staged_fixture(tmp_path)
     plan = executable_plan()
     plan["steps"][0]["target_files"] = ["worker.fifo"]
     validation_calls: list[str] = []
@@ -889,11 +761,7 @@ def test_runtime_rejects_special_file_even_when_planner_targets_it(
         validation_runner=validation,
         workspace_observer=GitWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"

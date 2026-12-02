@@ -18,7 +18,10 @@ from ..todos.contract import normalize_todo_id, normalize_todo_replan_obligation
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from .effective_action import EffectiveAction
 from .effect_program import SettlementBindingKind, SettlementIdentity
-from .error_codes import HeartbeatReceiptIdentityConflictError
+from .error_codes import (
+    HeartbeatReceiptIdentityConflictError,
+    TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE,
+)
 from .semantic_replan_guard_merge import (
     SEMANTIC_REPLAN_REVIEW_FIELDS,
     append_repaired_identity_upgrade_receipt,
@@ -36,13 +39,10 @@ from .spend_sources import TURN_SCOPED_SLOT_SPEND_SOURCES
 HEARTBEAT_RECEIPT_SCHEMA_VERSION = "heartbeat_quota_receipt_v0"
 
 
-def _agent_heartbeat_receipt_events(
-    events: list[dict[str, object]],
-    *,
+def _expected_goal_ref(
     goal_id: str,
-    agent_id: str,
     goal_ref: Mapping[str, object] | None,
-) -> list[dict[str, object]]:
+) -> dict[str, str] | None:
     from ..goals.source_session_registry_state import exact_goal_ref
 
     expected_goal_ref = (
@@ -55,17 +55,35 @@ def _agent_heartbeat_receipt_events(
     )
     if expected_goal_ref is not None and expected_goal_ref["goal_id"] != goal_id:
         raise ValueError("heartbeat receipt GoalRef does not match goal_id")
+    return expected_goal_ref
+
+
+def _event_matches_goal_ref(
+    event: Mapping[str, object],
+    expected_goal_ref: Mapping[str, str] | None,
+) -> bool:
+    return (
+        event.get("goal_ref") == expected_goal_ref
+        if expected_goal_ref is not None
+        else "goal_ref" not in event
+    )
+
+
+def _agent_heartbeat_receipt_events(
+    events: list[dict[str, object]],
+    *,
+    goal_id: str,
+    agent_id: str,
+    goal_ref: Mapping[str, object] | None,
+) -> list[dict[str, object]]:
+    expected_goal_ref = _expected_goal_ref(goal_id, goal_ref)
     return [
         event
         for event in events
         if event.get("event_kind") == "quota_should_run"
         and str(event.get("goal_id") or "") == goal_id
         and str(event.get("agent_id") or "") == agent_id
-        and (
-            event.get("goal_ref") == expected_goal_ref
-            if expected_goal_ref is not None
-            else "goal_ref" not in event
-        )
+        and _event_matches_goal_ref(event, expected_goal_ref)
     ]
 
 
@@ -324,9 +342,7 @@ def ensure_turn_heartbeat_settlement_receipt(
             identity.effect_id,
         )
         if observed is not None and observed != expected:
-            raise HeartbeatReceiptIdentityConflictError(
-                "Turn heartbeat receipt belongs to another settlement identity"
-            )
+            raise HeartbeatReceiptIdentityConflictError(TURN_RECEIPT_IDENTITY_CONFLICT_MESSAGE)
         previous_details = effective.get("details") if effective is not None and observed is not None else None
         effective_details = previous_details if isinstance(previous_details, Mapping) else {}
         dispatch_fields = _host_dispatch_receipt_fields(identity, effective_details, host_dispatch_turn_key)
@@ -792,8 +808,9 @@ def requalify_bound_heartbeat_receipt(
     log_path = rollout_event_log_path(runtime_root, goal_id)
     with ExitStack() as locks:
         locks.enter_context(exclusive_cross_runtime_file_lock(log_path, operation="requalify_heartbeat_work"))
-        original, _ = _effective_heartbeat_receipt(_heartbeat_receipt_events(
-            load_rollout_events(log_path), goal_id=goal_id, agent_id=agent_id,
+        events = load_rollout_events(log_path)
+        original, observed_binding = _effective_heartbeat_receipt(_heartbeat_receipt_events(
+            events, goal_id=goal_id, agent_id=agent_id,
             turn_instance_id=turn_instance_id, goal_ref=goal_ref,
         ))
         original_details_value = original.get("details") if original else None
@@ -804,10 +821,40 @@ def requalify_bound_heartbeat_receipt(
         # unchanged through the append below.
         guard_details = dict(details)
         guard_details.pop("lease_takeover_source", None)
-        if (todo_id and original_details.get("prepared_lease_key_sha256")
-                and details.get("prepared_lease_key_sha256")
-                and (original_details.get("prepared_lease_key_sha256") != details.get("prepared_lease_key_sha256")
-                     or original_details.get("prepared_lease_epoch") != details.get("prepared_lease_epoch"))):
+        changed_open_generation = bool(
+            todo_id and original_details.get("prepared_lease_key_sha256")
+            and details.get("prepared_lease_key_sha256")
+            and (original_details.get("prepared_lease_key_sha256") != details.get("prepared_lease_key_sha256")
+                 or original_details.get("prepared_lease_epoch") != details.get("prepared_lease_epoch"))
+        )
+        completed_takeover_candidate = False
+        if (
+            not changed_open_generation
+            and todo_id
+            and observed_binding is not None
+            and original_details.get("prepared_lease_key_sha256")
+            and not details.get("prepared_lease_key_sha256")
+        ):
+            expected_ref = _expected_goal_ref(goal_id, goal_ref)
+            expected_effect_id = observed_binding[2]
+            turn_kinds = {
+                event.get("event_kind")
+                for event in events
+                if str(event.get("goal_id") or "") == goal_id
+                and str(event.get("agent_id") or "") == agent_id
+                and str(event.get("run_id") or "") == turn_instance_id
+                and _event_matches_goal_ref(event, expected_ref)
+                and isinstance(event.get("details"), Mapping)
+                and str(event["details"].get("settlement_effect_id") or "").strip() == expected_effect_id
+            }
+            if "todo_complete" in turn_kinds and not (turn_kinds & {"refresh_state", "quota_spend", "todo_supersede"}):
+                from ..coordination.local_authority import local_authority_is_promoted
+
+                completed_takeover_candidate = local_authority_is_promoted(
+                    runtime_root=runtime_root, goal_id=goal_id,
+                )
+        if changed_open_generation or completed_takeover_candidate:
+            assert todo_id is not None
             from ..coordination.shadow_management import (
                 require_shadow_primary_write_allowed, shadow_maintenance_lock_target,
             )
@@ -847,11 +894,16 @@ def requalify_bound_heartbeat_receipt(
             "review_guard_upgrade": "same-Turn review guard upgraded without rebinding",
             "lease_readiness": "same-Turn lease readiness recorded without readmission",
             "lease_takeover": "current holder resumed the original Turn; validate saved results against current requirements",
+            "completed_lease_takeover": "completing holder bound the retired lease generation for original Turn settlement",
         }.get(receipt_revision, "same-Turn work admission requalified without rebinding")
         corrected = build_rollout_event(
             goal_id=goal_id, goal_ref=goal_ref, event_kind="quota_should_run",
             agent_id=agent_id, todo_id=todo_id, run_id=turn_instance_id,
-            status=str(original.get("status") or status) if receipt_revision in {"lease_readiness", "lease_takeover"} else status,
+            status=(
+                str(original.get("status") or status)
+                if receipt_revision in {"lease_readiness", "lease_takeover", "completed_lease_takeover"}
+                else status
+            ),
             summary=summary,
             source_event_id=event_id, caused_by=event_id, details=dict(qualified_details),
         )
@@ -880,14 +932,27 @@ def heartbeat_receipt_view(
     if details.get("closeout_required") is True:
         receipt["closeout_required"] = True
     if details.get("takeover_original_event_id"):
+        completed_takeover = (
+            details.get("settlement_receipt_revision") == "completed_lease_takeover"
+        )
         receipt["lease_takeover"] = {
             "original_receipt_event_id": details["takeover_original_event_id"],
             "original_lease_epoch": details.get("takeover_original_epoch"),
             "current_lease_epoch": details.get("prepared_lease_epoch"),
+            **(
+                {"completion_event_id": details["takeover_completion_event_id"]}
+                if completed_takeover and details.get("takeover_completion_event_id")
+                else {}
+            ),
             "evidence_policy": (
-                "Current ownership resumed the original Turn, not acceptance of old results. "
-                "Read current requirements, dependencies and artifact revisions; reuse only evidence "
-                "that remains valid, run affected validation, then settle this original identity once."
+                "The completing owner's retired lease generation was verified against canonical "
+                "completion authority. Settle this original Turn identity once without repeating work."
+                if completed_takeover
+                else (
+                    "Current ownership resumed the original Turn, not acceptance of old results. "
+                    "Read current requirements, dependencies and artifact revisions; reuse only evidence "
+                    "that remains valid, run affected validation, then settle this original identity once."
+                )
             ),
         }
     todo_id = str(details.get("todo_id") or "").strip()

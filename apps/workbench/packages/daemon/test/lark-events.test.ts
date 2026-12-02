@@ -1,3 +1,4 @@
+import { acceptRouterBatch } from './fixtures/router-signal-receiver.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,7 +20,7 @@ function setup(initial: object, missing = false) {
   const data = join(dir, 'data.json'), log = join(dir, 'log.jsonl');
   const config = (v: object) => writeFileSync(data, JSON.stringify({ tasks: [], ...v })); config(initial);
   const store = new Store(dir), sent: string[] = [];
-  const personal = { directory: () => dir, manager: { startTurn: async () => {} }, router: { status: () => ({ threadId: null }), receiveSignals: async (text: string) => { sent.push(text); return { threadId: 'router' }; } } } as unknown as Pick<PersonalService, 'directory' | 'manager' | 'router'>;
+  const personal = { directory: () => dir, manager: { startTurn: async () => {} }, router: { status: () => ({ threadId: null }), receiveSignals: async (text: string, keys: string[]) => { acceptRouterBatch(store, dir, keys); sent.push(text); return { threadId: 'router' }; } } } as unknown as Pick<PersonalService, 'directory' | 'manager' | 'router'>;
   const options = { executable: missing ? join(dir, 'missing') : resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, LOOCHAT_TEST_SECRET: 'must-be-stripped', FAKE_LARK_DATA: data, FAKE_LARK_LOG: log } };
   const channel = new LarkChannel(store, personal, options); channel.save(settings);
   const retries: Array<{ callback: () => void; ms: number; due: number; cancelled: boolean }> = []; let clock = 0;

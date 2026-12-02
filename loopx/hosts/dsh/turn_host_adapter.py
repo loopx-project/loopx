@@ -26,6 +26,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -61,30 +62,9 @@ from ...control_plane.turn_driver.host_binding import (
 )
 from ...control_plane.turn_driver.host_failure import BuiltInHostError
 from ...entrypoint import pin_utf8_stdio
-from ..capabilities import (
-    HostHarnessCapabilities,
-    _register_builtin_host_capabilities,
-)
+from ..dsh_capabilities import DSH_HOST_CAPABILITIES as DSH_HOST_CAPABILITIES
 
 from .host_failure_map import classify_dsh_failure, classify_dsh_terminal_reason
-
-DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
-    HostHarnessCapabilities(
-        host_id="dsh",
-        integration_tier="in_tree_codesigned",
-        adapter_module="loopx.hosts.dsh",
-        supported_capabilities=(),
-        hook_events=(),
-        requires_utf8_stdio=True,
-        native_goal_primitive=False,
-        native_scheduler_primitive=False,
-        description=(
-            "DeepSeek Harness in-tree Turn adapter with typed failure mapping and "
-            "per-request max_tokens output limit only (no native input/context budget "
-            "management)."
-        ),
-    )
-)
 
 # The adapter reads the managed execution profile for these three fields; the
 # constants re-export the product defaults for callers that only need the
@@ -434,6 +414,7 @@ class DshHostConfig:
     # Only the resolved operator provider pair belongs in the child runtime;
     # the caller deliberately excludes unrelated service environment values.
     env: Mapping[str, str] | None = None
+    decision_capture_dir: Path | None = None
 
     def resolved_profile(self) -> dict[str, Any]:
         """Return the profile fields this attempt would use, with their source."""
@@ -518,6 +499,7 @@ def _execute_turn_host_request(
     prepare_session: DshSessionPreparer | None = None,
     before_prompt: Callable[[], None] | None = None,
     warn: Callable[[str], None] | None = None,
+    detail_read_instruction: str | None = None,
 ) -> dict[str, Any]:
     workspace = config.workspace.expanduser().resolve()
     dsh_home = resolve_dsh_home(workspace, config.dsh_home)
@@ -541,7 +523,7 @@ def _execute_turn_host_request(
         )
 
     try:
-        prompt = render_prompt(authority)
+        prompt = render_prompt(authority, detail_read_instruction=detail_read_instruction)
         runner = (
             load_dsh_runner(config.dsh_runner.expanduser().resolve())
             if config.dsh_runner is not None
@@ -682,14 +664,36 @@ def run_dsh_host(
             "dsh_turn_authority_rejected",
             failure_kind="contract_rejected",
         ) from exc
-    return _execute_turn_host_request(
-        request,
-        authority,
-        config=config,
-        terminal_errors_as_host_failure=True,
-        prepare_session=prepare_session,
-        before_prompt=before_prompt,
-    )
+    detail_read_instruction = None
+    with ExitStack() as cleanup:
+        if config.decision_capture_dir is not None:
+            from .context_pages import (
+                DSH_CAPTURE_READ_INSTRUCTION,
+                DSH_CAPTURE_RECOVERY_INSTRUCTION,
+                dsh_context_pages,
+            )
+
+            delivery = cleanup.enter_context(
+                dsh_context_pages(request, capture_dir=config.decision_capture_dir)
+            )
+            if delivery is not None:
+                reader, native_read = delivery
+                model_input = authority["_model_input"]
+                detail = {**model_input["detail_ref"], "full_decision": reader}
+                detail_read_instruction = DSH_CAPTURE_RECOVERY_INSTRUCTION
+                if native_read is not None:
+                    detail["dsh_read"] = native_read
+                    detail_read_instruction += DSH_CAPTURE_READ_INSTRUCTION
+                authority = {**authority, "_model_input": {**model_input, "detail_ref": detail}}
+        return _execute_turn_host_request(
+            request,
+            authority,
+            config=config,
+            terminal_errors_as_host_failure=True,
+            prepare_session=prepare_session,
+            before_prompt=before_prompt,
+            detail_read_instruction=detail_read_instruction,
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

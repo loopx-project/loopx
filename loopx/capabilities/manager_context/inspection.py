@@ -352,6 +352,9 @@ def manager_index(context: dict[str, Any], *, status_on_demand: bool = False) ->
         "context_delegation": context.get("context_delegation"),
         **({"context_execution": execution} if isinstance(execution, dict)
            and (execution.get("bindings") or execution.get("available") is False) else {}),
+        **({"bound_steward": {"managed_steward": context["bound_steward"]["managed_steward"]}}
+           if isinstance(context.get("bound_steward"), dict)
+           and isinstance(context["bound_steward"].get("managed_steward"), dict) else {}),
         "evidence_sources": context.get("evidence_sources", [])[:12],
         "evidence_source_count": len(context.get("evidence_sources", [])),
         "agent_discovery": {"tool": read_tool, "view": "agents", "scope": "permitted_registry",
@@ -572,7 +575,7 @@ class ManagerInspection:
 
     def _portfolio(self, ids, goal_id, include_stopped, offset, limit):
         from ...control_plane.goals.activation import goal_activation_state
-        from ...chat_manager_context import manager_turn_context
+        from ...chat.manager_context import manager_turn_context
         try:
             inventory_bytes = self.registry_path.read_bytes()
             inventory = self._registered_goals()

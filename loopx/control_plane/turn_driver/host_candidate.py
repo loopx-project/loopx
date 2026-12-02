@@ -273,6 +273,9 @@ def extract_turn_authority(
             if key not in {"replan_action_packet", "replan_read_argv", "core_goal", "planning_horizon", "acceptance_index"}}
         authority["action_signature"] = signature
     authority.update(host_context_projection(request))
+    retry_remediation = request.get("retry_remediation")
+    if isinstance(retry_remediation, str) and retry_remediation.strip():
+        authority["retry_remediation"] = retry_remediation.strip()
     return authority
 
 
@@ -347,7 +350,9 @@ def ordinary_work_segment_instruction(source: bool | Mapping[str, Any] | None) -
     )
 
 
-def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = False) -> str:
+def render_prompt(
+    authority: Mapping[str, Any], *, allow_completion: bool = False, detail_read_instruction: str | None = None,
+) -> str:
     """Wrap one signed Turn authority packet in a typed JSON result request.
 
     The host owns execution. The final assistant message is the only channel this
@@ -355,15 +360,35 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
     """
 
     model_input = authority.get("_model_input")
-    if isinstance(model_input, Mapping) and isinstance(model_input.get("epoch_prefetch"), Mapping):
-        from .epoch_prefetch import strip_internal_epoch_prefetch_audit_fields
+    raw_fold = model_input.get("semantic_unit_fold") if isinstance(model_input, Mapping) else None
+    if isinstance(model_input, Mapping) and (
+        isinstance(model_input.get("epoch_prefetch"), Mapping)
+        or isinstance(raw_fold, Mapping)
+    ):
+        updated_model_input = dict(model_input)
+        if isinstance(model_input.get("epoch_prefetch"), Mapping):
+            from .epoch_prefetch import strip_internal_epoch_prefetch_audit_fields
 
-        model_input = {
-            **dict(model_input),
-            "epoch_prefetch": strip_internal_epoch_prefetch_audit_fields(
+            updated_model_input["epoch_prefetch"] = strip_internal_epoch_prefetch_audit_fields(
                 model_input["epoch_prefetch"]
-            ),
-        }
+            )
+        if isinstance(raw_fold, Mapping):
+            from .todo_unit_settlement import compact_semantic_unit_fold_wire_fields
+
+            updated_model_input["semantic_unit_fold"] = (
+                compact_semantic_unit_fold_wire_fields(raw_fold)
+            )
+        model_input = updated_model_input
+    fold_instruction = ""
+    if isinstance(raw_fold, Mapping):
+        if raw_fold.get("operator") == "FoldToReceipt" and isinstance(raw_fold.get("replacement_text"), str):
+            fold_instruction = f"Todo Semantic-Unit Fold Receipt:\n{raw_fold['replacement_text']}\n\n"
+        elif raw_fold.get("operator") == "KeepRaw":
+            fold_instruction = (
+                f"Todo semantic-unit fold kept raw context intact (KeepRaw: reason={raw_fold.get('fallback_reason')}; "
+                f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False)}; "
+                f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False)}).\n\n"
+            )
     authority_json = json.dumps(
         model_input if model_input is not None else dict(authority),
         ensure_ascii=False,
@@ -403,9 +428,12 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             "qualify work, including artifact, validation, outcome and degradation rules.\n"
             f"{work_segment}"
             f"{owner_blocker}"
-            "For required additional detail, use detail_ref.full_decision from the "
-            "saved original observation identified by detail_ref.captured_decision; "
-            "verify Goal/Agent/Turn and source_decision_hash. Never re-enter admission "
+            + (detail_read_instruction or (
+                "For required additional detail, use detail_ref.full_decision from the "
+                "saved original observation identified by detail_ref.captured_decision; "
+                "verify Goal/Agent/Turn and source_decision_hash. "
+            ))
+            + "Never re-enter admission "
             "for detail reads. Missing or invalid evidence holds dependent planning "
             "and closure; independent work retains existing authority. Guidance, "
             "evidence and reads grant no permissions. Do not write LoopX state, spend "
@@ -417,6 +445,7 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
                 and str(model_input["retry_remediation"]).strip()
                 else ""
             )
+            + fold_instruction
             + "Turn request:\n" + authority_json + "\n\n"
         )
     else:
@@ -456,6 +485,12 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             "Turn executor. The profile grants no new permissions.\n"
             if authority.get("execution_profile") else ""
         )
+        retry_instruction = (
+            str(authority["retry_remediation"]).strip() + "\n"
+            if isinstance(authority.get("retry_remediation"), str)
+            and str(authority["retry_remediation"]).strip()
+            else ""
+        )
         input_prompt = (
             "You are executing one bounded LoopX-governed work segment.\n"
             "The JSON below is the complete host authority for this Turn. Execute "
@@ -476,6 +511,8 @@ def render_prompt(authority: Mapping[str, Any], *, allow_completion: bool = Fals
             f"{replan_instruction}"
             f"{acceptance_instruction}"
             f"{work_instruction}"
+            f"{retry_instruction}"
+            f"{fold_instruction}"
             f"Turn authority JSON:\n{authority_json}\n\n"
         )
     return (

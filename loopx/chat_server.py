@@ -54,7 +54,7 @@ from .chat_manager import (
 )
 from .chat.session_open import open_chat_session
 from .chat.ssh_source_api import SshSourceRequestMixin
-from .chat_store import ChatSessionStore, TERMINAL_TURN_STATES
+from .chat_store import TERMINAL_EVENT_BY_TURN_STATE, TERMINAL_EVENT_KINDS, ChatSessionStore
 from .capabilities.native_chat.model_settings import normalize_agent_reasoning_effort, normalize_agent_model_id
 from .extensions.lark.private_conversation_api import PrivateConversationRequestMixin, PRIVATE_CONVERSATIONS_PATH
 from .extensions.lark.conversation_identity import observe_lark_conversation_identity
@@ -840,19 +840,20 @@ class ChatRequestHandler(
         from .presentation.codex_activity import public_activity_event
 
         self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
-        if self.server.chat_store.load_turn(session_id, turn_id) is None:
+        initial_turn = self.server.chat_store.load_turn(session_id, turn_id)
+        if initial_turn is None:
             self._send_error("chat turn was not found", status=404)
             return
         last_event_id = self.headers.get("Last-Event-ID")
         query = parse_qs(urlparse(self.path).query)
         if not last_event_id:
             last_event_id = (query.get("after") or [""])[0] or None
+        awaiting_terminal = bool(last_event_id) and query.get("recover") == ["terminal"]
         if str(last_event_id or "0") != "0":
-            prior_turn = self.server.chat_store.load_turn(session_id, turn_id) or {}
             self.server.chat_store.update_turn(
                 session_id,
                 turn_id,
-                sse_reconnect_count=int(prior_turn.get("sse_reconnect_count") or 0) + 1,
+                sse_reconnect_count=int(initial_turn.get("sse_reconnect_count") or 0) + 1,
             )
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -865,9 +866,13 @@ class ChatRequestHandler(
             return
         cursor = str(last_event_id or "0")
         heartbeat_at = time.monotonic()
+        turn = initial_turn
         try:
             while True:
-                events = self.server.chat_store.events_after(session_id, turn_id, cursor)
+                terminal_kind = TERMINAL_EVENT_BY_TURN_STATE.get(turn.get("status"))
+                events = self.server.chat_store.events_after(
+                    session_id, turn_id, cursor, terminal_kind=terminal_kind, awaiting_terminal=awaiting_terminal,
+                )
                 for event in events:
                     cursor = str(event["event_id"])
                     event = public_activity_event(event)
@@ -876,8 +881,14 @@ class ChatRequestHandler(
                         f"id: {cursor}\nevent: {event['kind']}\ndata: {data}\n\n".encode("utf-8")
                     )
                     self.wfile.flush()
+                    if awaiting_terminal and event["kind"] in TERMINAL_EVENT_KINDS:
+                        self.close_connection = True
+                        return
+                if terminal_kind and not events:
+                    self.close_connection = True
+                    break
                 turn = self.server.chat_store.load_turn(session_id, turn_id)
-                if turn is None or (turn.get("status") in TERMINAL_TURN_STATES and not events):
+                if turn is None:
                     self.close_connection = True
                     break
                 if time.monotonic() - heartbeat_at >= 15.0:

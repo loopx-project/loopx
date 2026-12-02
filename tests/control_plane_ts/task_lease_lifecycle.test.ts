@@ -24,6 +24,7 @@ import {
   taskLeaseLockPath,
   taskLeasePath,
 } from "../../loopx/control_plane/work_items/task_lease_acquire.ts";
+import {leaseIsActive} from "../../loopx/control_plane/work_items/task_lease_record.ts";
 
 const NOW = new Date("2026-10-12T00:00:00Z");
 
@@ -334,4 +335,18 @@ test("historical held receipt can still close and release its exact lease", asyn
   assert.equal(JSON.parse(await readFile(leasePath, "utf8")).status, "released");
   assert.equal(replay.ok, true);
   assert.equal(replay.idempotent, true);
+});
+
+test("an active lease does not keep a 24:00 deadline until the next midnight", () => {
+  const lease = {
+    schema_version: "task_lease_v0",
+    status: "active",
+    expires_at: "2026-01-01T24:00:00Z",
+  };
+  // 23:30 the same calendar day is before a rolled next-midnight reading.
+  // The token is not a deadline, so the lease must not stay active.
+  assert.throws(
+    () => leaseIsActive(lease, new Date("2026-01-01T23:30:00Z")),
+    /expires_at must be a valid timestamp/,
+  );
 });
