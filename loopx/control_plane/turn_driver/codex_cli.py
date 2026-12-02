@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -14,6 +15,12 @@ from typing import Any
 
 from ...hosts.codex_capabilities import (
     CODEX_CLI_HOST_CAPABILITIES as CODEX_CLI_HOST_CAPABILITIES,
+)
+from ...hosts.oar_client import (
+    OarHostError,
+    OarSessionClient,
+    default_oar_client,
+    oar_execution_engine_selected,
 )
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .subagent_execution_topology import (
@@ -971,6 +978,409 @@ def _run_codex_exec(
     return observation
 
 
+_OAR_CODEX_BINARY_CACHE: dict[tuple[str, int], bool] = {}
+_OAR_CODEX_BINARY_CACHE_LOCK = threading.Lock()
+
+
+def _looks_like_python_shim(resolved: str) -> bool:
+    """Fast side-effect-free check so Python test shims are never executed by OAR probes."""
+    path = Path(resolved)
+    suffix = path.suffix.lower()
+    if suffix == ".py":
+        return True
+    if suffix == ".exe" and path.with_suffix(".py").is_file():
+        return True
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            head = handle.read(512)
+            tail = b""
+            if suffix in {".exe", ".cmd", ".bat"} and size > 512:
+                handle.seek(max(0, size - 4096))
+                tail = handle.read(4096)
+    except OSError:
+        return False
+    first_line = head.splitlines()[0].lower() if head else b""
+    if first_line.startswith(b"#!") and b"python" in first_line:
+        return True
+    if suffix in {".cmd", ".bat"} and b"python" in head.lower():
+        return True
+    if suffix == ".exe" and b"#!" in tail and b"python" in tail.lower():
+        return True
+    return False
+
+
+def _codex_binary_supports_oar(resolved: str) -> bool:
+    """Return True if ``resolved`` is a real Codex CLI verified by OAR's probe."""
+    try:
+        mtime_ns = Path(resolved).stat().st_mtime_ns
+    except OSError:
+        return False
+    cache_key = (resolved, mtime_ns)
+    with _OAR_CODEX_BINARY_CACHE_LOCK:
+        cached = _OAR_CODEX_BINARY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    if _looks_like_python_shim(resolved):
+        with _OAR_CODEX_BINARY_CACHE_LOCK:
+            _OAR_CODEX_BINARY_CACHE[cache_key] = False
+        return False
+    try:
+        probe = default_oar_client().probe_runtime("codex", executable_path=resolved)
+        available = bool(probe.get("available"))
+    except Exception:
+        available = False
+    with _OAR_CODEX_BINARY_CACHE_LOCK:
+        _OAR_CODEX_BINARY_CACHE[cache_key] = available
+    return available
+
+
+def build_oar_codex_session_params(
+    *,
+    project: Path,
+    sandbox: str,
+    model: str | None,
+    reasoning_effort: str | None,
+    session_id: str | None,
+    result_schema: Mapping[str, Any],
+    mcp_server: Mapping[str, Any] | None,
+    mcp_turn_environment: Mapping[str, str],
+    write_directory: Path | None,
+    executable_path: str | None,
+    runtime_id: str = "codex",
+) -> dict[str, Any]:
+    """Construct ``oar.open_session`` params enforcing LoopX's Codex Turn sandbox."""
+    permission_mode = (
+        "read_only"
+        if sandbox == "read-only" and write_directory is None
+        else "workspace_write"
+        if sandbox == "workspace-write" or write_directory is not None
+        else "unrestricted_explicit"
+    )
+    params: dict[str, Any] = {
+        "runtimeId": runtime_id,
+        "cwd": str(project),
+        "permissionMode": permission_mode,
+        "outputSchema": dict(result_schema),
+    }
+    if model:
+        params["model"] = model
+    if reasoning_effort:
+        params["effort"] = reasoning_effort
+    if session_id:
+        params["resume"] = session_id
+    if write_directory is not None:
+        params["writeDirectory"] = str(write_directory)
+    if executable_path:
+        params["executablePath"] = executable_path
+    if mcp_server is not None:
+        command = list(mcp_server["command"])
+        params["mcpServers"] = [
+            {
+                "name": str(mcp_server["name"]),
+                "command": command[0],
+                "args": command[1:],
+                **({"env": dict(mcp_turn_environment)} if mcp_turn_environment else {}),
+            }
+        ]
+    return params
+
+
+def _run_codex_via_oar(
+    request: Mapping[str, Any],
+    *,
+    project: Path,
+    resolved: str,
+    sandbox: str,
+    model: str | None,
+    reasoning_effort: str | None,
+    session_id: str | None,
+    session_scope: str,
+    mcp_server: Mapping[str, Any] | None,
+    write_directory: Path | None,
+    lineage: Mapping[str, str],
+    input_text: str,
+    result_schema: Mapping[str, Any],
+    timeout_seconds: float | None,
+    launch_guard: Callable[[], AbstractContextManager[None]],
+    check_running: Callable[[], None] | None,
+    store_session: Callable[[str], None],
+    discard_session: Callable[[], None],
+    oar_client: OarSessionClient,
+    runtime_id: str = "codex",
+    scripted_turns: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
+    mcp_env = collaboration_mcp_turn_environment(
+        mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
+    )
+    open_params = build_oar_codex_session_params(
+        project=project,
+        sandbox=sandbox,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        session_id=session_id,
+        result_schema=result_schema,
+        mcp_server=mcp_server,
+        mcp_turn_environment=mcp_env,
+        write_directory=write_directory,
+        executable_path=resolved if runtime_id == "codex" else None,
+        runtime_id=runtime_id,
+    )
+    if scripted_turns is not None:
+        open_params["scriptedTurns"] = scripted_turns
+
+    observed_session: list[str] = []
+    with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
+        try:
+            with launch_guard():
+                opened = oar_client.open_session(open_params)
+        except OarHostError as exc:
+            if exc.code == "oar_session_not_found":
+                if session_scope == "todo":
+                    discard_session()
+                raise BuiltInHostError("codex_cli_session_missing", failure_kind="session_missing") from exc
+            raise BuiltInHostError(
+                f"codex_cli_{exc.code}",
+                failure_kind=exc.failure_kind or "unknown",
+            ) from exc
+
+        session_key = str(opened["session_key"])
+        native_id = str(opened.get("native_session_id") or "")
+        if native_id:
+            observed_session.append(native_id)
+        if session_scope == "agent" and not observed_session:
+            oar_client.close_session(session_key)
+            raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
+        if session_id and native_id and native_id != session_id:
+            oar_client.close_session(session_key)
+            raise BuiltInHostError("codex_cli_resume_session_identity_changed")
+
+        stop_watch = threading.Event()
+        admission_error: list[BaseException] = []
+
+        def _watch_admission() -> None:
+            while not stop_watch.wait(0.25):
+                if check_running is None:
+                    return
+                try:
+                    check_running()
+                except BaseException as exc:  # noqa: BLE001
+                    admission_error.append(exc)
+                    try:
+                        oar_client.abort(session_key)
+                    except Exception:
+                        pass
+                    return
+
+        watcher: threading.Thread | None = None
+        if check_running is not None:
+            watcher = threading.Thread(target=_watch_admission, name="loopx-oar-codex-watch", daemon=True)
+            watcher.start()
+
+        prompt_payload: dict[str, object] = {"sessionKey": session_key, "input": input_text}
+        if timeout_seconds is not None:
+            prompt_payload["timeoutMs"] = int(max(1.0, timeout_seconds) * 1000)
+        try:
+            prompt_result = oar_client.prompt_stream(
+                prompt_payload,
+                timeout=(timeout_seconds + 15.0) if timeout_seconds is not None else 600.0,
+            )
+        except OarHostError as exc:
+            if admission_error:
+                raise admission_error[0] from exc
+            if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
+                if observed_session:
+                    store_session(observed_session[0])
+                raise BuiltInHostError(
+                    "codex_cli_timeout",
+                    failure_kind="executor_timeout",
+                    recovery_kind=("resume_session" if observed_session else None),
+                ) from exc
+            raise BuiltInHostError(
+                f"codex_cli_{exc.code}",
+                failure_kind=exc.failure_kind or "unknown",
+            ) from exc
+        finally:
+            stop_watch.set()
+            if watcher is not None:
+                watcher.join(timeout=2.0)
+            try:
+                oar_client.close_session(session_key)
+            except Exception:
+                pass
+
+    if admission_error:
+        raise admission_error[0]
+    if check_running is not None:
+        check_running()
+
+    outcome = _mapping(prompt_result.get("outcome"))
+    loopx_failure = _mapping(prompt_result.get("loopx_failure"))
+    if outcome.get("kind") == "failed":
+        failure_kind = str(loopx_failure.get("failure_kind") or "unknown")
+        session_invalidated = bool(loopx_failure.get("session_invalidated"))
+        recovery = loopx_failure.get("recovery_kind")
+        if session_scope == "todo" and session_invalidated:
+            discard_session()
+        elif observed_session and not session_invalidated:
+            store_session(observed_session[0])
+        raise BuiltInHostError(
+            f"codex_cli_{failure_kind}",
+            failure_kind=failure_kind,
+            recovery_kind=(
+                "resume_session"
+                if observed_session and recovery == "resume_session"
+                else None
+            ),
+        )
+    if observed_session:
+        store_session(observed_session[0])
+
+    raw_text = str(prompt_result.get("text") or "").strip()
+    try:
+        result = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise BuiltInHostError("codex_cli_final_result_missing") from exc
+    if not isinstance(result, dict):
+        raise BuiltInHostError("codex_cli_final_result_not_object")
+    return normalize_codex_result(request, result)
+
+
+def _run_codex_via_legacy_exec(
+    request: Mapping[str, Any],
+    *,
+    project: Path,
+    resolved: str,
+    sandbox: str,
+    model: str | None,
+    reasoning_effort: str | None,
+    session_id: str | None,
+    session_scope: str,
+    mcp_server: Mapping[str, Any] | None,
+    write_directory: Path | None,
+    write_context: Mapping[str, Any],
+    lineage: Mapping[str, str],
+    timeout_seconds: float | None,
+    launch_guard: Callable[[], AbstractContextManager[None]],
+    check_running: Callable[[], None] | None,
+    store_session: Callable[[str], None],
+    discard_session: Callable[[], None],
+    child_observer: Any,
+    invocation_id: str,
+    goal_admission: FirstPartyHostGoalAdmission | None,
+) -> dict[str, Any]:
+    """Compatibility fallback driving ``codex exec`` for legacy/test shims."""
+    with tempfile.TemporaryDirectory(prefix="loopx-turn-codex-") as directory:
+        temporary = Path(directory)
+        schema_path = temporary / "result-schema.json"
+        output_path = temporary / "last-message.json"
+        input_text, result_schema = prepare_codex_cli_input(request, **write_context)
+        schema_path.write_text(
+            json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        command = _codex_command(
+            codex_bin=resolved,
+            project=project,
+            schema_path=schema_path,
+            output_path=output_path,
+            sandbox=sandbox,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            session_id=session_id,
+            mcp_server=mcp_server,
+            write_directory=write_directory,
+            mcp_turn_environment=collaboration_mcp_turn_environment(
+                mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
+            ),
+        )
+        observed_session: list[str] = []
+        failures = CodexFailureObservation()
+
+        def observe_event(line: str) -> None:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(event, dict):
+                return
+            candidate = codex_cli_event_session_id(event)
+            if candidate and candidate not in observed_session:
+                observed_session.append(candidate)
+            item = event.get("item")
+            if (
+                child_observer is not None
+                and observed_session
+                and event.get("type") == "item.completed"
+                and isinstance(item, Mapping)
+            ):
+                def record_child() -> None:
+                    child_observer.observe(item, session_id=observed_session[0], invocation_id=invocation_id)
+
+                if goal_admission is None:
+                    record_child()
+                else:
+                    goal_admission.accept_result(record_child)
+            failures.observe_event(event)
+
+        events = HostOutputLines(observe_event)
+        diagnostics = HostOutputLines(failures.observe_stderr)
+
+        with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
+            observed = _run_codex_exec(
+                command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
+                on_stdout=events.feed, on_stderr=diagnostics.feed,
+                launch_guard=launch_guard, check_running=check_running,
+            )
+            events.finish()
+            diagnostics.finish()
+
+        returncode = observed["returncode"]
+        timed_out = observed["outcome"] == "timeout"
+        output_observation_incomplete = not (observed["output_complete"] and events.complete and diagnostics.complete)
+        if observed["outcome"] not in {"exited", "timeout"}:
+            raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
+        if session_scope == "agent" and (
+            len(observed_session) > 1 or (returncode == 0 and not observed_session)
+        ):
+            raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
+        if session_id and any(candidate != session_id for candidate in observed_session):
+            raise BuiltInHostError("codex_cli_resume_session_identity_changed")
+        if timed_out:
+            if observed_session:
+                store_session(observed_session[0])
+            raise BuiltInHostError(
+                "codex_cli_timeout",
+                failure_kind="executor_timeout",
+                recovery_kind=("resume_session" if observed_session else None),
+            )
+        category = failures.category(complete=not output_observation_incomplete)
+        if session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
+            discard_session()
+        if observed_session and (
+            returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
+        ):
+            store_session(observed_session[0])
+        if returncode != 0:
+            raise BuiltInHostError(
+                f"codex_cli_{category}",
+                failure_kind=_FAILURE_KINDS.get(category, "unknown"),
+                recovery_kind=(
+                    "resume_session"
+                    if observed_session and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
+                    else None
+                ),
+            )
+        try:
+            result = json.loads(output_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BuiltInHostError("codex_cli_final_result_missing") from exc
+        if not isinstance(result, dict):
+            raise BuiltInHostError("codex_cli_final_result_not_object")
+        return normalize_codex_result(request, result)
+
+
 def run_codex_cli_host(
     request: Mapping[str, Any],
     *,
@@ -985,6 +1395,9 @@ def run_codex_cli_host(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     registry_path: Path | None = None,
     write_directory: Path | None = None,
+    oar_client: OarSessionClient | None = None,
+    oar_runtime_id: str = "codex",
+    oar_scripted_turns: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
@@ -993,8 +1406,9 @@ def run_codex_cli_host(
         reasoning_effort = require_supported_reasoning_effort(reasoning_effort)
     mcp_server = normalize_codex_stdio_mcp_server(mcp_server)
     resolved = shutil.which(codex_bin) if os.path.sep not in codex_bin else codex_bin
-    if not resolved or not Path(resolved).exists():
+    if oar_client is None and (not resolved or not Path(resolved).exists()):
         raise ValueError("Codex CLI executable is unavailable")
+    resolved = str(resolved or codex_bin)
     write_directory, session_sandbox, write_context = _codex_write_launch_options(
         project, runtime_root, write_directory, sandbox,
     )
@@ -1094,117 +1508,66 @@ def run_codex_cli_host(
             raise ValueError("native child CLI observation requires the durable host attempt")
         invocation_id = f"exec:{request['turn_key']}:{attempt}"
 
-    with tempfile.TemporaryDirectory(prefix="loopx-turn-codex-") as directory:
-        temporary = Path(directory)
-        schema_path = temporary / "result-schema.json"
-        output_path = temporary / "last-message.json"
-        input_text, result_schema = prepare_codex_cli_input(request, **write_context)
-        schema_path.write_text(
-            json.dumps(
-                result_schema,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-            encoding="utf-8",
+    def check_running() -> None:
+        assert admission is not None
+        admission.require_running(operation="codex_cli_host_continue")
+
+    check_running_cb = check_running if admission is not None else None
+    launch_guard_cb = lambda: launch_scope("codex_cli_host_launch")  # noqa: E731
+
+    use_oar = (
+        oar_client is not None
+        or (
+            child_observer is None
+            and oar_execution_engine_selected()
+            and _codex_binary_supports_oar(resolved)
         )
-        command = _codex_command(
-            codex_bin=str(resolved),
+    )
+    if use_oar:
+        input_text, result_schema = prepare_codex_cli_input(request, **write_context)
+        return _run_codex_via_oar(
+            request,
             project=project,
-            schema_path=schema_path,
-            output_path=output_path,
+            resolved=resolved,
             sandbox=sandbox,
             model=model,
             reasoning_effort=reasoning_effort,
             session_id=session_id,
+            session_scope=session_scope,
             mcp_server=mcp_server,
             write_directory=write_directory,
-            mcp_turn_environment=collaboration_mcp_turn_environment(
-                mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
-            ),
+            lineage=lineage,
+            input_text=input_text,
+            result_schema=result_schema,
+            timeout_seconds=timeout_seconds,
+            launch_guard=launch_guard_cb,
+            check_running=check_running_cb,
+            store_session=store_session,
+            discard_session=discard_session,
+            oar_client=oar_client or default_oar_client(),
+            runtime_id=oar_runtime_id,
+            scripted_turns=oar_scripted_turns,
         )
-        observed_session: list[str] = []
-        failures = CodexFailureObservation()
 
-        def observe_event(line: str) -> None:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                return
-            if isinstance(event, dict):
-                candidate = codex_cli_event_session_id(event)
-                if candidate and candidate not in observed_session:
-                    observed_session.append(candidate)
-                item = event.get("item")
-                if (child_observer is not None and observed_session
-                        and event.get("type") == "item.completed" and isinstance(item, Mapping)):
-                    def record_child() -> None:
-                        child_observer.observe(item, session_id=observed_session[0], invocation_id=invocation_id)
-
-                    if goal_admission is None:
-                        record_child()
-                    else:
-                        goal_admission.accept_result(record_child)
-                failures.observe_event(event)
-
-        def observe_stderr(line: str) -> None:
-            failures.observe_stderr(line)
-
-        events = HostOutputLines(observe_event)
-        diagnostics = HostOutputLines(observe_stderr)
-        def check_running() -> None:
-            assert admission is not None
-            admission.require_running(operation="codex_cli_host_continue")
-
-        with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
-            observed = _run_codex_exec(
-                command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
-                on_stdout=events.feed, on_stderr=diagnostics.feed,
-                launch_guard=lambda: launch_scope("codex_cli_host_launch"),
-                check_running=check_running if admission is not None else None,
-            )
-            events.finish()
-            diagnostics.finish()
-        returncode = observed["returncode"]
-        timed_out = observed["outcome"] == "timeout"
-        output_observation_incomplete = not (observed["output_complete"] and events.complete and diagnostics.complete)
-        if observed["outcome"] not in {"exited", "timeout"}:
-            raise BuiltInHostError("codex_cli_process_" + observed["outcome"])
-        if session_scope == "agent" and (
-            len(observed_session) > 1 or (returncode == 0 and not observed_session)
-        ):
-            raise BuiltInHostError("codex_cli_session_identity_unconfirmed")
-        if session_id and any(candidate != session_id for candidate in observed_session):
-            raise BuiltInHostError("codex_cli_resume_session_identity_changed")
-        if timed_out:
-            if observed_session:
-                store_session(observed_session[0])
-            raise BuiltInHostError(
-                "codex_cli_timeout",
-                failure_kind="executor_timeout",
-                recovery_kind=("resume_session" if observed_session else None),
-            )
-        category = failures.category(complete=not output_observation_incomplete)
-        if session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
-            discard_session()
-        if observed_session and (
-            returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
-        ):
-            store_session(observed_session[0])
-        if returncode != 0:
-            raise BuiltInHostError(
-                f"codex_cli_{category}",
-                failure_kind=_FAILURE_KINDS.get(category, "unknown"),
-                recovery_kind=(
-                    "resume_session"
-                    if observed_session
-                    and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
-                    else None
-                ),
-            )
-        try:
-            result = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BuiltInHostError("codex_cli_final_result_missing") from exc
-        if not isinstance(result, dict):
-            raise BuiltInHostError("codex_cli_final_result_not_object")
-        return normalize_codex_result(request, result)
+    return _run_codex_via_legacy_exec(
+        request,
+        project=project,
+        resolved=resolved,
+        sandbox=sandbox,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        session_id=session_id,
+        session_scope=session_scope,
+        mcp_server=mcp_server,
+        write_directory=write_directory,
+        write_context=write_context,
+        lineage=lineage,
+        timeout_seconds=timeout_seconds,
+        launch_guard=launch_guard_cb,
+        check_running=check_running_cb,
+        store_session=store_session,
+        discard_session=discard_session,
+        child_observer=child_observer,
+        invocation_id=invocation_id,
+        goal_admission=goal_admission,
+    )

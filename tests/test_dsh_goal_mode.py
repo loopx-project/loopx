@@ -1199,10 +1199,10 @@ def test_run_dsh_host_maps_raised_capacity_prose_to_a_typed_retryable_kind(
     )
 
 
-def test_build_sdk_config_targets_the_current_sdk_surface(tmp_path: Path) -> None:
+def test_build_oar_dsh_session_params_targets_oar_dsh_runtime(tmp_path: Path) -> None:
     dsh_home = tmp_path / "dsh-home"
     cordis = tmp_path / "config" / ".." / "cordis.yml"
-    config = turn_host_adapter.build_sdk_config(
+    params = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
         reasoning_effort="high",
@@ -1211,31 +1211,20 @@ def test_build_sdk_config_targets_the_current_sdk_surface(tmp_path: Path) -> Non
         max_tokens=1024,
         cordis=cordis,
         runtime_bin="/opt/dsh/bin/dsh",
-        request_timeout_seconds=90.0,
     )
-    assert set(config) <= {
-        "provider",
-        "model",
-        "reasoning_effort",
-        "cwd",
-        "dsh_home",
-        "max_tokens",
-        "patches",
-        "dsh_bin",
-        "request_timeout_seconds",
-    }
-    assert config["reasoning_effort"] == "high"
-    assert config["dsh_home"] == str(dsh_home)
-    assert config["dsh_bin"] == "/opt/dsh/bin/dsh"
-    assert config["patches"] == (str(cordis.expanduser().resolve()),)
-    for legacy_field in ("session_root", "cordis", "runtime_bin"):
-        assert legacy_field not in config
+    assert params["runtimeId"] == "dsh"
+    assert params["provider"] == "deepseek-official"
+    assert params["model"] == "deepseek-v4-flash"
+    assert params["effort"] == "high"
+    assert params["permissionMode"] == "workspace_write"
+    assert params["sessionLogUpload"] == "off"
+    assert params["executablePath"] == "/opt/dsh/bin/dsh"
+    assert params["env"]["DSH_HOME"] == str(dsh_home)
+    assert params["env"]["DSH_MAX_TOKENS"] == "1024"
 
 
-def test_build_sdk_config_omits_an_unset_reasoning_effort(tmp_path: Path) -> None:
-    # A caller that explicitly passes no effort must not have one invented for
-    # it: the SDK distinguishes "provider default" from a named effort.
-    config = turn_host_adapter.build_sdk_config(
+def test_build_oar_dsh_session_params_omits_an_unset_reasoning_effort(tmp_path: Path) -> None:
+    params = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
         reasoning_effort=None,
@@ -1244,17 +1233,14 @@ def test_build_sdk_config_omits_an_unset_reasoning_effort(tmp_path: Path) -> Non
         max_tokens=None,
         cordis=None,
         runtime_bin=None,
-        request_timeout_seconds=None,
     )
-    assert "reasoning_effort" not in config
+    assert "effort" not in params
 
 
-def test_build_sdk_config_carries_a_caller_pinned_runtime_environment(
+def test_build_oar_dsh_session_params_carries_a_caller_pinned_read_only_boundary(
     tmp_path: Path,
 ) -> None:
-    # A Chat channel pins its own segments read-only through the runtime
-    # environment; the adapter forwards it instead of reinterpreting it.
-    config = turn_host_adapter.build_sdk_config(
+    params = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
         reasoning_effort="high",
@@ -1263,12 +1249,12 @@ def test_build_sdk_config_carries_a_caller_pinned_runtime_environment(
         max_tokens=None,
         cordis=None,
         runtime_bin=None,
-        request_timeout_seconds=None,
         env={"DSH_PERMISSION_MODE": "read-only"},
     )
-    assert config["env"] == {"DSH_PERMISSION_MODE": "read-only"}
+    assert params["permissionMode"] == "read_only"
+    assert params["env"]["DSH_PERMISSION_MODE"] == "read-only"
 
-    unpinned = turn_host_adapter.build_sdk_config(
+    unpinned = turn_host_adapter.build_oar_dsh_session_params(
         provider="deepseek-official",
         model="deepseek-v4-flash",
         reasoning_effort="high",
@@ -1277,9 +1263,9 @@ def test_build_sdk_config_carries_a_caller_pinned_runtime_environment(
         max_tokens=None,
         cordis=None,
         runtime_bin=None,
-        request_timeout_seconds=None,
     )
-    assert "env" not in unpinned
+    assert unpinned["permissionMode"] == "workspace_write"
+    assert "DSH_PERMISSION_MODE" not in unpinned["env"]
 
 
 def test_host_config_resolves_the_shared_managed_profile(

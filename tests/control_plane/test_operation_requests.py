@@ -3,18 +3,18 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
-import os
 
 import pytest
+
+from urllib import error as urlerror
+from urllib import request as urlrequest
 
 from examples import operation_action_fixtures as fixtures
 from loopx.control_plane.turn_driver.managed_operation_host import operation_tool_handler
 from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
+from loopx.control_plane.turn_driver.oar_operation_host import _LoopbackOperationCallbackServer
 from loopx.control_plane.turn_driver.operation_requests import (
     OperationRequestSource, operation_request_source,
-)
-from tests.control_plane.test_dsh_operation_connection import (
-    DshOperationConnection, PROFILE, call, envelope, event, exchange, opened,
 )
 
 
@@ -139,28 +139,46 @@ def test_unconfigured_handler_preserves_inline_context_and_prepare(tmp_path):
     assert len(store.list()) == 1
 
 
-def test_native_socket_matches_original_short_arguments_before_resolution(tmp_path, monkeypatch):
+def test_oar_loopback_callback_enforces_token_and_short_ref_resolution(tmp_path, monkeypatch):
     store, _, bound, handler, _, *_ = setup(tmp_path)
     resolved = []
     original = type(bound).resolve
+
     def observe(self, value):
         resolved.append(value)
         return original(self, value)
+
     monkeypatch.setattr(type(bound), "resolve", observe)
     args = {"action": "prepare", "request": {"ref": bound.ref}}
-    with DshOperationConnection("owned-dsh", PROFILE) as connection:
-        connection.bind(os.getpid(), handler)
-        opened(connection)
-        event(connection, "tool/call", {"turn": 1, "callId": "paired",
-            "name": "loopx_operation", "arguments": json.dumps(args)})
-        wrong = envelope({"action": "prepare", "request": {"ref": "changed"}}, "paired")
-        assert exchange(connection, wrong)["ok"] is False
+
+    def post(url: str, body: dict, header_value: str) -> dict:
+        req = urlrequest.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"content-type": "application/json", "x-loopx-callback-token": header_value},
+            method="POST",
+        )
+        with urlrequest.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    with _LoopbackOperationCallbackServer(handler) as callback:
+        callback.set_native_context(thread_id="owned-dsh", host_turn_id="oar-turn-1")
+        with pytest.raises(urlerror.HTTPError) as forbidden:
+            post(callback.url, {"tool": "loopx_operation", "arguments": args}, "wrong-nonce")
+        assert forbidden.value.code == 403
         assert resolved == [] and store.list() == []
-        first = exchange(connection, envelope(args, "paired"))
-        assert first["ok"] and len(resolved) == 1
-        assert exchange(connection, envelope(args, "paired"))["ok"] is False
-        # New authenticated call after losing a reply reuses canonical idempotency.
-        second = call(connection, args, "after-lost-ack")
+
+        wrong = post(
+            callback.url,
+            {"tool": "loopx_operation", "arguments": {"action": "prepare", "request": {"ref": "changed"}}},
+            callback.callback_auth,
+        )
+        assert wrong["ok"] is False and store.list() == []
+
+        first = post(callback.url, {"tool": "loopx_operation", "arguments": args}, callback.callback_auth)
+        assert first["ok"] and len(resolved) == 2  # wrong + valid attempt
+        # Replay after a lost reply reuses canonical idempotency without duplicating proposals.
+        second = post(callback.url, {"tool": "loopx_operation", "arguments": args}, callback.callback_auth)
         assert second["proposal"]["proposal_id"] == first["proposal"]["proposal_id"]
         assert len(store.list()) == 1
 
@@ -257,10 +275,44 @@ def test_cli_rejects_unbound_file_options_before_host_launch(tmp_path, capsys, t
             else "requires an absolute file and SHA-256") in output
 
 
+def _managed_operation_turn_request() -> dict:
+    from loopx.control_plane.quota.turn_envelope import turn_envelope_action_signature_document
+    from loopx.control_plane.turn_driver.host_candidate import _canonical_hash
+
+    envelope = {
+        "schema_version": "loopx_turn_envelope_v0",
+        "goal_id": fixtures.GOAL_ID,
+        "agent_id": "finance-fixture-agent",
+        "action": {
+            "primary_action": "Synthetic no-effect operation qualification",
+            "selected_todo": {
+                "todo_id": "todo-managed",
+                "text": "Qualify owned operation transport",
+            },
+        },
+        "boundary": {"write_scope": [], "workspace_guard": {}},
+        "required_reads": [],
+    }
+    digest = _canonical_hash(turn_envelope_action_signature_document(envelope))
+    envelope["action_signature"] = {
+        "source_hash": digest,
+        "envelope_hash": digest,
+        "matches": True,
+    }
+    return {
+        "schema_version": "loopx_turn_host_request_v0",
+        "turn_key": "sha256:" + "a" * 64,
+        "turn_envelope": envelope,
+        "session": {"action": "start_new"},
+        "result_contract": {"completed_phases": ["host_execute", "typed_result"]},
+    }
+
+
 def test_codex_app_server_resolves_ref_and_freezes_profile_while_inline_remains_compatible(tmp_path):
     from test_codex_operation_host import FAKE_SERVER
-    from tests.control_plane.test_dsh_operation_sdk import request
     from loopx.control_plane.turn_driver.codex_operation_host import run_codex_operation_host
+
+    request = _managed_operation_turn_request
 
     service, store = fixtures.service(tmp_path)
     source = write_source(tmp_path, intent())

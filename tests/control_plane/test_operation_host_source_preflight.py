@@ -2,8 +2,6 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -88,17 +86,14 @@ def test_operation_preflight_uses_one_checked_source_before_native_boundary(
             return codex_operation_host.run_codex_operation_host(
                 request, **options, codex_bin=str(executable), timeout_seconds=5)
     else:
-        # Only make the preflight import available. No SDK class is invoked;
-        # the real SDK/runtime qualification is separate from this boundary oracle.
-        monkeypatch.setitem(sys.modules, 'deepseek_harness', SimpleNamespace(
-            DeepSeekHarness=object, DeepSeekHarnessConfig=object))
-        monkeypatch.setattr(dsh_operation_host, '_sdk_runtime_pin', native_boundary)
+        from loopx.control_plane.turn_driver import oar_operation_host
+
+        monkeypatch.setattr(oar_operation_host, "default_oar_client", native_boundary)
 
         def run():
-            return dsh_operation_host._run_dsh_operation_host(
+            return dsh_operation_host.run_dsh_operation_host(
                 request, **options, dsh_home=tmp_path / 'dsh-home',
-                operation_module=executable, provider='fixture-provider', max_tokens=128,
-                owner=SimpleNamespace(session_id=None))
+                operation_module=executable, provider='fixture-provider', max_tokens=128)
 
     if state == 'valid':
         with pytest.raises(PreflightObserved):
@@ -148,60 +143,18 @@ def test_codex_operation_rechecks_source_after_native_initialization(
 
 
 @pytest.mark.parametrize('wire', [False, True], ids=['executor', 'complete-wire'])
-def test_complete_dsh_operation_preflight_reaches_real_sdk_context_and_result(
+def test_complete_dsh_operation_preflight_reaches_real_oar_mcp_context_and_result(
     complete_host_request, tmp_path, monkeypatch, wire,
 ):
-    import os
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from loopx.control_plane.quota import turn_envelope
     from loopx.control_plane.turn_driver.codex_sessions import _lineage, load_codex_cli_session
-    from tests.control_plane.test_dsh_operation_sdk import _sdk_response_stream, tool_results
+    from loopx.hosts.oar_client import OarSessionClient
 
-    pytest.importorskip('deepseek_harness')
-    module = os.environ.get('DSH_NATIVE_OPERATION_MODULE')
-    if not module:
-        pytest.skip('explicit compiled native operation module required')
     internal, source = complete_host_request
     request = complete_host_input(internal) if wire else deepcopy(internal)
     before = deepcopy(request)
     lineage = _lineage(request)
-    messages, errors, notifications, projections = [], [], [], []
-
-    class Provider(BaseHTTPRequestHandler):
-        def log_message(self, *_args):
-            pass
-
-        def do_POST(self):
-            try:
-                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                assert body['model'] == 'fixture-model'
-                assert self.path.endswith(('/messages', '/chat/completions'))
-                index = len(messages)
-                assert index < 2, 'bounded loopback provider request count exceeded'
-                messages.append(body['messages'])
-                delta = ({'role': 'assistant', 'reasoning_content': '', 'tool_calls': [{
-                    'index': 0, 'id': 'preflight-context', 'type': 'function',
-                    'function': {'name': 'loopx_operation', 'arguments': '{"action":"context"}'},
-                }]} if index == 0 else {'role': 'assistant', 'content': json.dumps({
-                    'result_kind': 'wait', 'classification': 'complete_source_context_observed',
-                    'summary': 'Synthetic context read; no domain effect'})})
-                data = _sdk_response_stream(index, delta, 'tool_calls' if index == 0 else 'stop',
-                                            lambda _index: {'action': 'context'}, path=self.path)
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/event-stream')
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            except Exception as exc:
-                errors.append(repr(exc))
-                self.send_error(500)
-
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    monkeypatch.setenv('DEEPSEEK_API_KEY', 'loopback-fixture-placeholder')
-    monkeypatch.setenv('DEEPSEEK_BASE_URL', f'http://127.0.0.1:{server.server_port}/anthropic')
+    projections = []
     projection = turn_envelope.effect_runtime_projection_result
 
     def observe(method, arguments, **kwargs):
@@ -212,22 +165,39 @@ def test_complete_dsh_operation_preflight_reaches_real_sdk_context_and_result(
     monkeypatch.setattr(turn_envelope, 'effect_runtime_projection_result', observe)
     options, _executable = _options(tmp_path, source)
     options.update(model='fixture-model', reasoning_effort='high')
+    client = OarSessionClient(
+        runtime_dir=tmp_path / 'oar-host',
+        idle_ms=30_000,
+        allow_scripted_runtime=True,
+    )
+    answer = json.dumps({
+        'result_kind': 'wait',
+        'classification': 'complete_source_context_observed',
+        'summary': 'OAR MCP context read; no domain effect',
+    })
     try:
         result = dsh_operation_host.run_dsh_operation_host(
-            request, **options, dsh_home=tmp_path / 'sdk-home', operation_module=Path(module),
-            provider='deepseek-official', max_tokens=1024, timeout_seconds=60,
-            on_notification=notifications.append)
+            request,
+            **options,
+            dsh_home=tmp_path / 'oar-dsh-home',
+            provider='deepseek-official',
+            max_tokens=1024,
+            timeout_seconds=60,
+            runtime_id='scripted',
+            oar_client=client,
+            scripted_turns=[{
+                'mcpCall': {'name': 'loopx_operation', 'arguments': {'action': 'context'}},
+                'text': '\n' + answer,
+            }],
+        )
         assert result['result_kind'] == 'wait' and result['turn_key'] == request['turn_key']
-        assert len(messages) == 2 and not errors
-        contexts = [row for row in tool_results(notifications) if isinstance(row.get('executor'), dict)]
-        assert len(contexts) == 1
-        assert all(contexts[0][field] == value for field, value in lineage.items())
-        assert contexts[0]['executor']['todo_id'] == lineage['todo_id']
         binding = load_codex_cli_session(options['runtime_root'], lineage=lineage, host='dsh')
-        assert binding['session_id'] == contexts[0]['executor']['session_id']
+        assert binding is not None and binding['session_id']
         assert projections == ['host_dispatch_context']
         assert request == before
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+        try:
+            client.shutdown()
+        except Exception:
+            pass
+        client.close_transport()
