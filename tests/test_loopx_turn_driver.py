@@ -3420,8 +3420,9 @@ def run_dsh_turn(**kwargs):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native pages use a verified private POSIX capture")
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", ["off", "active", "epoch", "stage_unavailable", "missing", "changed", "wrong_turn"])
-def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypatch, capsys, mode):
+def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypatch, capsys, mode, provider):
     from hashlib import sha256
     from shlex import split
     from loopx.cli_commands import turn_dsh_host
@@ -3431,7 +3432,7 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
     monkeypatch.setattr(host_binding, "dsh_runtime_importable", lambda _: True)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-dsh-context-pages")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
-    project, runtime, registry = _write_live_fixture(tmp_path)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     state = project / ".codex/goals/loopx-turn-fixture/ACTIVE_GOAL_STATE.md"
     witness = "原始观察🙂" * 200
     state.write_text(state.read_text(encoding="utf-8") + "\n## Goal Notes\n" + witness + "\n",
@@ -3479,6 +3480,8 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
             assert reader[command:command + 2] == ["quota", "context-read"]
             assert reader[reader.index("--capture-file") + 1] == str(checked["source"])
             assert reader[reader.index("--capture-sha256") + 1] == sha256(checked["original"]).hexdigest()
+            assert reader[reader.index("--page-bytes") + 1] == "22000"
+            assert reader[reader.index("--max-page-output-bytes") + 1] == "22000"
             assert "with --select '<pointer>'" in prompt
         if mode in {"active", "epoch"}:
             reference = detail["dsh_read"]
@@ -3556,6 +3559,29 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
         assert epoch["fallback_reason"] == "host_input_unmeasurable"
         assert "rendered_prompt_delivered_bytes" not in epoch
         assert "rendered_prompt_delivered_tokens" not in epoch
+    if mode == "active":
+        from loopx.file_lock import try_exclusive_file_lock
+
+        staging = checked["pages"].parent.parent
+        abandoned = staging / ("a" * 32)
+        abandoned.mkdir(mode=0o700)
+        abandoned.with_suffix(".lock").touch(mode=0o600)
+        live = staging / ("b" * 32)
+        with try_exclusive_file_lock(live) as lock:
+            assert lock is not None
+            live.mkdir(mode=0o700)
+            live_page = live / "decision.json"
+            live_page.write_text("fixture concurrent read", encoding="utf-8")
+            resume = args[:args.index("--turn-instance-id")]
+            resume += ["--no-global-sync", "--resume-turn-key", result["resume_turn_key"]]
+            assert cli_main([*resume, "--execute"]) == 0
+            replay = json.loads(capsys.readouterr().out)
+            assert replay["replayed"] is True
+            assert not any(replay["effects"].values())
+            assert not abandoned.exists()
+            assert not abandoned.with_suffix(".lock").exists()
+            assert live_page.read_text(encoding="utf-8") == "fixture concurrent read"
+            assert checked["source"].read_bytes() == checked["original"]
 
 
 @pytest.mark.parametrize("malformed_packet", [False, True], ids=["material-replan", "invalid-json-array"])

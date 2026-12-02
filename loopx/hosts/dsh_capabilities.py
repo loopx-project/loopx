@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from .capabilities import HostHarnessCapabilities, _register_builtin_host_capabilities
 
+# The SDK shell can clip longer command results. This caps the encoded
+# recovery response, including JSON escaping and the next-page command.
+DSH_CONTEXT_READ_OUTPUT_BYTES = 22_000
+
 DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
     HostHarnessCapabilities(
         host_id="dsh",

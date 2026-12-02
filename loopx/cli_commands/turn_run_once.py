@@ -847,20 +847,6 @@ def execute_turn_run_once(
                 )
 
             else:
-                if (
-                    args.execute
-                    and getattr(args, "resume_turn_key", None)
-                    and not getattr(args, "dsh_runner", None)
-                ):
-                    from ..control_plane.turn_driver.journal_store import turn_journal_path
-                    from ..hosts.dsh.context_pages import reclaim_abandoned_context_pages
-
-                    # An interrupted Turn can have used pages even if recovery
-                    # has no paging flag and stops before calling the Host.
-                    journal = turn_journal_path(
-                        runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
-                    )
-                    reclaim_abandoned_context_pages(journal.parent / "decisions")
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
