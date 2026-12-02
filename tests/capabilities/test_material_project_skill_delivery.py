@@ -38,6 +38,14 @@ def _project(root: Path) -> Path:
     return project
 
 
+def _install_project_skill(project, source):
+    return install_project_material_skill(
+        project,
+        execute=True,
+        source_root=source,
+    )
+
+
 def test_project_skill_install_is_preview_first_and_read_back(tmp_path: Path) -> None:
     source = _source(tmp_path)
     project = _project(tmp_path)
@@ -52,11 +60,7 @@ def test_project_skill_install_is_preview_first_and_read_back(tmp_path: Path) ->
     assert preview["changed"] is True
     assert not target.exists()
 
-    applied = install_project_material_skill(
-        project,
-        execute=True,
-        source_root=source,
-    )
+    applied = _install_project_skill(project, source)
     assert applied["status"] == "current"
     assert applied["managed"] is True
     assert applied["changed"] is True
@@ -67,11 +71,7 @@ def test_project_skill_install_is_preview_first_and_read_back(tmp_path: Path) ->
     assert marker["delivery"] == "project_managed_copy"
     assert marker["source_digest"] == applied["source_digest"]
 
-    no_change = install_project_material_skill(
-        project,
-        execute=True,
-        source_root=source,
-    )
+    no_change = _install_project_skill(project, source)
     assert no_change["status"] == "current"
     assert no_change["changed"] is False
 
@@ -88,11 +88,7 @@ def test_project_skill_upgrades_only_an_unmodified_managed_copy(
     stale = inspect_project_material_skill(project, source_root=source)
     assert stale["status"] == "stale"
 
-    upgraded = install_project_material_skill(
-        project,
-        execute=True,
-        source_root=source,
-    )
+    upgraded = _install_project_skill(project, source)
     assert upgraded["status"] == "current"
     assert (target / "SKILL.md").read_text(encoding="utf-8") == "version two\n"
 
@@ -100,11 +96,7 @@ def test_project_skill_upgrades_only_an_unmodified_managed_copy(
     modified = inspect_project_material_skill(project, source_root=source)
     assert modified["status"] == "locally_modified"
     with pytest.raises(ValueError, match="locally_modified"):
-        install_project_material_skill(
-            project,
-            execute=True,
-            source_root=source,
-        )
+        _install_project_skill(project, source)
 
 
 def test_project_skill_refuses_unmanaged_target_and_unconnected_project(
@@ -117,11 +109,7 @@ def test_project_skill_refuses_unmanaged_target_and_unconnected_project(
     (target / "SKILL.md").write_text("user owned\n", encoding="utf-8")
 
     with pytest.raises(ValueError, match="unmanaged"):
-        install_project_material_skill(
-            project,
-            execute=True,
-            source_root=source,
-        )
+        _install_project_skill(project, source)
 
     unconnected = tmp_path / "unconnected"
     unconnected.mkdir()
@@ -143,11 +131,7 @@ def test_project_skill_rejects_a_surface_root_symlink_escape(
     (project / ".agents").symlink_to(outside, target_is_directory=True)
 
     with pytest.raises(ValueError, match="escapes the project boundary"):
-        install_project_material_skill(
-            project,
-            execute=True,
-            source_root=source,
-        )
+        _install_project_skill(project, source)
     assert not (outside / "skills").exists()
 
 

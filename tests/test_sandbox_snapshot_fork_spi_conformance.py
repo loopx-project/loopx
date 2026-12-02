@@ -2482,6 +2482,18 @@ def test_microvm_memory_exact_requires_independent_memory_pages_capture() -> Non
     assert forced_called is False
 
 
+def _create_progress_sandbox(provider, *, sandbox_id, processes):
+    return provider.create_sandbox(
+        sandbox_id=sandbox_id,
+        rootfs={"src/state.txt": "1"},
+        symlinks={"bin/cur": "v1"},
+        env={"REV": "1"},
+        processes=processes,
+        daemon_health={"worker-v1": True},
+        memory_pages={"state_mem": "1"},
+    )
+
+
 def test_single_branch_replay_forks_isolated_target_without_overwriting_live_source() -> (
     None
 ):
@@ -2489,15 +2501,7 @@ def test_single_branch_replay_forks_isolated_target_without_overwriting_live_sou
 
     # 1) Live source advances 1 -> 2; single-branch replay observes 1 in target and preserves 2 in source.
     provider = InMemorySandboxSpiProvider()
-    live_sb = provider.create_sandbox(
-        sandbox_id="sb-live-progress",
-        rootfs={"src/state.txt": "1"},
-        symlinks={"bin/cur": "v1"},
-        env={"REV": "1"},
-        processes={42: "worker-v1"},
-        daemon_health={"worker-v1": True},
-        memory_pages={"state_mem": "1"},
-    )
+    live_sb = _create_progress_sandbox(provider, sandbox_id="sb-live-progress", processes={42: "worker-v1"})
     provider.pause("sb-live-progress")
     adapter = SpiReplayAdapter(
         provider,
@@ -2884,15 +2888,7 @@ def test_single_branch_exact_equivalence_failure_destroys_isolated_fork_and_allo
             return child, isolation_id
 
     provider = _TamperOnceForkSpiProvider()
-    live_sb = provider.create_sandbox(
-        sandbox_id="sb-eq-cleanup",
-        rootfs={"src/state.txt": "1"},
-        symlinks={"bin/cur": "v1"},
-        env={"REV": "1"},
-        processes={42: "worker-v1"},
-        daemon_health={"worker-v1": True},
-        memory_pages={"state_mem": "1"},
-    )
+    live_sb = _create_progress_sandbox(provider, sandbox_id="sb-eq-cleanup", processes={42: "worker-v1"})
     provider.pause("sb-eq-cleanup")
     adapter = SpiReplayAdapter(
         provider,
@@ -3101,15 +3097,7 @@ def test_finalize_child_ref_release_failure_retries_via_public_release_and_recla
             super().release_snapshot(snapshot_id, holder_id=holder_id)
 
     provider = _PreCommitChildReleaseFailureProvider()
-    live_sb = provider.create_sandbox(
-        sandbox_id="sb-child-release-retry",
-        rootfs={"src/state.txt": "1"},
-        symlinks={"bin/cur": "v1"},
-        env={"REV": "1"},
-        processes={44: "worker-v1"},
-        daemon_health={"worker-v1": True},
-        memory_pages={"state_mem": "1"},
-    )
+    live_sb = _create_progress_sandbox(provider, sandbox_id="sb-child-release-retry", processes={44: "worker-v1"})
     provider.pause("sb-child-release-retry")
     adapter = SpiReplayAdapter(
         provider,
@@ -3221,14 +3209,10 @@ def test_base_exception_with_child_ref_release_failure_quarantines_and_releases_
             super().release_snapshot(snapshot_id, holder_id=holder_id)
 
     provider = _ChildReleaseFailureProvider()
-    live_sb = provider.create_sandbox(
+    live_sb = _create_progress_sandbox(
+        provider,
         sandbox_id=f"sb-interrupt-{interrupt_stage}",
-        rootfs={"src/state.txt": "1"},
-        symlinks={"bin/cur": "v1"},
-        env={"REV": "1"},
         processes={45: "worker-v1"},
-        daemon_health={"worker-v1": True},
-        memory_pages={"state_mem": "1"},
     )
     provider.pause(f"sb-interrupt-{interrupt_stage}")
     adapter = SpiReplayAdapter(

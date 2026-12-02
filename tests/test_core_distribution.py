@@ -344,6 +344,16 @@ print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core"
             assert "usage:" in result.stdout.lower(), (command, result.stdout)
 
 
+def test_installed_core_leased_delegation_launcher_uses_packaged_cli(core_python, tmp_path, without_node):
+    result = subprocess.run(
+        [core_python, "-P", "-m", "loopx.control_plane.turn_driver.delegated_cli", "--help"],
+        cwd=tmp_path, env=_environment(core_python, without_node),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "usage:" in result.stdout.lower()
+
+
 def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp_path):
     script = '''import importlib.util as u,json,loopx
 from pathlib import Path
@@ -811,6 +821,28 @@ def _spends(runtime):
     index = runtime / "goals" / GOAL / "runs/index.jsonl"
     return sum(json.loads(line).get("classification") == "quota_slot_spent"
                for line in index.read_text().splitlines()) if index.exists() else 0
+
+
+def test_installed_core_inspects_goal_capabilities_without_writes(core_python, task):
+    workspace, runtime, registry, _ = task
+    arguments = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "capability", "inspect", "--goal-id", GOAL,
+    ]
+    before = registry.read_bytes(), _spends(runtime)
+
+    observed = json.loads(_run(core_python, arguments, workspace).stdout)
+    assert observed["schema_version"] == "loopx_goal_capability_inspection_v0"
+    assert observed["read_only"] is True
+    assert observed["configuration"]["goal_id"] == GOAL
+    assert observed["agent_context_status"] == "not_requested"
+    assert observed["agent_context"] is None
+
+    invalid = json.loads(_run(
+        core_python, [*arguments, "--phase", "before_plan"], workspace, expected=2,
+    ).stdout)
+    assert invalid == {"ok": False, "read_only": True, "error": "--agent-id and --phase must be provided together"}
+    assert (registry.read_bytes(), _spends(runtime)) == before
 
 
 def test_installed_core_ordinary_turn_defers_explore_evaluation(core_python, task, tmp_path, monkeypatch):

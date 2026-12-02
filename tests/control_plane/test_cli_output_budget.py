@@ -1087,14 +1087,18 @@ def test_ordinary_quota_uses_complete_contract_with_delivery_off(
     )
 
 
+def _write_second_scenario(stable_root):
+    return _write_fixture(
+        stable_root,
+        SCENARIOS[1],
+    )
+
+
 def test_quota_cli_keeps_full_agent_todo_diagnostics_on_explicit_cold_path(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "quota-todo-detail") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         default_command = _surface_commands(
             project=project,
@@ -1144,10 +1148,7 @@ def test_unmigrated_malformed_todo_state_stays_bounded_and_refuses_ordinary_read
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "malformed-todo-state") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         state_text = state_file.read_text(encoding="utf-8")
         state_file.write_text(
             state_text.replace("status=open", "status=stuck", 1),
@@ -1585,10 +1586,7 @@ def test_quota_cli_keeps_goal_boundary_authority_on_explicit_cold_path(
     with _stable_budget_fixture_root(
         tmp_path / "quota-goal-boundary-detail"
     ) as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         _write_checkpointed_boundary_authority(registry_path)
         default_command = _surface_commands(
@@ -1719,10 +1717,7 @@ def test_agent_scoped_status_keeps_whole_goal_todo_index_on_cold_path(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "agent-status") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         command = _surface_commands(
             project=project,
@@ -2241,10 +2236,7 @@ def test_todo_list_explicit_limit_stays_bounded_and_default_path_unchanged(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-limit") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         limited_command = _mode_variant_commands(
             project=project,
@@ -2322,10 +2314,7 @@ def test_todo_list_thin_reduces_crowded_output_and_keeps_default_unchanged(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-thin") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         import_fixture_authority(registry_path, GOAL_ID)
         thin_command = _mode_variant_commands(
             project=project,
@@ -2383,10 +2372,7 @@ def test_todo_list_explicit_limit_bounds_monitor_and_blocker_lanes(
     tmp_path: Path,
 ) -> None:
     with _stable_budget_fixture_root(tmp_path / "todo-list-limit-lanes") as stable_root:
-        project, runtime, registry_path, state_file = _write_fixture(
-            stable_root,
-            SCENARIOS[1],
-        )
+        project, runtime, registry_path, state_file = _write_second_scenario(stable_root)
         _write_todo_list_limit_stress_fixture(state_file)
         import_fixture_authority(registry_path, GOAL_ID)
         command = _mode_variant_commands(

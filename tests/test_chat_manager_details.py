@@ -120,7 +120,7 @@ def test_manager_receives_default_operating_instructions_without_overwriting_cus
 
 
 def test_stale_progress_does_not_strip_fresh_todo_details(monkeypatch, tmp_path):
-    import loopx.chat_manager_context as context
+    import loopx.chat.manager_context as context
 
     calls = []
     monkeypatch.setattr(context, 'build_goal_portfolio', lambda **_: {

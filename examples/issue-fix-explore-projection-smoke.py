@@ -69,6 +69,16 @@ def lifecycle_packet() -> dict[str, object]:
     )
 
 
+def _sync_material_change(registry, goal_id, project):
+    return explore_results.sync_issue_fix_explore_on_material_change(
+        registry_path=registry,
+        goal_id=goal_id,
+        agent_id="codex-fixture",
+        project=project,
+        execute=True,
+    )
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="loopx-issue-fix-explore-") as tmp:
         project = Path(tmp)
@@ -422,46 +432,22 @@ def main() -> None:
             suppressed_config = json.loads(config_path.read_text(encoding="utf-8"))
             assert goal_id not in suppressed_config.get("automatic_projection_sync", {}), suppressed_config
 
-            partial = explore_results.sync_issue_fix_explore_on_material_change(
-                registry_path=registry,
-                goal_id=goal_id,
-                agent_id="codex-fixture",
-                project=project,
-                execute=True,
-            )
+            partial = _sync_material_change(registry, goal_id, project)
             assert partial["status"] == "sync_failed", partial
             assert partial["canonical_rows_sync"]["ok"] is True, partial
             assert partial["visual_sync"]["status"] == "publish_failed", partial
-            retry = explore_results.sync_issue_fix_explore_on_material_change(
-                registry_path=registry,
-                goal_id=goal_id,
-                agent_id="codex-fixture",
-                project=project,
-                execute=True,
-            )
+            retry = _sync_material_change(registry, goal_id, project)
             assert retry["status"] == "synced", retry
             assert retry["canonical_rows_sync"] is None, retry
             assert retry["visual_sync"]["status"] == "published", retry
-            unchanged = explore_results.sync_issue_fix_explore_on_material_change(
-                registry_path=registry,
-                goal_id=goal_id,
-                agent_id="codex-fixture",
-                project=project,
-                execute=True,
-            )
+            unchanged = _sync_material_change(registry, goal_id, project)
             assert unchanged["status"] == "unchanged", unchanged
             assert unchanged["row_readback_verified"] is True, unchanged
             assert len(sync_calls) == 1, sync_calls
             assert len(visual_publish_calls) == 2, visual_publish_calls
 
             delivery_version[0] = "delivery-v2"
-            renderer_changed = explore_results.sync_issue_fix_explore_on_material_change(
-                registry_path=registry,
-                goal_id=goal_id,
-                agent_id="codex-fixture",
-                project=project,
-                execute=True,
-            )
+            renderer_changed = _sync_material_change(registry, goal_id, project)
             assert renderer_changed["status"] == "synced", renderer_changed
             assert renderer_changed["canonical_rows_sync"] is None, renderer_changed
             assert renderer_changed["visual_sync"]["status"] == "published", renderer_changed
@@ -483,13 +469,7 @@ def main() -> None:
                     },
                 ),
             )
-            changed = explore_results.sync_issue_fix_explore_on_material_change(
-                registry_path=registry,
-                goal_id=goal_id,
-                agent_id="codex-fixture",
-                project=project,
-                execute=True,
-            )
+            changed = _sync_material_change(registry, goal_id, project)
             assert changed["status"] == "synced", changed
             assert len(sync_calls) == 2, sync_calls
             assert len(visual_publish_calls) == 4, visual_publish_calls
