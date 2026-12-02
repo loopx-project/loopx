@@ -514,15 +514,19 @@ Core 和 Host 要能独立演进，改一次请求形状就应只改一处。这
 | [Generic stdio 序列化](../../../../loopx/control_plane/turn_driver/host_process_transport.py#L560) 看到 `work_contract` 后再次调用请求形状转换。 | 序列化已准备好的请求，删除 stdio 的形状选择，保留现有传输限制和内部审计字段过滤。 |
 
 复用现有 TypeScript 来源、身份和权限校验、Python 请求构造器及历史版本 reader。
-保留各处校验的权威依据与时机，包括保留执行名额前和会话恢复时。请求和结果的版本、
-字段、CLI 选项、journal 格式、默认行为及 effect/结算权威沿用当前实现。无需引入协商、
+保留各处校验的权威依据与时机。传输拒绝和 Quiet-Turn 跳过在暂存 capture 前处理。
+在保留执行名额和发布 capture 前，校验暂存来源，并确认最终请求版本与所选 generic
+adapter 匹配。恢复时，工作来源取自原 capture，会话绑定和重试指引沿用本次尝试的核验结果。
+请求和结果的版本、字段、CLI 选项、journal 格式、默认行为及 effect/结算权威沿用
+当前实现。无需引入协商、
 新协议族或新的实现层。回退只需还原重构，无数据迁移。
 
 验收要求 capture 发布和 stdio 两处分别删掉请求装配与形状推断，Host adapter 无需补写
 同类分支。按基线与候选对比内置 Codex 和 generic stdio，覆盖新 v1、可恢复的历史 v0/v1、
 无效或缺失原始来源、不兼容的 adapter 版本。核对版本、Turn 身份、来源摘要、材料引用和
-任务原文，包括原标量值。保留各类拒绝发生在相应的准入、capture 发布或派发之前的行为。
-已保存结果的恢复无需再次调用 Host，已结算 Turn 重放读回原回执且只写回、扣额一次。
+任务原文，包括原标量值。覆盖原生 Host 失败后按重新核验的会话绑定重试，以及
+Quiet-Turn 跳过时未发布 capture、未启动 Host。已保存结果的恢复无需再次调用 Host，
+已结算 Turn 重放读回原回执且只写回、扣额一次。
 优先复用现有 Host 切换、decision capture 和 journal 重放用例
 （`test_complete_host_request_cutover.py`、`test_turn_host_decision_capture.py` 和既有
 journal replay 覆盖）。如果无法在保全上述行为的前提下删除两处分支，则撤回该切片。

@@ -702,8 +702,12 @@ version and source are sent. It makes no latency, token or outcome claim.
 
 Reuse the TypeScript source, identity and authorization checks, the Python
 request builder and the recorded-version readers. Keep validation at its
-current authority and timing boundaries, including before reservation and on
-session recovery. Keep existing request/result versions, fields, CLI options,
+current authority and timing boundaries. Keep transport refusal and Quiet-Turn
+skip ahead of capture staging. Before reserving a start or publishing the
+capture, check the staged source and ensure its final request version matches
+the selected generic adapter. Recovery keeps the Session binding and retry
+guidance resolved for the current attempt while taking the work source from the
+recorded capture. Keep existing request/result versions, fields, CLI options,
 journal formats, defaults, and effect/settlement owners. This slice requires
 no negotiation, new protocol family, or new implementation layer. Roll back
 by reverting the extraction; there is no data migration.
@@ -712,11 +716,12 @@ Accept the slice only if the request assembly in capture publication and
 the shape inference in stdio are both removed, with no replacement copies in
 the adapters. Compare baseline and candidate on built-in Codex and generic
 stdio: fresh v1, restorable recorded v0/v1, invalid or missing source, and
-unsupported adapter version. Check exact version, Turn identity, source digest,
-material references and work text, including original scalar values; retain
-the existing rejection before admission, capture publication or dispatch.
-Recover a saved result without calling Host again, and replay a completed Turn
-with the original receipt and no second writeback or quota debit. Use the
+unsupported adapter version. Check version, Turn identity, source digest,
+material references and work text, including original scalar values. Exercise
+a failed native retry with its revalidated Session binding, and a Quiet-Turn
+skip with no capture publication or Host launch. Recover a saved result without
+calling Host again, and replay a completed Turn with the original receipt and
+no second writeback or quota debit. Use the
 existing Host cutover, decision capture and recovery fixtures first
 (`test_complete_host_request_cutover.py`, `test_turn_host_decision_capture.py`,
 and the existing journal replay coverage). If both branches cannot be removed
