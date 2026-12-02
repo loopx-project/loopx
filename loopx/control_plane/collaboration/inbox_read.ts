@@ -341,15 +341,13 @@ function outgoingEntry(source: InboxSource, operation: JsonObject): JsonObject {
       || conversation && !equal(row.requester, requester)) fail("peer return scope mismatch");
   return row;
 }
-function peerReturnPage(source: InboxSource, params: JsonObject): PeerReturnPage | null {
-  if (params.turn_instance_id == null && params.cursor == null) return null;
-  const turn = requireNonEmptyString(params.turn_instance_id, "work Turn identity");
-  if (!TURN_INSTANCE_ID.test(turn) || params.mark_read !== true) fail("a bound peer result read is required");
-  const scope = digest(["peer_returns_v1", source.root, target(source), turn]);
-  if (params.cursor == null) return {scope, afterOperation: "", afterResult: ""};
-  const match = typeof params.cursor === "string"
-    ? /^1:([a-f0-9]{64}):([a-f0-9]{64}):(conclusion(?:-[0-9]{8})?)$/u.exec(params.cursor)
-    : null;
+const PEER_RETURN_CURSOR = /^1:([a-f0-9]{64}):([a-f0-9]{64}):(conclusion(?:-[0-9]{8})?)$/u;
+
+function peerReturnPage(source: InboxSource, cursor: unknown, turn: unknown): PeerReturnPage {
+  if (turn != null && (typeof turn !== "string" || !TURN_INSTANCE_ID.test(turn))) fail("work Turn identity is invalid");
+  const scope = digest(["peer_returns_v1", source.root, target(source), turn ?? null]);
+  if (cursor == null) return {scope, afterOperation: "", afterResult: ""};
+  const match = typeof cursor === "string" ? PEER_RETURN_CURSOR.exec(cursor) : null;
   if (!match) fail("invalid peer result cursor");
   const [, suppliedScope, afterOperation, afterResult] = match;
   if (suppliedScope !== scope) fail("peer result cursor scope mismatch");
@@ -724,7 +722,9 @@ async function readInbox(runtime: string, root: string, params: JsonObject): Pro
   }
   if (operation === "record_read") return recordReads(source, params);
   if (operation === "returns") {
-    const offered = await collectReturns(source, peerReturnPage(source, params));
+    const turnScoped = params.turn_instance_id != null || params.cursor != null;
+    if (turnScoped && (params.turn_instance_id == null || params.mark_read !== true)) fail("a bound peer result read is required");
+    const offered = await collectReturns(source, turnScoped ? peerReturnPage(source, params.cursor, params.turn_instance_id) : null);
     if (params.mark_read === true) {
       const recorded = await recordReads(source, {...params, items: [], deliveries: offered.deliveries});
       const tokens = jsonObject(recorded.peer_read_tokens);
@@ -735,6 +735,15 @@ async function readInbox(runtime: string, root: string, params: JsonObject): Pro
     return offered.view;
   }
   if (operation === "turn_context") return turnContext(source, params);
+  if (typeof params.cursor === "string" && PEER_RETURN_CURSOR.test(params.cursor)) {
+    if (operation !== "receiver_read" || conversation || params.request_id != null || params.operation_cursor != null) {
+      fail("peer result continuation requires the same Goal inbox without other selectors");
+    }
+    const {view, deliveries} = await collectReturns(source, peerReturnPage(source, params.cursor, params.turn_instance_id));
+    const read = await recordReads(source, {...params, items: [], deliveries, include_context: false});
+    return {result: {ok: true, items: [], has_more: false, next_cursor: null, peer_returns: view, instruction: TRIAGE},
+      completed: true, peer_return_continuation: true, ...read};
+  }
   const nativeCursor = isNativeChildResultCursor(params.cursor);
   if (nativeCursor && (conversation || params.request_id != null || params.operation_cursor != null)) {
     fail("native child result continuation requires the same Goal inbox without other selectors");
@@ -749,7 +758,10 @@ async function readInbox(runtime: string, root: string, params: JsonObject): Pro
     return {result: page, cursor_scope: cursorScope, ...(operation === "receiver_read"
       ? {completed: true, read_receipts: [], followthrough: [], outgoing_continuation: true} : {})};
   }
-  const returns = params.request_id == null && !nativeCursor ? await collectReturns(source) : {view: {items: []}, deliveries: []};
+  const returns = params.request_id == null && !nativeCursor
+    ? await collectReturns(source, operation === "receiver_read" && !conversation
+      ? peerReturnPage(source, null, params.turn_instance_id) : null)
+    : {view: {items: []}, deliveries: []};
   if ((returns.view.items as unknown[]).length) page.peer_returns = returns.view;
   const nativeResults = params.request_id == null && !conversation
     ? await nativeChildResultInbox({operation: "list", runtime_root: runtime,

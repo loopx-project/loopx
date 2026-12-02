@@ -816,7 +816,7 @@ def read_inbox(
                 peer_result["read_token"] = read_token
                 command.extend(["--read-token", read_token])
             peer_result["acknowledge_command"] = render_host_cli_command(command)
-    if request_id is None and not native_continuation and not outgoing_continuation:
+    if request_id is None and not native_continuation and not outgoing_continuation and not snapshot.get("peer_return_continuation"):
         result["unfinished_delegations"] = final["context"]["unfinished_delegations"]
     result["followthrough"] = (
         "Use each request's receiver_followthrough to reconcile it with actual Core work. "
@@ -830,6 +830,12 @@ def read_inbox(
         "Finish the original request with return_result, including evidence and remaining gaps. "
         "Adoption, file hashes and returned opinions are not independent acceptance or Todo completion."
     )
+    if snapshot.get("peer_return_continuation"):
+        result["followthrough"] = "Review these peer results against the original work and actual evidence."
+    if result.get("peer_returns", {}).get("next_cursor"):
+        result["followthrough"] += (
+            " Use peer_returns.next_cursor with the original Inbox read to see more peer results."
+        )
     if result.get("peer_returns", {}).get("items"):
         if turn_instance_id:
             result["followthrough"] += (
