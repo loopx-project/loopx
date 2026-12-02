@@ -685,10 +685,22 @@ def test_core_install_detects_reverse_dependency_from_installed_metadata(
 
 
 @pytest.mark.parametrize(
-    "metadata_state", ["missing", "directory", "missing_version", "truncated", "changed", "healthy"],
+    ("metadata_state", "separator", "algorithm", "constrained"),
+    [
+        ("missing", "/", "sha256", True),
+        ("directory", "/", "sha256", True),
+        ("missing_version", "/", "sha256", True),
+        ("truncated", "/", "sha256", True),
+        ("changed", "/", "sha256", True),
+        ("healthy", "/", "sha256", False),
+        ("changed", "\\", "sha256", True),
+        ("healthy", "\\", "sha256", False),
+        ("healthy", "/", "shake_128", True),
+    ],
 )
 def test_core_upgrade_with_peer_without_reported_dependencies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata_state: str,
+    separator: str, algorithm: str, constrained: bool,
 ) -> None:
     peer = tmp_path / "sample_peer-1.dist-info"
     peer.mkdir()
@@ -696,9 +708,12 @@ def test_core_upgrade_with_peer_without_reported_dependencies(
     recorded = complete
     if metadata_state in {"truncated", "changed"}:
         recorded += b"Requires-Dist: loopx-core==2.4.1\n"
-    digest = base64.urlsafe_b64encode(hashlib.sha256(recorded).digest()).rstrip(b"=").decode()
+    digest = hashlib.new(algorithm, recorded)
+    checksum = digest.digest() if digest.digest_size else digest.digest(32)
+    encoded = base64.urlsafe_b64encode(checksum).rstrip(b"=").decode()
     (peer / "RECORD").write_text(
-        f"sample_peer.py,,\n{peer.name}/METADATA,sha256={digest},{len(recorded)}\n", encoding="utf-8",
+        f"sample_peer.py,,\n{peer.name}{separator}METADATA,{algorithm}={encoded},{len(recorded)}\n",
+        encoding="utf-8",
     )
     metadata = peer / "METADATA"
     if metadata_state == "directory":
@@ -711,7 +726,7 @@ def test_core_upgrade_with_peer_without_reported_dependencies(
         metadata.write_bytes(complete)
     monkeypatch.setattr(python_install_owner, "distributions", lambda: distributions(path=[str(tmp_path)]))
 
-    assert python_install_owner.core_upgrade_requires_matched_release() is (metadata_state != "healthy")
+    assert python_install_owner.core_upgrade_requires_matched_release() is constrained
 
 
 def test_read_editable_direct_url_rejects_null_dir_info_and_unreadable_file_on_path_distribution(

@@ -308,17 +308,23 @@ def _recorded_metadata_matches(installed: Distribution) -> bool:
     if record is None:
         return True
     for row in csv.reader(record.splitlines()):
-        if not row or not row[0].endswith(".dist-info/METADATA"):
+        if not row:
             continue
-        name, checksum, size = row
+        # RECORD can use either separator on Windows.
+        name = row[0].replace("\\", "/")
+        if not name.endswith(".dist-info/METADATA"):
+            continue
+        _, checksum, size = row
         if checksum or size:
             content = installed.locate_file(name).read_bytes()
             if size and len(content) != int(size):
                 return False
             if checksum:
                 algorithm, expected = checksum.split("=", 1)
-                digest = hashlib.new(algorithm, content).digest()
-                if base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii") != expected:
+                digest = hashlib.new(algorithm, content)
+                if not digest.digest_size:
+                    return False
+                if base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii") != expected:
                     return False
     return True
 
