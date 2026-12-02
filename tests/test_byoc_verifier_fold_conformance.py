@@ -3,11 +3,13 @@
 With a local image and Node.js with native TypeScript support, run:
     LOOPX_BYOC_TEST_IMAGE=python:3.12-slim python -m pytest tests/test_byoc_verifier_fold_conformance.py
 
-Docker uses the cached image with --pull never.
+Docker uses the cached image with --pull never and the committed CLI sources at HEAD.
 The SPI provider and VerifiedClose reader are conformance fixtures. The external
 operator, Linux isolation guard, and Stage-then-Swap reducer are real.
 """
 from __future__ import annotations
+
+from collections.abc import Iterator
 
 import hashlib
 import json
@@ -15,9 +17,11 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import tempfile
 
 import pytest
 
+from loopx.control_plane.turn_driver.epoch_prefetch import resolve_host_input_renderer
 from loopx.control_plane.turn_driver.todo_unit_settlement import (
     _apply_fold_to_next_request,
     _covered_exploratory_digests,
@@ -27,18 +31,38 @@ from tests.test_sandbox_snapshot_fork_spi_conformance import InMemorySandboxSpiP
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OPERATOR = ROOT / "examples/byoc-domain-operator-template/loopx-byoc-operator"
-GUARD = ROOT / "loopx/control_plane/runtime/byoc_zero_egress.py"
+EXAMPLE = Path("examples/byoc-domain-operator-template")
 DRIVER = ROOT / "tests/control_plane_ts/fixtures/byoc_verifier_fold.ts"
-# Run the production isolation check before making the synthetic request
-# available to the operator. exec preserves the checked namespace and privileges.
-GUARDED_OPERATOR = """\
-import os, runpy, sys
-guard = runpy.run_path('/guard.py')['inspect_byoc_zero_egress']()
-if not guard or not guard['ready'] or not guard['telemetry_suppressed']:
-    raise SystemExit('BYOC isolation unavailable')
-os.execv(sys.executable, [sys.executable, '-B', '/byoc-domain-operator'])
+# Each branch gets a disposable extension registry in the container's tmpfs.
+# Setup receipts go to stderr so both streams remain covered by the marker check.
+RUN_EXTENSION = """\
+set -eu
+export PATH="/src/examples/byoc-domain-operator-template:$PATH"
+python -B -c 'from loopx.control_plane.runtime.byoc_zero_egress import inspect_byoc_zero_egress
+guard = inspect_byoc_zero_egress()
+if not (guard and guard["ready"] and guard["telemetry_suppressed"]):
+    raise SystemExit("offline boundary unavailable")'
+cli() { python -B -m loopx.cli --format json extension "$@" --execute; }
+cli install --manifest /src/examples/byoc-domain-operator-template/extension.toml >&2
+cli enable loopx-byoc-operator-example >&2
+cli doctor loopx-byoc-operator-example >&2
+cli run loopx-byoc-operator-example --input-json -
 """
+
+
+@pytest.fixture
+def public_source() -> Iterator[Path]:
+    if not os.environ.get("LOOPX_BYOC_TEST_IMAGE"):
+        pytest.skip("set LOOPX_BYOC_TEST_IMAGE to run offline Docker conformance")
+    # A directory under the checkout is also reachable by a local Docker VM.
+    # Export committed public sources without exposing unrelated workspace files.
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        archive = subprocess.check_output(
+            ["git", "archive", "HEAD", "loopx", "examples/byoc-domain-operator-template"], cwd=ROOT,
+        )
+        subprocess.run(["tar", "-xf", "-", "-C", directory], input=archive, check=True)
+        Path(directory).chmod(0o755)  # The container runs as an unprivileged UID.
+        yield Path(directory)
 
 
 def assert_marker_absent(marker: bytes, *public_outputs: bytes) -> None:
@@ -46,13 +70,11 @@ def assert_marker_absent(marker: bytes, *public_outputs: bytes) -> None:
         raise AssertionError("private fixture marker reached a public output")
 
 
-def test_same_snapshot_verifier_branches_in_offline_namespace() -> None:
-    image = os.environ.get("LOOPX_BYOC_TEST_IMAGE")
-    if not image:
-        pytest.skip("set LOOPX_BYOC_TEST_IMAGE to run offline Docker conformance")
+def test_same_snapshot_verifier_branches_in_offline_namespace(public_source: Path) -> None:
+    image = os.environ["LOOPX_BYOC_TEST_IMAGE"]
 
     marker = "order-" + secrets.token_hex(16)
-    request = json.loads((OPERATOR.parent / "request.example.json").read_bytes())
+    request = json.loads((public_source / EXAMPLE / "request.example.json").read_bytes())
     state = request["domain_state"]
     state["order"] = marker
     candidate = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
@@ -68,6 +90,7 @@ def test_same_snapshot_verifier_branches_in_offline_namespace() -> None:
         assert_marker_absent(marker.encode(), packet.encode())
 
     host_request = {
+        "turn_envelope": {"schema_version": "loopx_turn_envelope_v0"},
         "parent_prefix": "Retain the acceptance criteria.",
         "exploratory_context": [{"todo_id": "allocation", "text": "allocation trace " * 2048}],
     }
@@ -82,14 +105,18 @@ def test_same_snapshot_verifier_branches_in_offline_namespace() -> None:
         run = subprocess.run([
             "docker", "run", "--pull", "never", "--rm", "-i", "--read-only", "--network", "none",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
-            "--mount", f"type=bind,src={GUARD},dst=/guard.py,ro",
-            "--mount", f"type=bind,src={OPERATOR},dst=/byoc-domain-operator,ro",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
+            "--mount", f"type=bind,src={public_source},dst=/src,ro",
+            "-e", "HOME=/tmp", "-e", "PYTHONPATH=/src", "-e", "PYTHONDONTWRITEBYTECODE=1",
             "-e", "LOOPX_BYOC_ZERO_EGRESS=1", "-e", f"LOOPX_BYOC_EXAMPLE_STORE_ID={store}",
-            "--entrypoint", "python", image, "-B", "-c", GUARDED_OPERATOR,
+            "--entrypoint", "sh", image, "-c", RUN_EXTENSION,
         ], input=branch.rootfs["request"].encode(), capture_output=True, timeout=30)
         assert_marker_absent(marker.encode(), run.stdout, run.stderr)
         run.check_returncode()
-        result = json.loads(run.stdout)
+        receipt = json.loads(run.stdout)
+        assert receipt["executed"] is True
+        assert receipt["extension_id"] == "loopx-byoc-operator-example"
+        result = receipt["provider_result"]
         assert set(result) == {"ok", "accepted", "checks", "candidate_sha", "schema_version"}
         assert result["ok"] is True
         assert result["schema_version"] == request["schema_version"]
@@ -98,7 +125,7 @@ def test_same_snapshot_verifier_branches_in_offline_namespace() -> None:
         assert result["checks"] == {
             "shape": "passed", "store_binding": "passed" if accepted else "failed", "allocation": "passed",
         }
-        fold = subprocess.run(["node", str(DRIVER), prefix_digest], input=run.stdout, capture_output=True, timeout=15)
+        fold = subprocess.run(["node", str(DRIVER), prefix_digest], input=json.dumps(result).encode(), capture_output=True, timeout=15)
         assert_marker_absent(marker.encode(), fold.stdout, fold.stderr)
         fold.check_returncode()
         decision = json.loads(fold.stdout)
@@ -106,23 +133,31 @@ def test_same_snapshot_verifier_branches_in_offline_namespace() -> None:
         assert decision["counterexample"] == (None if accepted else "check:store_binding")
         assert decision["fold"]["preserves_prefix_kv"] is True
         latest_fold = {**decision["fold"], "covered_exploratory_digests": covered}
-        projection, delivered = _apply_fold_to_next_request(
-            request=host_request, latest_fold=latest_fold, fold_cfg={},
-            goal_id="offline", agent_id="verifier", context_epoch="parent",
-            conflict_reason=None, renderer=json.dumps,
-        )
-        assert projection["operator"] == decision["fold"]["operator"]
-        assert json.dumps(host_request) == original_host_request
-        assert delivered["parent_prefix"] == host_request["parent_prefix"]
-        assert_marker_absent(marker.encode(), json.dumps(delivered).encode())
-        if accepted:
-            exploration = delivered["exploratory_context"]
-            assert isinstance(exploration, list)
-            replacement, = exploration
-            assert replacement["replaced_by_semantic_unit_fold"] is True
-            assert replacement["completion_receipt_id"] == "fixture-completion"
-        else:
-            assert delivered["exploratory_context"] == host_request["exploratory_context"]
+        for host in ("codex-cli", "generic-cli"):
+            render = resolve_host_input_renderer(host)
+            assert render is not None
+            projection, delivered = _apply_fold_to_next_request(
+                request=host_request, latest_fold=latest_fold, fold_cfg={},
+                goal_id="offline", agent_id="verifier", context_epoch="parent",
+                conflict_reason=None, renderer=render,
+            )
+            assert projection["operator"] == decision["fold"]["operator"]
+            assert json.dumps(host_request) == original_host_request
+            assert delivered["parent_prefix"] == host_request["parent_prefix"]
+            assert_marker_absent(marker.encode(), json.dumps(delivered).encode())
+            if accepted:
+                exploration = delivered["exploratory_context"]
+                assert isinstance(exploration, list)
+                replacement, = exploration
+                assert replacement["replaced_by_semantic_unit_fold"] is True
+                assert replacement["completion_receipt_id"] == "fixture-completion"
+            else:
+                assert delivered["exploratory_context"] == host_request["exploratory_context"]
+            rendered = render(delivered)
+            assert isinstance(rendered, str)
+            assert "Retain the acceptance criteria." in rendered
+            assert ("allocation trace " in rendered) is not accepted
+            assert_marker_absent(marker.encode(), rendered.encode())
         assert parent.rootfs["request"] == packet
         provider.destroy_sandbox(branch.sandbox_id)
         provider.release_snapshot(snapshot.snapshot_id, holder_id=branch.snapshot_holder_id)
