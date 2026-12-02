@@ -243,7 +243,7 @@ File 和 SQLite 的回归覆盖结算后双向切换、原生命周期回执重�
 | 场景 | 组合必须证明的结果 |
 | --- | --- |
 | 相同工作跨入口 | 普通、wait、replan、Stop、中断/重放保持原义务、身份、一次结算和无重复宿主执行；迁移后共同规则只改一处，native/plain 对照保留。 |
-| 从全局注册表链接的 Goal | 共享 runtime 与来源 runtime 分开时，quota 准入与 Turn 命令先解析 Goal 来源。Stop 检查、执行准备、待处理恢复与原回执和日志读回均使用该来源。显式 runtime override 优先。来源缺失时，在启动受治理工作前拒绝。 |
+| 从全局注册表链接的 Goal | 共享 runtime 与来源 runtime 分开时，quota 准入、Turn 命令与绑定 Turn 的写回先解析 Goal 来源。Stop 检查、执行准备、待处理恢复与原回执和日志读回均使用该来源。显式 runtime override 优先。来源缺失时，在启动受治理工作前拒绝。 |
 | 预算或证据改变 | 相同状态但剩余预算不同，选择与确认计划重新判断；关键预期被推翻时有真实工作响应，支持原路线时允许有据继续。 |
 | 多信号与可选能力 | 原触发/解除规则保留，完整复盘吸收局部证据；无新强制 Controller、全局 user gate 或逐工具反思。 |
 | 过时、矛盾、迟到与未知 | 拒绝错范围/版本关联；预测先于结果且修订留历史，迟到证据归原实验，pending 不填零，未来事实不回填。 |
@@ -253,7 +253,35 @@ File 和 SQLite 的回归覆盖结算后双向切换、原生命周期回执重�
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
 
+App 通过本机全局注册表打开原托管会话时，原生命令按注册信息解析 Goal 的来源注册表和
+runtime。Todo 选择、租约准备、声明的验证和结算均使用该来源。重放返回原 Turn，来源缺失
+时会在登记新 Turn 前拒绝。[App 托管会话回归](../../../tests/test_native_steward_turn_host.py)
+
+托管会话的日历和结果回执也由原 Goal 保存。File 与 SQLite 回归验证，来源暂不可用时
+日历任务停止准入，恢复后按原日程执行。完成回执的确认丢失并重启后，App 读回原 Task
+结果，Host 执行和扣额各一次。定时会话周报重启后复用原消息及发布游标。
+[日历任务回归](../../../tests/test_managed_session_calendar_tasks.py) ·
+[会话周报回归](../../../tests/test_native_steward_reports.py)
+
 对于已绑定 Todo 的 Turn，`turn plan`、`turn run-once` 和 `quota should-run` 通过同一个选择 owner 读取原心跳回执。依赖仍在等待时，原 Todo 的收尾命令继续可用，Host 启动被拦截。已准入的附着心跳尚无 Host 日志时，保留原 quota 恢复命令。显式指定其他 Todo 会返回 `heartbeat_receipt_identity_conflict`。收尾后原 Turn 保持关闭，新 Turn 可选择后继 Todo。[File 和 SQLite 回归](../../../tests/test_quota_bound_wait_recovery.py)
+
+`refresh-state` 在结算准入和选择写回后的 hook 前复用同一来源解析。File 和 SQLite 都能
+在原 guard 上收尾链接心跳，再用已有来源命令重放同一结果，扣额为零。共享 runtime 收到
+配置的投影，原 Turn 的 guard 仍保存在来源 runtime。来源缺失会拒绝写回，显式 runtime
+override 继续优先。[链接收尾回归](../../../tests/test_quota_bound_wait_recovery.py)
+直接执行丢失收尾时，可以使用生命周期注册表声明的默认 runtime。
+[生命周期收尾回归](../../../tests/control_plane/test_execution_loss_closeout_cli.py)
+
+绑定 Turn 的 Todo 完成、替换和 replan 后继创建，沿同一来源读取原回执并执行变更。
+完成操作也按该来源选择写回 hook。File 和 SQLite 的完成与替换回归覆盖来源缺失
+拒绝和显式 runtime 优先。replan 后继创建沿用原义务，只在义务仍开放时准入。
+[Todo 回执回归](../../../tests/control_plane/test_quota_settlement_cli.py) ·
+[Replan 后继回归](../../../tests/control_plane/test_replan_successor_guard_reentry.py)
+
+从链接入口执行 `todo receipt` 和 `todo result-read` 时也解析该来源。
+来源恢复后，两个只读入口分别返回原操作回执和已验收的结果字节。
+来源缺失时，Markdown 和 JSON 都返回诊断。
+显式 runtime 选择优先。[File 和 SQLite 回读](../../../tests/control_plane/test_todo_completion_result_projection.py)
 
 App 和 Lark 返回原生报告或定时任务结果前，共用 Core 现有的 Turn 回执校验。成果回执须匹配原 Goal、Agent、Todo 和 Turn 的结算身份，涵盖同一份冻结报告从已保存候选稿恢复的路径。恢复若无需启动 Host 即可补齐剩余效果，从原 Turn 日志核对完整写回与扣额。App 日历的首次回复保留在原 Turn，待 Core 回执通过校验且唯一的原结果事件与回复一致后发布。回执暂时读不到时，日历配置仍可读。证明恢复后，由原 Turn 归档回复，沿用已经执行的 Host 结果。Chat 响应丢失后，Lark 可以从原事件读回已提交结果。发布仍校验冻结正文和原受众。
 
@@ -641,6 +669,11 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 自动重试资格仍窄于显式修复后的重试；仅本次调用的查询标记不增加配置或启用，
 省略／false 保留原显式查询语义。受保护的唤醒通过同一个 typed owner 校验 Host 回传的
 尝试标识。采纳会话或判定重试资格均要求标识匹配。标识缺失或不符时，原尝试保持待确认。
+受保护的重规划使用同一观测更新 worker 状态和状态读回。存在待完成的恢复交接时，
+成功回执也须确认原始摘要。进程退出 0 但尝试或交接未经确认时，原重规划结果保持未知，
+重启后仍暂停唤醒。runtime 启动失败、返回类型化请求错误或未提供可用观测时，worker
+保留原 Host 尝试为待确认，并发布原重规划的未知结果供恢复。ACK 和扣额仍归原结算。
+[Worker 与状态读回回归](../../../tests/control_plane/test_external_worker_replan_cli.py)
 [原 worker 检查](../../../tests/test_external_scheduler_worker.py)、
 [边界检查](../../../tests/control_plane/test_host_failure_policy_transport.py)及
 [File/SQLite managed CLI](../../../tests/test_loopx_turn_managed_step.py)保持原会话重试、
@@ -653,6 +686,17 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 移回所属作用域恢复两类检查，不改变 runtime 逻辑。File/SQLite 恢复、无副作用
 重放、新 disabled 捕获拒绝及普通无证据结算现经公开 CLI 执行；此前结果保留
 其原有、更窄的覆盖范围。
+
+普通单 worker 路径保留同一状态文件，在项目注册表与全局链接之间切换时先核验已登记的
+Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_worker_observation_recovery_cli.py)
+覆盖双向切换后保留原未知尝试、来源缺失或变更时保持暂停，以及遵守 Core Stop。
+[原回执检查](../../../tests/control_plane/test_external_worker_replan_cli.py)
+验证精确的原结算和仅一次扣额后，才允许执行新准入的工作。
+
+停止写入且无活动租约时，File/SQLite 双向切换均能保留已准备的 C1 捕获。在隔离的
+软认领 Goal 中，经全局链接运行的 C4 worker 和 Turn 适配器读回原未结算操作的标识，
+并阻止启动新的 Host。捕获文件逐字节保留。原 Turn 结算扣额一次，重放零扣额，
+新 Turn 选中后继工作。
 
 后端名称也须有实际 provider 证据。共享的
 [本地 authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)

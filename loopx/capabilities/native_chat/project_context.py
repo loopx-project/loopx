@@ -163,6 +163,13 @@ def coordination_runtime_root(registry_path: Path | None, chat_root: Path) -> Pa
     return resolve_runtime_root(registry, registry_path=registry_path) if registry.get("common_runtime_root") else chat_root
 
 
+def goal_runtime_root_override(registry: Mapping[str, object], fallback: Path | str | None) -> str | None:
+    """Use Chat storage as a fallback for a registry without its own routing."""
+    if registry.get("common_runtime_root") or registry.get("registry_role") == "global-local":
+        return None
+    return str(fallback) if fallback is not None else None
+
+
 def validate_project_native_executor(agent_id: str, project_context: Mapping[str, object]) -> None:
     if agent_id == "codex":
         return
