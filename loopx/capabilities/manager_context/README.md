@@ -1192,7 +1192,9 @@ boundary. The full `read_context` response also carries a CLI acknowledgement
 command for each exact delivery. In a managed Codex App work Turn, the standard
 `manager-inbox read` command uses the guard's native context location to verify
 the current admission in the prepared workspace and return the same
-acknowledgement command. When the result carries
+acknowledgement command. If the bound inbox reports `peer_returns.next_cursor`,
+pass that value as `--cursor` on the same inbox read to fetch the next peer
+result page. The top-level `next_cursor` continues the request list. When the result carries
 a `read_token`, that command includes the corresponding `--read-token`:
 
 ```sh

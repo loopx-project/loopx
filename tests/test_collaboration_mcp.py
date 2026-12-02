@@ -467,6 +467,26 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
             assert (await session.call_tool("consume_peer_result", disposition)).isError
             delivery = _root(root) / "replies" / later_id / (later_key + ".delivery.json")
             assert not delivery.exists()
+            # The ordinary inbox and the dedicated result reader share the same
+            # Turn-bound cursor. Request pagination remains independent.
+            from loopx.control_plane.collaboration.peers import read_inbox
+
+            def inbox(**options):
+                return read_inbox(root, registry, "goal-a", "agent-a", attention_only=True, **options)
+
+            opening = inbox(turn_instance_id=first_turn)
+            assert opening["peer_returns"]["next_cursor"] == cursor
+            assert "--cursor" in opening["followthrough"]
+            for options in ({}, {"turn_instance_id": later_turn}, {"turn_instance_id": first_turn, "operation_cursor": cursor}):
+                with pytest.raises(ValueError):
+                    inbox(cursor=cursor, **options)
+            assert not delivery.exists()
+            continuation = inbox(turn_instance_id=first_turn, cursor=cursor)
+            assert not continuation["items"] and "unfinished_delegations" not in continuation
+            assert "native_child_results" not in continuation
+            assert {result_id(row) for row in continuation["peer_returns"]["items"]} == results.keys() - first_ids
+            assert not continuation["peer_returns"]["has_more"]
+            assert all("--read-token" in row["acknowledge_command"] for row in continuation["peer_returns"]["items"])
             tail = await page(session, cursor=cursor)
             assert await page(session, cursor=cursor) == tail
             assert not tail["has_more"]

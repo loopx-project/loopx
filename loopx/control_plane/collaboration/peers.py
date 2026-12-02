@@ -816,7 +816,7 @@ def read_inbox(
                 peer_result["read_token"] = read_token
                 command.extend(["--read-token", read_token])
             peer_result["acknowledge_command"] = render_host_cli_command(command)
-    if request_id is None and not native_continuation and not outgoing_continuation:
+    if request_id is None and not native_continuation and not outgoing_continuation and not snapshot.get("peer_return_continuation"):
         result["unfinished_delegations"] = final["context"]["unfinished_delegations"]
     result["followthrough"] = (
         "Use each request's receiver_followthrough to reconcile it with actual Core work. "
@@ -841,6 +841,11 @@ def read_inbox(
                 " Peer conclusions stay pending after this read. In a bound work Turn, use "
                 "read_peer_returns and then consume_peer_result with each evaluated result's read_token."
             )
+    if result.get("peer_returns", {}).get("next_cursor"):
+        result["followthrough"] += (
+            " Continue with peer_returns.next_cursor as --cursor on the same Inbox read in this Turn "
+            "to review later peer results."
+        )
     if result.get("native_child_results", {}).get("items"):
         result["followthrough"] += (
             " For each native_child_result, inspect the result and its evidence, then run native-child "
