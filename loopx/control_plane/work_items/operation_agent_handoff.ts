@@ -281,6 +281,9 @@ export function planAgentOperationHandoff(input: JsonObject): JsonObject {
       "operation wake requires an unstarted, unconsumed confirmed operation");
     requireThat(now < expires && timestamp(confirmation.confirmed_at) <= now,
       "operation wake is outside the confirmation lifetime");
+    if (turnLaunch && launch.executor_available === false) {
+      return {...base, status: "authorized_pending", wake_allowed: false, launch_new_turn: false};
+    }
     return {...base, status: "wake_admitted", wake_allowed: true,
       ...(turnLaunch ? {launch_new_turn: true,
         write_turn_launch: {...turnLaunch, recorded_at: input.now}} : {})};
