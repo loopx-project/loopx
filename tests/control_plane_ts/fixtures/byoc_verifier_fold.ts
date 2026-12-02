@@ -35,10 +35,15 @@ const failedChecks = Object.keys(result.checks).filter(key => result.checks[key]
 const receipt: VerifierScopeReceipt = result.accepted
   ? {...base, verdict: "passed", summary_ref: register("summary:" + verdictDigest, "summary")}
   : {...base, verdict: "failed", counterexample_ref: register("check:" + failedChecks.join(","), "counterexample")};
-const close = recommendVerifiedClose(
-  {identity, receipt_ref: receiptRef, overlap: "low", open_obligations: false},
-  {readReceipt: ref => ref === receiptRef ? receipt : undefined, readEvidence: ref => evidence.get(ref)},
-);
+const request = {identity, receipt_ref: receiptRef, overlap: "low" as const, open_obligations: false};
+const reader = {
+  readReceipt: (ref: string) => ref === receiptRef ? receipt : undefined,
+  readEvidence: (ref: string) => evidence.get(ref),
+};
+const close = recommendVerifiedClose(request, reader);
+const stale = recommendVerifiedClose({...request, identity: {...identity, verifier_version: "different"}}, reader);
+assert.deepEqual(stale, {action: "KeepRaw"});
+assert.deepEqual(recommendVerifiedClose(request, {...reader, readEvidence: () => undefined}), {action: "KeepRaw"});
 
 const scope = {
   todo_id: identity.todo_id, turn_instance_id: "fixture-turn",

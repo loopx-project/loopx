@@ -71,9 +71,9 @@ def test_same_snapshot_verifier_branches_in_offline_namespace() -> None:
         "parent_prefix": "Retain the acceptance criteria.",
         "exploratory_context": [{"todo_id": "allocation", "text": "allocation trace " * 2048}],
     }
-    identity = {"goal_id": "offline", "agent_id": "verifier", "context_epoch": "parent"}
+    original_host_request = json.dumps(host_request)
     prefix_digest = compute_turn_parent_prefix_digest(
-        host_request, **identity, ignore_exploratory_todo_id="allocation",
+        host_request, goal_id="offline", agent_id="verifier", context_epoch="parent", ignore_exploratory_todo_id="allocation",
     )
     covered = _covered_exploratory_digests(recorded_baseline=None, request=host_request, todo_id="allocation")
 
@@ -107,14 +107,18 @@ def test_same_snapshot_verifier_branches_in_offline_namespace() -> None:
         assert decision["fold"]["preserves_prefix_kv"] is True
         latest_fold = {**decision["fold"], "covered_exploratory_digests": covered}
         projection, delivered = _apply_fold_to_next_request(
-            request=host_request, latest_fold=latest_fold, fold_cfg={}, **identity,
+            request=host_request, latest_fold=latest_fold, fold_cfg={},
+            goal_id="offline", agent_id="verifier", context_epoch="parent",
             conflict_reason=None, renderer=json.dumps,
         )
         assert projection["operator"] == decision["fold"]["operator"]
+        assert json.dumps(host_request) == original_host_request
         assert delivered["parent_prefix"] == host_request["parent_prefix"]
         assert_marker_absent(marker.encode(), json.dumps(delivered).encode())
         if accepted:
-            replacement, = delivered["exploratory_context"]
+            exploration = delivered["exploratory_context"]
+            assert isinstance(exploration, list)
+            replacement, = exploration
             assert replacement["replaced_by_semantic_unit_fold"] is True
             assert replacement["completion_receipt_id"] == "fixture-completion"
         else:
