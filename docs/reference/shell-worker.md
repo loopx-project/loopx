@@ -87,6 +87,14 @@ A changed admission or local marker alone cannot supply that proof. Missing,
 conflicting or unreadable proof retains the hold; session, backoff, retry limits
 and Core Stop still apply. Recovery never repeats the original refresh or spend.
 
+For ordinary wakes, keep the same state-file path when switching between a
+project registry and its registered global link. The worker checks that both
+routes resolve to the same Goal source and runtime before associating the
+original attempt with current admission. An unknown result or an unverifiable
+link keeps the attempt held. Once the original settlement is verified, the
+worker can follow newly admitted work. Core Stop ends the worker. For a guarded
+Host retry, use the original configured invocation.
+
 Inspect the existing state file, the original wake's `receipt.json`, and the
 content-free `host_failure_hold` / `host_failure_backoff` liveness output. Use
 the original Host's verified recovery path; deleting state or selecting a new

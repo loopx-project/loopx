@@ -813,6 +813,15 @@ checks without changing runtime logic. File/SQLite recovery, effect-free replay,
 new disabled capture refusal and ordinary no-evidence settlement now run through
 the public CLI; earlier results retain their original narrower coverage.
 
+With the same state file, the ordinary single-worker path verifies the registered Goal
+source before resuming across the project registry and its global link. The
+[File/SQLite worker regression](../../../tests/control_plane/test_worker_observation_recovery_cli.py)
+keeps the original unknown attempt in both restart directions, holds on a missing
+or changed source, and honors Core Stop. The
+[original-receipt check](../../../tests/control_plane/test_external_worker_replan_cli.py)
+admits successor work only after verifying the exact original settlement and its
+single debit.
+
 Backend names also need actual provider evidence. The shared
 [local authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)
 now rejects unsupported providers before storage or writer-fence effects;
