@@ -34,6 +34,7 @@ _GOVERNANCE_CONTRACT_REMINDER = (
 
 _STEWARD_ADVANCEMENT_INSTRUCTIONS = (
     "\nSteward advancement instructions: Evaluate the monitor prompt and signal snapshot against authorized recipients (`context_delegation.targets`), prior receipts (`prior_handoff_receipts`, avoid duplicate delivery for unchanged PR@headRefOid), and open user todos (`open_user_todos`). "
+    "When `steward_owner_preferences` is present in the context below, apply its `owner_preferences` to owner-facing `steward_owner_report` analysis, prioritization, and formatting without copying or leaking them into `context_handoff` briefs. "
     "When `signal_snapshot.repository_snapshot.items` is present, each PR carries `mergeable`, `checks_summary`, `bypassed_gates`, `stalled_since`, `author_replied_after_request_changes`, optional `stalled_bucket` (`awaiting_maintainer_reply` | `under_24h` | `24h_to_72h` | `72h_plus` | `7d_plus`), and `review_summary` (`effective_verdict`, `has_review_conflict`, `stale_review_count`, `latest_request_changes_review_id`, `stalled_since`, `author_replied_after_request_changes`, `exact_head_reviews` with `reviewer_declaration`, `valid_verdict_review`, `author_owned_fallback`). Keep triage read-only; never execute merges here. "
     "You may include optional top-level JSON fields alongside the normal kernel fields: "
     "`context_handoff` (single object or array <=32 of {goal_id, agent_id, brief} with `schema_version='collaboration_brief_v0'` and `inputs=[]` when referencing URLs/PRs, restricted to `context_delegation.targets`), "
@@ -131,6 +132,18 @@ def steward_followup_context(
         for receipt in receipts:
             prior.append({k: receipt.get(k) for k in ("goal_id", "agent_id", "source_id", "request_id", "delivered_at")})
     payload["prior_handoff_receipts"] = prior[:40]
+    if actor.get("schema_version") == "loopx_steward_managed_actor_v0":
+        from ..steward_memory.runtime import recall_steward_owner_preferences_for_followup
+
+        parent_sid = str(actor.get("session_id") or session_id)
+        parent_session = host.store.load_session(parent_sid)
+        recalled_prefs = recall_steward_owner_preferences_for_followup(
+            runtime_root=host.controller.coordination_runtime_root,
+            actor=actor,
+            session=parent_session,
+        )
+        if isinstance(recalled_prefs, Mapping) and recalled_prefs.get("owner_preferences"):
+            payload["steward_owner_preferences"] = as_dict(recalled_prefs)
     return payload
 
 

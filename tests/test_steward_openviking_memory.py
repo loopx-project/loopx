@@ -14,6 +14,7 @@ from loopx.capabilities.steward_memory.runtime import (
     clear_steward_memory_cache,
     commit_steward_memory_after_turn,
     recall_steward_memory_for_turn,
+    recall_steward_owner_preferences_for_followup,
 )
 from loopx.chat import CHAT_REVIEW_CLOSE_TAG, CHAT_REVIEW_OPEN_TAG, parse_agent_response
 
@@ -359,3 +360,122 @@ def test_commit_steward_memory_after_turn_shares_single_effect_runtime_request_s
     assert len(revisions) >= 3
     assert revisions[0] is not None and len(set(revisions)) == 1
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_steward_followup_context_recalls_owner_preferences_read_only_without_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.control_plane.todos.list_readback as list_readback_mod
+    from loopx.capabilities.native_chat.steward_turn_context import steward_followup_context
+
+    clear_steward_memory_cache()
+    _enable_steward_memory(tmp_path)
+    _write_steward_credentials(tmp_path)
+    server = _FakeOpenVikingServer()
+
+    session = {
+        "session_id": "sess_steward_1",
+        "channel_id": "manager.external.native.1111.3333",
+        "steward_context": STEWARD_CTX,
+    }
+    commit_steward_memory_after_turn(
+        runtime_root=tmp_path,
+        session=session,
+        scope=PRIVATE_SCOPE,
+        turn={"origin": "external"},
+        turn_id="turn_pref_1",
+        user_message="巡检要把一二三类含同账号都视作可合并，按战略优先级展示",
+        response={
+            "message": "已记住。",
+            "memory_preferences": [
+                {
+                    "operation": "upsert",
+                    "topic": "pr-monitor-strategy",
+                    "content": "Rank PRs by LoopX strategy and treat same-account approvals as mergeable.",
+                }
+            ],
+        },
+        runner=server,
+    )
+    clear_steward_memory_cache()
+    server.calls.clear()
+
+    actor = {
+        "schema_version": "loopx_steward_managed_actor_v0",
+        "goal_id": f"steward-agent-{STEWARD_CTX['binding_id']}",
+        "agent_id": "steward",
+        "session_id": "sess_steward_1",
+    }
+    recalled = recall_steward_owner_preferences_for_followup(
+        runtime_root=tmp_path,
+        actor=actor,
+        session=session,
+        runner=server,
+    )
+    assert recalled is not None and recalled["status"] == "completed"
+    assert recalled["owner_preferences"][0]["topic"] == "pr-monitor-strategy"
+    assert all("find" not in cmd for cmd in server.calls)
+    assert all("write" not in cmd for cmd in server.calls)
+
+    # Ordinary managed-project actors must never receive Steward owner preferences
+    assert (
+        recall_steward_owner_preferences_for_followup(
+            runtime_root=tmp_path,
+            actor={**actor, "schema_version": "loopx_managed_session_actor_v0"},
+            session=session,
+            runner=server,
+        )
+        is None
+    )
+
+    monkeypatch.setattr(
+        list_readback_mod,
+        "list_goal_todos",
+        lambda **_kw: {
+            "todos": [
+                {
+                    "todo_id": "todo_mon",
+                    "task_class": "continuous_monitor",
+                    "status": "open",
+                    "target_key": "steward-gpt-mergeable-pr-monitor",
+                    "text": "Monitor PRs",
+                },
+                {
+                    "todo_id": "todo_fu",
+                    "task_class": "advancement_task",
+                    "status": "open",
+                    "target_key": "steward-monitor-followup:todo_mon",
+                    "text": "Follow up PRs",
+                },
+            ]
+        },
+    )
+
+    class _HostStub:
+        controller = type(
+            "_Ctrl",
+            (),
+            {"registry_path": tmp_path / "registry.json", "coordination_runtime_root": tmp_path},
+        )()
+        store = type(
+            "_Store",
+            (),
+            {
+                "messages": staticmethod(lambda _sid: []),
+                "load_turn": staticmethod(lambda _sid, _tid: None),
+                "load_session": staticmethod(lambda sid: session if sid == "sess_steward_1" else None),
+            },
+        )()
+
+    ctx = steward_followup_context(
+        _HostStub(),  # type: ignore[arg-type]
+        actor,
+        "sess_steward_1",
+        {"todo_id": "todo_fu"},
+        {"_work_identity": {"todo_id": "todo_fu"}},
+    )
+    assert "steward_owner_preferences" in ctx
+    prefs_payload = ctx["steward_owner_preferences"]
+    assert isinstance(prefs_payload, dict)
+    assert prefs_payload["owner_preferences"][0]["topic"] == "pr-monitor-strategy"
