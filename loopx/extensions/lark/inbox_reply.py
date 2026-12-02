@@ -413,12 +413,15 @@ def _source_thread_readback_matches(
     source_event: Mapping[str, Any] | None,
 ) -> bool | None:
     source = source_event or {}
-    expected_root = str(source.get("root_id") or source.get("parent_id") or source_message_id).strip()
-    if (not expected_root or message.get("chat_id") != chat_id
-            or message.get("message_id") in (source_message_id, expected_root)
-            or message.get("root_id") not in (None, "", expected_root)):
-        return False
     expected_thread = source.get("thread_id")
+    expected_root = source.get("root_id")
+    if not expected_root and not expected_thread and not source.get("parent_id"):
+        # A reply can promote a top-level source into a thread.
+        expected_root = source_message_id
+    if (not source_message_id or message.get("chat_id") != chat_id
+            or message.get("message_id") in (source_message_id, expected_root)
+            or (expected_root and message.get("root_id") not in (None, "", expected_root))):
+        return False
     if expected_thread and message.get("thread_id") not in (None, "", expected_thread):
         return False
     raw_position = message.get("thread_message_position")
@@ -429,6 +432,8 @@ def _source_thread_readback_matches(
     if parents and any(parent != source_message_id for parent in parents):
         return False
     if not parents or (position and re.fullmatch(r"[0-9]{1,12}", position) is None):
+        return None
+    if not expected_root and (not expected_thread or message.get("thread_id") != expected_thread):
         return None
     return True
 

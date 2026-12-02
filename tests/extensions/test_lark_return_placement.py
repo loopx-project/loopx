@@ -27,8 +27,8 @@ def _receiver(ledger, event, case, scan_day):
     with closing(sqlite3.connect(ledger)) as db, db:
         db.execute("create table received(id integer primary key, chat text, parent text, content text, key text, operation text, day int)")
     source_id = event["message_id"]
-    source_root = event.get("root_id")
-    threaded = source_root is not None
+    threaded = "thread_id" in event
+    source_root = event.get("root_id") or ("om_original_root" if threaded else None)
     sent_as_reply = {"reply-to-in-main-chat", "position-zero-in-main-chat"}
     operation = "+messages-reply" if threaded else "+messages-send"
     reads = []
@@ -93,10 +93,14 @@ def _receiver(ledger, event, case, scan_day):
                     observed["reply_to"] = "om_other_source"
                 if case == "parent-with-main-chat-position":
                     observed["thread_message_position"] = "-1"
-            elif case in {"cli-thread-only", "wrong-parent-in-same-thread", "missing-raw-parent"}:
+            elif case in {"cli-thread-only", "wrong-parent-in-same-thread", "missing-raw-parent"} or case.startswith("nested-source-"):
                 observed.update(thread_id=event["thread_id"], thread_message_position="2")
                 if raw and case != "missing-raw-parent":
                     observed.update(parent_id=parent, root_id=source_root)
+                    if case == "nested-source-without-raw-thread":
+                        del observed["thread_id"]
+                    elif case == "nested-source-wrong-thread":
+                        observed["thread_id"] = "omt_unrelated"
             if case == "missing-chat" and day < 4:
                 del observed["chat_id"]
             reads.append({"day": day, "message": mid, "raw": raw,
@@ -127,11 +131,17 @@ def _receiver(ledger, event, case, scan_day):
     ("cli-thread-only", True, "verified"),
     ("wrong-parent-in-same-thread", True, "conflict"),
     ("missing-raw-parent", True, "unknown"),
+    ("nested-source-without-root", True, "verified"),
+    ("nested-source-without-raw-thread", True, "unknown"),
+    ("nested-source-wrong-thread", True, "conflict"),
 ], ids=lambda value: value if isinstance(value, str) else None)
 def test_explicit_placement_can_only_verify_the_original_result(tmp_path, case, threaded, verdict):
     kwargs, _, bindings = topic_fixture._manager_fixture(tmp_path)
     root = tmp_path / "runtime"
     event = _source_message(threaded)
+    if case.startswith("nested-source-"):
+        del event["root_id"]
+        event["parent_id"] = "om_intermediate_parent"
     targets = read_goal_channel_targets(kwargs["target_path"])
     ingress = decide_lark_topic_event(target_payload=targets, binding_payloads={"goal-alpha": bindings}, event=event)["route"]
     config, _ = _inbox_config(runtime_root=root, route=ingress, target_payload=targets)
