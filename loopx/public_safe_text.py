@@ -368,6 +368,13 @@ PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE = (
     r"\bpypi-[a-z0-9_-]{20,}|"
     r"\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b"
 )
+_URL_USERINFO_CREDENTIAL_PATTERN_SOURCE = (
+    r"\b[a-z][a-z0-9+.-]*://[^/\s:@`'\"<>]+:[^/\s@`'\"<>]+@[^\s`'\"<>]*"
+)
+_PRESENTATION_COMPOUND_CREDENTIAL_ASSIGNMENT_SOURCE = (
+    r"\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|secret[_-]?key|refresh[_-]?token"
+    r"|[a-z0-9_]+[_-](?:pass" + r"word|sec" + r"ret))[\"']?\s*[:=]"
+)
 PRESENTATION_PUBLIC_BOUNDARY_PATTERNS: tuple[
     tuple[str, re.Pattern[str]], ...
 ] = (
@@ -404,6 +411,31 @@ PRESENTATION_PUBLIC_BOUNDARY_PATTERNS: tuple[
         "provider token",
         re.compile(r"(?i)(?:" + PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE + r")"),
     ),
+    # Refs #9424: share the canonical credential-value shapes already owned by
+    # this module so presentation boundaries cannot certify raw Bearer/Basic
+    # tokens, labeled/compound credential assignments, connector/quoted values,
+    # or URL userinfo as public-safe while preserving distinct labels for
+    # Basic auth and existing credential-assignment/provider-token rules.
+    (
+        "basic-auth credential value",
+        _BASIC_CREDENTIAL_VALUE,
+    ),
+    (
+        "credential value",
+        re.compile(
+            r"(?i)(?:"
+            + CONNECTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
+            + "|"
+            + QUOTED_CREDENTIAL_VALUE_SHAPE_PATTERN.pattern
+            + "|"
+            + LABELED_CREDENTIAL_ASSIGNMENT_PATTERN.pattern
+            + "|"
+            + _URL_USERINFO_CREDENTIAL_PATTERN_SOURCE
+            + "|"
+            + _PRESENTATION_COMPOUND_CREDENTIAL_ASSIGNMENT_SOURCE
+            + r")"
+        ),
+    ),
 )
 # Refs #5136: one definition for "this string carries a raw remote location".
 # Three validators each restated the same scheme list, and the canonical
@@ -411,7 +443,8 @@ PRESENTATION_PUBLIC_BOUNDARY_PATTERNS: tuple[
 REMOTE_LOCATION_SURFACE_PATTERN = re.compile(r"(?i)\b(?:https?|file|s3|gs|tos|hdfs)://")
 SECRET_LIKE_SURFACE_PATTERN = re.compile(
     r"(?i)(?:\bbearer\s+[a-z0-9._~+/=-]{16,}|"
-    r"\b[a-z][a-z0-9+.-]*://[^/\s:@`'\"<>]+:[^/\s@`'\"<>]+@[^\s`'\"<>]*|"
+    + _URL_USERINFO_CREDENTIAL_PATTERN_SOURCE
+    + r"|"
     r"\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+|"
     r"\b(?:ak|sk)[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+|"
     r"(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|"
