@@ -20,18 +20,17 @@ export function parseIsoTimestamp(value: string): Date | null {
     secondText ?? "0",
     (fraction ?? "").slice(0, 3).padEnd(3, "0") || "0",
   ].map(Number);
-  const endOfDay = hour === 24;
-  if (
-    endOfDay &&
-    (minute !== 0 || second !== 0 || (fraction !== undefined && /[1-9]/u.test(fraction)))
-  ) return null;
-  const calendarHour = endOfDay ? 0 : hour;
+  // Hour 24 is not a clock field. Rewriting it to 00:00 lets the calendar
+  // check pass, and Date.parse then rolls the original text to the next
+  // midnight. Python and the Todo codec reject the token; a scheduler
+  // interval or an active lease deadline must not move with that rollover.
+  if (hour === 24) return null;
   const calendar = new Date(0);
-  calendar.setUTCHours(calendarHour, minute, second, millisecond);
+  calendar.setUTCHours(hour, minute, second, millisecond);
   calendar.setUTCFullYear(year, month - 1, day);
   if (
     calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 ||
-    calendar.getUTCDate() !== day || calendar.getUTCHours() !== calendarHour ||
+    calendar.getUTCDate() !== day || calendar.getUTCHours() !== hour ||
     calendar.getUTCMinutes() !== minute || calendar.getUTCSeconds() !== second ||
     calendar.getUTCMilliseconds() !== millisecond
   ) return null;

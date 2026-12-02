@@ -877,16 +877,23 @@ def test_resolve_advancement_turn_id_handles_selection_deferral_and_precommit_re
         _FakeStore({base_cid: deferred_turn, adm_cid: precommit_turn}), actor, todo, now=now_after_cooldown
     ) == (adm_tok + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
 
+    host_effects = {
+        **deferred_turn["response"]["native_loopx"]["effects"],
+        "host_invoked": True,
+    }
     host_invoked_deferred = {
         **deferred_turn,
         "response": {
             "native_loopx": {
                 **deferred_turn["response"]["native_loopx"],
-                "effects": {**deferred_turn["response"]["native_loopx"]["effects"], "host_invoked": True},
+                "effects": host_effects,
             },
         },
     }
-    assert resolve_advancement_turn_id(_FakeStore({base_cid: host_invoked_deferred}), actor, todo, now=now_after_cooldown) is None
+    host_invoked_store = _FakeStore({base_cid: host_invoked_deferred})
+    assert resolve_advancement_turn_id(host_invoked_store, actor, todo, now=now_after_cooldown) == pre_tok
+    host_effects["state_written"] = True
+    assert resolve_advancement_turn_id(host_invoked_store, actor, todo, now=now_after_cooldown) is None
 
     # Pre-commit failure on base followed by zero-effect deferral on .precommit-retry unlocks .precommit-retry.admission-retry once.
     store_after_precommit_deferred = _FakeStore({base_cid: precommit_turn, pre_cid: deferred_turn})

@@ -654,9 +654,11 @@ def test_standalone_project_previews_use_their_declared_runtime_when_defaults_co
         paths.global_registry_path(root).write_text('{"goals": []}', encoding="utf-8")
     assert paths.default_runtime_route()["status"] == "conflict"
 
+    enclosing_checkout = tmp_path / "enclosing-checkout"
+    subprocess.run(["git", "init", "--quiet", str(enclosing_checkout)], check=True, capture_output=True)
     goal_id = "standalone-route"
     project, _ = _write_onboarding_goal(
-        tmp_path, goal_id=goal_id, registered_agents=["local-agent", "other-agent"],
+        enclosing_checkout, goal_id=goal_id, registered_agents=["local-agent", "other-agent"],
     )
     registry = project / ".loopx" / "registry.json"
     configured = json.loads(registry.read_text(encoding="utf-8"))
@@ -686,6 +688,11 @@ def test_standalone_project_previews_use_their_declared_runtime_when_defaults_co
         else:
             argv = shlex.split(guard)
             assert Path(argv[argv.index("--registry") + 1]) == registry.resolve()
+            activate = shlex.split(packet["host_loop_activation"]["activation_input_command"])
+            assert main(activate[1:]) == 0
+            heartbeat = json.loads(capsys.readouterr().out)
+            assert heartbeat["ok"] is True
+            assert heartbeat["goal_id"] == goal_id and heartbeat["agent_id"] == "local-agent"
     assert registry.read_bytes() == original
 
     unconnected = tmp_path / "unconnected"
