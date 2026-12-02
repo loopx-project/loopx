@@ -177,6 +177,18 @@ def explore_turn_context(
         for row in todos.get("todos", [])] if yardstick else []
     sources = []
     if yardstick and graph:
+        if todo_id is not None and result_node is None and preferred_yardstick_todo_id is None:
+            from ...control_plane.work_items.replan_context_codec import todo_stride_meta_goal_index
+
+            # Carry binding facts only for a task with a question source. The
+            # opening matches the actual question from its captured decision.
+            try:
+                question_index = todo_stride_meta_goal_index(
+                    runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id, agent_id=agent_id, goal_ref=goal)
+            except OSError:
+                question_index = None
+            if question_index is not None:
+                preferred_yardstick_todo_id = todo_id
         sources = project_work_yardstick_sources(events=events, projection=projection,
             goal_id=goal_id, agent_id=agent_id, work_todos=work_todos, enabled=yardstick,
             todo_id=todo_id, result_node=result_node, preferred_yardstick_todo_id=preferred_yardstick_todo_id)

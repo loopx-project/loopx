@@ -281,16 +281,26 @@ def project_todo_stride_meta_goal(
     return cast(dict[str, Any], result)
 
 
-def read_todo_stride_meta_goal(
-    *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str | None = None,
-    goal_ref: Mapping[str, Any] | None = None, include_evidence: bool = False,
-) -> dict[str, Any] | None:
+def todo_stride_meta_goal_index(
+    *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str | None,
+    goal_ref: Mapping[str, Any] | None,
+) -> Path | None:
+    """Locate a recorded source without reading history or deciding if its question is open."""
     goal_id = validate_goal_id_path_segment(goal_id)
     index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
     source = _meta_goal_source_directory(index_path, goal_id, todo_id, goal_ref)
     if agent_id is not None:
         source /= hashlib.sha256(agent_id.encode()).hexdigest()
-    if not source.exists():
+    return index_path if source.exists() else None
+
+
+def read_todo_stride_meta_goal(
+    *, runtime_root: Path, goal_id: str, todo_id: str, agent_id: str | None = None,
+    goal_ref: Mapping[str, Any] | None = None, include_evidence: bool = False,
+) -> dict[str, Any] | None:
+    index_path = todo_stride_meta_goal_index(runtime_root=runtime_root, goal_id=goal_id,
+        todo_id=todo_id, agent_id=agent_id, goal_ref=goal_ref)
+    if index_path is None:
         return None
 
     from ...history import load_index_snapshot

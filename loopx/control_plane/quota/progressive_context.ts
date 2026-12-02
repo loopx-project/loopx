@@ -1308,8 +1308,10 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);
   const work = ["interaction_contract", "agent_channel", "work_context"];
+  const workQuestion = object(object(channel?.work_context)?.stride_meta_goal);
+  const measuredQuestion = object(workQuestion?.meta_goal)?.measurement_basis !== undefined;
   include(...work, "instruction");
-  if (normalWork && object(channel?.work_context)?.stride_meta_goal) {
+  if (normalWork && workQuestion && !measuredQuestion) {
     include(...work, "stride_meta_goal");
   }
   if (deferredReentry) {
@@ -1326,6 +1328,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include(...work, "sources", index, "content", "unfinished_delegations", "return_attention");
     }
   }
+  if (normalWork && measuredQuestion) include(...work, "stride_meta_goal");
   const selectedTodo = object(context.selected_todo);
   const identityAgent = object(context.agent_identity)?.agent_id;
   const agentId = context.agent_id ?? identityAgent;
@@ -1370,7 +1373,11 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       }
       const cues = graph?.work_yardsticks;
       if (Array.isArray(cues)) {
-        const current = cues.findIndex(cue => object(cue)?.todo_id === selectedTodo.todo_id);
+        const current = cues.findIndex(value => {
+          const cue = object(value);
+          return cue && cue.todo_id === selectedTodo.todo_id && (!workQuestion || workQuestion.agent_id === agentId
+            && object(workQuestion.meta_goal)?.todo_id === selectedTodo.todo_id && matchesQuestionYardstick(workQuestion, cue));
+        });
         if (current >= 0) include(...graphPath, "work_yardsticks", current);
       }
       break;
