@@ -254,7 +254,12 @@ def run_oar_operation_host(
 
         opened = client.open_session(open_params)
         session_key = str(opened["session_key"])
-        native_session_id = str(opened.get("native_session_id") or session_id)
+        native_session_id = opened.get("native_session_id")
+        if not isinstance(native_session_id, str) or not native_session_id.strip() or (
+            binding and native_session_id != session_id
+        ):
+            client.close_session(session_key)
+            raise ValueError("OAR did not return the selected native operation session")
         if not binding:
             session_id = native_session_id
             route = operations.operation_executor_route(

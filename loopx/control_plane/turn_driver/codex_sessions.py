@@ -233,6 +233,7 @@ def _store_codex_cli_session(
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
     operation_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
     ordinary_dsh: bool = False,
@@ -299,6 +300,7 @@ def _store_codex_cli_session(
             session_id=session_id,
             goal_ref=goal_ref,
             operation_profile_digest=operation_profile_digest,
+            operation_transport=operation_transport,
             operation_model=operation_model,
             operation_reasoning_effort=operation_reasoning_effort,
             ordinary_dsh=ordinary_dsh,
@@ -326,6 +328,7 @@ class ManagedOperationSession:
     original: dict[str, Any] | None
     goal_ref: Mapping[str, Any] | None
     profile_digest: str
+    transport: str
     model: str
     reasoning_effort: str
     goal_admission: FirstPartyHostGoalAdmission | None
@@ -335,6 +338,7 @@ class ManagedOperationSession:
             values: dict[str, Any] = dict(
                 lineage=self.lineage, host=self.host, session_id=session_id,
                 goal_ref=self.goal_ref, operation_profile_digest=self.profile_digest,
+                operation_transport=self.transport,
                 operation_model=self.model, operation_reasoning_effort=self.reasoning_effort,
             )
             if self.host == "dsh":
@@ -394,7 +398,7 @@ def select_managed_operation_session(
         )
     return ManagedOperationSession(
         runtime_root, dict(lineage), host, binding, original, request.get("goal_ref"),
-        profile_digest, model, reasoning_effort, goal_admission,
+        profile_digest, transport, model, reasoning_effort, goal_admission,
     )
 
 
@@ -434,6 +438,7 @@ def _write_codex_cli_session(
     goal_ref: Mapping[str, Any] | None = None,
     session_profile_digest: str | None = None,
     operation_profile_digest: str | None = None,
+    operation_transport: str | None = None,
     operation_model: str | None = None,
     operation_reasoning_effort: str | None = None,
     ordinary_dsh: bool = False,
@@ -484,7 +489,7 @@ def _write_codex_cli_session(
             if checkpoint_model_transition is not None:
                 payload["checkpoint_model_transition"] = dict(checkpoint_model_transition)
             if operation_profile_digest is not None:
-                payload["operation_transport"] = (
+                payload["operation_transport"] = operation_transport or (
                     "dsh-native-operation-tools-v0" if host == "dsh"
                     else "app-server-operation-tools-v0"
                 )

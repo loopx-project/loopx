@@ -346,3 +346,60 @@ def test_codex_app_server_resolves_ref_and_freezes_profile_while_inline_remains_
     source.path.write_bytes(source.path.read_bytes() + b" ")
     with pytest.raises(ValueError, match="content changed"):
         run_codex_operation_host(resumed, **options)
+
+
+@pytest.mark.parametrize(("host", "transport", "other"), [
+    ("dsh", "oar-dsh-operation-mcp-v0", "dsh-native-operation-tools-v0"),
+    ("codex-cli", "oar-codex-operation-mcp-v0", "app-server-operation-tools-v0"),
+])
+def test_oar_session_resumes_only_its_recorded_operation_transport(tmp_path, host, transport, other):
+    from loopx.control_plane.turn_driver.codex_sessions import _lineage, select_managed_operation_session
+
+    request = _managed_operation_turn_request()
+    options = dict(request=request, lineage=_lineage(request), host=host,
+                   profile_digest="a" * 64, model="fixture-model", reasoning_effort="high")
+    select_managed_operation_session(tmp_path, transport=transport, **options).store("owned-session")
+    request["session"]["action"] = "resume"
+    selected = select_managed_operation_session(tmp_path, transport=transport, **options)
+    assert selected.binding["session_id"] == "owned-session"
+    with pytest.raises(ValueError, match="profile changed"):
+        select_managed_operation_session(tmp_path, transport=other, **options)
+
+
+@pytest.mark.parametrize("returned_id", ["replacement-session", None])
+def test_oar_refuses_missing_or_replaced_native_session_before_prompt(tmp_path, returned_id):
+    from loopx.control_plane.turn_driver.oar_operation_host import run_oar_operation_host
+
+    class Client:
+        native_id = "original-session"
+
+        def __init__(self):
+            self.prompts = []
+            self.closed = []
+
+        def open_session(self, params):
+            if self.prompts:
+                assert params["resume"] == "original-session"
+            return {"session_key": "fixture-key", "native_session_id": self.native_id}
+
+        def prompt(self, params, *, timeout):
+            self.prompts.append(params["sessionKey"])
+            return {"text": "{}"}
+
+        def close_session(self, key):
+            self.closed.append(key)
+
+    service, store = fixtures.service(tmp_path)
+    client = Client()
+    request = _managed_operation_turn_request()
+    options = dict(host="dsh", runtime_id="dsh", runtime_root=store.root.parent.parent,
+                   registry_path=service.registry_path, project=tmp_path / "project",
+                   dsh_home=tmp_path / "dsh", max_tokens=64, provider="deepseek-official",
+                   model="fixture-model", reasoning_effort="high", oar_client=client)
+    run_oar_operation_host(request, **options)
+    request["session"]["action"] = "resume"
+    client.native_id = returned_id
+    with pytest.raises(ValueError, match="selected native operation session"):
+        run_oar_operation_host(request, **options)
+    assert client.prompts == ["fixture-key"]
+    assert client.closed == ["fixture-key", "fixture-key"]
