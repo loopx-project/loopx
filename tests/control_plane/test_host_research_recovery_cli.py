@@ -94,10 +94,19 @@ from hashlib import sha256
 from pathlib import Path
 from shlex import split
 import subprocess
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.entrypoint import main as loopx_main
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 request=json.loads(Path(sys.argv[1]).read_text())
-def cli(*args):
+def cli(*args,via_subprocess=False):
+    if via_subprocess:
+        result=subprocess.run([sys.executable,"-m","loopx.cli","--registry",request["registry"],
+            "--runtime-root",request["runtime"],"--format","json",*args],capture_output=True,text=True,timeout=60)
+        payload=read_cli_policy_payload(result.stdout,returncode=result.returncode)
+        if result.returncode:
+            Path(request["result"]).write_text(json.dumps({"failed_command":args,"result":payload,"stderr":result.stderr}))
+        assert result.returncode==0,payload
+        return payload
     stdout,stderr=io.StringIO(),io.StringIO()
     returncode=0
     try:
@@ -112,7 +121,7 @@ def cli(*args):
     assert returncode==0,payload
     return payload
 guard=cli("quota","should-run","--runtime-profile","generic_cli","--goal-id",request["goal"],
-          "--agent-id",request["agent"],"--turn-instance-id",request["review_turn"])
+          "--agent-id",request["agent"],"--turn-instance-id",request["review_turn"],via_subprocess=True)
 assert guard["effective_action"]=="autonomous_replan_required",guard
 identity=guard["heartbeat_receipt"]["settlement_identity"]
 assert identity["replan_obligation_id"]==request["obligation"],guard
@@ -146,13 +155,16 @@ vision_path=artifact.with_suffix(".vision.json")
 vision_path.write_text(json.dumps(vision))
 binding=["--goal-id",request["goal"],"--agent-id",request["agent"],
          "--turn-instance-id",identity["turn_instance_id"],"--replan-obligation-id",identity["replan_obligation_id"]]
-refreshed=cli("refresh-state",*binding,"--classification","bounded_research_review",
-    "--delivery-batch-scale","implementation","--delivery-outcome","outcome_progress",
-    "--agent-vision-json",str(vision_path),"--progress-result-class","no_followup",
-    "--progress-coverage-scope-id","original-probe","--progress-coverage-complete",
-    "--progress-evidence-id",evidence,"--no-global-sync","--suppress-external-sinks")
-assert refreshed["settlement_progress"]["state"]=="spend_required",refreshed
-spent=cli("quota","spend-slot",*binding,"--slots","1","--source","heartbeat","--execute")
+try:
+    refreshed=cli("refresh-state",*binding,"--classification","bounded_research_review",
+        "--delivery-batch-scale","implementation","--delivery-outcome","outcome_progress",
+        "--agent-vision-json",str(vision_path),"--progress-result-class","no_followup",
+        "--progress-coverage-scope-id","original-probe","--progress-coverage-complete",
+        "--progress-evidence-id",evidence,"--no-global-sync","--suppress-external-sinks")
+    assert refreshed["settlement_progress"]["state"]=="spend_required",refreshed
+finally:
+    restart_effect_runtime(wait_for_exit=True)
+spent=cli("quota","spend-slot",*binding,"--slots","1","--source","heartbeat","--execute",via_subprocess=True)
 assert spent["settlement_progress"]["state"]=="settled",spent
 Path(request["result"]).write_text(json.dumps({"identity":identity,"refreshed":refreshed,"spent":spent}))
 '''
@@ -288,6 +300,7 @@ def test_original_journal_recovers_before_review_host_once(tmp_path, monkeypatch
         assert json.loads(artifact.read_text())["adopted_original"] is True
         adopted = json.loads(result.read_text())
         assert adopted["identity"]["replan_obligation_id"] == obligation
+        assert adopted["spent"]["settlement_progress"]["state"] == "settled"
         assert len(_spends(index)) == 2
         for _ in range(2):
             recover_original()

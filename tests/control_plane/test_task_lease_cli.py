@@ -215,7 +215,7 @@ def test_dependency_links_replay_and_recovery_preserve_real_lease_authority(tmp_
              "--goal-id", goal, "--todo-id", task_c, "--owner", "agent-a",
              "--idempotency-key", "own-same-checkout", "--expected-version", "0",
              "--write-scope", "src/**", "--write-worktree", str(first)],
-            cwd=ROOT, timeout=60,
+            cwd=ROOT, timeout=60, via_subprocess=True,
         )
         assert markdown.returncode == 1 and "inspect_own_conflicting_lease" in markdown.stdout
         assert "Traceback" not in markdown.stderr
