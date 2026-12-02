@@ -5,9 +5,7 @@ from pathlib import Path
 
 def export_page(registry_path, runtime_root_arg, args):
     from ...paths import resolve_runtime_root
-    from ...chat_manager_context import manager_turn_context
     from ...history import load_registry
-    from .inspection import ManagerInspection, TOOL_NAME
 
     registry = load_registry(Path(registry_path))
     root = resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path)
@@ -25,7 +23,24 @@ def export_page(registry_path, runtime_root_arg, args):
         return {**agent_page(Path(registry_path), goal_ids=ids, query=args.query,
                             include_stopped=args.include_stopped, offset=args.offset, limit=args.limit),
                 "schema_version": "manager_evidence_page_v1"}
+
+    from ...cli_runtime import inspect_workspace_distribution
+
+    workspace = inspect_workspace_distribution()
+    if not workspace["ready"]:
+        return {
+            "ok": False,
+            "error": "workspace_unavailable",
+            "reason": workspace["reason"],
+            "next_action": "Install the matching loopx-workspace wheel to read this view.",
+            "rows": [],
+        }
+
+    from .inspection import ManagerInspection, TOOL_NAME
+
     if args.manager_view == "portfolio":
+        from ...chat_manager_context import manager_turn_context
+
         # Local CLI authority chooses the scope before collection; all exported
         # fields use the same audience-safe projection as the manager.
         session = {"channel_id": "manager" if ids is None else "manager.export"}

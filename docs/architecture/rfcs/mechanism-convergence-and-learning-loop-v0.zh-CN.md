@@ -253,6 +253,16 @@ File 和 SQLite 的回归覆盖结算后双向切换、原生命周期回执重�
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
 
+App 通过本机全局注册表打开原托管会话时，原生命令按注册信息解析 Goal 的来源注册表和
+runtime。Todo 选择、租约准备、声明的验证和结算均使用该来源。重放返回原 Turn，来源缺失
+时会在登记新 Turn 前拒绝。[App 托管会话回归](../../../tests/test_native_steward_turn_host.py)
+
+托管会话的日历和结果回执也由原 Goal 保存。File 与 SQLite 回归验证，来源暂不可用时
+日历任务停止准入，恢复后按原日程执行。完成回执的确认丢失并重启后，App 读回原 Task
+结果，Host 执行和扣额各一次。定时会话周报重启后复用原消息及发布游标。
+[日历任务回归](../../../tests/test_managed_session_calendar_tasks.py) ·
+[会话周报回归](../../../tests/test_native_steward_reports.py)
+
 对于已绑定 Todo 的 Turn，`turn plan`、`turn run-once` 和 `quota should-run` 通过同一个选择 owner 读取原心跳回执。依赖仍在等待时，原 Todo 的收尾命令继续可用，Host 启动被拦截。已准入的附着心跳尚无 Host 日志时，保留原 quota 恢复命令。显式指定其他 Todo 会返回 `heartbeat_receipt_identity_conflict`。收尾后原 Turn 保持关闭，新 Turn 可选择后继 Todo。[File 和 SQLite 回归](../../../tests/test_quota_bound_wait_recovery.py)
 
 `refresh-state` 在结算准入和选择写回后的 hook 前复用同一来源解析。File 和 SQLite 都能
@@ -659,6 +669,11 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 自动重试资格仍窄于显式修复后的重试；仅本次调用的查询标记不增加配置或启用，
 省略／false 保留原显式查询语义。受保护的唤醒通过同一个 typed owner 校验 Host 回传的
 尝试标识。采纳会话或判定重试资格均要求标识匹配。标识缺失或不符时，原尝试保持待确认。
+受保护的重规划使用同一观测更新 worker 状态和状态读回。存在待完成的恢复交接时，
+成功回执也须确认原始摘要。进程退出 0 但尝试或交接未经确认时，原重规划结果保持未知，
+重启后仍暂停唤醒。runtime 启动失败、返回类型化请求错误或未提供可用观测时，worker
+保留原 Host 尝试为待确认，并发布原重规划的未知结果供恢复。ACK 和扣额仍归原结算。
+[Worker 与状态读回回归](../../../tests/control_plane/test_external_worker_replan_cli.py)
 [原 worker 检查](../../../tests/test_external_scheduler_worker.py)、
 [边界检查](../../../tests/control_plane/test_host_failure_policy_transport.py)及
 [File/SQLite managed CLI](../../../tests/test_loopx_turn_managed_step.py)保持原会话重试、
@@ -671,6 +686,17 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 移回所属作用域恢复两类检查，不改变 runtime 逻辑。File/SQLite 恢复、无副作用
 重放、新 disabled 捕获拒绝及普通无证据结算现经公开 CLI 执行；此前结果保留
 其原有、更窄的覆盖范围。
+
+普通单 worker 路径保留同一状态文件，在项目注册表与全局链接之间切换时先核验已登记的
+Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_worker_observation_recovery_cli.py)
+覆盖双向切换后保留原未知尝试、来源缺失或变更时保持暂停，以及遵守 Core Stop。
+[原回执检查](../../../tests/control_plane/test_external_worker_replan_cli.py)
+验证精确的原结算和仅一次扣额后，才允许执行新准入的工作。
+
+停止写入且无活动租约时，File/SQLite 双向切换均能保留已准备的 C1 捕获。在隔离的
+软认领 Goal 中，经全局链接运行的 C4 worker 和 Turn 适配器读回原未结算操作的标识，
+并阻止启动新的 Host。捕获文件逐字节保留。原 Turn 结算扣额一次，重放零扣额，
+新 Turn 选中后继工作。
 
 后端名称也须有实际 provider 证据。共享的
 [本地 authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)

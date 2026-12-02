@@ -258,6 +258,21 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
 
+For an original managed App Session opened through a local global registry, the
+native command transport resolves the registered Goal to its source registry and
+runtime. Todo selection, lease preparation, declared validation and settlement
+use that source. Replay returns the original Turn and a missing source refuses
+a new Turn before reservation. [Managed App regression](../../../tests/test_native_steward_turn_host.py)
+
+The same Goal source holds the managed Session's calendar and result receipts.
+With File and SQLite, an unavailable source prevents a calendar Task from
+starting. Restoring the source admits the original schedule. After a lost
+completion acknowledgement and a restart, App reads back the same Task result
+with one Host execution and one debit. A scheduled Session report also reuses
+its original message and publication cursor after restart.
+[Calendar Task regression](../../../tests/test_managed_session_calendar_tasks.py) ·
+[Session report regression](../../../tests/test_native_steward_reports.py)
+
 For an existing Todo-bound Turn, `turn plan` and `turn run-once` read the original heartbeat receipt through the same selection owner as `quota should-run`. A pending dependency keeps the original Todo's closeout command and blocks Host dispatch. An admitted attached heartbeat without a Host journal retains its original quota recovery command. An explicit replacement Todo produces `heartbeat_receipt_identity_conflict`. After closeout, the original Turn stays closed and a fresh Turn can select the successor. [File and SQLite regression](../../../tests/test_quota_bound_wait_recovery.py)
 
 `refresh-state` uses the same source resolution before settlement admission
@@ -827,6 +842,15 @@ setting or activation, and omission/false retains the existing explicit query.
 The guarded wake validates the existing Host attempt echo through the same typed
 owner. Session adoption and retry eligibility require the matching attempt ID.
 A receipt with an absent or mismatched ID leaves the original attempt pending.
+The guarded replan uses this same observation for worker state and status
+readback. A successful receipt also confirms the original digest when a
+recovery handoff is pending. A zero exit with an unconfirmed attempt or handoff
+keeps the original replan outcome unknown and holds the wake across restart.
+If the runtime fails to start, reports a typed request error, or returns no
+usable observation, the worker keeps the original Host attempt pending and
+publishes the unknown replan outcome for recovery.
+Original settlement still owns acknowledgement and spend.
+[Worker and status readback regression](../../../tests/control_plane/test_external_worker_replan_cli.py)
 The [original worker](../../../tests/test_external_scheduler_worker.py),
 [boundary checks](../../../tests/control_plane/test_host_failure_policy_transport.py)
 and [File/SQLite managed CLI](../../../tests/test_loopx_turn_managed_step.py)
@@ -843,6 +867,21 @@ fixture names. Moving the existing block to its owning scope restores both
 checks without changing runtime logic. File/SQLite recovery, effect-free replay,
 new disabled capture refusal and ordinary no-evidence settlement now run through
 the public CLI; earlier results retain their original narrower coverage.
+
+With the same state file, the ordinary single-worker path verifies the registered Goal
+source before resuming across the project registry and its global link. The
+[File/SQLite worker regression](../../../tests/control_plane/test_worker_observation_recovery_cli.py)
+keeps the original unknown attempt in both restart directions, holds on a missing
+or changed source, and honors Core Stop. The
+[original-receipt check](../../../tests/control_plane/test_external_worker_replan_cli.py)
+admits successor work only after verifying the exact original settlement and its
+single debit.
+
+The prepared C1 capture also survives a quiescent File/SQLite provider cutover
+in either direction. On the isolated soft-claim Goal, the linked C4 worker and
+Turn adapter exposed the original pending effect and prevented a fresh Host
+start. The readback used the original capture bytes. Settlement appended one
+debit, replay appended none, and a fresh Turn selected the successor.
 
 Backend names also need actual provider evidence. The shared
 [local authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)

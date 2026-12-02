@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from ..capabilities.native_chat.project_context import goal_runtime_root_override
 from ..chat import redact_local_paths
 from .goal_subagent_api import goal_subagent_configuration_enabled
 from .workspace_directory import workspace_goal_directory
@@ -59,14 +60,10 @@ def goal_read_runtime_root(server: Any, *, registry: dict[str, Any] | None = Non
     """Keep registry source routing; Chat storage is only an unbound fallback."""
     if registry is None:
         registry = _discovery_registry(server.registry_path)
-    if registry.get("common_runtime_root") or registry.get("registry_role") == "global-local":
-        # Passing the coordinator's resolved root as an explicit override
-        # suppresses the collector's per-Goal source_registry routing. A
-        # global directory may contain Goals owned by different runtimes.
-        return None
     controller = getattr(server, "runtime_controller", None)
     root = getattr(controller, "coordination_runtime_root", None)
-    return str(root) if root is not None else server.runtime_root_override
+    fallback = root if root is not None else getattr(server, "runtime_root_override", None)
+    return goal_runtime_root_override(registry, fallback)
 
 
 def _goal_task_map(server: Any, goal_id: str) -> dict[str, Any] | None:
