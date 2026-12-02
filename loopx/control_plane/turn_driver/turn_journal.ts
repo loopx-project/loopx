@@ -12,6 +12,7 @@ import {
   type EffectTurn,
 } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { parseExactGoalRef } from "../goals/goal_instance_identity.ts";
 import { preparedAttemptViolation } from "./turn_journal_attempt_contract.ts";
 import { recordedTurnEffects, type RecordedTurnEffects } from "./turn_journal_effect_readback.ts";
@@ -603,7 +604,7 @@ function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boole
   const host = asObject(plan.host);
   if (!Object.hasOwn(host, "codex_role_preview")) return !Object.hasOwn(journal, "codex_role_observation");
   if (host.kind !== "codex-cli" || host.execution_mode !== "isolated-headless"
-      || typeof host.codex_role_preview !== "string" || !/^[0-9a-f]{64}$/.test(host.codex_role_preview)) return false;
+      || typeof host.codex_role_preview !== "string" || !BARE_SHA256_PATTERN.test(host.codex_role_preview)) return false;
   if (!Object.hasOwn(journal, "codex_role_observation")) return true;
   const observation = asObject(journal.codex_role_observation);
   const sessions = asObject(observation.sessions);
@@ -614,7 +615,7 @@ function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boole
     && (!hasUsage || validCodexRoleTokenUsage(observation.token_usage, sessions))
     && (!hasControllerInput || (Object.hasOwn(sessions, "worker")
       && typeof observation.controller_input_sha256 === "string"
-      && /^[0-9a-f]{64}$/.test(observation.controller_input_sha256)))
+      && BARE_SHA256_PATTERN.test(observation.controller_input_sha256)))
     && Number.isSafeInteger(observation.attempt) && observation.attempt === 1
     && observation.attempt === journal.host_attempt_count
     && Object.hasOwn(sessions, "controller")
