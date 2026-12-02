@@ -107,12 +107,16 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 
 
 class _SelectedParseRejected(Exception):
-	"""Signal that the complete parser must render the canonical diagnostic."""
+	"""A usage error from a command-specific parser."""
+
+	def __init__(self, parser: LoopXArgumentParser, message: str) -> None:
+		super().__init__(message)
+		self.parser = parser
 
 
 class _SelectedArgumentParser(LoopXArgumentParser):
 	def error(self, message: str) -> None:
-		raise _SelectedParseRejected(message)
+		raise _SelectedParseRejected(self, message)
 
 
 def report_json_text(payload: object) -> str:
@@ -1370,15 +1374,14 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 		if command == "history" and args.history_action is not None and not _standalone_core():
 			# Select ordinary reads; maintenance keeps its complete original route.
 			return _run_full_cli(raw_argv)
-		if command == "capability":
-			if args.capability_command not in _CAPABILITY_DISCOVERY_COMMANDS:
-				return _run_full_cli(raw_argv)
-			try:
-				return _dispatch_selected(args, raw_argv)
-			except _SelectedParseRejected:
-				# Catalog/manifest refusals use their canonical argparse diagnostic.
-				return _run_full_cli(raw_argv)
-		return _dispatch_selected(args, raw_argv)
+		if command == "capability" and args.capability_command not in _CAPABILITY_DISCOVERY_COMMANDS:
+			return _run_full_cli(raw_argv)
+		try:
+			return _dispatch_selected(args, raw_argv)
+		except _SelectedParseRejected as exc:
+			# The handler already selected the parser that owns the diagnostic.
+			# Render its usage without loading the facade or invoking the handler again.
+			LoopXArgumentParser.error(exc.parser, str(exc))
 	return _run_full_cli(raw_argv)
 
 
