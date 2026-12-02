@@ -100,10 +100,10 @@ def receiver_work_observations(root, registry_path, items):
     for item in items:
         work = read_linked_work(root, registry_path, item, todos_cache, include_core_details=True)
         observations.append({
+            "work_reassigned": work["work_reassigned"],
             "kind": item["inbox_state"], "recorded_decision": item["recorded_decision"],
             "linked_todos": work["linked_todos"], "evidence_refs": work["evidence_refs"],
             "evidence_unavailable": work["evidence_unavailable"],
-            "work_reassigned": work["work_reassigned"],
         })
         if work["warnings"]:
             item.setdefault("warnings", []).extend(work["warnings"])
