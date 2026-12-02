@@ -76,3 +76,16 @@ With lock filenames omitted from both fixtures, the 10k p95 values were 8,143.18
 Eight concurrent callers sent 128 requests per trial to one Goal in three trials. The median of the three successful-send p99 values was 3.08 s for File and 2.46 s for SQLite. Each backend had one Goal-lock timeout in 384 sends. Retrying that operation with its original key produced 384 distinct requests on both backends. This measures local send and warm return-page costs. The 100k history, cold reads, provider dispatch and model-driven end-to-end latency remain open.
 
 The implementation includes an offline conversion command, `uv run --extra test python scripts/convert_peer_mailbox.py --source-snapshot SNAPSHOT --output NEW_DIRECTORY --to sqlite`. Supply a quiesced manager-context directory. Use `--to file` to reverse-export. Both directions write a new directory, keep the input, and preserve file-owned routes, assessments and turn receipts. Restore to the original runtime path when resuming path-bound cursors. The regression converts a conversation containing an acknowledged result and a pending update in both directions, reads it through the CLI, and rejects a conflicting return route. A separate CLI process from the pre-refactor checkout read exactly the pending update after reverse export. Production admission fencing and live cutover remain operator steps.
+
+### SQLite return-page follow-up
+
+The original SQLite candidate left a kernel-lock filename in the legacy sender directory for every operation. A V8 profile at 10k history placed synchronous directory enumeration first by self time. The revised publisher takes the sender-operation fence in a separate directory. The reader filters legacy sidecars before sorting. Offline conversion drops identifiable obsolete lock files from the new snapshot and preserves the source. Upgrade every writer before resuming publication.
+
+The table compares the original SQLite candidate with the revised reader on the same local disk. Each synthetic history held 100 pending results at the tail. All three layouts returned the same 20 request IDs in order. Four alternating trials contributed ten warm reads per configuration each. Times are p50 / p95 milliseconds.
+
+| SQLite history | Before | Revised reader, old lock files retained | Revised reader, locks outside index |
+|---|---:|---:|---:|
+| 10,000 | 14.36 / 15.92 | 11.68 / 12.62 | 3.76 / 4.67 |
+| 100,000 | 107.61 / 120.78 | 86.18 / 94.63 | 3.49 / 4.41 |
+
+At eight concurrent senders, three trials of 128 requests gave median successful-send p99 of 4.05 s before and 4.31 s after. Timeout counts were 0 and 2 respectively. Same-key retries recovered both requests and both versions produced 384 distinct requests. These trials support a warm read improvement. Write latency varied across trials. The 100k File baseline, cold cache, external dispatch and model-driven latency remain open.
