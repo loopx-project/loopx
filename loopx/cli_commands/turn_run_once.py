@@ -867,9 +867,7 @@ def execute_turn_run_once(
             if isinstance(planned_session_info.get("context_policy"), Mapping)
             else {}
         )
-        planned_binding_scope = str(
-            planned_context_policy.get("binding_scope") or getattr(args, "session_scope", "agent")
-        )
+        planned_binding_scope = str(planned_context_policy.get("binding_scope") or "todo")
         planned_turn_key = str(transaction.get("turn_key") or "") or None
         on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
         if args.execute and strategy_config.get("mode") == "auto":
@@ -1083,6 +1081,7 @@ def execute_turn_run_once(
                 session_scope=planned_binding_scope,
                 strategy_config=strategy_config,
                 turn_result=result,
+                todo_id=settlement_identity.todo_id,
                 candidate_turn_key=planned_turn_key,
             )
         if args.execute:
