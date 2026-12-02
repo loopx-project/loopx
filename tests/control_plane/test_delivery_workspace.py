@@ -6,6 +6,8 @@ import subprocess
 import pytest
 from pathlib import Path
 
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.agents import delivery_workspace
 from loopx.control_plane.agents.workspace_guard import (
     build_delivery_workspace_guard,
     capture_delivery_workspace,
@@ -134,3 +136,34 @@ def test_failed_origin_read_cannot_be_interpreted_as_missing_key(tmp_path, monke
         return original(argv, **kwargs)
     monkeypatch.setattr(owner.subprocess, "run", fail_origin_read)
     assert capture_delivery_workspace(tmp_path, local_goal_id="local-goal", local_project_root=tmp_path) is None
+
+
+def test_delivery_workspace_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {
+            "schema_version": delivery_workspace.DELIVERY_WORKSPACE_RESULT_SCHEMA,
+            "workspace": None,
+        }
+
+    monkeypatch.setattr(delivery_workspace, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    assert delivery_workspace.normalize_delivery_workspace_snapshot(None) is None
+    assert entered == []
+
+    assert (
+        delivery_workspace.build_delivery_workspace_snapshot(
+            workspace_identity="git:github.com/loopx-project/loopx",
+            identity_kind="git_repository",
+            repository_source="git",
+            workspace_kind="independent_git_worktree",
+            peer_independent_worktree_required=True,
+        )
+        is None
+    )
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

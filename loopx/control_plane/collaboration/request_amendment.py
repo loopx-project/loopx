@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .request_control_source import _execute, execute_request_control, request_amendment_snapshot
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..goals.goal_amendment_runtime import _execute_goal_amendment
 from ..projects.registry_codec import load_project_registry
 
@@ -24,6 +28,7 @@ def _root(registry: Path, supplied: Path | None) -> Path:
     return root
 
 
+@effect_runtime_request_scope()
 def request_proposal_context(*, registry_path: Path, runtime_root: Path | None, goal_ref: Mapping[str, str],
                              receiver_agent_id: str, reference: Any) -> tuple[Path, dict[str, Any]]:
     if not isinstance(reference, dict) or set(reference) != {"request_id", "request_revision", "request_digest"}:
@@ -91,6 +96,7 @@ def _finish(*, registry: Path, root: Path, ref: Mapping[str, str], receiver: str
     return result
 
 
+@effect_runtime_request_scope()
 def execute_request_amendment(*, registry_path: Path, runtime_root: Path | None, goal_ref: Mapping[str, str],
                               receiver_agent_id: str, parameters: Mapping[str, Any], execute: bool) -> dict[str, Any]:
     if set(parameters) != {"source_request", "operation_id", "proposal_id", "proposal_digest"}:
@@ -142,6 +148,7 @@ def execute_request_amendment(*, registry_path: Path, runtime_root: Path | None,
         actor=receiver_agent_id, snapshot=snapshot, reservation=reservation, execute=True, attempt_observation=observation)
 
 
+@effect_runtime_request_scope()
 def recover_request_amendment(*, registry_path: Path, runtime_root: Path, goal_ref: Mapping[str, str],
                               receiver_agent_id: str, request_id: str, actor_agent_id: str | None,
                               execute: bool = False) -> dict[str, Any]:
@@ -165,6 +172,7 @@ def recover_request_amendment(*, registry_path: Path, runtime_root: Path, goal_r
         actor=actor_agent_id, snapshot=snapshot, reservation=reservation, execute=execute, attempt_observation=observation)
 
 
+@effect_runtime_request_scope()
 def control_request(*, registry_path: Path, runtime_root: Path, goal_ref: Mapping[str, str],
                     receiver_agent_id: str, request_id: str, actor_agent_id: str | None,
                     operation: str, parameters: Mapping[str, Any] | None = None, execute: bool = False) -> dict[str, Any]:
