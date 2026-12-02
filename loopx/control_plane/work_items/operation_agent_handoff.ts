@@ -67,8 +67,9 @@ export function resolveOperationSourceRoute(input: JsonObject): JsonObject {
  * Accept the CLI's provider-neutral effort vocabulary; actual model support
  * remains a host qualification, not something this preflight can establish. */
 export function projectManagedOperationTransport(input: JsonObject): JsonObject {
-  const dshTransport = input.host === "dsh" && input.dsh_operation_module_configured === true;
-  const supportedHosts = input.dsh_operation_module_configured === true ? ["codex-cli", "dsh"] : ["codex-cli"];
+  const dshTransport = input.dsh_operation_module_configured === true;
+  const conflictingFlags = dshTransport && input.codex_operation_tools === true;
+  const supportedHosts = conflictingFlags ? [] : [dshTransport ? "dsh" : "codex-cli"];
   const supportedSandboxes = dshTransport ? [] : ["read-only", "workspace-write"];
   const reason = typeof input.host !== "string" || !supportedHosts.includes(input.host) ? "operation_transport_host_unsupported"
     : !dshTransport && (typeof input.sandbox !== "string" || !supportedSandboxes.includes(input.sandbox)) ? "operation_transport_sandbox_unsupported"
@@ -76,7 +77,8 @@ export function projectManagedOperationTransport(input: JsonObject): JsonObject 
       || typeof input.reasoning_effort !== "string"
       || !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(input.reasoning_effort)
       ? "operation_transport_profile_required" : null;
-  const remediation = reason === "operation_transport_host_unsupported" ? ["select_supported_operation_host"]
+  const remediation = conflictingFlags ? ["correct_execution_profile"]
+    : reason === "operation_transport_host_unsupported" ? ["select_supported_operation_host"]
     : reason === "operation_transport_sandbox_unsupported" ? ["select_supported_operation_sandbox"]
     : reason === "operation_transport_profile_required" ? ["correct_execution_profile"] : [];
   return {reason, remediation, transport: {schema_version: "loopx_operation_transport_v0",

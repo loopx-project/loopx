@@ -180,19 +180,19 @@ def dsh_output_token_budget(max_tokens: int | None = None) -> dict[str, Any]:
 def _with_operation_transport(
     binding: dict[str, Any],
     *,
-    enabled: bool,
+    codex_operation_tools: bool,
     host: str,
     sandbox: str,
     model: str | None,
     reasoning_effort: str | None,
     dsh_operation_module_configured: bool = False,
 ) -> dict[str, Any]:
-    if enabled:
+    if codex_operation_tools or dsh_operation_module_configured:
         from ..effect_runtime import effect_runtime_result
 
         observed = effect_runtime_result(
             "operation.managed_transport.project",
-            {"host": host, "sandbox": sandbox,
+            {"host": host, "sandbox": sandbox, "codex_operation_tools": codex_operation_tools,
              "dsh_operation_module_configured": dsh_operation_module_configured,
              "model": model, "reasoning_effort": reasoning_effort},
         )
@@ -283,7 +283,7 @@ def managed_executor_binding(
             },
         }
         return _with_operation_transport(
-            binding, enabled=codex_operation_tools or dsh_operation_module_configured, host=host,
+            binding, codex_operation_tools=codex_operation_tools, host=host,
             sandbox=codex_sandbox, model=profile["model"], reasoning_effort=profile["reasoning_effort"],
             dsh_operation_module_configured=dsh_operation_module_configured,
         )
@@ -312,7 +312,7 @@ def managed_executor_binding(
         "runtime_probe": None,
     }
     return _with_operation_transport(
-        binding, enabled=codex_operation_tools or dsh_operation_module_configured, host=host,
+        binding, codex_operation_tools=codex_operation_tools, host=host,
         sandbox=codex_sandbox, model=model, reasoning_effort=reasoning_effort,
         dsh_operation_module_configured=dsh_operation_module_configured,
     )

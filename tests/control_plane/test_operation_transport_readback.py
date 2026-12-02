@@ -111,3 +111,43 @@ def test_cli_does_not_repurpose_codex_operation_flag_for_a_dsh_executor(service)
     assert "--codex-operation-tools requires the codex-cli host" in result["error"]
     assert not (root / "host-started").exists()
     assert before == (runner.config.read_bytes(), runner.registry.read_bytes())
+
+
+@pytest.mark.parametrize(
+    ("host", "codex_tools", "dsh_module", "supported"),
+    [
+        ("codex-cli", False, True, False),
+        ("codex-cli", True, True, False),
+        ("dsh", True, True, False),
+        ("codex-cli", True, False, True),
+        ("dsh", False, True, True),
+    ],
+)
+def test_planning_and_cli_inspection_agree_on_operation_host_flags(
+    service, host, codex_tools, dsh_module, supported,
+):
+    from loopx.control_plane.turn_driver.host_binding import managed_executor_binding_from_host_args
+
+    root, runner = service
+    profile = "codex" if host == "codex-cli" else "dsh"
+    options = ["--host", host, f"--{profile}-model", "test-model", f"--{profile}-reasoning-effort", "high"]
+    if codex_tools:
+        options.append("--codex-operation-tools")
+    if dsh_module:
+        options.extend(["--dsh-operation-module", str(root / "module.js")])
+    config = json.loads(runner.config.read_text())
+    config["bindings"][0]["host_args"] = options
+    runner.config.write_text(json.dumps(config))
+
+    projected = managed_executor_binding_from_host_args(options, environ={})["operation_transport"]
+    status, inspected = cli(runner, "inspect", "--binding-id", "analysis")
+    if supported:
+        assert status == 0, inspected
+        assert projected == inspected["executor"]["operation_transport"]
+    else:
+        assert status == 1 and "requires" in inspected["error"]
+    expected_hosts = [] if codex_tools and dsh_module else ["dsh" if dsh_module else "codex-cli"]
+    assert projected["supported_hosts"] == expected_hosts
+    assert projected["configuration_valid"] is supported
+    assert projected["runtime_qualified"] is False
+    assert not (root / "host-started").exists()
