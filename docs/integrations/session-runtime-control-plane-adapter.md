@@ -54,6 +54,11 @@ open for reconciliation. Its next operation is a read.
 | Receipt missing, stale or ambiguous | Surface the original Turn and the missing evidence for inspection. Leave its external effect unknown. | No replacement dispatch or debit. A retry needs its own admission and an established safe effect boundary. |
 | Journal already committed | Read the existing receipt. | No further host call, writeback or spend. |
 
+An explicit failed-Turn retry can invoke the adapter again. Before sending
+a prompt, look up the original dispatch binding for this Turn. If it exists,
+read its receipt only. A missing receipt leaves the original effect unknown,
+even when the Turn driver has admitted a repair attempt.
+
 For a real connector the dispatch binding must survive adapter restart outside
 the model-controlled workspace. The receipt source must identify the particular
 planned effect and be trustworthy independently of agent-authored text. A host
@@ -75,7 +80,9 @@ a second peer serves the same session history. Only the fixture supplies an
 out-of-band receipt for the single planned append. A clean reply and a matching
 receipt after reconnect each reach settlement once. A prompt reply or replay
 alone, another Turn, attempt or session, and a matching receipt with incorrect output all
-leave the Turn unsettled. Re-reading the journal never appends again. The smoke
+leave the Turn unsettled. Re-reading the journal never appends again. With only history replay available,
+an explicit retry invokes the adapter twice in total but sends one prompt,
+appends one record and spends zero slots. The smoke
 uses the real ACP client, Turn executor and journal, with counting callbacks
 for writeback and quota. It qualifies transport loss while the adapter remains
 alive. A real host still needs to demonstrate crash-durable dispatch binding,

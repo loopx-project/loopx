@@ -35,13 +35,16 @@ def test_original_dispatch_settlement_after_external_host_disconnect(tmp_path, m
     writeback, spend, scheduler = _callbacks(calls)
     validations = []
 
-    def dispatch(request):
+    bindings = {}
+
+    def send_prompt(turn):
         # An opaque fixture-side binding, allocated before any external effect.
         attempt = uuid4().hex
-        command = (sys.executable, str(PEER), mode, request["turn_key"], attempt)
+        command = (sys.executable, str(PEER), mode, turn, attempt)
         options = dict(command=command, work_dir=tmp_path, hard_timeout_sec=5)
         peer = ACPStdioAdapter.start(**options)
         session = peer.upstream_thread_id
+        bindings[turn] = {"turn": turn, "attempt": attempt, "session": session}
         try:
             peer.start_turn("Append one accepted record.", lambda *_: None)
         except CodexChatAgentError as exc:
@@ -52,14 +55,15 @@ def test_original_dispatch_settlement_after_external_host_disconnect(tmp_path, m
         finally:
             peer.close_session()
 
+    def dispatch(request):
+        turn = request["turn_key"]
+        if turn not in bindings:
+            send_prompt(turn)
+
         # This read-only side channel belongs to the synthetic host, outside ACP.
         path = tmp_path / "receipt.json"
         receipt = json.loads(path.read_text()) if path.exists() else None
-        if receipt != {
-            "turn": request["turn_key"],
-            "attempt": attempt,
-            "session": session,
-        }:
+        if receipt != bindings[turn]:
             raise BuiltInHostError("Original dispatch receipt unavailable.")
         return _host_result(plan)
 
@@ -103,6 +107,13 @@ def test_original_dispatch_settlement_after_external_host_disconnect(tmp_path, m
         assert journal["receipt"]["failed_phase"] == (
             "validation" if mode == "bad-output" else "host_execute"
         )
+    if mode == "replay-only":
+        retry = run_loopx_turn_once(plan, retry_failed=True, **options)
+        assert retry["status"] == "failed"
+        assert retry["reason"] == "Original dispatch receipt unavailable."
+        assert _journal(runtime)["host_attempt_count"] == 2
+        assert calls == dict.fromkeys(calls, 0)
+        assert validations == []
     methods = (tmp_path / "methods").read_text().splitlines()
     assert methods.count("session/prompt") == 1
     assert methods.count("session/load") == int(mode not in {"clean", "reply-only"})
