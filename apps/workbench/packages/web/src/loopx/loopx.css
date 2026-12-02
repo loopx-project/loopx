@@ -121,3 +121,84 @@
 .goal-task-details dt { flex: none; width: 52px; color: var(--muted); }
 .goal-task-details dd { margin: 0; overflow-wrap: anywhere; }
 .goal-task-empty, .goal-task-more { margin: 4px 4px; color: var(--muted); font-size: 13px; }
+
+/* Goal tasks toolbar, creation form, inline actions, history search, inspector and delivery work map. */
+.goal-tasks-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 12px; }
+.goal-tasks-view-toggle { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); }
+.goal-tasks-view-toggle button { padding: 4px 12px; border: 0; border-radius: 999px; background: transparent; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.goal-tasks-view-toggle button[aria-pressed='true'] { background: var(--loopx-blue); color: #fff; font-weight: 600; }
+.goal-task-btn { padding: 4px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer; }
+.goal-task-btn:hover:not(:disabled) { background: var(--surface-2); }
+.goal-task-btn.is-primary { border-color: var(--loopx-blue); background: var(--loopx-blue); color: #fff; }
+.goal-task-btn.is-primary:hover:not(:disabled) { opacity: 0.92; }
+.goal-task-btn:disabled { opacity: 0.55; cursor: default; }
+.goal-task-action-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.goal-task-dep-pill, .goal-task-chip { padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 11px; }
+
+.goal-task-create { margin-bottom: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); display: grid; gap: 10px; }
+.goal-task-create-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 10px; }
+.goal-task-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.goal-task-field.is-wide { grid-column: 1 / -1; }
+.goal-task-field input, .goal-task-field select, .goal-task-field textarea {
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px;
+}
+.goal-task-inline-confirm { margin: 0 12px 10px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2, var(--surface)); display: grid; gap: 8px; }
+.goal-task-preview-box { padding: 8px 10px; border: 1px solid var(--loopx-blue); border-radius: 8px; background: var(--loopx-blue-soft); display: grid; gap: 8px; font-size: 12.5px; }
+.goal-task-preview-box p { margin: 0; }
+
+.goal-task-history { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); display: grid; gap: 8px; }
+.goal-task-history-toggle { justify-self: start; padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.goal-task-history-toggle:hover { color: var(--text); background: var(--surface-2); }
+.goal-task-history-body { display: grid; gap: 8px; }
+.goal-task-history-search { display: flex; flex-wrap: wrap; gap: 6px; }
+.goal-task-history-search input { flex: 1 1 180px; min-width: 0; padding: 5px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 13px; }
+.goal-task-history-count { margin: 0; font-size: 12px; color: var(--muted); }
+.goal-task-history-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.goal-task-history-row { width: 100%; display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); text-align: left; cursor: pointer; }
+.goal-task-history-row:hover { border-color: var(--loopx-blue); }
+.goal-task-history-row strong { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.goal-task-history-row small { display: flex; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 11.5px; }
+.goal-task-history-foot { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
+
+.goal-todo-inspector { margin-top: 14px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); display: grid; gap: 12px; }
+.goal-todo-inspector-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.goal-todo-inspector-title { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.goal-todo-inspector-body { display: grid; gap: 12px; }
+.goal-todo-inspector-summary h4 { margin: 6px 0 0; font-size: 15px; line-height: 1.4; }
+.goal-todo-inspector-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
+.goal-todo-inspector-text { margin: 6px 0 0; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.goal-todo-inspector-meta { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 6px 12px; font-size: 12px; }
+.goal-todo-inspector-meta div { display: flex; flex-direction: column; gap: 2px; }
+.goal-todo-inspector-meta dt { color: var(--muted); }
+.goal-todo-inspector-meta dd { margin: 0; overflow-wrap: anywhere; }
+.goal-todo-inspector-section { padding-top: 8px; border-top: 1px solid var(--border); display: grid; gap: 6px; font-size: 12.5px; }
+.goal-todo-inspector-section h5 { margin: 0; font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+.goal-todo-inspector-section p { margin: 0; }
+.goal-todo-inspector-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.goal-task-link-chip { padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--loopx-blue); font-size: 11.5px; cursor: pointer; }
+.goal-todo-inspector-list { margin: 0; padding-left: 18px; display: grid; gap: 3px; font-size: 12px; }
+
+/* Minimal grayscale + single accent DeliveryWorkMap. */
+.goal-work-map { display: grid; gap: 10px; }
+.goal-work-map-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; color: var(--muted); }
+.goal-work-map-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.goal-work-map-canvas-wrap { overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.goal-work-map-canvas { position: relative; }
+.goal-work-map-col-label { position: absolute; top: 10px; font-size: 11px; color: var(--muted); font-weight: 600; letter-spacing: 0.03em; }
+.goal-work-map-edges { position: absolute; inset: 0; pointer-events: none; color: var(--muted); }
+.goal-work-map-edge { fill: none; stroke: currentColor; stroke-width: 1.4; opacity: 0.55; }
+.goal-work-map-edge.is-dashed { stroke-dasharray: 4 4; }
+.goal-work-map-edge.is-accent { stroke: var(--loopx-blue); opacity: 1; stroke-width: 2; }
+.goal-work-map-node {
+  position: absolute; display: flex; flex-direction: column; justify-content: space-between; gap: 6px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--text); text-align: left; cursor: pointer;
+}
+.goal-work-map-node:hover:not(:disabled) { border-color: var(--loopx-blue); }
+.goal-work-map-node.is-selected { border-color: var(--loopx-blue); background: var(--loopx-blue-soft); box-shadow: 0 0 0 1px var(--loopx-blue); }
+.goal-work-map-node.is-done { opacity: 0.72; }
+.goal-work-map-node.is-blocked { border-style: dashed; }
+.goal-work-map-node-title { font-size: 12.5px; font-weight: 600; line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.goal-work-map-node-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--muted); }
+.goal-work-map-node-state { padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text); }
+.goal-work-map-node.is-gate .goal-work-map-node-state { border-color: var(--loopx-blue); color: var(--loopx-blue); background: var(--loopx-blue-soft); }
+.goal-work-map-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11.5px; color: var(--muted); }
