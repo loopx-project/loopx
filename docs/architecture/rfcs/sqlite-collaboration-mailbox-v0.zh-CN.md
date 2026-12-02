@@ -10,6 +10,12 @@ Core 今天就有持久化。peer 请求在请求锁内依次写操作记录、�
 
 已有测试覆盖读响应丢失、读到半页时进程终止、回执损坏，以及恢复后向原 App 对话回传一次。File 和 SQLite Goal provider 都能跑收件恢复用例，因为协作回执仍有独立存储。Workbench 的自由协作另有 SQLite coordination 表，按线程根保存团队快照。这里的目标是 Core peer 请求和结果回传。Workbench、Goal 权威状态、原生子任务结果和渠道私有 outbox 继续由现有组件管理。[读恢复](../../../tests/control_plane/test_inbox_read_recovery.py) · [回执恢复](../../../tests/test_inbox_receipt_recovery.py) · [Workbench 存储](../../../apps/workbench/packages/daemon/src/store.ts)
 
+## 多 Agent 协作验收
+
+以两个已注册 Agent 的收发过程作为验收单位。A 发起独立审查，B 接手并指出一项需要修改的问题。A 在新的调用进程中读到带原请求身份的回复，修改后发起第二轮。B 回传通过结论，A 消费该结果并向原会话交付。核对两轮 request_id 不同、同操作重试沿用原 ID、重复确认后同一结果不再出现、原对话只收到一次最终交付。分别在发出请求后、生成结果后、消费确认前重启调用进程，核对请求和结果仍归属原 Agent。另测 B 离线后返回、两个接收者并发处理不同请求、同一结果被两个轮次竞争确认。记录需要人工查状态、手工重发或重新解释上下文的次数，并说明原因。
+
+现有两轮审查用例使用真实 CLI 子进程及本地会话存储，Agent 的审查回复由测试脚本给出。该用例可验证传递语义；模型实际选择下一步、离线后自动唤醒和端到端延迟需独立测量。[两轮审查场景](../../../tests/test_peer_collaboration.py)
+
 ## 建议的事务边界
 
 在每个本地 runtime 的私有 manager-context 目录放一个专用 SQLite 数据库，启用外键、WAL 和 FULL 同步，复用现有目录权限。建议在现有 TypeScript collaboration owner 旁增加存储适配层；Python 的 peers 和 roundtrip 调用同一事务入口。沿用现有身份校验、投递规划器、公开状态、分页游标和命令契约。Goal SQLite、File 和 PostgreSQL 后端只提供既有作用域与权限；本提案限定同机 runtime。
