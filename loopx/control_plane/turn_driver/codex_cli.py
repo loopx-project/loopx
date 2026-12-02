@@ -470,6 +470,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         from ..todos.write_hint import worker_owner_blocker_instruction
         from .host_candidate import (
             TURN_EXECUTION_BOUNDARY_RULE,
+            captured_context_read_instruction,
             goal_acceptance_prompt_instruction,
             ordinary_work_segment_instruction,
         )
@@ -484,13 +485,17 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         )
         if work_segment:
             instructions.insert(2, work_segment)
+        detail_read = captured_context_read_instruction(detail) or (
+            "Use detail_ref.full_decision only for original context missing after compaction. "
+        )
         instructions.insert(2,
             "Read the supplied task_context before dependent work. "
             "The host has validated the complete original observation and derived this task view. "
             "detail_ref.captured_decision preserves its Goal/Agent/Turn and source hash provenance; "
             "it is not a prerequisite filesystem read when that observation is present here. "
-            "The private capture may be unreadable from sandboxed tools. Use detail_ref.full_decision "
-            "only for original context missing after compaction; never rerun admission to recover it. "
+            "The private capture may be unreadable from sandboxed tools. "
+            + detail_read
+            + "Never rerun admission to recover the original context. "
             "Other required reads remain mandatory. "
             "Missing or invalid original evidence still holds dependent work and closure; "
             "inline delivery grants no new permissions.")

@@ -126,6 +126,9 @@ else:
     raise AssertionError("capture read unexpectedly allowed")
 assert "Read the supplied task_context before dependent work" in prompt
 assert "not a prerequisite filesystem read" in prompt
+if "context_read" in request["detail_ref"]:
+    assert "per known field in the same command" in prompt
+    assert "use recovery_command to locate the field" in prompt
 assert contract["interaction_contract"]["agent_channel"]["work_context"]
 pathlib.Path("received.json").write_text(json.dumps(request), encoding="utf-8")
 ''')
@@ -138,7 +141,17 @@ pathlib.Path("received.json").write_text(json.dumps(request), encoding="utf-8")
     assert result["validation"]["status"] == "passed"
     assert (workspace / fixture.MARKER_NAME).read_text() == fixture._marker_value(1)
     received = json.loads((workspace / "received.json").read_text(encoding="utf-8"))
-    capture = Path(received["detail_ref"]["captured_decision"]["path"])
+    detail = received["detail_ref"]
+    capture_ref = detail["captured_decision"]
+    capture = Path(capture_ref["path"])
+    if os.name == "posix" and hasattr(os, "getuid"):
+        digest = hashlib.sha256(capture.read_bytes()).hexdigest()
+        assert capture_ref["sha256"] == digest
+        reader = shlex.split(detail["context_read"])
+        assert reader[reader.index("--capture-sha256") + 1] == digest
+        assert reader[reader.index("--capture-file") + 1] == str(capture)
+    else:
+        assert "context_read" not in detail and "sha256" not in capture_ref
     assert_host_task_context(received, json.loads(capture.read_text(encoding="utf-8")))
     assert fixture._quota_spend_count(runtime) == 1
 
@@ -668,7 +681,14 @@ def test_real_host_reads_original_capture_after_source_change(
     assert code == 0, preview
     assert not list(runtime.rglob("decisions/*.json"))
     assert not (workspace / "received.txt").exists()
-    code, result = f._run_cli([*base, "--execute"])
+    # Produce a digest-free journal through the previous host capability path
+    # before simulating an older writer's pretty-printed observation.
+    with monkeypatch.context() as capture_profile:
+        if legacy_pretty:
+            from loopx.control_plane.turn_driver import decision_capture
+
+            capture_profile.setattr(decision_capture, "host_supports_capability", lambda *_args: False)
+        code, result = f._run_cli([*base, "--execute"])
     assert len(launch_plans) == 1
     assert launch_plans[0]["transaction"]["settlement_plan"]["identity"]["turn_instance_id"] == "original-observation"
     if first_attempt_fails:
@@ -679,6 +699,7 @@ def test_real_host_reads_original_capture_after_source_change(
     request = json.loads((workspace / "received.txt").read_text().split("Turn request:\n", 1)[1])
     assert "turn_envelope" not in request
     detail = request["detail_ref"]
+    source_detail = {key: value for key, value in detail.items() if key != "context_read"}
     capture = detail["captured_decision"]
     assert capture["turn_instance_id"] == "original-observation"
     assert capture["turn_key"] == request["turn_key"]
@@ -686,6 +707,7 @@ def test_real_host_reads_original_capture_after_source_change(
     original = path.read_bytes()
     assert path.stat().st_mode & 0o077 == 0
     if legacy_pretty:
+        assert "sha256" not in capture and "context_read" not in detail
         # Model an observation produced by the older writer. Recovery must
         # preserve those original bytes rather than rewriting its layout.
         original = (json.dumps(json.loads(original), ensure_ascii=False, indent=2) + "\n").encode()
@@ -744,7 +766,7 @@ def test_real_host_reads_original_capture_after_source_change(
                                           decision=None, existing_journal=True)
     from loopx.control_plane.turn_driver.host_candidate import complete_host_input
     rebound_input = complete_host_input(build_loopx_turn_host_request(rebound))
-    assert rebound_input["detail_ref"] == detail
+    assert rebound_input["detail_ref"] == source_detail
     assert rebound_input["work_contract"] == source_a
     replay = list(base)
     index = replay.index("--turn-instance-id")
@@ -816,7 +838,11 @@ def test_real_host_reads_original_capture_after_source_change(
             staged.publish()
         assert path.read_bytes() == changed
     path.write_text(json.dumps(dict(reversed(source_a.items()))))
-    assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == detail
+    if "sha256" in capture:
+        with pytest.raises(ValueError, match="capture bytes changed"):
+            staged.publish()
+    else:
+        assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == source_detail
     path.write_bytes(original)
     path.write_text(json.dumps({**source_a, "reason": "changed during admission"}))
     changed = path.read_bytes()
@@ -828,7 +854,7 @@ def test_real_host_reads_original_capture_after_source_change(
         staged.publish()
     assert not path.exists()
     path.write_bytes(original)
-    assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == detail
+    assert complete_host_input(build_loopx_turn_host_request(staged.publish()))["detail_ref"] == source_detail
     assert path.read_bytes() == original
     # Corrupt/missing evidence cannot be replaced by the caller's new guard.
     path.write_text(json.dumps({**source_a, "reason": "wrong original"}))

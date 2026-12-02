@@ -13,9 +13,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
-from ..quota.error_codes import QuotaCommandValidationError
+from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
+from ..quota.error_codes import QuotaCommandValidationError
+from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
 from .native_context_profile import (
     NATIVE_CONTEXT_PAGE_BYTES as NATIVE_CONTEXT_PAGE_BYTES,
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES as NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
@@ -201,11 +202,15 @@ def stage_turn_decision_capture(
         raise ValueError("Turn decision capture must not be a symlink")
     existed = path.exists()
     host = plan.get("host")
-    generic_capture = current and isinstance(host, Mapping) and host.get("kind") == "generic-cli"
+    host_kind = host.get("kind") if isinstance(host, Mapping) else None
+    reader_admitted = current and (
+        host_kind == "generic-cli"
+        or (host_kind == "codex-cli" and host_supports_capability(host_kind, "local_file_pointer_read"))
+    )
     recorded_byte_digest = None
     if existed:
         text = read_turn_observation_text(path)
-        if generic_capture and isinstance(capture, Mapping) and "sha256" in capture:
+        if reader_admitted and isinstance(capture, Mapping) and "sha256" in capture:
             recorded_byte_digest = capture["sha256"]
             if (not isinstance(recorded_byte_digest, str)
                     or hashlib.sha256(text.encode("utf-8")).hexdigest() != recorded_byte_digest):
@@ -242,7 +247,7 @@ def stage_turn_decision_capture(
         restored, path, observation, existed,
         include_byte_digest=(
             recorded_byte_digest is not None
-            or (generic_capture and not existing_journal and private_capture_supported())
+            or (reader_admitted and not existing_journal and private_capture_supported())
         ),
         recorded_byte_digest=recorded_byte_digest,
     )
