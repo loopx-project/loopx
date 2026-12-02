@@ -12,6 +12,10 @@ import { effectRuntimeErrorPayload } from "./effect_runtime_errors.ts";
 import { atomicWriteJson, withFileMutationLock } from "./effect_runtime_io.ts";
 import { retireRuntime } from "./effect_runtime_compile_cache.ts";
 import { sqliteRuntimeIdentity } from "./coordination/sqlite_runtime.ts";
+import {
+  closeAllSqliteAuthorityHandles,
+  configureSqliteAuthorityPool,
+} from "./coordination/sqlite_authority_pool.ts";
 import { requireNonEmptyString as requiredString } from "./runtime_decode.ts";
 
 const INFO_SCHEMA = "loopx_effect_runtime_info_v0";
@@ -228,9 +232,24 @@ server.on("close", () => {
     if (pendingRequests > 0) {
       await new Promise<void>((resolve) => { resolveDrain = resolve; });
     }
+    closeAllSqliteAuthorityHandles();
     await retireRuntime({ infoPath, token, pid: process.pid, fingerprint });
   })().finally(() => process.exit(0));
 });
+
+const sqlitePoolOverride = process.env.LOOPX_SQLITE_POOL;
+const sqlitePoolEnabled = sqlitePoolOverride === "1"
+  ? true
+  : sqlitePoolOverride === "0"
+    ? false
+    : process.platform !== "win32";
+if (sqlitePoolEnabled) {
+  configureSqliteAuthorityPool({
+    enabled: true,
+    maxEntries: 32,
+    idleTtlMs: Math.min(30_000, idleMs),
+  });
+}
 
 function failListenerStartup(error: Error): never {
   const { code } = effectRuntimeErrorPayload(error);
