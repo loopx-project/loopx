@@ -555,10 +555,12 @@ def _run_check(
                     )
                 finally:
                     # The Popen context manager also waits for the process.
-                    # Close the owned pipes here after the bounded shutdown.
-                    for pipe in (process.stdout, process.stderr):
-                        if pipe is not None:
-                            pipe.close()
+                    # After uncertain shutdown, a pipe reader can still own
+                    # its stream. Leave that stream to its process.
+                    if not retain_fixture:
+                        for pipe in (process.stdout, process.stderr):
+                            if pipe is not None:
+                                pipe.close()
         finally:
             if not retain_fixture:
                 try:
