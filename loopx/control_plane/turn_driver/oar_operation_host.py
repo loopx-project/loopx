@@ -31,6 +31,7 @@ from ..goals.first_party_host_admission import (
 )
 from . import managed_operation_host as operations
 from .codex_sessions import _lineage, select_managed_operation_session
+from .host_binding import dsh_output_token_budget
 from .host_candidate import assert_turn_host_request_version
 from .host_failure import BuiltInHostError
 from .operation_requests import operation_request_source, request_reference_instruction
@@ -141,8 +142,7 @@ def run_oar_operation_host(
         raise ValueError("an explicit managed operation profile is required")
     if host == "dsh" and (
         max_tokens is None
-        or type(max_tokens) is not int
-        or not 1 <= max_tokens <= 32768
+        or not dsh_output_token_budget(max_tokens, operation=True)["valid"]
         or not 0 < timeout_seconds <= 600
     ):
         raise ValueError("DSH operation run requires bounded token and time budgets")

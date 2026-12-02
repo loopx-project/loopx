@@ -1193,10 +1193,11 @@ paths, credential/endpoint configuration, or provider payloads.
 
 For DSH operations using OAR, inspection reports `owned_oar_mcp` and a null
 runtime probe. The session opens with the selected DSH executable. A missing
-operator credential, invalid execution profile or invalid token limit still blocks dispatch.
+operator credential, invalid execution profile or output limit outside 1–32,768 tokens
+per request blocks dispatch.
 
 DSH 通过 OAR 处理操作时，预检返回 `owned_oar_mcp`，运行时探测值为 `null`。
-会话启动时才调用选定的 DSH 可执行文件。缺少凭据、执行配置无效或 token 上限无效时，预检仍会阻止派发。
+会话启动时才调用选定的 DSH 可执行文件。缺少凭据、执行配置无效，或每次请求的输出上限超出 1 至 32,768 个 token 时，预检会阻止派发。
 
 ### Inspect accepted evidence and return
 

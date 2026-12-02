@@ -217,7 +217,7 @@ def build_dsh_operation_host_runner(
         "operation_module": Path(args.dsh_operation_module),
         "provider": profile["provider"], "model": profile["model"],
         "reasoning_effort": profile["reasoning_effort"],
-        "max_tokens": dsh_output_token_budget(args.dsh_max_tokens)["max_tokens"],
+        "max_tokens": dsh_output_token_budget(args.dsh_max_tokens, operation=True)["max_tokens"],
         "timeout_seconds": 120 if args.timeout_seconds is None else max(1.0, args.timeout_seconds - 5.0),
         "runtime_bin": Path(args.dsh_runtime_bin) if args.dsh_runtime_bin else None,
         "cordis": Path(args.dsh_cordis) if args.dsh_cordis else None,

@@ -30,6 +30,7 @@ reject.
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 from collections.abc import Mapping, Sequence
 from typing import Any, Callable
@@ -60,6 +61,7 @@ TURN_HOST_SOURCE_NO_OPERATOR_CREDENTIAL = "no_operator_credential"
 MANAGED_EXECUTOR_BINDING_SCHEMA_VERSION = "managed_executor_binding_v0"
 DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION = "dsh_output_token_budget_v0"
 DEFAULT_DSH_OUTPUT_TOKEN_LIMIT = 16_384
+MAX_DSH_OPERATION_OUTPUT_TOKENS = 32_768
 OUTPUT_TOKEN_LIMIT_SCOPE = "per_model_request"
 INVALID_OUTPUT_TOKEN_LIMIT = "invalid_output_token_limit"
 # Executor kinds name where a Turn's model work is billed and bounded rather
@@ -161,10 +163,12 @@ def _managed_unavailable_remediation(reason: str | None) -> list[str]:
     ]
 
 
-def dsh_output_token_budget(max_tokens: int | None = None) -> dict[str, Any]:
+def dsh_output_token_budget(max_tokens: int | None = None, *, operation: bool = False) -> dict[str, Any]:
     """Resolve the per-request limit shared by execution and its readback."""
     limit = DEFAULT_DSH_OUTPUT_TOKEN_LIMIT if max_tokens is None else max_tokens
     valid = isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
+    if operation:
+        valid = type(limit) is int and 1 <= limit <= MAX_DSH_OPERATION_OUTPUT_TOKENS
     return {
         "schema_version": DSH_OUTPUT_TOKEN_BUDGET_SCHEMA_VERSION,
         "scope": OUTPUT_TOKEN_LIMIT_SCOPE,
@@ -251,7 +255,7 @@ def managed_executor_binding(
             reasoning_effort=reasoning_effort,
         )
         profile_reason = managed_profile_unavailable_reason(profile)
-        output_token_budget = dsh_output_token_budget(max_tokens)
+        output_token_budget = dsh_output_token_budget(max_tokens, operation=dsh_operation_module_configured)
         if runtime_available is False:
             unavailable_reason: str | None = DSH_RUNTIME_UNAVAILABLE
         elif not operator_credential_bound:
@@ -357,6 +361,16 @@ def managed_executor_binding_from_host_args(
     """
 
     host = turn_host_arg_option(host_args, "--host") or "unknown"
+    operation_module = bool(turn_host_arg_option(host_args, "--dsh-operation-module"))
+    max_tokens = None
+    if host == MANAGED_HOST and operation_module:
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+        parser.add_argument("--dsh-max-tokens", type=int)
+        try:
+            options, _ = parser.parse_known_args(host_args)
+            max_tokens = options.dsh_max_tokens
+        except argparse.ArgumentError:
+            max_tokens = 0  # Report an invalid explicit limit through the budget owner.
     return managed_executor_binding(
         host,
         environ=environ,
@@ -381,7 +395,8 @@ def managed_executor_binding_from_host_args(
             else None
         ),
         codex_operation_tools="--codex-operation-tools" in host_args,
-        dsh_operation_module_configured=bool(turn_host_arg_option(host_args, "--dsh-operation-module")),
+        dsh_operation_module_configured=operation_module,
+        max_tokens=max_tokens,
         codex_sandbox=turn_host_arg_option(host_args, "--codex-sandbox") or "read-only",
     )
 

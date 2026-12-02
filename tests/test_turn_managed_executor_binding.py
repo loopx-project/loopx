@@ -208,6 +208,7 @@ def test_explicit_dsh_oar_transport_skips_the_sdk_probe_and_defers_runtime_quali
 @pytest.mark.parametrize(("overrides", "reason"), [
     ({"environ": {}}, OPERATOR_CREDENTIAL_UNCONFIGURED),
     ({"max_tokens": 0}, INVALID_OUTPUT_TOKEN_LIMIT),
+    ({"max_tokens": 32_769}, INVALID_OUTPUT_TOKEN_LIMIT),
     ({"reasoning_effort": "turbo"}, "operation_transport_profile_required"),
 ])
 def test_oar_preflight_preserves_configuration_refusals(overrides, reason):
@@ -218,6 +219,30 @@ def test_oar_preflight_preserves_configuration_refusals(overrides, reason):
     assert binding["available"] is False
     assert binding["unavailable_reason"] == reason
     assert binding["runtime_probe"] is None
+
+
+@pytest.mark.parametrize(("options", "limit"), [
+    ([], DEFAULT_DSH_OUTPUT_TOKEN_LIMIT),
+    (["--dsh-max-tokens", "1"], 1),
+    (["--dsh-max-tokens=32769", "--dsh-max-tokens=32768"], 32_768),
+    (["--dsh-max-tokens=32769"], None),
+    (["--dsh-max-tokens=invalid", "--dsh-max-tokens=1"], None),
+    (["--dsh-max-tokens"], None),
+])
+def test_planned_oar_args_use_the_operation_budget(options, limit):
+    binding = managed_executor_binding_from_host_args(
+        ["--host=dsh", "--dsh-operation-module=/fixture.js", *options],
+        environ={"DEEPSEEK_API_KEY": "fixture-token"},
+    )
+    assert binding["output_token_budget"]["max_tokens"] == limit
+    assert binding["output_token_budget"]["valid"] is (limit is not None)
+    assert binding["unavailable_reason"] == (INVALID_OUTPUT_TOKEN_LIMIT if limit is None else None)
+
+
+def test_ordinary_dsh_keeps_its_existing_token_budget():
+    binding = managed_executor_binding("dsh", dsh_runner_configured=True, max_tokens=32_769)
+    assert binding["available"] is True
+    assert binding["output_token_budget"]["max_tokens"] == 32_769
 
 
 def test_managed_executor_reports_the_operator_credential_and_endpoint():
