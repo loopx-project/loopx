@@ -429,6 +429,7 @@ def _verify_ark_os_write_sandbox(
     project_root: Path,
     tool_env: Mapping[str, str],
     deadline: float | None = None,
+    suite_deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> str:
     """Verify OS-level process write isolation (`sandbox-exec`) before executing live Ark commands."""
@@ -437,49 +438,68 @@ def _verify_ark_os_write_sandbox(
         raise RuntimeError("ark_os_write_sandbox_unavailable: macOS /usr/bin/sandbox-exec required for live Ark isolation")
     profile = _build_macos_trial_seatbelt_profile(trial_root)
     inside_probe = trial_root.resolve() / "ark-sandbox-selfcheck.ok"
+
+    def _run_sandbox_probe(probe_cmd: str) -> subprocess.CompletedProcess[str]:
+        suite_eff, suite_binding = _resolve_stage_timeout(
+            max_seconds=5.0, suite_deadline=suite_deadline, clock=clock
+        )
+        if deadline is not None:
+            arm_rem = deadline - clock()
+            if arm_rem <= 0.0:
+                if suite_deadline is not None and (suite_binding or clock() >= suite_deadline):
+                    raise _SuiteDeadlineExceeded()
+                raise _StageTimeoutError(
+                    stage="ark_arm_init",
+                    error_code="ark_timeout",
+                    detail="Ark trial arm budget exhausted before sandbox self-check",
+                )
+            arm_binding = arm_rem <= 5.0
+            probe_timeout = min(suite_eff, arm_rem)
+        else:
+            arm_binding = False
+            probe_timeout = suite_eff
+        try:
+            return subprocess.run(
+                [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", probe_cmd],
+                cwd=project_root,
+                env=dict(tool_env),
+                capture_output=True,
+                text=True,
+                timeout=probe_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if suite_deadline is not None and (suite_binding or clock() >= suite_deadline):
+                raise _SuiteDeadlineExceeded() from exc
+            if deadline is not None and (arm_binding or clock() >= deadline):
+                raise _StageTimeoutError(
+                    stage="ark_arm_init",
+                    error_code="ark_timeout",
+                    detail="Ark trial arm timeout expired during sandbox self-check",
+                ) from exc
+            raise _StageTimeoutError(
+                stage="ark_sandbox_selfcheck",
+                error_code="ark_os_write_sandbox_selfcheck_timeout",
+                detail="Ark OS write-sandbox self-check exceeded 5.0s stage limit",
+            ) from exc
+
     with _temp_trial_dir("loopx-ark-sbx-deny-") as outside_raw:
         outside_probe = Path(outside_raw).resolve() / "denied.txt"
-        ok_timeout, ok_binding = _resolve_stage_timeout(
-            max_seconds=5.0, suite_deadline=deadline, clock=clock
-        )
-        try:
-            ok_proc = subprocess.run(
-                [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", f"printf ok > {shlex.quote(str(inside_probe))}"],
-                cwd=project_root,
-                env=dict(tool_env),
-                capture_output=True,
-                text=True,
-                timeout=ok_timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            if deadline is not None and (ok_binding or clock() >= deadline):
-                raise _SuiteDeadlineExceeded() from exc
-            raise RuntimeError("ark_os_write_sandbox_selfcheck_timeout") from exc
-        deny_timeout, deny_binding = _resolve_stage_timeout(
-            max_seconds=5.0, suite_deadline=deadline, clock=clock
-        )
-        try:
-            deny_proc = subprocess.run(
-                [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", f"printf bad > {shlex.quote(str(outside_probe))}"],
-                cwd=project_root,
-                env=dict(tool_env),
-                capture_output=True,
-                text=True,
-                timeout=deny_timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            if deadline is not None and (deny_binding or clock() >= deadline):
-                raise _SuiteDeadlineExceeded() from exc
-            raise RuntimeError("ark_os_write_sandbox_selfcheck_timeout") from exc
+        ok_proc = _run_sandbox_probe(f"printf ok > {shlex.quote(str(inside_probe))}")
+        deny_proc = _run_sandbox_probe(f"printf bad > {shlex.quote(str(outside_probe))}")
         inside_ok = ok_proc.returncode == 0 and inside_probe.is_file()
         inside_probe.unlink(missing_ok=True)
         outside_blocked = deny_proc.returncode != 0 and not outside_probe.exists()
         if not (inside_ok and outside_blocked):
             raise RuntimeError("ark_os_write_sandbox_selfcheck_failed")
-    if deadline is not None and clock() >= deadline:
+    if suite_deadline is not None and clock() >= suite_deadline:
         raise _SuiteDeadlineExceeded()
+    if deadline is not None and clock() >= deadline:
+        raise _StageTimeoutError(
+            stage="ark_arm_init",
+            error_code="ark_timeout",
+            detail="Ark trial arm budget exhausted after sandbox self-check",
+        )
     return profile
 
 
@@ -669,6 +689,7 @@ class CodexTrialRunner:
         host_prep_seconds: float,
         official_stop_hook_checklist: bool,
         timeout_seconds: float = 90.0,
+        suite_deadline: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> TrialExecutionResult:
         del scenario_id, arm_id
@@ -757,13 +778,81 @@ class CodexTrialRunner:
         effective_prompt = prompt_text
         writable_roots = [str(trial_root.resolve())]
         if official_stop_hook_checklist:
-            hook_t0 = clock()
-            native_hook_args = prepare_official_stop_hook(
-                env,
-                codex_home,
-                deadline=deadline,
-                mode="todo_checklist",
+            suite_hook_eff, suite_hook_binding = _resolve_stage_timeout(
+                max_seconds=10.0, suite_deadline=suite_deadline, clock=clock
             )
+            rem_pre_hook = deadline - clock()
+            if rem_pre_hook <= 0.0:
+                if suite_deadline is not None and (suite_hook_binding or clock() >= suite_deadline):
+                    raise _SuiteDeadlineExceeded()
+                empty_tel = summarize_trial_telemetry(
+                    logs_dir,
+                    extra_control_seconds=host_prep_seconds + home_prep_s,
+                    session_roots=[codex_home],
+                )
+                return TrialExecutionResult(
+                    model_id=self.model_id,
+                    provider=self.provider,
+                    status="timeout",
+                    error_code="codex_budget_exhausted_before_exec",
+                    telemetry=empty_tel,
+                    tool_calls=0,
+                    loopx_cli_calls=0,
+                    loopx_cli_seconds=0.0,
+                    observed_loopx_ops=(),
+                )
+            hook_t0 = clock()
+            try:
+                native_hook_args = prepare_official_stop_hook(
+                    env,
+                    codex_home,
+                    deadline=time.monotonic() + min(suite_hook_eff, rem_pre_hook),
+                    mode="todo_checklist",
+                )
+            except subprocess.TimeoutExpired as exc:
+                hook_s = max(0.0, clock() - hook_t0)
+                if suite_deadline is not None and (suite_hook_binding or clock() >= suite_deadline):
+                    raise _SuiteDeadlineExceeded() from exc
+                if rem_pre_hook <= 10.0 or clock() >= deadline:
+                    empty_tel = summarize_trial_telemetry(
+                        logs_dir,
+                        extra_control_seconds=host_prep_seconds + home_prep_s + hook_s,
+                        session_roots=[codex_home],
+                    )
+                    return TrialExecutionResult(
+                        model_id=self.model_id,
+                        provider=self.provider,
+                        status="timeout",
+                        error_code="codex_budget_exhausted_before_exec",
+                        telemetry=empty_tel,
+                        tool_calls=0,
+                        loopx_cli_calls=0,
+                        loopx_cli_seconds=0.0,
+                        observed_loopx_ops=(),
+                    )
+                stage_err = _StageTimeoutError(
+                    stage="codex_hook_prep",
+                    error_code="codex_hook_prep_timeout",
+                    detail="Codex official stop-hook discovery exceeded 10.0s stage limit",
+                )
+                if suite_deadline is not None:
+                    raise stage_err from exc
+                empty_tel = summarize_trial_telemetry(
+                    logs_dir,
+                    extra_control_seconds=host_prep_seconds + home_prep_s + hook_s,
+                    session_roots=[codex_home],
+                )
+                return TrialExecutionResult(
+                    model_id=self.model_id,
+                    provider=self.provider,
+                    status="timeout",
+                    error_code=stage_err.error_code,
+                    telemetry=empty_tel,
+                    tool_calls=0,
+                    loopx_cli_calls=0,
+                    loopx_cli_seconds=0.0,
+                    observed_loopx_ops=(),
+                )
             checklist_path = baseline_todo_path(codex_home).resolve()
             hook_s = max(0.0, clock() - hook_t0)
             effective_prompt = prompt_text + baseline_todo_instructions(checklist_path)
@@ -919,6 +1008,7 @@ class ArkFlashTrialRunner:
         host_prep_seconds: float,
         official_stop_hook_checklist: bool,
         timeout_seconds: float = 90.0,
+        suite_deadline: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> TrialExecutionResult:
         del scenario_id, arm_id
@@ -1106,6 +1196,7 @@ class ArkFlashTrialRunner:
                     project_root=project_root,
                     tool_env=tool_env,
                     deadline=deadline,
+                    suite_deadline=suite_deadline,
                     clock=clock,
                 )
             elif self._is_live_transport:
@@ -1113,8 +1204,15 @@ class ArkFlashTrialRunner:
                     "live Ark runner requires verified OS-level process write isolation (/usr/bin/sandbox-exec)"
                 )
         except _SuiteDeadlineExceeded:
+            if suite_deadline is not None:
+                raise
             status = "timeout"
             error_code = "ark_timeout"
+        except _StageTimeoutError as stage_exc:
+            if suite_deadline is not None and stage_exc.stage != "ark_arm_init":
+                raise
+            status = "timeout"
+            error_code = stage_exc.error_code
 
         system_prompt = (
             "You are an autonomous software engineering worker inside an isolated benchmark workspace. "
@@ -1662,13 +1760,18 @@ def _invoke_runner_arm(
     }
     try:
         sig = inspect.signature(runner.execute_arm)
-        accepts_clock = "clock" in sig.parameters or any(
+        has_varkw = any(
             param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
         )
+        accepts_clock = "clock" in sig.parameters or has_varkw
+        accepts_suite_deadline = "suite_deadline" in sig.parameters or has_varkw
     except (TypeError, ValueError):
         accepts_clock = False
+        accepts_suite_deadline = False
     if accepts_clock:
         kwargs["clock"] = clock
+    if accepts_suite_deadline:
+        kwargs["suite_deadline"] = suite_deadline
     return runner.execute_arm(**kwargs)
 
 

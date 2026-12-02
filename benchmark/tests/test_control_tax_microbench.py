@@ -850,3 +850,107 @@ def test_late_ark_response_s4_final_receipt_deadline_and_stage_vs_suite_timeout(
     assert s4_suite_arms["plain_stop_hook_checklist"]["error_code"] == "suite_deadline_exhausted"
     assert s4_suite_arms["loopx_default_path"]["status"] == "budget_exhausted"
     assert s4_suite_arms["loopx_default_path"]["behavior"]["skipped_due_to_budget"] is True
+
+
+def test_ark_sandbox_selfcheck_local_timeout_vs_suite_deadline_preserves_tier1_report(monkeypatch):
+    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+        pytest.skip("macOS /usr/bin/sandbox-exec required")
+
+    import subprocess as sp
+    import benchmark.runtime.control_tax_microbench as ctm
+
+    real_run = sp.run
+    sbx_clock = {"t": 1000.0}
+    sbx_timeouts: list[float] = []
+    ark_model_calls = {"count": 0}
+
+    def sandbox_selfcheck_timeout_run(cmd, *args, **kwargs):
+        if (
+            isinstance(cmd, list)
+            and cmd
+            and cmd[0] == "/usr/bin/sandbox-exec"
+            and any("ark-sandbox-selfcheck.ok" in str(tok) for tok in cmd)
+        ):
+            t_lim = float(kwargs.get("timeout", 5.0))
+            sbx_timeouts.append(t_lim)
+            sbx_clock["t"] += t_lim
+            raise sp.TimeoutExpired(cmd=cmd, timeout=t_lim)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ctm.subprocess, "run", sandbox_selfcheck_timeout_run)
+
+    def unreached_ark_transport(*, endpoint: str, headers: Mapping[str, str], body: bytes, timeout_seconds: float):
+        del endpoint, headers, body, timeout_seconds
+        ark_model_calls["count"] += 1
+        raise AssertionError("Ark model transport must not be called when sandbox self-check times out")
+
+    ark_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=unreached_ark_transport)
+    sibling_runner = ctm._ResettingDeterministicArkRunner(source_root=Path(__file__).resolve().parents[2])
+    sibling_runner.provider = "codex"
+    sibling_runner.model_id = "sibling-codex-actor"
+
+    def sibling_ok_execute_arm(**kwargs):
+        repo = kwargs["project_root"]
+        calc = repo / "src" / "calc.py"
+        if calc.is_file():
+            calc.write_text(calc.read_text(encoding="utf-8").replace("// 100", "// 10_000"), encoding="utf-8")
+            (repo / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## Unreleased\n- Fixed compute_fee 10_000 basis-point bug.\n",
+                encoding="utf-8",
+            )
+        return TrialExecutionResult(
+            model_id="sibling-codex-actor",
+            provider="codex",
+            status="ok",
+            error_code=None,
+            telemetry={"usage_verified": False, "usage_status": "missing_rollout"},
+            tool_calls=1,
+            loopx_cli_calls=0,
+            loopx_cli_seconds=0.0,
+            observed_loopx_ops=(),
+        )
+
+    monkeypatch.setattr(sibling_runner, "execute_arm", sibling_ok_execute_arm)
+
+    # 1. 60s suite budget: two 5s Ark sandbox self-check stage timeouts return structured report (preserving sibling runner) with budget_exhausted=False!
+    local_sbx_report = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[ark_runner, sibling_runner],
+        per_case_timeout_seconds=45.0,
+        max_total_seconds=60.0,
+        clock=lambda: sbx_clock["t"],
+    )
+    assert ark_model_calls["count"] == 0
+    assert sbx_timeouts == [5.0, 5.0]
+    assert local_sbx_report["passed"] is False
+    assert local_sbx_report["budget_exhausted"] is False
+    assert len(local_sbx_report["results"]) == 2
+    ark_row = local_sbx_report["results"][0]
+    sibling_row = local_sbx_report["results"][1]
+    assert ark_row["arms"]["plain_stop_hook_checklist"]["status"] == "timeout"
+    assert ark_row["arms"]["plain_stop_hook_checklist"]["error_code"] == "ark_os_write_sandbox_selfcheck_timeout"
+    assert ark_row["arms"]["plain_stop_hook_checklist"]["behavior"]["failure_stage"] == "ark_sandbox_selfcheck"
+    assert ark_row["arms"]["loopx_default_path"]["status"] == "timeout"
+    assert ark_row["arms"]["loopx_default_path"]["error_code"] == "ark_os_write_sandbox_selfcheck_timeout"
+    assert sibling_row["model_id"] == "sibling-codex-actor"
+    assert sibling_row["arms"]["plain_stop_hook_checklist"]["status"] == "ok"
+
+    # 2. 3s suite budget: same Ark sandbox self-check caps at 3.0s, reports structured budget_exhausted=True, and skips Arm 2!
+    sbx_timeouts.clear()
+    sbx_clock["t"] = 2000.0
+    suite_sbx_report = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[ark_runner],
+        per_case_timeout_seconds=45.0,
+        max_total_seconds=3.0,
+        clock=lambda: sbx_clock["t"],
+    )
+    assert ark_model_calls["count"] == 0
+    assert sbx_timeouts == [pytest.approx(3.0)]
+    assert suite_sbx_report["passed"] is False
+    assert suite_sbx_report["budget_exhausted"] is True
+    suite_ark_arms = suite_sbx_report["results"][0]["arms"]
+    assert suite_ark_arms["plain_stop_hook_checklist"]["status"] == "budget_exhausted"
+    assert suite_ark_arms["plain_stop_hook_checklist"]["error_code"] == "suite_deadline_exhausted"
+    assert suite_ark_arms["loopx_default_path"]["status"] == "budget_exhausted"
+    assert suite_ark_arms["loopx_default_path"]["behavior"]["skipped_due_to_budget"] is True
