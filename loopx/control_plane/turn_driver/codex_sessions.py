@@ -412,9 +412,7 @@ def select_managed_operation_session(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
 ) -> ManagedOperationSession:
     _host_session_schema(host)
-    # Read Codex's selected document once, through admission when present. The
-    # same snapshot is normalized for legacy loading and compared at commit.
-    # DSH retains its pre-selection snapshot to preserve its initialization fence.
+    # Compare the document selected for initialization when committing its result.
     if host == "codex-cli":
         if goal_admission is None:
             original = _read_codex_cli_session_document(runtime_root, lineage=lineage)
@@ -426,8 +424,7 @@ def select_managed_operation_session(
             )
             binding = dict(original) if original is not None else None
     else:
-        original = _read_codex_cli_session_document(runtime_root, lineage=lineage)
-        binding = select_codex_cli_session(
+        original, binding = _select_codex_cli_session_snapshot(
             runtime_root, lineage=lineage, host=host, goal_admission=goal_admission,
         )
     session_plan = request.get("session") or {}

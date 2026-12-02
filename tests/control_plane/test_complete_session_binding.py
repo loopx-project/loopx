@@ -397,3 +397,39 @@ def test_historical_retry_callback_keeps_its_recorded_envelope(complete_host_req
     assert error is None and check["outcome"] == "passed"
     assert observed == [legacy["turn_envelope"]]
     assert recovered["session"]["action"] == "resume" and legacy == before
+
+
+def test_dsh_initialization_compares_the_binding_used_for_resume(
+    complete_host_request, tmp_path, monkeypatch,
+):
+    request, _ = complete_host_request
+    lineage = turn_host_lineage(request)
+    runtime = tmp_path / "sessions"
+    profile = "a" * 64
+
+    def write(session_id):
+        codex_sessions._store_codex_cli_session(
+            runtime, lineage=lineage, host="dsh", session_id=session_id,
+            operation_profile_digest=profile, operation_model="model",
+            operation_reasoning_effort="high",
+        )
+
+    write("selected")
+    read = codex_sessions._read_codex_cli_session_document
+
+    def read_then_replace(*args, **kwargs):
+        document = read(*args, **kwargs)
+        monkeypatch.setattr(codex_sessions, "_read_codex_cli_session_document", read)
+        write("replacement")
+        return document
+
+    monkeypatch.setattr(codex_sessions, "_read_codex_cli_session_document", read_then_replace)
+    selected = codex_sessions.select_managed_operation_session(
+        runtime, request={"session": {"action": "resume"}}, lineage=lineage, host="dsh",
+        transport="dsh-native-operation-tools-v0", profile_digest=profile,
+        model="model", reasoning_effort="high",
+    )
+    assert selected.binding["session_id"] == "selected"
+    with pytest.raises(ValueError, match="DSH binding changed during SDK initialization"):
+        selected.store("initialized")
+    assert read(runtime, lineage=lineage)["session_id"] == "replacement"
