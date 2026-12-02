@@ -18,7 +18,7 @@ from .identity_shapes import (  # noqa: F401
     LARK_MESSAGE_ID_SEARCH as MESSAGE_ID_PATTERN,
     LARK_OPEN_ID_SEARCH as OPEN_ID_PATTERN,
 )
-from .cli_transport import CommandRunner, default_subprocess_runner
+from .cli_transport import CommandRunner
 
 SAFE_PROFILE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 REQUIRED_GOAL_TOPIC_SCOPES = ("im:message", "im:message:readonly")
@@ -173,15 +173,9 @@ def call(
         # started is neither proven nor excluded. Carry the fact instead of
         # folding it into a bare failure the callers would read as a verdict.
         return {"returncode": 1, "stdout": "", "stderr": "", "timed_out": True}
-    except (OSError, subprocess.SubprocessError) as exc:
-        # Other runner errors can occur after the process starts. Only advertise
-        # a pre-launch failure for known executable errors from the subprocess runner.
-        spawn_failed = (
-            runner is default_subprocess_runner
-            and isinstance(exc, (FileNotFoundError, NotADirectoryError, PermissionError))
-            and exc.filename == args[0]
-        )
-        return {"returncode": 1, "stdout": "", "stderr": "", "spawn_failed": spawn_failed}
+    except (OSError, subprocess.SubprocessError):
+        # A wrapper can fail after dispatch. Only the launcher can attest that nothing started.
+        return {"returncode": 1, "stdout": "", "stderr": ""}
 
 
 def profile_args(profile: str | None) -> list[str]:
