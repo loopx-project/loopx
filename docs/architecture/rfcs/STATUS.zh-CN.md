@@ -68,7 +68,6 @@
 | [RFC：研究型探索控制面 v0](research-exploration-control-plane-v0.zh-CN.md) | 已接受 | 无 | — |
 | [回滚全程保留所选运行目录](self-update-explicit-runtime-route-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：语义词表收敛与提交期漂移检查（v0）](semantic-vocabulary-convergence-v0.zh-CN.md) | 已接受 | 无 | [7 条](ledger/semantic-vocabulary-convergence-v0/) |
-| [RFC：面向单一工作台收敛的 L0 会话与额度底座（v0）](session-and-quota-fabric-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：共享 Goal 对齐与受治理 Amendment 协议（v0）](shared-goal-alignment-and-governed-amendment-v0.zh-CN.md) | 已接受 | 无 | [2 条](ledger/shared-goal-alignment-and-governed-amendment-v0/) |
 | [RFC：LoopX 共享控制面权威与可插拔状态 Provider（v0）](shared-goal-authority-state-provider-v0.zh-CN.md) | 已接受 | 无 | [24 条](ledger/shared-goal-authority-state-provider-v0/) |
 | [RFC: Single-Owner Local Daemon (v0)](single-owner-local-daemon-v0.md) | 已接受 | none | — |
@@ -77,11 +76,12 @@
 | [RFC：LoopX 控制面 TypeScript 渐进迁移方向 v0](typescript-control-plane-migration-v0.zh-CN.md) | 已接受 | 无 | [27 条](ledger/typescript-control-plane-migration-v0/) |
 | [RFC：面向独立验证的 Hook 协同契约（v0）](verifier-hook-co-design-v0.zh-CN.md) | 已接受 | 无 | — |
 
-## 已被替代 (1)
+## 已被替代 (2)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
 | [RFC：个人事项持续跟进（v0）](personal-follow-through-v0.zh-CN.md) | 已被替代 | 无; superseded by [Capable Agent Manager and Semantic Work Handoff](capable-manager-semantic-handoff-v0.md) | [1 条](ledger/personal-follow-through-v0/) |
+| [RFC：面向单一工作台收敛的 L0 会话与额度底座（v0）](session-and-quota-fabric-v0.zh-CN.md) | 已被替代 | 无; superseded by [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) — P0-1 Single-Workbench Convergence | — |
 
 ## 已退役（Retired 或 Rejected） (1)
 
