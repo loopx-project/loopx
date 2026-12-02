@@ -4,7 +4,7 @@ import atexit
 import errno
 import hashlib
 import json
-import math
+import math as math
 import os
 import secrets
 import socket
@@ -61,7 +61,10 @@ from .runtime.node_probe import (
     node_typescript_flags as _node_typescript_flags,
     probe_node as _probe_node,
 )
-from .runtime.private_permissions import protect_private_path, require_private_path
+from .runtime.private_permissions import (
+    prepare_private_snapshot_file as _prepare_private_snapshot_file,
+    protect_private_path, require_private_path,
+)
 from .runtime.stdio_transport import EffectRuntimeStdio
 from .runtime.tcp_pool import (
     close_pooled_endpoint, encode_rpc_json as _encode_rpc_json,
@@ -199,7 +202,8 @@ class _RequestRuntimeRevision:
 
     def remember_runtime_info(self, key: tuple[str, str], info: _RuntimeInfo) -> None:
         with self._lock:
-            if not self._closed: self._runtime_info[key] = info
+            if not self._closed:
+                self._runtime_info[key] = info
 
     def invalidate_runtime_info(self, key: tuple[str, str] | None = None) -> None:
         with self._lock:
@@ -867,19 +871,6 @@ def _tcp_response_frame(
         use_pool=use_pool, permission_error=EffectRuntimeHostPermissionError,
         ambiguous_error=lambda: EffectRuntimeResponseAmbiguous(method, timeout=timeout),
     )
-
-
-def _prepare_private_snapshot_file(path: Path, data: bytes | None = None) -> None:
-    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    if data is None:
-        try:
-            protect_private_path(path)
-        finally:
-            os.close(descriptor)
-        return
-    with os.fdopen(descriptor, "wb") as file:
-        protect_private_path(path)
-        file.write(data)
 
 
 def _request_with_info(
@@ -1827,8 +1818,9 @@ def effect_runtime_request(
     last_error: OSError | RuntimeError | None = None
     scope = _REQUEST_RUNTIME_REVISION.get()
     memoize_info = scope is not None and _runtime_info_for_request is _DEFAULT_RUNTIME_INFO_FOR_REQUEST
-    for attempt in range(2 if retry_safe else 1):
+    for attempt in range(2 if retry_safe or memoize_info else 1):
         info: _RuntimeInfo | None = None
+        cached_info: _RuntimeInfo | None = None
         cache_key: tuple[str, str] | None = None
         try:
             if info_path is None:
@@ -1836,7 +1828,7 @@ def effect_runtime_request(
             cache_key = (os.fspath(info_path), fingerprint)
             try:
                 if memoize_info and attempt == 0 and scope is not None:
-                    info = scope.runtime_info(cache_key)
+                    info = cached_info = scope.runtime_info(cache_key)
                 if info is None:
                     info = _runtime_info_for_request(info_path, fingerprint=fingerprint) or _start_runtime(
                         fingerprint=fingerprint, info_path=info_path,
@@ -1857,7 +1849,8 @@ def effect_runtime_request(
         ):
             raise
         except EffectRuntimeStartupError:
-            if scope is not None and cache_key is not None: scope.invalidate_runtime_info(cache_key)
+            if scope is not None and cache_key is not None:
+                scope.invalidate_runtime_info(cache_key)
             if attempt == 0 and retry_safe:
                 continue
             raise
@@ -1870,13 +1863,14 @@ def effect_runtime_request(
             ) from exc
         except (OSError, RuntimeError) as exc:
             last_error = exc
-            if scope is not None and cache_key is not None: scope.invalidate_runtime_info(cache_key)
-            if attempt == 0 and retry_safe and info_path is not None:
-                # Only pre-send connection failures reach this branch. Re-read
-                # the locator on retry: reap our own exited child first so a
-                # zombie is rejected by _read_info, while a live server may
-                # simply be draining. Even a token check followed by unlink would
-                # race with a replacement server publishing its own locator.
+            if scope is not None and cache_key is not None:
+                scope.invalidate_runtime_info(cache_key)
+            if attempt == 0 and (retry_safe or cached_info is not None) and info_path is not None:
+                # No request bytes were sent: refresh a stale cached endpoint
+                # even for non-retryable effects. Reap our exited child before
+                # reading the locator, while allowing a live server to drain.
+                # Never unlink here: even a token check would race with a
+                # replacement server publishing its own locator.
                 _reap_exited_runtime_child(info)
                 _wait_for_runtime_locator_turnover(
                     info_path, fingerprint=fingerprint, observed=info, timeout=timeout,

@@ -166,6 +166,16 @@ def close_all_pooled_connections() -> None:
             _close_socket(sock)
 
 
+def _reset_pool_after_fork() -> None:
+    # Parent and child cannot share a response stream or a lock held by a
+    # vanished parent thread. Close only the child's descriptor copies.
+    global _pool_lock
+    _pool_lock = Lock()
+    close_all_pooled_connections()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_pool_after_fork)
 atexit.register(close_all_pooled_connections)
 
 

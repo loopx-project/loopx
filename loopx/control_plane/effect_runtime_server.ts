@@ -114,6 +114,7 @@ function resetIdleTimer(server: ReturnType<typeof createServer>): void {
 const sockets = new Set<Socket>();
 const pendingDispatchSockets = new Set<Socket>();
 const activeSockets = new Set<Socket>();
+const responseWriteSockets = new Set<Socket>();
 
 async function dispatchSocketRequest(
   server: ReturnType<typeof createServer>,
@@ -135,15 +136,28 @@ async function dispatchSocketRequest(
     const input = line;
     line = undefined;
     const outcome = await exchangeEffectRuntimeFrame(input, token, handlers);
+    if (shutdownRequested && server.listening) server.close();
     persist = outcome.keepAlive && !shutdownRequested && !socket.destroyed && socket.writable;
     if (outcome.frame === null || socket.destroyed || !socket.writable) {
       persist = false;
       socket.destroy();
-    } else if (persist) {
-      socket.write(outcome.frame);
     } else {
       socket.setTimeout(idleMs);
-      socket.end(outcome.frame);
+      responseWriteSockets.add(socket);
+      const frame = outcome.frame;
+      // Keep this socket active until the response leaves the write queue.
+      // This also applies backpressure before accepting the next request.
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        const onClose = (): void => { resolveWrite(); };
+        socket.once("close", onClose);
+        const onWritten = (error?: Error | null): void => {
+          socket.removeListener("close", onClose);
+          if (error) rejectWrite(error);
+          else resolveWrite();
+        };
+        if (persist) socket.write(frame, onWritten);
+        else socket.end(frame, onWritten);
+      });
     }
   } catch {
     persist = false;
@@ -152,6 +166,7 @@ async function dispatchSocketRequest(
     line = undefined;
     pendingRequests -= 1;
     activeSockets.delete(socket);
+    responseWriteSockets.delete(socket);
     if (pendingRequests === 0) {
       resolveDrain?.();
       resolveDrain = undefined;
@@ -159,6 +174,7 @@ async function dispatchSocketRequest(
     // Stop accepting new work immediately on shutdown, but drain every
     // already accepted handler, including those whose caller disconnected.
     if (shutdownRequested) {
+      if (persist && !socket.destroyed) socket.end();
       persist = false;
       if (server.listening) server.close();
       for (const idleSocket of sockets) {
@@ -217,7 +233,7 @@ const server = createServer((socket) => {
   };
   socket.setTimeout(idleMs);
   socket.on("timeout", () => {
-    if (!inFlight || socket.writableFinished) {
+    if (!inFlight || responseWriteSockets.has(socket) || socket.writableFinished) {
       clearIncomingBuffer();
       pendingDispatchSockets.delete(socket);
       socket.destroy();

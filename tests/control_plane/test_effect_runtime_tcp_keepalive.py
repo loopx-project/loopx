@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import os
+import signal
 import socket
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,6 +102,95 @@ def test_request_scope_memoizes_runtime_info_and_invalidates_on_shutdown(
             scope = effect_runtime._REQUEST_RUNTIME_REVISION.get()
             assert scope is not None
             assert scope._runtime_info == {}
+    finally:
+        effect_runtime.restart_effect_runtime(timeout=5.0, wait_for_exit=True)
+        tcp_pool.close_all_pooled_connections()
+
+
+def test_non_retryable_request_refreshes_cached_endpoint_after_idle_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", "100")
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    try:
+        with effect_runtime.effect_runtime_request_scope():
+            first = effect_runtime.effect_runtime_result("runtime.ping", {})
+            deadline = time.monotonic() + 5
+            while effect_runtime._pid_is_alive(first["pid"]) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert not effect_runtime._pid_is_alive(first["pid"])
+            second = effect_runtime.effect_runtime_result("runtime.ping", {}, retry_safe=False)
+            assert second["ready"] is True
+            assert second["pid"] != first["pid"]
+    finally:
+        effect_runtime.restart_effect_runtime(timeout=5.0, wait_for_exit=True)
+        tcp_pool.close_all_pooled_connections()
+
+
+@pytest.mark.parametrize("retry_safe", [False, True])
+def test_cached_endpoint_never_replays_after_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    retry_safe: bool,
+) -> None:
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path)
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", raising=False)
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    sent = 0
+    sendall = socket.socket.sendall
+
+    def fail_after_send(connection: socket.socket, data: bytes, flags: int = 0) -> None:
+        nonlocal sent
+        sent += 1
+        sendall(connection, data, flags)
+        raise BrokenPipeError("connection failed after dispatch")
+
+    try:
+        with effect_runtime.effect_runtime_request_scope():
+            effect_runtime.effect_runtime_result("runtime.ping", {})
+            with monkeypatch.context() as patch:
+                patch.setattr(socket.socket, "sendall", fail_after_send)
+                with pytest.raises(effect_runtime.EffectRuntimeResponseAmbiguous):
+                    effect_runtime.effect_runtime_result("runtime.ping", {}, retry_safe=retry_safe)
+            assert sent == 1
+    finally:
+        effect_runtime.restart_effect_runtime(timeout=5.0, wait_for_exit=True)
+        tcp_pool.close_all_pooled_connections()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork isolation")
+def test_forked_client_discards_parent_sockets_and_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path)
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_IDLE_MS", raising=False)
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    try:
+        first = effect_runtime.effect_runtime_result("runtime.ping", {})
+        assert tcp_pool._idle_sockets
+        # A parent thread can own the pool lock when another thread forks.
+        parent_lock = tcp_pool._pool_lock
+        parent_lock.acquire()
+        child_pid = -1
+        try:
+            child_pid = os.fork()
+            if child_pid == 0:
+                signal.alarm(3)
+                try:
+                    inherited = bool(tcp_pool._idle_sockets)
+                    result = effect_runtime.effect_runtime_result("runtime.ping", {})
+                    os._exit(0 if not inherited and result["pid"] == first["pid"] else 1)
+                except BaseException:
+                    os._exit(2)
+        finally:
+            if child_pid != 0:
+                parent_lock.release()
+        _, status = os.waitpid(child_pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0, "child inherited a live socket or locked pool"
+        assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == first["pid"]
     finally:
         effect_runtime.restart_effect_runtime(timeout=5.0, wait_for_exit=True)
         tcp_pool.close_all_pooled_connections()
