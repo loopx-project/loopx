@@ -52,6 +52,16 @@ def main() -> None:
                                  text="Please retain LUNAR evidence in the final report.")
             store.append_message("current", role="agent", message_id="latest",
                                  text="The lunar evidence is retained. Awaiting the next independent check.")
+        if "--cancelled" in sys.argv:
+            # Use the native queue and cancellation owners, without a model consumer.
+            turn, created = store.create_queued_turn("current", client_turn_id="cancelled-input",
+                                                     message="Do not execute this cancelled instruction.", origin="web")
+            assert created and turn["status"] == "queued"
+            receipt = store.mutate_queued_input("current", turn["turn_id"], {
+                "action": "cancel", "expected_revision": 0, "operation_id": "cancel-for-export",
+            })
+            assert receipt["input_revision"] == 1
+            assert store.load_turn("current", turn["turn_id"])["status"] == "interrupted"
         before = {str(path.relative_to(store.sessions_root)): path.read_bytes()
                   for path in store.sessions_root.rglob("*") if path.is_file()}
         server = ChatHTTPServer(("127.0.0.1", 0), HistoryReadFault)
