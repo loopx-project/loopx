@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -53,17 +54,28 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("qualification complete", result.stdout)
 
-    def test_core_gate_exit_code_rejects_a_failed_planned_lane(self):
-        packet = needs(jobs=CHECK_OUTPUT)
-        packet["dashboard-acceptance"]["result"] = "failure"
-        script = Path(__file__).with_name("review_gate.py")
-        result = subprocess.run(
-            [sys.executable, str(script), "verify-core"],
-            env={**os.environ, "NEEDS_JSON": json.dumps(packet)},
-            capture_output=True, text=True,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("dashboard-acceptance must be success", result.stderr)
+    def test_workflow_core_gate_exit_code_tracks_required_lanes(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = yaml.safe_load((root / ".github/workflows/python-tests.yml").read_text())
+        step = next(step for step in workflow["jobs"]["checks"]["steps"]
+                    if step.get("name") == "Require the planned backend and Dashboard qualification")
+        interpreter, *arguments = shlex.split(step["run"])
+        self.assertEqual(interpreter, "python")
+
+        for state in ("success", "failure"):
+            with self.subTest(state=state):
+                packet = needs(jobs=CHECK_OUTPUT)
+                packet["dashboard-acceptance"]["result"] = state
+                result = subprocess.run(
+                    [sys.executable, *arguments], cwd=root,
+                    env={**os.environ, "NEEDS_JSON": json.dumps(packet)},
+                    capture_output=True, text=True,
+                )
+                if state == "success":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("dashboard-acceptance must be success", result.stderr)
 
     def test_core_gate_requires_every_planned_parallel_lane(self):
         jobs = ("kernel-static-checks", "kernel-contracts", "typescript-coverage",
