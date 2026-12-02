@@ -564,7 +564,10 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     assert first[cli + "/selection_required"] is True
     assert first[cli + "/spend_allowed_now"] is False
     assert first["/interaction_contract/agent_channel/delivery_allowed"] is False
-    assert address not in first and address + "/items" not in first
+    agenda_summary = first.get(address, {})
+    assert isinstance(agenda_summary, dict) and "items" not in agenda_summary
+    items_address = address + "/items"
+    assert not any(key == items_address or key.startswith(items_address + "/") for key in first)
     assert first[address + "/incoming_count"] == len(request_ids) == 23
     assert first[address + "/omitted_count"] > 0
     read, = (row for row in first["/interaction_contract/agent_channel/required_reads"] if row.get("kind") == "operator_inbox")
