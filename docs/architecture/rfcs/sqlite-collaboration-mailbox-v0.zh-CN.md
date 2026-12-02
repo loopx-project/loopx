@@ -2,10 +2,10 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** 无
-- **交付成熟度：** 提案（候选 Core peer mailbox 实现仍在开放 PR [#9880](https://github.com/loopx-project/loopx/pull/9880) 评审中，尚未合入 `main`）
+- **交付成熟度：** `main` 已默认用 SQLite 存储同一 runtime 的新 Core peer 消息（[#9880](https://github.com/loopx-project/loopx/pull/9880)）。接收方索引和快照校验见提案 [#9924](https://github.com/loopx-project/loopx/pull/9924)。
 - **语言镜像：** 本文与 [English](sqlite-collaboration-mailbox-v0.md) 互为语义镜像。
 
-本 RFC 合并后生效生命周期状态头，实现成熟度单独记录。本文的表结构、切换策略和性能门槛均为设计建议。
+实现章节记录已观察到的行为。后续切换策略和性能门槛仍待评审。
 
 ## 要解决的问题
 
@@ -27,13 +27,24 @@ Core 今天就有持久化。peer 请求在请求锁内依次写操作记录、�
 
 A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox 共享一条结果。CLI 沿用 request、read、acknowledge、report、acknowledge-return；MCP 沿用 request_peer、read_context、return_result、read_peer_returns、consume_peer_result。B 可以返回多次带独立 update_id 的更新。A 按结果逐条确认，deferred 留给后续轮次。
 
-候选实现在同机 runtime 的私有目录 peer-mailbox-v1 中保存 SQLite。发布方先校验已冻结的原回程路由，再在一个数据库事务里提交请求正文、发起方、接收方及时间。即使进程在补写文件视图前退出，接收方也能从 SQLite 读到同一条消息。受控请求的修改保存在同一行的接收方视图。B 交回结果时从原请求确定接收者，以 request_id 和 result_key 去重。A 的终态消费回执与未消费结果索引在同一事务更新。后台执行器也从同一存储确认已有结果，避免断线接续时再提交另一份结论。
+Core 将新的 peer 消息写入本地 runtime 私有目录 peer-mailbox-v1 的 SQLite 库。发布方先校验已冻结的原回程路由，再在一个数据库事务里提交请求正文、发起方、接收方及时间。即使进程在补写文件视图前退出，接收方也能从 SQLite 读到同一条消息。受控请求的修改保存在同一行的接收方视图。B 交回结果时从原请求确定接收者，以 request_id 和 result_key 去重。A 的终态消费回执与未消费结果索引在同一事务更新。后台执行器也从同一存储确认已有结果，避免断线接续时再提交另一份结论。
 
-初版沿用文件里的授权路由、采纳决定和轮次读取凭证，同时保留接收条目的兼容视图。已存在的文件操作可按原 ID 重试和完成。切换期间需要统一升级同一 runtime 的 CLI、MCP 和常驻进程；旧版本接手新消息前需要反向导出。生产规模的历史迁移尚待验证。外部渠道的投递和唤醒继续按原机制运行。候选库使用 SQLite 回滚日志与 FULL 同步。在所有参与进程的 SQLite 版本完成 WAL 并发恢复验证后，再决定是否采用 WAL。
+初版沿用文件里的授权路由、采纳决定和轮次读取凭证，同时保留接收条目的兼容视图。已存在的文件操作可按原 ID 重试和完成。切换期间需要统一升级同一 runtime 的 CLI、MCP 和常驻进程。旧版本接手新消息前需要反向导出。外部渠道的投递和唤醒继续按原机制运行。Core 使用 SQLite 回滚日志与 FULL 同步。在所有参与进程的 SQLite 版本完成 WAL 并发恢复验证后，再决定是否采用 WAL。
+
+## 团队规模增长后的默认行为
+
+| 部署场景 | 行为与验收 |
+|---|---|
+| 一个本地 runtime | 请求和结果提交后才确认成功，重试沿用原操作或结果 ID。Goal 授权保护任务准入和工作归属。Mailbox 使用短写事务和有界索引分页。并发变更后可刷新列表。 |
+| 一个 runtime 内有大量活跃 Agent | 观测最老未处理消息的等待时长、写竞争和延迟，并统计完整的发起、采纳、回传、消费次数。覆盖同时扇出扇入、一个高负载团队旁的低负载团队，以及积压下重连。优先限制扫描量、让长扫描主动让出执行机会并缩短锁等待。每个数据库文件同一时刻只有一个写者。只有测出瓶颈来自读写互阻时，再评估 WAL，并验证 checkpoint 及重启恢复。[SQLite 事务](https://www.sqlite.org/lang_transaction.html) · [SQLite WAL](https://www.sqlite.org/wal.html) |
+| 独立团队超出单库写入容量 | 先用持续负载确认瓶颈在写入，再考虑让独立工作区分别持有 mailbox。一次请求及其全部回传归属同一个权威所有者。按工作区隔离能扩展多个独立团队，单个高负载团队仍受其自身容量限制。 |
+| 多主机协作或主机失效接管 | 每个 mailbox 作用域由服务提供唯一且受写入围栏保护的权威与持久转发记录。权威提交后才确认。客户端断联时保留未确认的原操作键，连通后与权威核对。结果不明的外部投递仍绑定原尝试。启用前验证网络分区、旧所有者写入、重复重连和故障接管。SQLite WAL 要求参与进程都在同一主机。[SQLite WAL 限制](https://www.sqlite.org/wal.html) |
+
+协作目标是让同一请求在更换传输方式后仍沿用同一契约。接手时检查请求及必要产物可用。租约接管后拒绝旧持有者提交。核验过的结果回到原请求方，由请求方在当前轮次接受、拒绝或推迟处理。重连时从持久待处理条目恢复可执行工作，并唤醒绑定会话。唤醒只提示读取已授权的工作。送达与完成各有回执。[结果接续](https://github.com/loopx-project/loopx/pull/9915) · [产物恢复](https://github.com/loopx-project/loopx/pull/9916) · [租约接管](https://github.com/loopx-project/loopx/pull/9918) · [绑定会话唤醒](https://github.com/loopx-project/loopx/pull/9920)
 
 ## 建议的事务边界
 
-在每个本地 runtime 的私有 manager-context 目录放一个专用 SQLite 数据库，启用外键、WAL 和 FULL 同步，复用现有目录权限。建议在现有 TypeScript collaboration owner 旁增加存储适配层；Python 的 peers 和 roundtrip 调用同一事务入口。沿用现有身份校验、投递规划器、公开状态、分页游标和命令契约。Goal SQLite、File 和 PostgreSQL 后端只提供既有作用域与权限；本提案限定同机 runtime。
+在每个本地 runtime 的私有 manager-context 目录放一个专用 SQLite 数据库，启用外键和 FULL 同步，复用现有目录权限。TypeScript 协作模块和 Python peer 适配层共享消息身份、查询和事务约束。沿用现有投递规划器、公开状态、分页游标和命令契约。Goal SQLite、File 和 PostgreSQL 后端负责提供既有作用域与权限。
 
 | 持久事实 | 主键、索引与写入时机 |
 |---|---|
@@ -73,7 +84,7 @@ A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox �
 
 普通 Inbox 按接收人和既有请求游标，分批查询 SQLite 候选记录，并按同一顺序合并旧文件条目。SQLite 事务已确认结案的条目省去逐条读取回执。指定请求 ID 时仍能读到归档的决定和结果。受控请求、混合文件结果链和未核验的历史继续走现有的回执检查。
 
-旧 SQLite 库在安装索引前仍可读。首次符合条件的新结果在写事务中安装索引。要给已有历史建立索引，可用现有离线转换器的 `--to sqlite` 模式，指定停写后的 File 或 SQLite 快照和一个新目录。转换器先核验原回程及既有类型化回执状态，再收录历史记录。源快照保留。反向导出会把数据库里的决定与既有请求和结果一起还原成文件。切换到已建立索引的快照前须统一升级同一 runtime 的读写进程。
+旧 SQLite 库在安装索引前仍可读。首次符合条件的新结果在写事务中安装索引。要给已有历史建立索引，可用现有离线转换器的 `--to sqlite` 模式，指定停写后的 File 或 SQLite 快照和一个新目录。转换器先核验原回程及既有类型化回执状态，再收录历史记录。发布转换后的副本前，校验 SQLite 完整性和外键。已有 SQLite mailbox 目录缺少数据库时，转换失败。源快照保留。反向导出会把数据库里的决定与既有请求和结果一起还原成文件。切换到已建立索引的快照前须统一升级同一 runtime 的读写进程。
 
 真实 CLI 对照在相同的已结案历史末尾保留 100 条待处理请求，并核对离线建索引前后首页的请求 ID 完全一致。每组在同一个本地临时卷测六次热读，计时包含新 CLI 启动，复用已运行的 Effect worker。下表单位为毫秒，p95 采用最近秩。
 

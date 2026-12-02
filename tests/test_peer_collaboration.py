@@ -1297,6 +1297,30 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert not blocked.exists() and route.read_text() == "{}"
 
 
+def test_cold_sqlite_conversion_rejects_missing_database_and_orphaned_result(tmp_path):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration import peer_mailbox
+    from scripts.convert_peer_mailbox import convert
+
+    source, output = tmp_path / "snapshot", tmp_path / "converted"
+    database = source / peer_mailbox.DATABASE
+    database.parent.mkdir(parents=True)
+    with pytest.raises(OSError, match="mailbox database is missing"):
+        convert(source, output, "sqlite")
+    assert not output.exists()
+
+    with closing(sqlite3.connect(database)) as db, db:
+        db.executescript(peer_mailbox._SCHEMA)
+        db.execute("INSERT INTO results VALUES (?, 'conclusion', ?, ?, ?, '{}', NULL)", ("a" * 64,) * 4)
+    with pytest.raises(ValueError, match="SQLite mailbox integrity check failed"):
+        convert(source, output, "sqlite")
+    assert not output.exists()
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("SELECT request_id FROM results").fetchall() == [("a" * 64,)]
+
+
 def test_peer_inbox_indexes_only_verified_completions_and_reopens_on_update(scenario, monkeypatch):
     from contextlib import closing
     import sqlite3

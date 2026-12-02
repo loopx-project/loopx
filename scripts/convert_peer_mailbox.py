@@ -38,6 +38,11 @@ def _store(path: Path, value: dict) -> None:
         _write_file(path, value)
 
 
+def _validate_database(db: sqlite3.Connection) -> None:
+    if db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",) or db.execute("PRAGMA foreign_key_check").fetchone():
+        raise ValueError("SQLite mailbox integrity check failed")
+
+
 def _addresses(owner: Path, sender: str, operation: str, row: dict):
     rid = row["request_id"]
     if not all(isinstance(key, str) and BARE_SHA256_PATTERN.fullmatch(key) for key in (sender, operation, rid)):
@@ -122,13 +127,12 @@ def _import(owner: Path) -> tuple[int, int]:
 
 
 def _export(owner: Path) -> tuple[int, int]:
-    database = owner / peer_mailbox.DATABASE
-    if not database.parent.exists():
+    database = peer_mailbox._database(owner)
+    if database is None:
         return 0, 0
     count = results = 0
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone():
-            raise ValueError("SQLite mailbox integrity check failed")
+        _validate_database(db)
         for sender, key, rid, body in db.execute("SELECT sender_scope, operation, request_id, body FROM requests"):
             row = json.loads(body)
             if row.get("request_id") != rid:
@@ -162,12 +166,9 @@ def _export(owner: Path) -> tuple[int, int]:
 
 
 @effect_runtime_request_scope()
-def _index_receiver_history(owner: Path) -> None:
+def _index_receiver_history(owner: Path, database: Path) -> None:
     from loopx.control_plane.collaboration.inbox import _pending_receipt_states, _receipt, result_paths
 
-    database = owner / peer_mailbox.DATABASE
-    if not database.exists():
-        return
     runtime = owner.parents[1]
     after = ""
     while True:
@@ -216,9 +217,15 @@ def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
         if any(path.is_symlink() for path in stage.rglob("*")):
             raise ValueError("snapshot contains a symlink")
         stage.chmod(0o700)
-        counts = _import(stage) if backend == "sqlite" else _export(stage)
         if backend == "sqlite":
-            _index_receiver_history(stage)
+            counts = _import(stage)
+            database = peer_mailbox._database(stage)
+            if database is not None:
+                _index_receiver_history(stage, database)
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                    _validate_database(db)
+        else:
+            counts = _export(stage)
         if output.exists() or output.is_symlink():
             raise FileExistsError(output)
         stage.rename(output)
