@@ -6,7 +6,7 @@ import {validateWorkYardstickContinuation} from "../../loopx/control_plane/work_
 import {normalizeExploreResultAttachment} from "../../loopx/control_plane/capabilities/explore_result_writeback.ts";
 import {projectExploreTurnContext} from "../../loopx/control_plane/capabilities/explore_turn_context.ts";
 import * as yardstick from "../../loopx/control_plane/work_items/yardstick_decision.ts";
-import {projectExploreMeasurementFeedback} from "../../loopx/control_plane/capabilities/explore_measurements.ts";
+import {executedCandidateMeasurements, projectExploreMeasurementFeedback} from "../../loopx/control_plane/capabilities/explore_measurements.ts";
 import {matchesQuestionYardstick, passesMetaGoalVerification, settledMetaGoalVerification}
   from "../../loopx/control_plane/work_items/meta_goal_measurements.ts";
 
@@ -40,7 +40,7 @@ test("a measured pass uses the declared direction and a result bound to the exec
     evidence_ref: "result:check", value: 90};
   const attachment = {schema_version: "explore_result_attachment_v0", status: "confirmed", evidence_refs: ["first", "result:check"],
     execution_observation: execution, measurements: [measured]};
-  const result = settledMetaGoalVerification({explore_result: attachment}, "first", questionBasis);
+  const result = settledMetaGoalVerification({explore_result: attachment}, "first", questionBasis, executedCandidateMeasurements);
   assert.ok(result);
   for (const higher of [true, false]) {
     const basis = {...questionBasis, authoritative: {...authoritative, higher_is_better: higher}};
@@ -54,7 +54,7 @@ test("a measured pass uses the declared direction and a result bound to the exec
     {measurements: [{...measured, candidate_ref: "candidate:other"}]},
     {measurements: [{...measured, comparison_scope: "other"}]}, {measurements: [{...measured, evaluation_ref: "evaluator:proxy"}]},
     {measurements: [{...measured, evidence_ref: "result:other"}]}]) {
-    assert.equal(settledMetaGoalVerification({explore_result: {...attachment, ...changed}}, "first", questionBasis), undefined);
+    assert.equal(settledMetaGoalVerification({explore_result: {...attachment, ...changed}}, "first", questionBasis, executedCandidateMeasurements), undefined);
   }
 });
 

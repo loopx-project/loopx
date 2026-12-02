@@ -1,8 +1,7 @@
 /** A measured Todo question keeps its original criterion, comparison profile and optional pass condition. */
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireJsonObject, type JsonObject} from "../runtime_decode.ts";
-import {normalizeExploreExecutionObservation} from "../capabilities/explore_execution_observation.ts";
-import {normalizeExploreMeasurements} from "../capabilities/explore_measurements.ts";
+import type {executedCandidateMeasurements} from "../capabilities/explore_measurements.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
 import {matchesWorkYardstickProfile, normalizeWorkYardstickProfile, yardstickObject, yardstickRef,
   type WorkYardstickProfile} from "./yardstick_profile.ts";
@@ -48,25 +47,25 @@ export type MetaGoalVerification = {
 };
 
 /** The enclosing settlement supplies this exact writeback. Standalone findings cannot supply a result. */
-export function settledMetaGoalVerification(writeback: JsonObject, questionRef: string,
-    basis: MetaGoalMeasurementBasis): MetaGoalVerification | undefined {
+export function settledMetaGoalVerification(
+  writeback: JsonObject, questionRef: string, basis: MetaGoalMeasurementBasis,
+  readExecutedMeasurements?: typeof executedCandidateMeasurements,
+): MetaGoalVerification | undefined {
   const attachment = jsonObject(writeback.explore_result);
-  if (!basis.verification || attachment?.schema_version !== EXPLORE_RESULT_ATTACHMENT_SCHEMA
+  if (!readExecutedMeasurements || !basis.verification || attachment?.schema_version !== EXPLORE_RESULT_ATTACHMENT_SCHEMA
       || attachment.status !== "confirmed" || !Array.isArray(attachment.evidence_refs)
       || !attachment.execution_observation || !Array.isArray(attachment.measurements)) return undefined;
   const refs = attachment.evidence_refs;
   if (!refs.includes(questionRef) && !(basis.acceptance_ref && refs.includes(basis.acceptance_ref))) return undefined;
   try {
-    const execution = normalizeExploreExecutionObservation({observation: attachment.execution_observation});
-    if (execution.input_revision !== basis.authoritative.input_revision || typeof execution.result_ref !== "string"
-        || !refs.includes(execution.result_ref)) return undefined;
-    const candidate = `sha256:${execution.candidate_sha256}`;
+    const observed = readExecutedMeasurements(attachment);
+    if (!observed || observed.execution.input_revision !== basis.authoritative.input_revision) return undefined;
+    const {execution, resultRef, candidateRef, points} = observed;
     const profile = {...basis.authoritative, evaluation_ref: basis.verification.evaluation_ref};
-    const measured = normalizeExploreMeasurements(attachment.measurements, attachment.measurement_context, execution)
-      .find(row => row.candidate_ref === candidate && row.evidence_ref === execution.result_ref && matchesWorkYardstickProfile(row, profile));
+    const measured = points.find(row => matchesWorkYardstickProfile(row, profile));
     if (!measured) return undefined;
-    return {candidate_ref: candidate, planned_method_id: execution.planned_method_id, executed_method_id: execution.executed_method_id,
-      ...(execution.change_reason ? {change_reason: execution.change_reason} : {}), result_ref: execution.result_ref,
+    return {candidate_ref: candidateRef, planned_method_id: execution.planned_method_id, executed_method_id: execution.executed_method_id,
+      ...(execution.change_reason ? {change_reason: execution.change_reason} : {}), result_ref: resultRef,
       value: measured.value, ...(execution.exit_code == null ? {} : {exit_code: execution.exit_code})};
   } catch (error) {
     if (!(error instanceof EffectRuntimeRequestError)) throw error;

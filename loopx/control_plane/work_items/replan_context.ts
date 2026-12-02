@@ -16,7 +16,6 @@ import {passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMe
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
-import {groupExploreMeasurements, normalizeExploreMeasurements} from "../capabilities/explore_measurements.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
@@ -290,11 +289,15 @@ type MetaGoalDecision = {
   row: JsonObject; decision: JsonObject; stride: JsonObject; goal: JsonObject;
   questionRef?: string; evidenceUnavailable?: true; incompleteLineage?: true;
 };
-type SettledTodoWork = (row: JsonObject) => JsonObject | null;
+type ReadSettledTodoWork = (row: JsonObject) => JsonObject | null;
+type SettledTodoWork = {read: ReadSettledTodoWork; readExecutedMeasurements?: ExploreMeasurements["executedCandidateMeasurements"]};
 
-function metaGoalTodoId(row: JsonObject): unknown {
+function sourceMetaGoal(row: JsonObject): JsonObject | null {
   const vision = objectOrNull(objectOrNull(row._source_facts)?.agent_vision);
-  return objectOrNull(objectOrNull(vision?.stride_decision)?.meta_goal)?.todo_id;
+  return objectOrNull(objectOrNull(vision?.stride_decision)?.meta_goal);
+}
+function metaGoalTodoId(row: JsonObject): unknown {
+  return sourceMetaGoal(row)?.todo_id;
 }
 
 function recordedMetaGoal(row: JsonObject): MetaGoalDecision {
@@ -375,7 +378,7 @@ function metaGoalWorkEvidence(
         acceptedDecisionSource(row) || hasConflictingTodoSettlement(row) ||
         !MATERIAL_DELIVERY_OUTCOMES.some(outcome => outcome === row.delivery_outcome)) return [];
     const ref = settledTodoEvidenceRef(row);
-    const writeback = ref ? settled(row) : null;
+    const writeback = ref ? settled.read(row) : null;
     return ref && writeback ? [{ref, row, writeback}] : [];
   });
 }
@@ -418,7 +421,7 @@ function metaGoalCitations(
   if (goal.resolution !== undefined && basis?.verification && questionRef) {
     const seen = new Set<string>();
     const passes = work.some(({ref, writeback}) => {
-      const result = settledMetaGoalVerification(writeback, questionRef, basis);
+      const result = settledMetaGoalVerification(writeback, questionRef, basis, settled?.readExecutedMeasurements);
       if (!result || seen.has(result.candidate_ref)) return false;
       seen.add(result.candidate_ref);
       return refs.includes(ref) && passesMetaGoalVerification(result, basis);
@@ -428,12 +431,16 @@ function metaGoalCitations(
   return refs;
 }
 
-function settledMeasurementPreview(writeback: JsonObject, byteBudget: number): JsonObject | undefined {
+type ExploreMeasurements = typeof import("../capabilities/explore_measurements.ts");
+
+function settledMeasurementPreview(
+  writeback: JsonObject, byteBudget: number, measurements: ExploreMeasurements,
+): JsonObject | undefined {
   const attachment = objectOrNull(writeback.explore_result);
   if (attachment?.schema_version !== EXPLORE_RESULT_ATTACHMENT_SCHEMA || attachment.status !== "confirmed"
     || typeof attachment.node_id !== "string" || !Array.isArray(attachment.measurements)) return undefined;
   try {
-    const comparisons = groupExploreMeasurements(normalizeExploreMeasurements(
+    const comparisons = measurements.groupExploreMeasurements(measurements.normalizeExploreMeasurements(
       attachment.measurements, attachment.measurement_context, attachment.execution_observation));
     const preview: JsonObject = {node_id: attachment.node_id, comparisons: []};
     const visible = preview.comparisons as JsonObject[];
@@ -452,7 +459,7 @@ function settledMeasurementPreview(writeback: JsonObject, byteBudget: number): J
 }
 
 function metaGoalEvidencePreview(
-  recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, includeMeasurements = false,
+  recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
 ): JsonObject[] {
   if (recorded.goal.resolution) return [];
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
@@ -460,7 +467,7 @@ function metaGoalEvidencePreview(
   const visible = work.slice(0, 6);
   const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
   const verification = (writeback: JsonObject) => basis?.verification && recorded.questionRef
-    ? settledMetaGoalVerification(writeback, recorded.questionRef, basis) : undefined;
+    ? settledMetaGoalVerification(writeback, recorded.questionRef, basis, settled?.readExecutedMeasurements) : undefined;
   // Reserve the newest applicable check before the display cap can evict it.
   if (basis?.verification && visible.length === 6 && !visible.some(item => verification(item.writeback))) {
     const check = work.slice(6).find(item => verification(item.writeback));
@@ -469,12 +476,12 @@ function metaGoalEvidencePreview(
   return visible.map(({ref, row, writeback}) => {
     const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
       result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
-    // Only the writeback returned by the settlement owner can supply values.
-    // A later standalone Explore finding can reuse its Turn ID.
-    const measurement = includeMeasurements && remainingBytes > 0
-      ? settledMeasurementPreview(writeback, remainingBytes) : undefined;
     const result = verification(writeback);
     if (result) preview.verification_result = result;
+    // Only the writeback returned by the settlement owner can supply values.
+    // A later standalone Explore finding can reuse its Turn ID.
+    const measurement = measurements && remainingBytes > 0
+      ? settledMeasurementPreview(writeback, remainingBytes, measurements) : undefined;
     if (measurement) {
       remainingBytes -= Buffer.byteLength(JSON.stringify(measurement)) + 1;
       preview.measurement_preview = measurement;
@@ -511,9 +518,9 @@ function todoMetaGoal(
           current.evidence_unavailable = true;
           return {evidence_ref: ref};
         }
-        const writeback = basis?.verification ? settled?.(row) : null;
+        const writeback = basis?.verification ? settled?.read(row) : null;
         if (basis?.verification && !writeback) current.evidence_unavailable = true;
-        const verification = writeback && basis && questionRef ? settledMetaGoalVerification(writeback, questionRef, basis) : undefined;
+        const verification = writeback && basis && questionRef ? settledMetaGoalVerification(writeback, questionRef, basis, settled?.readExecutedMeasurements) : undefined;
         return {evidence_ref: ref, generated_at: row.generated_at, summary: row.recommended_action ?? row.health_check ?? row.classification ?? null,
           ...(verification ? {verification_result: verification} : {})};
       });
@@ -547,7 +554,8 @@ function todoMetaGoal(
 }
 
 function projectTodoMetaGoals(
-  rows: JsonObject[], request: JsonObject, goal: string, agent: string, settled: SettledTodoWork | undefined,
+  rows: JsonObject[], request: JsonObject, goal: string, agent: string,
+  settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
 ): JsonObject[] {
   if (!rows.some(row => metaGoalTodoId(row) !== undefined)) return [];
   const scoped = orderedDecisionRows(rows, request.goal_facts, true);
@@ -561,7 +569,7 @@ function projectTodoMetaGoals(
   }
   return displayed.map(recorded => ({
     ...metaGoalView(recorded),
-    evidence: metaGoalEvidencePreview(recorded, scoped, settled, true),
+    evidence: metaGoalEvidencePreview(recorded, scoped, settled, measurements),
     ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {}),
   }));
 }
@@ -929,11 +937,16 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
   const todoIds = exactTodo ? new Set([request.todo_id])
     : request.operation === "project" && request.agent_id != null && request.todo_items != null
       ? new Set(objects(request.todo_items, "Todo source").map(todo => todo.todo_id)) : new Set();
-  if (!todoIds.size || !request.rows.some(raw => {
+  const rows = request.rows;
+  const hasScopedQuestion = (needsVerification = false) => rows.some(raw => {
     const row = objectOrNull(raw);
-    return row !== null && row.goal_id === request.goal_id && (request.agent_id === null || row.agent_id === request.agent_id) &&
-      todoIds.has(metaGoalTodoId(row)) && inGoalScope(goalRef, objectOrNull(row._source_facts)?.goal_ref);
-  })) return projectReplanContext(request);
+    if (!row || row.goal_id !== request.goal_id || (request.agent_id !== null && row.agent_id !== request.agent_id) ||
+        !inGoalScope(goalRef, objectOrNull(row._source_facts)?.goal_ref)) return false;
+    const question = sourceMetaGoal(row);
+    return question !== null && todoIds.has(question.todo_id) &&
+      (!needsVerification || objectOrNull(question.measurement_basis)?.verification != null);
+  });
+  if (!todoIds.size || !hasScopedQuestion()) return projectReplanContext(request);
   const {runtimeRoot, goalId} = validateQuotaSettlementScope(request.settlement_runtime_root, request.goal_id);
   let owner: QuotaProjectionScope = {kind: "alias"};
   if (goalRef != null) {
@@ -951,6 +964,10 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
     return projectReplanContext(request);
   }
   const checked = new Map<JsonObject, JsonObject | null>();
+  // Scope and receipt availability are established before opening Explore's evaluator.
+  // Reviews preview numbers, and measured questions also need exact writeback/detail checks.
+  const measurements = request.operation === "project" || hasScopedQuestion(true)
+    ? await import("../capabilities/explore_measurements.ts") : undefined;
   return projectReplanContext(request, row => {
     if (checked.has(row)) return checked.get(row) ?? null;
     const source = objectOrNull(row._source_facts);
@@ -965,11 +982,14 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
     const sourceWriteback = matched ? writeback : null;
     checked.set(row, sourceWriteback);
     return sourceWriteback;
-  });
+  }, measurements);
 }
 
-export function projectReplanContext(value: unknown, settled?: SettledTodoWork): JsonObject {
+export function projectReplanContext(
+  value: unknown, read?: ReadSettledTodoWork, measurements?: ExploreMeasurements,
+): JsonObject {
   const request = requireJsonObject(value, "replan context request");
+  const settled = read ? {read, readExecutedMeasurements: measurements?.executedCandidateMeasurements} : undefined;
   if (request.operation === "validate") return validateReplanContext(request.context);
   if (request.operation !== "project" && request.operation !== "resolve" && request.operation !== "review_evidence" &&
       request.operation !== "todo_meta_goal") {
@@ -1122,7 +1142,7 @@ export function projectReplanContext(value: unknown, settled?: SettledTodoWork):
   const followthrough = agent
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
   const todoMetaGoals = agent && request.todo_items != null
-    ? projectTodoMetaGoals(rows, request, goal, agent, settled) : [];
+    ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements) : [];
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
