@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import threading
 import time
@@ -21,7 +22,7 @@ def _wait_turn_running(store: Any, session_id: str, turn_id: str, timeout: float
 
 def test_steward_explicit_topic_runs_concurrently_without_waiting_on_busy_lobby(steward):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         lobby_event = provider.event("steward-app", "lobby-slow", "wait for interrupt")
         assert transport.admit("steward-app", lobby_event)["status"] == "durably_accepted"
         lobby_ref = identity_ref(binding["provider_ref"], lobby_event["message_id"])
@@ -61,13 +62,11 @@ def test_steward_explicit_topic_runs_concurrently_without_waiting_on_busy_lobby(
         stop_lobby = provider.event("steward-app", "stop-lobby", "/stop")
         assert transport.admit("steward-app", stop_lobby)["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_busy_lobby_auto_forks_new_topic_lane_and_preserves_followup_continuity(steward):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         # Select App steward so we can verify Desktop App stays pinned to Lobby.
         transport.bindings.select_app_steward(
             binding["binding_id"], expected_revision=transport.bindings.read()["revision"]
@@ -121,8 +120,6 @@ def test_busy_lobby_auto_forks_new_topic_lane_and_preserves_followup_continuity(
         # Stop Lobby cleanly.
         transport.admit("steward-app", provider.event("steward-app", "stop-lobby-2", "/stop"))
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_steward_topic_lanes_enforce_bounded_concurrency_limit(steward, monkeypatch):  # noqa: F811
@@ -186,7 +183,7 @@ def test_steward_topic_lanes_enforce_bounded_concurrency_limit(steward, monkeypa
 
 def test_topic_lane_stop_and_status_are_lane_scoped_without_stopping_lobby(steward):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         # Start a slow turn in Lobby.
         lobby_ev = provider.event("steward-app", "lobby-keep-alive", "wait for interrupt")
         assert transport.admit("steward-app", lobby_ev)["status"] == "durably_accepted"
@@ -229,13 +226,11 @@ def test_topic_lane_stop_and_status_are_lane_scoped_without_stopping_lobby(stewa
         # Now stop Lobby cleanly.
         assert transport.admit("steward-app", provider.event("steward-app", "stop-lobby-final", "/stop"))["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_stop_in_unopened_topic_thread_does_not_interrupt_running_lobby(steward):  # noqa: F811
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         lobby_ev = provider.event("steward-app", "lobby-running-unopened", "wait for interrupt")
         assert transport.admit("steward-app", lobby_ev)["status"] == "durably_accepted"
         lobby_req = transport.core.read_request(identity_ref(binding["provider_ref"], lobby_ev["message_id"]))
@@ -268,8 +263,6 @@ def test_stop_in_unopened_topic_thread_does_not_interrupt_running_lobby(steward)
         # Cleanly stop Lobby via top-level /stop.
         assert transport.admit("steward-app", provider.event("steward-app", "stop-lobby-clean", "/stop"))["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_auto_forked_topic_recovers_delayed_readback_progress_edit_and_worker_return_in_thread(steward, monkeypatch):  # noqa: F811
@@ -277,7 +270,7 @@ def test_auto_forked_topic_recovers_delayed_readback_progress_edit_and_worker_re
     from loopx.extensions.lark.manager_returns import send_return, verify_return
 
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         # 0. Create one authorized Goal under this steward binding so worker returns have a valid goal_id.
         transport.admit("steward-app", provider.event("steward-app", "delegate-ret", "/delegate --tokens 12000 Inspect README"))
         transport.reconcile()
@@ -419,8 +412,6 @@ def test_auto_forked_topic_recovers_delayed_readback_progress_edit_and_worker_re
 
         assert transport.admit("steward-app", provider.event("steward-app", "stop-lobby-ret", "/stop"))["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_auto_forked_source_thread_recovers_using_original_message_readback(  # noqa: F811
@@ -435,7 +426,7 @@ def test_auto_forked_source_thread_recovers_using_original_message_readback(  # 
     )
 
     store, runtime, provider, transport, binding, _, _ = steward
-    try:
+    with closing(runtime):
         transport.admit("steward-app", provider.event("steward-app", "delegate-real", "/delegate --tokens 12000 Inspect README"))
         transport.reconcile()
         proposal = transport.core.actions.store.list()[0]
@@ -631,8 +622,6 @@ def test_auto_forked_source_thread_recovers_using_original_message_readback(  # 
 
         assert transport.admit("steward-app", provider.event("steward-app", "stop-lobby-real", "/stop"))["status"] == "command_recorded"
         assert finish(runtime, lobby_req)["status"] == "interrupted"
-    finally:
-        runtime.close()
 
 
 def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_thread_shapes():

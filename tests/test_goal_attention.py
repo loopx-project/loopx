@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from loopx.chat_manager_context import manager_turn_context
+from loopx.chat.manager_context import manager_turn_context
 from loopx.capabilities.manager_context.inspection import manager_index
 import loopx.goal_portfolio as portfolio
 
@@ -60,7 +60,7 @@ def test_missing_source_is_unknown_and_external_scope_is_not_expanded(tmp_path, 
         return {"goals": [{"goal_id": "allowed", "agents": []}], "coverage": {},
                 "inventory_revision": revision}
     monkeypatch.setattr(portfolio, "build_goal_portfolio", read)
-    monkeypatch.setattr("loopx.chat_manager_context.build_goal_portfolio", read)
+    monkeypatch.setattr("loopx.chat.manager_context.build_goal_portfolio", read)
     context = manager_turn_context(registry, {
         "channel_id": "manager.external.fixture"}, tmp_path,
         authorized_goal_ids=["allowed"], include_details=False)
@@ -79,7 +79,7 @@ def test_multi_goal_turn_keeps_coverage_without_repeating_every_request(tmp_path
                    "request": {"text": "Choose the reviewed release window"}}
                   for j in range(8)],
         "coverage": {"known": 8, "included": 8, "omitted": 0}}} for i in range(128)]
-    monkeypatch.setattr("loopx.chat_manager_context.build_goal_portfolio",
+    monkeypatch.setattr("loopx.chat.manager_context.build_goal_portfolio",
                         lambda **_: {"goals": goals})
     context = manager_turn_context(tmp_path / "registry", {"channel_id": "manager"},
                                    tmp_path, include_details=False)

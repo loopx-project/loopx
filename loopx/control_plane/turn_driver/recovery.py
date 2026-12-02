@@ -128,21 +128,27 @@ def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
 def host_result_contract_retry_remediation(
     journal: Mapping[str, Any],
 ) -> str | None:
-    """Return concise retry guidance when an autonomous_replan Turn failed."""
+    """Return concise, redacted retry guidance when a prior Turn attempt failed."""
     plan = journal.get("plan")
-    if not isinstance(plan, Mapping) or not _is_autonomous_replan_plan(plan):
-        return None
+    autonomous_replan = isinstance(plan, Mapping) and _is_autonomous_replan_plan(plan)
 
     if journal.get("validation_stage") == "host_result_contract":
-        if not is_todoless_autonomous_replan_plan(plan):
-            return None
         reason = str(journal.get("reason") or "").strip()
         detail = f" ({_redact_remediation_detail(reason, limit=200)})" if reason else ""
+        if autonomous_replan:
+            if not (isinstance(plan, Mapping) and is_todoless_autonomous_replan_plan(plan)):
+                return None
+            return (
+                f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
+                "Set result_kind='replan_required' and supply a valid replan_successor_json "
+                "(mode='create_successor' with concise text <= 600 chars, or mode='settle_no_followup' "
+                "with agent_vision.state='no_followup' and path_delta.outcome='stop')."
+            )
         return (
-            f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
-            "Set result_kind='replan_required' and supply a valid replan_successor_json "
-            "(mode='create_successor' with concise text <= 600 chars, or mode='settle_no_followup' "
-            "with agent_vision.state='no_followup' and path_delta.outcome='stop')."
+            f"Prior host_result_contract failed{detail}. "
+            "Do not replay the rejected JSON unchanged: fix the rejected fields "
+            "(keep summary, work_evidence, and validation_evidence public-safe without "
+            "raw host/temp paths or secrets) before returning the JSON result."
         )
     receipt = journal.get("receipt")
     failed_phase = receipt.get("failed_phase") if isinstance(receipt, Mapping) else None
@@ -158,11 +164,16 @@ def host_result_contract_retry_remediation(
             or "independent task validation failed"
         )
         safe_summary = _redact_remediation_detail(raw_summary, limit=240)
+        if autonomous_replan:
+            return (
+                f"Prior autonomous_replan validation failed: {safe_summary}. "
+                "Fix the rejected fields (keep replan_successor_json.text <= 600 chars, and when "
+                "changing durable vision fields include path_delta with "
+                "schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json)."
+            )
         return (
-            f"Prior autonomous_replan validation failed: {safe_summary}. "
-            "Fix the rejected fields (keep replan_successor_json.text <= 600 chars, and when "
-            "changing durable vision fields include path_delta with "
-            "schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json)."
+            f"Prior task validation failed: {safe_summary}. "
+            "Address the failing validation requirement before returning a completion or progress result."
         )
     settlement = journal.get("settlement_result")
     failure = settlement.get("failure") if isinstance(settlement, Mapping) else None
@@ -177,9 +188,14 @@ def host_result_contract_retry_remediation(
             or "durable writeback rejected"
         )
         safe_reason = _redact_remediation_detail(raw_reason, limit=240)
+        if autonomous_replan:
+            return (
+                f"Prior autonomous_replan writeback was rejected: {safe_reason}. "
+                "Fix the rejected vision/path_delta or replan payload before retrying."
+            )
         return (
-            f"Prior autonomous_replan writeback was rejected: {safe_reason}. "
-            "Fix the rejected vision/path_delta or replan payload before retrying."
+            f"Prior durable writeback was rejected: {safe_reason}. "
+            "Fix the rejected payload before retrying."
         )
     return None
 

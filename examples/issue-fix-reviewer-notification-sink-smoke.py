@@ -363,6 +363,20 @@ def fake_provider_adapter(**kwargs: Any) -> dict[str, Any]:
     }
 
 
+def _notify_fixture_reviewers(*, sinks_input, delivery_observed_at, runner):
+    return build_issue_fix_reviewer_notification_sinks_result(
+        repo="owner/repo",
+        pr_number=42,
+        pr_url="https://github.com/owner/repo/pull/42",
+        author_handle="@current-author",
+        reviewer_handles=["@service-owner"],
+        sinks_input=sinks_input,
+        execute=True,
+        delivery_observed_at=delivery_observed_at,
+        runner=runner,
+    )
+
+
 def main() -> int:
     core_without_provider = build_core_result(
         repo="owner/repo",
@@ -508,14 +522,8 @@ def main() -> int:
         "outside_window": "queue_without_send",
     }
     outside_window_runner = FakeSinkRunner()
-    queued = build_issue_fix_reviewer_notification_sinks_result(
-        repo="owner/repo",
-        pr_number=42,
-        pr_url="https://github.com/owner/repo/pull/42",
-        author_handle="@current-author",
-        reviewer_handles=["@service-owner"],
+    queued = _notify_fixture_reviewers(
         sinks_input=outside_window_config,
-        execute=True,
         delivery_observed_at="2026-07-10T14:30:00Z",
         runner=outside_window_runner,
     )
@@ -533,14 +541,8 @@ def main() -> int:
         queued["queued_receipts"],
     )
     queued_retry_runner = FakeSinkRunner()
-    queued_retry = build_issue_fix_reviewer_notification_sinks_result(
-        repo="owner/repo",
-        pr_number=42,
-        pr_url="https://github.com/owner/repo/pull/42",
-        author_handle="@current-author",
-        reviewer_handles=["@service-owner"],
+    queued_retry = _notify_fixture_reviewers(
         sinks_input=queued_retry_config,
-        execute=True,
         delivery_observed_at="2026-07-10T14:35:00Z",
         runner=queued_retry_runner,
     )
@@ -551,14 +553,8 @@ def main() -> int:
     assert_public_safe(queued_retry)
 
     failed_queued_retry_runner = FakeSinkRunner(send_returncode=1)
-    failed_queued_retry = build_issue_fix_reviewer_notification_sinks_result(
-        repo="owner/repo",
-        pr_number=42,
-        pr_url="https://github.com/owner/repo/pull/42",
-        author_handle="@current-author",
-        reviewer_handles=["@service-owner"],
+    failed_queued_retry = _notify_fixture_reviewers(
         sinks_input=queued_retry_config,
-        execute=True,
         delivery_observed_at="2026-07-10T02:30:00Z",
         runner=failed_queued_retry_runner,
     )
@@ -568,14 +564,8 @@ def main() -> int:
     assert_public_safe(failed_queued_retry)
 
     inside_window_runner = FakeSinkRunner()
-    inside_window = build_issue_fix_reviewer_notification_sinks_result(
-        repo="owner/repo",
-        pr_number=42,
-        pr_url="https://github.com/owner/repo/pull/42",
-        author_handle="@current-author",
-        reviewer_handles=["@service-owner"],
+    inside_window = _notify_fixture_reviewers(
         sinks_input=outside_window_config,
-        execute=True,
         delivery_observed_at="2026-07-10T02:30:00Z",
         runner=inside_window_runner,
     )
@@ -589,14 +579,8 @@ def main() -> int:
         "outside_window": "queue_without_send",
     }
     overnight_runner = FakeSinkRunner()
-    overnight = build_issue_fix_reviewer_notification_sinks_result(
-        repo="owner/repo",
-        pr_number=42,
-        pr_url="https://github.com/owner/repo/pull/42",
-        author_handle="@current-author",
-        reviewer_handles=["@service-owner"],
+    overnight = _notify_fixture_reviewers(
         sinks_input=overnight_config,
-        execute=True,
         delivery_observed_at="2026-07-10T15:30:00Z",
         runner=overnight_runner,
     )
@@ -610,14 +594,8 @@ def main() -> int:
         "outside_window": "queue_without_send",
     }
     invalid_window_runner = FakeSinkRunner()
-    invalid_window = build_issue_fix_reviewer_notification_sinks_result(
-        repo="owner/repo",
-        pr_number=42,
-        pr_url="https://github.com/owner/repo/pull/42",
-        author_handle="@current-author",
-        reviewer_handles=["@service-owner"],
+    invalid_window = _notify_fixture_reviewers(
         sinks_input=invalid_window_config,
-        execute=True,
         delivery_observed_at="2026-07-10T14:30:00Z",
         runner=invalid_window_runner,
     )

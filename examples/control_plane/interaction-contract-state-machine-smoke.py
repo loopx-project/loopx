@@ -303,16 +303,20 @@ def _assert_cross_layer_case(
         assert fragment in cli_actions, (name, cli_actions)
 
 
+def _steering_audit_payload():
+    return base_payload(
+        should_run=True,
+        effective_action="normal_run",
+        work_lane=advancement_lane(),
+        heartbeat_mode="steering_audit_then_one_step",
+    )
+
+
 def assert_cross_layer_state_machine_matrix() -> None:
     _assert_cross_layer_case(
         "advancement",
         finalize(
-            base_payload(
-                should_run=True,
-                effective_action="normal_run",
-                work_lane=advancement_lane(),
-                heartbeat_mode="steering_audit_then_one_step",
-            )
+            _steering_audit_payload()
         ),
         lane="advancement_task",
         obligation="advance_one_bounded_segment",
@@ -380,12 +384,7 @@ def assert_cross_layer_state_machine_matrix() -> None:
 
 def assert_bounded_delivery_bundle() -> None:
     payload = finalize(
-        base_payload(
-            should_run=True,
-            effective_action="normal_run",
-            work_lane=advancement_lane(),
-            heartbeat_mode="steering_audit_then_one_step",
-        )
+        _steering_audit_payload()
     )
     contract = payload["interaction_contract"]
     assert contract["mode"] == "bounded_delivery", payload
@@ -399,12 +398,7 @@ def assert_bounded_delivery_bundle() -> None:
 
 
 def assert_user_notice_can_coexist_with_bounded_delivery() -> None:
-    payload = base_payload(
-        should_run=True,
-        effective_action="normal_run",
-        work_lane=advancement_lane(),
-        heartbeat_mode="steering_audit_then_one_step",
-    )
+    payload = _steering_audit_payload()
     payload["requires_user_action"] = True
     payload["user_todo_summary"] = {
         "first_open_items": [
@@ -426,12 +420,7 @@ def assert_user_notice_can_coexist_with_bounded_delivery() -> None:
 
 
 def assert_user_action_is_non_blocking_notice() -> None:
-    payload = base_payload(
-        should_run=True,
-        effective_action="normal_run",
-        work_lane=advancement_lane(),
-        heartbeat_mode="steering_audit_then_one_step",
-    )
+    payload = _steering_audit_payload()
     user_actions = [
         {
             "todo_id": f"todo_user_action_{index}",
@@ -590,12 +579,7 @@ def assert_successor_replan_is_validated_spend_path() -> None:
 
 
 def assert_required_reads_have_one_agent_execution_carrier() -> None:
-    payload = base_payload(
-        should_run=True,
-        effective_action="normal_run",
-        work_lane=advancement_lane(),
-        heartbeat_mode="steering_audit_then_one_step",
-    )
+    payload = _steering_audit_payload()
     expected = [
         {
             "kind": "agent_scoped_evidence_log",

@@ -35,7 +35,7 @@ def main():
     from loopx.presentation.codex_accounts_api import CodexAccountService
     from loopx.chat_action_store import ChatActionStore
     from loopx.chat_actions import ChatActionService
-    import loopx.chat_manager_context as manager
+    import loopx.chat.manager_context as manager
     collect_manager_turn_context = manager.collect_manager_turn_context
 
     args.output.mkdir(parents=True, exist_ok=True)
