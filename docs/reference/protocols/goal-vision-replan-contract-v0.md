@@ -850,8 +850,11 @@ the newest settled verification since the question opened in
 `work_context.stride_meta_goal.latest_verification`, including a failing retest.
 The Todo detail shows the same result even after a review that carries the question
 forward without citing it. Its evidence reference opens the exact work record.
-This read works with Yardstick off. A resolution must cite a qualifying result
-within the review interval. When every candidate fails,
+This read works with Yardstick off. When more than six settled work records
+compete for the review preview, it keeps the newest applicable verification and
+a candidate whose latest verification in the review interval meets the threshold,
+when one exists. A resolution must cite a qualifying result within the review interval.
+When every candidate fails,
 keep the question open. A question about *whether* any candidate qualifies may
 instead use a textual criterion that allows a negative conclusion.
 
@@ -867,8 +870,9 @@ instead use a textual criterion that allows a negative conclusion.
 结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。普通工作轮通过
 `work_context.stride_meta_goal.latest_verification` 收到本次提问以来最近一次已结算核验，
 包括失败的复测。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
-可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。收口须引用本次复盘区间内
-的达标结果。所有候选都未达标时，问题保持未决。若问题允许以“没有候选达标”作结，可使用文字验收条件。
+可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。复盘区间的已结算工作超过六条时，
+预览保留最近一次适用核验。如果某个候选在本区间最后一次核验仍然达标，预览也保留这份结果。
+收口须引用本次复盘区间内的达标结果。所有候选都未达标时，问题保持未决。若问题允许以“没有候选达标”作结，可使用文字验收条件。
 
 Keep new questions brief. Put actions and probes in their existing Stride
 fields and give each axis its own decision-relevant reason. Use a citation

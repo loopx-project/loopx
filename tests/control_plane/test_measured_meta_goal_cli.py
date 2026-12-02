@@ -22,7 +22,7 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     config = json.loads(registry.read_text())
     goal = config["goals"][0]
     goal.update(status="active", explore_graph={"enabled": True})
-    goal["quota"]["allowed_slots"] = 28
+    goal["quota"]["allowed_slots"] = 34
     goal.setdefault("execution_profile", {})["yardstick_enabled"] = True
     manifest = project / goal["state_file"]
     manifest.write_text(manifest.read_text().replace("status: active-read-only", "status: active", 1))
@@ -64,9 +64,11 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     def save(turn, packet, meta, error=None):
         ctx = packet["autonomous_replan_obligation"]["replan_context"]
         stride = deepcopy(packet["replan_action_packet"]["stride_control"]["minimal_example"])
-        stride.update(action="verify", meta_goal=meta)
+        stride["action"] = "verify"
+        if meta is not None:
+            stride["meta_goal"] = meta
         stride["next_probe"].update(scope="Replay the bounded batch.", adoption_criterion=criterion)
-        ref = (meta.get("evidence_refs") or [ctx["evidence"][0]["evidence_ref"]])[0]
+        ref = ((meta or {}).get("evidence_refs") or [ctx["evidence"][0]["evidence_ref"]])[0]
         authored = {**vision({"objective": "Qualify one build."}, ref), "stride_decision": stride, "todo_delta": [f"retain:{todo}"]}
         path = tmp_path / "vision.json"
         path.write_text(json.dumps(authored))
@@ -198,10 +200,10 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert view["capabilities"]["explore"]["work_yardstick_reversal"]["acceptance_ref"] == basis["acceptance_ref"]
     save("formal-link", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"]))
     cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "3", "--execute")
-    verified("earlier-pass", question, [89, 96], build="retested-build", expected_reversal=True, previous_result=("second-over-budget", 125))
-    verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], previous_result=("earlier-pass", 96))
-    verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("qualifying-build", 95))
-    packet, view, page = review("resolve")
+    verified("qualifying-build", basis["acceptance_ref"], [89, 95, 90], expected_reversal=True, previous_result=("second-over-budget", 125))
+    verified("earlier-pass", question, [89, 96], build="retested-build", previous_result=("qualifying-build", 95))
+    verified("failed-retest", question, [103, 114], build="retested-build", previous_result=("earlier-pass", 96))
+    packet, view, page = review("compare-builds")
     [entry] = view["todo_meta_goals"]
     by_result = {row["verification_result"]["result_ref"]: row for row in entry["evidence"]}
     earlier, later = by_result["result:earlier-pass"], by_result["result:failed-retest"]
@@ -210,6 +212,20 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     assert earlier["verification_result"]["value"] == 96 and later["verification_result"]["value"] == 114
     assert passed["verification_result"]["candidate_ref"] != earlier["verification_result"]["candidate_ref"]
     assert passed["verification_result"]["value"] == 95 and "method:batch" in page
+    save("compare-builds", packet, None)
+    assert detail()["decision_ref"] == entry["decision_ref"]
+    cli("configure-goal", "--goal-id", g, "--execution-replan-after-turns", "5", "--execute")
+    for probe in range(5):
+        verified(f"other-{probe}", "acceptance:different-question", [70 + probe])
+    packet, view, page = review("resolve")
+    [entry] = view["todo_meta_goals"]
+    assert len(entry["evidence"]) == 6
+    evidence = [row["evidence_ref"] for row in entry["evidence"] if row.get("verification_result")]
+    assert evidence == [later["evidence_ref"], passed["evidence_ref"]]
+    assert "result:failed-retest" in page and "result:qualifying-build" in page
+    current = detail()
+    assert current["latest_verification"]["evidence_ref"] == later["evidence_ref"]
+    assert [row["evidence_ref"] for row in current["subsequent_evidence"]] == [row["evidence_ref"] for row in entry["evidence"]]
     for citations in [[earlier["evidence_ref"]], [earlier["evidence_ref"], later["evidence_ref"]]]:
         save("resolve", packet, dict(todo_id=todo, previous_decision_ref=entry["decision_ref"],
             evidence_refs=citations, resolution="Adopt the retested build."), "original threshold")

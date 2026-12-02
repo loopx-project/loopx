@@ -367,9 +367,11 @@ function hydrateMetaGoal(scoped: JsonObject[], index: number, current: MetaGoalD
   return {...result, goal: {...hydrated, evidence_refs: []}, evidenceUnavailable: true};
 }
 
+type MetaGoalWork = {ref: string; row: JsonObject; writeback: JsonObject};
+
 function* metaGoalWorkEvidence(
   scoped: JsonObject[], todoId: unknown, after: JsonObject, settled: SettledTodoWork | undefined,
-): Generator<{ref: string; row: JsonObject; writeback: JsonObject}> {
+): Generator<MetaGoalWork> {
   if (!settled) return;
   const position = Number(objectOrNull(after._source_facts)?.history_position);
   for (const row of scoped) {
@@ -382,6 +384,25 @@ function* metaGoalWorkEvidence(
     const writeback = ref ? settled.read(row) : null;
     if (ref && writeback) yield {ref, row, writeback};
   }
+}
+
+/** Newest first. A failed retest supersedes an earlier pass for the same candidate. */
+function selectMetaGoalChecks(
+  work: MetaGoalWork[], questionRef: string, basis: MetaGoalMeasurementBasis,
+  settled: SettledTodoWork | undefined, cited?: readonly string[],
+) {
+  const seen = new Set<string>();
+  let latest: MetaGoalWork | undefined;
+  for (const item of work) {
+    const result = settledMetaGoalVerification(item.writeback, questionRef, basis, settled?.readExecutedMeasurements);
+    if (!result || seen.has(result.candidate_ref)) continue;
+    seen.add(result.candidate_ref);
+    latest ??= item;
+    if ((!cited || cited.includes(item.ref)) && passesMetaGoalVerification(result, basis)) {
+      return {latest, passing: item};
+    }
+  }
+  return {latest, passing: undefined};
 }
 
 function sharedDecisionCitations(path: unknown, stride: JsonObject | null): string[] {
@@ -420,14 +441,9 @@ function metaGoalCitations(
   const basis = prior.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
   const questionRef = prior.question?.ref;
   if (goal.resolution !== undefined && basis?.verification && questionRef) {
-    const seen = new Set<string>();
-    const passes = work.some(({ref, writeback}) => {
-      const result = settledMetaGoalVerification(writeback, questionRef, basis, settled?.readExecutedMeasurements);
-      if (!result || seen.has(result.candidate_ref)) return false;
-      seen.add(result.candidate_ref);
-      return refs.includes(ref) && passesMetaGoalVerification(result, basis);
-    });
-    if (!passes) throw new EffectRuntimeRequestError("Resolving this measured question requires a cited settled verification that meets its original threshold");
+    if (!selectMetaGoalChecks(work, questionRef, basis, settled, refs).passing) {
+      throw new EffectRuntimeRequestError("Resolving this measured question requires a cited settled verification that meets its original threshold");
+    }
   }
   return refs;
 }
@@ -465,14 +481,21 @@ function metaGoalEvidencePreview(
   if (recorded.goal.resolution) return [];
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
   const work = [...metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled)];
-  const visible = work.slice(0, 6);
+  let visible = work.slice(0, 6);
   const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
   const verification = (writeback: JsonObject) => basis?.verification && recorded.question
     ? settledMetaGoalVerification(writeback, recorded.question.ref, basis, settled?.readExecutedMeasurements) : undefined;
-  // Reserve the newest applicable check before the display cap can evict it.
-  if (basis?.verification && visible.length === 6 && !visible.some(item => verification(item.writeback))) {
-    const check = work.slice(6).find(item => verification(item.writeback));
-    if (check) visible[5] = check;
+  if (work.length > visible.length && basis?.verification && recorded.question) {
+    // The review must be able to cite an eligible alternative even after a different build fails.
+    const {latest, passing} = selectMetaGoalChecks(work, recorded.question.ref, basis, settled);
+    const selected = new Set<MetaGoalWork>();
+    if (latest) selected.add(latest);
+    if (passing) selected.add(passing);
+    for (const item of visible) {
+      if (selected.size === visible.length) break;
+      selected.add(item);
+    }
+    visible = work.filter(item => selected.has(item));
   }
   return visible.map(({ref, row, writeback}) => {
     const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
