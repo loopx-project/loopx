@@ -203,3 +203,20 @@ def test_repeated_dsh_options_use_the_final_cli_value(service, options):
     projected = managed_executor_binding_from_host_args(argv, environ={})
     assert projected.get("operation_transport") == inspected["executor"].get("operation_transport")
     assert not (root / "host-started").exists()
+
+
+def test_empty_host_before_valid_host_cannot_select_operation_transport(service):
+    from loopx.control_plane.turn_driver.host_binding import managed_executor_binding_from_host_args
+
+    root, runner = service
+    argv = ["--host=", "--host=dsh", "--dsh-operation-module", str(root / "module.js")]
+    config = json.loads(runner.config.read_text())
+    config["bindings"][0]["host_args"] = argv
+    runner.config.write_text(json.dumps(config))
+
+    status, inspected = cli(runner, "inspect", "--binding-id", "analysis")
+    assert status == 1 and inspected["error"] == "invalid delegation Turn arguments"
+    projected = managed_executor_binding_from_host_args(argv, environ={})
+    assert projected["executor"] == "unknown"
+    assert projected["available"] is False
+    assert projected["operation_transport"]["configuration_valid"] is False
