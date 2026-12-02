@@ -8,10 +8,11 @@ from typing import Any
 
 
 _MIN_TIMESTAMP = datetime.min.replace(tzinfo=timezone.utc)
+_ISO_DATE = r"\d{4}-W\d{2}(?:-[1-7])?|\d{4}W\d{2}[1-7]?|\d{4}-\d{2}-\d{2}|\d{8}"
 _ISO_DATE_WITH_SEPARATOR = re.compile(
-    r"^(?P<date>\d{4}-W\d{2}(?:-[1-7])?|\d{4}W\d{2}[1-7]?|"
-    r"\d{4}-\d{2}-\d{2}|\d{8})(?P<separator>[^Zz])(?P<clock>.+)$"
+    rf"^(?P<date>{_ISO_DATE})(?P<separator>[^Zz])(?P<clock>.+)$"
 )
+_ISO_BARE_DATE_WITH_ZONE = re.compile(rf"^(?:{_ISO_DATE})[Zz]$")
 _ISO_CLOCK = re.compile(r"^(\d{2})(?:(:?)(\d{2})(?:\2(\d{2}))?)?([.,]\d+)?$")
 
 
@@ -24,6 +25,8 @@ def _stable_iso_timestamp_text(text: str) -> str | None:
     latter because the TypeScript Todo codec does not carry an end-of-day date
     rollover.
     """
+    if _ISO_BARE_DATE_WITH_ZONE.fullmatch(text):
+        return None
     match = _ISO_DATE_WITH_SEPARATOR.fullmatch(text)
     if match is None:
         return text
