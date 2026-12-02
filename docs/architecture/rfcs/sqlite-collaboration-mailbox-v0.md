@@ -21,6 +21,10 @@ Use a two-agent exchange as the unit of acceptance. A requests an independent re
 
 The existing two-round review uses real CLI subprocesses and local conversation storage with scripted review responses. It qualifies transport semantics. Agent decision quality, automatic wake after absence and end-to-end latency require separate measurements. [Two-round review scenario](../../../tests/test_peer_collaboration.py)
 
+Three installed-host rehearsals used the combined candidate and real Codex CLI app-server processes with a scripted loopback model. Both Agents used the ordinary bound collaboration MCP tools. After the reviewer adopted the first request, each rehearsal killed its Host process and then resumed the same thread. The Inbox recovered the original adoption and artifact digests. The requester consumed the first finding, requested review of a revised artifact and consumed the second result. Each rehearsal found two distinct requests and two terminal consumption receipts in SQLite. Repeating the first send and acknowledgement preserved their identities.
+
+The return pump delivered one final message per rehearsal. The third rehearsal used the installed App HTTP route to verify delivery on the original Turn and an empty return view in a sibling conversation. The rehearsal controller started the resumed processes and supplied the scripted model responses. Automatic wake and live model decisions remain open.
+
 ## First Core implementation
 
 [Core implementation and validation, PR #9880](https://github.com/loopx-project/loopx/pull/9880)
@@ -46,7 +50,7 @@ The table defines the default for one local runtime and the proposed criteria fo
 
 The target collaboration contract follows the request across transports. Adoption checks that the request and required artifacts are usable. Lease takeover fences stale local writes. A verified result returns to its original requester for acceptance, rejection or deferral in the requesting turn. After reconnect, use durable pending entries to recover eligible work and wake the bound conversation. A wake is a hint to read authorized work. Delivery and completion each have a receipt. [Result continuation](https://github.com/loopx-project/loopx/pull/9915) · [Artifact recovery](https://github.com/loopx-project/loopx/pull/9916) · [Lease takeover](https://github.com/loopx-project/loopx/pull/9918) · [Bound conversation wake](https://github.com/loopx-project/loopx/pull/9920)
 
-Before expanding the deployment model, run the two-round review through an installed Host. Let the reviewer disconnect after adoption and resume or transfer the authorized lease. Verify that the replacement uses the original artifacts, the stale claimant cannot publish, and the requester receives and consumes the result in the bound conversation without a manual resend. Measure operator interventions and the full cycle time alongside mailbox timings.
+Before expanding the deployment model, run the two-round review through an installed Host. Let the reviewer disconnect after adoption and resume or transfer the authorized lease. On takeover, verify that the replacement uses the original artifacts and the superseded lease cannot commit canonical work completion. The original request still permits its addressed receiver to report the handoff. Verify that the requester receives and consumes the result in the bound conversation without resending the request. Measure operator interventions and the full cycle time alongside mailbox timings.
 
 ## Proposed transaction boundaries
 
