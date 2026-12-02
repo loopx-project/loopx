@@ -494,7 +494,10 @@ output is not written to LoopX state.
 Generic results require complete output and zero exit status. Codex retains its
 existing separate typed result-file contract: incomplete diagnostics do not
 invent a failure category, and a validated result file remains usable. Timeout
-still preserves the observed opaque session for the existing retry path. No
+still preserves the observed opaque session for the existing retry path. A
+successful native Codex invocation with complete output and one saved session
+can also use that path for an explicit retry when the final result file is
+unreadable, contains a non-object, or lacks required native evidence. No
 process observation certifies Todo completion, refunds spend or rolls back an
 external effect; independent validation and settlement keep their owners.
 

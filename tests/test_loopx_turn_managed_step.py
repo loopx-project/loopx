@@ -524,6 +524,57 @@ def test_shared_decision_owner_binds_both_turn_owners_to_one_set_of_inputs(monke
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_native_cli_retry_after_invalid_final_result(tmp_path, monkeypatch, provider):
+    import json
+    import sys
+
+    from loopx.control_plane.turn_driver import load_turn_journal, turn_journal_path
+    from tests.capabilities.test_pr_wait_observation import _invoke_turn
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.test_loopx_turn_codex_cli import _fake_codex
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    executable, invocations = _fake_codex(tmp_path)
+    write = 'output_path.write_text(json.dumps(result), encoding="utf-8")'
+    source = executable.read_text()
+    assert source.count(write) == 1
+    executable.write_text(source.replace(
+        write, 'if os.environ.get("FAKE_CODEX_NON_OBJECT_RESULT"): result = []\n' + write,
+    ))
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(invocations))
+    monkeypatch.setenv("FAKE_CODEX_NON_OBJECT_RESULT", "1")
+    command = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--validation-command-json", json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+        "--no-global-sync", "--execute",
+    ]
+    code, failed = _invoke_turn([
+        *command, "--todo-id", "todo_fixture0001", "--turn-instance-id", "invalid-final-result",
+    ])
+    assert code == 1 and failed["reason"] == "codex_cli_final_result_not_object"
+    key = failed["resume_turn_key"]
+    journal_path = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=key)
+    failed_journal = load_turn_journal(journal_path)
+    assert failed_journal["plan"]["session"]["action"] == "start_new"
+    assert failed["effects"]["quota_spent"] is False
+
+    monkeypatch.delenv("FAKE_CODEX_NON_OBJECT_RESULT")
+    code, committed = _invoke_turn([*command, "--resume-turn-key", key, "--retry-failed-turn"])
+    assert code == 0 and committed["status"] == "committed", committed
+    assert failed_journal["host_recovery"]["kind"] == "resume_session"
+    assert load_turn_journal(journal_path)["host_attempt_count"] == 2
+    first, retry = (json.loads(line) for line in invocations.read_text().splitlines())
+    assert "resume" not in first and "resume" in retry and "session-fixture-0001" in retry
+    code, replay = _invoke_turn([*command, "--resume-turn-key", key])
+    assert code == 0 and replay["replayed"] and not replay["effects"]["host_invoked"]
+    assert len(invocations.read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("lost_spend_response", [False, True])
 def test_native_cli_retry_and_saved_result_keep_one_original_settlement(
     tmp_path, monkeypatch, provider, lost_spend_response,
