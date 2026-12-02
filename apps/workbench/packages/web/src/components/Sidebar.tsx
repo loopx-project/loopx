@@ -1,6 +1,6 @@
 import brandIconLight from '../assets/loo-icon-paper.svg';
 import brandIconDark from '../assets/loo-icon-dark.svg';
-import { Fragment, useEffect, useState, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 
 const EMPTY_SET: Set<string> = new Set();
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
@@ -9,7 +9,7 @@ import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { attentionCount, threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, externalThreadRow, markTerms, navOverflow, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, externalThreadRow, locateThreadInSidebar, markTerms, navOverflow, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
@@ -235,6 +235,8 @@ export function Sidebar({
   // Finished work folds away closed on arrival — it is storage, not news — the count still saying
   // how much is in there, and the choice sticking per device. Like T3's Settled shelf.
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pendingRevealRef = useRef<string | null>(null);
   const doneFoldOpen = () => Boolean(search.trim()) || doneOpen;
   // This machine's sessions that are not threads yet mix into the list by their time; every
   // machine's own list (the merged view) shows threads only.
@@ -252,6 +254,39 @@ export function Sidebar({
   const waitingOnYou = threads.filter((thread) => thread.waiting).length + needsYouGoals.size;
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
+
+  // Leaving activity view reveals the currently viewed thread in its project/section group, like Codex.
+  const toggleActivity = () => {
+    const next = !byActivity;
+    if (!next && !mergedModel && selectedId) {
+      const loc = locateThreadInSidebar(model, selectedId, members, forks);
+      if (loc) {
+        if (loc.groupKey && collapsed.has(loc.groupKey)) toggle(loc.groupKey);
+        if (loc.parallelParentId && teamOpen.get(loc.parallelParentId) === false) {
+          setTeamOpen((old) => new Map(old).set(loc.parallelParentId!, true));
+        }
+        if (loc.inDone && !doneOpen) setDoneOpen(true);
+        pendingRevealRef.current = selectedId;
+      }
+    }
+    setByActivity(next);
+  };
+
+  useLayoutEffect(() => {
+    const targetId = pendingRevealRef.current;
+    if (!targetId || byActivity) return;
+    pendingRevealRef.current = null;
+    const container = scrollRef.current;
+    if (!container) return;
+    const target = [...container.querySelectorAll<HTMLElement>('[data-thread-id]')].find(
+      (el) => el.dataset.threadId === targetId,
+    );
+    if (!target) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const top = container.scrollTop + (tRect.top - cRect.top) - (cRect.height - tRect.height) / 2;
+    container.scrollTop = Math.max(0, Math.min(container.scrollHeight - container.clientHeight, top));
+  }, [byActivity, doneOpen, collapsed, teamOpen]);
 
   const MARK_LABELS = { waiting: t('notices.unknown.label'), running: t('status.running'), error: t('status.error'), unread: t('sidebar.unread'), draft: t('sidebar.draft') } as const;
   const hasDraft = (threadId: string, onHost: string | null = hostId) => Boolean(draftKeys?.has(onHost ? `host:${onHost}:${threadId}` : threadId));
@@ -305,6 +340,7 @@ export function Sidebar({
     return (
     <div
       key={thread.id}
+      data-thread-id={thread.id}
       className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || mark === 'waiting' ? ' attention' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -471,6 +507,7 @@ export function Sidebar({
           : f.title;
         return <button
           key={f.id}
+          data-thread-id={f.id}
           className={`handover-member${f.id === selectedId ? ' active' : ''}${f.doneAt ? ' is-done' : ''}`}
           aria-current={f.id === selectedId ? 'true' : undefined}
           title={f.forkTag ? `${kindLabel} · ${f.forkTag} · ${f.title}` : `${kindLabel} · ${f.title}`}
@@ -494,6 +531,7 @@ export function Sidebar({
         const mark = threadMark(m, m.id === selectedId, hasDraft(m.id));
         return <button
           key={m.id}
+          data-thread-id={m.id}
           className={`handover-member${m.id === selectedId ? ' active' : ''}`}
           aria-current={m.id === selectedId ? 'true' : undefined}
           title={m.title}
@@ -756,7 +794,7 @@ export function Sidebar({
                 aria-label={t('sidebar.byActivity')}
                 aria-pressed={byActivity}
                 title={byActivity ? t('sidebar.byProject') : waitingOnYou > 0 ? t('sidebar.byActivityUrgent', waitingOnYou) : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
-                onClick={() => setByActivity(!byActivity)}
+                onClick={toggleActivity}
               >
                 <IconBell size={compact ? 20 : 16} />
                 {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
@@ -770,7 +808,7 @@ export function Sidebar({
       </div>
 
       {notice}
-      <div className="sidebar-scroll">
+      <div ref={scrollRef} className="sidebar-scroll">
         {onHost && !search.trim() && <HostSwitcher hosts={hosts} current={hostId} onPick={onHost} all={Boolean(mergedModel)} onAll={onAll} />}
         {down && <p className="group-empty top">{t('sidebar.hostDown')}</p>}
         {!down && !search.trim() && (

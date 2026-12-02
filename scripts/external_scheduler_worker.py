@@ -648,7 +648,7 @@ def _host_attempt(state: dict[str, Any], scope: str) -> dict[str, Any]:
 
 
 def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: float) -> dict[str, Any] | None:
-    """Decode native IO; the typed owner qualifies success and same-session failure."""
+    """Decode native IO for the typed owner to qualify against the original attempt."""
     from loopx.control_plane.effect_runtime import effect_runtime_result
     from loopx.control_plane.turn_driver.codex_sessions import _valid_session_id
     from loopx.control_plane.turn_driver.host_failure import (
@@ -674,7 +674,12 @@ def _host_result(result: CappedProcessResult, attempt: dict[str, Any], now: floa
     except (ValueError, TypeError):
         native_failure = None
     count = attempt["attempt"]
+    expected_attempt_id = attempt["attempt_id"]
+    receipt_attempt_id = receipt.get("host_attempt_id")
+    if not isinstance(receipt_attempt_id, str) or len(receipt_attempt_id) != len(expected_attempt_id):
+        receipt_attempt_id = None
     observed = effect_runtime_result("host_failure.observe", {
+        "expected_attempt_id": expected_attempt_id, "receipt_attempt_id": receipt_attempt_id,
         "session_id": session_id, "prior_session_id": attempt.get("session_id") or None,
         "ok": receipt.get("ok") if type(receipt.get("ok")) is bool else None,
         "timed_out": bool(receipt.get("timed_out")), "error_kind": bool(receipt.get("error_kind")),

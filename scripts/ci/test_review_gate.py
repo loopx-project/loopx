@@ -428,7 +428,12 @@ class PythonShardAdmissionTests(unittest.TestCase):
             "node-minimum-compatibility": "compat_tests", "node-forward-compatibility": "compat_tests"}
         for name, output in lanes.items():
             job = self.workflow["jobs"][name]
-            self.assertEqual(job["needs"], ["changes", "chat-bundle"])
+            self.assertEqual(job["needs"][:2], ["changes", "chat-bundle"])
+            # A lane may also wait on data it has to split from (test-shard waits
+            # for the pinned duration snapshot), but that prerequisite must stay
+            # out of the admission predicate: the lane's `if` may not read it.
+            for prerequisite in job["needs"][2:]:
+                self.assertNotIn(f"needs.{prerequisite}", job["if"])
             # Keep diagnostic traversal after the failed static ancestor; a
             # default success() would silently discard that requested evidence.
             self.assertIn("!cancelled()", job["if"])
@@ -466,7 +471,12 @@ class PythonShardAdmissionTests(unittest.TestCase):
             if isinstance(dependencies, str):
                 dependencies = [dependencies]
             return set(dependencies).union(*(ancestors(dep) for dep in dependencies))
-        self.assertEqual(ancestors("test-shard"), {"changes", "kernel-static-checks", "chat-bundle"})
+        # The shard also waits on the pinned duration snapshot, which carries
+        # no admission signal — it only pins the weights every shard splits from.
+        self.assertEqual(
+            ancestors("test-shard"),
+            {"changes", "kernel-static-checks", "chat-bundle", "test-durations-snapshot"},
+        )
         self.assertNotIn("test-shard", ancestors("checks"))
         self.assertEqual(self.workflow["jobs"]["pytest"]["needs"], ["changes", "checks", "test-shard"])
 

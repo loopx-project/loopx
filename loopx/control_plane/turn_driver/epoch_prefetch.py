@@ -829,7 +829,7 @@ def _render_codex_cli_host_input(request: Mapping[str, Any]) -> str:
 
 
 def _render_generic_cli_host_input(request: Mapping[str, Any]) -> str:
-    from .executor import serialize_generic_cli_host_input
+    from .host_process_transport import serialize_generic_cli_host_input
 
     return serialize_generic_cli_host_input(request)
 
@@ -1067,16 +1067,11 @@ def _measure_and_finalize_keep_raw_payload(
 
 
 def _external_verified_baseline(
-    receipt: Mapping[str, Any],
     *,
     verified_source: bytes | None,
     encoding_name: str,
     token_counter: Callable[[str], int] | None,
 ) -> tuple[int | None, int | None]:
-    raw_bytes = receipt.get("baseline_bytes")
-    fallback_bytes = (
-        int(raw_bytes) if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) else None
-    )
     measured = _measure_source_tokens(
         verified_source,
         encoding_name=encoding_name,
@@ -1084,17 +1079,27 @@ def _external_verified_baseline(
     )
     if measured is not None:
         return measured[0], measured[1]
-    receipt_tokens = receipt.get("baseline_tokens")
-    receipt_tokenizer = receipt.get("tokenizer")
-    if (
-        receipt.get("baseline_tokens_verified") is True
-        and isinstance(receipt_tokens, int)
-        and not isinstance(receipt_tokens, bool)
-        and isinstance(receipt_tokenizer, Mapping)
-        and receipt_tokenizer.get("encoding") == encoding_name
-    ):
-        return fallback_bytes, int(receipt_tokens)
-    return fallback_bytes, None
+    return None, None
+
+
+def _keep_raw_after_source_change(
+    request: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    active_renderer: HostInputRenderer | None,
+    encoding_name: str,
+    token_counter: Callable[[str], int] | None = None,
+) -> dict[str, Any]:
+    return _measure_and_finalize_keep_raw_payload(
+        request,
+        receipt,
+        fallback_reason="source_digest_mismatch",
+        net_savings_bytes=0,
+        error_observation="EpochReset source is unavailable or no longer matches the verified digest.",
+        active_renderer=active_renderer,
+        encoding_name=encoding_name,
+        token_counter=token_counter,
+    )
 
 
 def _prompt_gate_policy(
@@ -1206,12 +1211,9 @@ def apply_turn_epoch_prefetch_to_request(
     source_ref = receipt.get("source_ref")
     verified_source = read_verified_prefetch_source(source_ref)
     if source_ref is not None and verified_source is None:
-        return _measure_and_finalize_keep_raw_payload(
+        return _keep_raw_after_source_change(
             request,
             receipt,
-            fallback_reason="source_digest_mismatch",
-            net_savings_bytes=0,
-            error_observation="EpochReset source is unavailable or no longer matches the verified digest.",
             active_renderer=active_renderer,
             encoding_name=encoding_name,
             token_counter=token_counter,
@@ -1247,7 +1249,7 @@ def apply_turn_epoch_prefetch_to_request(
         (None, None)
         if has_inline_exploratory
         else _external_verified_baseline(
-            receipt, verified_source=verified_source, encoding_name=encoding_name, token_counter=token_counter,
+            verified_source=verified_source, encoding_name=encoding_name, token_counter=token_counter,
         )
     )
     host_input_measurable = (
@@ -1485,24 +1487,79 @@ def prepare_turn_epoch_context(
             )
             adjudicated = updated_request.get("epoch_prefetch")
             if isinstance(adjudicated, Mapping):
-                prefetch_receipt = dict(prefetch_receipt)
-                for field in (
-                    "operator",
-                    "status",
-                    "fallback_reason",
-                    "preserves_raw_state",
-                    "bytes_saved",
-                    "net_savings_bytes",
-                    "potential_bytes_saved",
-                    "round_trips_saved",
-                    "error_observation",
-                    *_PROMPT_GATE_AUDIT_FIELDS,
-                ):
-                    if field in adjudicated:
-                        prefetch_receipt[field] = adjudicated[field]
-                    elif field in _PROMPT_GATE_AUDIT_FIELDS:
-                        prefetch_receipt.pop(field, None)
+                prefetch_receipt = _prefetch_delivery_receipt(prefetch_receipt, adjudicated)
     return prefetch_receipt, quiet_meta, updated_request
+
+
+def _prefetch_delivery_receipt(
+    receipt: Mapping[str, Any], delivered: Mapping[str, Any],
+) -> dict[str, Any]:
+    updated = dict(receipt)
+    for field in (
+        "operator",
+        "status",
+        "fallback_reason",
+        "preserves_raw_state",
+        "preserved_failure_facts",
+        "preserved_open_obligations",
+        "bytes_saved",
+        "net_savings_bytes",
+        "potential_bytes_saved",
+        "round_trips_saved",
+        "error_observation",
+        *_PROMPT_GATE_AUDIT_FIELDS,
+    ):
+        if field in delivered:
+            updated[field] = delivered[field]
+        elif field in _PROMPT_GATE_AUDIT_FIELDS:
+            updated.pop(field, None)
+    return updated
+
+
+def finalize_turn_epoch_prefetch_request(
+    request: Mapping[str, Any],
+    original_request: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    options: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], dict[str, Any] | None]:
+    """Verify the staged source at dispatch while the original request can still be restored."""
+    source_ref = receipt.get("source_ref")
+    if source_ref is None or read_verified_prefetch_source(source_ref) is not None:
+        return request, None
+
+    raw_request = dict(request)
+    raw_request.pop("epoch_prefetch", None)
+    inline = raw_request.get("exploratory_context")
+    if (isinstance(inline, Mapping) and inline.get("replaced_by_epoch_reset") is True
+            and "exploratory_context" in original_request):
+        raw_request["exploratory_context"] = original_request["exploratory_context"]
+    configured_policy = options.get("epoch_prefetch")
+    capture_payload = options.get("decision_capture_payload")
+    if not isinstance(configured_policy, Mapping) and isinstance(capture_payload, Mapping):
+        configured_policy = capture_payload.get("epoch_prefetch")
+    policy = _prompt_gate_policy(configured_policy, receipt)
+    kept = _keep_raw_after_source_change(
+        raw_request,
+        receipt,
+        active_renderer=_resolve_active_host_renderer(
+            host=options.get("host"),
+            host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+        ),
+        encoding_name=str((policy or {}).get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING),
+    )
+    return kept, _prefetch_delivery_receipt(receipt, kept["epoch_prefetch"])
+
+
+def project_epoch_prefetch_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the Turn verdict's content boundary when reading a Stage receipt."""
+    projected = dict(receipt)
+    if projected.get("operator") == "KeepRaw":
+        # Keep the Stage digest and failure facts for audit. Clear both copies
+        # of the rejected body using the same empty values as a Stage fallback.
+        projected["prefetched_output"] = ""
+        projected["hydrated_text"] = None
+    return projected
 
 
 def attach_turn_replay_epoch_metadata(
@@ -1536,9 +1593,11 @@ def attach_turn_replay_epoch_metadata(
         host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
     )
     if replay_prefetch is not None:
-        payload["epoch_prefetch"] = replay_prefetch
+        payload["epoch_prefetch"] = project_epoch_prefetch_receipt(replay_prefetch)
     if replay_quiet is not None:
         payload["quiet_turn"] = replay_quiet
+    if isinstance(existing_journal.get("semantic_unit_fold"), Mapping):
+        payload["semantic_unit_fold"] = dict(existing_journal["semantic_unit_fold"])
     return payload
 
 
@@ -1557,6 +1616,11 @@ def prepare_turn_execution_epoch_context(
     needs_host: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Prepare opt-in Stage-then-Swap prefetch & Quiet-Turn state before Turn launch."""
+    from .todo_unit_settlement import (
+        extract_semantic_unit_fold_option,
+        prepare_turn_semantic_unit_context,
+    )
+
     epoch_prefetch = options.get("epoch_prefetch")
     quiet_turn = options.get("quiet_turn", False)
     decision_capture_payload = options.get("decision_capture_payload")
@@ -1566,7 +1630,10 @@ def prepare_turn_execution_epoch_context(
     quiet_opted_in = _is_turn_option_enabled(
         quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
     )
-    if not (epoch_opted_in or quiet_opted_in):
+    semantic_unit_opted_in = (
+        extract_semantic_unit_fold_option(options, decision_capture_payload) is not None
+    )
+    if not (epoch_opted_in or quiet_opted_in or semantic_unit_opted_in):
         return {}, dict(request)
 
     allow_execute = bool(
@@ -1577,24 +1644,49 @@ def prepare_turn_execution_epoch_context(
         )
     )
     effective_agent_id = _effective_agent_id(plan, settlement_lineage)
-    prefetch_receipt, quiet_meta, updated_request = prepare_turn_epoch_context(
-        plan=plan,
-        request=request,
-        journal_path=journal_path,
-        goal_id=goal_id,
-        agent_id=effective_agent_id,
-        turn_key=turn_key,
-        project=project,
-        epoch_prefetch=epoch_prefetch,
-        quiet_turn=quiet_turn,
-        decision_capture_payload=decision_capture_payload,
-        existing_journal=existing_journal,
-        capture=capture,
-        allow_execute=allow_execute,
-        host=options.get("host"),
-        host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
-    )
-    return {"epoch_prefetch": prefetch_receipt, "quiet_turn": quiet_meta}, updated_request
+    prefetch_receipt: dict[str, Any] | None = None
+    quiet_meta: dict[str, Any] | None = None
+    updated_request = dict(request)
+    if epoch_opted_in or quiet_opted_in:
+        prefetch_receipt, quiet_meta, updated_request = prepare_turn_epoch_context(
+            plan=plan,
+            request=updated_request,
+            journal_path=journal_path,
+            goal_id=goal_id,
+            agent_id=effective_agent_id,
+            turn_key=turn_key,
+            project=project,
+            epoch_prefetch=epoch_prefetch,
+            quiet_turn=quiet_turn,
+            decision_capture_payload=decision_capture_payload,
+            existing_journal=existing_journal,
+            capture=capture,
+            allow_execute=allow_execute,
+            host=options.get("host"),
+            host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+        )
+    semantic_meta: dict[str, Any] | None = None
+    if semantic_unit_opted_in:
+        semantic_meta, updated_request = prepare_turn_semantic_unit_context(
+            plan=plan,
+            request=updated_request,
+            journal_path=journal_path,
+            goal_id=goal_id,
+            agent_id=effective_agent_id,
+            turn_key=turn_key,
+            settlement_lineage=settlement_lineage,
+            options=options,
+            existing_journal=existing_journal,
+            needs_host=needs_host,
+        )
+    metadata: dict[str, Any] = {}
+    if prefetch_receipt is not None or quiet_meta is not None:
+        metadata["epoch_prefetch"] = prefetch_receipt
+        metadata["quiet_turn"] = quiet_meta
+    if isinstance(semantic_meta, Mapping):
+        for key, value in semantic_meta.items():
+            metadata[str(key)] = value
+    return metadata, updated_request
 
 
 def attach_epoch_metadata_to_journal(
@@ -1607,9 +1699,13 @@ def attach_epoch_metadata_to_journal(
     prefetch_receipt = epoch_metadata.get("epoch_prefetch")
     quiet_meta = epoch_metadata.get("quiet_turn")
     if isinstance(prefetch_receipt, Mapping) and "epoch_prefetch" not in journal:
-        journal["epoch_prefetch"] = dict(prefetch_receipt)
+        journal["epoch_prefetch"] = project_epoch_prefetch_receipt(prefetch_receipt)
     if isinstance(quiet_meta, Mapping):
         journal["quiet_turn"] = dict(quiet_meta)
+    for key in ("semantic_unit_anchor", "semantic_unit_fold"):
+        value = epoch_metadata.get(key)
+        if isinstance(value, Mapping) and key not in journal:
+            journal[key] = dict(value)
 
 
 def reset_failed_turn_journal_with_epoch_metadata(

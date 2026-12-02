@@ -53,7 +53,8 @@ test("RPC shape rejects malformed attempts and caller-controlled retry fields", 
 });
 
 test("observed native phases cannot turn private or forged receipts into a retry", () => {
-  const request = {session_id: "session", prior_session_id: "session", transport_ok: true, exit_zero: false,
+  const request = {expected_attempt_id: "original-attempt", receipt_attempt_id: "original-attempt",
+    session_id: "session", prior_session_id: "session", transport_ok: true, exit_zero: false,
     ok: false, timed_out: false, error_kind: false, has_host_failure: true, attempt_text: "2",
     native_failure: hostFailureRecordRequest({kind: "provider_capacity", attempt_text: "1"})};
   const observed = hostFailureObservationRequest(request);

@@ -27,14 +27,26 @@ export async function verifyReentrySettlement(runtimeRoot: string,
   const event = snapshot.events.find(event => {
     const details = jsonObject(event.details);
     const identity = jsonObject(details?.settlement_identity);
+    const eventTodoId = event.todo_id ?? details?.todo_id;
     return event.agent_id === input.actor_agent_id &&
       (details?.settlement_effect_id === input.requested_completion_turn_key ||
-        identity?.effect_id === input.requested_completion_turn_key);
+        identity?.effect_id === input.requested_completion_turn_key ||
+        (eventTodoId === input.todo_id && typeof event.run_id === "string" &&
+          event.run_id === input.requested_completion_turn_key));
   });
   const turn = event?.run_id;
-  if (typeof turn !== "string" || input.actor_agent_id === null ||
-      settlementIdentity({goal_id: input.goal_id, agent_id: input.actor_agent_id,
-        todo_id: input.todo_id, turn_instance_id: turn}).effect_id !== input.requested_completion_turn_key) {
+  const details = jsonObject(event?.details);
+  const identity = jsonObject(details?.settlement_identity);
+  const expectedEffectId = typeof turn === "string" && input.actor_agent_id !== null
+    ? settlementIdentity({goal_id: input.goal_id, agent_id: input.actor_agent_id,
+      todo_id: input.todo_id, turn_instance_id: turn}).effect_id
+    : null;
+  const matchesTurnKey = expectedEffectId !== null && (
+    expectedEffectId === input.requested_completion_turn_key ||
+    (turn === input.requested_completion_turn_key &&
+      (details?.settlement_effect_id === expectedEffectId || identity?.effect_id === expectedEffectId))
+  );
+  if (typeof turn !== "string" || input.actor_agent_id === null || !matchesTurnKey) {
     throw new AuthorityStoreProtocolError("Lifecycle closeout requires the original quota identity and settled receipts");
   }
   const readback = readQuotaSettlementFromSnapshot({schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,

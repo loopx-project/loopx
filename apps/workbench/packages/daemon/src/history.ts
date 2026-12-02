@@ -48,8 +48,8 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
   const tools = new Map<string, { block: HistoryEvent; data: Record<string, any> }>();
   const plans = new Set<string>();
   const flushAnswer = () => { summary.push(...answer); answer = []; };
-  const finish = () => {
-    if (!answer.length && block && lastNote.length) {
+  const finish = (stopped = false) => {
+    if (!stopped && !answer.length && block && lastNote.length) {
       const entries = blocks.get(block.seq)!;
       const remove = new Set(lastNote.map(e => e.seq));
       blocks.set(block.seq, entries.filter(e => !remove.has(e.seq)));
@@ -95,7 +95,7 @@ export function partitionHistory(events: HistoryEvent[]): { summary: HistoryEven
       if (!plan || !plans.has(id)) { flushAnswer(); block = undefined; lastNote = []; }
       if (plan) plans.add(id);
     }
-    if (ev.type === 'turn.done' || ev.type === 'turn.error') finish();
+    if (ev.type === 'turn.done' || ev.type === 'turn.error') finish(ev.type === 'turn.done' && ev.data.stopReason === 'cancelled');
     summary.push(ev);
   }
   flushAnswer();
@@ -531,7 +531,8 @@ export class HistoryStore {
     }
     const next = cursor + 100;
     const terminal = rows.find(e => e.type === 'turn.done' || e.type === 'turn.error');
-    return { events: [rows.find(e => e.type === 'turn.started')!, ...list.slice(cursor, next), ...(terminal ? [terminal] : [])], files: (partition.summary.find(e => e.type === 'history.work' && e.seq === block)?.data.files ?? []) as unknown[], version: end - 1, nextCursor: next < list.length ? next : null };
+    const workTerminal = terminal ? [{ ...terminal, data: { ...terminal.data, workDetail: true } }] : [];
+    return { events: [rows.find(e => e.type === 'turn.started')!, ...list.slice(cursor, next), ...workTerminal], files: (partition.summary.find(e => e.type === 'history.work' && e.seq === block)?.data.files ?? []) as unknown[], version: end - 1, nextCursor: next < list.length ? next : null };
   }
   async detail(thread: string, turn: string, id: number, offset = 0, expectedVersion?: number, path?: string): Promise<Record<string, unknown>> {
     const { start, end } = this.bounds(thread, turn);
