@@ -5,5 +5,8 @@
 .personal-conversation-find input {flex:1;min-width:120px;max-width:420px;padding:8px;border:1px solid var(--pw-line);border-radius:6px;color:var(--pw-text);background:var(--pw-bg);font:inherit;}
 .personal-conversation-find [role=status] {font-size:12px;}
 .personal-conversation-find small {flex-basis:100%;}
+.personal-conversation-download {margin-top:8px;font-size:12px;}
+.personal-conversation-download summary {cursor:pointer;}
+.personal-conversation-download p {max-width:60ch;overflow-wrap:anywhere;}
 .personal-message.is-find-match {outline:2px solid var(--pw-text);outline-offset:4px;border-radius:6px;scroll-margin-top:140px;}
 @media(max-width:640px) {.personal-conversation-find input {flex-basis:100%;max-width:none;}.personal-conversation-find button {min-height:40px;}.personal-message.is-find-match {scroll-margin-top:190px;}}

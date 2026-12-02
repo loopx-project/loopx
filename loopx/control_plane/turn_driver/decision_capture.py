@@ -13,9 +13,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
-from ..quota.error_codes import QuotaCommandValidationError
+from ...hosts.capabilities import host_supports_capability
 from ..content_digest import BARE_SHA256_PATTERN
+from ..quota.error_codes import QuotaCommandValidationError
+from ..quota.turn_envelope import COMPLETE_TURN_DECISION_VERSION, bind_turn_decision_capture
 from .native_context_profile import (
     NATIVE_CONTEXT_PAGE_BYTES as NATIVE_CONTEXT_PAGE_BYTES,
     NATIVE_CONTEXT_PAGE_OUTPUT_BYTES as NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
@@ -96,7 +97,7 @@ def open_regular_capture(path: Path) -> int:
 
 
 def read_turn_observation_text(path: Path) -> str:
-    with os.fdopen(open_regular_capture(path), encoding="utf-8") as source:
+    with os.fdopen(open_regular_capture(path), encoding="utf-8", newline="") as source:
         return source.read()
 
 
@@ -108,8 +109,11 @@ class StagedTurnDecisionCapture:
     path: Path
     observation: dict[str, Any]
     existed: bool
+    include_byte_digest: bool = False
+    recorded_byte_digest: str | None = None
 
     def publish(self) -> dict[str, Any]:
+        digest = None
         if self.path.is_symlink():
             raise ValueError("Turn decision capture must not be a symlink")
         if self.path.exists():
@@ -124,12 +128,21 @@ class StagedTurnDecisionCapture:
                 if (json.dumps(current, sort_keys=True, allow_nan=False)
                         != json.dumps(self.observation, sort_keys=True, allow_nan=False)):
                     raise ValueError("Turn decision capture changed before publication")
+            if self.include_byte_digest:
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         elif self.existed:
             raise ValueError("Original Turn decision capture is missing; restore the original observation")
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            write_decision_capture(self.path, self.observation)
-        return self.plan
+            digest = write_decision_capture(self.path, self.observation)
+        if not self.include_byte_digest:
+            return self.plan
+        if self.recorded_byte_digest is not None and digest != self.recorded_byte_digest:
+            raise ValueError("Original Turn decision capture bytes changed; restore the original observation")
+        detail = self.plan["detail_ref"]
+        return {**self.plan, "detail_ref": {
+            **detail, "captured_decision": {**detail["captured_decision"], "sha256": digest},
+        }}
 
     def publish_for_host(
         self, request: Mapping[str, Any],
@@ -188,8 +201,21 @@ def stage_turn_decision_capture(
     if path.is_symlink():
         raise ValueError("Turn decision capture must not be a symlink")
     existed = path.exists()
+    host = plan.get("host")
+    host_kind = host.get("kind") if isinstance(host, Mapping) else None
+    reader_admitted = current and (
+        host_kind == "generic-cli"
+        or (host_kind == "codex-cli" and host_supports_capability(host_kind, "local_file_pointer_read"))
+    )
+    recorded_byte_digest = None
     if existed:
-        observation = json.loads(read_turn_observation_text(path))
+        text = read_turn_observation_text(path)
+        if reader_admitted and isinstance(capture, Mapping) and "sha256" in capture:
+            recorded_byte_digest = capture["sha256"]
+            if (not isinstance(recorded_byte_digest, str)
+                    or hashlib.sha256(text.encode("utf-8")).hexdigest() != recorded_byte_digest):
+                raise ValueError("Original Turn decision capture bytes changed; restore the original observation")
+        observation = json.loads(text)
     elif existing_journal or capture:
         raise ValueError("Original Turn decision capture is missing; restore the original "
                          "observation, do not rerun the guard to replace it")
@@ -217,7 +243,14 @@ def stage_turn_decision_capture(
         # Historical observations retain their original input contract. Never
         # pair an old capture with a freshly observed complete decision.
         restored.pop("work_contract", None)
-    return StagedTurnDecisionCapture(restored, path, observation, existed)
+    return StagedTurnDecisionCapture(
+        restored, path, observation, existed,
+        include_byte_digest=(
+            recorded_byte_digest is not None
+            or (reader_admitted and not existing_journal and private_capture_supported())
+        ),
+        recorded_byte_digest=recorded_byte_digest,
+    )
 
 
 def prepare_turn_decision_capture(

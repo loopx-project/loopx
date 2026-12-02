@@ -22,6 +22,7 @@ from ..control_plane.goals.first_party_host_admission import (
 )
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.execution_preparation import (
+    active_task_lease_matches_prepared_receipt,
     prepared_lease_receipt_fields,
     read_active_task_lease_epoch,
 )
@@ -47,6 +48,7 @@ from ..control_plane.turn_driver import (
     run_loopx_turn_once,
 )
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
+from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
@@ -325,6 +327,46 @@ def execute_turn_run_once(
                 staged_replan_successor_todo_id=staged_replan_successor_todo_id,
                 dry_run=dry_run,
             )
+        if (
+            args.host == "generic-cli"
+            and task_validator is not None
+            and initial_lease_proof
+            and selected_todo.get("todo_id")
+        ):
+            validate_task = task_validator
+            validation_todo_id = str(selected_todo["todo_id"])
+            validation_lease = prepared_lease_receipt_fields(
+                initial_lease_proof, lease_epoch=initial_lease_epoch,
+            )
+
+            def validate_with_original_lease(
+                plan: Mapping[str, Any], result: Mapping[str, Any],
+            ) -> Mapping[str, Any]:
+                # Launching an independent validator is a new command. A
+                # cached host result does not renew its execution authority.
+                # Non-completion writeback accepts a version advance in the
+                # captured lease generation. Completing the Todo uses exact CAS.
+                allows_renewal = result.get("result_kind") in (
+                    LoopXTurnResultKind.VALIDATED_PROGRESS.value,
+                    LoopXTurnResultKind.REPAIR_REQUIRED.value,
+                    LoopXTurnResultKind.REPLAN_REQUIRED.value,
+                )
+                if not active_task_lease_matches_prepared_receipt(
+                    runtime_root=runtime_root, goal_id=args.goal_id,
+                    todo_id=validation_todo_id, agent_id=args.agent_id,
+                    prepared_lease=validation_lease,
+                    allow_same_generation_lease_renewal=allows_renewal,
+                ):
+                    return {
+                        "status": "unavailable",
+                        "validator_kind": "command",
+                        "summary": "The original task lease could not be verified before independent validation.",
+                        "recovery_kind": LoopXTurnResultKind.REPAIR_REQUIRED.value,
+                    }
+                return validate_task(plan, result)
+
+            task_validator = validate_with_original_lease
+
         # Always enforce the Todo-less native governance validator (composing
         # after any caller-supplied task validator).
         if settlement_identity.replan_obligation_id and not selected_todo:
@@ -802,8 +844,46 @@ def execute_turn_run_once(
                 goal_ref=goal_ref,
                 task_lease_proof=task_lease_proof,
                 task_lease_epoch=task_lease_epoch,
+                selected_todo_at_admission=decision.get("selected_todo") if decision is not None else None,
                 host_dispatch_turn_key=host_dispatch_turn_key,
             )
+
+        from ..capabilities.context_strategy import (
+            record_candidate_session_binding_for_epoch_reset,
+            resolve_context_strategy_config,
+            restore_session_binding_on_unsettled_epoch_reset,
+        )
+
+        strategy_config = resolve_context_strategy_config(
+            cli_mode=getattr(args, "context_strategy_mode", None),
+            cli_json=getattr(args, "context_strategy_json", None),
+            registry_path=registry_path,
+            goal_id=args.goal_id,
+            decision=decision if isinstance(decision, Mapping) else None,
+        )
+        planned_session_info = payload.get("session") if isinstance(payload.get("session"), Mapping) else {}
+        planned_context_policy = (
+            planned_session_info.get("context_policy")
+            if isinstance(planned_session_info.get("context_policy"), Mapping)
+            else {}
+        )
+        planned_binding_scope = str(
+            planned_context_policy.get("binding_scope") or getattr(args, "session_scope", "agent")
+        )
+        planned_turn_key = str(transaction.get("turn_key") or "") or None
+        on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
+        if args.execute and strategy_config.get("mode") == "auto":
+            def _record_candidate_doc(written_doc: dict[str, Any]) -> None:
+                record_candidate_session_binding_for_epoch_reset(
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    session_scope=planned_binding_scope,
+                    candidate_document=written_doc,
+                    candidate_turn_key=planned_turn_key,
+                )
+
+            on_candidate_session_stored = _record_candidate_doc
 
         if args.host == "codex-app-server":
             native_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
@@ -823,6 +903,7 @@ def execute_turn_run_once(
                 goal_admission=goal_admission,
                 current_launch_decision=current_launch_decision,
                 run_codex_cli_host=run_codex_cli_host,
+                on_session_stored=on_candidate_session_stored,
             )
 
             def resolve_built_in_session_binding(
@@ -847,20 +928,6 @@ def execute_turn_run_once(
                 )
 
             else:
-                if (
-                    args.execute
-                    and getattr(args, "resume_turn_key", None)
-                    and not getattr(args, "dsh_runner", None)
-                ):
-                    from ..control_plane.turn_driver.journal_store import turn_journal_path
-                    from ..hosts.dsh.context_pages import reclaim_abandoned_context_pages
-
-                    # An interrupted Turn can have used pages even if recovery
-                    # has no paging flag and stops before calling the Host.
-                    journal = turn_journal_path(
-                        runtime_root, goal_id=args.goal_id, turn_key=args.resume_turn_key,
-                    )
-                    reclaim_abandoned_context_pages(journal.parent / "decisions")
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_host_runner")(
                     args, workspace=project, environ=operator_environ,
                     runtime_root=runtime_root, goal_admission=goal_admission,
@@ -868,6 +935,7 @@ def execute_turn_run_once(
                         bind_heartbeat_settlement_receipt,
                         host_dispatch_turn_key=transaction["turn_key"],
                     ) if native_dsh_dispatch else None),
+                    on_session_stored=on_candidate_session_stored,
                 )
             if dsh_operation or (not getattr(args, "dsh_runner", None)
                                  and (payload.get("session") or {}).get("action") == "resume"):
@@ -993,6 +1061,7 @@ def execute_turn_run_once(
             scheduler=scheduler if args.execute else None,
             post_settlement=(configured_post_settlement(
                 payload, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
+                runtime_root=runtime_root, project=project, context_strategy_config=strategy_config,
             ) if args.execute else None),
             admit_start=admit_managed_start if args.execute else None,
             confirm_start=managed_cadence.confirm if args.execute else None,
@@ -1006,6 +1075,16 @@ def execute_turn_run_once(
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
             **({"host_input_renderer": None} if unmeasurable_host_input else {}),
         )
+        if args.execute and strategy_config.get("mode") == "auto":
+            restore_session_binding_on_unsettled_epoch_reset(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                session_scope=planned_binding_scope,
+                strategy_config=strategy_config,
+                turn_result=result,
+                candidate_turn_key=planned_turn_key,
+            )
         if args.execute:
             if result.get("status") == "committed":
                 publish_settled_replan_successor(
