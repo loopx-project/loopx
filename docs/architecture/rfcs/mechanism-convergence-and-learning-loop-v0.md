@@ -822,6 +822,12 @@ or changed source, and honors Core Stop. The
 admits successor work only after verifying the exact original settlement and its
 single debit.
 
+The prepared C1 capture also survives a quiescent File/SQLite provider cutover
+in either direction. On the isolated soft-claim Goal, the linked C4 worker and
+Turn adapter exposed the original pending effect and prevented a fresh Host
+start. The readback used the original capture bytes. Settlement appended one
+debit, replay appended none, and a fresh Turn selected the successor.
+
 Backend names also need actual provider evidence. The shared
 [local authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)
 now rejects unsupported providers before storage or writer-fence effects;

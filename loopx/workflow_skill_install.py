@@ -14,7 +14,7 @@ import tempfile
 from . import __version__
 from .hosts.agy import antigravity_config_home
 from .file_lock import exclusive_file_lock
-from .python_install_owner import interpreter_invocation
+from .python_install_owner import installed_loopx_distribution, interpreter_invocation
 from .skill_install_readback import (
     ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
     PACKAGED_HOST_SKILL_IDS,
@@ -104,7 +104,7 @@ def resolve_workflow_skill_source() -> dict[str, Any]:
         }
 
     try:
-        installed = distribution("loopx")
+        installed = installed_loopx_distribution(distribution)
     except PackageNotFoundError:
         installed = None
     if installed is not None:

@@ -420,6 +420,19 @@ Paired diffs do not certify translation accuracy.
     Cross-session restoration, execution takeover and automatic return are specified
     separately, reusing #4094 with optional Obelisk gap recall under its own scope.
     Full runtime-profile qualification and generic handoff migration remain open.
+- [Steward Unified Entry — Extending the Steward Across Every Session and LoopX Goal v0](steward-unified-entry-v0.md)
+  ([中文版](steward-unified-entry-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal (reuses shipped `#9320` `turn_context_cache.py`
+    and `steward.background.<binding_id>` Goal monitor foundations).
+  - **Current boundary:** Extends the shipped App/Workbench and Lark Steward
+    across non-Goal Workbench threads and self-opened local sessions: an open-work
+    ledger with CJK/ASCII 2/3-gram + FTS session lookup, fenced `session_handoff`
+    with per-directory FIFO write serialization and caller-credential socket ACL,
+    explicit Lark `root_id` Topic Lanes (`lobby` deterministic default) and
+    effect-fenced preemption, anchor-reset `steward.background` supervision with
+    a hard `question`-only auto-answer boundary, exact-quote triage and `concern`
+    closure, and progressive promotion into LoopX Goals (`Vision/Replan` escalation,
+    heartbeat, `quota/stride`). S1–S4 and A1–A10 define delivery and acceptance.
 - [Manager Runtime Profile v0](manager-runtime-profile-v0.md)
   ([中文版](manager-runtime-profile-v0.zh-CN.md))
   - **Delivery on `main`:** Partial; the explicit persistent `restricted` /
@@ -590,6 +603,12 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Experiment-board rows and benchmark-native scores
     remain authoritative; the study manifest, upload/readback envelope, and
     campaign-to-run dashboard projection are proposed but not implemented.
+- [Offline Evaluation of Human Attention Feedback v0](human-attention-feedback-evaluation-v0.md)
+  ([中文版](human-attention-feedback-evaluation-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only.
+  - **Current boundary:** Reviewed interventions become private decision tests.
+    A held-out comparison against a simple Goal check gates the proposed
+    scoped trial for net human attention savings.
 - [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.md)
   ([中文版](long-horizon-harness-benchmark-research-program-v0.zh-CN.md))
   - **Delivery on `main`:** Active research and engineering program.

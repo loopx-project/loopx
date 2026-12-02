@@ -308,6 +308,7 @@ assert 'loopx.hosts.codex_capabilities' not in sys.modules
 def test_codex_capabilities_lookup_avoids_heavy_runtime_imports() -> None:
     script = """
 import sys
+sys.path.insert(0, sys.argv[1])
 from loopx.hosts.capabilities import get_host_capabilities, host_supports_capability
 
 heavy_modules = (
@@ -345,8 +346,9 @@ assert 'loopx.hosts.agy' not in sys.modules
 assert 'loopx.claude_goal_mode' not in sys.modules
 assert 'loopx.hosts.dsh.turn_host_adapter' not in sys.modules
 """
+    # Subprocess coverage imports sqlite3 from a site hook before this cold probe starts.
     completed = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-I", "-S", "-c", script, str(REPO_ROOT)],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,

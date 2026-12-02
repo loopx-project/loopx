@@ -655,6 +655,11 @@ Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_work
 [原回执检查](../../../tests/control_plane/test_external_worker_replan_cli.py)
 验证精确的原结算和仅一次扣额后，才允许执行新准入的工作。
 
+停止写入且无活动租约时，File/SQLite 双向切换均能保留已准备的 C1 捕获。在隔离的
+软认领 Goal 中，经全局链接运行的 C4 worker 和 Turn 适配器读回原未结算操作的标识，
+并阻止启动新的 Host。捕获文件逐字节保留。原 Turn 结算扣额一次，重放零扣额，
+新 Turn 选中后继工作。
+
 后端名称也须有实际 provider 证据。共享的
 [本地 authority fixture](../../../tests/control_plane/canonical_authority_fixture.py)
 现于存储或 writer-fence 副作用前拒绝不支持的 provider；
