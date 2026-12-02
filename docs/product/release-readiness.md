@@ -121,7 +121,7 @@ boundary, explicit override, and skill preflight stop).
 | Concurrent same-second install | Two promoted installs race with a shared release-id seed | Partial: each waiter serializes under the guard/lock before its own swap | Each run gets a distinct release directory (`id`, `id-2`, …); one audited default symlink remains after both finish | Treat distinct release ids as expected. Do not hand-edit release directory names mid-install |
 | Incomplete candidate (doctor fail) | Candidate package fails deep doctor or required package-root checks | Yes: candidate directory is removed; previous default target is preserved | No waiter swap occurs. Re-run only after the checkout is complete and doctor-clean | Stop promoting. Fix the checkout; do not set `LOOPX_PROMOTE_DEFAULT=1` to bypass doctor |
 | Skill preflight blocked | Exact-host entry skill cannot be materialized (for example a user-owned colliding skill) | Yes: release candidate is removed; existing default binary stays unchanged | Failure is local to the install attempt; no partial default promotion | Stop. Resolve the skill ownership collision or install without that skill surface before retrying |
-| Ambiguous authority upgrade route | The authority upgrade sees state in both default runtime roots and has no explicit route | Yes: authority upgrade runs before either launcher is switched | The installer keeps the candidate and any upgrade backups. Inspect the registry and runtime roots before retrying the same candidate | Use the verified registry and runtime for preflight. Leave both roots and backups in place |
+| Ambiguous authority upgrade route | The authority upgrade sees state in both default runtime roots and has no explicit route, or a selected/discovered registry omits `common_runtime_root` | Yes: authority upgrade runs before either launcher is switched | The installer keeps the candidate and any upgrade backups. Inspect the selected registry, `<runtime>/registry.global.json`, and every discovered `source_registry` before retrying the same candidate | Verify every discovered registry declares `common_runtime_root` and resolves to a single unique runtime root before `--all-known` preflight. Stop and inspect if uniqueness cannot be confirmed; leave both roots and backups in place |
 | Untrusted checkout (auto mode) | Checkout is dirty, not on the approved default ref, or otherwise untrusted | Yes for default: installer never builds a promoted release snapshot | Installer exits canary-only (`promotion mode: canary_only_untrusted_checkout`), leaves the existing default executable alone, and may refresh `loopx-canary` | Use `loopx-canary` for validation. Do not set `LOOPX_PROMOTE_DEFAULT=1` unless you are explicitly approving this checkout as a maintainer-owned default |
 | Explicit override | `LOOPX_PROMOTE_DEFAULT=1` on an otherwise untrusted checkout | No: this is the intentional swap path after candidate validation | Promotion is auditable as `explicit_override` in `release.json` and doctor provenance | Contributor boundary ends here. Explicit default promotion, moving public `stable`, tagging, and PyPI publish remain maintainer-only |
 
@@ -136,20 +136,100 @@ Contributor-safe defaults:
   publishes packages, or claims default promotion without
   `LOOPX_PROMOTE_DEFAULT=1` plus an explicit maintainer approval.
 
-For an ambiguous authority upgrade route, run the retained candidate's
-`scripts/loopx` with `--format json authority-archive upgrade --all-known`.
-Set `LOOPX_REGISTRY` to the verified project registry and `LOOPX_RUNTIME_ROOT`
-to its intended runtime. This previews the discovered stores and registry
-changes. Use `--require-current` if the stores are expected to need no
-migration. Review the complete preview before an authorized installer retry
-with the same route. Check the current default launchers first. Another
+For an ambiguous authority upgrade route, check the current default launchers
+first (`loopx --format json doctor --deep --installation-only`): another
 installer may already have promoted a build containing the intended fix.
 
-After activation, run `loopx doctor --deep --installation-only` from the
-default executable and verify its manifest source revision. For a recovery
-change, also read back the original Turn's recorded writeback and quota
-settlement through the selected runtime. Compare the receipt identities from
-before and after the switch to verify continuity across the upgrade.
+Because `scripts/install-local.sh` runs
+`"$release_dir/scripts/loopx" --format json authority-archive upgrade --all-known --execute`
+before switching either launcher, preflight must match that full `--all-known`
+discovery path:
+
+- Under `--all-known`, `authority-archive upgrade` resolves the selected route
+  with `LOOPX_RUNTIME_ROOT` / `--runtime-root` and then **re-resolves without
+  override** both the selected `LOOPX_REGISTRY` and every existing absolute
+  `source_registry` referenced in `<runtime>/registry.global.json`.
+- Setting `LOOPX_REGISTRY` and `LOOPX_RUNTIME_ROOT` alone does **not** clear
+  dual-default-root ambiguity if either the selected registry (for example
+  `registry.global.json` or a minimal project registry) or any discovered
+  `source_registry` omits `common_runtime_root`. Either missing declaration
+  re-triggers the ambiguous default-root failure with `authority_changed: false`.
+- Before running preflight, perform a read-only check on the selected project
+  registry and `<runtime>/registry.global.json` (plus every existing
+  `source_registry` in its `goals[]`) to verify that every source declares
+  `common_runtime_root` and resolves to a single unique runtime root.
+- Run the retained candidate's full read-only `--all-known` preview (omit
+  `--execute` so nothing is written; add `--require-current` when stores and
+  registries are expected to need no migration):
+
+```bash
+LOOPX_REGISTRY=<verified-project-registry> \
+LOOPX_RUNTIME_ROOT=<verified-runtime-root> \
+<release-dir>/scripts/loopx --format json authority-archive upgrade --all-known
+```
+
+- **Stop-and-inspect path:** If the selected registry or any discovered
+  `source_registry` omits `common_runtime_root`, if any `source_registry` is
+  not absolute or cannot be confirmed to resolve to one unique runtime root, or
+  if `--all-known` still fails with the ambiguous default-root error, **stop**.
+  Leave both default runtime roots, the retained candidate, and all upgrade
+  backups in place. Inspect which registry lacks `common_runtime_root` (a
+  read-only single-root `authority-archive upgrade` without `--all-known` may
+  diagnose that single route, but it **cannot** substitute for a passing
+  `--all-known` preflight), fix the missing route declaration, and confirm the
+  full `--all-known` preview succeeds before an authorized installer retry with
+  the same route.
+
+After activation, verify the active default executable's manifest revision in
+JSON mode (`--format json` is required because Markdown output for
+`--installation-only` omits `service_runtime_identity.source_revision`):
+
+```bash
+loopx --format json doctor --deep --installation-only
+```
+
+Check `ok: true` and `service_runtime_identity.source_revision` (and
+`service_runtime_identity.release_id`) against the promoted candidate.
+
+When activating a recovery change that touches an existing Turn's journal,
+durable writeback, or quota settlement, capture the original Turn's three
+read-only JSON receipts **before** switching the default executable
+(pre-switch) and repeat the exact same three commands **after** activation
+(post-switch) through the selected registry and runtime root:
+
+```bash
+# Run before switching the default executable (pre-switch), then repeat
+# identically after activation (post-switch) and compare receipt identities.
+
+# 1. Turn journal (validation, durable writeback, and quota-spend phases)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json turn inspect-journal \
+  --goal-id <goal-id> --agent-id <agent-id> --turn-key <turn-key>
+
+# 2. Quota heartbeat & settlement receipt (original Turn guard + completion settlement)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json quota receipt \
+  --goal-id <goal-id> --agent-id <agent-id> --turn-instance-id <turn-id> \
+  --include-settlement
+
+# 3. Canonical Todo operation receipt (for Goals on promoted canonical authority)
+loopx --registry <verified-project-registry> --runtime-root <verified-runtime-root> \
+  --format json todo receipt \
+  --goal-id <goal-id> --operation-id <operation-id>
+```
+
+Compare the pre-switch and post-switch captures to confirm continuity across
+the upgrade:
+
+- `turn inspect-journal`: matching `journal_status`, `completed_phases`,
+  `recorded_effects` (`host_invoked`, `state_written`, `quota_spent`,
+  `scheduler_acknowledged`), `journal_consistent`, and `turn_key_matches`;
+- `quota receipt --include-settlement`: matching `heartbeat_receipt.event_id`,
+  `heartbeat_receipt.settlement_identity.effect_id`, `settlement_verified`,
+  `completion_receipt.completion_receipt_id`, `completion_receipt.sha256`, and
+  `completion_receipt.source_ref.sha256`;
+- `todo receipt`: matching `status`, `operation_id`, `provider_revision`,
+  `cursor`, `source_authority`, and `receipts`.
 
 ## Merged Is Not Runtime-Active
 
