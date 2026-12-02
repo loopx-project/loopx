@@ -152,6 +152,16 @@ def build_dsh_host_runner(
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> DshHostRunner:
     """Bind CLI-owned DSH options to the in-process Turn host adapter."""
+    resume_turn_key = getattr(args, "resume_turn_key", None)
+    if getattr(args, "execute", False) and resume_turn_key and not args.dsh_runner:
+        from ..control_plane.turn_driver.journal_store import turn_journal_path
+        from ..hosts.dsh.context_pages import reclaim_abandoned_context_pages
+
+        # Recover old SDK page copies even when paging is off and the
+        # driver can replay the Turn without invoking the host.
+        journal = turn_journal_path(runtime_root, goal_id=args.goal_id, turn_key=resume_turn_key)
+        reclaim_abandoned_context_pages(journal.parent / "decisions")
+
     # The Turn planner and this host launch receive the same already-resolved
     # environment. Forward only the operator provider pair: unrelated service
     # variables are not part of the child host's credential contract.
