@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from loopx.cli_commands.quota_request import QUOTA_SHOULD_RUN_DETAIL_SECTIONS
 from loopx.entrypoint import main as cli_main
 from loopx.control_plane.quota.turn_envelope import assert_complete_turn_decision
 from loopx.control_plane.scheduler.execution_context import SchedulerRuntimeProfile
@@ -1283,6 +1284,8 @@ def test_quota_cli_keeps_complete_vision_rules_with_reachable_duplicate_refs(
     assert detail_exit_code == 0, detail_text
     default_payload = _json_payload(default_text)
     detail_payload = _json_payload(detail_text)
+    assert "include_vision_detail" not in default_payload["contract_binding"]
+    assert detail_payload["contract_binding"]["include_vision_detail"] is True
     compact_audit = default_payload["vision_continuation_audit"]
     detailed_audit = detail_payload["vision_continuation_audit"]
     assert compact_audit["required"] is True
@@ -1695,8 +1698,17 @@ def test_quota_cli_all_detail_matches_repeated_canonical_selectors(
             state_file=state_file,
             output_format="json",
         )["quota_should_run"]
+        canonical_sections = (
+            "scheduler",
+            "agent-todos",
+            "user-todos",
+            "goal-boundary",
+            "goal_acceptance",
+            "vision",
+        )
+        assert QUOTA_SHOULD_RUN_DETAIL_SECTIONS == canonical_sections
         repeated_command = list(default_command)
-        for section in ("scheduler", "agent-todos", "user-todos", "goal-boundary"):
+        for section in canonical_sections:
             repeated_command.extend(["--include-detail", section])
         repeated_exit_code, repeated_text = _invoke_cli(repeated_command, read_context=True)
         all_exit_code, all_text = _invoke_cli(
@@ -1710,6 +1722,7 @@ def test_quota_cli_all_detail_matches_repeated_canonical_selectors(
     assert _quota_payload_without_rollout_receipt(
         all_text
     ) == _quota_payload_without_rollout_receipt(repeated_text)
+    assert all_payload["contract_binding"]["include_vision_detail"] is True
     assert all_payload["agent_todo_summary"]["backlog_items"]
     assert all_payload["user_todo_summary"]["other_agent_bound_user_action_items"]
     assert all_payload["goal_boundary"]["checkpointed_boundary_authority"]["entries"]
