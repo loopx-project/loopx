@@ -176,6 +176,15 @@ flowchart TD
 
 **C9 租约生命周期请求。** [Python 生命周期适配器](../../../loopx/control_plane/work_items/task_lease_acquire_adapter.py) 发送续租、转移和释放请求。已迁移的 Goal 在 provider 不可用时仍选择原 Canonical provider。[TypeScript 生命周期归属](../../../loopx/control_plane/work_items/task_lease_lifecycle.ts) 继续重放原来源回执、释放精确匹配的存量租约，并关闭已验证的历史栅栏。这些操作保留原操作身份与租约代次。
 
+安装 Core 2.4.1 wheel 后，同一个隔离 Goal 通过 `task-lease` 和
+`authority-archive` 完成 File → SQLite → File 切换。转移、续租和释放在两个
+provider 上均能按原回执和租约代次重放。归档恢复到隔离目录后，通过历史与回执索引审计。
+活动租约和错误计划摘要会阻止迁移。租约版本不匹配或选中的 SQLite 存储缺失时，租约命令
+明确拒绝。恢复 SQLite 后可重新读回原释放回执。在 SQLite 新取得租约后记录的释放
+回执，切回 File 后仍能重放。历史回执重放、过期租约释放和已验证栅栏关闭通过既有检查。
+[验收所用源码](https://github.com/loopx-project/loopx/tree/66ab11110755cc3c5901b6a79025840232d1c956) ·
+[Provider 切换流程](../../reference/file-authority-state-log.md#reviewed-filesqlite-cutover)
+
 **遵守减法门禁。** 机制收敛遵循规范性的[减法门禁与反上下文重力规则](controller-executor-unified-contract-v0.zh-CN.md#subtraction-gate)（及其[小内核配套规则](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)）：只要统一门面仍与未退役的正常 producer、`raw_quota_turn_view` 类 `v0` 兼容适配器或永久关闭开关（`--context-delivery off`）并存，或验证通过组合式旧 × 新模式矩阵测试与数千行只增不减台账膨胀（如 `main@f15ebdd16b` 与 PR `#8266` 所测），收敛即未完成。每个过渡性适配器或 `legacy_fallback` 路径都必须写明活跃消费者与删除里程碑；每次重构切片都必须在删除被替代的 producer 及 Python/TS 重复包装的同时，完整保留 LoopX 的内核不变量（排他租约/围栏、默认拒绝的权限与 ACL 隔离、一次性幂等结算回执、同源反事实检查点）与失败反例测试集。
 
 ### 5.6 完整场景：预算改变，方法也应改变
@@ -238,6 +247,8 @@ flowchart TD
 | C1 工作中卸载 Research wheel | 在[共用实装回归](../../../tests/test_core_research_distribution.py)中，先用同版 Core 和 Research 在已启用 Goal 上记录证据。卸载后，在同一个 Goal 执行历史 Turn 的原补读命令和新 Turn 生成的补读命令，核对证据范围、分页版本、只读行为和仅 Research 提供的命令被拒绝。重装同版后验证原补读及 Research 正常工作流。该证据同时覆盖 C1 上下文连续性与小内核安装和回滚。 |
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
+
+对于已绑定 Todo 的 Turn，`turn plan`、`turn run-once` 和 `quota should-run` 通过同一个选择 owner 读取原心跳回执。依赖仍在等待时，原 Todo 的收尾命令继续可用，Host 启动被拦截。已准入的附着心跳尚无 Host 日志时，保留原 quota 恢复命令。显式指定其他 Todo 会返回 `heartbeat_receipt_identity_conflict`。收尾后原 Turn 保持关闭，新 Turn 可选择后继 Todo。[File 和 SQLite 回归](../../../tests/test_quota_bound_wait_recovery.py)
 
 App 和 Lark 返回原生报告或定时任务结果前，共用 Core 现有的 Turn 回执校验。成果回执须匹配原 Goal、Agent、Todo 和 Turn 的结算身份，涵盖同一份冻结报告从已保存候选稿恢复的路径。恢复若无需启动 Host 即可补齐剩余效果，从原 Turn 日志核对完整写回与扣额。App 日历的首次回复保留在原 Turn，待 Core 回执通过校验且唯一的原结果事件与回复一致后发布。回执暂时读不到时，日历配置仍可读。证明恢复后，由原 Turn 归档回复，沿用已经执行的 Host 结果。Chat 响应丢失后，Lark 可以从原事件读回已提交结果。发布仍校验冻结正文和原受众。
 
@@ -362,6 +373,13 @@ GPT-5.6-Sol。每个任务每组只有一次 Host 尝试。表中同一任务的
 两组 Host 均读到原证据，原 Turn 各准入一次、扣额一次，且终结回执通过独立读回复核。
 Complete Turn 由运行时负责扣额，额外一次捕获内容补读返回了 52,018 字节。
 本对照中耗时和模型 token 均更高。实际账单和试验设计耗时尚未测量。
+
+脚本化 CLI 复演使用了同一个 Complete Turn 源码版本和原用例证据。指定
+`--context-delivery off` 时，内联 JSON 与原捕获解析为同一个对象，其中包含原结算计划。
+两组均校验原证据，各准入和扣额一次，并独立读回原终结回执。额外读完整捕获返回
+53,445 字节，工具调用从五次增加到六次。下一轮原生对照须记录工具输出截断和模型实际保留的
+上下文，据此判断额外读取的原因。
+
 [C1 默认采用](controller-executor-unified-contract-v0.zh-CN.md#默认采用与退役资格)
 使用下方中断恢复与热接续证据，各自以对应场景为限。
 
@@ -578,8 +596,31 @@ soft claim/hard lease 及历史反馈仅作上下文：保留独立验证的成�
 根据已释放证据记录前瞻比较，实际执行成本一路线，并在原完成验证缺失时
 拒绝终态收口。Reader 保持原结算身份且不扣额。固定基线与作者/组合源码中
 未变的 runtime 已支持该路径；迁移 reader 前失败的是过时测试消费者。
-这取得脚本式本地执行与调用方资格；实际模型采用、校准、同预算与跨任务
-收益仍未证明。
+这组脚本验证覆盖本地调用路径。
+
+**同一 Todo 的实装原生反馈（作者回读，2026-11-30）。** 两个 Turn 在 SQLite 上使用原生
+Codex CLI 0.172.0 和 GPT-6.2-Sol。[当时的源码版本](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b)
+首轮六条记录通过独立验证后，发布了一条已确认的 Explore finding。第二轮 Host
+从内联输入收到它，先在决定中引用它并保留原分类程序，再处理七条新记录。程序
+字节与首轮写入一致。两个原 Turn 都已提交，各扣额一次。每轮五次模型请求均能
+和原生累计计数对上。
+
+离线复验时，原验收器拒绝了无关引用和被修改的输出。保留真实引用并改为相反
+判断的计划仍会通过。原生工具调用顺序证明了实际方法采用，验收器验证了产物结果。
+[运行回读与验收器复验](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
+
+**Codex App 原生路径的捕获反馈（作者运行记录）。** 复用前述路线比较用例，从隔离 SQLite 硬租约下
+已结算的首轮结果接续。两个 Turn 使用 Codex App server 0.172.0 和 GPT-5.6-Sol
+中档推理，各限 180 秒。首个 Host 沿已选 Turn 的捕获执行复盘、Explore 和写回读取，
+保存引用原 finding 及修订版本的决定，完成复盘结算并扣额一次。下个 Host 读取新 Turn
+的捕获，在同一 Todo 执行已保存的比较。原捕获和已发布结果均保留。独立验证枚举全部
+三条合法路线，验收成本为一的产物，并核对实际执行路线与事前决定一致。
+
+两个原生 Turn 分别用时 153.904 秒和 50.350 秒。第二个 Turn 在产物独立验收后结束，
+终态写回留待验证。这一个用例证实了该路径上的实际补读和续做。可比完整成本、配对收益、
+预测校准和跨任务迁移仍待验。
+[LoopX 源码版本](https://github.com/loopx-project/loopx/commit/27ff8373a06a6ecc07c25a5070025d2df7528205) ·
+[捕获、写回与验收顺序](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
 
 直接 `run-once` 恢复现经普通 writeback callback 及其 resolver 保留已提交的
 重放标记。经验证的原回执修复可在 Yardstick 关闭后完成，新 typed 捕获仍被拒绝。

@@ -43,6 +43,11 @@ def _decision_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
 
 
+def decision_capture_sha256(payload: Mapping[str, Any]) -> str:
+    """Digest the exact original-capture encoding of a checked observation."""
+    return hashlib.sha256(_decision_json(payload).encode("utf-8")).hexdigest()
+
+
 def write_decision_capture(
     path: Path, payload: Mapping[str, Any], *, publish: Callable[[str, Path], None] = os.link,
 ) -> str:
