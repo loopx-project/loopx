@@ -2079,6 +2079,19 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
     assert original["status"] == ("in_progress" if interrupted else "stopped")
     assert original["host_attempt_count"] == 1
 
+    if outcome in ("typed-stop", "unknown-outcome"):
+        retry_args = [*execute, "--turn-instance-id", "original-dsh-turn"]
+        repeated = observe(*retry_args, "--format", "json")
+        if interrupted:
+            assert not repeated["ok"] and "--resume-turn-instance-id" in repeated["error"]
+        else:
+            assert repeated["replayed"] and repeated["receipt"] == stopped["receipt"]
+        assert not any(repeated["effects"].values())
+        changed = observe(*retry_args, "--validation-command-json", json.dumps([sys.executable, "-V"]))
+        assert not changed["ok"] and changed["error_code"] == "heartbeat_receipt_identity_conflict"
+        assert not any(changed["effects"].values())
+        assert len(submissions) == 1 and _turn_journal(runtime) == original
+
     plan = observe("turn", "plan", *host, "--include-transaction-detail", *fresh)
     assert plan["route"]["would_invoke_host"] is not interrupted
     quota = observe("quota", "should-run", "--codex-app", "--context-delivery", "off", *lineage, *fresh)
@@ -2095,6 +2108,17 @@ def test_dsh_dispatch_closeout_bounds_fresh_work(tmp_path, monkeypatch, provider
         assert quota.get("effective_action") == "normal_run", quota
     assert len(submissions) == 1
     assert _turn_journal(runtime) == original
+    if outcome == "typed-stop":
+        # Historical journals have a valid receipt but no proof of the CLI inputs.
+        path, = (runtime / "goals" / "loopx-turn-fixture" / "turns").glob("*.json")
+        historical = json.loads(path.read_text())
+        del historical["plan"]["cli_start_sha256"]
+        path.write_text(json.dumps(historical), encoding="utf-8")
+        legacy = observe(*execute, "--turn-instance-id", "original-dsh-turn")
+        assert not legacy["ok"] and "--resume-turn-instance-id" in legacy["error"]
+        explicit = observe(*execute, "--resume-turn-instance-id", "original-dsh-turn")
+        assert explicit["replayed"] and explicit["receipt"] == stopped["receipt"]
+        assert not any(explicit["effects"].values()) and len(submissions) == 1
     if outcome == "unknown-outcome":
         (journal_path,) = (runtime / "goals" / "loopx-turn-fixture" / "turns").glob("*.json")
         journal_path.unlink()

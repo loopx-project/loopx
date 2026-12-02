@@ -202,6 +202,33 @@ def _handle_turn_command_scoped(
                         raise refusal
                 return prepared_todo
 
+        goal_ref = capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=args.goal_id)
+        start_digest = None
+        initial_selection = None
+        selection_revision = None
+        if (args.turn_command == "run-once" and args.execute and args.turn_instance_id
+                and not args.resume_turn_key and not getattr(args, "resume_turn_instance_id", None)
+                and native_host_runner is None):
+            from .quota_action_selection import read_quota_action_selection
+            from .turn_replay import cli_start_digest, read_dispatched_cli_result, receipt_log_revision
+
+            from ..turn_identity import normalize_turn_instance_id
+
+            args.turn_instance_id = normalize_turn_instance_id(args.turn_instance_id)
+            start_digest = cli_start_digest(args)
+            selection_revision = receipt_log_revision(runtime_root, args.goal_id)
+            initial_selection = read_quota_action_selection(
+                runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
+                turn_instance_id=args.turn_instance_id, goal_ref=goal_ref, requested_todo_id=getattr(args, "todo_id", None),
+            )
+            existing = read_dispatched_cli_result(
+                args, digest=start_digest, receipt=initial_selection.receipt,
+                registry_path=registry_path, runtime_root=runtime_root, goal_ref=goal_ref,
+            )
+            if existing is not None:
+                print_payload(existing, output_format(args), _render_loopx_turn_execution_markdown)
+                return 0 if existing.get("ok") else 1
+
         resume_instance = getattr(args, "resume_turn_instance_id", None)
         if resume_instance is not None:
             from ..control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance
@@ -231,10 +258,6 @@ def _handle_turn_command_scoped(
                 turn_instance_id=args.turn_instance_id, workspace=Path(args.project),
                 preview=not getattr(args, "execute", False),
             )
-        goal_ref = capture_first_party_host_goal_ref(
-            registry_path=registry_path,
-            goal_id=args.goal_id,
-        )
         goal_admission = FirstPartyHostGoalAdmission.for_plan(
             registry_path=registry_path,
             goal_id=args.goal_id,
@@ -405,6 +428,8 @@ def _handle_turn_command_scoped(
                     ),
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
+                    selection=(initial_selection if initial_selection is not None and
+                               selection_revision == receipt_log_revision(runtime_root, args.goal_id) else None),
                 )
 
             decision_owner = read_decision_owner()
@@ -528,6 +553,8 @@ def _handle_turn_command_scoped(
             operator_environ = operator_provider_environ(bound_runtime_root=runtime_root)
 
             def _bind_plan_runtime_metadata(target_payload: dict[str, Any]) -> None:
+                if start_digest is not None:
+                    target_payload["cli_start_sha256"] = start_digest
                 if delegated_context and delegated_context.get("request_subject") is not None:
                     import json
                     # Private operation metadata stays outside model input. A resumed
