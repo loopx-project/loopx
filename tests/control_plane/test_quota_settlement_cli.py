@@ -4012,6 +4012,65 @@ def test_standard_codex_app_settlement_is_receipted_and_idempotent(
     assert _spend_run_count(runtime) == 1
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("action", ["complete", "supersede"])
+def test_turn_scoped_todo_uses_the_linked_goal_source(tmp_path, monkeypatch, provider, action):
+    from loopx.global_registry import sync_project_registry_to_global
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path)
+    _configure_read_only_todo(project)
+    _configure_selectable_alternative(project)
+    _initialize_fixture_authority(project, runtime, provider=provider)
+    binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
+               "--turn-instance-id", TURN_ID)
+    rc, guard = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    assert rc == 0, guard
+    identity = guard["heartbeat_receipt"]["settlement_identity"]
+
+    shared = tmp_path / "shared-runtime"
+    projection = sync_project_registry_to_global(registry_path=registry, runtime_root_override=str(shared), goal_id=GOAL_ID)
+    assert projection["ok"], projection
+    linked = Path(projection["global_registry"])
+    action_args = (
+        ("--claimed-by", AGENT_ID, "--evidence", "The original delivery was validated.",
+         "--successor-todo-id", ALTERNATIVE_TODO_ID)
+        if action == "complete"
+        else ("--role", "agent", "--reason", "Continue the admitted alternative.",
+              "--successor-todo-id", ALTERNATIVE_TODO_ID)
+    )
+    command = ("todo", action, *binding, *action_args)
+
+    def invoke(*route):
+        return _run_generated_cli(shlex.join(["loopx", "--format", "json", *route, *command]),
+                                  registry_path=linked, cwd=project)
+
+    _, before = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", TODO_ID, cwd=project)
+    rc, override = invoke("--runtime-root", str(shared))
+    assert rc == 1 and "heartbeat receipt is missing" in override["error"], override
+    saved_link = linked.read_bytes()
+    broken = json.loads(saved_link)
+    goal = next(item for item in broken["goals"] if item["id"] == GOAL_ID)
+    goal["source_registry"] = str(tmp_path / "missing-registry.json")
+    linked.write_text(json.dumps(broken))
+    try:
+        rc, missing = invoke()
+        assert rc == 1 and "Goal source_registry is unavailable" in missing["error"], missing
+    finally:
+        linked.write_bytes(saved_link)
+    _, after = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", TODO_ID, cwd=project)
+    assert after["todo"] == before["todo"]
+    assert after["authority_read"]["provider_revision"] == before["authority_read"]["provider_revision"]
+
+    rc, delivered = invoke()
+    assert rc == 0 and delivered["settlement_identity"] == identity, delivered
+    assert delivered["completed" if action == "complete" else "superseded"] is True
+    _, committed = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID, "--todo-id", TODO_ID, cwd=project)
+    assert committed["todo"]["status"] == "done"
+    assert _spend_run_count(runtime) == 0
+
+
 def _assert_material_monitor_writeback_can_add_workspace_before_spend(
     tmp_path: Path,
     *,
