@@ -5,6 +5,7 @@ import {AgentScopeFrontierAction} from "../agents/agent_scope_frontier.generated
 import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
+import {matchesQuestionYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
@@ -1103,34 +1104,46 @@ function boundReplanReview(decision: JsonObject) {
   return {todo, review};
 }
 
+function openQuestion(scope: NonNullable<ReturnType<typeof boundReplanReview>>) {
+  if (!Array.isArray(scope.review.todo_meta_goals)) return undefined;
+  const index = scope.review.todo_meta_goals.findIndex(value => {
+    const goal = jsonObject(jsonObject(value)?.meta_goal);
+    return goal?.todo_id === scope.todo && goal.resolution === undefined;
+  });
+  return index < 0 ? undefined : {entry: scope.review.todo_meta_goals[index] as JsonObject,
+    path: [...REPLAN_CONTEXT_PATH, "todo_meta_goals", index]};
+}
+
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
   const scope = boundReplanReview(decision);
-  const entries = scope?.review.todo_meta_goals;
-  if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
-    || !Array.isArray(entries)) return undefined;
-  const index = entries.findIndex(value => {
-    const entry = jsonObject(value), goal = jsonObject(entry?.meta_goal);
-    return goal?.todo_id === scope.todo && goal.resolution === undefined
-      && Array.isArray(entry?.evidence) && entry.evidence.some(row => jsonObject(jsonObject(row)?.measurement_preview));
-  });
-  return index < 0 ? undefined : {entry: entries[index], path: [...REPLAN_CONTEXT_PATH, "todo_meta_goals", index]};
+  if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return undefined;
+  const question = openQuestion(scope);
+  if (!question || !Array.isArray(question.entry.evidence)) return undefined;
+  const explore = jsonObject(scope.review.explore_basis);
+  const cues = explore?.availability === "available" ? explore.work_yardsticks : undefined;
+  const hasCue = Array.isArray(cues) && cues.some(value => jsonObject(value)?.todo_id === scope.todo);
+  const hasResult = question.entry.evidence.some(row => jsonObject(row)?.verification_result);
+  return hasCue || hasResult || question.entry.evidence.some(row => jsonObject(row)?.measurement_preview)
+    ? {...question, hasCue, hasResult} : undefined;
 }
 
 export function scopedReplanYardstickReversal(decision: JsonObject) {
   const scope = boundReplanReview(decision);
   const explore = jsonObject(scope?.review.explore_basis);
   if (!scope || explore?.availability !== "available" || !Array.isArray(explore.work_yardsticks)) return undefined;
-
+  const question = openQuestion(scope);
   const index = explore.work_yardsticks.findIndex(value => {
     const cue = jsonObject(value);
     return cue?.todo_id === scope.todo && cue.proxy_order_reversed === true
-      && typeof cue.source_finding_id === "string" && typeof cue.comparison_candidate_ref === "string";
+      && typeof cue.source_finding_id === "string" && typeof cue.comparison_candidate_ref === "string"
+      && (!question || matchesQuestionYardstick(question.entry, cue));
   });
   if (index < 0) return undefined;
   const cue = explore.work_yardsticks[index] as JsonObject;
   const fields = ["todo_id", "source_finding_id", "comparison_candidate_ref", "proxy_order_reversed", "proxy_comparison_scope",
     "fidelity_status", "paired_candidates"].filter(field =>
     ["string", "boolean", "number"].includes(typeof cue[field]));
+  if (question && typeof cue.method_id === "string") fields.push("method_id", "acceptance_ref");
   if (Array.isArray(cue.comparison_finding_ids) && cue.comparison_finding_ids.length > 0
       && cue.comparison_finding_ids.length <= 4 && cue.comparison_finding_ids.every(id => typeof id === "string")) {
     fields.push("comparison_finding_ids");
@@ -1318,16 +1331,25 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const agentId = context.agent_id ?? identityAgent;
   // Deliver the opted-in decision cue before work, while the candidate or
   // test can still change. The template and evidence stay on their owner read.
-  if (replanReversal) {
-    for (const field of replanReversal.fields) include(...replanReversal.path, field);
-  }
   const metaGoal = inlineReplan ? scopedReplanMetaGoalMeasurements(context) : undefined;
   if (metaGoal) {
     include(...metaGoal.path, "meta_goal");
     include(...metaGoal.path, "decision_ref");
+    if (metaGoal.entry.question_ref) include(...metaGoal.path, "question_ref");
     const evidence = metaGoal.entry.evidence as JsonObject[];
     evidence.forEach((row, index) => {
-      if (jsonObject(jsonObject(row)?.measurement_preview)) include(...metaGoal.path, "evidence", index);
+      if (row.verification_result) {
+        include(...metaGoal.path, "evidence", index, "evidence_ref");
+        include(...metaGoal.path, "evidence", index, "verification_result");
+      }
+    });
+  }
+  if (replanReversal) {
+    for (const field of replanReversal.fields) include(...replanReversal.path, field);
+  }
+  if (metaGoal) {
+    (metaGoal.entry.evidence as JsonObject[]).forEach((row, index) => {
+      if (jsonObject(row.measurement_preview)) include(...metaGoal.path, "evidence", index);
     });
   }
   if (context.effective_action === EffectiveAction.NORMAL_RUN && context.normal_delivery_allowed === true

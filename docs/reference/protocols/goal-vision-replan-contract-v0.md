@@ -829,6 +829,36 @@ optional and can explain a ranking disagreement.
 仍可通过 Explore 和精确历史引用读取。调整路线前按原验收条件核对数值。
 Yardstick 可选，用于提示排序分歧。
 
+A question with a quantitative acceptance criterion can declare
+`meta_goal.measurement_basis.authoritative` using the six dimensions above.
+A bound review delivers a Yardstick reversal alongside the question only when
+all six match and its target cites the opening decision's `question_ref` or
+the same explicitly declared `measurement_basis.acceptance_ref`. The opening
+reference survives intermediate reviews. Other cues remain available in Explore.
+Enable Yardstick on the Goal when a proxy could change candidate selection.
+
+For a question that requires a passing candidate, also declare
+`measurement_basis.verification` with the evaluator's `evaluation_ref` and
+inclusive numeric `threshold`. Cite the question or shared acceptance ref and
+the result in the settled Explore attachment's `evidence_refs`. Its execution
+observation binds the result to the candidate digest. Its measurement names that
+candidate, result, evaluator and original comparison conditions. Reviews and Todo
+details return the measured value and the executed method. A resolution must
+cite a qualifying result within the review interval. When every candidate fails,
+keep the question open. A question about *whether* any candidate qualifies may
+instead use a textual criterion that allows a negative conclusion.
+
+有量化验收条件的问题可在 `meta_goal.measurement_basis.authoritative` 声明上述六项。
+已绑定复盘只在六项均吻合且 Yardstick 目标引用原问题的 `question_ref` 或双方明确声明的
+`measurement_basis.acceptance_ref` 时，把排序分歧与问题一并交付。中途复盘沿用首次
+提问的引用，其他提示仍可从 Explore 读取。代理指标可能改变候选选择时，可在 Goal 设置中开启 Yardstick。
+
+如果收口条件要求至少一个候选达标，再用 `measurement_basis.verification` 声明验证评估器的
+`evaluation_ref` 和含边界的数值 `threshold`。后续已结算 Explore 写回的 `evidence_refs`
+同时引用原问题或共享验收来源以及结果。执行记录把结果绑定到候选摘要，测量记录使用同一候选、
+结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。收口须引用本次复盘区间内
+的达标结果。所有候选都未达标时，问题保持未决。若问题允许以“没有候选达标”作结，可使用文字验收条件。
+
 Keep new questions brief. Put actions and probes in their existing Stride
 fields and give each axis its own decision-relevant reason. Use a citation
 once when it serves both the Vision path and the meta-goal. The same

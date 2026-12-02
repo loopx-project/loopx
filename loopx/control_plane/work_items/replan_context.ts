@@ -12,6 +12,7 @@ import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
 import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
+import {passesMetaGoalVerification, settledMetaGoalVerification, type MetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
@@ -286,7 +287,8 @@ function eligibleMetaGoalTodo(todo: JsonObject, goal: string, agent: string): bo
 }
 
 type MetaGoalDecision = {
-  row: JsonObject; decision: JsonObject; stride: JsonObject; goal: JsonObject; evidenceUnavailable?: true;
+  row: JsonObject; decision: JsonObject; stride: JsonObject; goal: JsonObject;
+  questionRef?: string; evidenceUnavailable?: true; incompleteLineage?: true;
 };
 type SettledTodoWork = (row: JsonObject) => JsonObject | null;
 
@@ -326,36 +328,40 @@ function metaGoalDecisions(scoped: JsonObject[], todoIds: ReadonlySet<unknown>, 
 
 function hydrateMetaGoal(scoped: JsonObject[], index: number, current: MetaGoalDecision, settled: SettledTodoWork | undefined): MetaGoalDecision {
   const goal = current.goal;
-  if (goal.objective !== undefined && goal.evidence_refs !== undefined) return current;
-  let expected = goal.previous_decision_ref;
+  let definition = goal.objective === undefined ? undefined : goal;
+  let origin = current;
   let prior: MetaGoalDecision | undefined;
   let priorIndex = index;
-  for (let i = index + 1; i < scoped.length; i++) {
+  for (let i = index + 1; origin.goal.previous_decision_ref && i < scoped.length; i++) {
     const row = scoped[i];
     if (row.agent_id !== current.row.agent_id || metaGoalTodoId(row) !== goal.todo_id || !acceptedDecisionSource(row)) continue;
     const source = recordedMetaGoal(row);
-    if (source.decision.evidence_ref !== expected || source.goal.resolution) break;
+    if (source.decision.evidence_ref !== origin.goal.previous_decision_ref || source.goal.resolution) break;
     if (!prior) { prior = source; priorIndex = i; }
-    const definition = goal.objective === undefined ? source.goal : goal;
-    if (definition.objective !== undefined) {
-      const hydrated = {...goal, objective: definition.objective, resolution_criterion: definition.resolution_criterion};
-      if (goal.evidence_refs !== undefined) return {...current, goal: hydrated};
-      // Compatibility for compact records written before the accepted citations
-      // were saved. The original definition is still readable without proof.
-      if (settled) {
-        try {
-          const refs = metaGoalCitations(goal, current.stride, current.decision.path_delta, prior,
-            scoped.slice(index + 1, priorIndex), settled);
-          return {...current, goal: {...hydrated, evidence_refs: refs}};
-        } catch (error) {
-          if (!(error instanceof EffectRuntimeRequestError)) throw error;
-        }
-      }
-      return {...current, goal: {...hydrated, evidence_refs: []}, evidenceUnavailable: true};
-    }
-    expected = source.goal.previous_decision_ref;
+    origin = source;
+    if (definition === undefined && source.goal.objective !== undefined) definition = source.goal;
   }
-  throw new EffectRuntimeRequestError("Recorded Todo meta-goal reference is unavailable; reread the original decision");
+  if (!definition) throw new EffectRuntimeRequestError("Recorded Todo meta-goal reference is unavailable; reread the original decision");
+  // A repeated inline definition is a continuation, never a new question anchor.
+  const complete = origin.goal.previous_decision_ref === undefined;
+  const basis = complete ? origin.goal.measurement_basis : undefined;
+  const {measurement_basis: _repeated, ...fields} = goal;
+  const hydrated = {...fields, objective: definition.objective, resolution_criterion: definition.resolution_criterion,
+    ...(basis ? {measurement_basis: basis} : {})};
+  const result: MetaGoalDecision = {...current, goal: hydrated, ...(basis ? {questionRef: String(origin.decision.evidence_ref)} : {}),
+    ...(complete ? {} : {incompleteLineage: true, evidenceUnavailable: true})};
+  if (goal.evidence_refs !== undefined) return result;
+  // Older compact records predate persisted citations. Reconstruct only their original interval.
+  if (settled && prior) {
+    try {
+      const refs = metaGoalCitations(goal, current.stride, current.decision.path_delta, prior,
+        scoped.slice(index + 1, priorIndex), settled);
+      return {...result, goal: {...hydrated, evidence_refs: refs}};
+    } catch (error) {
+      if (!(error instanceof EffectRuntimeRequestError)) throw error;
+    }
+  }
+  return {...result, goal: {...hydrated, evidence_refs: []}, evidenceUnavailable: true};
 }
 
 function metaGoalWorkEvidence(
@@ -407,6 +413,18 @@ function metaGoalCitations(
   if ((stride.action !== prior.stride.action || goal.resolution !== undefined) && refs.length === 0) {
     throw new EffectRuntimeRequestError("Changing a meta-decision action or resolving the question requires subsequent settled work evidence on the same Todo");
   }
+  const basis = prior.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
+  const questionRef = prior.questionRef;
+  if (goal.resolution !== undefined && basis?.verification && questionRef) {
+    const seen = new Set<string>();
+    const passes = work.some(({ref, writeback}) => {
+      const result = settledMetaGoalVerification(writeback, questionRef, basis);
+      if (!result || seen.has(result.candidate_ref)) return false;
+      seen.add(result.candidate_ref);
+      return refs.includes(ref) && passesMetaGoalVerification(result, basis);
+    });
+    if (!passes) throw new EffectRuntimeRequestError("Resolving this measured question requires a cited settled verification that meets its original threshold");
+  }
   return refs;
 }
 
@@ -438,13 +456,25 @@ function metaGoalEvidencePreview(
 ): JsonObject[] {
   if (recorded.goal.resolution) return [];
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
-  return metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled).slice(0, 6).map(({ref, row, writeback}) => {
+  const work = metaGoalWorkEvidence(scoped, recorded.goal.todo_id, recorded.row, settled);
+  const visible = work.slice(0, 6);
+  const basis = recorded.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
+  const verification = (writeback: JsonObject) => basis?.verification && recorded.questionRef
+    ? settledMetaGoalVerification(writeback, recorded.questionRef, basis) : undefined;
+  // Reserve the newest applicable check before the display cap can evict it.
+  if (basis?.verification && visible.length === 6 && !visible.some(item => verification(item.writeback))) {
+    const check = work.slice(6).find(item => verification(item.writeback));
+    if (check) visible[5] = check;
+  }
+  return visible.map(({ref, row, writeback}) => {
     const preview: JsonObject = {evidence_ref: ref, generated_at: row.generated_at, delivery_outcome: row.delivery_outcome,
       result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
     // Only the writeback returned by the settlement owner can supply values.
     // A later standalone Explore finding can reuse its Turn ID.
     const measurement = includeMeasurements && remainingBytes > 0
       ? settledMeasurementPreview(writeback, remainingBytes) : undefined;
+    const result = verification(writeback);
+    if (result) preview.verification_result = result;
     if (measurement) {
       remainingBytes -= Buffer.byteLength(JSON.stringify(measurement)) + 1;
       preview.measurement_preview = measurement;
@@ -455,7 +485,7 @@ function metaGoalEvidencePreview(
 
 function metaGoalView(recorded: MetaGoalDecision): JsonObject {
   return {decision_ref: recorded.decision.evidence_ref, generated_at: recorded.decision.generated_at,
-    agent_id: recorded.row.agent_id, meta_goal: recorded.goal,
+    agent_id: recorded.row.agent_id, meta_goal: recorded.goal, ...(recorded.questionRef ? {question_ref: recorded.questionRef} : {}),
     action: recorded.stride.action, next_probe: recorded.stride.next_probe,
     ...(recorded.evidenceUnavailable ? {evidence_unavailable: true} : {})};
 }
@@ -472,11 +502,20 @@ function todoMetaGoal(
     const current = metaGoalView(previous);
     if (request.include_evidence === true) {
       const refs = previous.goal.evidence_refs as string[];
+      const basis = previous.goal.measurement_basis as MetaGoalMeasurementBasis | undefined;
+      const questionRef = previous.questionRef;
       current.evidence = refs.map(ref => {
         const row = scoped.find(row => row.todo_id === todoId && row.agent_id === previous.row.agent_id &&
           !isAccountingRow(row) && !hasConflictingTodoSettlement(row) && settledTodoEvidenceRef(row) === ref);
-        return row ? {evidence_ref: ref, generated_at: row.generated_at,
-          summary: row.recommended_action ?? row.health_check ?? row.classification ?? null} : {evidence_ref: ref};
+        if (!row) {
+          current.evidence_unavailable = true;
+          return {evidence_ref: ref};
+        }
+        const writeback = basis?.verification ? settled?.(row) : null;
+        if (basis?.verification && !writeback) current.evidence_unavailable = true;
+        const verification = writeback && basis && questionRef ? settledMetaGoalVerification(writeback, questionRef, basis) : undefined;
+        return {evidence_ref: ref, generated_at: row.generated_at, summary: row.recommended_action ?? row.health_check ?? row.classification ?? null,
+          ...(verification ? {verification_result: verification} : {})};
       });
       current.subsequent_evidence = metaGoalEvidencePreview(previous, scoped, settled);
       if (!settled && !previous.goal.resolution) current.evidence_unavailable = true;
@@ -493,6 +532,10 @@ function todoMetaGoal(
   if (!previous || previous.goal.resolution) {
     if (proposed.previous_decision_ref) throw new EffectRuntimeRequestError("Start a new meta-goal without a previous decision reference");
     return {current: null, evidence_refs: []};
+  }
+  if (previous.incompleteLineage) throw new EffectRuntimeRequestError("Original meta-goal decision is unavailable; reread its source before continuing");
+  if (proposed.measurement_basis !== undefined && JSON.stringify(proposed.measurement_basis) !== JSON.stringify(previous.goal.measurement_basis)) {
+    throw new EffectRuntimeRequestError("Carry forward the original meta-goal measurement basis and verification threshold");
   }
   if (proposed.previous_decision_ref !== previous.decision.evidence_ref ||
       (proposed.objective !== undefined && (proposed.objective !== previous.goal.objective ||
@@ -1083,7 +1126,7 @@ export function projectReplanContext(value: unknown, settled?: SettledTodoWork):
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
-    evidence: (entry.evidence as JsonObject[]).map(({measurement_preview: _delivery, ...evidence}) => evidence)}));
+    evidence: (entry.evidence as JsonObject[]).map(({measurement_preview: _measurements, verification_result: _verification, ...evidence}) => evidence)}));
   const contextId = "replan-context-" + digest({goal, agent, obligationId, core, ledger, shown, frontier,
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     stride_strategy: strideStrategy,

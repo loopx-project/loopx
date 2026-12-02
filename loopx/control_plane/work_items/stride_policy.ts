@@ -7,6 +7,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 import {EXPLORE_RESULT_PAGE_MAX, normalizeExploreResultPages} from "../capabilities/explore_result_page.ts";
+import {normalizeMetaGoalMeasurementBasis} from "./meta_goal_measurements.ts";
 import {PLANNING_TODO_ID} from "./planning_relations.ts";
 
 /** The only live strategy. "off" stays decodable for historical records only. */
@@ -67,7 +68,7 @@ function refs(value: unknown, label: string): string[] {
 function normalizeMetaGoal(value: unknown, checked: BoundedText, usage: Record<string, number>): JsonObject {
   const label = "stride_decision.meta_goal";
   const input = requireJsonObject(value, label);
-  exactFields(input, ["todo_id", "objective", "resolution_criterion", "previous_decision_ref", "evidence_refs", "resolution"], label);
+  exactFields(input, ["todo_id", "objective", "resolution_criterion", "previous_decision_ref", "evidence_refs", "resolution", "measurement_basis"], label);
   const todoId = requireNonEmptyString(input.todo_id, `${label}.todo_id`);
   if (!PLANNING_TODO_ID.test(todoId)) throw new EffectRuntimeRequestError(`${label} requires an exact Todo id`);
   const prior = input.previous_decision_ref;
@@ -86,7 +87,9 @@ function normalizeMetaGoal(value: unknown, checked: BoundedText, usage: Record<s
     objective: checked("meta_goal.objective", input.objective, STRIDE_META_GOAL_LIMITS.objective),
     resolution_criterion: checked("meta_goal.resolution_criterion", input.resolution_criterion, STRIDE_META_GOAL_LIMITS.resolution_criterion),
   };
-  return {todo_id: todoId, ...definition,
+  const measurement = input.measurement_basis === undefined ? undefined : normalizeMetaGoalMeasurementBasis(input.measurement_basis);
+  if (measurement) usage[`${label}.measurement_basis`] = JSON.stringify(measurement).length;
+  return {todo_id: todoId, ...definition, ...(measurement ? {measurement_basis: measurement} : {}),
     ...(prior ? {previous_decision_ref: prior} : {}), ...(evidence ? {evidence_refs: evidence} : {}),
     ...(input.resolution !== undefined ? {resolution: checked("meta_goal.resolution", input.resolution, STRIDE_META_GOAL_LIMITS.resolution)} : {})};
 }
@@ -310,6 +313,7 @@ export function projectStrideExploreBasis(value: unknown, goal: string, agent: s
     ...(graph?.measurement_feedback_page ? {measurement_feedback_page: graph.measurement_feedback_page} : {}),
     ...(typeof graph?.omitted_measurement_feedback === "number" && graph.omitted_measurement_feedback > 0
       ? {omitted_measurement_feedback: graph.omitted_measurement_feedback} : {}),
+    ...(graph?.work_yardstick_capture ? {yardstick_enabled: true} : {}),
     ...(workYardsticks.length ? {work_yardsticks: workYardsticks} : {}),
     ...(typeof graph?.omitted_work_yardsticks === "number" && graph.omitted_work_yardsticks > 0
       ? {omitted_work_yardsticks: graph.omitted_work_yardsticks} : {}),
@@ -457,6 +461,7 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
         "Omit evidence_refs to reuse subsequent settled same-Todo citations from path_delta and previous_review. " +
         "Changing action or resolving the question requires that evidence. Set resolution only when answered. Reuse shared facts and citations.",
     }} : {}),
+    ...(basis?.yardstick_enabled === true ? {meta_goal_measurement: "For a measured question, optionally declare meta_goal.measurement_basis with the authoritative Yardstick profile, an optional shared acceptance_ref and optional verification {evaluation_ref, threshold}. For a pass condition, use the independent evaluator and original inclusive bound. Link the Yardstick target and settled verification to the question_ref or shared acceptance_ref."} : {}),
     previous_decision_ref: previous,
     ...(follow ? {decision_followthrough: follow} : {}),
     previous_review_options: {adoption: decisionSchema.adoption_options, information_gain: decisionSchema.information_options, goal_gain: decisionSchema.gain_options},
