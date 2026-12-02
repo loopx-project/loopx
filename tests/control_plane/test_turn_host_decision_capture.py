@@ -85,7 +85,8 @@ def _pending_goal_contract(original):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_codex_workspace_write_consumes_original_decision_inline(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("sandbox", ["workspace-write", "danger-full-access"])
+def test_codex_consumes_original_decision_inline(tmp_path, monkeypatch, provider, sandbox):
     from tests.control_plane.host_process_fixture import write_python_host_fixture
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -99,7 +100,7 @@ def test_codex_workspace_write_consumes_original_decision_inline(tmp_path, monke
     executable = fixture._write_fake_codex(tmp_path)
     script = executable.with_suffix(".py") if os.name == "nt" else executable
     source = script.read_text(encoding="utf-8").replace("prompt = sys.stdin.read()", '''prompt = sys.stdin.read()
-assert args[args.index("--sandbox") + 1] == "workspace-write"
+active_sandbox = args[args.index("--sandbox") + 1]
 request = json.loads(prompt.split("Turn request:\\n", 1)[1])
 contract = request["task_context"]
 assert request["schema_version"] == "loopx_turn_model_context_v0"
@@ -126,6 +127,8 @@ else:
     raise AssertionError("capture read unexpectedly allowed")
 assert "Read the supplied task_context before dependent work" in prompt
 assert "not a prerequisite filesystem read" in prompt
+expected_stdio = "context_read" in request["detail_ref"] and active_sandbox == "workspace-write"
+assert ('shell_environment_policy.set.LOOPX_EFFECT_RUNTIME_TRANSPORT="stdio"' in args) == expected_stdio
 if "context_read" in request["detail_ref"]:
     assert "per known field in the same command" in prompt
     assert "use recovery_command to locate the field" in prompt
@@ -136,6 +139,7 @@ pathlib.Path("received.json").write_text(json.dumps(request), encoding="utf-8")
     argv = fixture._base_argv(registry=registry, runtime=runtime, workspace=workspace,
         codex_bin=executable, model=None, timeout_seconds=20,
         expected_marker=fixture._marker_value(1), turn_instance_id="inline-original")
+    argv[argv.index("--codex-sandbox") + 1] = sandbox
     code, result = fixture._run_cli([*argv, "--execute"])
     assert code == 0 and result["status"] == "committed", result
     assert result["validation"]["status"] == "passed"

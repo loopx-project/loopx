@@ -274,6 +274,8 @@ capture's byte digest in
 `--select '<pointer>'` per known field in the same command. If a pointer is
 rejected, use `recovery_command` to locate it in the same capture and correct
 the selection. Follow `next_command` through the remaining pages when needed.
+In a restricted built-in Codex CLI session, the shell uses the existing local
+stdio transport for the reader and its continuation commands.
 The reader checks the digest on every read. If the capture is missing or its
 digest differs, restore the original before dependent work. The v1 adapter
 still receives its complete inline `work_contract`, and
@@ -283,7 +285,8 @@ POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captur
 绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
 细节。在同一命令中为每个已知字段加一个 `--select '<pointer>'`。路径定位失败时，
 按 `recovery_command` 在同一份捕获中查找并修正选择。必要时沿 `next_command`
-读取余页。读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
+读取余页。受沙箱限制的内置 Codex CLI shell 用现有的本地 stdio 传输运行读命令和续读命令。
+读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
 v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
 `detail_ref.full_decision` 读取原始 JSON。
 
