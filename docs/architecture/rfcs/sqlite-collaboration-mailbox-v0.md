@@ -93,3 +93,18 @@ At eight concurrent senders, three trials of 128 requests gave median successful
 **Transaction and synchronization policy.** Keep one short transaction for the two views of a message and for terminal consumption. The result page may lag concurrent publication and the receiver's file view may be materialized after commit. Both are recoverable. Turning off the Goal lifetime fence could instead admit a request after its Goal was stopped or rebound. That changes who may receive work.
 
 An isolated A/B varied only SQLite's synchronous mode for the publishing connection. Under eight concurrent senders, each mode completed 384/384 requests across three trials, with zero timeouts. The median of the three end-to-end successful-send p99 values was 1.70 s with FULL and 1.34 s with NORMAL. The median of the three p95 values for SQLite publication was 3.70 ms and 3.79 ms respectively. Entering the Goal lifetime scope took 849 ms and 843 ms by the same measure. The end-to-end improvement did not reproduce in the timed SQLite operation. Retain FULL as the shipped policy. A selectable weaker durability mode would need a demonstrated gain on the intended storage device and an explicit recovery contract for acknowledged messages.
+
+### Goal lifetime lock under team load
+
+A single local source-session Goal used SQLite for new peer messages. In each isolated run, every registered Agent sent one request to the next Agent and read its addressed inbox. The workload reused a warm Effect runtime and started a fresh CLI process per call. At 2, 10, 30 and 100 Agents with at most eight concurrent calls, every request had one SQLite row and appeared in exactly the expected inbox.
+
+The controlled comparison varied only the lifetime-lock polling interval. There were two trials per interval and concurrency, alternating the order, with 100 Agents each. The table reports the median of per-trial p95 values in milliseconds. The SQLite column covers the publishing connection through commit. The first-page wall time includes CLI process startup.
+
+| Concurrent calls | Poll interval | Goal lock acquisition during send | SQLite publication | Send wall time | First-page wall time |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 50 ms | 383 | 3.6 | 755 | 725 |
+| 8 | 5 ms | 175 | 3.6 | 617 | 715 |
+| 24 | 50 ms | 1,259 | 3.1 | 1,812 | 2,800 |
+| 24 | 5 ms | 974 | 3.9 | 1,514 | 2,013 |
+
+The collaboration lifetime guard now retries every 5 ms, with the same lock order and acquisition deadline. A separate 24-caller comparison ran the real CLI through send, inbox read, adopt, return and requester readback. Both runs completed all 100 exchanges. The wave took 24.8 s with 50 ms polling and 21.2 s with 5 ms. User plus system time for the local harness and its subprocesses increased from 92 to 110 CPU-seconds in that comparison. End-to-end read latency varied with host load. These measurements used one Mac and a local temporary volume. They leave sustained backlog, larger simultaneous bursts and live Agent or Host acceptance open.

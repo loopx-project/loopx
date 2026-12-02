@@ -16,6 +16,10 @@ from ..projects.registry_codec import (
     load_project_registry,
 )
 
+# On a busy team the general 50 ms polling interval can outlast several
+# mailbox commits. Keep the lifetime fence and its deadline while retrying sooner.
+_GOAL_LIFETIME_POLL_SECONDS = 0.005
+
 
 @dataclass(frozen=True, slots=True)
 class CollaborationGoalScope:
@@ -114,6 +118,7 @@ def collaboration_goal_scope(
         guards.enter_context(
             exclusive_cross_runtime_file_lock(
                 guard_path(registry_path, goal_id),
+                poll_interval_seconds=_GOAL_LIFETIME_POLL_SECONDS,
                 operation="collaboration_goal_lifetime",
             )
         )
