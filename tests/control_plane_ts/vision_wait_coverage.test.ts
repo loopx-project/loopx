@@ -108,7 +108,11 @@ test("automatic proof takes precedence when timed successors are also generic bl
   const wait = projectGoalVisionWaitState(scheduledFrontier({}, "blocked"))!;
   assert.equal(wait.reason_code, "exact_blocked_successor");
   assert.equal(wait.automatic_resume, true);
-  assert.equal(wait.resume_when, "resume_at:2099-01-07T00:00:00Z");
+  assert.equal(wait.pending_resume_count, 7);
+  assert.equal(wait.selected_todo_id, "todo_scheduled_6");
+  assert.equal(wait.resume_when, "resume_at:2099-01-01T00:00:00Z");
+  assert.deepEqual(projectBlockedSuccessorWaitObservation({effective_action: "agent_scope_wait",
+    agent_id: "agent-a", vision_wait_state: wait}), {required: false});
 });
 
 test("a scheduled path cannot make an independent manual blocker automatic", () => {

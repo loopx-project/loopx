@@ -671,7 +671,13 @@ def configure_goal(
         quota_window_hours, field="quota_window_hours"
     )
     max_children = _non_negative_int(max_children, field="max_children")
+    requested_domain_values = allowed_domains
     allowed_domains = _clean_domains(allowed_domains)
+    if requested_domain_values and not allowed_domains:
+        raise ValueError(
+            "--allowed-domain contained only empty or delimiter-only values; pass at "
+            "least one domain, or use --clear-allowed-domains to clear them"
+        )
     if multi_subagent_feature == "off":
         if max_children not in (None, 0):
             raise ValueError(
@@ -681,7 +687,15 @@ def configure_goal(
             raise ValueError(
                 "--multi-subagent-feature off cannot be combined with --allowed-domain"
             )
+    requested_agent_values = registered_agents
     registered_agents = _clean_registered_agents(registered_agents)
+    if requested_agent_values and not registered_agents:
+        # Same rule as register-agent: values that parse to no usable id are an
+        # error, not an implicit request to clear the roster.
+        raise ValueError(
+            "--registered-agent contained only empty or delimiter-only values; pass at "
+            "least one agent id, or use --clear-registered-agents to clear the roster"
+        )
     if peer_task_coordinator is not None:
         peer_task_coordinator = normalize_todo_claimed_by(peer_task_coordinator)
         if not peer_task_coordinator:

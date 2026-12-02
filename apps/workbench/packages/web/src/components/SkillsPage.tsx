@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { remarkLatexMath } from '../markdown-math';
 import { Api, type AgentInfo, type HostInfo, type SkillDetail, type SkillEntry, type SkillInstallOutcome, type SkillsListing, type SkillPayload } from '../api';
 import { copyText } from '../clipboard';
 import { useIsNarrow } from '../hooks';
@@ -49,7 +50,7 @@ interface SkillRow {
 }
 
 const PLACE_KEY = '\u0000';
-const SKILL_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
+const SKILL_REMARK_PLUGINS = [remarkGfm, remarkLatexMath, preserveNonHtmlTags];
 
 function bytes(n: number): string {
   if (n < 1024) return `${n} B`;

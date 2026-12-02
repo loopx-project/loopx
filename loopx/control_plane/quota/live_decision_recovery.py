@@ -120,6 +120,7 @@ def apply_live_decision_post_hooks_recovery(
     goal_id: str,
     agent_id: str | None,
     turn_instance_id: str | None,
+    inspect_bound_todo_as_prior: bool,
     available_capabilities: list[str] | None,
     include_scheduler_detail: bool,
     resolved_context: SchedulerExecutionContextResolution,
@@ -136,14 +137,17 @@ def apply_live_decision_post_hooks_recovery(
 ) -> None:
     """Apply unsettled host recovery, receipt-bound wait recovery, and hook failure projection."""
 
-    original_replan_settlement = _original_replan_settlement_required(
-        payload, settlement_readback
-    )
-    if (
-        receipt_bound_replay_phase is not ReceiptBoundReplayPhase.SETTLED
-        and not original_replan_settlement
-    ):
-        apply_recovery_fn(
+    def bound_wait_todo() -> str | None:
+        return _receipt_bound_recovery_todo(
+            payload,
+            receipt_bound_todo_id,
+            agent_id=agent_id,
+            turn_instance_id=turn_instance_id,
+            replay_phase=receipt_bound_replay_phase,
+        )
+
+    def recover_prior(exclude_turn_instance_id: str | None) -> bool:
+        return apply_recovery_fn(
             payload,
             inspect_current_execution_loss=_prepared_execution_needs_readback(
                 payload, settlement_readback, receipt_bound_todo_id
@@ -152,7 +156,7 @@ def apply_live_decision_post_hooks_recovery(
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,
-            current_turn_instance_id=turn_instance_id,
+            current_turn_instance_id=exclude_turn_instance_id,
             available_capabilities=available_capabilities,
             project_scheduler_hint=partial(
                 build_scheduler_hint_fn,
@@ -167,19 +171,19 @@ def apply_live_decision_post_hooks_recovery(
             goal_ref=goal_ref,
             owner_action_id=owner_resume_action_id(registered_goal),
         )
-    if (
-        (
-            recovery_todo_id := _receipt_bound_recovery_todo(
-                payload,
-                receipt_bound_todo_id,
-                agent_id=agent_id,
-                turn_instance_id=turn_instance_id,
-                replay_phase=receipt_bound_replay_phase,
-            )
-        )
-        and agent_id
-        and turn_instance_id
-    ):
+
+    # A fresh Host plan may read a bound receipt without owning its admission.
+    # Preserve the original prior-closeout scan unless the same receipt needs
+    # the narrower wait check. That check still follows any earlier recovery.
+    wait_before_bound_closeout = inspect_bound_todo_as_prior and bound_wait_todo() is not None
+    check_prior = (
+        receipt_bound_replay_phase is not ReceiptBoundReplayPhase.SETTLED
+        and not _original_replan_settlement_required(payload, settlement_readback)
+    )
+    exclude_turn = None if inspect_bound_todo_as_prior and not wait_before_bound_closeout else turn_instance_id
+    prior_recovered = check_prior and recover_prior(exclude_turn)
+    wait_recovered = False
+    if (recovery_todo_id := bound_wait_todo()) and agent_id and turn_instance_id:
         if settlement_readback is not None:
             attach_settlement_fn(
                 payload,
@@ -188,7 +192,7 @@ def apply_live_decision_post_hooks_recovery(
                 runtime_root=runtime_root,
                 goal_ref=goal_ref,
             )
-        apply_wait_recovery_fn(
+        wait_recovered = apply_wait_recovery_fn(
             payload,
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -211,6 +215,8 @@ def apply_live_decision_post_hooks_recovery(
             if settlement_readback
             else None,
         )
+    if wait_before_bound_closeout and check_prior and not (prior_recovered or wait_recovered):
+        recover_prior(None)
     if hook_dispatch["failures"]:
         payload["capability_hook_dispatch"] = {
             key: value for key, value in hook_dispatch.items() if key != "projections"

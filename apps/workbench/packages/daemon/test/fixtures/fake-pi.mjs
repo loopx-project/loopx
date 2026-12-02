@@ -261,6 +261,10 @@ rl.on('line', (line) => {
       }
       return reply({ sessionId, isStreaming: running, model: currentModel });
     case 'prompt': {
+      if (process.env.FAKE_PI_INBOUND_RECEIPTS && cmd.message.includes('<loochat-lark-signals>')) {
+        const lines = cmd.message.split('\n').filter(line => line.startsWith('{"summary":'));
+        appendFileSync(process.env.FAKE_PI_INBOUND_RECEIPTS, JSON.stringify({ method: 'prompt', lines }) + '\n');
+      }
       if (running) return reply(null, false, 'already streaming');
       // Fixture commands belong to the current ask, not the interrupted request or fork context envelopes.
       if (cmd.message.includes('[Loochat interrupted-turn context]\n')) cmd.message = cmd.message.split('\nCurrent user message:\n').at(-1);

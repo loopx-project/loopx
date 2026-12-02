@@ -958,6 +958,79 @@ def open_manager_session(
     )
 
 
+def _resolve_antigravity_canonical_model(
+    model_id: Any, reasoning_effort: Any = None,
+) -> str | None:
+    """Resolve an Antigravity alias/model pair to a normalized canonical model id."""
+    from .capabilities.native_chat.antigravity_adapter import (
+        resolve_antigravity_model_placeholder,
+    )
+
+    raw_model = str(model_id or "").strip().lower()
+    if not raw_model:
+        return None
+    try:
+        canonical, _ = resolve_antigravity_model_placeholder(raw_model, reasoning_effort)
+        return canonical
+    except (CodexChatAgentError, ValueError, TypeError):
+        return raw_model
+
+
+def _effective_blocked_primary(
+    primary: str, blocked_primary: Any, *, target_canonical_model: str | None,
+) -> Any:
+    """Discard a stale Antigravity model-specific block once a different target model is configured."""
+    if primary != "antigravity" or not isinstance(blocked_primary, Mapping):
+        return blocked_primary
+    blocked_model = blocked_primary.get("model_id")
+    if isinstance(blocked_model, str) and blocked_model.strip() and target_canonical_model:
+        if _resolve_antigravity_canonical_model(blocked_model) != target_canonical_model:
+            return None
+    return blocked_primary
+
+
+def _observe_antigravity_pool_capacity(
+    *,
+    role: str,
+    current_endpoint: str,
+    native: Mapping[str, Any] | None,
+    clean_environment: Mapping[str, str],
+    defaults: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Observe the configured Antigravity model capacity uniformly across primary and fallback roles."""
+    from .capabilities.native_chat.antigravity_adapter import (
+        ANTIGRAVITY_DEFAULT_MODEL,
+        AntigravityAdapter,
+    )
+
+    target_ag_config = manager_model_config(
+        clean_environment, endpoint="antigravity", machine_defaults=defaults,
+    )
+    target_model = str(target_ag_config["model"])
+    target_effort = target_ag_config["reasoning_effort"]
+    target_canonical = _resolve_antigravity_canonical_model(target_model, target_effort)
+    if (
+        role == "primary"
+        and current_endpoint == "antigravity"
+        and native is not None
+        and target_canonical is not None
+        and _resolve_antigravity_canonical_model(
+            native.get("agent_model_id") or ANTIGRAVITY_DEFAULT_MODEL,
+        )
+        == target_canonical
+    ):
+        capacity = AntigravityAdapter.metadata_review_capacity(
+            cascade_id=str(native.get("upstream_thread_id") or native.get("thread_id")),
+            model_id=target_model,
+        )
+        if capacity is not None:
+            return capacity
+    return AntigravityAdapter.endpoint_model_capacity(
+        model_id=target_model,
+        reasoning_effort=target_effort,
+    )
+
+
 def manager_session_quota_route(controller: Any, session: Mapping[str, Any]) -> dict[str, Any] | None:
     """Read the opted-in endpoint pool through the existing native quota owner.
 
@@ -979,18 +1052,24 @@ def manager_session_quota_route(controller: Any, session: Mapping[str, Any]) -> 
     native = session if session.get("agent_id") == "antigravity" else next((row for row in
         reversed(session.get("upstream_context_history") or []) if row.get("agent_id") == "antigravity"), None)
     try:
-        from .capabilities.native_chat.antigravity_adapter import (
-            ANTIGRAVITY_DEFAULT_MODEL,
-            AntigravityAdapter,
-        )
         from loopx_codex_provider_routing.native import NativeAccounts
         environment = dict(operator_credential_resolution(controller)["environ"])
         clean_environment = {key: value for key, value in environment.items()
             if key not in (MANAGER_MODEL_ENV_VAR, MANAGER_REASONING_EFFORT_ENV_VAR)}
+        target_ag_config = manager_model_config(
+            clean_environment, endpoint="antigravity", machine_defaults=defaults,
+        )
+        blocked_primary = _effective_blocked_primary(
+            primary,
+            session.get("manager_quota_block"),
+            target_canonical_model=_resolve_antigravity_canonical_model(
+                target_ag_config["model"], target_ag_config["reasoning_effort"],
+            ),
+        )
         accounts = NativeAccounts(controller.coordination_runtime_root)
         route_inputs = dict(codex_home=controller.codex_home, primary=primary,
             pool=_manager_eligible_endpoints(defaults), current=str(session["agent_id"]),
-            blocked_primary=session.get("manager_quota_block"))
+            blocked_primary=blocked_primary)
         if callable(getattr(accounts, "model_transport", None)):
             route_inputs["model"] = manager_model_resolution(clean_environment, endpoint="codex", machine_defaults=defaults)[0]
         capacity = None
@@ -998,22 +1077,20 @@ def manager_session_quota_route(controller: Any, session: Mapping[str, Any]) -> 
             # Explicit API primary does not depend on an unrelated subscription
             # transport being up. The same owner holds when that role is absent.
             route = accounts.steward_route(**route_inputs, primary_capacity=None)
-            if route.get("endpoint") is None and native:
-                capacity = AntigravityAdapter.metadata_review_capacity(
-                    cascade_id=str(native.get("upstream_thread_id") or native.get("thread_id")),
-                    model_id=str(native.get("agent_model_id") or ANTIGRAVITY_DEFAULT_MODEL))
-                route = accounts.steward_route(**route_inputs, primary_capacity=capacity)
         else:
             route = accounts.steward_route(**route_inputs, primary_capacity=None, fallback_capacity=None)
-            if route.get("endpoint") is None:
-                target_ag_config = manager_model_config(
-                    clean_environment, endpoint="antigravity", machine_defaults=defaults,
-                )
-                capacity = AntigravityAdapter.endpoint_model_capacity(
-                    model_id=target_ag_config["model"],
-                    reasoning_effort=target_ag_config["reasoning_effort"],
-                )
-                if capacity is not None:
+        if route.get("endpoint") is None:
+            capacity = _observe_antigravity_pool_capacity(
+                role="primary" if primary == "antigravity" else "fallback",
+                current_endpoint=str(session["agent_id"]),
+                native=native,
+                clean_environment=clean_environment,
+                defaults=defaults,
+            )
+            if capacity is not None:
+                if primary == "antigravity":
+                    route = accounts.steward_route(**route_inputs, primary_capacity=capacity)
+                else:
                     route = accounts.steward_route(
                         **route_inputs, primary_capacity=None, fallback_capacity=capacity,
                     )

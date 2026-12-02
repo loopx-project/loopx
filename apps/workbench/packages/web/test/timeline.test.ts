@@ -975,21 +975,28 @@ test('withNotes numbers each passage, with its comment when there is one, and sp
   assert.deepEqual(splitNotes('see [注释 1] above'), { notes: [], body: 'see [注释 1] above' });
 });
 
-test('a stopped turn says so, keeps what was said, and offers nothing to copy or fork from', () => {
+test('a stopped turn says so, keeps already-streamed text in place, and offers no completed-turn actions', () => {
   seq = 0;
   const tl = buildTimeline([
     // Stopped at once: only the line.
     ev('turn.started', { text: '你好' }, 't1', '2026-10-10T00:00:00.000Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't1', '2026-10-10T00:00:00.400Z'),
-    // Stopped mid-answer: the words so far are process output, not a final answer.
+    // Stopped mid-answer with no work: stopped marker sits above the partial answer kept in place.
     ev('turn.started', { text: 'hhh' }, 't2', '2026-10-10T00:00:01.000Z'),
     ev('message.delta', { text: '半句' }, 't2', '2026-10-10T00:00:02.000Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't2', '2026-10-10T00:00:04.000Z'),
-    // Stopped while working: the work block says it and keeps the latest process note.
+    // Stopped after work + trailing text (e.g. a schedule timer with a report already printed):
+    // work stays stopped and trailing text stays visible in the main conversation below it.
     ev('turn.started', { text: 'run' }, 't3', '2026-10-10T00:00:05.000Z'),
     ev('tool.start', { id: 'a', title: 'ls', kind: 'execute', status: 'in_progress' }, 't3', '2026-10-10T00:00:06.000Z'),
     ev('message.delta', { text: '还在处理' }, 't3', '2026-10-10T00:00:06.500Z'),
+    ev('tool.end', { id: 'a', status: 'completed' }, 't3', '2026-10-10T00:00:06.900Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't3', '2026-10-10T00:00:07.000Z'),
+    // Stopped mid-work after an earlier intermediate note: the earlier note stays inside work in order.
+    ev('turn.started', { text: 'mid' }, 't3b', '2026-10-10T00:00:07.100Z'),
+    ev('message.delta', { text: '过程备注' }, 't3b', '2026-10-10T00:00:07.200Z'),
+    ev('tool.start', { id: 'b', title: 'wait', kind: 'execute', status: 'in_progress' }, 't3b', '2026-10-10T00:00:07.300Z'),
+    ev('turn.done', { stopReason: 'cancelled' }, 't3b', '2026-10-10T00:00:07.500Z'),
     // A turn that finished as usual still gets its row.
     ev('turn.started', { text: 'again' }, 't4', '2026-10-10T00:00:08.000Z'),
     ev('message.delta', { text: 'answer' }, 't4', '2026-10-10T00:00:09.000Z'),
@@ -997,15 +1004,18 @@ test('a stopped turn says so, keeps what was said, and offers nothing to copy or
   ]);
   assert.deepEqual(
     tl.items.map((i) => i.kind),
-    ['user', 'stopped', 'user', 'work', 'user', 'work', 'user', 'assistant', 'actions'],
+    ['user', 'stopped', 'user', 'stopped', 'assistant', 'user', 'work', 'assistant', 'user', 'work', 'user', 'assistant', 'actions'],
   );
-  const noteOnly = tl.items[3];
-  assert.equal(noteOnly.kind === 'work' && noteOnly.stopped, true);
-  assert.ok(noteOnly.kind === 'work' && noteOnly.entries.some(e => e.kind === 'note' && e.text === '半句'));
-  const work = tl.items[5];
-  assert.equal(work.kind === 'work' && work.stopped, true);
-  assert.ok(work.kind === 'work' && work.entries.some(e => e.kind === 'note' && e.text === '还在处理'));
-  assert.ok(!tl.items.some(i => i.kind === 'assistant' && (i.text === '半句' || i.text === '还在处理')));
+  const partial = tl.items[4];
+  assert.equal(partial.kind === 'assistant' && partial.text, '半句');
+  assert.equal(partial.kind === 'assistant' && partial.done, true);
+  const workWithTrailing = tl.items[6];
+  const trailingAnswer = tl.items[7];
+  assert.equal(workWithTrailing.kind === 'work' && workWithTrailing.stopped, true);
+  assert.equal(trailingAnswer.kind === 'assistant' && trailingAnswer.text, '还在处理');
+  const midWork = tl.items[9];
+  assert.equal(midWork.kind === 'work' && midWork.stopped, true);
+  assert.ok(midWork.kind === 'work' && midWork.entries.some(e => e.kind === 'note' && e.text === '过程备注'));
   assert.equal(tl.items.filter((i) => i.kind === 'actions').length, 1);
 });
 
