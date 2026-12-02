@@ -45,7 +45,7 @@ from .executor import (
 )
 from ..capability_hooks import capability_result_fields
 from .execution_profile import require_supported_reasoning_effort
-from .host_failure import BuiltInHostError
+from .host_failure import BuiltInHostError, bind_recovery_native_session
 from .host_candidate import assert_turn_host_request_version, execution_profile_present
 from .host_process_transport import (
     HostOutputLines,
@@ -1072,6 +1072,7 @@ def run_codex_cli_host(
     if planned_action not in {"resume", "start_new"}:
         raise ValueError("Codex CLI host request has no executable session action")
     session_id = str(binding.get("session_id")) if binding else None
+    request = bind_recovery_native_session(request, session_id)
     if binding and binding.get("operation_transport"):
         raise ValueError(
             "operation-equipped session requires its original managed transport; select a fresh iteration explicitly to change it"
@@ -1214,7 +1215,7 @@ def run_codex_cli_host(
             raise BuiltInHostError(
                 "codex_cli_timeout",
                 failure_kind="executor_timeout",
-                recovery_kind=("resume_session" if observed_session else None),
+                native_session_id=observed_session[0] if observed_session else None,
             )
         category = failures.category(complete=not output_observation_incomplete)
         if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
@@ -1227,8 +1228,8 @@ def run_codex_cli_host(
             raise BuiltInHostError(
                 f"codex_cli_{category}",
                 failure_kind=_FAILURE_KINDS.get(category, "unknown"),
-                recovery_kind=(
-                    "resume_session"
+                native_session_id=(
+                    observed_session[0]
                     if observed_session
                     and category in _SESSION_RESUMABLE_FAILURE_CATEGORIES
                     else None

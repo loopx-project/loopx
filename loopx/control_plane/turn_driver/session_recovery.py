@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from hashlib import sha256
 from typing import Any
 
+from ..content_digest import BARE_SHA256_PATTERN
 from .driver import (
     FailedTurnSessionRecoveryError,
     reconcile_failed_turn_session_request,
@@ -29,11 +31,18 @@ def require_host_recovery_kind(value: str) -> str:
     return value
 
 
-def build_host_recovery_record(kind: str) -> dict[str, str]:
-    return {
+def native_session_digest(session_id: str) -> str:
+    return sha256(session_id.encode("utf-8")).hexdigest()
+
+
+def build_host_recovery_record(kind: str, *, native_session_sha256: str | None = None) -> dict[str, str]:
+    record = {
         "schema_version": HOST_RECOVERY_SCHEMA_VERSION,
         "kind": require_host_recovery_kind(kind),
     }
+    if native_session_sha256 is not None:
+        record["native_session_sha256"] = native_session_sha256
+    return record
 
 
 def assess_failed_turn_retry_request(
@@ -76,6 +85,11 @@ def assess_failed_turn_retry_request(
             "host_recovery_kind_unsupported",
             "failed-Turn host recovery has an unsupported kind",
         )
+    native_digest = recovery.get("native_session_sha256")
+    if "native_session_sha256" in recovery and (
+        not isinstance(native_digest, str) or not BARE_SHA256_PATTERN.fullmatch(native_digest)
+    ):
+        return rejected("host_recovery_shape_mismatch", "failed-Turn native session witness is invalid")
     receipt_value = journal.get("receipt")
     receipt = dict(receipt_value) if isinstance(receipt_value, Mapping) else {}
     if receipt.get("failed_phase") != "host_execute":
@@ -114,6 +128,10 @@ def assess_failed_turn_retry_request(
         )
     except FailedTurnSessionRecoveryError as exc:
         return rejected(exc.reason, str(exc))
+    if native_digest is not None:
+        if session_binding is None or session_binding.get("native_session_sha256") != native_digest:
+            return rejected("session_binding_identity_mismatch", "failed-Turn native session binding changed")
+        resolved["native_session_sha256"] = native_digest
     return (
         resolved,
         {

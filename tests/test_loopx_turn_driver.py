@@ -5096,6 +5096,65 @@ def test_turn_run_once_cli_resumes_session_from_recoverable_failed_turn(
     assert session_sources[0] == session_sources[1]
 
 
+@pytest.mark.parametrize("replacement_stage", ["before_retry", "before_launch"])
+def test_failed_codex_turn_cannot_resume_a_replacement_native_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement_stage: str,
+) -> None:
+    from loopx.control_plane.runtime.document_io import atomic_write_private_json
+    from tests.test_loopx_turn_codex_cli import _fake_codex
+
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("FAKE_CODEX_FAIL", "1")
+    monkeypatch.setenv("FAKE_CODEX_FAILURE_CATEGORY", "capacity-stderr")
+    argv = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--no-global-sync", "--execute",
+    ]
+
+    def invoke(extra: list[str]) -> tuple[int, dict[str, object]]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = cli_main([*argv, *extra])
+        return exit_code, json.loads(output.getvalue())
+
+    failed_code, failed = invoke([])
+    assert failed_code == 1 and failed["reason"] == "codex_cli_provider_capacity"
+    journal = _turn_journal(runtime)
+    witness = journal["host_recovery"]
+    assert isinstance(witness, dict) and witness["native_session_sha256"]
+    [binding_path] = (runtime / "goals" / "loopx-turn-fixture" / "turn-sessions").glob("*.json")
+    original = json.loads(binding_path.read_text())
+
+    def replace() -> None:
+        atomic_write_private_json(binding_path, {**original, "session_id": "newer-session"})
+
+    if replacement_stage == "before_retry":
+        replace()
+    else:
+        native_host = turn_run_once_command.run_codex_cli_host
+
+        def replace_and_launch(request, **options):
+            replace()
+            return native_host(request, **options)
+
+        monkeypatch.setattr(turn_run_once_command, "run_codex_cli_host", replace_and_launch)
+
+    retry = ["--resume-turn-key", str(failed["resume_turn_key"]), "--retry-failed-turn"]
+    retry_code, _ = invoke(retry)
+    assert retry_code != 0
+    assert len(log.read_text().splitlines()) == 1
+    assert _turn_journal(runtime)["host_recovery"] == witness
+    second_code, _ = invoke(retry)
+    assert second_code != 0
+    assert len(log.read_text().splitlines()) == 1
+    assert json.loads(binding_path.read_text())["session_id"] == "newer-session"
+    assert _turn_journal(runtime)["host_attempt_count"] == (1 if replacement_stage == "before_retry" else 2)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("refusal", ["invalid_json", "invalid_argv", "interval_wait"])
 def test_builtin_claim_preflight_refusal_preserves_lease_receipts_and_journal(

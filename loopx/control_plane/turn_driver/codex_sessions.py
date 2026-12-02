@@ -22,6 +22,7 @@ from ..projects.registry_codec import (
 )
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .driver import session_identity_fields, turn_host_lineage
+from .session_recovery import native_session_digest
 
 CODEX_CLI_SESSION_SCHEMA_VERSION = "loopx_codex_cli_session_v1"
 MANAGED_CLI_SESSION_SCHEMA_VERSION = "loopx_managed_cli_session_v1"
@@ -187,6 +188,7 @@ def codex_cli_session_binding(
     session_scope: str = "todo",
     host: str = "codex-cli",
     ordinary_dsh: bool = False,
+    include_native_session_digest: bool = False,
 ) -> dict[str, str] | None:
     """Read the original native session from one complete source.
 
@@ -220,6 +222,7 @@ def codex_cli_session_binding(
     return {
         "schema_version": "loopx_turn_session_binding_v0",
         **lineage,
+        **({"native_session_sha256": native_session_digest(session["session_id"])} if include_native_session_digest else {}),
     }
 
 
