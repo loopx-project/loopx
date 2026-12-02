@@ -679,6 +679,23 @@ unknown. A saved Host attempt precedes launch confirmation; a `prepared` writeba
 or spend is not a commit receipt. Inconsistent/foreign identity or phase lineage
 supplies only unknown effect facts. A scheduler phase does not imply host acknowledgement.
 
+`host_attempt_usage` reports the numbered Host attempts with observed token
+counts. Native Codex CLI can provide a measurement when it opens a new session
+with an explicit model and returns one complete Turn with valid counters.
+Input includes cached input. The model label comes from the launch configuration.
+Codex reports cumulative thread counters on resume, so resumed sessions do not
+provide a per-attempt measurement. Attempts without attributable counters remain
+`unobserved_attempts`. A saved attempt can precede launch. Older journals may
+omit this section. The inspection records neither USD nor an extra Goal ledger
+entry. Replaying a saved result leaves the original observations intact.
+
+`host_attempt_usage` 按实际记录的 Host 尝试编号回读 token 用量。原生 Codex CLI
+以显式配置的模型开启新会话，且返回一轮完整、计数有效的结束事件时，可以归因。
+输入 token 包含缓存命中部分。恢复会话的结束事件含线程累计用量，该次尝试计入
+`unobserved_attempts`，同样适用于缺少可归因计数的尝试。预留尝试可能还未启动，
+旧日志可能没有此字段。检查回执只读，不估算美元费用、不追加 Goal 用量账本，
+回放保留原有观测。
+
 The inspector and journal writer share the original TS prepared-intent contract:
 one supported step, object shape, `prepared` status, exact settlement effect ref,
 the next phase and a nonterminal status. Unknown or malformed intents block the
