@@ -947,7 +947,11 @@ GitHub may retain or reassociate an approval after an update-from-base commit;
 the gate still requires the public review body to name the observed exact head.
 For check-runs with a reliable workflow/job identity and start time, it evaluates
 only the latest attempt and reports raw and superseded counts; ambiguous rows are
-retained so the gate fails closed. It also rejects missing, pending, failed, or
+retained so the gate fails closed. An unexpanded, cancelled GitHub Actions
+numeric matrix placeholder is superseded when one newer run of the same
+repository and workflow reports exactly one successful job for each shard
+index. Same-run duplicate indexes stay visible and cannot qualify the rerun.
+It also rejects missing, pending, failed, or
 unknown effective checks and incomplete or unresolved review threads. A branch
 update is not required merely because GitHub reports `BEHIND`: the gate also
 reads GitHub's independent `mergeable` result and permits a conflict-free
@@ -984,6 +988,10 @@ and the immediately-before-merge gate remains mandatory.
 详情读取可能返回 `UNKNOWN`，误使已核验项目反复排入队首。列表与详情之间的
 版本漂移会使来源不完整，须重新发现后再选择工作。真实未知状态仍需核验，
 合并前的精确版本检查和独立授权要求保持。
+
+若 GitHub Actions 取消了尚未展开的数字分片任务，且同一仓库和工作流的一次更新跑次
+已成功完成同一任务的每个分片，合入读回将旧占位检查记录为已被替代。证据不完整的
+检查继续参与门禁。
 
 They must not include raw logs, private connector payloads, credentials, local
 absolute paths, private source bodies, or hidden CI artifacts.
