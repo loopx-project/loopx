@@ -199,6 +199,27 @@ def assert_turn_host_request_version(request: Mapping[str, Any]) -> None:
         raise ValueError("complete Host request requires work_contract without an executor adapter")
 
 
+def _original_host_context_reader(request: Mapping[str, Any]) -> str | None:
+    capture = _wire_mapping(_wire_mapping(request.get("detail_ref")).get("captured_decision"))
+    digest = capture.get("sha256")
+    if not (isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest)
+            and capture.get("turn_key") == request.get("turn_key") and isinstance(capture.get("path"), str)):
+        return None
+    from ...command_invocation import current_loopx_cli_argv
+    from ..turn_driver.decision_capture import context_capture_read_command
+    from ..turn_driver.native_context_profile import (
+        NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, private_capture_supported,
+    )
+
+    if not private_capture_supported():
+        return None
+    page_limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
+    return context_capture_read_command(
+        Path(capture["path"]), digest, reader_argv=current_loopx_cli_argv(),
+        page_bytes=page_limit, max_page_output_bytes=page_limit,
+    )
+
+
 def complete_turn_host_source(
     request: Mapping[str, Any], *, operation: str = "host_context",
     include_session_lineage: bool = False,
@@ -220,7 +241,10 @@ def complete_turn_host_source(
     elif "turn_envelope" in request or operation != "complete_host_lineage":
         # An explicit historical adapter still requires full validation.
         wire["envelope"] = _wire_mapping(request.get("turn_envelope"))
+    reader = (_original_host_context_reader(request)
+              if include_model_context and "complete_host_request" in wire else None)
     checked = _turn_envelope_result(operation, payload=request["work_contract"], **wire,
+                                 **({"original_context_readable": True} if reader is not None else {}),
                                  **({"required_write_scope": required_write_scope} if required_write_scope is not None else {}),
                                  **({"recorded_capability_result": True} if recorded_capability_result else {}),
                                  **({"include_model_context": True} if include_model_context else {}),
@@ -232,6 +256,8 @@ def complete_turn_host_source(
         checked["model_context"] = _apply_context_projection_changes(
             dict(request["work_contract"]), changes,
         )
+        if reader is not None:
+            checked["original_context_reader"] = reader
     return checked
 
 
@@ -245,23 +271,9 @@ def projected_host_model_input(request: Mapping[str, Any], checked: Mapping[str,
     if not isinstance(context, dict):
         raise RuntimeError("checked Host model-context projection is missing")
     original = captured_turn_host_input(request)
-    detail = _wire_mapping(original.get("detail_ref"))
-    capture = _wire_mapping(detail.get("captured_decision"))
-    digest = capture.get("sha256")
-    if (isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest)
-            and capture.get("turn_key") == original.get("turn_key") and isinstance(capture.get("path"), str)):
-        from ...command_invocation import current_loopx_cli_argv
-        from ..turn_driver.decision_capture import context_capture_read_command
-        from ..turn_driver.native_context_profile import (
-            NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, private_capture_supported,
-        )
-
-        if private_capture_supported():
-            page_limit = NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
-            original["detail_ref"] = {**detail, "context_read": context_capture_read_command(
-                Path(capture["path"]), digest, reader_argv=current_loopx_cli_argv(),
-                page_bytes=page_limit, max_page_output_bytes=page_limit,
-            )}
+    reader = checked.get("original_context_reader") or _original_host_context_reader(original)
+    if reader is not None:
+        original["detail_ref"] = {**_wire_mapping(original.get("detail_ref")), "context_read": reader}
     return {**{key: value for key, value in original.items()
                if key not in {"work_contract", "schema_version"}},
             "schema_version": checked["model_context_schema_version"],

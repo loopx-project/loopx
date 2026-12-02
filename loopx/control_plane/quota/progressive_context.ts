@@ -1209,6 +1209,40 @@ function openQuestion(scope: NonNullable<ReturnType<typeof boundReplanReview>>) 
     path: [...REPLAN_CONTEXT_PATH, "todo_meta_goals", index]};
 }
 
+/** The ordinary opening and model input share the same selected Explore cue. */
+export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
+  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || decision.normal_delivery_allowed !== true) return;
+  const todoId = jsonObject(decision.selected_todo)?.todo_id;
+  const identityAgent = jsonObject(decision.agent_identity)?.agent_id;
+  const agentId = decision.agent_id ?? identityAgent;
+  if (typeof todoId !== "string" || typeof decision.goal_id !== "string" || typeof agentId !== "string" ||
+      (identityAgent !== undefined && identityAgent !== agentId)) return;
+  const agent = jsonObject(jsonObject(decision.interaction_contract)?.agent_channel);
+  const work = jsonObject(agent?.work_context);
+  const sources = work?.sources;
+  if (!Array.isArray(sources)) return;
+  const question = jsonObject(work?.stride_meta_goal);
+  const meta = jsonObject(question?.meta_goal);
+  for (const [sourceIndex, value] of sources.entries()) {
+    const source = jsonObject(value), view = jsonObject(source?.content);
+    const graph = jsonObject(view?.graph);
+    if (source?.kind !== "explore_turn_context" || source.capability_id !== "explore" ||
+        view?.ok !== true || view.graph_enabled !== true || view.goal_id !== decision.goal_id ||
+        view.agent_id !== agentId || (view.todo_id !== undefined && view.todo_id !== todoId) ||
+        !graph || typeof jsonObject(graph.work_yardstick_capture)?.guidance !== "string") continue;
+    const measurements = graph.work_measurements;
+    const measurementIndex = Array.isArray(measurements)
+      ? measurements.findIndex(row => jsonObject(row)?.todo_id === todoId) : -1;
+    const cues = graph.work_yardsticks;
+    const cueIndex = Array.isArray(cues) ? cues.findIndex(row => {
+      const cue = jsonObject(row);
+      return cue && cue.todo_id === todoId && (!question || question.agent_id === agentId
+        && meta?.todo_id === todoId && matchesQuestionYardstick(question, cue));
+    }) : -1;
+    return {sourceIndex, measurementIndex, cueIndex, measuredQuestion: !!jsonObject(meta?.measurement_basis)};
+  }
+}
+
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
   const scope = boundReplanReview(decision);
   if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return undefined;
@@ -1425,9 +1459,6 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     }
   }
   if (normalWork && measuredQuestion) include(...work, "stride_meta_goal");
-  const selectedTodo = object(context.selected_todo);
-  const identityAgent = object(context.agent_identity)?.agent_id;
-  const agentId = context.agent_id ?? identityAgent;
   // Deliver the opted-in decision cue before work, while the candidate or
   // test can still change. The template and evidence stay on their owner read.
   const metaGoal = inlineReplan ? scopedReplanMetaGoalMeasurements(context) : undefined;
@@ -1451,34 +1482,12 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       if (jsonObject(row.measurement_preview)) include(...metaGoal.path, "evidence", index);
     });
   }
-  if (context.effective_action === EffectiveAction.NORMAL_RUN && context.normal_delivery_allowed === true
-      && typeof selectedTodo?.todo_id === "string" && typeof context.goal_id === "string" && typeof agentId === "string"
-      && (identityAgent === undefined || identityAgent === agentId)) {
-    for (const {source, index} of sourceRows) {
-      const row = object(source), view = object(row?.content), graph = object(view?.graph);
-      if (row?.kind !== "explore_turn_context" || row.capability_id !== "explore"
-          || view?.ok !== true || view.graph_enabled !== true || view.goal_id !== context.goal_id
-          || view.agent_id !== agentId || (view.todo_id !== undefined && view.todo_id !== selectedTodo.todo_id)
-          || typeof object(graph?.work_yardstick_capture)?.guidance !== "string") continue;
-      const graphPath = [...work, "sources", index, "content", "graph"];
-      const measurements = graph?.work_measurements;
-      if (Array.isArray(measurements)) {
-        const current = measurements.findIndex(card => object(card)?.todo_id === selectedTodo.todo_id);
-        if (current >= 0) include(...graphPath, "work_measurements", current);
-      }
-      const cues = graph?.work_yardsticks;
-      if (Array.isArray(cues)) {
-        const current = cues.findIndex(value => {
-          const cue = object(value);
-          return cue && cue.todo_id === selectedTodo.todo_id && (!workQuestion || workQuestion.agent_id === agentId
-            && object(workQuestion.meta_goal)?.todo_id === selectedTodo.todo_id && matchesQuestionYardstick(workQuestion, cue));
-        });
-        if (current >= 0) include(...graphPath, "work_yardsticks", current);
-      }
-      // Read existing comparisons before instructions for recording another one.
-      include(...graphPath, "work_yardstick_capture", "guidance");
-      break;
-    }
+  const yardstick = scopedOrdinaryWorkYardstick(context);
+  if (yardstick) {
+    const graphPath = [...work, "sources", yardstick.sourceIndex, "content", "graph"];
+    if (yardstick.measurementIndex >= 0) include(...graphPath, "work_measurements", yardstick.measurementIndex);
+    if (yardstick.cueIndex >= 0) include(...graphPath, "work_yardsticks", yardstick.cueIndex);
+    include(...graphPath, "work_yardstick_capture", "guidance");
   }
   // Place the cue after the run decision, before variable-size Goal and work
   // fields. This also works when the full selection falls back to plain paging.
