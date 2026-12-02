@@ -52,7 +52,7 @@ class RecoverySequences(RuleBasedStateMachine):
             )
         # This independent model follows only the chosen crash boundary.
         self.started = self.unknown = self.revoked = False
-        self.expected_host = self.expected_spend = 0
+        self.expected_host = self.expected_writeback = self.expected_spend = 0
 
     def record(self, kind, ref=""):
         payload = {"ok": True, "appended": True}
@@ -87,6 +87,10 @@ class RecoverySequences(RuleBasedStateMachine):
                 )
                 or (boundary == "result" and phases == ["host_execute", "typed_result"])
                 or (
+                    boundary == "writeback"
+                    and phases == ["host_execute", "typed_result", "validation", "durable_writeback"]
+                )
+                or (
                     boundary == "spend"
                     and phases
                     == [
@@ -98,7 +102,7 @@ class RecoverySequences(RuleBasedStateMachine):
                     ]
                 )
             )
-            if boundary != "spend" or not matches:
+            if boundary not in {"writeback", "spend"} or not matches:
                 original(path, snapshot, **kwargs)
             if matches:
                 raise SystemExit("controlled process-local fault")
@@ -129,17 +133,18 @@ class RecoverySequences(RuleBasedStateMachine):
             )
 
     @precondition(lambda self: not self.started and not self.revoked)
-    @rule(boundary=st.sampled_from(["none", "intent", "result", "spend"]))
+    @rule(boundary=st.sampled_from(["none", "intent", "result", "writeback", "spend"]))
     def dispatch_then_crash_or_complete(self, boundary):
         self.started = True
         if boundary == "none":
             assert self.run()["status"] == "committed"
-            self.expected_host = self.expected_spend = 1
+            self.expected_host = self.expected_writeback = self.expected_spend = 1
         else:
             with pytest.raises(SystemExit, match="controlled"):
                 self.run(boundary)
             self.unknown = boundary == "intent"
             self.expected_host = int(not self.unknown)
+            self.expected_writeback = int(boundary in {"writeback", "spend"})
             self.expected_spend = int(boundary == "spend")
 
     @rule()
@@ -154,7 +159,7 @@ class RecoverySequences(RuleBasedStateMachine):
         else:
             assert self.run()["status"] == "committed"
             self.started = True
-            self.expected_host = self.expected_spend = 1
+            self.expected_host = self.expected_writeback = self.expected_spend = 1
 
     @precondition(lambda self: not self.revoked)
     @rule()
@@ -165,21 +170,14 @@ class RecoverySequences(RuleBasedStateMachine):
     @invariant()
     def original_operation_and_settlement_are_not_repeated(self):
         with sqlite3.connect(self.db) as db:
-            counts = dict(
-                db.execute("SELECT kind,count(*) FROM operations GROUP BY kind")
-            )
-            refs = [
-                r[0]
-                for r in db.execute("SELECT ref FROM operations WHERE kind='spend'")
-            ]
-        assert counts.get("host", 0) == self.expected_host
-        assert counts.get("spend", 0) == self.expected_spend
-        assert len(refs) <= 1
-        if refs:
-            identity = self.plan["transaction"]["settlement_plan"]["identity"][
-                "effect_id"
-            ]
-            assert refs == [identity + "#quota_spend"]
+            actual = db.execute("SELECT kind,ref FROM operations ORDER BY sequence").fetchall()
+        effect_id = self.plan["transaction"]["settlement_plan"]["identity"]["effect_id"]
+        expected = (
+            [("host", "")] * self.expected_host
+            + [("writeback", effect_id + "#durable_writeback")] * self.expected_writeback
+            + [("spend", effect_id + "#quota_spend")] * self.expected_spend
+        )
+        assert actual == expected
 
     def teardown(self):
         self.temporary.cleanup()

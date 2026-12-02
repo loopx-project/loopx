@@ -74,6 +74,15 @@ def status_payload(
     )
 
 
+def _app_scheduler_decision(payload):
+    return build_quota_should_run(
+        payload,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        scheduler_execution_context=APP_SCHEDULER_CONTEXT,
+    )
+
+
 def assert_agent_lane_delivery() -> None:
     payload = status_payload(
         [
@@ -84,12 +93,7 @@ def assert_agent_lane_delivery() -> None:
             )
         ]
     )
-    quota = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=APP_SCHEDULER_CONTEXT,
-    )
+    quota = _app_scheduler_decision(payload)
     assert quota["decision"] == "run", quota
     assert quota["effective_action"] == "normal_run", quota
     assert quota["interaction_contract"]["agent_channel"]["must_attempt"] is True, quota
@@ -128,12 +132,7 @@ def assert_foreign_operator_gate_keeps_normal_admission() -> None:
         quota_state="operator_gate",
         safe_bypass=True,
     )
-    quota = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=APP_SCHEDULER_CONTEXT,
-    )
+    quota = _app_scheduler_decision(payload)
     assert quota["should_run"] is True, quota
     assert quota["effective_action"] == "normal_run", quota
     assert quota["safe_bypass_allowed"] is False, quota
@@ -165,12 +164,7 @@ def assert_due_monitor_context_does_not_steal_advancement() -> None:
             ),
         ]
     )
-    quota = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=APP_SCHEDULER_CONTEXT,
-    )
+    quota = _app_scheduler_decision(payload)
     contract = quota["work_lane_contract"]
     assert contract["lane"] == "advancement_task", contract
     assert "due_monitor_context" in contract["reason_codes"], contract
@@ -202,12 +196,7 @@ def assert_current_agent_claimed_advancement_beats_other_agent_frontier() -> Non
             ),
         ]
     )
-    quota = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=APP_SCHEDULER_CONTEXT,
-    )
+    quota = _app_scheduler_decision(payload)
     assert quota["decision"] == "run", quota
     assert quota["effective_action"] == "normal_run", quota
 
@@ -285,12 +274,7 @@ def assert_higher_priority_due_monitor_preempts_advancement() -> None:
             ),
         ]
     )
-    quota = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=APP_SCHEDULER_CONTEXT,
-    )
+    quota = _app_scheduler_decision(payload)
     contract = quota["work_lane_contract"]
     assert contract["lane"] == "continuous_monitor", contract
     assert contract["monitor_kind"] == "todo_monitor_due", contract
@@ -313,12 +297,7 @@ def assert_future_monitor_frontier_waits_without_delta() -> None:
             )
         ]
     )
-    quota = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=APP_SCHEDULER_CONTEXT,
-    )
+    quota = _app_scheduler_decision(payload)
     assert quota["decision"] == "skip", quota
     assert quota["should_run"] is False, quota
     assert quota["effective_action"] == "monitor_quiet_skip", quota
@@ -426,12 +405,7 @@ def assert_reassignment_scheduler_contract() -> None:
             )
         ]
     )
-    quota = build_quota_should_run(
-        payload,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        scheduler_execution_context=APP_SCHEDULER_CONTEXT,
-    )
+    quota = _app_scheduler_decision(payload)
     assert quota["decision"] == "reassignment_required", quota
     assert quota["should_run"] is False, quota
     assert quota["effective_action"] == "reassignment_required", quota

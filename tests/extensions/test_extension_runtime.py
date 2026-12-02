@@ -242,6 +242,19 @@ ports = ["sample_report.request.bind_source", "sample_report.request.settle_sour
     ]
 
 
+def _discover_report_hooks(state_file, tmp_path):
+    return discover_extension_hook_adapters(
+        state_file=state_file,
+        phase="capability_action",
+        capability_id="sample-report",
+        target_hook_id="sample_report.request",
+        registry_path=tmp_path / "registry.json",
+        runtime_root=tmp_path / "runtime",
+        goal_id="sample-goal",
+        agent_id="sample-agent",
+    )
+
+
 def test_capability_action_factory_failure_is_content_free_and_kernel_independent(
     tmp_path: Path,
 ) -> None:
@@ -269,16 +282,7 @@ ports = ["sample_report.request.bind_source"]
     state_file = tmp_path / "runtime" / "extensions" / "state.json"
     install_extension(manifest_path, state_file=state_file, execute=True)
 
-    discovery = discover_extension_hook_adapters(
-        state_file=state_file,
-        phase="capability_action",
-        capability_id="sample-report",
-        target_hook_id="sample_report.request",
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-        goal_id="sample-goal",
-        agent_id="sample-agent",
-    )
+    discovery = _discover_report_hooks(state_file, tmp_path)
 
     assert discovery.ports == ()
     assert discovery.state_error_code is None
@@ -289,16 +293,7 @@ ports = ["sample_report.request.bind_source"]
     # An unreadable state file is a typed discovery-level condition, not an
     # empty catalog: callers can tell "no provider installed" from "state broken".
     state_file.write_text("{not json", encoding="utf-8")
-    broken = discover_extension_hook_adapters(
-        state_file=state_file,
-        phase="capability_action",
-        capability_id="sample-report",
-        target_hook_id="sample_report.request",
-        registry_path=tmp_path / "registry.json",
-        runtime_root=tmp_path / "runtime",
-        goal_id="sample-goal",
-        agent_id="sample-agent",
-    )
+    broken = _discover_report_hooks(state_file, tmp_path)
     assert broken.ports == ()
     assert broken.failures == ()
     assert broken.state_error_code == "extension_state_unavailable"
@@ -351,16 +346,7 @@ ports = ["sample_report.other.bind_source"]
     monkeypatch.setattr(hook_adapters, "_load_factory", record_factory_load)
 
     def discover() -> object:
-        return discover_extension_hook_adapters(
-            state_file=state_file,
-            phase="capability_action",
-            capability_id="sample-report",
-            target_hook_id="sample_report.request",
-            registry_path=tmp_path / "registry.json",
-            runtime_root=tmp_path / "runtime",
-            goal_id="sample-goal",
-            agent_id="sample-agent",
-        )
+        return _discover_report_hooks(state_file, tmp_path)
 
     def named_failures(discovery: object) -> list[tuple[str, str, str]]:
         return [
@@ -859,6 +845,24 @@ def test_runtime_entrypoint_identity_binds_selected_python_artifact(
     assert changed.identity != verified.identity
 
 
+def _resolve_preference_binding(state_file):
+    return resolve_extension_binding(
+        "test-semantic-extension",
+        state_file=state_file,
+        capability_id="semantic-preference",
+        protocol="semantic_preference_provider_v0",
+        permission="semantic_preference.read",
+    )
+
+
+def _write_provider_manifest(tmp_path, provider):
+    return _manifest(
+        tmp_path / "extension.toml",
+        entrypoint=provider,
+        version="1.0.0",
+    )
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shebang lifecycle fixture")
 def test_catalog_invalidates_doctor_when_selected_python_artifact_changes(
     tmp_path: Path,
@@ -876,11 +880,7 @@ def test_catalog_invalidates_doctor_when_selected_python_artifact_changes(
         ),
         encoding="utf-8",
     )
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
     ready = extension_catalog_entries(state_file=state_file)
@@ -892,13 +892,7 @@ def test_catalog_invalidates_doctor_when_selected_python_artifact_changes(
     stale = extension_catalog_entries(state_file=state_file)
     assert stale[0]["provider"]["ready"] is False
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
 
 
 def test_runtime_identity_binds_declared_view_validator_reference(
@@ -1099,11 +1093,7 @@ def test_capability_executor_preserves_fractional_timeout(
 
 def test_extension_run_rejects_capability_provider_bypass(tmp_path: Path) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
 
@@ -1114,6 +1104,15 @@ def test_extension_run_rejects_capability_provider_bypass(tmp_path: Path) -> Non
             request={"schema_version": "test_extension_request_v0"},
             execute=True,
         )
+
+
+def _run_test_extension(state_file):
+    return run_standalone_extension(
+        "test-standalone-extension",
+        state_file=state_file,
+        request={"schema_version": "test_extension_request_v0"},
+        execute=True,
+    )
 
 
 @pytest.mark.parametrize("permission", ["external_write", "openviking_context_write"])
@@ -1152,12 +1151,7 @@ Path({json.dumps(str(marker))}).write_text("invoked", encoding="utf-8")
     install_extension(manifest, state_file=state_file, execute=True)
 
     with pytest.raises(ValueError, match="standalone extension run grants no"):
-        run_standalone_extension(
-            "test-standalone-extension",
-            state_file=state_file,
-            request={"schema_version": "test_extension_request_v0"},
-            execute=True,
-        )
+        _run_test_extension(state_file)
 
     assert not marker.exists()
 
@@ -1188,12 +1182,7 @@ def test_extension_run_terminates_provider_when_output_limit_is_crossed(
     state_file = tmp_path / f"{stream}-extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
 
-    receipt = run_standalone_extension(
-        "test-standalone-extension",
-        state_file=state_file,
-        request={"schema_version": "test_extension_request_v0"},
-        execute=True,
-    )
+    receipt = _run_test_extension(state_file)
 
     assert receipt["ok"] is False
     assert receipt["status"] == expected_status
@@ -1240,12 +1229,7 @@ time.sleep(10)
     state_file = tmp_path / "timeout-extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
 
-    receipt = run_standalone_extension(
-        "test-standalone-extension",
-        state_file=state_file,
-        request={"schema_version": "test_extension_request_v0"},
-        execute=True,
-    )
+    receipt = _run_test_extension(state_file)
 
     assert receipt["ok"] is False
     assert receipt["status"] == "provider_failed"
@@ -1334,12 +1318,7 @@ def test_extension_run_fails_closed_on_invalid_provider_output(
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
 
-    receipt = run_standalone_extension(
-        "test-standalone-extension",
-        state_file=state_file,
-        request={"schema_version": "test_extension_request_v0"},
-        execute=True,
-    )
+    receipt = _run_test_extension(state_file)
     assert receipt["ok"] is False
     assert receipt["status"] == "invalid_provider_output"
     assert receipt["failure_kind"] == "response_not_json_object"
@@ -1409,13 +1388,7 @@ def test_install_disable_upgrade_and_rollback_preserve_verified_binding(
             state_file=state_file,
             required_permissions=["semantic_preference.write"],
         )
-    binding = resolve_extension_binding(
-        "test-semantic-extension",
-        state_file=state_file,
-        capability_id="semantic-preference",
-        protocol="semantic_preference_provider_v0",
-        permission="semantic_preference.read",
-    )
+    binding = _resolve_preference_binding(state_file)
     assert binding["argv"] == [str(provider)]
     assert binding["timeout_seconds"] == 5
 
@@ -1431,13 +1404,7 @@ def test_install_disable_upgrade_and_rollback_preserve_verified_binding(
             state_file=state_file,
         )
     with pytest.raises(ValueError, match="is disabled"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
 
     enabled = enable_extension(
         "test-semantic-extension",
@@ -1446,13 +1413,7 @@ def test_install_disable_upgrade_and_rollback_preserve_verified_binding(
     )
     assert enabled["changed"] is True
     assert enabled["doctor"]["verified"] is True
-    assert resolve_extension_binding(
-        "test-semantic-extension",
-        state_file=state_file,
-        capability_id="semantic-preference",
-        protocol="semantic_preference_provider_v0",
-        permission="semantic_preference.read",
-    )["argv"] == [str(provider)]
+    assert _resolve_preference_binding(state_file)["argv"] == [str(provider)]
     already_enabled = enable_extension(
         "test-semantic-extension",
         state_file=state_file,
@@ -1574,13 +1535,7 @@ def test_installed_snapshot_fails_closed_when_the_runtime_api_moves(
     with pytest.raises(ValueError, match="requires LoopX extension API `>=1,<2`, but this runtime provides `2`"):
         resolve_extension_activation("test-semantic-extension", state_file=state_file)
     with pytest.raises(ValueError, match="requires LoopX extension API"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
     optional = resolve_optional_capability_binding(
         state_file=state_file,
         capability_id="semantic-preference",
@@ -1883,11 +1838,7 @@ def test_failed_upgrade_keeps_the_active_revision(tmp_path: Path) -> None:
 
 def test_failed_enable_remains_disabled_and_rejects_current_artifact(tmp_path: Path) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
     disable_extension(
@@ -1916,11 +1867,7 @@ def test_failed_executed_doctor_rejects_current_artifact(
     tmp_path: Path,
 ) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
     _provider(provider, doctor_exit=2)
@@ -1938,24 +1885,14 @@ def test_failed_executed_doctor_rejects_current_artifact(
     assert extension_status(state_file=state_file)["extensions"][0]["doctor_verified"] is False
     assert "doctor_verified_entrypoint_identity" not in entry
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
 
 
 def test_enabled_extension_doctor_batch_migrates_stale_identity(
     tmp_path: Path,
 ) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
     state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -1995,11 +1932,7 @@ def test_enabled_extension_doctor_batch_keeps_failed_provider_closed(
     tmp_path: Path,
 ) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
     _provider(provider, doctor_exit=2)
@@ -2020,11 +1953,7 @@ def test_enabled_extension_doctor_batch_keeps_failed_provider_closed(
 
 def test_executed_doctor_rebinds_revision_only_legacy_proof(tmp_path: Path) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
     state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -2033,26 +1962,14 @@ def test_executed_doctor_rebinds_revision_only_legacy_proof(tmp_path: Path) -> N
     state_file.write_text(json.dumps(state), encoding="utf-8")
 
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
     repaired = doctor_installed_extension(
         "test-semantic-extension",
         state_file=state_file,
         execute=True,
     )
     assert repaired["verified"] is True
-    assert resolve_extension_binding(
-        "test-semantic-extension",
-        state_file=state_file,
-        capability_id="semantic-preference",
-        protocol="semantic_preference_provider_v0",
-        permission="semantic_preference.read",
-    )["argv"] == [str(provider)]
+    assert _resolve_preference_binding(state_file)["argv"] == [str(provider)]
 
 
 @pytest.mark.parametrize("replacement", ["missing", "changed"])
@@ -2061,11 +1978,7 @@ def test_binding_rejects_missing_or_replaced_entrypoint(
     replacement: str,
 ) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
     if replacement == "missing":
@@ -2090,22 +2003,12 @@ def test_binding_rejects_missing_or_replaced_entrypoint(
             state_file=state_file,
         )
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
 
 
 def test_runtime_permission_must_be_declared_by_manifest(tmp_path: Path) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     manifest.write_text(
         manifest.read_text(encoding="utf-8").replace(
             'permissions = ["semantic_preference.read"]',
@@ -2121,11 +2024,7 @@ def test_runtime_permission_must_be_declared_by_manifest(tmp_path: Path) -> None
 
 def test_semantic_preference_resolves_enabled_extension(tmp_path: Path) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     state_file = tmp_path / "extensions.json"
     install_extension(manifest, state_file=state_file, execute=True)
     assert (
@@ -2310,11 +2209,7 @@ def test_extension_cli_installs_preinstalled_runtime(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     runtime_root = tmp_path / "runtime"
 
     assert (
@@ -2413,11 +2308,7 @@ def test_extension_cli_rejects_implements_provider_direct_run(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     provider = _provider(tmp_path / "provider")
-    manifest = _manifest(
-        tmp_path / "extension.toml",
-        entrypoint=provider,
-        version="1.0.0",
-    )
+    manifest = _write_provider_manifest(tmp_path, provider)
     request_path = tmp_path / "request.json"
     request_path.write_text(
         json.dumps({"schema_version": "test_extension_request_v0"}),
@@ -2592,10 +2483,7 @@ def test_executable_location_survives_path_changes_upgrade_and_rollback(tmp_path
     installed = install_extension(one, state_file=state_file, execute=True)
     monkeypatch.setenv("PATH", str(unrelated))
     assert doctor_enabled_extensions(state_file=state_file, execute=True)["ok"]
-    result = run_standalone_extension(
-        "test-standalone-extension", state_file=state_file,
-        request={"schema_version": "test_extension_request_v0"}, execute=True,
-    )
+    result = _run_test_extension(state_file)
     assert result["status"] == "succeeded"
     assert str(first_bin) not in json.dumps(installed)
     assert os.environ["PATH"] == str(unrelated)
@@ -2643,10 +2531,7 @@ def test_executable_location_preserves_launcher_directory_for_sibling_tools(
     assert doctor_installed_extension(
         "test-standalone-extension", state_file=state_file, execute=True,
     )["verified"]
-    result = run_standalone_extension(
-        "test-standalone-extension", state_file=state_file,
-        request={"schema_version": "test_extension_request_v0"}, execute=True,
-    )
+    result = _run_test_extension(state_file)
     assert result["status"] == "succeeded"
 
 

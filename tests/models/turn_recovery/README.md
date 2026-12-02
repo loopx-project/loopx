@@ -44,6 +44,18 @@ abstraction does not make the provider and journal one transaction. The
 subprocess suite tests their distinct checkpoints. Native context qualification
 has a separate retained failure, documented in the implementation note.
 
+## Provider commit and receipt cuts
+
+The CLI interruption suite separately observes Host launches, business Run
+appends and quota debits. It stops before a provider operation, after the Run
+but before its rollout receipt, and after both but before the Turn journal
+checkpoint. A receipt with its business record temporarily detached must remain
+unresolved. The same check covers a restored Run that claims the original
+effect and names a different Turn or step reference. After reattaching the
+original evidence, recovery must finish without another Host or business effect.
+File and SQLite select the Todo authority in this fixture. Both configurations
+use the actual file-backed settlement Run index and rollout log.
+
 ## TLC commands
 
 Use Java 17.0.17. The tool fetched for this run reports
@@ -74,3 +86,9 @@ and requires real assertion failures. Its other mutations test stale Goal
 instances, current stop authority, settlement deduplication and the original
 export requirement. Neither a model counterexample nor an assertion failure
 is a human maintainer's approval.
+
+A later isolated rerun used the official v1.8.0 release asset with SHA-256
+`df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469`
+and Temurin 17.0.9. TLC 2026.11.28.004411 (40a7882) produced the same state
+counts and unsafe invariant failure. The earlier digest above identifies the
+historical binary. Check the release asset digest before running either build.
