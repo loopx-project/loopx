@@ -21,7 +21,10 @@ from .chat.codex_goal import CodexGoalDriver, validate_goal_chat
 from .control_plane.collaboration.goal_instance_scope import (
     goal_accepts_collaboration,
 )
-from .control_plane.effect_runtime import effect_runtime_result
+from .control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .control_plane.collaboration.inbox import _read, _root
 from .file_lock import exclusive_file_lock, LockAcquisitionPolicy, LockAcquireTimeoutError
 from .orchestration import (
@@ -237,6 +240,11 @@ class ChatLoopXMode:
         return service, directory, digest, execution_config
 
     def snapshot(self, session_id):
+        """Return conversation state snapshot inside a single request scope."""
+        with effect_runtime_request_scope():
+            return self._snapshot_scoped(session_id)
+
+    def _snapshot_scoped(self, session_id):
         session = self._session(session_id)
         goal = self._goal(session)
         mode = session.get("loopx_mode") or {}
@@ -343,6 +351,16 @@ class ChatLoopXMode:
         return {"ok": True, **service.revalidate(require_operation_id(body["operation_id"]))}
 
     def apply(self, session_id, body, *, work_dir, objective):
+        """Execute a LoopX chat-mode operation inside a single request scope."""
+        with effect_runtime_request_scope():
+            return self._apply_scoped(
+                session_id,
+                body,
+                work_dir=work_dir,
+                objective=objective,
+            )
+
+    def _apply_scoped(self, session_id, body, *, work_dir, objective):
         if body.get("operation") == "revalidate":
             return self.revalidate_team(session_id, body)
         if body.get("operation") in {"inspect", "operations", "read"}:
@@ -528,7 +546,7 @@ class ChatLoopXMode:
         """
         from .collaboration_mcp import record_wake
 
-        with self._lock(session_id):
+        with effect_runtime_request_scope(), self._lock(session_id):
             return record_wake(
                 path,
                 lambda intent: self._wake_decision(

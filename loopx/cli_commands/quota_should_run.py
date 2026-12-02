@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..agent_registry import load_goal_from_registry
 from ..capabilities.progress_review.context import external_progress_review_context
 from ..control_plane.effect_runtime import EffectRuntimeRejected
 from ..control_plane.quota.effective_action import EffectiveAction
@@ -87,6 +88,9 @@ def dispatch_quota_turn_start_hooks(
         and bool(getattr(args, "goal_id", None))
     )
     with capability_hook_request_scope():
+        # An unregistered Goal owns no turn-start hooks; let should-run report goal_not_found.
+        if not args.goal_id or load_goal_from_registry(registry_path, args.goal_id) is None:
+            return None, False
         if not preview and lark_turn_start_hook_dispatcher is not None:
             dispatch = lark_turn_start_hook_dispatcher(
                 registry_path=registry_path,

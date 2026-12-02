@@ -64,7 +64,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 	"todo", "quota", "task-lease", "change-window", "delegation", "turn", "doctor", "commands", "version",
 	"bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack",
 	"register-agent", "bind-agent-thread",
-	"authority-archive", "coordination-shadow", "extension", "slash-commands",
+	"authority-archive", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
 	"manager-inbox",
 	"agent-context", "agent-directory", "agent-capabilities",
 	"handoff", "handoff-mode",
@@ -96,6 +96,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 ) | _WORKSPACE_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
+_CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -107,12 +108,16 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 
 
 class _SelectedParseRejected(Exception):
-	"""Signal that the complete parser must render the canonical diagnostic."""
+	"""A usage error from a command-specific parser."""
+
+	def __init__(self, parser: LoopXArgumentParser, message: str) -> None:
+		super().__init__(message)
+		self.parser = parser
 
 
 class _SelectedArgumentParser(LoopXArgumentParser):
 	def error(self, message: str) -> None:
-		raise _SelectedParseRejected(message)
+		raise _SelectedParseRejected(self, message)
 
 
 def report_json_text(payload: object) -> str:
@@ -449,8 +454,13 @@ def _handle_registry_inspection_command(
 
 
 def _build_selected_parser(command: str) -> LoopXArgumentParser:
-	parser, subparsers = build_cli_parser(parser_class=_SelectedArgumentParser)
-	if command == "workbench":
+	parser_class = LoopXArgumentParser if command in _CORE_UPDATE_COMMANDS else _SelectedArgumentParser
+	parser, subparsers = build_cli_parser(parser_class=parser_class)
+	if command in _CORE_UPDATE_COMMANDS:
+		from .cli_commands.support_control_update import register_update_command
+
+		register_update_command(subparsers, add_subcommand_format, standalone_core=True)
+	elif command == "workbench":
 		from .cli_commands.workbench import register_workbench_command
 
 		register_workbench_command(subparsers, add_subcommand_format)
@@ -552,6 +562,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
 		from .cli_commands.slash_commands import register_slash_commands_command
 
 		register_slash_commands_command(subparsers, add_subcommand_format)
+	elif command == "workflow-skills":
+		from .cli_commands.workflow_skills import register_workflow_skills_command
+
+		register_workflow_skills_command(subparsers, add_subcommand_format)
 	elif command == "doctor":
 		from .cli_commands.doctor import register_doctor_command
 
@@ -690,6 +704,8 @@ def _dispatch_common_command(
 
 		return handle_host_mode_plan_command(
 			args, output_format=output_format, print_payload=print_payload,
+			registry_path=registry_path if registry_was_configured else None,
+			runtime_root=args.runtime_root,
 		)
 	if args.command == "heartbeat-prompt":
 		from .cli_commands.support_control_heartbeat import handle_heartbeat_prompt_command
@@ -998,6 +1014,15 @@ def dispatch_common_command(
 
 
 def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
+	if args.command not in _WORKSPACE_COMMANDS and args.command != "workbench":
+		from .control_plane.effect_runtime import effect_runtime_request_scope
+
+		with effect_runtime_request_scope():
+			return _dispatch_selected_body(args, raw_argv)
+	return _dispatch_selected_body(args, raw_argv)
+
+
+def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> int:
 	from .usage_ping import select_operation
 	select_operation(args)
 	args.format = resolve_global_output_format(args)
@@ -1010,6 +1035,10 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 		from .cli_commands.workbench import handle_workbench_command
 
 		result = handle_workbench_command(args, print_payload=print_payload, output_format=output_format)
+	elif args.command == "workflow-skills":
+		from .cli_commands.workflow_skills import handle_workflow_skills_command
+
+		result = handle_workflow_skills_command(args, print_payload=print_payload, output_format=output_format)
 	elif args.command in _REGISTRY_INSPECTION_COMMANDS:
 		from .registry import (
 			inspect_registry, inspect_registry_boundary,
@@ -1035,6 +1064,15 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 		result = handle_capability_command(
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			output_format=output_format, print_payload=print_payload,
+		)
+	elif args.command in _CORE_UPDATE_COMMANDS:
+		from .cli_commands.support_control_update import handle_update_command
+
+		result = handle_update_command(
+			args, registry_path=registry_path,
+			registry_was_supplied=user_supplied_registry(raw_argv),
+			output_format=output_format, print_payload=print_payload,
+			standalone_core=True,
 		)
 	elif args.command == "heartbeat-prequota":
 		from .cli_commands.support_control_heartbeat import handle_heartbeat_prequota_command
@@ -1131,7 +1169,7 @@ def _available_selected_commands() -> frozenset[str]:
 	from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
 	from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
 
-	commands = set(_SELECTED_COMMANDS)
+	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS)
 	if benchmark_toolkit_installed(builtin_cli_present=False):
 		commands.add("benchmark")
 	if agent_turn_recall_installed(builtin_cli_present=False):
@@ -1360,6 +1398,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 	if command == "history" and "loopx.cli" in sys.modules:
 		# An explicitly loaded facade keeps its existing handler/renderer bindings.
 		return _run_full_cli(raw_argv)
+	if command in _CORE_UPDATE_COMMANDS and _standalone_core():
+		args = parse_cli_args(_build_selected_parser(command), raw_argv)
+		return _dispatch_selected(args, raw_argv)
 	if command in _SELECTED_COMMANDS or (
 		command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
 	):
@@ -1370,15 +1411,14 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 		if command == "history" and args.history_action is not None and not _standalone_core():
 			# Select ordinary reads; maintenance keeps its complete original route.
 			return _run_full_cli(raw_argv)
-		if command == "capability":
-			if args.capability_command not in _CAPABILITY_DISCOVERY_COMMANDS:
-				return _run_full_cli(raw_argv)
-			try:
-				return _dispatch_selected(args, raw_argv)
-			except _SelectedParseRejected:
-				# Catalog/manifest refusals use their canonical argparse diagnostic.
-				return _run_full_cli(raw_argv)
-		return _dispatch_selected(args, raw_argv)
+		if command == "capability" and args.capability_command not in _CAPABILITY_DISCOVERY_COMMANDS:
+			return _run_full_cli(raw_argv)
+		try:
+			return _dispatch_selected(args, raw_argv)
+		except _SelectedParseRejected as exc:
+			# The handler already selected the parser that owns the diagnostic.
+			# Render its usage without loading the facade or invoking the handler again.
+			LoopXArgumentParser.error(exc.parser, str(exc))
 	return _run_full_cli(raw_argv)
 
 

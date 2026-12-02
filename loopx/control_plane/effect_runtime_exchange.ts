@@ -74,7 +74,14 @@ function decodeExchangeEnvelope(
   line: string,
   token: string,
   onRequestId: (id: string) => void,
-): { requestId: string; method: string; paramsRef: unknown; inlineParams: JsonObject; responseSinkRef: unknown } {
+): {
+  requestId: string;
+  method: string;
+  keepAlive: boolean;
+  paramsRef: unknown;
+  inlineParams: JsonObject;
+  responseSinkRef: unknown;
+} {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -103,21 +110,29 @@ function decodeExchangeEnvelope(
   return {
     requestId,
     method,
+    keepAlive: request.keep_alive === true && method !== "runtime.shutdown",
     paramsRef: request.params_ref,
     inlineParams: asParams(request.params),
     responseSinkRef: request.response_sink,
   };
 }
 
-export async function exchangeEffectRuntimeRequest(
+export interface EffectRuntimeExchangeOutcome {
+  frame: Buffer | null;
+  keepAlive: boolean;
+}
+
+export async function exchangeEffectRuntimeFrame(
   rawLine: string, token: string, handlers: ReadonlyMap<string, EffectRuntimeHandler>,
-): Promise<Buffer | null> {
+): Promise<EffectRuntimeExchangeOutcome> {
   let line: string | undefined = rawLine;
   let requestId = "unknown";
+  let keepAlive = false;
   let sink: FileHandle | null = null;
   let encoded: Buffer;
   try {
     const envelope = decodeExchangeEnvelope(line, token, (id) => { requestId = id; });
+    keepAlive = envelope.keepAlive;
     // Drop the raw wire string before running async snapshot reads or handlers.
     line = undefined;
     if (envelope.responseSinkRef !== undefined) {
@@ -147,8 +162,16 @@ export async function exchangeEffectRuntimeRequest(
     encoded = encode(failure(requestId, error));
   }
   try {
-    return await writeEncodedResponse(requestId, encoded, sink);
+    const frame = await writeEncodedResponse(requestId, encoded, sink);
+    return { frame, keepAlive: keepAlive && frame !== null };
   } finally {
     await sink?.close();
   }
+}
+
+export async function exchangeEffectRuntimeRequest(
+  rawLine: string, token: string, handlers: ReadonlyMap<string, EffectRuntimeHandler>,
+): Promise<Buffer | null> {
+  const { frame } = await exchangeEffectRuntimeFrame(rawLine, token, handlers);
+  return frame;
 }

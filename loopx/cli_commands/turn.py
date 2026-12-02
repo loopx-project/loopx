@@ -25,6 +25,7 @@ from ..control_plane.turn_driver import (
 )
 from .turn_inspection import handle_turn_journal_inspection
 from .turn_registration import register_turn_commands as register_turn_commands
+from .turn_registration import turn_cli_execution_mode
 from .turn_rendering import (
     build_turn_error_payload,
     project_turn_plan_inspection,
@@ -111,6 +112,7 @@ def _handle_turn_command_scoped(
         if preparation_state_written is not False and effects.get("state_written") is not True:
             effects["state_written"] = preparation_state_written
     try:
+        args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
             args.host != "codex-app-server" or native_host_runner is None or native_session_binding_resolver is None
         ):
@@ -560,6 +562,11 @@ def _handle_turn_command_scoped(
                     boundary.pop("opaque_session_handle_omitted", None)
                 project_turn_plan_inspection(payload, runtime_root)
             else:
+                from ..hosts.capabilities import get_host_capabilities
+
+                descriptor = get_host_capabilities(args.host)
+                if descriptor is not None:
+                    payload["host"]["supported_capabilities"] = list(descriptor.supported_capabilities)
                 # The typed settlement plan is used by validation and
                 # execution, but is not part of the agent-facing CLI contract.
                 transaction = payload.get("transaction")
