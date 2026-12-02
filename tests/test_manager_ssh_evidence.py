@@ -18,7 +18,7 @@ from loopx.capabilities.manager_context.ssh_evidence import (
 )
 from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
 from loopx.capabilities.manager_context.evidence_export import export_page
-from loopx.chat_manager_context import manager_authorization_scope_id
+from loopx.chat.manager_context import manager_authorization_scope_id
 from loopx.chat.manager_history import read_manager_delivery_history
 
 

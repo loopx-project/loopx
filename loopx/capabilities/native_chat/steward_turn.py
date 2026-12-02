@@ -250,7 +250,7 @@ class StewardTurnHost:
         scope: dict[str, str] | None = None
         observed_scope_id: str | None = None
         if turn is not None:
-            from ...chat_manager_context import manager_authorization_scope_id_for_registry
+            from ...chat.manager_context import manager_authorization_scope_id_for_registry
 
             goal_ids = self.bindings.steward_scope(session)
             if goal_ids is None:

@@ -7595,7 +7595,7 @@ def test_private_steward_distinct_topic_keeps_its_own_request(tmp_path, monkeypa
 
 def test_private_steward_mention_requires_current_active_turn_authorization(tmp_path):
     from test_native_steward_private import steward
-    from loopx.chat_manager_context import manager_authorization_scope_is_current
+    from loopx.chat.manager_context import manager_authorization_scope_is_current
 
     fixture = steward.__wrapped__(tmp_path)
     store, runtime, provider, transport, binding, capture, _ = next(fixture)

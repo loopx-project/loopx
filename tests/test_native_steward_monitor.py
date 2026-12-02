@@ -369,7 +369,7 @@ def prepared(steward, tmp_path, monkeypatch, provider="sqlite"):
 @pytest.mark.parametrize("entry", ["resume", "adapter", "http"])
 def test_session_resume_preserves_live_model_free_watch_after_client_restart(steward, tmp_path, monkeypatch, provider, entry):
     import threading
-    import loopx.chat_manager_context as contexts
+    import loopx.chat.manager_context as contexts
 
     store, runtime, _, _, _, capture, _ = steward
     foreground_id, _, _ = prepared(steward, tmp_path, monkeypatch, provider)
@@ -521,7 +521,7 @@ def interrupt_unstarted_watch(store, turn):
 
 
 def scope_refused_watch(steward, tmp_path, monkeypatch, provider):
-    import loopx.chat_manager_context as context_owner
+    import loopx.chat.manager_context as context_owner
     _, runtime, _, transport, *_ = steward
     _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
     transport.reconcile()
@@ -539,7 +539,7 @@ def scope_refused_watch(steward, tmp_path, monkeypatch, provider):
 
 
 def identity_refused_watch(steward, tmp_path, monkeypatch, provider):
-    import loopx.chat_manager_context as context_owner
+    import loopx.chat.manager_context as context_owner
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 
     store, runtime, source, transport, *_ = steward

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import loopx.chat_manager_context as context
+import loopx.chat.manager_context as context
 from loopx.chat_manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_AGENT_OBJECTIVE,

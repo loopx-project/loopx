@@ -40,7 +40,7 @@ def ordinary(tmp_path, monkeypatch):
     store = ChatSessionStore(tmp_path / "runtime")
     runtime = ChatRuntimeController(store=store, codex_bin=str(fake), project_contexts=contexts,
                                     registry_path=tmp_path / "no-registry.json")
-    import loopx.chat_manager_context as manager
+    import loopx.chat.manager_context as manager
     monkeypatch.setattr(manager, "collect_manager_turn_context", lambda *_, **__: pytest.fail("ordinary Chat must not read portfolio"))
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.chat_store, server.runtime_controller = store, runtime

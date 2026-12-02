@@ -39,7 +39,7 @@ def export_page(registry_path, runtime_root_arg, args):
     from .inspection import ManagerInspection, TOOL_NAME
 
     if args.manager_view == "portfolio":
-        from ...chat_manager_context import manager_turn_context
+        from ...chat.manager_context import manager_turn_context
 
         # Local CLI authority chooses the scope before collection; all exported
         # fields use the same audience-safe projection as the manager.
