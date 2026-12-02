@@ -736,18 +736,36 @@ def _discover_claude_migration_targets(
     for proj in project_roots:
         targets.append((proj / ".claude", proj))
 
-    deduped: list[tuple[Path, Path | None]] = []
-    seen_dirs: set[Path] = set()
+    merged_by_dir: dict[Path, tuple[Path, list[Path]]] = {}
+    ordered_dir_keys: list[Path] = []
+    seen_project_dirs: set[Path] = set()
     for claude_dir, proj_dir in targets:
         try:
             key = claude_dir.expanduser().resolve()
         except OSError:
             key = claude_dir
-        if key in seen_dirs:
+        if key not in merged_by_dir:
+            merged_by_dir[key] = (claude_dir, [])
+            ordered_dir_keys.append(key)
+        if proj_dir is not None:
+            try:
+                proj_key = proj_dir.expanduser().resolve()
+            except OSError:
+                proj_key = proj_dir
+            if proj_key not in seen_project_dirs:
+                seen_project_dirs.add(proj_key)
+                merged_by_dir[key][1].append(proj_dir)
+
+    deduped: list[tuple[Path, Path | None]] = []
+    for key in ordered_dir_keys:
+        claude_dir, proj_dirs = merged_by_dir[key]
+        if not proj_dirs:
+            if claude_dir.is_dir():
+                deduped.append((claude_dir, None))
             continue
-        seen_dirs.add(key)
-        if claude_dir.is_dir() or (proj_dir is not None and (proj_dir / ".mcp.json").is_file()):
-            deduped.append((claude_dir, proj_dir))
+        for proj_dir in proj_dirs:
+            if claude_dir.is_dir() or (proj_dir / ".mcp.json").is_file():
+                deduped.append((claude_dir, proj_dir))
     return deduped
 
 
@@ -765,16 +783,24 @@ def _migrate_legacy_claude_configs(
         from loopx.hosts.claude.scripts import install as claude_install
     except ImportError:
         return
+    seen_claude_dirs: set[Path] = set()
     for claude_dir, proj_dir in _discover_claude_migration_targets(
         claude_root=claude_root,
         claude_home_overridden=claude_home_overridden,
         registry_path=registry_path,
         runtime_root=runtime_root,
     ):
+        try:
+            dir_key = claude_dir.expanduser().resolve()
+        except OSError:
+            dir_key = claude_dir
+        migrate_claude_files = dir_key not in seen_claude_dirs
+        seen_claude_dirs.add(dir_key)
         for row in claude_install.migrate_legacy_claude_dir(
             claude_dir,
             project_dir=proj_dir,
             execute=execute,
+            migrate_claude_files=migrate_claude_files,
         ):
             if row.get("note") and extra_notes is not None:
                 extra_notes.append(str(row["note"]))

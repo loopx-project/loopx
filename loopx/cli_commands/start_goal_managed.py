@@ -22,7 +22,7 @@ from ..control_plane.turn_driver.journal_store import (
     find_loopx_turn_key_by_instance,
     load_loopx_turn_plan_from_journal,
 )
-from ..kunluncode_goal_mode.guards import native_controller_cli_write_block
+from ..hosts.kunluncode.guards import native_controller_cli_write_block
 from ..paths import resolve_runtime_root
 from ..registry import find_registry_goal
 from .turn import handle_turn_command

@@ -2382,9 +2382,17 @@ def test_claude_legacy_migration_heredocs_compound_clauses_and_manual_diagnostic
     assert claude_install._migrated_mcp_json_payload(
         {"mcpServers": {"loopx": {"command": sys.executable, "args": [live_mcp_shim]}}}
     ) is None
-    assert claude_install._migrated_mcp_json_payload(
+    migrated_live_shim_stale_py = claude_install._migrated_mcp_json_payload(
         {"mcpServers": {"loopx": {"command": "/old/python3", "args": [live_mcp_shim]}}}
-    )["mcpServers"]["loopx"]["args"][0].endswith("/loopx/hosts/claude/mcp/loopx_mcp.py")
+    )
+    assert migrated_live_shim_stale_py is not None
+    assert migrated_live_shim_stale_py["mcpServers"]["loopx"]["command"] != "/old/python3"
+    assert claude_install._resolve_live_python_command(
+        migrated_live_shim_stale_py["mcpServers"]["loopx"]["command"]
+    )
+    assert migrated_live_shim_stale_py["mcpServers"]["loopx"]["args"][0].endswith(
+        "/loopx/hosts/claude/mcp/loopx_mcp.py"
+    )
     assert claude_install._inspect_legacy_claude_command(
         f"/old/python3 {shlex.quote(live_hook_shim)}",
         legacy_suffix=claude_install._LEGACY_POLICY_HOOK_SUFFIX,
@@ -2392,3 +2400,329 @@ def test_claude_legacy_migration_heredocs_compound_clauses_and_manual_diagnostic
         py_exe=sys.executable,
         powershell=False,
     )[0] is not None
+
+
+def _run_mcp_initialize_handshake(
+    *,
+    command: str,
+    args: list[str],
+    cwd: Path,
+    env: dict[str, str],
+) -> set[str]:
+    import asyncio
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    params = StdioServerParameters(
+        command=command,
+        args=args,
+        cwd=str(cwd),
+        env=env,
+    )
+
+    async def exercise() -> set[str]:
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                init_result = await session.initialize()
+                assert init_result.serverInfo.name == "loopx"
+                tools = await session.list_tools()
+                return {tool.name for tool in tools.tools}
+
+    return asyncio.run(exercise())
+
+
+def test_claude_mcp_migration_stale_python_overlap_dir_wrappers_and_handshake(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mcp.server.fastmcp")
+    import subprocess
+    import sys
+
+    from loopx.hosts.claude.scripts import install as claude_install
+
+    repo_root = Path(__file__).resolve().parents[1]
+    base_env = {
+        key: value
+        for key, value in slash_command_install.os.environ.items()
+        if key not in {"CLAUDE_HOME", "CLAUDE_CONFIG_DIR", "LOOPX_RUNTIME_ROOT"}
+    }
+    base_env["PYTHONPATH"] = str(repo_root)
+
+    def seed_project(label: str, *, mcp_entry: dict[str, object]) -> tuple[Path, Path, Path, Path, dict[str, str]]:
+        root = tmp_path / label
+        home = root / "home"
+        user_claude = home / ".claude"
+        user_claude.mkdir(parents=True)
+        runtime_root = home / ".loopx"
+        runtime_root.mkdir(parents=True)
+        proj = root / "proj"
+        proj_claude = proj / ".claude"
+        (proj / ".loopx").mkdir(parents=True)
+        (proj / ".loopx" / "registry.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "0.1",
+                    "goals": [
+                        {
+                            "id": f"cc-{label}",
+                            "repo": str(proj),
+                            "coordination": {"agent_model": "peer_v1", "registered_agents": ["cc"]},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (runtime_root / "registry.global.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "0.1",
+                    "goals": [
+                        {
+                            "id": f"cc-{label}",
+                            "repo": str(proj),
+                            "source_registry": str(proj / ".loopx" / "registry.json"),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _seed_legacy_claude_dir(proj_claude, include_custom_statusline=False)
+        (proj_claude / "loop.md").write_text(
+            json.dumps({"goal_id": f"cc-{label}"}),
+            encoding="utf-8",
+        )
+        mcp_path = proj / ".mcp.json"
+        mcp_path.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "other": {"command": "other-bin", "args": ["--serve"]},
+                        "loopx": mcp_entry,
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            **base_env,
+            "HOME": str(home),
+            "LOOPX_RUNTIME_ROOT": str(runtime_root),
+        }
+        return home, proj, proj_claude, mcp_path, env
+
+    def run_cli(
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        surface: str,
+        execute: bool,
+        home: Path,
+    ) -> dict[str, object]:
+        cmd = [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "slash-commands",
+            "--install",
+            "--surface",
+            surface,
+            "--codex-home",
+            str(home / ".codex"),
+            "--opencode-home",
+            str(home / ".config" / "opencode"),
+        ]
+        if not execute:
+            cmd.append("--dry-run")
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        return json.loads(proc.stdout)
+
+    # 1. Normal project with removed Python interpreter + legacy script:
+    #    dry-run and codex-only leave .mcp.json untouched; claude-code migrates BOTH command & args,
+    #    preserving extra flags and env, and passes real stdio MCP initialize handshake.
+    stale_script = "/opt/removed-loopx/loopx/claude_goal_mode/mcp/loopx_mcp.py"
+    home1, proj1, _, mcp1, env1 = seed_project(
+        "normal-stale-py",
+        mcp_entry={
+            "command": "/opt/removed-venv/bin/python3",
+            "args": ["-u", stale_script],
+            "env": {"LOOPX_KEEP_ENV": "yes"},
+        },
+    )
+    before_mcp1 = mcp1.read_bytes()
+
+    codex_only_1 = run_cli(cwd=proj1, env=env1, surface="codex", execute=True, home=home1)
+    assert codex_only_1["ok"] is True
+    assert mcp1.read_bytes() == before_mcp1
+    assert not any(
+        isinstance(row, dict) and row.get("mechanism") == "claude_goal_mode_legacy_migration"
+        for row in codex_only_1["installed"]  # type: ignore[attr-defined]
+    )
+
+    dry_1 = run_cli(cwd=proj1, env=env1, surface="claude-code", execute=False, home=home1)
+    assert dry_1["ok"] is True
+    assert mcp1.read_bytes() == before_mcp1
+    assert any(
+        isinstance(row, dict)
+        and row.get("path") == str(mcp1)
+        and row.get("status") == "would_write"
+        for row in dry_1["installed"]  # type: ignore[attr-defined]
+    )
+
+    applied_1 = run_cli(cwd=proj1, env=env1, surface="claude-code", execute=True, home=home1)
+    assert applied_1["ok"] is True
+    assert any(
+        isinstance(row, dict)
+        and row.get("path") == str(mcp1)
+        and row.get("status") == "updated"
+        for row in applied_1["installed"]  # type: ignore[attr-defined]
+    )
+    migrated_1 = json.loads(mcp1.read_text(encoding="utf-8"))
+    loopx_1 = migrated_1["mcpServers"]["loopx"]
+    assert loopx_1["command"] != "/opt/removed-venv/bin/python3"
+    assert claude_install._resolve_live_python_command(loopx_1["command"])
+    assert loopx_1["args"][0] == "-u"
+    assert loopx_1["args"][1].endswith("/loopx/hosts/claude/mcp/loopx_mcp.py")
+    assert loopx_1["env"] == {"LOOPX_KEEP_ENV": "yes"}
+    assert migrated_1["mcpServers"]["other"] == {"command": "other-bin", "args": ["--serve"]}
+
+    tools_1 = _run_mcp_initialize_handshake(
+        command=loopx_1["command"],
+        args=loopx_1["args"],
+        cwd=proj1,
+        env=env1,
+    )
+    assert {"host_prompt", "should_run", "claim_task", "complete_task"} <= tools_1
+
+    # 2. Valid Python interpreter paired with stale legacy script preserves interpreter & passes handshake.
+    home2, proj2, _, mcp2, env2 = seed_project(
+        "normal-live-py",
+        mcp_entry={
+            "command": sys.executable,
+            "args": [stale_script],
+        },
+    )
+    applied_2 = run_cli(cwd=proj2, env=env2, surface="claude-code", execute=True, home=home2)
+    assert applied_2["ok"] is True
+    loopx_2 = json.loads(mcp2.read_text(encoding="utf-8"))["mcpServers"]["loopx"]
+    assert loopx_2["command"] == sys.executable
+    assert loopx_2["args"][0].endswith("/loopx/hosts/claude/mcp/loopx_mcp.py")
+    tools_2 = _run_mcp_initialize_handshake(
+        command=loopx_2["command"],
+        args=loopx_2["args"],
+        cwd=proj2,
+        env=env2,
+    )
+    assert "should_run" in tools_2
+
+    # 3. Overlapping CLAUDE_CONFIG_DIR == <proj>/.claude retains project root .mcp.json migration
+    #    across dry-run, codex-only, and claude-code apply, without duplicating .claude rows,
+    #    and passes real MCP initialize handshake.
+    home3, proj3, proj_claude3, mcp3, env3 = seed_project(
+        "overlap-config-dir",
+        mcp_entry={
+            "command": "/opt/removed-venv/bin/python3",
+            "args": [stale_script],
+        },
+    )
+    env3["CLAUDE_CONFIG_DIR"] = str(proj_claude3)
+    before_mcp3 = mcp3.read_bytes()
+
+    codex_only_3 = run_cli(cwd=proj3, env=env3, surface="codex", execute=True, home=home3)
+    assert codex_only_3["ok"] is True
+    assert mcp3.read_bytes() == before_mcp3
+
+    dry_3 = run_cli(cwd=proj3, env=env3, surface="claude-code", execute=False, home=home3)
+    assert dry_3["ok"] is True
+    assert mcp3.read_bytes() == before_mcp3
+    assert any(
+        isinstance(row, dict)
+        and row.get("path") == str(mcp3)
+        and row.get("status") == "would_write"
+        for row in dry_3["installed"]  # type: ignore[attr-defined]
+    )
+
+    applied_3 = run_cli(cwd=proj3, env=env3, surface="claude-code", execute=True, home=home3)
+    assert applied_3["ok"] is True
+    mig_rows_3 = [
+        row
+        for row in applied_3["installed"]  # type: ignore[attr-defined]
+        if isinstance(row, dict) and row.get("mechanism") == "claude_goal_mode_legacy_migration"
+    ]
+    mig_paths_3 = [row["path"] for row in mig_rows_3]
+    assert str(mcp3) in mig_paths_3
+    assert len(mig_paths_3) == len(set(mig_paths_3)) == 3
+    loopx_3 = json.loads(mcp3.read_text(encoding="utf-8"))["mcpServers"]["loopx"]
+    assert loopx_3["command"] != "/opt/removed-venv/bin/python3"
+    assert loopx_3["args"][0].endswith("/loopx/hosts/claude/mcp/loopx_mcp.py")
+    tools_3 = _run_mcp_initialize_handshake(
+        command=loopx_3["command"],
+        args=loopx_3["args"],
+        cwd=proj3,
+        env=env3,
+    )
+    assert "should_run" in tools_3
+
+    # Overlapping CLAUDE_CONFIG_DIR when .claude dir does not exist yet still migrates .mcp.json.
+    home4, proj4, proj_claude4, mcp4, env4 = seed_project(
+        "overlap-no-claude-dir",
+        mcp_entry={
+            "command": sys.executable,
+            "args": [stale_script],
+        },
+    )
+    import shutil
+
+    shutil.rmtree(proj_claude4)
+    env4["CLAUDE_CONFIG_DIR"] = str(proj_claude4)
+    applied_4 = run_cli(cwd=proj4, env=env4, surface="claude-code", execute=True, home=home4)
+    assert applied_4["ok"] is True
+    loopx_4 = json.loads(mcp4.read_text(encoding="utf-8"))["mcpServers"]["loopx"]
+    assert loopx_4["args"][0].endswith("/loopx/hosts/claude/mcp/loopx_mcp.py")
+
+    # 4. Unknown third-party wrappers & uncertifiable Python invocations preserve .mcp.json untouched
+    #    and return actionable manual_migration_required recovery guidance.
+    for idx, bad_entry in enumerate(
+        (
+            {"command": "/usr/local/bin/custom-mcp-wrapper", "args": ["--env", "prod", stale_script]},
+            {"command": "/opt/removed-venv/bin/python3", "args": ["-m", "custom_wrapper", stale_script]},
+            {"command": "/opt/removed-venv/bin/python3", "args": ["--unknown-py-flag", stale_script]},
+        )
+    ):
+        home_w, proj_w, _, mcp_w, env_w = seed_project(
+            f"wrapper-{idx}",
+            mcp_entry=bad_entry,
+        )
+        before_w = mcp_w.read_bytes()
+        dry_w = run_cli(cwd=proj_w, env=env_w, surface="claude-code", execute=False, home=home_w)
+        assert dry_w["ok"] is True
+        assert mcp_w.read_bytes() == before_w
+        applied_w = run_cli(cwd=proj_w, env=env_w, surface="claude-code", execute=True, home=home_w)
+        assert applied_w["ok"] is True
+        assert mcp_w.read_bytes() == before_w
+        manual_rows = [
+            row
+            for row in applied_w["installed"]  # type: ignore[attr-defined]
+            if isinstance(row, dict)
+            and row.get("path") == str(mcp_w)
+            and row.get("status") == "manual_migration_required"
+        ]
+        assert len(manual_rows) == 1, bad_entry
+        assert manual_rows[0].get("reason")
+        assert "--scope project --project" in str(manual_rows[0].get("recovery", ""))
+        assert any(str(mcp_w) in str(note) and "--scope project" in str(note) for note in applied_w["notes"])  # type: ignore[attr-defined]
+        md_w = slash_command_install.render_slash_command_install_markdown(applied_w)
+        assert "manual_migration_required" in md_w and str(mcp_w) in md_w

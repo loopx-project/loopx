@@ -19,7 +19,7 @@ cleanup suggestion instead.
 """
 from __future__ import annotations
 
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 import argparse
 import json
@@ -1352,46 +1352,160 @@ def _migrated_settings_payload(raw_data: dict[str, Any], *, py_exe: str) -> dict
     return updated
 
 
-def _migrated_mcp_json_payload(
+def _migration_mcp_python_cmd(base_py: str | None = None) -> str:
+    """Return a live Python interpreter for migrated Claude MCP entries.
+
+    Prefer the running LoopX Python interpreter when it can import ``mcp`` (or
+    generally when no dedicated ``mcp-venv`` exists yet), and reuse the
+    dedicated ``mcp-venv`` interpreter if ``base_py`` lacks ``mcp``.
+    """
+    resolved = base_py if base_py is not None else _migration_python_cmd()
+    if _has_mcp(resolved):
+        return resolved
+    vpy = _venv_python(Path.home() / ".local" / "share" / "loopx" / "mcp-venv")
+    if _has_mcp(vpy):
+        return str(vpy)
+    return resolved
+
+
+def _entry_mentions_legacy_mcp(loopx_entry: dict[str, Any]) -> bool:
+    cmd = loopx_entry.get("command")
+    if isinstance(cmd, str) and _LEGACY_MCP_SCRIPT_SUFFIX in cmd.replace("\\", "/"):
+        return True
+    args = loopx_entry.get("args")
+    if isinstance(args, list):
+        return any(
+            isinstance(arg, str) and _LEGACY_MCP_SCRIPT_SUFFIX in arg.replace("\\", "/")
+            for arg in args
+        )
+    return False
+
+
+def _inspect_mcp_json_migration(
     raw_data: dict[str, Any],
     *,
+    py_exe: str | Callable[[], str] | None = None,
     live_py_cache: dict[str, bool] | None = None,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, str | None]:
     servers = raw_data.get("mcpServers")
     if not isinstance(servers, dict):
-        return None
+        return (None, None)
     loopx_entry = servers.get("loopx")
-    if not isinstance(loopx_entry, dict):
-        return None
-    args = loopx_entry.get("args")
-    if not isinstance(args, list):
-        return None
+    if not isinstance(loopx_entry, dict) or not _entry_mentions_legacy_mcp(loopx_entry):
+        return (None, None)
+
+    def resolve_target_py() -> str:
+        if callable(py_exe):
+            return py_exe()
+        if py_exe is not None:
+            return py_exe
+        return _migration_mcp_python_cmd()
+
     cmd = loopx_entry.get("command")
-    live_cmd = isinstance(cmd, str) and _resolve_live_python_command(
-        cmd, live_py_cache=live_py_cache
-    )
+    args = loopx_entry.get("args")
+    if not isinstance(cmd, str) or not cmd.strip() or (args is not None and not isinstance(args, list)):
+        return (None, "non-standard `mcpServers.loopx` entry around legacy Claude MCP launcher")
+
+    arg_list: list[Any] = list(args) if isinstance(args, list) else []
     new_mcp_script = _p("mcp", "loopx_mcp.py")
-    updated_args: list[Any] = []
-    changed = False
-    for arg in args:
-        if isinstance(arg, str) and _LEGACY_MCP_SCRIPT_SUFFIX in arg.replace("\\", "/"):
-            if live_cmd and _is_live_legacy_shim_path(
-                arg, legacy_suffix=_LEGACY_MCP_SCRIPT_SUFFIX
+
+    if _looks_like_python_token(cmd):
+        probe = 0
+        while probe < len(arg_list):
+            arg = arg_list[probe]
+            if not isinstance(arg, str):
+                return (
+                    None,
+                    "non-string argument in `mcpServers.loopx` around legacy Claude MCP launcher",
+                )
+            if arg in _PYTHON_TERMINAL_FLAGS or arg.startswith(("-c", "-m")):
+                return (
+                    None,
+                    f"unsupported Python `{arg}` invocation around legacy Claude MCP launcher",
+                )
+            if arg in _PYTHON_VALUE_FLAGS:
+                probe += 2
+                if probe > len(arg_list):
+                    return (
+                        None,
+                        f"incomplete Python `{arg}` option around legacy Claude MCP launcher",
+                    )
+                continue
+            if arg.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+                probe += 1
+                continue
+            if arg in _PYTHON_PASSTHROUGH_FLAGS or (
+                len(arg) > 1
+                and arg[0] == "-"
+                and not arg.startswith("--")
+                and set(arg[1:]) <= _PYTHON_SHORT_FLAG_CHARS
             ):
-                updated_args.append(arg)
-            else:
-                updated_args.append(new_mcp_script)
-                changed = True
-        else:
-            updated_args.append(arg)
-    if not changed:
-        return None
+                probe += 1
+                continue
+            if arg.startswith("-"):
+                return (
+                    None,
+                    f"unsupported Python option `{arg}` around legacy Claude MCP launcher",
+                )
+            break
+
+        if probe >= len(arg_list) or not isinstance(arg_list[probe], str):
+            return (
+                None,
+                "non-standard Python entry in `mcpServers.loopx` around legacy Claude MCP launcher",
+            )
+        script_arg = arg_list[probe]
+        if not script_arg.replace("\\", "/").endswith(_LEGACY_MCP_SCRIPT_SUFFIX):
+            return (
+                None,
+                f"unowned Python script `{script_arg}` wrapping legacy Claude MCP launcher",
+            )
+        live_cmd = _resolve_live_python_command(cmd, live_py_cache=live_py_cache)
+        live_shim = _is_live_legacy_shim_path(
+            script_arg, legacy_suffix=_LEGACY_MCP_SCRIPT_SUFFIX
+        )
+        if live_cmd and live_shim:
+            return (None, None)
+        target_cmd = cmd if live_cmd else resolve_target_py()
+        updated_args = list(arg_list)
+        updated_args[probe] = new_mcp_script
+    elif cmd.replace("\\", "/").endswith(_LEGACY_MCP_SCRIPT_SUFFIX):
+        if (
+            os.name != "nt"
+            and _is_live_legacy_shim_path(cmd, legacy_suffix=_LEGACY_MCP_SCRIPT_SUFFIX)
+            and os.access(Path(cmd), os.X_OK)
+            and _resolve_live_python_command("python3", live_py_cache=live_py_cache)
+        ):
+            return (None, None)
+        target_cmd = resolve_target_py()
+        updated_args = [new_mcp_script, *arg_list]
+    else:
+        return (
+            None,
+            f"unsupported wrapper command `{cmd}` around legacy Claude MCP launcher",
+        )
+
     updated_entry = dict(loopx_entry)
+    updated_entry["command"] = target_cmd
     updated_entry["args"] = updated_args
+    if updated_entry == loopx_entry:
+        return (None, None)
     updated_servers = dict(servers)
     updated_servers["loopx"] = updated_entry
     updated = dict(raw_data)
     updated["mcpServers"] = updated_servers
+    return (updated, None)
+
+
+def _migrated_mcp_json_payload(
+    raw_data: dict[str, Any],
+    *,
+    py_exe: str | None = None,
+    live_py_cache: dict[str, bool] | None = None,
+) -> dict[str, Any] | None:
+    updated, _ = _inspect_mcp_json_migration(
+        raw_data, py_exe=py_exe, live_py_cache=live_py_cache
+    )
     return updated
 
 
@@ -1408,6 +1522,7 @@ def migrate_legacy_claude_dir(
     *,
     project_dir: Path | None = None,
     execute: bool,
+    migrate_claude_files: bool = True,
 ) -> list[dict[str, str]]:
     """Migrate provably LoopX-owned legacy `loopx/claude_goal_mode/` entries in `claude_dir`.
 
@@ -1415,6 +1530,7 @@ def migrate_legacy_claude_dir(
     """
     results: list[dict[str, str]] = []
     py_exe: str | None = None
+    mcp_py_exe: str | None = None
     live_py_cache: dict[str, bool] = {}
 
     def resolve_py() -> str:
@@ -1423,74 +1539,85 @@ def migrate_legacy_claude_dir(
             py_exe = _migration_python_cmd()
         return py_exe
 
-    cmd_path = claude_dir / "commands" / "loopx.md"
-    if cmd_path.is_file():
-        try:
-            raw_cmd = cmd_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            raw_cmd = ""
-        updated_cmd = (
-            _migrated_command_md_text(
-                raw_cmd, py_exe=resolve_py(), live_py_cache=live_py_cache
-            )
-            if raw_cmd
-            else None
-        )
-        if updated_cmd is not None:
-            if execute:
-                write_bytes_atomic(
-                    cmd_path.resolve(),
-                    updated_cmd.encode("utf-8"),
-                    preserve_mode=True,
-                )
-            results.append({"path": str(cmd_path), "status": "updated" if execute else "would_write"})
+    def resolve_mcp_py() -> str:
+        nonlocal mcp_py_exe
+        if mcp_py_exe is None:
+            mcp_py_exe = _migration_mcp_python_cmd(resolve_py())
+        return mcp_py_exe
 
-    settings_path = claude_dir / "settings.json"
-    if settings_path.is_file():
-        raw_settings = _read_json_dict_fail_closed(settings_path)
-        updated_settings, manual_reasons = (
-            _inspect_settings_migration(
-                raw_settings, py_exe=resolve_py(), live_py_cache=live_py_cache
-            )
-            if raw_settings is not None
-            else (None, [])
-        )
-        if updated_settings is not None:
-            if execute:
-                write_json_atomic(
-                    settings_path.resolve(),
-                    updated_settings,
-                    preserve_mode=True,
+    if migrate_claude_files:
+        cmd_path = claude_dir / "commands" / "loopx.md"
+        if cmd_path.is_file():
+            try:
+                raw_cmd = cmd_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                raw_cmd = ""
+            updated_cmd = (
+                _migrated_command_md_text(
+                    raw_cmd, py_exe=resolve_py(), live_py_cache=live_py_cache
                 )
-            results.append({"path": str(settings_path), "status": "updated" if execute else "would_write"})
-        if manual_reasons:
-            scope_args = (
-                f"--scope project --project {shlex.quote(str(project_dir))} --harden"
-                if project_dir is not None
-                else "--scope user --harden"
+                if raw_cmd
+                else None
             )
-            recovery_cmd = f"{_shell_literal(resolve_py(), powershell=_uses_powershell())} {_shell_literal(str(Path(__file__).resolve()), powershell=_uses_powershell())} {scope_args}"
-            results.append(
-                {
-                    "path": str(settings_path),
-                    "status": "manual_migration_required",
-                    "reason": "; ".join(manual_reasons),
-                    "recovery": recovery_cmd,
-                    "note": (
-                        f"Manual Claude migration required for {settings_path} "
-                        f"({'; '.join(manual_reasons)}). Recover with: {recovery_cmd}"
-                    ),
-                }
+            if updated_cmd is not None:
+                if execute:
+                    write_bytes_atomic(
+                        cmd_path.resolve(),
+                        updated_cmd.encode("utf-8"),
+                        preserve_mode=True,
+                    )
+                results.append({"path": str(cmd_path), "status": "updated" if execute else "would_write"})
+
+        settings_path = claude_dir / "settings.json"
+        if settings_path.is_file():
+            raw_settings = _read_json_dict_fail_closed(settings_path)
+            updated_settings, manual_reasons = (
+                _inspect_settings_migration(
+                    raw_settings, py_exe=resolve_py(), live_py_cache=live_py_cache
+                )
+                if raw_settings is not None
+                else (None, [])
             )
+            if updated_settings is not None:
+                if execute:
+                    write_json_atomic(
+                        settings_path.resolve(),
+                        updated_settings,
+                        preserve_mode=True,
+                    )
+                results.append({"path": str(settings_path), "status": "updated" if execute else "would_write"})
+            if manual_reasons:
+                scope_args = (
+                    f"--scope project --project {shlex.quote(str(project_dir))} --harden"
+                    if project_dir is not None
+                    else "--scope user --harden"
+                )
+                recovery_cmd = f"{_shell_literal(resolve_py(), powershell=_uses_powershell())} {_shell_literal(str(Path(__file__).resolve()), powershell=_uses_powershell())} {scope_args}"
+                results.append(
+                    {
+                        "path": str(settings_path),
+                        "status": "manual_migration_required",
+                        "reason": "; ".join(manual_reasons),
+                        "recovery": recovery_cmd,
+                        "note": (
+                            f"Manual Claude migration required for {settings_path} "
+                            f"({'; '.join(manual_reasons)}). Recover with: {recovery_cmd}"
+                        ),
+                    }
+                )
 
     if project_dir is not None:
         mcp_path = project_dir / ".mcp.json"
         if mcp_path.is_file():
             raw_mcp = _read_json_dict_fail_closed(mcp_path)
-            updated_mcp = (
-                _migrated_mcp_json_payload(raw_mcp, live_py_cache=live_py_cache)
+            updated_mcp, mcp_manual_reason = (
+                _inspect_mcp_json_migration(
+                    raw_mcp,
+                    py_exe=resolve_mcp_py,
+                    live_py_cache=live_py_cache,
+                )
                 if raw_mcp is not None
-                else None
+                else (None, None)
             )
             if updated_mcp is not None:
                 if execute:
@@ -1500,6 +1627,27 @@ def migrate_legacy_claude_dir(
                         preserve_mode=True,
                     )
                 results.append({"path": str(mcp_path), "status": "updated" if execute else "would_write"})
+            if mcp_manual_reason:
+                mcp_py = resolve_mcp_py()
+                new_mcp_script = _p("mcp", "loopx_mcp.py")
+                mcp_recovery_cmd = (
+                    f"{_shell_literal(mcp_py, powershell=_uses_powershell())} "
+                    f"{_shell_literal(str(Path(__file__).resolve()), powershell=_uses_powershell())} "
+                    f"--scope project --project {_shell_literal(str(project_dir), powershell=_uses_powershell())}"
+                )
+                results.append(
+                    {
+                        "path": str(mcp_path),
+                        "status": "manual_migration_required",
+                        "reason": mcp_manual_reason,
+                        "recovery": mcp_recovery_cmd,
+                        "note": (
+                            f"Manual Claude MCP migration required for {mcp_path} "
+                            f"({mcp_manual_reason}). Update mcpServers.loopx to run "
+                            f"{mcp_py} {new_mcp_script} or recover with: {mcp_recovery_cmd}"
+                        ),
+                    }
+                )
 
     return results
 
