@@ -766,7 +766,9 @@ export class StewardInboxService {
             cwd: task.resolvedCwd,
             status: 'steward_reviewing',
             summary:
-              closeout?.did[0] || thread?.report?.note || `待管家核验 ${task.doneWhen.length} 项验收标准`,
+              closeout?.did[0]
+                ? `Worker 自述（待核验）：${closeout.did[0]}`
+                : thread?.report?.note || `待管家核验 ${task.doneWhen.length} 项验收标准`,
             doneWhen: task.doneWhen,
             queuedBehindTaskId: null,
             updatedAt: task.updatedAt,

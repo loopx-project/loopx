@@ -87,7 +87,7 @@ export interface StewardTaskReviewRecord {
   threadId: string | null;
   turnId: string | null;
   round: number;
-  verdict: 'accepted' | 'rework' | 'escalated';
+  verdict: 'accepted' | 'rework' | 'escalated' | 'pending_verification';
   blockingCount: number;
   findings: StewardReviewFinding[];
   summary: string;
@@ -1068,6 +1068,24 @@ export class StewardSupervisionService {
     }
   }
 
+  /**
+   * Automatic supervision dispatch (transient retry continuations & error-recovery takeover) is
+   * strictly scoped to threads explicitly bound to an active Steward task. Ordinary Workbench
+   * chats keep their original failure state and are never auto-dispatched.
+   */
+  private authorizedStewardTask(threadId: string): StewardTaskRecord | null {
+    const task = this.opts.dispatch.latestTaskForThread(threadId);
+    if (!task) return null;
+    if (
+      task.status === 'cancelled' ||
+      task.status === 'completed' ||
+      task.status === 'awaiting_approval'
+    ) {
+      return null;
+    }
+    return task;
+  }
+
   /** Execute one deterministic rule-first supervision tick (called every 30s or directly in tests/API). */
   async tick(nowMs = this.now()): Promise<StewardSupervisionTickResult> {
     const checkedAt = new Date(nowMs).toISOString();
@@ -1090,13 +1108,14 @@ export class StewardSupervisionService {
         .filter((t) => !this.isInternalThread(t));
       const threadMap = new Map(threads.map((t) => [t.id, t]));
 
-      // 1. Fire any due transient continuations after rechecking manual-action guards.
+      // 1. Fire any due transient continuations ONLY for explicitly authorized Steward tasks.
       const dueRows = this.opts.store.db
         .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL AND next_retry_at <= ?`)
         .all(checkedAt) as unknown as SupervisionStateRow[];
       for (const row of dueRows) {
         const thread = threadMap.get(row.thread_id);
-        if (!thread || thread.doneAt || thread.archivedAt) {
+        const authorizedTask = thread ? this.authorizedStewardTask(thread.id) : null;
+        if (!thread || !authorizedTask || thread.doneAt || thread.archivedAt) {
           row.next_retry_at = null;
           row.updated_at = checkedAt;
           this.upsertState(row);
@@ -1120,20 +1139,22 @@ export class StewardSupervisionService {
           row.retry_count += 1;
           row.updated_at = checkedAt;
           this.upsertState(row);
-          await this.opts.dispatch.agentSend({
+          const sent = await this.opts.dispatch.agentSend({
             threadId: thread.id,
             message: '继续',
             expectedLastTurnId: row.last_turn_id,
           });
+          this.opts.dispatch.markTaskReworkRunning(authorizedTask.id, sent.turnId ?? row.last_turn_id);
           result.retriesTriggered += 1;
           this.logEvent(
             'transient_retry_sent',
             `自动续跑第 ${row.retry_count}/${MAX_TRANSIENT_RETRIES} 次（原错误：${row.last_error ?? 'transient'}）`,
-            { threadId: thread.id, turnId: row.last_turn_id },
+            { taskId: authorizedTask.id, threadId: thread.id, turnId: row.last_turn_id },
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           this.logEvent('transient_retry_skipped', `续跑中止：${msg}`, {
+            taskId: authorizedTask.id,
             threadId: thread.id,
             turnId: row.last_turn_id,
           });
@@ -1180,8 +1201,13 @@ export class StewardSupervisionService {
           continue;
         }
 
-        // 2c. Stopped turn with error: classify permanent vs usage_limit vs transient retry.
+        // 2c. Stopped turn with error: auto-retry and error takeover apply ONLY to authorized Steward tasks.
+        // Ordinary Workbench chats without a bound Steward task retain their original failure state untouched.
         if (turnInfo.errorMessage && turnInfo.doneStopReason !== 'cancelled') {
+          const authorizedTask = this.authorizedStewardTask(thread.id);
+          if (!authorizedTask) {
+            continue;
+          }
           const sameFailedTurn = state.last_turn_id === latestTurnId;
           const cls = classifyTurnError(turnInfo.errorMessage);
           state.last_turn_id = latestTurnId;
@@ -1368,7 +1394,7 @@ export class StewardSupervisionService {
     };
 
     const round = sup.rework_count + 1;
-    let verdict: 'accepted' | 'rework' | 'escalated' = 'accepted';
+    let verdict: 'accepted' | 'rework' | 'escalated' | 'pending_verification' = 'pending_verification';
     let findings: StewardReviewFinding[] = [];
     let summary = '';
     let reviewerThreadId: string | null = null;
@@ -1474,8 +1500,23 @@ export class StewardSupervisionService {
           });
         }
       }
+    } else if (verdict === 'pending_verification') {
+      // No independent reviewer verified actual deliverables yet: keep task pending review and
+      // preserve Worker's closeout strictly as `agent_reported` without marking completed or writing steward_accepted memory.
+      sup.review_status = 'pending_verification';
+      sup.last_reviewed_turn_id = latestTurnId;
+      sup.last_summary = summary || '已记录 Worker 自述，缺少独立逐项验收证据，保持待核';
+      sup.last_findings_json = JSON.stringify(findings);
+      sup.escalated_at = null;
+      sup.updated_at = nowIso;
+      this.upsertTaskSup(sup);
+      this.logEvent('review_pending_verification', sup.last_summary, {
+        taskId: task.id,
+        threadId,
+        turnId: latestTurnId,
+      });
     } else {
-      // Accepted: complete task, persist review, and write back structured local project memory.
+      // Accepted by explicit owner/Steward verdict or independent Reviewer: complete task and write steward_accepted memory.
       this.opts.dispatch.markTaskCompleted(task.id);
       sup.review_status = 'accepted';
       sup.last_reviewed_turn_id = latestTurnId;
@@ -1541,7 +1582,7 @@ export class StewardSupervisionService {
     task: StewardTaskRecord,
     replyText: string,
     closeout: WorkerCloseout | null,
-  ): { verdict: 'accepted' | 'rework'; findings: StewardReviewFinding[]; summary: string } {
+  ): { verdict: 'pending_verification' | 'rework'; findings: StewardReviewFinding[]; summary: string } {
     const findings: StewardReviewFinding[] = [];
     if (!replyText.trim()) {
       findings.push({
@@ -1592,11 +1633,13 @@ export class StewardSupervisionService {
       };
     }
 
-    const didSummary = closeout?.did.join('；') || clip(stripCloseoutFromText(replyText), 140) || '验收通过';
+    // Without an independent reviewer verifying actual deliverables against each `doneWhen` item,
+    // NEVER auto-accept from Worker self-report alone; hold pending verification and preserve self-report.
+    const didSummary = closeout?.did.join('；') || clip(stripCloseoutFromText(replyText), 140) || 'Worker 已提交结项自述';
     return {
-      verdict: 'accepted',
+      verdict: 'pending_verification',
       findings: [],
-      summary: `通过 ${task.doneWhen.length} 项验收核对：${didSummary}`,
+      summary: `已保留 Worker 自述（agent_reported）：${didSummary}；缺少逐项独立验收证据，保持待核`,
     };
   }
 

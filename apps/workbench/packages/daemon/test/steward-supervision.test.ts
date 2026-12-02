@@ -132,7 +132,15 @@ function callUnixSocket(
   });
 }
 
-async function createSupervisionHarness(opts: { autoReviewOnIdle?: boolean; noProgressThreshold?: number } = {}) {
+async function createSupervisionHarness(opts: {
+  autoReviewOnIdle?: boolean;
+  noProgressThreshold?: number;
+  independentReviewer?: ConstructorParameters<typeof StewardLedgerService>[0]['supervision'] extends infer S
+    ? S extends { independentReviewer?: infer R }
+      ? R
+      : never
+    : never;
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-supervision-'));
   const workdir = join(dir, 'repo-main');
   mkdirSync(workdir, { recursive: true });
@@ -154,6 +162,7 @@ async function createSupervisionHarness(opts: { autoReviewOnIdle?: boolean; noPr
       autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
       noProgressThreshold: opts.noProgressThreshold ?? 5,
       now: () => clockMs,
+      ...(opts.independentReviewer ? { independentReviewer: opts.independentReviewer } : {}),
     },
   });
   const sockServer = stewardServer(ledger);
@@ -284,10 +293,10 @@ verified: pytest tests/test_csv.py (12/12 passed)
   });
 });
 
-test('30s rule-first tick: 429 exponential auto-retry, exhaustion alert, and permanent error fail-fast', async () => {
+test('30s rule-first tick: 429 exponential auto-retry applies only to Steward tasks, leaves ordinary chats untouched, and fails fast on permanent errors', async () => {
   const h = await createSupervisionHarness({ autoReviewOnIdle: false });
   try {
-    // Case A: 429 transient error -> scheduled at +60s -> auto-resumes with "继续" -> recovers & resets streak.
+    // Case A: Steward-dispatched task hits 429 transient error -> scheduled at +60s -> auto-resumes with "继续" -> recovers & resets streak.
     h.adapter.enqueue(
       async () => { throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded'); },
       async (_input, hooks) => {
@@ -295,9 +304,12 @@ test('30s rule-first tick: 429 exponential auto-retry, exhaustion alert, and per
         return { stopReason: 'end_turn' };
       },
     );
-    const th429 = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: '429 Recovery' });
-    await h.manager.startTurn(th429.id, { text: 'run task' });
-    await waitFor(() => h.store.getThread(th429.id)?.status === 'error');
+    const plan429 = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: '429 Recovery', objective: 'run steward task', cwd: h.workdir, readonly: true }],
+    });
+    const th429Id = plan429.tasks[0]!.threadId!;
+    const task429Id = plan429.tasks[0]!.id;
+    await waitFor(() => h.store.getThread(th429Id)?.status === 'error');
 
     const t1 = await h.ledger.supervision.tick(h.now());
     assert.equal(t1.retriesScheduled, 1);
@@ -305,30 +317,55 @@ test('30s rule-first tick: 429 exponential auto-retry, exhaustion alert, and per
     // While waiting for automatic retry, thread appears in inProgress (retrying), NOT needsYou.
     const surfWaiting = h.ledger.inbox.surface(h.now());
     assert.equal(surfWaiting.counts.needsYou, 0);
-    assert.equal(surfWaiting.inProgress.some((item) => item.threadId === th429.id && item.status === 'retrying'), true);
+    assert.equal(surfWaiting.inProgress.some((item) => item.threadId === th429Id && item.status === 'retrying'), true);
 
     // Advance 61s -> tick sends automatic "继续" continuation.
     h.advanceMs(61_000);
     const t2 = await h.ledger.supervision.tick(h.now());
     assert.equal(t2.retriesTriggered, 1);
-    await waitFor(() => h.store.getThread(th429.id)?.status === 'idle');
+    await waitFor(() => h.store.getThread(th429Id)?.status === 'idle');
+    await waitFor(() => h.ledger.dispatch.getTask(task429Id)?.status === 'idle');
     assert.equal(h.adapter.prompts.at(-1), '继续');
 
     // Next tick sees recovered turn and clears retry state.
     await h.ledger.supervision.tick(h.now());
     assert.equal(h.ledger.supervision.status().scheduledRetries.length, 0);
 
-    // Case B: Permanent auth error never schedules automatic retry; surfaces permanent_error alert card immediately.
+    // Case B: Ordinary Workbench chat WITHOUT any bound Steward task hits 429 -> MUST NOT auto-retry or dispatch a second turn!
+    h.adapter.enqueue(async () => { throw new Error('HTTP 429 Too Many Requests: rate_limit_exceeded'); });
+    const ordinaryChat = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Ordinary Chat' });
+    await h.manager.startTurn(ordinaryChat.id, { text: 'ordinary user question' });
+    await waitFor(() => h.store.getThread(ordinaryChat.id)?.status === 'error');
+    const promptCountBefore = h.adapter.prompts.length;
+
+    const tOrd1 = await h.ledger.supervision.tick(h.now());
+    assert.equal(tOrd1.retriesScheduled, 0);
+    assert.equal(tOrd1.retriesTriggered, 0);
+    h.advanceMs(120_000);
+    const tOrd2 = await h.ledger.supervision.tick(h.now());
+    assert.equal(tOrd2.retriesScheduled, 0);
+    assert.equal(tOrd2.retriesTriggered, 0);
+    assert.equal(h.adapter.prompts.length, promptCountBefore, 'ordinary non-Steward chat must never receive auto-dispatched turns');
+    assert.equal(h.store.getThread(ordinaryChat.id)?.status, 'error', 'ordinary chat preserves its original error state');
+    assert.equal(h.ledger.supervision.status().scheduledRetries.length, 0);
+    assert.equal(
+      h.ledger.inbox.surface(h.now()).inlineCards.some((c) => c.kind === 'supervision_alert' && c.threadId === ordinaryChat.id),
+      false,
+    );
+
+    // Case C: Steward task hitting permanent auth error never schedules automatic retry; surfaces permanent_error alert card immediately.
     h.adapter.enqueue(async () => { throw new Error('401 Unauthorized: Invalid API key'); });
-    const thAuth = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Auth Error' });
-    await h.manager.startTurn(thAuth.id, { text: 'run task' });
-    await waitFor(() => h.store.getThread(thAuth.id)?.status === 'error');
+    const planAuth = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Auth Error', objective: 'run auth task', cwd: h.workdir, readonly: true }],
+    });
+    const thAuthId = planAuth.tasks[0]!.threadId!;
+    await waitFor(() => h.store.getThread(thAuthId)?.status === 'error');
 
     const t3 = await h.ledger.supervision.tick(h.now());
     assert.equal(t3.retriesScheduled, 0);
     const surfAuth = h.ledger.inbox.surface(h.now());
     assert.equal(
-      surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuth.id),
+      surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuthId),
       true,
     );
   } finally {
@@ -584,6 +621,121 @@ test('independent reviewer bounds auto-rework to <=2 rounds, escalates on 3rd fa
     assert.equal(h.adapter.prompts[4]!.includes('Recent local project memory'), false);
     assert.equal(h.ledger.supervision.listTaskReviews(taskId).length, 4);
     assert.ok(threadId);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('default daemon path without independent reviewer holds task pending_verification (never completes or writes steward_accepted from self-report)', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: true });
+  try {
+    // Synthetic worker only reads notes and claims done, while the promised report.md does NOT exist and workspace is clean.
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({
+        type: 'message.delta',
+        data: {
+          text: [
+            '已阅读全部笔记并完成报告。',
+            '<closeout status="done" merged="no" deployed="n/a">',
+            'did: Read notes and generated report.md',
+            'artifact: file report.md',
+            'verified: checked report.md contents',
+            '</closeout>',
+          ].join('\n'),
+        },
+      });
+      return { stopReason: 'end_turn' };
+    });
+
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [
+        {
+          title: 'Generate local report',
+          objective: 'Write report.md based on notes',
+          cwd: h.workdir,
+          doneWhen: ['report.md exists in workspace with findings'],
+        },
+      ],
+    });
+    const taskId = plan.tasks[0]!.id;
+    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
+    assert.equal(existsSync(join(h.workdir, 'report.md')), false);
+
+    // Run supervision tick on default daemon instance (no independentReviewer wired).
+    const tickRes = await h.ledger.supervision.tick(h.now());
+    assert.equal(tickRes.reviewsRun, 1);
+    assert.equal(tickRes.reworksSent, 0);
+    assert.equal(tickRes.escalations, 0);
+
+    // Task MUST remain idle (pending verification), NOT completed; ZERO steward_accepted memory written!
+    assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'idle');
+    assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 0);
+
+    // Review record preserves Worker self-report strictly as agent_reported under verdict=pending_verification.
+    const reviews = h.ledger.supervision.listTaskReviews(taskId);
+    assert.equal(reviews.length, 1);
+    assert.equal(reviews[0]!.verdict, 'pending_verification');
+    assert.equal(reviews[0]!.closeout?.verification, 'agent_reported');
+    assert.equal(reviews[0]!.closeout?.did[0], 'Read notes and generated report.md');
+
+    // Surface keeps the task visible in stewardReviewing with explicit self-report待核 wording.
+    const surf = h.ledger.inbox.surface(h.now());
+    const revItem = surf.stewardReviewing.find((item) => item.taskId === taskId);
+    assert.ok(revItem);
+    assert.match(revItem.summary ?? '', /Worker 自述/);
+
+    // Subsequent tick on the same turn does not spam duplicate reviews or auto-complete.
+    const tick2 = await h.ledger.supervision.tick(h.now() + 30_000);
+    assert.equal(tick2.reviewsRun, 0);
+    assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'idle');
+    assert.equal(h.ledger.supervision.memory.list({ projectRoot: h.workdir }).length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('configured independent reviewer can accept verified deliverables and write steward_accepted project memory', async () => {
+  let reviewerInvoked = 0;
+  const h = await createSupervisionHarness({
+    autoReviewOnIdle: true,
+    independentReviewer: async ({ task }) => {
+      reviewerInvoked += 1;
+      return {
+        verdict: 'accepted',
+        summary: `独立核验 ${task.doneWhen.length} 项交付物全部存在并通过`,
+        findings: [],
+        reviewerThreadId: 'rev-thread-1',
+        rawReviewText: 'All criteria verified.\n<review-findings count="0" blocking="0"/>',
+      };
+    },
+  });
+  try {
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({
+        type: 'message.delta',
+        data: {
+          text: '<closeout status="done" merged="no" deployed="n/a">\ndid: Implemented fix\nverified: tests pass\n</closeout>',
+        },
+      });
+      return { stopReason: 'end_turn' };
+    });
+
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Verified delivery', objective: 'Ship verified patch', cwd: h.workdir, doneWhen: ['tests pass'] }],
+    });
+    const taskId = plan.tasks[0]!.id;
+    await waitFor(() => h.ledger.dispatch.getTask(taskId)?.status === 'idle');
+
+    const tickRes = await h.ledger.supervision.tick(h.now());
+    assert.equal(tickRes.reviewsRun, 1);
+    assert.equal(reviewerInvoked, 1);
+    assert.equal(h.ledger.dispatch.getTask(taskId)?.status, 'completed');
+    const reviews = h.ledger.supervision.listTaskReviews(taskId);
+    assert.equal(reviews[0]!.verdict, 'accepted');
+    assert.equal(reviews[0]!.reviewerThreadId, 'rev-thread-1');
+    const mem = h.ledger.supervision.memory.list({ projectRoot: h.workdir });
+    assert.equal(mem.length, 1);
+    assert.equal(mem[0]!.verification, 'steward_accepted');
   } finally {
     await h.cleanup();
   }
