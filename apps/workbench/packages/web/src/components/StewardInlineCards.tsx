@@ -283,7 +283,7 @@ export function StewardInlineCards({
                 type="button"
                 className="steward-card-btn is-primary"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardAckFollowup(card.followupId))}
+                onClick={() => void runAction(card.id, () => api.stewardAckFollowup(card.followupId, card.dueAt))}
               >
                 {t('loopx.stewardCard.ack')}
               </button>

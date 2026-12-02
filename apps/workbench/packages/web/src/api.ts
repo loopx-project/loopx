@@ -1565,8 +1565,8 @@ export class Api {
   stewardCancelConcern(concernId: string): Promise<StewardConcernRecord> {
     return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/cancel`, {});
   }
-  stewardAckFollowup(followupId: string): Promise<StewardFollowupRecord> {
-    return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/ack`, {});
+  stewardAckFollowup(followupId: string, expectedDueAt?: string): Promise<StewardFollowupRecord> {
+    return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/ack`, expectedDueAt ? { expectedDueAt } : {});
   }
   stewardCancelFollowup(followupId: string): Promise<StewardFollowupRecord> {
     return this.request('POST', `/api/steward/followups/${encodeURIComponent(followupId)}/cancel`, {});

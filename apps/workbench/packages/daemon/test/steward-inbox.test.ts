@@ -275,3 +275,150 @@ test('steward surface separates needsYou inline cards (plan/approval/input) from
     await h.cleanup();
   }
 });
+
+test('historical acknowledged follow-ups and concerns never crowd out active due reminders or unacknowledged receipts', async () => {
+  const h = await createInboxHarness();
+  try {
+    const base = `http://127.0.0.1:${h.port}`;
+
+    // 1. Create and acknowledge 105 earlier one-shot follow-ups, then schedule a new due follow-up.
+    for (let i = 0; i < 105; i++) {
+      const dueAt = new Date(Date.now() - (200 - i) * 1000).toISOString();
+      const created = await fetch(`${base}/api/steward/followups`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: `Historical one-shot ${i}`, dueAt }),
+      }).then((r) => r.json() as Promise<{ id: string; dueAt: string }>);
+      const ackRes = await fetch(`${base}/api/steward/followups/${encodeURIComponent(created.id)}/ack`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedDueAt: created.dueAt }),
+      });
+      assert.equal(ackRes.status, 200);
+    }
+
+    const activeDue = await fetch(`${base}/api/steward/followups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Fresh due reminder after 105 fired', dueAt: new Date(Date.now() - 1000).toISOString() }),
+    }).then((r) => r.json() as Promise<{ id: string }>);
+
+    // 2. Create 1 older unacknowledged reported concern, then 55 newer reported & acknowledged concerns.
+    const oldConcern = await fetch(`${base}/api/steward/concerns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Older unacknowledged concern' }),
+    }).then((r) => r.json() as Promise<{ id: string }>);
+    await fetch(`${base}/api/steward/concerns/${encodeURIComponent(oldConcern.id)}/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ summary: 'Older result still awaiting receipt' }),
+    });
+
+    for (let i = 0; i < 55; i++) {
+      const c = await fetch(`${base}/api/steward/concerns`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: `Newer concern ${i}` }),
+      }).then((r) => r.json() as Promise<{ id: string }>);
+      await fetch(`${base}/api/steward/concerns/${encodeURIComponent(c.id)}/report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summary: `Done ${i}` }),
+      });
+      await fetch(`${base}/api/steward/concerns/${encodeURIComponent(c.id)}/ack`, { method: 'POST' });
+    }
+
+    // Surface must still project BOTH the fresh due follow-up AND the older unacknowledged concern!
+    const surf = await fetch(`${base}/api/steward/surface`).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(surf.counts.dueFollowups, 1);
+    assert.equal(
+      surf.inlineCards.some((c: { kind: string; followupId?: string }) => c.kind === 'followup_due' && c.followupId === activeDue.id),
+      true,
+    );
+    assert.equal(
+      surf.inlineCards.some((c: { kind: string; concernId?: string }) => c.kind === 'concern_report' && c.concernId === oldConcern.id),
+      true,
+    );
+    assert.equal(surf.counts.needsYou, 2);
+
+    // Historical concerns list continues returning acknowledged items when queried directly.
+    const historyConcerns = await fetch(`${base}/api/steward/concerns?status=reported&limit=60`).then(
+      (r) => r.json() as Promise<{ concerns: Array<{ id: string; acknowledgedAt: string | null }> }>,
+    );
+    assert.equal(historyConcerns.concerns.length, 56);
+    assert.equal(historyConcerns.concerns.some((c) => c.id === oldConcern.id && c.acknowledgedAt === null), true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('stale or duplicate follow-up ack rejects with 409 and never resurrects a cancelled recurring reminder', async () => {
+  const h = await createInboxHarness();
+  try {
+    const base = `http://127.0.0.1:${h.port}`;
+    const dueAt = new Date(Date.now() - 5000).toISOString();
+    const recurring = await fetch(`${base}/api/steward/followups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Recurring PR watch', dueAt, everyMinutes: 30 }),
+    }).then((r) => r.json() as Promise<{ id: string; status: string; dueAt: string }>);
+    assert.equal(recurring.status, 'due');
+
+    // Client B cancels the due recurring reminder.
+    const cancelRes = await fetch(`${base}/api/steward/followups/${encodeURIComponent(recurring.id)}/cancel`, {
+      method: 'POST',
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.equal(h.ledger.inbox.getFollowup(recurring.id)?.status, 'cancelled');
+
+    // Client A sends a stale ack from the previously rendered card -> MUST fail 409 and keep status='cancelled'.
+    const staleAck = await fetch(`${base}/api/steward/followups/${encodeURIComponent(recurring.id)}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedDueAt: recurring.dueAt }),
+    });
+    assert.equal(staleAck.status, 409);
+    assert.equal(h.ledger.inbox.getFollowup(recurring.id)?.status, 'cancelled');
+
+    // Even a bare ack without expectedDueAt must fail 409 on a cancelled reminder.
+    const staleBareAck = await fetch(`${base}/api/steward/followups/${encodeURIComponent(recurring.id)}/ack`, {
+      method: 'POST',
+    });
+    assert.equal(staleBareAck.status, 409);
+    assert.equal(h.ledger.inbox.getFollowup(recurring.id)?.status, 'cancelled');
+
+    // Active recurring reminder: mismatched occurrence rejected 409; valid ack succeeds once; duplicate ack rejected 409.
+    const recurring2 = await fetch(`${base}/api/steward/followups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Recurring check 2', dueAt, everyMinutes: 30 }),
+    }).then((r) => r.json() as Promise<{ id: string; dueAt: string }>);
+
+    const wrongOcc = await fetch(`${base}/api/steward/followups/${encodeURIComponent(recurring2.id)}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedDueAt: '2020-01-01T00:00:00.000Z' }),
+    });
+    assert.equal(wrongOcc.status, 409);
+    assert.equal(h.ledger.inbox.getFollowup(recurring2.id)?.status, 'due');
+
+    const okAck = await fetch(`${base}/api/steward/followups/${encodeURIComponent(recurring2.id)}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedDueAt: recurring2.dueAt }),
+    });
+    assert.equal(okAck.status, 200);
+    assert.equal(h.ledger.inbox.getFollowup(recurring2.id)?.status, 'scheduled');
+
+    const dupAck = await fetch(`${base}/api/steward/followups/${encodeURIComponent(recurring2.id)}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedDueAt: recurring2.dueAt }),
+    });
+    assert.equal(dupAck.status, 409);
+    assert.equal(h.ledger.inbox.getFollowup(recurring2.id)?.status, 'scheduled');
+  } finally {
+    await h.cleanup();
+  }
+});

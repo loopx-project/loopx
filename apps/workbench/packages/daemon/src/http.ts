@@ -1096,7 +1096,14 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward followups unavailable');
       const followupId = decodeURIComponent(stewardFollowupMatch[1]!);
       if (stewardFollowupMatch[2] === 'ack') {
-        return sendJson(res, 200, deps.stewardLedger.inbox.ackFollowup(followupId));
+        const body = await readJson(req);
+        const expectedDueAt =
+          typeof body.expectedDueAt === 'string'
+            ? body.expectedDueAt
+            : typeof body.dueAt === 'string'
+              ? body.dueAt
+              : null;
+        return sendJson(res, 200, deps.stewardLedger.inbox.ackFollowup(followupId, { expectedDueAt }));
       }
       return sendJson(res, 200, deps.stewardLedger.inbox.cancelFollowup(followupId));
     }

@@ -348,15 +348,21 @@ export class StewardInboxService {
     return row ? rowToConcern(row) : null;
   }
 
-  listConcerns(opts: { status?: StewardConcernStatus | null; limit?: number } = {}): StewardConcernRecord[] {
+  listConcerns(opts: { status?: StewardConcernStatus | null; unacknowledgedOnly?: boolean; limit?: number } = {}): StewardConcernRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
-    const rows = opts.status
-      ? (this.deps.store.db
-          .prepare(`SELECT * FROM steward_concerns WHERE status = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
-          .all(opts.status, limit) as unknown as ConcernRow[])
-      : (this.deps.store.db
-          .prepare(`SELECT * FROM steward_concerns ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
-          .all(limit) as unknown as ConcernRow[]);
+    const where: string[] = [];
+    const args: Array<string | number> = [];
+    if (opts.status) {
+      where.push('status = ?');
+      args.push(opts.status);
+    }
+    if (opts.unacknowledgedOnly) {
+      where.push('acknowledged_at IS NULL');
+    }
+    const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.deps.store.db
+      .prepare(`SELECT * FROM steward_concerns ${clause} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
+      .all(...args, limit) as unknown as ConcernRow[];
     return rows.map(rowToConcern);
   }
 
@@ -420,20 +426,41 @@ export class StewardInboxService {
     return record;
   }
 
-  ackFollowup(idRaw: string, nowMs = Date.now()): StewardFollowupRecord {
+  ackFollowup(
+    idRaw: string,
+    optsOrNowMs: number | { nowMs?: number; expectedDueAt?: string | null } = Date.now(),
+  ): StewardFollowupRecord {
     const id = (idRaw ?? '').trim();
+    const nowMs = typeof optsOrNowMs === 'number' ? optsOrNowMs : (optsOrNowMs.nowMs ?? Date.now());
+    const expectedDueAt =
+      typeof optsOrNowMs === 'object' && optsOrNowMs !== null && typeof optsOrNowMs.expectedDueAt === 'string'
+        ? optsOrNowMs.expectedDueAt.trim() || null
+        : null;
+    this.promoteDueFollowups(nowMs);
     const existing = this.getFollowup(id);
     if (!existing) throw new HttpError(404, 'followup_not_found');
+    if (existing.status !== 'due') {
+      throw new HttpError(409, `followup_not_due:${existing.status}`);
+    }
+    if (expectedDueAt && existing.dueAt !== expectedDueAt) {
+      throw new HttpError(409, 'followup_occurrence_mismatch');
+    }
     const nowIso = new Date(nowMs).toISOString();
-    if (existing.everyMinutes && existing.everyMinutes > 0) {
-      const nextDue = new Date(nowMs + existing.everyMinutes * 60_000).toISOString();
-      this.deps.store.db
-        .prepare(`UPDATE steward_followups SET status = 'scheduled', due_at = ?, last_fired_at = ?, updated_at = ? WHERE id = ?`)
-        .run(nextDue, nowIso, nowIso, id);
-    } else {
-      this.deps.store.db
-        .prepare(`UPDATE steward_followups SET status = 'fired', last_fired_at = ?, updated_at = ? WHERE id = ?`)
-        .run(nowIso, nowIso, id);
+    const res = existing.everyMinutes && existing.everyMinutes > 0
+      ? this.deps.store.db
+          .prepare(
+            `UPDATE steward_followups SET status = 'scheduled', due_at = ?, last_fired_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'due' AND due_at = ?`,
+          )
+          .run(new Date(nowMs + existing.everyMinutes * 60_000).toISOString(), nowIso, nowIso, id, existing.dueAt)
+      : this.deps.store.db
+          .prepare(
+            `UPDATE steward_followups SET status = 'fired', last_fired_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'due' AND due_at = ?`,
+          )
+          .run(nowIso, nowIso, id, existing.dueAt);
+    if (Number(res.changes ?? 0) !== 1) {
+      throw new HttpError(409, 'followup_ack_conflict');
     }
     return this.getFollowup(id)!;
   }
@@ -456,8 +483,8 @@ export class StewardInboxService {
     return row ? rowToFollowup(row) : null;
   }
 
-  listFollowups(opts: { status?: StewardFollowupStatus | null; limit?: number } = {}): StewardFollowupRecord[] {
-    this.promoteDueFollowups();
+  listFollowups(opts: { status?: StewardFollowupStatus | null; limit?: number; nowMs?: number } = {}): StewardFollowupRecord[] {
+    this.promoteDueFollowups(opts.nowMs);
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const rows = opts.status
       ? (this.deps.store.db
@@ -467,6 +494,25 @@ export class StewardInboxService {
           .prepare(`SELECT * FROM steward_followups WHERE status != 'cancelled' ORDER BY due_at ASC, rowid ASC LIMIT ?`)
           .all(limit) as unknown as FollowupRow[]);
     return rows.map(rowToFollowup);
+  }
+
+  private listActiveFollowups(limit = 100): StewardFollowupRecord[] {
+    const rows = this.deps.store.db
+      .prepare(
+        `SELECT * FROM steward_followups
+         WHERE status IN ('due', 'scheduled')
+         ORDER BY CASE status WHEN 'due' THEN 0 ELSE 1 END, due_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(limit) as unknown as FollowupRow[];
+    return rows.map(rowToFollowup);
+  }
+
+  private countDueFollowups(): number {
+    const row = this.deps.store.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM steward_followups WHERE status = 'due'`)
+      .get() as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 
   /**
@@ -545,9 +591,9 @@ export class StewardInboxService {
       });
     }
 
-    // 4. Unacknowledged reported concerns (receipt cards)
+    // 4. Unacknowledged reported concerns (filtered in SQL before LIMIT so history cannot crowd out receipts)
     const openConcerns = this.listConcerns({ status: 'open', limit: 100 });
-    const reportedConcerns = this.listConcerns({ status: 'reported', limit: 50 }).filter((c) => !c.acknowledgedAt);
+    const reportedConcerns = this.listConcerns({ status: 'reported', unacknowledgedOnly: true, limit: 50 });
     for (const concern of reportedConcerns) {
       inlineCards.push({
         id: `concern:${concern.id}`,
@@ -561,9 +607,10 @@ export class StewardInboxService {
       });
     }
 
-    // 5. Due follow-ups
-    const followups = this.listFollowups({ limit: 100 });
-    const dueFollowups = followups.filter((f) => f.status === 'due');
+    // 5. Due follow-ups (filtered by status = 'due' in SQL before LIMIT so fired history cannot hide due cards)
+    const dueFollowups = this.listFollowups({ status: 'due', limit: 100, nowMs });
+    const dueFollowupsCount = this.countDueFollowups();
+    const followups = this.listActiveFollowups(100);
     for (const fu of dueFollowups) {
       inlineCards.push({
         id: `followup:${fu.id}`,
@@ -667,7 +714,7 @@ export class StewardInboxService {
         inProgress: inProgress.length,
         stewardReviewing: stewardReviewing.length,
         openConcerns: openConcerns.length,
-        dueFollowups: dueFollowups.length,
+        dueFollowups: dueFollowupsCount,
       },
       inlineCards,
       inProgress,
