@@ -3391,6 +3391,8 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
         source = Path(capture["path"])
         checked["source"] = source
         checked["original"] = source.read_bytes()
+        checked["turn_key"] = capture["turn_key"]
+        checked["goal_ref"] = request.get("goal_ref")
         if mode == "wrong_turn":
             request = {**request, "detail_ref": {**request["detail_ref"],
                 "captured_decision": {**capture, "turn_key": "sha256:" + "0" * 64}}}
@@ -3408,7 +3410,18 @@ def test_dsh_turn_context_pages_use_only_the_original_capture(tmp_path, monkeypa
                 source.chmod(0o600)
 
     def runner(*, prompt, before_prompt, **_options):
+        from loopx.control_plane.quota.heartbeat_receipt import find_heartbeat_receipt
+
+        def read_dispatch_key():
+            receipt = find_heartbeat_receipt(
+                runtime, goal_id="loopx-turn-fixture", agent_id="codex-fixture",
+                turn_instance_id="fixture-read-pages", goal_ref=checked["goal_ref"],
+            )
+            return (receipt or {}).get("details", {}).get("host_dispatch_turn_key")
+
+        assert read_dispatch_key() is None
         before_prompt()
+        assert read_dispatch_key() == checked["turn_key"]
         model_input, _ = json.JSONDecoder().raw_decode(prompt.split("\nTurn request:\n", 1)[1])
         detail = model_input["detail_ref"]
         assert model_input["task_context"]["selected_todo"]["todo_id"] == "todo_fixture0001"

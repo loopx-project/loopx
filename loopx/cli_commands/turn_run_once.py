@@ -15,7 +15,6 @@ from ..capabilities.explore.composition_frontier import (
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
 from ..control_plane.agents.workspace_guard import capture_delivery_workspace
-from ..control_plane.effect_program import SettlementBindingKind
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
@@ -750,14 +749,7 @@ def execute_turn_run_once(
 
         host_runner: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
         session_binding_resolver = None
-        native_dsh_dispatch = (
-            args.host == "dsh"
-            and not getattr(args, "dsh_operation_module", None)
-            and not getattr(args, "dsh_runner", None)
-            and settlement_identity.binding_kind in (
-                SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN,
-            )
-        )
+        dispatch_operation: str | None = None
 
         def current_launch_decision(current_registry: Path) -> Mapping[str, Any]:
             nonlocal prior_launch_decision
@@ -771,9 +763,9 @@ def execute_turn_run_once(
                 scheduler_execution_context=payload.get("scheduler_execution_context") or {},
                 operator_inbox_urgency_projector=operator_inbox_urgency_projector,
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
-                fresh_dispatch=native_dsh_dispatch,
+                fresh_dispatch=dispatch_operation is not None,
             )
-            if native_dsh_dispatch:
+            if dispatch_operation is not None:
                 current = launch["current"]
                 recovery = current.get("unsettled_host_turn_recovery")
                 if (current.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
@@ -838,6 +830,10 @@ def execute_turn_run_once(
 
             session_binding_resolver = resolve_built_in_session_binding
         elif args.host == "dsh":
+            from .turn_dsh_host import native_dispatch_operation
+
+            dispatch_operation = native_dispatch_operation(args, settlement_identity.binding_kind)
+            native_dsh_dispatch = dispatch_operation is not None
             dsh_operation = bool(getattr(args, "dsh_operation_module", None))
             if dsh_operation:
                 host_runner = getattr(_sys.modules[__name__], "build_dsh_operation_host_runner")(
@@ -933,7 +929,7 @@ def execute_turn_run_once(
         )
 
         def admit_managed_start(identity: Mapping[str, Any]) -> dict[str, Any]:
-            if native_dsh_dispatch and not getattr(args, "resume_turn_key", None):
+            if dispatch_operation is not None and not getattr(args, "resume_turn_key", None):
                 # The plan can predate another Turn's dispatch. Recheck inside
                 # the executing lane before reserving cadence or binding work.
                 admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(
@@ -941,7 +937,7 @@ def execute_turn_run_once(
                     agent_id=args.agent_id,
                 )
                 with admission.with_launch_decision(current_launch_decision).launch_lifetime(
-                    operation="dsh_turn_launch",
+                    operation=dispatch_operation,
                 ):
                     pass
             return managed_cadence.admit(identity)

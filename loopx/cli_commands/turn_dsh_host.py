@@ -20,6 +20,7 @@ from ..control_plane.turn_driver.codex_sessions import (
 from ..control_plane.turn_driver.execution_profile import managed_execution_profile
 from ..control_plane.turn_driver.host_binding import dsh_output_token_budget
 from ..control_plane.turn_driver.host_failure import BuiltInHostError
+from ..control_plane.effect_program import SettlementBindingKind
 from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
 from ..control_plane.operator_credential import (
     OPERATOR_CREDENTIAL_ENV_VARS,
@@ -242,3 +243,14 @@ def build_dsh_operation_host_runner(
         return run_dsh_operation_host(request, **options)
 
     return run
+
+
+def native_dispatch_operation(args: argparse.Namespace, binding_kind: SettlementBindingKind) -> str | None:
+    """Select the SDK launch guard that also binds the pre-prompt receipt."""
+    if (
+        getattr(args, "dsh_operation_module", None)
+        or getattr(args, "dsh_runner", None)
+        or binding_kind not in (SettlementBindingKind.TODO, SettlementBindingKind.AUTONOMOUS_REPLAN)
+    ):
+        return None
+    return "dsh_turn_launch"
