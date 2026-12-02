@@ -21,6 +21,7 @@ from .subagent_execution_topology import (
 )
 from ...extensions.codex_native_child import native_child_observer
 from .codex_input_trace import capture_codex_input_source
+from .codex_resume_usage import CodexResumeUsageCapture, codex_usage_counts
 from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
@@ -1012,18 +1013,8 @@ def _run_codex_exec(
 
 def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | None:
     """Select verified aggregate counters from the native terminal event."""
-    if not isinstance(event_usage, Mapping) or not isinstance(model, str) or not model.strip():
-        return None
-    counters = {}
-    for source, output in (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
-                           ("cached_input_tokens", "cache_tokens")):
-        if source == "cached_input_tokens" and source not in event_usage:
-            continue
-        value = event_usage.get(source)
-        if type(value) is not int or not 0 <= value <= 2**53 - 1:
-            return None
-        counters[output] = value
-    if counters.get("cache_tokens", 0) > counters["input_tokens"]:
+    counters = codex_usage_counts(event_usage)
+    if counters is None or not isinstance(model, str) or not model.strip():
         return None
     # Codex emits zero defaults if it received no token usage notification.
     if not (counters["input_tokens"] or counters["output_tokens"]):
@@ -1032,13 +1023,20 @@ def _codex_exec_usage(event_usage: Any, model: str | None) -> dict[str, Any] | N
 
 
 class _CodexExecUsageObservation:
-    """Observe one completed Codex exec turn in a new native thread."""
+    """Observe one completed Codex exec turn from its native evidence."""
 
     def __init__(
-        self, model: str | None, record: Callable[[Mapping[str, Any]], None] | None,
+        self, model: str | None, record: Callable[[Mapping[str, Any]], None] | None, *,
+        session_id: str | None, project: Path,
     ) -> None:
         self.model = model
         self.record = record
+        self.resumed = session_id is not None
+        self.source = (
+            CodexResumeUsageCapture.before_launch(project, session_id)
+            if session_id and model and record is not None
+            else None
+        )
         self.starts = 0
         self.completions = 0
         self.valid = True
@@ -1062,13 +1060,17 @@ class _CodexExecUsageObservation:
         if text.strip():
             self.valid = False
 
-    def finish(self, *, session_count: int, stream_complete: bool) -> None:
+    def finish(self, *, session_count: int, stream_complete: bool, prompt: str | None) -> None:
         if (
             self.record is not None and self.valid and stream_complete
             and self.starts == self.completions == session_count == 1
             and self.terminal_usage is not None
         ):
-            self.record(self.terminal_usage)
+            usage = self.terminal_usage
+            if self.resumed:
+                usage = self.source.read_attempt(prompt, usage) if self.source is not None and prompt is not None else None
+            if usage is not None:
+                self.record(usage)
 
 
 def run_codex_cli_host(
@@ -1241,10 +1243,8 @@ def run_codex_cli_host(
             ),
         )
         observed_session: list[str] = []
-        # exec reports the thread total. A resumed invocation has no opening
-        # total in this stream, so it cannot establish this attempt's usage.
         usage = _CodexExecUsageObservation(
-            model, on_usage_observed if planned_action == "start_new" else None,
+            model, on_usage_observed, session_id=session_id, project=project,
         )
         failures = CodexFailureObservation()
 
@@ -1303,6 +1303,7 @@ def run_codex_cli_host(
         usage.finish(
             session_count=len(observed_session),
             stream_complete=not (timed_out or output_observation_incomplete),
+            prompt=prepared_input,
         )
         if timed_out:
             if observed_session:
