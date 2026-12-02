@@ -559,25 +559,21 @@ def test_no_followup_claim_rejects_other_agent_or_replan_required_todo() -> None
     )
 
 
+def _completed_quality_todo(*, todo_id, completed_at):
+    return {
+        "todo_id": todo_id,
+        "status": "done",
+        "done": True,
+        "task_class": "advancement_task",
+        "claimed_by": "quality-agent",
+        "no_followup": True,
+        "completed_at": completed_at,
+    }
+
+
 def test_no_followup_claim_uses_latest_scoped_local_closure() -> None:
-    older = {
-        "todo_id": "todo_older1234567",
-        "status": "done",
-        "done": True,
-        "task_class": "advancement_task",
-        "claimed_by": "quality-agent",
-        "no_followup": True,
-        "completed_at": "2026-07-01T00:00:00Z",
-    }
-    latest = {
-        "todo_id": "todo_latest123456",
-        "status": "done",
-        "done": True,
-        "task_class": "advancement_task",
-        "claimed_by": "quality-agent",
-        "no_followup": True,
-        "completed_at": "2026-08-01T00:00:00Z",
-    }
+    older = _completed_quality_todo(todo_id="todo_older1234567", completed_at="2026-07-01T00:00:00Z")
+    latest = _completed_quality_todo(todo_id="todo_latest123456", completed_at="2026-08-01T00:00:00Z")
     summary = {
         "schema_version": "todo_summary_v0",
         "source_section": "Agent Todo",
@@ -600,15 +596,10 @@ def test_no_followup_claim_uses_latest_scoped_local_closure() -> None:
 
 
 def test_no_followup_claim_rejects_stale_older_local_closure() -> None:
-    older_no_followup = {
-        "todo_id": "todo_older1234567",
-        "status": "done",
-        "done": True,
-        "task_class": "advancement_task",
-        "claimed_by": "quality-agent",
-        "no_followup": True,
-        "completed_at": "2026-07-01T00:00:00Z",
-    }
+    older_no_followup = _completed_quality_todo(
+        todo_id="todo_older1234567",
+        completed_at="2026-07-01T00:00:00Z",
+    )
     latest_without_closure = {
         "todo_id": "todo_latest123456",
         "status": "done",

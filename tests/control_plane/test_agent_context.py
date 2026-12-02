@@ -279,10 +279,7 @@ def test_host_prompt_and_durable_journal_replay_keep_lifecycle_context(tmp_path)
     assert calls == {"host": 1, "writeback": 1, "spend": 1, "scheduler": 1}
 
 
-@pytest.mark.parametrize(
-    "phase", ["before_plan", "before_delegate", "after_delegate_result"]
-)
-def test_native_cli_is_read_only_and_does_not_claim_native_receipts(tmp_path, phase):
+def _write_context_registry(tmp_path):
     registry = tmp_path / "registry.json"
     registry.write_text(
         json.dumps(
@@ -301,6 +298,14 @@ def test_native_cli_is_read_only_and_does_not_claim_native_receipts(tmp_path, ph
         )
     )
     before = registry.read_bytes()
+    return registry, before
+
+
+@pytest.mark.parametrize(
+    "phase", ["before_plan", "before_delegate", "after_delegate_result"]
+)
+def test_native_cli_is_read_only_and_does_not_claim_native_receipts(tmp_path, phase):
+    registry, before = _write_context_registry(tmp_path)
     command = [
         sys.executable,
         "-m",
@@ -417,24 +422,7 @@ def test_native_cli_keeps_complete_context_with_large_bound_routes(
 
 
 def test_native_cli_projects_typed_capacity_exhaustion_without_raw_error(tmp_path):
-    registry = tmp_path / "registry.json"
-    registry.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "goals": [
-                    {
-                        "id": SCOPE["goal_id"],
-                        "repo": str(tmp_path),
-                        "status": "active",
-                        "registered_agents": [SCOPE["agent_id"]],
-                        "spawn_policy": POLICY,
-                    }
-                ],
-            }
-        )
-    )
-    before = registry.read_bytes()
+    registry, before = _write_context_registry(tmp_path)
     command = [
         sys.executable,
         "-m",

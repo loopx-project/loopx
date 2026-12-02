@@ -31,7 +31,11 @@ def register_summary_all_command(
         "goal-portfolio", help="Read scoped Goal evidence with explicit source coverage."
     )
     add_subcommand_format(portfolio)
-    portfolio.add_argument("--manager-view", choices=("portfolio", "todos", "deliveries", "agents"), help="Export an audience-safe manager evidence page from this registry.")
+    portfolio.add_argument(
+        "--manager-view",
+        choices=("portfolio", "todos", "deliveries", "agents"),
+        help="Export an audience-safe manager evidence page. Portfolio, todos, and deliveries require Workspace.",
+    )
     portfolio.add_argument("--query", default="", help="Search Agent identities/responsibilities (agents), or permitted full task text before paging (todos).")
     portfolio.add_argument("--todo-id", dest="context_todo_id", help="Read an exact permitted Todo with --manager-view todos and one --goal-id.")
     portfolio.add_argument("--offset", type=int, default=0)

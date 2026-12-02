@@ -1,4 +1,5 @@
 """Actual native Todo/deadline/Chat worker/poll path; no model is needed to observe."""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import time
 
@@ -94,14 +95,12 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
         return original_worker(**kw)
     monkeypatch.setattr(runtime, "_start_accepted_turn_worker", record)
     wake = DelegationWakeService(runtime, interval=.02).start()
-    try:
+    with closing(wake):
         deadline = time.monotonic() + 15
         while not turns:
             assert time.monotonic() < deadline, "the existing production pump did not continue the local native watch"
             time.sleep(.02)
         result = finish(runtime, turns[0])
-    finally:
-        wake.close()
     assert result["status"] == "completed", result
     native = result["response"]["native_loopx"]
     assert native["status"] == "observed" and not native["model_invoked"] and not native["quota_spent"]
@@ -124,7 +123,7 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent),
         codex_bin=runtime.codex_bin, registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    try:
+    with closing(restarted):
         assert not pump_steward_monitors(restarted)
         # Distinct native poll effects require strictly increasing observation
         # time. Advance to the next real scheduler tick before authoring this
@@ -147,8 +146,6 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
         assert capture.read_bytes() == before
         edit_local_watch(restarted, actor, todo_id, "--status", "blocked", "--clear-resume-when")
         assert not pump_steward_monitors(restarted)
-    finally:
-        restarted.close()
 
 
 def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_restart(steward, tmp_path, monkeypatch):
@@ -170,13 +167,11 @@ def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_rest
     runtime.close()
     restarted = ChatRuntimeController(store=ChatSessionStore(store.root.parent),
         codex_bin=runtime.codex_bin, registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
-    try:
+    with closing(restarted):
         assert not pump_steward_monitors(restarted)
         assert restarted.store.load_turn(session["session_id"], failed["turn_id"]) == failed
         assert restarted.store.messages(session["session_id"]) == history and capture.read_bytes() == before
         assert local_watch_row(restarted, actor, todo_id) == watch
-    finally:
-        restarted.close()
 
 
 @pytest.mark.parametrize("fault", ["session", "queued_turn"])
@@ -309,14 +304,12 @@ def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(stewa
         return start_worker(**kwargs)
     monkeypatch.setattr(runtime, "_start_accepted_turn_worker", record_worker)
     service = DelegationWakeService(runtime, interval=.02).start()
-    try:
+    with closing(service):
         deadline = time.monotonic() + 10
         while not turns:
             assert time.monotonic() < deadline, "the production host never dispatched the due native monitor"
             time.sleep(.02)
         completed = finish(runtime, turns[0])
-    finally:
-        service.close()
     assert len(turns) == 1
     assert completed["status"] == "completed", completed
     native = completed["response"]["native_loopx"]
@@ -369,7 +362,7 @@ def prepared(steward, tmp_path, monkeypatch, provider="sqlite"):
 @pytest.mark.parametrize("entry", ["resume", "adapter", "http"])
 def test_session_resume_preserves_live_model_free_watch_after_client_restart(steward, tmp_path, monkeypatch, provider, entry):
     import threading
-    import loopx.chat_manager_context as contexts
+    import loopx.chat.manager_context as contexts
 
     store, runtime, _, _, _, capture, _ = steward
     foreground_id, _, _ = prepared(steward, tmp_path, monkeypatch, provider)
@@ -408,15 +401,13 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
             server.runtime_controller, server.chat_store, server.verbose = runtime, store, False
             threading.Thread(target=server.serve_forever, daemon=True).start()
             connection = http.client.HTTPConnection(*server.server_address, timeout=5)
-            try:
+            with closing(connection):
                 connection.request("POST", f"/api/chat/sessions/{sid}/resume", "{}",
                     headers={"Content-Type": "application/json"})
                 response = connection.getresponse()
                 payload = json.loads(response.read())
                 assert response.status == 200, payload
                 restored = payload["session"]
-            finally:
-                connection.close()
         assert restored["active_turn_id"] == turn["turn_id"]
         # The live event buffer may publish phase timing while HTTP is open.
         # Resume must retain the operation/state, not freeze its progress.
@@ -521,7 +512,7 @@ def interrupt_unstarted_watch(store, turn):
 
 
 def scope_refused_watch(steward, tmp_path, monkeypatch, provider):
-    import loopx.chat_manager_context as context_owner
+    import loopx.chat.manager_context as context_owner
     _, runtime, _, transport, *_ = steward
     _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
     transport.reconcile()
@@ -539,7 +530,7 @@ def scope_refused_watch(steward, tmp_path, monkeypatch, provider):
 
 
 def identity_refused_watch(steward, tmp_path, monkeypatch, provider):
-    import loopx.chat_manager_context as context_owner
+    import loopx.chat.manager_context as context_owner
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 
     store, runtime, source, transport, *_ = steward
@@ -884,14 +875,12 @@ def test_reopened_controller_recovers_only_the_persisted_untouched_watch(steward
     reopened = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         registry_path=runtime.registry_path, project_contexts=runtime.project_contexts)
     reopened.manager_scope_resolver = runtime.manager_scope_resolver
-    try:
+    with closing(reopened):
         turns = pump_steward_monitors(reopened)
         assert len(turns) == 1 and finish(reopened, turns[0])["status"] == "completed"
         assert local_watch_row(reopened, actor, todo_id).get("last_checked_at")
         assert reopened.store.load_turn(sid, original["turn_id"]) == retained
         assert not pump_steward_monitors(reopened) and capture.read_bytes() == before
-    finally:
-        reopened.close()
 
 
 @pytest.mark.parametrize("unreadable", ["session", "queued_turn"])
@@ -1068,7 +1057,7 @@ def test_restarted_host_reads_paused_state_then_runs_one_fresh_native_generation
     restarted = ChatRuntimeController(store=ChatSessionStore(runtime.store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
     restarted.manager_scope_resolver = runtime.manager_scope_resolver
-    try:
+    with closing(restarted):
         monitor = StewardMonitor(restarted)
         assert monitor.current(actor) == retained and not pump_steward_monitors(restarted)
         plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
@@ -1083,8 +1072,6 @@ def test_restarted_host_reads_paused_state_then_runs_one_fresh_native_generation
         assert monitor.current(actor)["todo_id"] == retained["todo_id"]
         assert {row["session_id"] for row in restarted.store.list_sessions()} == {foreground_id, background_id}
         assert restarted.store.messages(foreground_id) == foreground_messages
-    finally:
-        restarted.close()
 
 
 def test_native_goal_stop_blocks_observation_and_owner_can_still_pause_the_monitor(steward, tmp_path, monkeypatch):
