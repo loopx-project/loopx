@@ -41,6 +41,8 @@ A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox �
 
 ## 故障验收
 
+已绑定并启用 Antigravity watchdog 的会话在空闲时会检查目标 Agent 的 mailbox，唤醒前向 Core 请求调度准入。单个会话同一时间只保留一次在途的收件唤醒。后续来信可能改变待处理集合，暂时收件为空或读不到也可能发生。watchdog 保留原尝试，直到从 Host 查到收讫回执，或查证该尝试未送达，再释放保留记录。等待唤醒核验期间，收件仍可在重连后通过普通 inbox 读取。[Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
+
 | 注入点 | 重启后必须观察到 |
 |---|---|
 | 请求事务提交前终止；提交后响应丢失 | 前者无可见请求；后者用原操作重试得到同一 ID，目标只有一条。 |

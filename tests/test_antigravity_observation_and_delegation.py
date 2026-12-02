@@ -603,6 +603,7 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
 def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from loopx.capabilities.native_chat import antigravity_adapter as provider
     from loopx.chat_agent import CodexChatAgentError
 
     _isolate_env(tmp_path, monkeypatch)
@@ -618,6 +619,8 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
         PendingInboxAttentionProbe(status="pending", digest="digest-req-1")
     ]
     send_error: list[BaseException | None] = [None]
+    attempted_prompts: list[str] = []
+    admitted = True
 
     monkeypatch.setattr(time, "time", lambda: clock[0])
     monkeypatch.setattr(
@@ -631,12 +634,14 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
         "_probe_cascade_summary",
         lambda _u, _t, _c: ("CASCADE_RUN_STATUS_IDLE", last_turn),
     )
-    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: True)
+    monkeypatch.setattr(host_runtime, "_admitted", lambda _args: admitted)
     monkeypatch.setattr(
         host_runtime, "_probe_pending_inbox_attention", lambda _args: probe_holder[0]
     )
+    monkeypatch.setattr(provider, "_rpc_post", lambda *_a, **_kw: {})
 
     def fake_send(url: str, token: str, cid: str, prompt: str) -> None:
+        attempted_prompts.append(prompt)
         if send_error[0] is not None:
             raise send_error[0]
         sent.append({"url": url, "token": token, "cid": cid, "prompt": prompt})
@@ -658,6 +663,11 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
         )
 
     args = make_args()
+
+    admitted = False
+    assert host_runtime.heartbeat_tick(args)["reason"] == "not_admitted"
+    assert not attempted_prompts
+    admitted = True
 
     # 1. Pre-send failure (ConnectionRefusedError wrapped in CodexChatAgentError) releases
     # reservation without committing last_woken_inbox_digest, so 180s later it retries!
@@ -744,10 +754,29 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     assert held_unverified["reason"] == "ambiguous_wake_unverified"
     assert len(sent) == 1
 
+    inflight = json.loads(state_file.read_text(encoding="utf-8"))["inflight_inbox_wake"]
+    # An independent Turn can clear the inbox before the provider receipt appears.
+    # New mail and other watchdog reasons must not overtake that unresolved send.
+    for changed_probe in (
+        PendingInboxAttentionProbe(status="empty"),
+        PendingInboxAttentionProbe(status="pending", digest="digest-req-3"),
+    ):
+        probe_holder[0] = changed_probe
+        clock[0] += 180.0
+        held = host_runtime.heartbeat_tick(args)
+        assert held["reason"] == "ambiguous_wake_unverified"
+        assert json.loads(state_file.read_text(encoding="utf-8"))["inflight_inbox_wake"] == inflight
+        assert len(sent) == 1
+    args.long_idle_seconds = 60
+    assert host_runtime.heartbeat_tick(args)["reason"] == "ambiguous_wake_unverified"
+    assert len(sent) == 1
+    args.long_idle_seconds = 2400
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-2")
+
     # Simulate host actually having recorded the sent prompt in transcript.jsonl ->
     # next tick verifies receipt and promotes digest-req-2 to committed without resending!
     receipt_iso = (
-        datetime.fromtimestamp(clock[0] - 170.0, tz=timezone.utc)
+        datetime.fromtimestamp(inflight["reserved_at"] + 10.0, tz=timezone.utc)
         .isoformat()
         .replace("+00:00", "Z")
     )
@@ -761,7 +790,7 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
                 "type": "USER_INPUT",
                 "status": "DONE",
                 "created_at": receipt_iso,
-                "content": host_runtime.bootstrap_prompt(args),
+                "content": attempted_prompts[-1],
             }
         ],
     )
@@ -781,6 +810,12 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     assert cleared["action"] == "skipped"
     saved_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert "last_woken_inbox_digest" not in saved_state
+
+    # After reconciling the earlier attempt, a new pending set can wake the same thread.
+    probe_holder[0] = PendingInboxAttentionProbe(status="pending", digest="digest-req-3")
+    assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+    assert len(sent) == 2
+    assert len(set(attempted_prompts)) == len(attempted_prompts)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
@@ -950,6 +985,36 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         agent_id=AGENT_ID,
     )
     assert isinstance(digest_before, str) and len(digest_before) == 64
+    args = Namespace(
+        cli_bin=str(Path(sys.executable).with_name("loopx")),
+        runtime_root=str(runtime),
+        registry=str(registry),
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        conversation_id="agy-worker-conv",
+        state_dir=str(tmp_path / "watchdog-state"),
+    )
+    assert host_runtime._probe_pending_inbox_attention(args).digest == digest_before
+    with monkeypatch.context() as host:
+        # Keep the real inbox, admission CLI and watchdog state; supply only the Host transport.
+        host.chdir(workspace)
+        host.setenv("LOOPX_USAGE_PING", "0")
+        host.setattr(
+            host_runtime, "_discover_endpoint", lambda: ("http://127.0.0.1:4100", "csrf-synth", None)
+        )
+        last_turn = time.time() - 120
+        host.setattr(
+            host_runtime, "_probe_cascade_summary", lambda *_: ("CASCADE_RUN_STATUS_IDLE", last_turn)
+        )
+        messages: list[str] = []
+        host.setattr(
+            host_runtime, "_send_wake_message", lambda _url, _token, cid, _prompt: messages.append(cid)
+        )
+        assert host_runtime.heartbeat_tick(args)["reason"] == "pending_inbox_attention"
+        assert host_runtime.heartbeat_tick(args)["action"] == "skipped"
+        assert messages == ["agy-worker-conv"]
+    args.conversation_id = "unbound-conversation"
+    assert host_runtime._probe_pending_inbox_attention(args).status == "unavailable"
 
     run_cli(
         "manager-inbox",

@@ -20,6 +20,7 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 from ...command_invocation import loopx_cli_argv
 from ...entrypoint import pin_utf8_stdio
@@ -103,13 +104,29 @@ def _admitted(args: argparse.Namespace) -> bool:
 
 
 def _probe_pending_inbox_attention(args: argparse.Namespace) -> Any:
+    from ...thread_agent_binding import resolve_registry_thread_agent_binding
     from .thread_activity import PendingInboxAttentionProbe, probe_pending_inbox_attention
 
     if not getattr(args, "runtime_root", None) or not getattr(args, "registry", None):
         return PendingInboxAttentionProbe(status="unavailable", digest=None)
+    registry_path = Path(str(args.registry)).expanduser()
+    try:
+        binding = resolve_registry_thread_agent_binding(
+            registry_path=registry_path,
+            host_surface="agy",
+            thread_id=str(args.conversation_id),
+        )
+    except (OSError, ValueError, TypeError):
+        return PendingInboxAttentionProbe(status="unavailable", digest=None)
+    if (
+        binding.get("status") != "bound"
+        or binding.get("goal_id") != args.goal_id
+        or binding.get("agent_id") != args.agent_id
+    ):
+        return PendingInboxAttentionProbe(status="unavailable", digest=None)
     return probe_pending_inbox_attention(
         runtime_root=Path(str(args.runtime_root)).expanduser(),
-        registry_path=Path(str(args.registry)).expanduser(),
+        registry_path=registry_path,
         goal_id=str(args.goal_id),
         agent_id=str(args.agent_id),
     )
@@ -687,13 +704,9 @@ def _reconcile_state_in_memory(
                 working.pop("inflight_inbox_wake", None)
                 changed = True
 
-    if probe_status == "empty":
-        if "last_woken_inbox_digest" in working:
-            working.pop("last_woken_inbox_digest", None)
-            changed = True
-        if "inflight_inbox_wake" in working:
-            working.pop("inflight_inbox_wake", None)
-            changed = True
+    if probe_status == "empty" and "last_woken_inbox_digest" in working:
+        working.pop("last_woken_inbox_digest", None)
+        changed = True
 
     return changed
 
@@ -709,6 +722,10 @@ def _wake_reason(
     cooldown_seconds: int,
     pending_inbox_digest: str | None = None,
 ) -> str | None:
+    # The inbox digest can change while the same conversation's wake is in flight.
+    if isinstance(state.get("inflight_inbox_wake"), Mapping):
+        return None
+
     # A newly started Language Server older turns never saw proves an OS reboot
     # or LS restart; active swarm_wait / schedule sleeps keep the same LS PID.
     if (
@@ -726,15 +743,10 @@ def _wake_reason(
         if not same_ls_instance:
             return "ls_restarted_since_last_turn"
 
-    inflight_inbox = state.get("inflight_inbox_wake")
-    inflight_digest = (
-        inflight_inbox.get("digest") if isinstance(inflight_inbox, Mapping) else None
-    )
     if (
         isinstance(pending_inbox_digest, str)
         and pending_inbox_digest
         and state.get("last_woken_inbox_digest") != pending_inbox_digest
-        and inflight_digest != pending_inbox_digest
     ):
         prior_inbox_wake = state.get("last_inbox_woken_at")
         since_inbox_wake = (
@@ -826,8 +838,6 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         held_ambiguous = (
             isinstance(inflight, Mapping)
             and inflight.get("state") == "ambiguous"
-            and inbox_digest is not None
-            and inflight.get("digest") == inbox_digest
         )
         return {
             "ok": True,
@@ -849,7 +859,6 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         }
 
     prompt_text = bootstrap_prompt(args)
-    prompt_sha256 = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
     reserved_reason: str | None = None
     locked_now = 0.0
     locked_inbox_digest: str | None = None
@@ -883,7 +892,12 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         state["last_woken_at"] = locked_now
         state["last_wake_reason"] = reserved_reason
         state["last_woken_modified_at"] = last_modified_epoch
-        if reserved_reason == "pending_inbox_attention" and locked_inbox_digest is not None:
+        inbox_wake = reserved_reason == "pending_inbox_attention"
+        if inbox_wake:
+            # Exact transcript matching must distinguish consecutive bootstrap sends.
+            prompt_text += f"\nHost wake attempt {uuid4().hex}\n"
+        prompt_sha256 = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+        if inbox_wake:
             state["inflight_inbox_wake"] = {
                 "digest": locked_inbox_digest,
                 "reserved_at": locked_now,
@@ -904,11 +918,11 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             if confirmed_unsent:
                 if (
                     isinstance(current_inflight, Mapping)
-                    and current_inflight.get("reserved_at") == locked_now
+                    and current_inflight.get("prompt_sha256") == prompt_sha256
                 ):
                     state.pop("inflight_inbox_wake", None)
                 if (
-                    reserved_reason == "pending_inbox_attention"
+                    inbox_wake
                     and state.get("last_woken_at") == locked_now
                 ):
                     for key in ("last_woken_at", "last_wake_reason", "last_woken_modified_at"):
@@ -918,7 +932,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
                             state.pop(key, None)
             elif (
                 isinstance(current_inflight, dict)
-                and current_inflight.get("reserved_at") == locked_now
+                and current_inflight.get("prompt_sha256") == prompt_sha256
             ):
                 current_inflight["state"] = "ambiguous"
         return {
@@ -934,14 +948,17 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
         .isoformat()
         .replace("+00:00", "Z")
     )
+    result = {"ok": True, "action": "woken", "reason": reserved_reason, "status": status, "ls_pid": ls_pid}
     with _state(args) as state:
-        current_inflight = state.get("inflight_inbox_wake")
-        if (
-            isinstance(current_inflight, Mapping)
-            and current_inflight.get("reserved_at") == locked_now
-        ):
+        if inbox_wake:
+            current_inflight = state.get("inflight_inbox_wake")
+            if (
+                not isinstance(current_inflight, Mapping)
+                or current_inflight.get("prompt_sha256") != prompt_sha256
+            ):
+                # Readback already resolved this attempt while the sender was away.
+                return result
             state.pop("inflight_inbox_wake", None)
-        if reserved_reason == "pending_inbox_attention" and locked_inbox_digest is not None:
             state["last_woken_inbox_digest"] = locked_inbox_digest
             state["last_inbox_woken_at"] = locked_now
         _append_confirmed_delivery(
@@ -953,7 +970,7 @@ def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
             delivered_at=delivered_iso,
             prompt_sha256=prompt_sha256,
         )
-    return {"ok": True, "action": "woken", "reason": reserved_reason, "status": status, "ls_pid": ls_pid}
+    return result
 
 
 def main() -> int:
