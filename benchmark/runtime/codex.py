@@ -365,19 +365,20 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
         )
 
     # Canonical per-session tuple:
-    # (inp, cached_or_none, cache_verified, out, reasoning_or_none, has_reasoning, total, rounds, model)
+    # (inp, cached_or_none, cache_verified, out, reasoning_or_none, has_reasoning, total, rounds_or_none, model)
     by_session: dict[
         str,
-        tuple[int, int | None, bool, int, int | None, bool, int, int, str],
+        tuple[int, int | None, bool, int, int | None, bool, int, int | None, str],
     ] = {}
 
     for rollout_path in rollout_files:
         seen_tz_awareness: set[bool] = set()
         session_started_dt: datetime | None = None
-        prev_counters: tuple[int, int | None, int] | None = None
+        prev_counters: tuple[int, int | None, int, int] | None = None
         last_totals: Mapping[str, Any] | None = None
         last_cached: int | None = None
         file_cache_verified = True
+        round_trips_verified = True
         saw_token_event = False
         rollout_round_trips = 0
 
@@ -441,14 +442,27 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
                 else:
                     file_cache_verified = False
 
+                raw_step_tot = totals.get("total_tokens")
+                if raw_step_tot is None:
+                    step_tot = t_in + t_out
+                else:
+                    parsed_step_tot = _nonneg_int(raw_step_tot)
+                    if parsed_step_tot is None or parsed_step_tot < t_in + t_out:
+                        return _fail_closed()
+                    step_tot = parsed_step_tot
+
                 saw_token_event = True
-                current = (t_in, t_cached, t_out)
+                current = (t_in, t_cached, t_out, step_tot)
                 if prev_counters is None:
-                    if (t_in, t_cached or 0, t_out) != (0, 0, 0):
+                    if (t_in, t_cached or 0, t_out, step_tot) != (0, 0, 0, 0):
                         rollout_round_trips += 1
                     prev_counters = current
                 else:
-                    if current[0] < prev_counters[0] or current[2] < prev_counters[2]:
+                    if (
+                        current[0] < prev_counters[0]
+                        or current[2] < prev_counters[2]
+                        or current[3] < prev_counters[3]
+                    ):
                         return _fail_closed()
                     if (
                         current[1] is not None
@@ -458,8 +472,18 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
                         return _fail_closed()
                     if (current[1] is None) != (prev_counters[1] is None):
                         file_cache_verified = False
-                    if current != prev_counters:
+                    io_changed = (current[0], current[2], current[3]) != (
+                        prev_counters[0],
+                        prev_counters[2],
+                        prev_counters[3],
+                    )
+                    if io_changed:
                         rollout_round_trips += 1
+                        prev_counters = current
+                    elif current[1] != prev_counters[1]:
+                        # Cache metadata changed/backfilled without any input/output/total change:
+                        # do not count a spurious extra round-trip; mark round-trips unverified unless explicit.
+                        round_trips_verified = False
                         prev_counters = current
                 last_totals = totals
                 last_cached = t_cached
@@ -500,19 +524,24 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
         else:
             effective_cached = None
 
-        if prev_counters is not None and (prev_counters[0], prev_counters[1] or 0, prev_counters[2]) == (0, 0, 0) and rollout_round_trips == 0:
+        if (
+            prev_counters is not None
+            and (prev_counters[0], prev_counters[1] or 0, prev_counters[2], prev_counters[3]) == (0, 0, 0, 0)
+            and rollout_round_trips == 0
+        ):
             rollout_round_trips = 1
 
         explicit_rounds = _nonneg_int(observation.get("request_count"))
         if explicit_rounds is None:
             explicit_rounds = _nonneg_int(observation.get("turn_count"))
-        effective_rounds = (
-            explicit_rounds
-            if explicit_rounds is not None and explicit_rounds > 0
-            else rollout_round_trips
-        )
-        if effective_rounds <= 0:
-            return _fail_closed()
+        if explicit_rounds is not None and explicit_rounds > 0:
+            effective_rounds: int | None = explicit_rounds
+        elif not round_trips_verified:
+            effective_rounds = None
+        else:
+            if rollout_round_trips <= 0:
+                return _fail_closed()
+            effective_rounds = rollout_round_trips
 
         raw_reasoning = (
             last_totals.get("reasoning_output_tokens")
@@ -575,6 +604,7 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
     all_have_reasoning = True
     total_sum = 0
     round_trips_sum = 0
+    all_have_round_trips = True
 
     for (
         inp,
@@ -598,7 +628,10 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
         else:
             all_have_reasoning = False
         total_sum += t_tot
-        round_trips_sum += effective_rounds
+        if effective_rounds is not None:
+            round_trips_sum += effective_rounds
+        else:
+            all_have_round_trips = False
 
     cached_out: int | None = cached_sum if all_have_cache_breakdown else None
     uncached_out: int | None = (prompt_sum - cached_sum) if all_have_cache_breakdown else None
@@ -606,7 +639,7 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
 
     return {
         "session_count": len(by_session),
-        "cli_round_trips": round_trips_sum,
+        "cli_round_trips": round_trips_sum if all_have_round_trips else None,
         "prompt_tokens": prompt_sum,
         "cached_tokens": cached_out,
         "cached_prompt_tokens": cached_out,

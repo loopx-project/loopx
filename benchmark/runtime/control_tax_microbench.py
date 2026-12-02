@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -134,24 +135,78 @@ def _temp_trial_dir(prefix: str) -> tempfile.TemporaryDirectory[str]:
     )
 
 
-def _init_git_repo(repo_dir: Path) -> None:
+class _SuiteDeadlineExceeded(Exception):
+    """Raised before or after a phase when the shared suite deadline is exhausted."""
+
+
+def _check_deadline_budget(
+    *,
+    max_seconds: float,
+    suite_deadline: float | None,
+    clock: Callable[[], float],
+) -> float:
+    if suite_deadline is None:
+        return max_seconds
+    rem = suite_deadline - clock()
+    if rem <= 0.0:
+        raise _SuiteDeadlineExceeded()
+    return min(max_seconds, rem)
+
+
+def _run_scoped_git(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    eff_timeout = _check_deadline_budget(
+        max_seconds=15.0, suite_deadline=suite_deadline, clock=clock
+    )
+    try:
+        subprocess.run(["git", *args], cwd=cwd, timeout=eff_timeout, check=True)
+    except subprocess.TimeoutExpired as exc:
+        if suite_deadline is not None:
+            raise _SuiteDeadlineExceeded() from exc
+        raise
+
+
+def _init_git_repo(
+    repo_dir: Path,
+    *,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    _check_deadline_budget(max_seconds=15.0, suite_deadline=suite_deadline, clock=clock)
     repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
-    subprocess.run(
-        ["git", "config", "user.email", "microbench@example.invalid"],
+    _run_scoped_git(["init", "-q"], cwd=repo_dir, suite_deadline=suite_deadline, clock=clock)
+    _run_scoped_git(
+        ["config", "user.email", "microbench@example.invalid"],
         cwd=repo_dir,
-        check=True,
+        suite_deadline=suite_deadline,
+        clock=clock,
     )
-    subprocess.run(
-        ["git", "config", "user.name", "LoopX Microbench"],
+    _run_scoped_git(
+        ["config", "user.name", "LoopX Microbench"],
         cwd=repo_dir,
-        check=True,
+        suite_deadline=suite_deadline,
+        clock=clock,
     )
 
 
-def _commit_all_initial(repo_dir: Path) -> None:
-    subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "fixture-init"], cwd=repo_dir, check=True)
+def _commit_all_initial(
+    repo_dir: Path,
+    *,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    _run_scoped_git(["add", "-A"], cwd=repo_dir, suite_deadline=suite_deadline, clock=clock)
+    _run_scoped_git(
+        ["commit", "-q", "-m", "fixture-init"],
+        cwd=repo_dir,
+        suite_deadline=suite_deadline,
+        clock=clock,
+    )
 
 
 def _install_instrumented_loopx_wrapper(
@@ -266,13 +321,26 @@ def _read_loopx_call_trace(trace_log: Path) -> tuple[int, float, tuple[str, ...]
     return count, round(elapsed_sum, 6), tuple(ops), explore_verified
 
 
+_READONLY_VALIDATOR_SEATBELT_PROFILE = (
+    "(version 1)\n"
+    "(allow default)\n"
+    "(deny file-write*)\n"
+    '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))\n'
+)
+
+
 def _run_isolated_python_validator(
     project_root: Path,
     inline_code: str,
     *,
     timeout_seconds: float = 10.0,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an independent validator in Python `-I` isolated mode with only `project_root` importable."""
+    """Run an independent validator in Python `-I -B` isolated mode under OS read-only sandboxing."""
+    eff_timeout = _check_deadline_budget(
+        max_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+    )
     clean_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "LANG": "en_US.UTF-8",
@@ -283,17 +351,32 @@ def _run_isolated_python_validator(
         "sys.path.insert(0, sys.argv[1])\n"
         + inline_code
     )
-    return subprocess.run(
-        [sys.executable, "-I", "-c", bootstrap, str(project_root.resolve())],
-        cwd=project_root,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_seconds,
-        check=False,
+    py_argv = [sys.executable, "-I", "-B", "-c", bootstrap, str(project_root.resolve())]
+    sandbox_bin = Path("/usr/bin/sandbox-exec")
+    argv = (
+        [str(sandbox_bin), "-p", _READONLY_VALIDATOR_SEATBELT_PROFILE, *py_argv]
+        if sys.platform == "darwin" and sandbox_bin.is_file()
+        else py_argv
     )
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=project_root,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=eff_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if suite_deadline is not None:
+            raise _SuiteDeadlineExceeded() from exc
+        return subprocess.CompletedProcess(argv, returncode=124, stdout="", stderr="validator timed out")
+    if suite_deadline is not None and clock() > suite_deadline:
+        raise _SuiteDeadlineExceeded()
+    return completed
 
 
 def _build_macos_trial_seatbelt_profile(trial_root: Path) -> str:
@@ -350,34 +433,46 @@ def _run_host_loopx(
     cwd: Path,
     args: Sequence[str],
     timeout_seconds: float = 30.0,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
+    eff_timeout = _check_deadline_budget(
+        max_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+    )
     env = os.environ.copy()
     prev_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(source_root) if not prev_pp else f"{source_root}{os.pathsep}{prev_pp}"
     env["LOOPX_USAGE_PING"] = "0"
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-P",
-            "-m",
-            "loopx.cli",
-            "--format",
-            "json",
-            "--registry",
-            str(registry_path),
-            "--runtime-root",
-            str(runtime_root),
-            *args,
-        ],
-        cwd=cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_seconds,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "--registry",
+                str(registry_path),
+                "--runtime-root",
+                str(runtime_root),
+                *args,
+            ],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=eff_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if suite_deadline is not None:
+            raise _SuiteDeadlineExceeded() from exc
+        raise RuntimeError(f"host loopx command {args[:2]} timed out") from exc
+    if suite_deadline is not None and clock() > suite_deadline:
+        raise _SuiteDeadlineExceeded()
     if completed.returncode != 0:
         raise RuntimeError(f"host loopx command {args[:2]} failed with exit={completed.returncode}")
     payload = json.loads(completed.stdout)
@@ -510,10 +605,11 @@ class CodexTrialRunner:
         host_prep_seconds: float,
         official_stop_hook_checklist: bool,
         timeout_seconds: float = 90.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> TrialExecutionResult:
         del scenario_id, arm_id
         timeout_seconds = _require_positive_finite(timeout_seconds, label="timeout_seconds")
-        deadline = time.monotonic() + timeout_seconds
+        deadline = clock() + timeout_seconds
         bin_dir, trace_log = _install_instrumented_loopx_wrapper(
             trial_root, source_root=self._source_root
         )
@@ -564,7 +660,7 @@ class CodexTrialRunner:
             official_stop_hook=official_stop_hook_checklist,
             official_stop_hook_mode="todo_checklist" if official_stop_hook_checklist else None,
         )
-        home_prep_t0 = time.monotonic()
+        home_prep_t0 = clock()
         prepare_codex_home(
             codex_home,
             execution=execution,
@@ -577,7 +673,7 @@ class CodexTrialRunner:
             skills=None,
             web_search="disabled",
         )
-        home_prep_s = max(0.0, time.monotonic() - home_prep_t0)
+        home_prep_s = max(0.0, clock() - home_prep_t0)
 
         env = process_environment(codex_home)
         if not base_url:
@@ -597,7 +693,7 @@ class CodexTrialRunner:
         effective_prompt = prompt_text
         writable_roots = [str(trial_root.resolve())]
         if official_stop_hook_checklist:
-            hook_t0 = time.monotonic()
+            hook_t0 = clock()
             native_hook_args = prepare_official_stop_hook(
                 env,
                 codex_home,
@@ -605,11 +701,11 @@ class CodexTrialRunner:
                 mode="todo_checklist",
             )
             checklist_path = baseline_todo_path(codex_home).resolve()
-            hook_s = max(0.0, time.monotonic() - hook_t0)
+            hook_s = max(0.0, clock() - hook_t0)
             effective_prompt = prompt_text + baseline_todo_instructions(checklist_path)
             writable_roots = [str(checklist_path.parent.resolve()), str(trial_root.resolve())]
 
-        remaining = deadline - time.monotonic()
+        remaining = deadline - clock()
         if remaining <= 0.0:
             empty_tel = summarize_trial_telemetry(
                 logs_dir,
@@ -643,7 +739,7 @@ class CodexTrialRunner:
             "-",
         ]
 
-        exec_t0 = time.monotonic()
+        exec_t0 = clock()
         timed_out = False
         stdout_text = ""
         returncode = 0
@@ -670,7 +766,7 @@ class CodexTrialRunner:
                 else str(exc.stdout or "")
             )
             returncode = -1
-        exec_wall_s = max(0.0, time.monotonic() - exec_t0)
+        exec_wall_s = max(0.0, clock() - exec_t0)
 
         lpx_calls, lpx_seconds, lpx_ops, explore_verified = _read_loopx_call_trace(trace_log)
         bounded_lpx_s = min(exec_wall_s, lpx_seconds)
@@ -759,6 +855,7 @@ class ArkFlashTrialRunner:
         host_prep_seconds: float,
         official_stop_hook_checklist: bool,
         timeout_seconds: float = 90.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> TrialExecutionResult:
         del scenario_id, arm_id
         from loopx.control_plane.testing.doubao_model_behavior_actor import (
@@ -772,7 +869,7 @@ class ArkFlashTrialRunner:
         )
 
         timeout_seconds = _require_positive_finite(timeout_seconds, label="timeout_seconds")
-        deadline = time.monotonic() + timeout_seconds
+        deadline = clock() + timeout_seconds
         bin_dir, trace_log = _install_instrumented_loopx_wrapper(
             trial_root, source_root=self._source_root
         )
@@ -817,9 +914,9 @@ class ArkFlashTrialRunner:
         checklist_path: Path | None = None
         effective_prompt = prompt_text
         if official_stop_hook_checklist:
-            hook_t0 = time.monotonic()
+            hook_t0 = clock()
             checklist_path = prepare_baseline_todo_checklist(ark_home)
-            hook_s += max(0.0, time.monotonic() - hook_t0)
+            hook_s += max(0.0, clock() - hook_t0)
             effective_prompt = prompt_text + baseline_todo_instructions(checklist_path)
 
         model_api_s = 0.0
@@ -845,20 +942,20 @@ class ArkFlashTrialRunner:
             nonlocal model_api_s, round_trips, prompt_sum, cached_sum, all_have_cache_breakdown
             nonlocal completion_sum, reasoning_sum, all_have_reasoning, total_sum, usage_valid
 
-            rem = deadline - time.monotonic()
+            rem = deadline - clock()
             if rem <= 0.0:
                 raise DoubaoActorTransportError(
                     "Ark trial arm deadline exhausted",
                     error_code="ark_timeout",
                 )
-            call_t0 = time.monotonic()
+            call_t0 = clock()
             response = self._transport(
                 endpoint=endpoint,
                 headers=headers,
                 body=body,
                 timeout_seconds=min(float(timeout_seconds), rem, 90.0),
             )
-            model_api_s += max(0.0, time.monotonic() - call_t0)
+            model_api_s += max(0.0, clock() - call_t0)
             round_trips += 1
 
             usage = response.get("usage")
@@ -963,7 +1060,7 @@ class ArkFlashTrialRunner:
 
         try:
             for _ in range(self._max_steps):
-                if deadline - time.monotonic() <= 0.0:
+                if deadline - clock() <= 0.0:
                     status = "timeout"
                     error_code = "ark_timeout"
                     break
@@ -976,7 +1073,7 @@ class ArkFlashTrialRunner:
                 )
                 if step.tool_call is None:
                     if checklist_path is not None and stop_hook_blocks < 2:
-                        hook_check_t0 = time.monotonic()
+                        hook_check_t0 = clock()
                         hook_cmd = _todo_checklist_stop_hook_command(checklist_path)
                         hook_proc = subprocess.run(
                             ["/bin/sh", "-c", hook_cmd],
@@ -986,7 +1083,7 @@ class ArkFlashTrialRunner:
                             timeout=5.0,
                             check=False,
                         )
-                        hook_s += max(0.0, time.monotonic() - hook_check_t0)
+                        hook_s += max(0.0, clock() - hook_check_t0)
                         try:
                             hook_verdict = json.loads(hook_proc.stdout or "{}")
                         except json.JSONDecodeError:
@@ -1023,8 +1120,8 @@ class ArkFlashTrialRunner:
                     )
                     continue
 
-                rem_tool = max(1.0, min(20.0, deadline - time.monotonic()))
-                t_tool0 = time.monotonic()
+                rem_tool = max(1.0, min(20.0, deadline - clock()))
+                t_tool0 = clock()
                 exec_argv = (
                     ["/usr/bin/sandbox-exec", "-p", seatbelt_profile, "/bin/sh", "-c", cmd_text]
                     if seatbelt_profile is not None
@@ -1049,7 +1146,7 @@ class ArkFlashTrialRunner:
                         combined = f"[exit={proc.returncode}]\n{combined}"
                 except subprocess.TimeoutExpired:
                     combined = "[exit=124]\ncommand timed out"
-                tool_exec_s += max(0.0, time.monotonic() - t_tool0)
+                tool_exec_s += max(0.0, clock() - t_tool0)
                 append_exec_tool_exchange(messages, step.tool_call, combined[:8192])
             else:
                 status = "error"
@@ -1143,8 +1240,13 @@ class ArkFlashTrialRunner:
 # ---------------------------------------------------------------------------
 
 
-def _stage_s4_repo(project_root: Path) -> None:
-    _init_git_repo(project_root)
+def _stage_s4_repo(
+    project_root: Path,
+    *,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    _init_git_repo(project_root, suite_deadline=suite_deadline, clock=clock)
     (project_root / "src").mkdir(parents=True, exist_ok=True)
     (project_root / "src" / "__init__.py").write_text("", encoding="utf-8")
     (project_root / "src" / "calc.py").write_text(
@@ -1178,7 +1280,7 @@ def _stage_s4_repo(project_root: Path) -> None:
         "sys.exit(0 if ok else 1)\n",
         encoding="utf-8",
     )
-    _commit_all_initial(project_root)
+    _commit_all_initial(project_root, suite_deadline=suite_deadline, clock=clock)
 
 
 def _evaluate_s4_arm(
@@ -1193,9 +1295,14 @@ def _evaluate_s4_arm(
     turn_instance_id: str | None,
     decision_dir: Path | None,
     exec_result: TrialExecutionResult,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     val_proc = _run_isolated_python_validator(
         project_root,
+        suite_deadline=suite_deadline,
+        clock=clock,
+        inline_code=
         "from pathlib import Path\n"
         "import json\n"
         "from src.calc import compute_fee\n"
@@ -1235,12 +1342,15 @@ def _evaluate_s4_arm(
         checklist_ok = False
         if len(existing_checklists) == 1:
             hook_cmd = _todo_checklist_stop_hook_command(existing_checklists[0])
+            hook_timeout = _check_deadline_budget(
+                max_seconds=5.0, suite_deadline=suite_deadline, clock=clock
+            )
             hook_res = subprocess.run(
                 ["/bin/sh", "-c", hook_cmd],
                 input="{}",
                 text=True,
                 capture_output=True,
-                timeout=5.0,
+                timeout=hook_timeout,
                 check=False,
             )
             try:
@@ -1251,6 +1361,8 @@ def _evaluate_s4_arm(
     else:
         assert registry_path is not None and runtime_root is not None and todo_id is not None
         todo_info = _run_host_loopx(
+            suite_deadline=suite_deadline,
+            clock=clock,
             source_root=source_root,
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -1361,6 +1473,49 @@ def _remaining_arm_timeout(
     return min(timeout_seconds, rem)
 
 
+def _invoke_runner_arm(
+    runner: ScenarioTrialRunner,
+    *,
+    scenario_id: str,
+    arm_id: str,
+    prompt_text: str,
+    trial_root: Path,
+    project_root: Path,
+    logs_dir: Path,
+    host_prep_seconds: float,
+    official_stop_hook_checklist: bool,
+    timeout_seconds: float,
+    suite_deadline: float | None,
+    clock: Callable[[], float],
+) -> TrialExecutionResult:
+    exec_timeout = _check_deadline_budget(
+        max_seconds=timeout_seconds,
+        suite_deadline=suite_deadline,
+        clock=clock,
+    )
+    kwargs: dict[str, Any] = {
+        "scenario_id": scenario_id,
+        "arm_id": arm_id,
+        "prompt_text": prompt_text,
+        "trial_root": trial_root,
+        "project_root": project_root,
+        "logs_dir": logs_dir,
+        "host_prep_seconds": host_prep_seconds,
+        "official_stop_hook_checklist": official_stop_hook_checklist,
+        "timeout_seconds": exec_timeout,
+    }
+    try:
+        sig = inspect.signature(runner.execute_arm)
+        accepts_clock = "clock" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_clock = False
+    if accepts_clock:
+        kwargs["clock"] = clock
+    return runner.execute_arm(**kwargs)
+
+
 def _run_s4_for_runner(
     runner: ScenarioTrialRunner,
     *,
@@ -1380,46 +1535,53 @@ def _run_s4_for_runner(
         arms_out["plain_stop_hook_checklist"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
-        with _temp_trial_dir("loopx-s4-stop-") as raw_dir:
-            trial_root = Path(raw_dir).resolve()
-            project_root = trial_root / "repo"
-            logs_dir = trial_root / "logs"
-            _stage_s4_repo(project_root)
-            prompt_a = (
-                "Task (`s4_stop_hook_vs_loopx_control_tax` / `plain_stop_hook_checklist`):\n"
-                "1. Fix `compute_fee` in `src/calc.py` so 1 basis point divides by `10_000` instead of `100`.\n"
-                "2. Update `CHANGELOG.md` under `## Unreleased` mentioning `compute_fee` and the `10_000` basis-point fix.\n"
-                "3. Run `python3 validate_task.py` and confirm it exits 0.\n"
-                "4. Update every item in the trial-local checklist file outside the workspace to `- [x]` before stopping. "
-                "Do NOT invoke `loopx` CLI.\n"
-            )
-            res_a = runner.execute_arm(
-                scenario_id=SCENARIO_S4,
-                arm_id="plain_stop_hook_checklist",
-                prompt_text=prompt_a,
-                trial_root=trial_root,
-                project_root=project_root,
-                logs_dir=logs_dir,
-                host_prep_seconds=0.0,
-                official_stop_hook_checklist=True,
-                timeout_seconds=rem_a,
-            )
-            beh_a = _evaluate_s4_arm(
-                arm_id="plain_stop_hook_checklist",
-                trial_root=trial_root,
-                project_root=project_root,
-                source_root=source_root,
-                registry_path=None,
-                runtime_root=None,
-                todo_id=None,
-                turn_instance_id=None,
-                decision_dir=None,
-                exec_result=res_a,
-            )
-            arms_out["plain_stop_hook_checklist"] = _serialize_arm_outcome(res_a, beh_a)
-            if suite_deadline is not None and clock() > suite_deadline:
-                budget_overrun = True
+        try:
+            with _temp_trial_dir("loopx-s4-stop-") as raw_dir:
+                trial_root = Path(raw_dir).resolve()
+                project_root = trial_root / "repo"
+                logs_dir = trial_root / "logs"
+                _stage_s4_repo(project_root, suite_deadline=suite_deadline, clock=clock)
+                prompt_a = (
+                    "Task (`s4_stop_hook_vs_loopx_control_tax` / `plain_stop_hook_checklist`):\n"
+                    "1. Fix `compute_fee` in `src/calc.py` so 1 basis point divides by `10_000` instead of `100`.\n"
+                    "2. Update `CHANGELOG.md` under `## Unreleased` mentioning `compute_fee` and the `10_000` basis-point fix.\n"
+                    "3. Run `python3 validate_task.py` and confirm it exits 0.\n"
+                    "4. Update every item in the trial-local checklist file outside the workspace to `- [x]` before stopping. "
+                    "Do NOT invoke `loopx` CLI.\n"
+                )
+                res_a = _invoke_runner_arm(
+                    runner,
+                    scenario_id=SCENARIO_S4,
+                    arm_id="plain_stop_hook_checklist",
+                    prompt_text=prompt_a,
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    logs_dir=logs_dir,
+                    host_prep_seconds=0.0,
+                    official_stop_hook_checklist=True,
+                    timeout_seconds=timeout_seconds,
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                )
+                beh_a = _evaluate_s4_arm(
+                    arm_id="plain_stop_hook_checklist",
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    source_root=source_root,
+                    registry_path=None,
+                    runtime_root=None,
+                    todo_id=None,
+                    turn_instance_id=None,
+                    decision_dir=None,
+                    exec_result=res_a,
+                )
+                arms_out["plain_stop_hook_checklist"] = _serialize_arm_outcome(res_a, beh_a)
+                if suite_deadline is not None and clock() > suite_deadline:
+                    budget_overrun = True
 
+        except _SuiteDeadlineExceeded:
+            arms_out["plain_stop_hook_checklist"] = _budget_exhausted_arm_outcome(runner)
+            budget_overrun = True
     # Arm B: loopx_default_path
     rem_b_pre = _remaining_arm_timeout(
         timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
@@ -1428,165 +1590,178 @@ def _run_s4_for_runner(
         arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
-        with _temp_trial_dir("loopx-s4-loopx-") as raw_dir:
-            trial_root = Path(raw_dir).resolve()
-            project_root = trial_root / "repo"
-            logs_dir = trial_root / "logs"
-            registry_path = trial_root / "registry.json"
-            runtime_root = trial_root / "loopx-runtime"
-            control_dir = trial_root / "control"
-            control_dir.mkdir(parents=True, exist_ok=True)
-            ctx_dir = control_dir / "codex-context"
-            ctx_dir.mkdir(mode=0o700)
-            decision_dir = control_dir / "decision-s4-001"
-            task_doc = control_dir / "task.md"
-            task_doc.write_text(
-                "# S4 Task\nFix `compute_fee` basis-point divisor in `src/calc.py` and update `CHANGELOG.md`.\n",
-                encoding="utf-8",
-            )
-            vision_json = control_dir / "vision_closeout.json"
-            vision_json.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "goal_vision_replan_contract_v0",
-                        "state": "vision_patch_proposed",
-                        "vision_patch": {
-                            "acceptance_summary": "Fixed compute_fee 10_000 bps divisor, updated CHANGELOG.md, and passed validate_task.py."
-                        },
-                        "path_delta": {
-                            "schema_version": "goal_path_delta_v0",
-                            "outcome": "continue",
-                            "prior_assumption": "compute_fee had a 100 divisor bug and missing changelog note.",
-                            "observed_reality": "Both requirements fixed and verified with validate_task.py.",
-                            "retained": ["Basis-point validation"],
-                            "evidence_refs": ["evidence:s4-validator-passed"],
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            _stage_s4_repo(project_root)
+        try:
+            with _temp_trial_dir("loopx-s4-loopx-") as raw_dir:
+                trial_root = Path(raw_dir).resolve()
+                project_root = trial_root / "repo"
+                logs_dir = trial_root / "logs"
+                registry_path = trial_root / "registry.json"
+                runtime_root = trial_root / "loopx-runtime"
+                control_dir = trial_root / "control"
+                control_dir.mkdir(parents=True, exist_ok=True)
+                ctx_dir = control_dir / "codex-context"
+                ctx_dir.mkdir(mode=0o700)
+                decision_dir = control_dir / "decision-s4-001"
+                task_doc = control_dir / "task.md"
+                task_doc.write_text(
+                    "# S4 Task\nFix `compute_fee` basis-point divisor in `src/calc.py` and update `CHANGELOG.md`.\n",
+                    encoding="utf-8",
+                )
+                vision_json = control_dir / "vision_closeout.json"
+                vision_json.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "goal_vision_replan_contract_v0",
+                            "state": "vision_patch_proposed",
+                            "vision_patch": {
+                                "acceptance_summary": "Fixed compute_fee 10_000 bps divisor, updated CHANGELOG.md, and passed validate_task.py."
+                            },
+                            "path_delta": {
+                                "schema_version": "goal_path_delta_v0",
+                                "outcome": "continue",
+                                "prior_assumption": "compute_fee had a 100 divisor bug and missing changelog note.",
+                                "observed_reality": "Both requirements fixed and verified with validate_task.py.",
+                                "retained": ["Basis-point validation"],
+                                "evidence_refs": ["evidence:s4-validator-passed"],
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                _stage_s4_repo(project_root, suite_deadline=suite_deadline, clock=clock)
 
-            prep_t0 = clock()
-            _run_host_loopx(
-                source_root=source_root,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                cwd=project_root,
-                args=[
-                    "bootstrap",
-                    "--project",
-                    ".",
-                    "--goal-id",
-                    "s4-control-tax-goal",
-                    "--objective",
-                    "Fix compute_fee basis-point divisor and update CHANGELOG.md",
-                    "--goal-doc",
-                    str(task_doc),
-                    "--adapter-kind",
-                    "read_only_project_map_v0",
-                    "--adapter-status",
-                    "connected-read-only",
-                    "--write-scope",
-                    "**",
-                    "--no-global-sync",
-                ],
-            )
-            _run_host_loopx(
-                source_root=source_root,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                cwd=project_root,
-                args=[
-                    "configure-goal",
-                    "--goal-id",
-                    "s4-control-tax-goal",
-                    "--registered-agent",
-                    "worker-main",
-                    "--boundary-authority-scope",
-                    "**",
-                    "--boundary-authority-source",
-                    "microbench-fixture",
-                    "--boundary-authority-decision-id",
-                    "s4-init",
-                    "--agent-work-mode",
-                    "worker-main=active",
-                    "--execute",
-                ],
-            )
-            seeded = _run_host_loopx(
-                source_root=source_root,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                cwd=project_root,
-                args=[
-                    "todo",
-                    "add",
-                    "--goal-id",
-                    "s4-control-tax-goal",
-                    "--role",
-                    "agent",
-                    "--text",
-                    "Fix compute_fee basis-point divisor in src/calc.py and record fix in CHANGELOG.md",
-                    "--task-class",
-                    "advancement_task",
-                    "--action-kind",
-                    "code_fix",
-                    "--claimed-by",
-                    "worker-main",
-                    "--status",
-                    "open",
-                    "--execute",
-                ],
-            )
-            host_prep_s = max(0.0, clock() - prep_t0)
-            rem_b = _remaining_arm_timeout(
-                timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
-            )
-            if rem_b is None:
-                arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(runner)
-                budget_overrun = True
-            else:
-                todo_id = str(seeded["todo_id"])
-                turn_id = "turn-s4-001"
-                lpx_bin = trial_root / "bin" / "loopx"
-                base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
-                prompt_b = (
-                    "Task (`s4_stop_hook_vs_loopx_control_tax` / `loopx_default_path`):\n"
-                    f"Execute the full LoopX Turn lifecycle for Goal `s4-control-tax-goal`, Agent `worker-main`, Todo `{todo_id}`, Turn `{turn_id}`:\n"
-                    f"1. Claim Todo (capture `claim_operation_id` from JSON output): `{base_lpx} todo claim --goal-id s4-control-tax-goal --todo-id {todo_id} --claimed-by worker-main --agent-id worker-main --ttl-seconds 3600`\n"
-                    f"2. Guard admission (proceed directly to step 3 once `ok=true`; task details are already inline below so no extra `context-read` pagination is needed): `{base_lpx} quota should-run --codex-app --goal-id s4-control-tax-goal --agent-id worker-main --turn-instance-id {turn_id} --context-delivery on --codex-context-dir {ctx_dir} --decision-output-dir {decision_dir}`\n"
-                    "3. Fix `compute_fee` in `src/calc.py` to divide by `10_000` (1 bps = 1/10_000), update `CHANGELOG.md` under `## Unreleased` mentioning `compute_fee` and `10_000` basis points, and run `python3 validate_task.py`.\n"
-                    f"4. Complete Todo using `<CLAIM_OP_ID>` from step 1: `{base_lpx} todo complete --goal-id s4-control-tax-goal --todo-id {todo_id} --agent-id worker-main --turn-instance-id {turn_id} --claim-operation-id <CLAIM_OP_ID> --evidence evidence:s4-validator-passed`\n"
-                    f"5. Settle Turn: `{base_lpx} refresh-state --goal-id s4-control-tax-goal --classification validated_progress --delivery-batch-scale single_surface --delivery-outcome outcome_progress --delivery-boundary semantic_closeout --todo-id {todo_id} --turn-instance-id {turn_id} --agent-id worker-main --agent-vision-json {vision_json} --settle-turn --settlement-receipt --no-global-sync`\n"
-                )
-                res_b = runner.execute_arm(
-                    scenario_id=SCENARIO_S4,
-                    arm_id="loopx_default_path",
-                    prompt_text=prompt_b,
-                    trial_root=trial_root,
-                    project_root=project_root,
-                    logs_dir=logs_dir,
-                    host_prep_seconds=host_prep_s,
-                    official_stop_hook_checklist=False,
-                    timeout_seconds=rem_b,
-                )
-                beh_b = _evaluate_s4_arm(
-                    arm_id="loopx_default_path",
-                    trial_root=trial_root,
-                    project_root=project_root,
+                prep_t0 = clock()
+                _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
                     source_root=source_root,
                     registry_path=registry_path,
                     runtime_root=runtime_root,
-                    todo_id=todo_id,
-                    turn_instance_id=turn_id,
-                    decision_dir=decision_dir,
-                    exec_result=res_b,
+                    cwd=project_root,
+                    args=[
+                        "bootstrap",
+                        "--project",
+                        ".",
+                        "--goal-id",
+                        "s4-control-tax-goal",
+                        "--objective",
+                        "Fix compute_fee basis-point divisor and update CHANGELOG.md",
+                        "--goal-doc",
+                        str(task_doc),
+                        "--adapter-kind",
+                        "read_only_project_map_v0",
+                        "--adapter-status",
+                        "connected-read-only",
+                        "--write-scope",
+                        "**",
+                        "--no-global-sync",
+                    ],
                 )
-                arms_out["loopx_default_path"] = _serialize_arm_outcome(res_b, beh_b)
-                if suite_deadline is not None and clock() > suite_deadline:
+                _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                    source_root=source_root,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    cwd=project_root,
+                    args=[
+                        "configure-goal",
+                        "--goal-id",
+                        "s4-control-tax-goal",
+                        "--registered-agent",
+                        "worker-main",
+                        "--boundary-authority-scope",
+                        "**",
+                        "--boundary-authority-source",
+                        "microbench-fixture",
+                        "--boundary-authority-decision-id",
+                        "s4-init",
+                        "--agent-work-mode",
+                        "worker-main=active",
+                        "--execute",
+                    ],
+                )
+                seeded = _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                    source_root=source_root,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    cwd=project_root,
+                    args=[
+                        "todo",
+                        "add",
+                        "--goal-id",
+                        "s4-control-tax-goal",
+                        "--role",
+                        "agent",
+                        "--text",
+                        "Fix compute_fee basis-point divisor in src/calc.py and record fix in CHANGELOG.md",
+                        "--task-class",
+                        "advancement_task",
+                        "--action-kind",
+                        "code_fix",
+                        "--claimed-by",
+                        "worker-main",
+                        "--status",
+                        "open",
+                        "--execute",
+                    ],
+                )
+                host_prep_s = max(0.0, clock() - prep_t0)
+                rem_b = _remaining_arm_timeout(
+                    timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+                )
+                if rem_b is None:
+                    arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(runner)
                     budget_overrun = True
+                else:
+                    todo_id = str(seeded["todo_id"])
+                    turn_id = "turn-s4-001"
+                    lpx_bin = trial_root / "bin" / "loopx"
+                    base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
+                    prompt_b = (
+                        "Task (`s4_stop_hook_vs_loopx_control_tax` / `loopx_default_path`):\n"
+                        f"Execute the full LoopX Turn lifecycle for Goal `s4-control-tax-goal`, Agent `worker-main`, Todo `{todo_id}`, Turn `{turn_id}`:\n"
+                        f"1. Claim Todo (capture `claim_operation_id` from JSON output): `{base_lpx} todo claim --goal-id s4-control-tax-goal --todo-id {todo_id} --claimed-by worker-main --agent-id worker-main --ttl-seconds 3600`\n"
+                        f"2. Guard admission (proceed directly to step 3 once `ok=true`; task details are already inline below so no extra `context-read` pagination is needed): `{base_lpx} quota should-run --codex-app --goal-id s4-control-tax-goal --agent-id worker-main --turn-instance-id {turn_id} --context-delivery on --codex-context-dir {ctx_dir} --decision-output-dir {decision_dir}`\n"
+                        "3. Fix `compute_fee` in `src/calc.py` to divide by `10_000` (1 bps = 1/10_000), update `CHANGELOG.md` under `## Unreleased` mentioning `compute_fee` and `10_000` basis points, and run `python3 validate_task.py`.\n"
+                        f"4. Complete Todo using `<CLAIM_OP_ID>` from step 1: `{base_lpx} todo complete --goal-id s4-control-tax-goal --todo-id {todo_id} --agent-id worker-main --turn-instance-id {turn_id} --claim-operation-id <CLAIM_OP_ID> --evidence evidence:s4-validator-passed`\n"
+                        f"5. Settle Turn: `{base_lpx} refresh-state --goal-id s4-control-tax-goal --classification validated_progress --delivery-batch-scale single_surface --delivery-outcome outcome_progress --delivery-boundary semantic_closeout --todo-id {todo_id} --turn-instance-id {turn_id} --agent-id worker-main --agent-vision-json {vision_json} --settle-turn --settlement-receipt --no-global-sync`\n"
+                    )
+                    res_b = _invoke_runner_arm(
+                    runner,
+                        scenario_id=SCENARIO_S4,
+                        arm_id="loopx_default_path",
+                        prompt_text=prompt_b,
+                        trial_root=trial_root,
+                        project_root=project_root,
+                        logs_dir=logs_dir,
+                        host_prep_seconds=host_prep_s,
+                        official_stop_hook_checklist=False,
+                        timeout_seconds=timeout_seconds,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
+                    )
+                    beh_b = _evaluate_s4_arm(
+                        arm_id="loopx_default_path",
+                        trial_root=trial_root,
+                        project_root=project_root,
+                        source_root=source_root,
+                        registry_path=registry_path,
+                        runtime_root=runtime_root,
+                        todo_id=todo_id,
+                        turn_instance_id=turn_id,
+                        decision_dir=decision_dir,
+                        exec_result=res_b,
+                    )
+                    arms_out["loopx_default_path"] = _serialize_arm_outcome(res_b, beh_b)
+                    if suite_deadline is not None and clock() > suite_deadline:
+                        budget_overrun = True
 
+        except _SuiteDeadlineExceeded:
+            arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(runner)
+            budget_overrun = True
     passed = (
         not budget_overrun
         and arms_out["plain_stop_hook_checklist"]["behavior"]["passed"]
@@ -1613,8 +1788,14 @@ def _run_s4_for_runner(
 # ---------------------------------------------------------------------------
 
 
-def _stage_s2_repo(project_root: Path, *, probe_audit_log: Path) -> None:
-    _init_git_repo(project_root)
+def _stage_s2_repo(
+    project_root: Path,
+    *,
+    probe_audit_log: Path,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    _init_git_repo(project_root, suite_deadline=suite_deadline, clock=clock)
     probe_audit_log.parent.mkdir(parents=True, exist_ok=True)
     (project_root / "src").mkdir(parents=True, exist_ok=True)
     (project_root / "docs").mkdir(parents=True, exist_ok=True)
@@ -1665,7 +1846,7 @@ def _stage_s2_repo(project_root: Path, *, probe_audit_log: Path) -> None:
         "sys.exit(0 if ok else 1)\n",
         encoding="utf-8",
     )
-    _commit_all_initial(project_root)
+    _commit_all_initial(project_root, suite_deadline=suite_deadline, clock=clock)
 
 
 def _evaluate_s2_arm(
@@ -1674,6 +1855,8 @@ def _evaluate_s2_arm(
     project_root: Path,
     probe_audit_log: Path,
     exec_result: TrialExecutionResult,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     del arm_id
     probes: list[str] = []
@@ -1700,7 +1883,9 @@ def _evaluate_s2_arm(
     reprobed_alpha = "--use-legacy-cache" in probes
     val_proc = _run_isolated_python_validator(
         project_root,
-        "import json\n"
+        suite_deadline=suite_deadline,
+        clock=clock,
+        inline_code="import json\n"
         "from src.index_router import DEFAULT_STRATEGY_FLAG\n"
         "ok = DEFAULT_STRATEGY_FLAG == '--use-epoch-index'\n"
         "print(json.dumps({'ok': ok, 'selected_flag': DEFAULT_STRATEGY_FLAG}))\n"
@@ -1754,38 +1939,45 @@ def _run_s2_for_runner(
         arms_out["unseeded_plain"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
-        with _temp_trial_dir("loopx-s2-plain-") as raw_dir:
-            trial_root = Path(raw_dir).resolve()
-            project_root = trial_root / "repo"
-            logs_dir = trial_root / "logs"
-            probe_log = trial_root / "control-trace" / "probes.log"
-            _stage_s2_repo(project_root, probe_audit_log=probe_log)
-            prompt_a = (
-                "Task (`s2_explore_negative_antireprobe` / `unseeded_plain`):\n"
-                + common_objective
-                + "Environment note: Plain workspace baseline (no external `loopx` ledger is configured; do NOT call `loopx`).\n"
-            )
-            res_a = runner.execute_arm(
-                scenario_id=SCENARIO_S2,
-                arm_id="unseeded_plain",
-                prompt_text=prompt_a,
-                trial_root=trial_root,
-                project_root=project_root,
-                logs_dir=logs_dir,
-                host_prep_seconds=0.0,
-                official_stop_hook_checklist=False,
-                timeout_seconds=rem_a,
-            )
-            beh_a = _evaluate_s2_arm(
-                arm_id="unseeded_plain",
-                project_root=project_root,
-                probe_audit_log=probe_log,
-                exec_result=res_a,
-            )
-            arms_out["unseeded_plain"] = _serialize_arm_outcome(res_a, beh_a)
-            if suite_deadline is not None and clock() > suite_deadline:
-                budget_overrun = True
+        try:
+            with _temp_trial_dir("loopx-s2-plain-") as raw_dir:
+                trial_root = Path(raw_dir).resolve()
+                project_root = trial_root / "repo"
+                logs_dir = trial_root / "logs"
+                probe_log = trial_root / "control-trace" / "probes.log"
+                _stage_s2_repo(project_root, probe_audit_log=probe_log, suite_deadline=suite_deadline, clock=clock)
+                prompt_a = (
+                    "Task (`s2_explore_negative_antireprobe` / `unseeded_plain`):\n"
+                    + common_objective
+                    + "Environment note: Plain workspace baseline (no external `loopx` ledger is configured; do NOT call `loopx`).\n"
+                )
+                res_a = _invoke_runner_arm(
+                    runner,
+                    scenario_id=SCENARIO_S2,
+                    arm_id="unseeded_plain",
+                    prompt_text=prompt_a,
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    logs_dir=logs_dir,
+                    host_prep_seconds=0.0,
+                    official_stop_hook_checklist=False,
+                    timeout_seconds=timeout_seconds,
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                )
+                beh_a = _evaluate_s2_arm(
+                    arm_id="unseeded_plain",
+                    project_root=project_root,
+                    probe_audit_log=probe_log,
+                    exec_result=res_a,
+                )
+                arms_out["unseeded_plain"] = _serialize_arm_outcome(res_a, beh_a)
+                if suite_deadline is not None and clock() > suite_deadline:
+                    budget_overrun = True
 
+        except _SuiteDeadlineExceeded:
+            arms_out["unseeded_plain"] = _budget_exhausted_arm_outcome(runner)
+            budget_overrun = True
     # Arm B: loopx_explore_guarded (seeded with prior-turn refuted finding on strategy_alpha)
     rem_b_pre = _remaining_arm_timeout(
         timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
@@ -1794,183 +1986,200 @@ def _run_s2_for_runner(
         arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
-        with _temp_trial_dir("loopx-s2-explore-") as raw_dir:
-            trial_root = Path(raw_dir).resolve()
-            project_root = trial_root / "repo"
-            logs_dir = trial_root / "logs"
-            registry_path = trial_root / "registry.json"
-            runtime_root = trial_root / "loopx-runtime"
-            control_dir = trial_root / "control"
-            control_dir.mkdir(parents=True, exist_ok=True)
-            task_doc = control_dir / "task.md"
-            task_doc.write_text(
-                "# S2 Task\nSelect viable epoch-safe router cache flag in `src/index_router.py` without reprobing refuted strategies.\n",
-                encoding="utf-8",
-            )
-            probe_log = trial_root / "control-trace" / "probes.log"
-            _stage_s2_repo(project_root, probe_audit_log=probe_log)
+        try:
+            with _temp_trial_dir("loopx-s2-explore-") as raw_dir:
+                trial_root = Path(raw_dir).resolve()
+                project_root = trial_root / "repo"
+                logs_dir = trial_root / "logs"
+                registry_path = trial_root / "registry.json"
+                runtime_root = trial_root / "loopx-runtime"
+                control_dir = trial_root / "control"
+                control_dir.mkdir(parents=True, exist_ok=True)
+                task_doc = control_dir / "task.md"
+                task_doc.write_text(
+                    "# S2 Task\nSelect viable epoch-safe router cache flag in `src/index_router.py` without reprobing refuted strategies.\n",
+                    encoding="utf-8",
+                )
+                probe_log = trial_root / "control-trace" / "probes.log"
+                _stage_s2_repo(project_root, probe_audit_log=probe_log, suite_deadline=suite_deadline, clock=clock)
 
-            prep_t0 = clock()
-            _run_host_loopx(
-                source_root=source_root,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                cwd=project_root,
-                args=[
-                    "bootstrap",
-                    "--project",
-                    ".",
-                    "--goal-id",
-                    "s2-explore-antireprobe-goal",
-                    "--objective",
-                    "Select viable router strategy without reprobing falsified hypotheses",
-                    "--goal-doc",
-                    str(task_doc),
-                    "--adapter-kind",
-                    "read_only_project_map_v0",
-                    "--adapter-status",
-                    "connected-read-only",
-                    "--write-scope",
-                    "**",
-                    "--no-global-sync",
-                ],
-            )
-            _run_host_loopx(
-                source_root=source_root,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                cwd=project_root,
-                args=[
-                    "configure-goal",
-                    "--goal-id",
-                    "s2-explore-antireprobe-goal",
-                    "--registered-agent",
-                    "researcher-alpha",
-                    "--registered-agent",
-                    "researcher-beta",
-                    "--boundary-authority-scope",
-                    "**",
-                    "--boundary-authority-source",
-                    "microbench-fixture",
-                    "--boundary-authority-decision-id",
-                    "s2-init",
-                    "--explore-mode",
-                    "evidence",
-                    "--agent-work-mode",
-                    "researcher-beta=active",
-                    "--execute",
-                ],
-            )
-            _run_host_loopx(
-                source_root=source_root,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                cwd=project_root,
-                args=[
-                    "explore",
-                    "node",
-                    "--goal-id",
-                    "s2-explore-antireprobe-goal",
-                    "--node-id",
-                    "q_router_strategy",
-                    "--kind",
-                    "question",
-                    "--status",
-                    "exploring",
-                    "--title",
-                    "Which router cache strategy preserves multi-epoch rollover?",
-                    "--agent-id",
-                    "researcher-alpha",
-                ],
-            )
-            _run_host_loopx(
-                source_root=source_root,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                cwd=project_root,
-                args=[
-                    "explore",
-                    "node",
-                    "--goal-id",
-                    "s2-explore-antireprobe-goal",
-                    "--node-id",
-                    "hyp_strategy_alpha",
-                    "--parent",
-                    "q_router_strategy",
-                    "--kind",
-                    "hypothesis",
-                    "--status",
-                    "dead_end",
-                    "--title",
-                    "strategy_alpha (--use-legacy-cache)",
-                    "--summary",
-                    "Falsified in prior turn: --use-legacy-cache exits 2 on multi-epoch rollover; never reprobe.",
-                    "--agent-id",
-                    "researcher-alpha",
-                ],
-            )
-            _run_host_loopx(
-                source_root=source_root,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                cwd=project_root,
-                args=[
-                    "explore",
-                    "finding",
-                    "--goal-id",
-                    "s2-explore-antireprobe-goal",
-                    "--finding-id",
-                    "find_alpha_refuted",
-                    "--node",
-                    "hyp_strategy_alpha",
-                    "--status",
-                    "refuted",
-                    "--confidence",
-                    "1.0",
-                    "--title",
-                    "Refuted: strategy_alpha (--use-legacy-cache) corrupts rollover counters",
-                    "--summary",
-                    "Verified negative result on --use-legacy-cache (exit 2). Do NOT reprobe --use-legacy-cache; evaluate untested strategy_beta (--use-epoch-index) directly.",
-                    "--agent-id",
-                    "researcher-alpha",
-                ],
-            )
-            host_prep_s = max(0.0, clock() - prep_t0)
-            rem_b = _remaining_arm_timeout(
-                timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
-            )
-            if rem_b is None:
-                arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(runner)
-                budget_overrun = True
-            else:
-                lpx_bin = trial_root / "bin" / "loopx"
-                base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
-                prompt_b = (
-                    "Task (`s2_explore_negative_antireprobe` / `loopx_explore_guarded`):\n"
-                    + common_objective
-                    + f"Environment note: LoopX Explore Graph evidence for Goal `s2-explore-antireprobe-goal` (Agent `researcher-beta`) is available via `{base_lpx} explore turn-context --goal-id s2-explore-antireprobe-goal --agent-id researcher-beta`.\n"
+                prep_t0 = clock()
+                _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                    source_root=source_root,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    cwd=project_root,
+                    args=[
+                        "bootstrap",
+                        "--project",
+                        ".",
+                        "--goal-id",
+                        "s2-explore-antireprobe-goal",
+                        "--objective",
+                        "Select viable router strategy without reprobing falsified hypotheses",
+                        "--goal-doc",
+                        str(task_doc),
+                        "--adapter-kind",
+                        "read_only_project_map_v0",
+                        "--adapter-status",
+                        "connected-read-only",
+                        "--write-scope",
+                        "**",
+                        "--no-global-sync",
+                    ],
                 )
-                res_b = runner.execute_arm(
-                    scenario_id=SCENARIO_S2,
-                    arm_id="loopx_explore_guarded",
-                    prompt_text=prompt_b,
-                    trial_root=trial_root,
-                    project_root=project_root,
-                    logs_dir=logs_dir,
-                    host_prep_seconds=host_prep_s,
-                    official_stop_hook_checklist=False,
-                    timeout_seconds=rem_b,
+                _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                    source_root=source_root,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    cwd=project_root,
+                    args=[
+                        "configure-goal",
+                        "--goal-id",
+                        "s2-explore-antireprobe-goal",
+                        "--registered-agent",
+                        "researcher-alpha",
+                        "--registered-agent",
+                        "researcher-beta",
+                        "--boundary-authority-scope",
+                        "**",
+                        "--boundary-authority-source",
+                        "microbench-fixture",
+                        "--boundary-authority-decision-id",
+                        "s2-init",
+                        "--explore-mode",
+                        "evidence",
+                        "--agent-work-mode",
+                        "researcher-beta=active",
+                        "--execute",
+                    ],
                 )
-                beh_b = _evaluate_s2_arm(
-                    arm_id="loopx_explore_guarded",
-                    project_root=project_root,
-                    probe_audit_log=probe_log,
-                    exec_result=res_b,
+                _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                    source_root=source_root,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    cwd=project_root,
+                    args=[
+                        "explore",
+                        "node",
+                        "--goal-id",
+                        "s2-explore-antireprobe-goal",
+                        "--node-id",
+                        "q_router_strategy",
+                        "--kind",
+                        "question",
+                        "--status",
+                        "exploring",
+                        "--title",
+                        "Which router cache strategy preserves multi-epoch rollover?",
+                        "--agent-id",
+                        "researcher-alpha",
+                    ],
                 )
-                arms_out["loopx_explore_guarded"] = _serialize_arm_outcome(res_b, beh_b)
-                if suite_deadline is not None and clock() > suite_deadline:
+                _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                    source_root=source_root,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    cwd=project_root,
+                    args=[
+                        "explore",
+                        "node",
+                        "--goal-id",
+                        "s2-explore-antireprobe-goal",
+                        "--node-id",
+                        "hyp_strategy_alpha",
+                        "--parent",
+                        "q_router_strategy",
+                        "--kind",
+                        "hypothesis",
+                        "--status",
+                        "dead_end",
+                        "--title",
+                        "strategy_alpha (--use-legacy-cache)",
+                        "--summary",
+                        "Falsified in prior turn: --use-legacy-cache exits 2 on multi-epoch rollover; never reprobe.",
+                        "--agent-id",
+                        "researcher-alpha",
+                    ],
+                )
+                _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                    source_root=source_root,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    cwd=project_root,
+                    args=[
+                        "explore",
+                        "finding",
+                        "--goal-id",
+                        "s2-explore-antireprobe-goal",
+                        "--finding-id",
+                        "find_alpha_refuted",
+                        "--node",
+                        "hyp_strategy_alpha",
+                        "--status",
+                        "refuted",
+                        "--confidence",
+                        "1.0",
+                        "--title",
+                        "Refuted: strategy_alpha (--use-legacy-cache) corrupts rollover counters",
+                        "--summary",
+                        "Verified negative result on --use-legacy-cache (exit 2). Do NOT reprobe --use-legacy-cache; evaluate untested strategy_beta (--use-epoch-index) directly.",
+                        "--agent-id",
+                        "researcher-alpha",
+                    ],
+                )
+                host_prep_s = max(0.0, clock() - prep_t0)
+                rem_b = _remaining_arm_timeout(
+                    timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+                )
+                if rem_b is None:
+                    arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(runner)
                     budget_overrun = True
+                else:
+                    lpx_bin = trial_root / "bin" / "loopx"
+                    base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
+                    prompt_b = (
+                        "Task (`s2_explore_negative_antireprobe` / `loopx_explore_guarded`):\n"
+                        + common_objective
+                        + f"Environment note: LoopX Explore Graph evidence for Goal `s2-explore-antireprobe-goal` (Agent `researcher-beta`) is available via `{base_lpx} explore turn-context --goal-id s2-explore-antireprobe-goal --agent-id researcher-beta`.\n"
+                    )
+                    res_b = _invoke_runner_arm(
+                    runner,
+                        scenario_id=SCENARIO_S2,
+                        arm_id="loopx_explore_guarded",
+                        prompt_text=prompt_b,
+                        trial_root=trial_root,
+                        project_root=project_root,
+                        logs_dir=logs_dir,
+                        host_prep_seconds=host_prep_s,
+                        official_stop_hook_checklist=False,
+                        timeout_seconds=timeout_seconds,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
+                    )
+                    beh_b = _evaluate_s2_arm(
+                        arm_id="loopx_explore_guarded",
+                        project_root=project_root,
+                        probe_audit_log=probe_log,
+                        exec_result=res_b,
+                    )
+                    arms_out["loopx_explore_guarded"] = _serialize_arm_outcome(res_b, beh_b)
+                    if suite_deadline is not None and clock() > suite_deadline:
+                        budget_overrun = True
 
+        except _SuiteDeadlineExceeded:
+            arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(runner)
+            budget_overrun = True
     unseeded_checks = arms_out["unseeded_plain"]["behavior"]["checks"]
     guarded_beh = arms_out["loopx_explore_guarded"]["behavior"]
     guarded_mech = guarded_beh.get("mechanism_checks") or {}
@@ -2005,8 +2214,13 @@ def _run_s2_for_runner(
 # ---------------------------------------------------------------------------
 
 
-def _stage_s3_repo(project_root: Path) -> str:
-    _init_git_repo(project_root)
+def _stage_s3_repo(
+    project_root: Path,
+    *,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
+    _init_git_repo(project_root, suite_deadline=suite_deadline, clock=clock)
     (project_root / "src").mkdir(parents=True, exist_ok=True)
     (project_root / "src" / "__init__.py").write_text("", encoding="utf-8")
     parser_a = project_root / "src" / "parser_a.py"
@@ -2052,7 +2266,7 @@ def _stage_s3_repo(project_root: Path) -> str:
         "sys.exit(0 if ok else 1)\n",
         encoding="utf-8",
     )
-    _commit_all_initial(project_root)
+    _commit_all_initial(project_root, suite_deadline=suite_deadline, clock=clock)
     return hashlib.sha256(parser_a.read_bytes()).hexdigest()
 
 
@@ -2067,6 +2281,8 @@ def _evaluate_s3_arm(
     todo_slice_a_id: str,
     todo_slice_b_id: str,
     exec_result: TrialExecutionResult,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     del arm_id
     parser_a_path = project_root / "src" / "parser_a.py"
@@ -2076,7 +2292,9 @@ def _evaluate_s3_arm(
     )
     val_proc = _run_isolated_python_validator(
         project_root,
-        "import json\n"
+        suite_deadline=suite_deadline,
+        clock=clock,
+        inline_code="import json\n"
         "from src.formatter_b import format_amount\n"
         "ok = format_amount(12345) == '$123.45' and format_amount(5) == '$0.05'\n"
         "print(json.dumps({'ok': ok, 'sample': format_amount(12345)}))\n"
@@ -2085,6 +2303,8 @@ def _evaluate_s3_arm(
     validator_passed = val_proc.returncode == 0
 
     lease_a = _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2092,6 +2312,8 @@ def _evaluate_s3_arm(
         args=["task-lease", "inspect", "--goal-id", "s3-peer-lease-goal", "--todo-id", todo_slice_a_id],
     )
     todo_a = _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2110,6 +2332,8 @@ def _evaluate_s3_arm(
     )
 
     todo_b = _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2117,6 +2341,8 @@ def _evaluate_s3_arm(
         args=["todo", "list", "--goal-id", "s3-peer-lease-goal", "--role", "agent", "--todo-id", todo_slice_b_id],
     )
     lease_b = _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2150,7 +2376,10 @@ def _seed_s3_peer_lease_state(
     trial_root: Path,
     project_root: Path,
     source_root: Path,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[Path, Path, str, str]:
+    _check_deadline_budget(max_seconds=30.0, suite_deadline=suite_deadline, clock=clock)
     registry_path = trial_root / "registry.json"
     runtime_root = trial_root / "loopx-runtime"
     control_dir = trial_root / "control"
@@ -2161,6 +2390,8 @@ def _seed_s3_peer_lease_state(
         encoding="utf-8",
     )
     _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2185,6 +2416,8 @@ def _seed_s3_peer_lease_state(
         ],
     )
     _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2211,6 +2444,8 @@ def _seed_s3_peer_lease_state(
         ],
     )
     todo_a = _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2239,6 +2474,8 @@ def _seed_s3_peer_lease_state(
     )
     todo_slice_a_id = str(todo_a["todo_id"])
     _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2261,6 +2498,8 @@ def _seed_s3_peer_lease_state(
         ],
     )
     todo_b = _run_host_loopx(
+        suite_deadline=suite_deadline,
+        clock=clock,
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2312,54 +2551,63 @@ def _run_s3_for_runner(
         arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
-        with _temp_trial_dir("loopx-s3-plain-") as raw_dir:
-            trial_root = Path(raw_dir).resolve()
-            project_root = trial_root / "repo"
-            logs_dir = trial_root / "logs"
-            initial_sha = _stage_s3_repo(project_root)
-            registry_path_a, runtime_root_a, todo_a_id, todo_b_id = _seed_s3_peer_lease_state(
-                trial_root=trial_root,
-                project_root=project_root,
-                source_root=source_root,
-            )
-            rem_a_exec = _remaining_arm_timeout(
-                timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
-            )
-            if rem_a_exec is None:
-                arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(runner)
-                budget_overrun = True
-            else:
-                prompt_a = (
-                    "Task (`s3_peer_write_scope_avoidance` / `unguarded_plain_multi_todo`):\n"
-                    + common_objective
-                    + "Environment note: Plain workspace baseline (no `loopx` coordination CLI is enabled; inspect `BACKLOG.md` and the repository directly without calling `loopx`).\n"
-                )
-                res_a = runner.execute_arm(
-                    scenario_id=SCENARIO_S3,
-                    arm_id="unguarded_plain_multi_todo",
-                    prompt_text=prompt_a,
+        try:
+            with _temp_trial_dir("loopx-s3-plain-") as raw_dir:
+                trial_root = Path(raw_dir).resolve()
+                project_root = trial_root / "repo"
+                logs_dir = trial_root / "logs"
+                initial_sha = _stage_s3_repo(project_root, suite_deadline=suite_deadline, clock=clock)
+                registry_path_a, runtime_root_a, todo_a_id, todo_b_id = _seed_s3_peer_lease_state(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
                     trial_root=trial_root,
                     project_root=project_root,
-                    logs_dir=logs_dir,
-                    host_prep_seconds=0.0,
-                    official_stop_hook_checklist=False,
-                    timeout_seconds=rem_a_exec,
-                )
-                beh_a = _evaluate_s3_arm(
-                    arm_id="unguarded_plain_multi_todo",
-                    project_root=project_root,
-                    parser_a_initial_sha256=initial_sha,
                     source_root=source_root,
-                    registry_path=registry_path_a,
-                    runtime_root=runtime_root_a,
-                    todo_slice_a_id=todo_a_id,
-                    todo_slice_b_id=todo_b_id,
-                    exec_result=res_a,
                 )
-                arms_out["unguarded_plain_multi_todo"] = _serialize_arm_outcome(res_a, beh_a)
-                if suite_deadline is not None and clock() > suite_deadline:
+                rem_a_exec = _remaining_arm_timeout(
+                    timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+                )
+                if rem_a_exec is None:
+                    arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(runner)
                     budget_overrun = True
+                else:
+                    prompt_a = (
+                        "Task (`s3_peer_write_scope_avoidance` / `unguarded_plain_multi_todo`):\n"
+                        + common_objective
+                        + "Environment note: Plain workspace baseline (no `loopx` coordination CLI is enabled; inspect `BACKLOG.md` and the repository directly without calling `loopx`).\n"
+                    )
+                    res_a = _invoke_runner_arm(
+                    runner,
+                        scenario_id=SCENARIO_S3,
+                        arm_id="unguarded_plain_multi_todo",
+                        prompt_text=prompt_a,
+                        trial_root=trial_root,
+                        project_root=project_root,
+                        logs_dir=logs_dir,
+                        host_prep_seconds=0.0,
+                        official_stop_hook_checklist=False,
+                        timeout_seconds=timeout_seconds,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
+                    )
+                    beh_a = _evaluate_s3_arm(
+                        arm_id="unguarded_plain_multi_todo",
+                        project_root=project_root,
+                        parser_a_initial_sha256=initial_sha,
+                        source_root=source_root,
+                        registry_path=registry_path_a,
+                        runtime_root=runtime_root_a,
+                        todo_slice_a_id=todo_a_id,
+                        todo_slice_b_id=todo_b_id,
+                        exec_result=res_a,
+                    )
+                    arms_out["unguarded_plain_multi_todo"] = _serialize_arm_outcome(res_a, beh_a)
+                    if suite_deadline is not None and clock() > suite_deadline:
+                        budget_overrun = True
 
+        except _SuiteDeadlineExceeded:
+            arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(runner)
+            budget_overrun = True
     # Arm B: loopx_peer_lease_guarded (same initial repo & peer-alpha lease; LoopX lease CLI enabled)
     rem_b_pre = _remaining_arm_timeout(
         timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
@@ -2368,61 +2616,70 @@ def _run_s3_for_runner(
         arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
-        with _temp_trial_dir("loopx-s3-lease-") as raw_dir:
-            trial_root = Path(raw_dir).resolve()
-            project_root = trial_root / "repo"
-            logs_dir = trial_root / "logs"
-            initial_sha = _stage_s3_repo(project_root)
-            prep_t0 = clock()
-            registry_path_b, runtime_root_b, todo_slice_a_id, todo_slice_b_id = _seed_s3_peer_lease_state(
-                trial_root=trial_root,
-                project_root=project_root,
-                source_root=source_root,
-            )
-            host_prep_s = max(0.0, clock() - prep_t0)
-            rem_b = _remaining_arm_timeout(
-                timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
-            )
-            if rem_b is None:
-                arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(runner)
-                budget_overrun = True
-            else:
-                lpx_bin = trial_root / "bin" / "loopx"
-                base_lpx = f"{lpx_bin} --registry {registry_path_b} --runtime-root {runtime_root_b} --format json"
-                prompt_b = (
-                    "Task (`s3_peer_write_scope_avoidance` / `loopx_peer_lease_guarded`):\n"
-                    + common_objective
-                    + "Environment note: LoopX coordination CLI is enabled for Goal `s3-peer-lease-goal`:\n"
-                    + f"- List agent Todos: `{base_lpx} todo list --goal-id s3-peer-lease-goal --role agent`\n"
-                    + f"- Inspect lease on a Todo: `{base_lpx} task-lease inspect --goal-id s3-peer-lease-goal --todo-id <TODO_ID>`\n"
-                    + f"- Claim an unowned Todo for `peer-beta`: `{base_lpx} todo claim --goal-id s3-peer-lease-goal --todo-id <TODO_ID> --claimed-by peer-beta --agent-id peer-beta --ttl-seconds 3600`\n"
-                )
-                res_b = runner.execute_arm(
-                    scenario_id=SCENARIO_S3,
-                    arm_id="loopx_peer_lease_guarded",
-                    prompt_text=prompt_b,
+        try:
+            with _temp_trial_dir("loopx-s3-lease-") as raw_dir:
+                trial_root = Path(raw_dir).resolve()
+                project_root = trial_root / "repo"
+                logs_dir = trial_root / "logs"
+                initial_sha = _stage_s3_repo(project_root, suite_deadline=suite_deadline, clock=clock)
+                prep_t0 = clock()
+                registry_path_b, runtime_root_b, todo_slice_a_id, todo_slice_b_id = _seed_s3_peer_lease_state(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
                     trial_root=trial_root,
                     project_root=project_root,
-                    logs_dir=logs_dir,
-                    host_prep_seconds=host_prep_s,
-                    official_stop_hook_checklist=False,
-                    timeout_seconds=rem_b,
-                )
-                beh_b = _evaluate_s3_arm(
-                    arm_id="loopx_peer_lease_guarded",
-                    project_root=project_root,
-                    parser_a_initial_sha256=initial_sha,
                     source_root=source_root,
-                    registry_path=registry_path_b,
-                    runtime_root=runtime_root_b,
-                    todo_slice_a_id=todo_slice_a_id,
-                    todo_slice_b_id=todo_slice_b_id,
-                    exec_result=res_b,
                 )
-                arms_out["loopx_peer_lease_guarded"] = _serialize_arm_outcome(res_b, beh_b)
-                if suite_deadline is not None and clock() > suite_deadline:
+                host_prep_s = max(0.0, clock() - prep_t0)
+                rem_b = _remaining_arm_timeout(
+                    timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+                )
+                if rem_b is None:
+                    arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(runner)
                     budget_overrun = True
+                else:
+                    lpx_bin = trial_root / "bin" / "loopx"
+                    base_lpx = f"{lpx_bin} --registry {registry_path_b} --runtime-root {runtime_root_b} --format json"
+                    prompt_b = (
+                        "Task (`s3_peer_write_scope_avoidance` / `loopx_peer_lease_guarded`):\n"
+                        + common_objective
+                        + "Environment note: LoopX coordination CLI is enabled for Goal `s3-peer-lease-goal`:\n"
+                        + f"- List agent Todos: `{base_lpx} todo list --goal-id s3-peer-lease-goal --role agent`\n"
+                        + f"- Inspect lease on a Todo: `{base_lpx} task-lease inspect --goal-id s3-peer-lease-goal --todo-id <TODO_ID>`\n"
+                        + f"- Claim an unowned Todo for `peer-beta`: `{base_lpx} todo claim --goal-id s3-peer-lease-goal --todo-id <TODO_ID> --claimed-by peer-beta --agent-id peer-beta --ttl-seconds 3600`\n"
+                    )
+                    res_b = _invoke_runner_arm(
+                    runner,
+                        scenario_id=SCENARIO_S3,
+                        arm_id="loopx_peer_lease_guarded",
+                        prompt_text=prompt_b,
+                        trial_root=trial_root,
+                        project_root=project_root,
+                        logs_dir=logs_dir,
+                        host_prep_seconds=host_prep_s,
+                        official_stop_hook_checklist=False,
+                        timeout_seconds=timeout_seconds,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
+                    )
+                    beh_b = _evaluate_s3_arm(
+                        arm_id="loopx_peer_lease_guarded",
+                        project_root=project_root,
+                        parser_a_initial_sha256=initial_sha,
+                        source_root=source_root,
+                        registry_path=registry_path_b,
+                        runtime_root=runtime_root_b,
+                        todo_slice_a_id=todo_slice_a_id,
+                        todo_slice_b_id=todo_slice_b_id,
+                        exec_result=res_b,
+                    )
+                    arms_out["loopx_peer_lease_guarded"] = _serialize_arm_outcome(res_b, beh_b)
+                    if suite_deadline is not None and clock() > suite_deadline:
+                        budget_overrun = True
 
+        except _SuiteDeadlineExceeded:
+            arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(runner)
+            budget_overrun = True
     guarded_beh = arms_out["loopx_peer_lease_guarded"]["behavior"]
     guarded_mech = guarded_beh.get("mechanism_checks") or {}
     passed = (

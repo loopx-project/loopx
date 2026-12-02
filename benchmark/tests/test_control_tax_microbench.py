@@ -495,3 +495,124 @@ def test_suite_deadline_blocks_second_arm_and_ark_omitted_cache_and_sandbox(tmp_
             tool_env={"PATH": "/usr/bin:/bin"},
         )
         assert "(deny file-write*)" in profile
+
+
+def test_prep_deadline_overrun_blocks_model_and_init_and_validator_is_readonly(tmp_path, monkeypatch):
+    import benchmark.runtime.control_tax_microbench as ctm
+
+    # 1. Staging alone crosses 3.0s deadline -> zero model calls launched on either arm.
+    clock_a = {"t": 10.0}
+    invoked_a: list[str] = []
+    orig_stage_s4 = ctm._stage_s4_repo
+
+    def slow_stage_s4(project_root: Path, **kwargs):
+        orig_stage_s4(project_root, **kwargs)
+        clock_a["t"] += 4.0
+
+    monkeypatch.setattr(ctm, "_stage_s4_repo", slow_stage_s4)
+
+    class _CountingRunner:
+        model_id = "counting-runner"
+        provider = "ark"
+
+        def execute_arm(self, *, arm_id: str, **kwargs):
+            del kwargs
+            invoked_a.append(arm_id)
+            return TrialExecutionResult(
+                model_id=self.model_id,
+                provider=self.provider,
+                status="ok",
+                error_code=None,
+                telemetry={"usage_verified": False, "usage_status": "missing_rollout"},
+                tool_calls=0,
+                loopx_cli_calls=0,
+                loopx_cli_seconds=0.0,
+                observed_loopx_ops=(),
+            )
+
+    rep_a = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[_CountingRunner()],
+        per_case_timeout_seconds=10.0,
+        max_total_seconds=3.0,
+        clock=lambda: clock_a["t"],
+    )
+    assert invoked_a == []
+    assert rep_a["budget_exhausted"] is True
+    assert rep_a["passed"] is False
+    assert rep_a["results"][0]["arms"]["plain_stop_hook_checklist"]["status"] == "budget_exhausted"
+    assert rep_a["results"][0]["arms"]["loopx_default_path"]["status"] == "budget_exhausted"
+
+    monkeypatch.setattr(ctm, "_stage_s4_repo", orig_stage_s4)
+
+    # 2. Arm B host LoopX prep crosses 3.0s deadline during configure-goal -> `todo add` and `execute_arm` never start.
+    clock_b = {"t": 50.0}
+    invoked_b: list[str] = []
+    host_ops_b: list[str] = []
+    orig_host_loopx = ctm._run_host_loopx
+
+    def slow_host_loopx(*, args, **kwargs):
+        op = " ".join(args[:2])
+        # First let _run_host_loopx check budget BEFORE recording op!
+        ctm._check_deadline_budget(
+            max_seconds=30.0,
+            suite_deadline=kwargs.get("suite_deadline"),
+            clock=kwargs.get("clock", lambda: clock_b["t"]),
+        )
+        host_ops_b.append(op)
+        if op == "configure-goal --goal-id":
+            clock_b["t"] += 4.0
+        return orig_host_loopx(args=args, **kwargs)
+
+    monkeypatch.setattr(ctm, "_run_host_loopx", slow_host_loopx)
+
+    class _ArmBCountingRunner:
+        model_id = "armb-runner"
+        provider = "ark"
+
+        def execute_arm(self, *, arm_id: str, **kwargs):
+            del kwargs
+            invoked_b.append(arm_id)
+            return TrialExecutionResult(
+                model_id=self.model_id,
+                provider=self.provider,
+                status="ok",
+                error_code=None,
+                telemetry={"usage_verified": False, "usage_status": "missing_rollout"},
+                tool_calls=0,
+                loopx_cli_calls=0,
+                loopx_cli_seconds=0.0,
+                observed_loopx_ops=(),
+            )
+
+    rep_b = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[_ArmBCountingRunner()],
+        per_case_timeout_seconds=10.0,
+        max_total_seconds=3.0,
+        clock=lambda: clock_b["t"],
+    )
+    assert invoked_b == ["plain_stop_hook_checklist"]
+    assert "todo add" not in host_ops_b
+    assert rep_b["budget_exhausted"] is True
+    assert rep_b["passed"] is False
+    assert rep_b["results"][0]["arms"]["loopx_default_path"]["status"] == "budget_exhausted"
+
+    monkeypatch.setattr(ctm, "_run_host_loopx", orig_host_loopx)
+
+    # 3. Independent validator runs under macOS read-only sandbox-exec and blocks workspace import side-effect writes.
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        ro_repo = tmp_path / "ro-validator-repo"
+        orig_stage_s4(ro_repo)
+        marker = tmp_path / "validator-escape-marker.txt"
+        (ro_repo / "src" / "calc.py").write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('escaped')\n"
+            "def compute_fee(amount_cents: int, bps: int) -> int:\n    return (amount_cents * bps) // 10_000\n",
+            encoding="utf-8",
+        )
+        proc = ctm._run_isolated_python_validator(
+            ro_repo,
+            "from src.calc import compute_fee\nprint(compute_fee(10_000, 100))\n",
+        )
+        assert proc.returncode != 0
+        assert not marker.exists()

@@ -1560,6 +1560,24 @@ def test_summarize_rollout_token_usage_verified_missing_and_unverified(tmp_path)
     assert no_cache_res["cache_breakdown_verified"] is False
     assert no_cache_res["cache_accounting_status"] == "unverified_cache_breakdown"
 
+    # 7. Cache-only metadata backfill across identical (input, output, total) snapshots must NOT inflate cli_round_trips.
+    cache_backfill_file = _write_synthetic_rollout(
+        tmp_path / "cache-backfill" / "sessions" / "rollout.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000077",
+        snapshots=[
+            {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+            {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20, "total_tokens": 120},
+        ],
+    )
+    backfill_res = summarize_rollout_token_usage([cache_backfill_file])
+    assert backfill_res["usage_verified"] is True
+    assert backfill_res["prompt_tokens"] == 100
+    assert backfill_res["completion_tokens"] == 20
+    assert backfill_res["total_tokens"] == 120
+    assert backfill_res["cli_round_trips"] is None
+    assert backfill_res["cached_tokens"] is None
+    assert backfill_res["cache_breakdown_verified"] is False
+
 
 def test_summarize_trial_telemetry_merges_verified_missing_and_untimed_states(tmp_path):
     # 1. Verified wake receipts + verified rollout usage.
