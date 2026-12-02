@@ -347,9 +347,9 @@ def turn_host_arg_option(host_args: Sequence[str], name: str, *, strip: bool = T
         else:
             continue
         candidate = raw.strip() if strip else raw
-        if not candidate or (value == name and candidate.startswith("--")):
+        if value == name and candidate.startswith("--"):
             return None
-        selected = candidate
+        selected = candidate or None
     return selected
 
 
