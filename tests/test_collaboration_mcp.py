@@ -527,10 +527,17 @@ def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(
     artifact = Path(config["goals"][0]["repo"]) / "review-input.json"
     artifact.write_bytes(original_input)
     artifact_digest = hashlib.sha256(original_input).hexdigest()
+    large = artifact.with_name("original-large-input.bin")
+    large_input = b"x" * (4 * 1024 * 1024 + 1)
+    large.write_bytes(large_input)
+    large_digest = hashlib.sha256(large_input).hexdigest()
     brief = {
         "schema_version": "collaboration_brief_v0", "purpose": "Finish the existing work",
         "context": "The receiver is also reviewing unrelated work.", "constraints": [],
-        "inputs": [{"ref": artifact.name, "description": "Acceptance input", "sha256": artifact_digest}],
+        "inputs": [
+            {"ref": artifact.name, "description": "Acceptance input", "sha256": artifact_digest},
+            {"ref": large.name, "description": "Existing large input", "sha256": large_digest},
+        ],
         "acceptance": ["Return the verified outcome"], "return_requirement": "Result",
     }
     rid = request(root, registry, "goal-a", "agent-b", "agent-a", "existing-work", brief)["request_id"]
@@ -590,7 +597,17 @@ def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(
             artifact.write_bytes(original_input)
             restored = cli(*read_args)["items"][0]
             assert restored["input_readiness"][0]["observed_sha256"] == artifact_digest
+            unchecked = restored["input_readiness"][1]
+            assert unchecked["status"] == "too_large" and unchecked["observed_sha256"] is None
+            assert unchecked["expected_sha256"] == large_digest
             assert restored["receiver_followthrough"]["step"] == "review_request_work"
+            async with stdio_client(params) as (new_read, new_write), ClientSession(new_read, new_write) as restarted:
+                await restarted.initialize()
+                reread = await restarted.call_tool("read_context", {})
+                assert not reread.isError, reread
+                recovered, = json.loads(reread.content[0].text)["items"]
+                assert recovered["input_readiness"][1] == unchecked
+                assert recovered["receiver_followthrough"] == restored["receiver_followthrough"]
             assert restored["receiver_followthrough"]["recorded_decision"] == "adopt"
             cli("todo", "update", "--goal-id", "goal-a", "--todo-id", own,
                 "--agent-id", "agent-a", "--text", "Current accepted work")
