@@ -16,12 +16,14 @@ from .driver import selected_turn_todo
 from .epoch_prefetch import (
     DEFAULT_TOKENIZER_ENCODING,
     _HOST_WIRE_EXCLUDED_PREFETCH_FIELDS,
-    HostInputRenderer,
-    UNSET_HOST_INPUT_RENDERER,
     _adjudicate_candidate_prompt_gate,
     _apply_prompt_gate_audit_fields,
-    _resolve_active_host_renderer,
+)
+from .host_input import (
+    HostInputRenderer,
+    UNSET_HOST_INPUT_RENDERER,
     _safe_rendered_prompt,
+    resolve_active_host_renderer,
 )
 from .quiet_turn_store import init_turn_prefetch_sqlite_db
 from .semantic_unit_hook import _evaluate_semantic_unit_fold
@@ -664,7 +666,7 @@ def prepare_turn_semantic_unit_context(
 
     host = str(options.get("host") or _as_dict(plan.get("host")).get("kind") or "")
     host_renderer_opt = options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER)
-    renderer = _resolve_active_host_renderer(
+    renderer = resolve_active_host_renderer(
         host=host,
         host_input_renderer=host_renderer_opt,
     )

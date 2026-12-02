@@ -2862,6 +2862,24 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     assert count_verifiable_tokens(delivered_inline_stdin)[0] == inline_ep["rendered_prompt_delivered_tokens"]
 
 
+@pytest.mark.parametrize(
+    ("host", "option"),
+    [
+        ("codex-cli", "codex_operation_tools"),
+        ("dsh", "dsh_operation_module"),
+        ("dsh", "dsh_context_pages"),
+    ],
+)
+def test_late_input_options_only_disable_the_selected_host_renderer(host: str, option: str) -> None:
+    from loopx.control_plane.turn_driver.epoch_prefetch import resolve_host_input_renderer
+
+    ordinary = resolve_host_input_renderer(host)
+    assert ordinary is not None
+    assert resolve_host_input_renderer(host, options={option: False}) is ordinary
+    assert resolve_host_input_renderer(host, options={option: True}) is None
+    assert resolve_host_input_renderer("generic-cli", options={option: True}) is not None
+
+
 def test_unmeasurable_and_unsupported_hosts_fail_closed_to_keep_raw(tmp_path: Path) -> None:
     """PR #9213: non-Codex hosts never silently fall back to Codex prompt formatting."""
     from loopx.control_plane.turn_driver.epoch_prefetch import (

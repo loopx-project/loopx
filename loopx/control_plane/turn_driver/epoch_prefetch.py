@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, cast
+from typing import Any
 
 from ...file_lock import exclusive_file_lock
 from ..content_digest import BARE_SHA256_PATTERN
@@ -31,6 +31,13 @@ from ..quota.turn_envelope import (
     plan_stage_then_swap_prefetch,
 )
 from .decision_capture import open_regular_capture
+from .host_input import (
+    HostInputRenderer,
+    UNSET_HOST_INPUT_RENDERER,
+    _safe_rendered_prompt,
+    resolve_active_host_renderer as _resolve_active_host_renderer,
+    resolve_host_input_renderer as resolve_host_input_renderer,
+)
 from .quiet_turn_store import (
     QUIET_TURN_SKIP_SCHEMA_VERSION as QUIET_TURN_SKIP_SCHEMA_VERSION,
     QUIET_TURN_STATE_SCHEMA_VERSION as QUIET_TURN_STATE_SCHEMA_VERSION,
@@ -1014,54 +1021,6 @@ def _turn_epoch_inputs(
     }
 
 
-HostInputRenderer = Callable[[Mapping[str, Any]], str | None]
-UNSET_HOST_INPUT_RENDERER: object = object()
-
-
-def _render_codex_cli_host_input(request: Mapping[str, Any]) -> str:
-    from .codex_cli import _prompt
-
-    return _prompt(request)
-
-
-def _render_generic_cli_host_input(request: Mapping[str, Any]) -> str:
-    from .host_process_transport import serialize_generic_cli_host_input
-
-    return serialize_generic_cli_host_input(request)
-
-
-def _render_dsh_host_input(request: Mapping[str, Any]) -> str | None:
-    from .host_candidate import render_dsh_host_prompt
-
-    return render_dsh_host_prompt(request)
-
-
-def resolve_host_input_renderer(host: str | None) -> HostInputRenderer | None:
-    """Return the actual delivered host-input serializer for measurable hosts, or None."""
-    normalized = (host or "").strip()
-    if normalized in {"codex", "codex-cli"}:
-        return _render_codex_cli_host_input
-    if normalized == "generic-cli":
-        return _render_generic_cli_host_input
-    if normalized == "dsh":
-        return _render_dsh_host_input
-    return None
-
-
-def _safe_rendered_prompt(
-    request: Mapping[str, Any],
-    *,
-    renderer: HostInputRenderer | None = _render_codex_cli_host_input,
-) -> str | None:
-    """Render the exact delivered host input when the host adapter is measurable."""
-    if renderer is None:
-        return None
-    try:
-        return renderer(request)
-    except (ValueError, RuntimeError, TypeError, KeyError):
-        return None
-
-
 _PROMPT_GATE_AUDIT_FIELDS = (
     "net_savings_tokens",
     "cold_prefill_amortization_tokens",
@@ -1314,18 +1273,6 @@ def _prompt_gate_policy(
         if key in receipt and receipt[key] is not None:
             policy[key] = receipt[key]
     return policy or None
-
-
-def _resolve_active_host_renderer(
-    *,
-    host: str | None,
-    host_input_renderer: HostInputRenderer | None | object,
-) -> HostInputRenderer | None:
-    if host_input_renderer is not UNSET_HOST_INPUT_RENDERER:
-        return cast(HostInputRenderer | None, host_input_renderer)
-    if host is not None:
-        return resolve_host_input_renderer(host)
-    return _render_codex_cli_host_input
 
 
 def _adjudicate_candidate_prompt_gate(

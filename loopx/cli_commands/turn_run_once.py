@@ -46,6 +46,7 @@ from ..control_plane.turn_driver import (
     run_codex_cli_host,
     run_loopx_turn_once,
 )
+from ..control_plane.turn_driver.host_input import resolve_host_input_renderer
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
 from ..quota import spend_quota_slot
 from ..state_refresh import refresh_state_run
@@ -953,15 +954,6 @@ def execute_turn_run_once(
             )
 
         execution_started = bool(args.execute)
-        unmeasurable_host_input = (
-            (args.host == "codex-cli" and bool(getattr(args, "codex_operation_tools", False)))
-            # The private page path is assigned after start admission. Until
-            # then the prepared renderer cannot measure the delivered prompt.
-            or (args.host == "dsh" and (
-                bool(getattr(args, "dsh_operation_module", None))
-                or bool(getattr(args, "dsh_context_pages", False))
-            ))
-        )
         result = run_loopx_turn_once(
             payload,
             decision_capture_payload=decision,
@@ -1004,7 +996,7 @@ def execute_turn_run_once(
             epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
             quiet_turn=quiet_turn_option,
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
-            **({"host_input_renderer": None} if unmeasurable_host_input else {}),
+            host_input_renderer=resolve_host_input_renderer(args.host, options=vars(args)),
         )
         if args.execute:
             if result.get("status") == "committed":
