@@ -344,6 +344,16 @@ print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core"
             assert "usage:" in result.stdout.lower(), (command, result.stdout)
 
 
+def test_installed_core_leased_delegation_launcher_uses_packaged_cli(core_python, tmp_path, without_node):
+    result = subprocess.run(
+        [core_python, "-P", "-m", "loopx.control_plane.turn_driver.delegated_cli", "--help"],
+        cwd=tmp_path, env=_environment(core_python, without_node),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "usage:" in result.stdout.lower()
+
+
 def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp_path):
     script = '''import importlib.util as u,json,loopx
 from pathlib import Path
