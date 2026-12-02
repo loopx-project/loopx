@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
-import hashlib
-from importlib.metadata import PackageNotFoundError, version
-import json
-import os
 from pathlib import Path
 from typing import Any
 
+from ..hosts.dsh.session_profile import dsh_session_profile_digest
 from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
 from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
@@ -33,32 +30,6 @@ from ..control_plane.operator_provider import (
 
 
 DshHostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
-
-
-def _dsh_session_profile(arguments: Mapping[str, Any]) -> str | None:
-    if arguments.get("runtime_bin") is not None:
-        return None
-    distributions = ("deepseek-harness-sdk", "deepseek-harness-runtime-bin")
-    try:
-        versions = {name: version(name) for name in distributions}
-    except PackageNotFoundError:
-        return None
-    if set(versions.values()) != {"0.2.2rc2"}:
-        return None
-
-    cordis = arguments.get("cordis")
-    patch = Path(cordis).expanduser().resolve() if cordis is not None else None
-    profile = {
-        **{key: arguments[key] for key in ("provider", "model", "reasoning_effort", "max_tokens")},
-        "workspace": str(arguments["workspace"]),
-        "dsh_home": str(arguments["session_root"]),
-        # Bind the resolved endpoint without retaining its URL or authentication.
-        "endpoint": arguments["env"].get(OPERATOR_ENDPOINT_ENV_VAR, os.environ.get(OPERATOR_ENDPOINT_ENV_VAR)),
-        "cordis": str(patch) if patch is not None else None,
-        "cordis_digest": hashlib.sha256(patch.read_bytes()).hexdigest() if patch is not None else None,
-        "versions": versions,
-    }
-    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
 
 
 def _prepare_dsh_session(
@@ -91,7 +62,7 @@ def _prepare_dsh_session(
     ):
         return None
 
-    profile_digest = _dsh_session_profile(arguments)
+    profile_digest = dsh_session_profile_digest(arguments)
     if action == "start_new" and profile_digest is None:
         return None
     lineage = _lineage(

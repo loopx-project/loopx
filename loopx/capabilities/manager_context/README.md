@@ -951,6 +951,15 @@ sending, and never retargets a closed/replaced conversation. An offline transpor
 retries the persisted answer rather than rerunning the worker. Ambiguous external
 writes remain `verification_required` and are not blindly resent.
 
+When a Lark route specifies main-chat or thread placement, the provider readback
+checks that placement with the saved message ID and content. A main-chat result
+uses a fresh message ID in the original chat with no parent or child position.
+For a thread reply, LoopX also reads the original provider record for the saved
+message ID. The direct parent must match the original source message, and any
+reported root and thread IDs must agree with the recorded route. Incomplete
+placement keeps the locator available for another read. A proven conflict leaves
+the result explicitly unverified.
+
 Core-bound private stewards use their existing independently verified App/owner
 binding and original admitted source, without requiring a legacy Goal-channel
 binding. Sending and saved-attempt verification both revalidate the steward
