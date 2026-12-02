@@ -257,6 +257,12 @@ override 继续优先。[链接收尾回归](../../../tests/test_quota_bound_wai
 直接执行丢失收尾时，可以使用生命周期注册表声明的默认 runtime。
 [生命周期收尾回归](../../../tests/control_plane/test_execution_loss_closeout_cli.py)
 
+绑定 Turn 的 Todo 完成、替换和 replan 后继创建，沿同一来源读取原回执并执行变更。
+完成操作也按该来源选择写回 hook。File 和 SQLite 的完成与替换回归覆盖来源缺失
+拒绝和显式 runtime 优先。replan 后继创建沿用原义务，只在义务仍开放时准入。
+[Todo 回执回归](../../../tests/control_plane/test_quota_settlement_cli.py) ·
+[Replan 后继回归](../../../tests/control_plane/test_replan_successor_guard_reentry.py)
+
 App 和 Lark 返回原生报告或定时任务结果前，共用 Core 现有的 Turn 回执校验。成果回执须匹配原 Goal、Agent、Todo 和 Turn 的结算身份，涵盖同一份冻结报告从已保存候选稿恢复的路径。恢复若无需启动 Host 即可补齐剩余效果，从原 Turn 日志核对完整写回与扣额。App 日历的首次回复保留在原 Turn，待 Core 回执通过校验且唯一的原结果事件与回复一致后发布。回执暂时读不到时，日历配置仍可读。证明恢复后，由原 Turn 归档回复，沿用已经执行的 Host 结果。Chat 响应丢失后，Lark 可以从原事件读回已提交结果。发布仍校验冻结正文和原受众。
 
 实现先在隔离 File/SQLite 真实入口验收，涉及其他 backend 时执行其原必需资格。产品回读覆盖当前依据、原预期、负反馈、下一工作及未知，通过 App/CLI 和受影响 Lark 验证；语义测试不证明收益。
