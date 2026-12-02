@@ -8,7 +8,11 @@ from typing import Any, TypeVar
 
 from ...agent_registry import registered_agent_ids_for_goal
 from ...file_lock import exclusive_cross_runtime_file_lock
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from ..goals.activation import goal_is_stopped
 from ..goals.source_session_registry_state import exact_goal_ref, guard_path
 from ..projects.registry_codec import (
@@ -163,6 +167,7 @@ def collaboration_goal_scope(
 _Result = TypeVar("_Result")
 
 
+@effect_runtime_request_scope()
 def retry_mailbox_operation(
     operation: Callable[[CollaborationGoalScope], _Result],
     registry_path: Path,
@@ -171,7 +176,7 @@ def retry_mailbox_operation(
     agents: tuple[str, ...],
     caller_goal_ref: dict[str, str] | None,
 ) -> _Result:
-    """Retry a local mailbox operation without sleeping under its lifetime guard."""
+    """Reuse the runtime revision across this operation while retrying outside its lifetime guard."""
     original_scope = None
 
     def attempt() -> _Result:

@@ -1888,3 +1888,38 @@ def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scen
         consume(newer_key, newer_turn, token=token)
     assert item("builder")["step"] == "recover_evidence"
     assert item("reviewer")["step"] == "recover_evidence"
+
+
+def test_peer_consumption_reuses_one_effect_revision(scenario, monkeypatch):
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "prepare-runtime", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Check the fixture", registry=registry)
+    report(root, "delivery", "reviewer", rid, "conclusion", "Verified the fixture", registry=registry)
+    turn = "sha256:" + "b" * 64
+    turn_returns = read_turn_peer_returns(root, registry, "delivery", "builder", turn_instance_id=turn,
+                                          caller_goal_ref=None, cursor=None)
+    offered, = turn_returns["items"]
+    assert offered["request_id"] == rid
+    resolve = effect_runtime._runtime_fingerprint
+    resolutions = []
+
+    def count_resolution():
+        fingerprint = resolve()
+        resolutions.append(fingerprint)
+        return fingerprint
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_resolution)
+    result = consume_return(root, "delivery", "builder", rid, registry=registry, turn_instance_id=turn,
+                            disposition="accepted", read_token=offered["read_token"])
+    assert result["status"] == "consumed"
+    assert len(resolutions) == 1
