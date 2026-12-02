@@ -590,6 +590,11 @@ Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI �
 | 有证据支持的跨任务改进 | Reward Memory 传递条件性经验，原策略 owner 决定是否采用校准/学习值；Skill 另行资格化。 | 新任务中的真实选择、执行与结果，包含失配/反例/撤销及完整成本；application 扩展仅为缺失关联的 caller 实施。 |
 | 执行融合 | 从已交付的 [C1 工作契约](https://github.com/loopx-project/loopx/pull/8956)、[Complete Turn 默认路径](https://github.com/loopx-project/loopx/pull/9176)及[原 Turn 执行丢失收口](https://github.com/loopx-project/loopx/pull/9246)继续迁移 C1/C4/C9 调用方。 | 对照原单会话的语义、成果、成本和恢复。退役重复正常路径，双角色独立验收。 |
 
+[原生双角色预览](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
+已接入 C1 内置 Codex 入口。两个角色沿用原 Turn 日志和 Host 尝试绑定，可按原作用域读回。
+独立校验、回执与扣额沿用原 Turn，失败或状态不明时保留原生观察供核对。失去尝试后的自动
+重连、跨新准入 Turn 的角色连续性、Workbench 安装版接入和完整成本对照仍待验证。
+
 **源码 checkpoint：普通执行关联（2026-11-15）。** 既有
 [`work Yardstick 读取模块`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
 直接消费 confirmed 的普通执行 finding，无需重复声明决策。复用 canonical 历史

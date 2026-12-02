@@ -430,6 +430,18 @@ function recoveryDecision(
     };
   }
 
+  if (journalStatus === "failed" && resumeFrom === "host_execute" && journal.host_attempt_count !== 0
+      && Object.hasOwn(asObject(asObject(journal.plan).host), "codex_role_preview")) {
+    return {
+      ...base,
+      action: "blocked",
+      can_continue: false,
+      resume_from: resumeFrom,
+      reinvoke_host: false,
+      reason: "native_role_attempt_reconciliation_required",
+    };
+  }
+
   if (journalStatus === "failed") {
     const retryPolicyCheck = hostRetryPolicyCheck(journal);
     if (retryPolicyCheck) {
@@ -570,6 +582,24 @@ function projectRecoveryAudit(value: unknown): TurnRecoveryAudit | null {
   };
 }
 
+function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boolean {
+  const host = asObject(plan.host);
+  if (!Object.hasOwn(host, "codex_role_preview")) return !Object.hasOwn(journal, "codex_role_observation");
+  if (host.kind !== "codex-cli" || host.execution_mode !== "isolated-headless"
+      || typeof host.codex_role_preview !== "string" || !/^[0-9a-f]{64}$/.test(host.codex_role_preview)) return false;
+  if (!Object.hasOwn(journal, "codex_role_observation")) return true;
+  const observation = asObject(journal.codex_role_observation);
+  const sessions = asObject(observation.sessions);
+  const keys = Object.keys(sessions);
+  return Object.keys(observation).length === 2
+    && Number.isSafeInteger(observation.attempt) && observation.attempt === 1
+    && observation.attempt === journal.host_attempt_count
+    && Object.hasOwn(sessions, "controller")
+    && keys.every(role => (role === "controller" || role === "worker")
+      && typeof sessions[role] === "string" && /^[^\x00\r\n]{1,256}$/.test(sessions[role]))
+    && sessions.controller !== sessions.worker;
+}
+
 export function interpretTurnJournalEffect(
   request: TurnJournalInspectionRequest,
 ): TurnJournalEffect {
@@ -670,6 +700,8 @@ export function interpretTurnJournalEffect(
     typeof receipt.failed_phase === "string" ? receipt.failed_phase : null,
   );
   if (statusViolation !== null) violations.push("journal_status_phase_mismatch");
+  const roleObservationValid = validCodexRoleObservation(journal, plan);
+  if (!roleObservationValid) violations.push("codex_role_observation_invalid");
   const tombstoneRetained = ["committed", "stopped", "failed"].includes(
     journalStatus,
   );
@@ -701,7 +733,7 @@ export function interpretTurnJournalEffect(
   });
   if (attemptViolation) violations.push(attemptViolation.code);
   const replayLegal = violations.length === 0;
-  const journalConsistent = lineageConsistent && attemptViolation === null;
+  const journalConsistent = lineageConsistent && roleObservationValid && attemptViolation === null;
   const decision = replayLegal ? "replay_legal" : "replay_blocked";
   const turnRecoveryDecision = recoveryDecision(
     request,

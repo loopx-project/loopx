@@ -291,6 +291,11 @@ function requireJournalTransition(
   if (operationId(asObject(existing.plan), previousNumbers) !== operationId(asObject(incoming.plan), nextNumbers)) {
     conflict("Turn journal transaction plan is immutable", "journal_plan_conflict");
   }
+  const previousRoles = asObject(asObject(existing.codex_role_observation).sessions);
+  const nextRoles = asObject(asObject(incoming.codex_role_observation).sessions);
+  if (Object.entries(previousRoles).some(([role, id]) => nextRoles[role] !== id)) {
+    conflict("Original native role session observations are immutable");
+  }
   if (terminalStatuses.has(previous.status)) {
     const auditOnly =
       previous.status === next.status &&

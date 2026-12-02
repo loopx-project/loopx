@@ -144,6 +144,34 @@ test("ordinary object journals retain native bytes and operation identity with n
   }
 });
 
+test("native role observations stay distinct and append-only in the original Host attempt", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-journal-roles-"));
+  const path = join(root, "turn.json");
+  try {
+    const snapshot = journal();
+    (snapshot.plan as Record<string, unknown>).host = {
+      kind: "codex-cli", execution_mode: "isolated-headless", codex_role_preview: "a".repeat(64),
+    };
+    snapshot.host_attempt_count = 1;
+    const observation = (sessions: Record<string, string>, attempt = 1) => ({
+      ...snapshot, codex_role_observation: {attempt, sessions},
+    });
+    await commitTurnJournal({path, journal: observation({controller: "control"})});
+    await assert.rejects(commitTurnJournal({path,
+      journal: observation({controller: "control", worker: "control"})}), /codex_role_observation_invalid/);
+    await commitTurnJournal({path, journal: observation({controller: "control", worker: "work"})});
+    const original = await readFile(path, "utf8");
+    await assert.rejects(commitTurnJournal({path, journal: observation({controller: "control"})}), /immutable/);
+    await assert.rejects(commitTurnJournal({path,
+      journal: observation({controller: "replacement", worker: "work"})}), /immutable/);
+    await assert.rejects(commitTurnJournal({path,
+      journal: observation({controller: "control", worker: "work"}, 2)}), /codex_role_observation_invalid/);
+    assert.equal(await readFile(path, "utf8"), original);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
 test("numeric source differences are not mistaken for replay or immutable-plan equality", async () => {
   const root = await mkdtemp(join(tmpdir(), "loopx-journal-number-identity-"));
   try {

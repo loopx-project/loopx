@@ -733,6 +733,14 @@ qualifies cross-version CLI readback and local activation on File and SQLite.
 | Evidence-supported cross-task improvement | Reward Memory carries conditional experience; the original policy owner decides whether to use calibrated/learned values; Skills qualify separately. | Real choices, execution and outcomes in new tasks, including mismatch/counterexamples/revocation and complete cost. Extend application only for callers missing the needed relation. |
 | Execution convergence | Continue C1/C4/C9 caller migration from the shipped [C1 work contract](https://github.com/loopx-project/loopx/pull/8956), [Complete Turn default](https://github.com/loopx-project/loopx/pull/9176) and [original-Turn execution-loss closeout](https://github.com/loopx-project/loopx/pull/9246). | Preserve single-session semantics, outcomes, costs and recovery. Retire duplicate normal paths and qualify dual roles separately. |
 
+The opt-in [native role preview](../../reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification)
+now uses the built-in C1 Codex entry. It binds both roles to the original
+attempt in the existing Turn journal and exposes scoped inspection. Independent
+validation and replay use the original result and debit. A failed or unknown
+Host attempt retains its source observations for reconciliation. Automatic
+reconnection of a lost attempt, continuity across new governed Turns, packaged
+Workbench adoption, and complete-cost qualification remain open.
+
 **Source checkpoint: ordinary execution linkage (2026-11-15).** The existing
 [`work Yardstick reader`](../../../loopx/control_plane/work_items/yardstick_decision.ts)
 consumes confirmed ordinary execution findings without requiring a repeated

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable
+from pathlib import Path
 
 from ..control_plane.operator_provider import operator_provider_environ
 from ..control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA, LOOPX_TURN_HOST_REQUEST_SCHEMA
@@ -376,6 +377,12 @@ def register_turn_commands(
         "--execute",
         action="store_true",
         help="Invoke the host and commit validated writeback/quota effects.",
+    )
+    run_once.add_argument(
+        "--codex-controller-worker-preview",
+        type=Path,
+        metavar="WORKSPACE_SUBDIR",
+        help="Preview two native roles in a scoped project subdirectory on one isolated Codex Turn.",
     )
     run_once.add_argument(
         "--epoch-prefetch-json",

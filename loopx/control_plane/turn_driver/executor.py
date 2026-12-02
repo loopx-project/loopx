@@ -67,7 +67,7 @@ from .quiet_turn_store import (
     resolve_quiet_wait_or_replay_before_admission,
     resolve_turn_request_or_quiet_wait,
 )
-from .execution_readback import execution_payload
+from .execution_readback import execution_payload, project_codex_role_observation
 from .host_process_transport import (
     HOST_RESULT_MAX_BYTES,
     HostRequestFinalizer,
@@ -197,6 +197,18 @@ class LaunchFinalizingHostRunner:
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self.run(request, None)
+
+
+@dataclass(frozen=True)
+class JournaledRoleHostRunner:
+    """The native role adapter reports its process observations to the Turn owner."""
+
+    run: Callable[[Mapping[str, Any], Callable[[str, str], None]], dict[str, Any]]
+    profile_digest: str | None
+    write_scope: str | None
+
+    def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        raise ValueError("native role preview requires a durable Turn journal")
 
 
 def build_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -850,7 +862,10 @@ def inspect_loopx_turn_journal(
                     raise ValueError("Turn decision capture contains malformed JSON") from None
                 except OSError:
                     raise ValueError("Turn decision capture could not be read") from None
-            return assessment.inspection
+            inspected = assessment.inspection
+            if inspected.get("journal_consistent") is True:
+                return {**inspected, **project_codex_role_observation(journal, journal["plan"])}
+            return inspected
     except json.JSONDecodeError:
         raise ValueError("LoopX Turn journal contains malformed JSON") from None
     except LockAcquireTimeoutError:
@@ -912,8 +927,13 @@ def _run_host_runner(
     *,
     runner: HostRunner,
     finalize_request: HostRequestFinalizer | None = None,
+    record_role_session: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
-    if isinstance(runner, LaunchFinalizingHostRunner):
+    if isinstance(runner, JournaledRoleHostRunner):
+        if finalize_request is not None or record_role_session is None:
+            raise ValueError("native role preview requires the original captured Turn and journal")
+        invoke = partial(runner.run, request, record_role_session)
+    elif isinstance(runner, LaunchFinalizingHostRunner):
         invoke = partial(runner.run, request, finalize_request)
     else:
         if finalize_request is not None:
@@ -1005,6 +1025,15 @@ def _host_result_stage(
         from ...usage_goal import observe_goal_execution
 
         rejected_launch = None
+
+        def record_role_session(role: str, native_id: str) -> None:
+            observation = journal.setdefault("codex_role_observation", {
+                "attempt": journal["host_attempt_count"], "sessions": {},
+            })
+            sessions = observation["sessions"]
+            sessions[role] = native_id
+            persist_journal(journal)
+
         try:
             with observe_goal_execution(
                 usage_runtime_root or project,
@@ -1016,6 +1045,8 @@ def _host_result_stage(
                         request,
                         runner=host_runner,
                         finalize_request=finalize_request,
+                        **({"record_role_session": record_role_session}
+                           if isinstance(host_runner, JournaledRoleHostRunner) else {}),
                     )
                     if host_runner is not None
                     else _run_host(
@@ -1535,8 +1566,12 @@ def _turn_transport_refusal(
     journal: Mapping[str, object] | None,
     recovery: Mapping[str, object] | None,
     task_validator: TaskValidator | None,
+    recorded_role_profile: object = None,
 ) -> str | None:
     """Check the selected transport against the locked journal before effects."""
+    profile = host_runner.profile_digest if isinstance(host_runner, JournaledRoleHostRunner) else None
+    if needs_host and profile != recorded_role_profile:
+        return "This Turn needs its original Host role profile before another invocation."
     if argv is not None:
         return host_request_schema_mismatch(request_schema, adapter_schema) if needs_host else None
     if host_runner is not None:
@@ -1747,6 +1782,7 @@ def run_loopx_turn_once(
             argv=argv, host_runner=host_runner, needs_host=needs_host,
             request_schema=request["schema_version"], adapter_schema=host_adapter_request_schema,
             journal=journal, recovery=recovery_decision, task_validator=task_validator,
+            recorded_role_profile=(plan.get("host") or {}).get("codex_role_preview"),
         )) is not None:
             return execution_payload(
                 plan, {"status": "unavailable", "host": host_projection, "reason": reason},
@@ -1769,9 +1805,17 @@ def run_loopx_turn_once(
             # an automatic start or writing a new journal/capture. A refusal
             # must not put otherwise eligible work into an interval wait.
             # Saved typed results retain their original finalization path.
+            dispatch_source = _build_staged_dispatch_request(capture.plan) if capture is not None else request
+            if isinstance(host_runner, JournaledRoleHostRunner):
+                from ...extensions.codex_native_child import configured_native_child_limit
+
+                if configured_native_child_limit(dispatch_source) is not None:
+                    raise ValueError("Codex role preview cannot reuse an admitted native-child topology")
             complete_turn_host_source(
-                _build_staged_dispatch_request(capture.plan) if capture is not None else request,
+                dispatch_source,
                 operation="host_dispatch_context",
+                **({"required_write_scope": host_runner.write_scope}
+                   if isinstance(host_runner, JournaledRoleHostRunner) else {}),
             )
         admission = None
         if needs_host and admit_start is not None:
