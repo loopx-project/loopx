@@ -20,13 +20,13 @@ const cases: Array<[string, string | null, boolean]> = [
   ["20.19.0", null, false],
   ["22.12.0", null, false],
   ["22.22.3", null, false],
-  ["24.0.0-rc.1", null, false],
-  ["24.0.0", null, true],
-  ["24.0.0+build.1", null, true],
-  ["24.0.1-rc.1", null, true],
+  ["24.21.0-rc.1", null, false],
   ["24.21.0", null, true],
-  ["20.19.0", "24.0.0", true],
-  ["22.22.3", "24.0.0", true],
+  ["24.21.0+build.1", null, true],
+  ["24.21.1-rc.1", null, true],
+  ["24.21.0", null, true],
+  ["20.19.0", "24.21.0", true],
+  ["22.22.3", "24.21.0", true],
 ];
 
 for (const [onPath, inNvm, allowed] of cases) {
@@ -72,7 +72,7 @@ for (const [onPath, inNvm, allowed] of cases) {
       if (inNvm) assert.match(result.stdout, /Using compatible Node\.js/);
     } else {
       assert.equal(existsSync(log), false, "Reject before npm installation or launch");
-      assert.match(result.stderr, /24\.0\.0/);
+      assert.match(result.stderr, /24\.21\.0/);
     }
   });
 }

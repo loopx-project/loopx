@@ -75,7 +75,7 @@ def test_pi_start_preserves_native_identity_authority(tmp_path, monkeypatch, cas
     if preview_command:
         case = "bound"
     node = shutil.which("node")
-    assert node, "Node.js >=24.0.0 is required for the shipped Pi adapter"
+    assert node, "Node.js >=24.21.0 is required for the shipped Pi adapter"
     project = tmp_path / "project"
     runtime = tmp_path / "runtime"
     runtime.mkdir()

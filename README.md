@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/6d459488-4834-40ef-90bc-d6649c4f0ef1
 ## Start with one goal
 
 **1. Install LoopX once.** Requires Python 3.11+ and
-Node.js 22.22.3+ (24 LTS recommended).
+Node.js 24.21.0+ (Node.js 24 LTS).
 
 ```bash
 python3 -m pip install --upgrade loopx && loopx workflow-skills --install

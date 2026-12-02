@@ -54,7 +54,7 @@ function parseIdleMs(raw: string | undefined): number {
 if (!isSupportedNodeVersion(process.versions.node)) {
   failStartup(
     "node_unsupported",
-    `LoopX OAR Session Host requires Node.js 24.0.0 or newer (observed ${process.versions.node})`,
+    `LoopX OAR Session Host requires Node.js 24.21.0 or newer (observed ${process.versions.node})`,
   );
 }
 

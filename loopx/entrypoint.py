@@ -96,7 +96,7 @@ def _native_scheduler_followup_argv(raw_argv: list[str]) -> list[str] | None:
         return None
     node = shutil.which("node")
     if node is None:
-        raise RuntimeError("native scheduler follow-up requires Node.js 24.0.0 or newer")
+        raise RuntimeError("native scheduler follow-up requires Node.js 24.21.0 or newer")
     entry = (
         Path(__file__).resolve().parent
         / "control_plane"

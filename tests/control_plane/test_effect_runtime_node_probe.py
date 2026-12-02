@@ -21,7 +21,7 @@ from loopx.control_plane.runtime import node_probe
         (subprocess.TimeoutExpired("node", 15), "node_probe_timeout", "host load"),
         (OSError("private executable path"), "node_probe_launch_failed", "launcher"),
         (PermissionError("private executable path"), "runtime_host_permission_denied", "host-approved"),
-        (SimpleNamespace(returncode=1, stdout="v24.0.0\n"), "node_probe_exit_failed", "launcher"),
+        (SimpleNamespace(returncode=1, stdout="v24.21.0\n"), "node_probe_exit_failed", "launcher"),
         (SimpleNamespace(returncode=0, stdout="private malformed output"), "node_probe_invalid_version", "launcher"),
     ],
 )
@@ -58,7 +58,7 @@ def test_node_failure_survives_startup_and_readiness_projection(monkeypatch, fai
         (node_probe.NodeProbeOutcome.LAUNCH_FAILED, "node_probe_launch_failed", "Repair the Node.js launcher"),
         (node_probe.NodeProbeOutcome.EXIT_FAILED, "node_probe_exit_failed", "Repair the Node.js launcher"),
         (node_probe.NodeProbeOutcome.INVALID_VERSION, "node_probe_invalid_version", "returns a valid version"),
-        (node_probe.NodeProbeOutcome.UNSUPPORTED, "node_unavailable", "Install or activate Node.js 24.0.0"),
+        (node_probe.NodeProbeOutcome.UNSUPPORTED, "node_unavailable", "Install or activate Node.js 24.21.0"),
         (node_probe.NodeProbeOutcome.PERMISSION_DENIED, "runtime_host_permission_denied", "host-approved"),
     ],
 )
@@ -104,7 +104,7 @@ def test_node_probe_uses_the_existing_bounded_startup_budget(monkeypatch):
 
     def run(*_args, **kwargs):
         observed.append(kwargs["timeout"])
-        return SimpleNamespace(returncode=0, stdout="v24.0.0\n")
+        return SimpleNamespace(returncode=0, stdout="v24.21.0\n")
 
     monkeypatch.setattr(effect_runtime.subprocess, "run", run)
     assert effect_runtime._node_executable() == "node"
@@ -114,9 +114,9 @@ def test_node_probe_uses_the_existing_bounded_startup_budget(monkeypatch):
 @pytest.mark.parametrize(
     ("reported_version", "expected_outcome", "expected_version"),
     [
-        ("v24.0.0-rc.1", node_probe.NodeProbeOutcome.UNSUPPORTED, "24.0.0-rc.1"),
-        ("v24.0.1-rc.1", node_probe.NodeProbeOutcome.READY, "24.0.1-rc.1"),
-        ("v24.0.0+build.1", node_probe.NodeProbeOutcome.READY, "24.0.0"),
+        ("v24.21.0-rc.1", node_probe.NodeProbeOutcome.UNSUPPORTED, "24.21.0-rc.1"),
+        ("v24.21.1-rc.1", node_probe.NodeProbeOutcome.READY, "24.21.1-rc.1"),
+        ("v24.21.0+build.1", node_probe.NodeProbeOutcome.READY, "24.21.0"),
     ],
 )
 def test_node_probe_uses_prerelease_precedence_at_minimum_version(

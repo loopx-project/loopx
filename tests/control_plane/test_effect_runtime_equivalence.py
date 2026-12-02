@@ -94,8 +94,8 @@ def test_public_exports_and_constants_match_origin_main() -> None:
     )
     for name in expected_constants:
         assert getattr(head_runtime, name) == getattr(base, name), name
-    assert head_runtime.MINIMUM_NODE_VERSION == (24, 0, 0)
-    assert head_runtime.MINIMUM_NODE_VERSION_TEXT == "24.0.0"
+    assert head_runtime.MINIMUM_NODE_VERSION == (24, 21, 0)
+    assert head_runtime.MINIMUM_NODE_VERSION_TEXT == "24.21.0"
 
     base_public = {
         name for name in vars(base)
@@ -510,14 +510,14 @@ def test_sidecar_startup_diagnostic_stop_and_readiness_equivalence(
                 "unavailable_reason": None,
             },
         }
-        ctx.setattr(mod, "_probe_node", lambda **_kw: NodeProbe(NodeProbeOutcome.READY, "node", "24.0.0"))
+        ctx.setattr(mod, "_probe_node", lambda **_kw: NodeProbe(NodeProbeOutcome.READY, "node", "24.21.0"))
         ctx.setattr(mod, "_inspect_runtime_locator", lambda *_a, **_kw: ("valid", True, None, unqualified_info))
         out.append(mod.collect_effect_runtime_readiness(deep=False))
 
         ctx.setattr(mod, "_probe_node", lambda **_kw: NodeProbe(NodeProbeOutcome.MISSING))
         out.append(mod.collect_effect_runtime_readiness(deep=False))
 
-        ctx.setattr(mod, "_probe_node", lambda **_kw: NodeProbe(NodeProbeOutcome.READY, "node", "24.0.0"))
+        ctx.setattr(mod, "_probe_node", lambda **_kw: NodeProbe(NodeProbeOutcome.READY, "node", "24.21.0"))
         ctx.setattr(mod, "_inspect_runtime_locator", lambda *_a, **_kw: ("missing", None, None, None))
         ctx.setattr(mod, "effect_runtime_result", lambda *_a, **_kw: {"ready": False})
         out.append(mod.collect_effect_runtime_readiness(deep=True))
@@ -525,7 +525,7 @@ def test_sidecar_startup_diagnostic_stop_and_readiness_equivalence(
 
     def _normalize_floor(value: object) -> object:
         if isinstance(value, str):
-            return value.replace("22.22.3 runtime", "24.0.0+ runtime").replace("22.22.3", "24.0.0")
+            return value.replace("22.22.3 runtime", "24.21.0+ runtime").replace("22.22.3", "24.21.0")
         if isinstance(value, list):
             return [_normalize_floor(item) for item in value]
         if isinstance(value, dict):

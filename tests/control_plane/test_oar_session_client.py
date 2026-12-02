@@ -24,7 +24,7 @@ def test_oar_execution_engine_selection_flag() -> None:
 def test_collect_oar_runtime_readiness_reports_node_and_package() -> None:
     snap = collect_oar_runtime_readiness()
     assert snap["schema_version"] == "loopx_oar_readiness_v0"
-    assert snap["minimum_node_version"] == "24.0.0"
+    assert snap["minimum_node_version"] == "24.21.0"
     assert snap["oar_package_installed"] is True
     assert snap["oar_version"] == "0.142.0"
     assert snap["ready"] is True

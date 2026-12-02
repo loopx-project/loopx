@@ -14,7 +14,7 @@ import sys
 from dataclasses import dataclass
 from enum import StrEnum
 
-MINIMUM_NODE_VERSION = (24, 0, 0)
+MINIMUM_NODE_VERSION = (24, 21, 0)
 MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in MINIMUM_NODE_VERSION)
 STARTUP_READY_TIMEOUT_SECONDS = 15.0
 _LINUX_X86_MACHINES = frozenset({"x86_64", "amd64"})

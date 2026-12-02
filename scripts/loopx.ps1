@@ -71,7 +71,7 @@ $isNativeSchedulerFollowup = (
 if ($isNativeSchedulerFollowup) {
     $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $node) {
-        throw "Native scheduler follow-up requires Node.js 24.0.0 or newer"
+        throw "Native scheduler follow-up requires Node.js 24.21.0 or newer"
     }
     $nativeEntry = Join-Path $releaseRoot "loopx/control_plane/scheduler/heartbeat_followup_cli.ts"
     if (-not (Test-Path -LiteralPath $nativeEntry -PathType Leaf)) {

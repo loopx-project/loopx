@@ -53,7 +53,7 @@ select_node_runtime() {
     fi
   done
 
-  echo "LoopX dashboard requires Node.js 24.0.0 or newer for its control plane." >&2
+  echo "LoopX dashboard requires Node.js 24.21.0 or newer for its control plane." >&2
   echo "Activate a compatible Node.js runtime, then retry: loopx dashboard" >&2
   return 1
 }

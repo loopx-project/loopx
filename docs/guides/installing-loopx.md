@@ -138,8 +138,8 @@ phase timings are release evidence. A 20 MiB runtime is an evaluation target,
 not a waived dependency check or a global p50/p95 promise.
 
 LoopX's Effect Program core runs in a managed, idle-exiting TypeScript runtime
-and requires Node.js 22.22.3 or later; Node.js 24 LTS is the recommended primary
-runtime. LoopX starts and reuses that local runtime automatically; users do not
+and requires Node.js 24.21.0 or later (Node.js 24 LTS is the primary supported
+runtime). LoopX starts and reuses that local runtime automatically; users do not
 run a daemon manually. The runtime binds only to loopback, authenticates
 requests with a user-private token, rotates when the packaged Effect core
 changes, and exits after an idle period. `loopx doctor`
@@ -183,14 +183,11 @@ loopback 端点与 token 仍能认证相同 PID 和源码修订，则复用现�
 启动第二个 daemon；否则下一次请求冷启动，同时 doctor 保留 locator 诊断供回读。
 
 The CI and release lanes use Node.js 24 LTS. Node.js 26 remains a non-blocking
-forward-compatibility probe and is not a supported-version promise. After the
-Node.js 22 maintenance window ends, a separate policy change will raise the
-minimum to Node.js 24.12 or newer and remove no-longer-needed experimental
-flags.
+forward-compatibility probe and is not a supported-version promise.
 
 ```bash
 node --version
-# v22.22.3 or newer
+# v24.21.0 or newer
 ```
 
 Use `loopx doctor --deep` after installation to start the managed runtime and

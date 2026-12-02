@@ -1,4 +1,4 @@
-const MINIMUM_NODE_VERSION = [24, 0, 0] as const;
+const MINIMUM_NODE_VERSION = [24, 21, 0] as const;
 const NODE_VERSION_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const LINUX_X86_TYPESCRIPT_V8_FLAGS = [
   "--liftoff-only",

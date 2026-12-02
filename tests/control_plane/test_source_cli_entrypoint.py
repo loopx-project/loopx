@@ -156,7 +156,7 @@ def test_native_scheduler_missing_node_fails_closed_without_python_fallback(entr
     )
     assert result.returncode == 2
     assert result.stdout == ""
-    assert "requires Node.js 24.0.0 or newer" in result.stderr
+    assert "requires Node.js 24.21.0 or newer" in result.stderr
 
 
 @pytest.mark.parametrize("entry", ["module", "console"])
