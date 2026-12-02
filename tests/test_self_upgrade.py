@@ -405,7 +405,7 @@ def test_unknown_or_stale_app_readback_never_certifies_success(
 def test_app_failure_preserves_cli_success_as_partial_result(monkeypatch):
     monkeypatch.setattr(
         "loopx.cli_commands.support_control_upgrade._upgrade_desktop",
-        lambda *_args: {
+        lambda *_args, **_kwargs: {
             "ok": False,
             "status": "failed",
             "changes_applied": False,
@@ -587,3 +587,181 @@ def test_post_install_identity_is_separate_from_the_pre_update_plan():
         "## Plan (before execution)"
     )
     assert "b" * 40 in text
+
+
+def test_upgrade_plan_preserves_installed_manifest_ref_source_and_desktop_pairing(
+    monkeypatch, tmp_path
+):
+    app = app_fixture(tmp_path, version="0.0.0-main.2.1")
+    monkeypatch.setattr(
+        "loopx.cli_commands.support_control_upgrade._applications", lambda: (app,)
+    )
+    monkeypatch.delenv("LOOPX_REF", raising=False)
+    monkeypatch.delenv("LOOPX_REPO", raising=False)
+
+    for ref, cli_rev, expected_pairing, expected_channel in (
+        ("stable", "a" * 40, "paired", "stable"),
+        ("main", "b" * 40, "mismatch", "main"),
+        ("a" * 40, None, "unknown", "main"),
+    ):
+        doctor = snapshot_doctor(ref)
+        if cli_rev is not None:
+            doctor["service_runtime_identity"] = {"source_revision": cli_rev}
+        result = build_upgrade_plan(doctor_payload=doctor, action=UpdateAction.PLAN)
+        assert result["source"]["ref"] == ref
+        assert result["source"]["ref_source"] == "installed_manifest"
+        assert result["source"]["channel"] == "github_archive_stable"
+        assert result["desktop_upgrade"]["pairing"] == expected_pairing
+        assert result["desktop_upgrade"]["channel"] == expected_channel
+
+    override = build_upgrade_plan(
+        doctor_payload=snapshot_doctor("stable"),
+        ref="main",
+        action=UpdateAction.PLAN,
+    )
+    assert override["source"]["ref"] == "main"
+    assert override["source"]["ref_source"] == "override"
+    assert override["source"]["channel"] == "github_archive_override"
+    assert override["desktop_upgrade"]["channel"] == "main"
+
+    pip_doctor = {
+        "package": {
+            "install_kind": "python_distribution",
+            "python_distribution": {"installer": "pip"},
+        },
+        "service_runtime_identity": {"source_revision": "a" * 40},
+    }
+    pip_plan = build_upgrade_plan(doctor_payload=pip_doctor, action=UpdateAction.PLAN)
+    assert pip_plan["desktop_upgrade"]["channel"] == "main"
+    assert pip_plan["desktop_upgrade"]["pairing"] == "paired"
+
+
+def test_finish_upgrade_refreshes_desktop_version_pairing_and_emits_progress(
+    monkeypatch, tmp_path
+):
+    import subprocess
+
+    app = app_fixture(tmp_path, version="0.0.0-main.1.0")
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    info.update(LoopXUpgradePreparation=1, CFBundleExecutable="loopx-control-plane")
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    directory = tmp_path / "receipts"
+    directory.mkdir()
+    module = "loopx.cli_commands.support_control_upgrade."
+    monkeypatch.setattr(module + "_applications", lambda: (app,))
+    monkeypatch.setattr(module + "_receipt_directory", lambda: directory)
+
+    plan = desktop_upgrade_plan("main", cli_source_revision="b" * 40)
+    assert plan["app_version"] == "0.0.0-main.1.0"
+    assert plan["bundled_source_revision"] == "a" * 40
+    assert plan["pairing"] == "mismatch"
+
+    def prepare(argv, **_kwargs):
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({"ok": True, "channel": "main", "target": "0.0.0-main.2.0"}),
+        )
+
+    receipt_path_holder: list[Path] = []
+    request_meta: dict[str, str] = {}
+
+    def restart(_app, request_id, channel, _timeout, *, target):
+        request_meta["request_id"] = request_id
+        request_meta["channel"] = channel
+        request_meta["target"] = target
+        receipt_file = directory / f"{request_id}.json"
+        receipt_path_holder.append(receipt_file)
+        # Simulate in-flight startup phase before the bundle finishes updating.
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "request_id": request_id,
+                    "channel": channel,
+                    "app_version": "0.0.0-main.1.0",
+                    "phase": "starting_services",
+                }
+            )
+        )
+
+    polls = {"count": 0}
+
+    def fake_sleep(_seconds):
+        polls["count"] += 1
+        if polls["count"] == 2:
+            # Simulate the replaced App bundle and verified ready receipt.
+            updated_info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            updated_info["CFBundleShortVersionString"] = request_meta["target"]
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(updated_info))
+            (app / "Contents/Resources/runtime/identity.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "desktop_runtime_bundle_v1",
+                        "source_revision": "b" * 40,
+                    }
+                )
+            )
+            receipt_path_holder[0].write_text(
+                json.dumps(
+                    {
+                        "request_id": request_meta["request_id"],
+                        "channel": request_meta["channel"],
+                        "app_version": request_meta["target"],
+                        "bundled_source_revision": "b" * 40,
+                        "phase": "ready",
+                        "update_checked": True,
+                        "pid": os.getpid(),
+                        "runtime_identity": {"source_revision": "b" * 40},
+                    }
+                )
+            )
+
+    monkeypatch.setattr(module + "subprocess.run", prepare)
+    monkeypatch.setattr(module + "_restart_app", restart)
+    monkeypatch.setattr(module + "time.sleep", fake_sleep)
+
+    stages: list[str] = []
+    progress = UpdateProgress(enabled=False)
+
+    def record_progress(stage: str) -> None:
+        stages.append(stage)
+        progress.report(stage)
+
+    try:
+        result = finish_upgrade(
+            {
+                "ok": True,
+                "changes_applied": False,
+                "upgrade_complete": True,
+                "execution": {
+                    "installed_runtime_identity": {
+                        "package_version": "0.3.1",
+                        "source_revision": "b" * 40,
+                    }
+                },
+                "desktop_upgrade": plan,
+            },
+            timeout_seconds=10,
+            progress=record_progress,
+        )
+        snapshot = progress.snapshot()
+    finally:
+        progress.stop()
+
+    assert result["ok"] is True
+    assert result["upgrade_complete"] is True
+    assert result["changes_applied"] is True
+    desktop = result["desktop_upgrade"]
+    assert desktop["status"] == "ready"
+    assert desktop["app_version"] == "0.0.0-main.2.0"
+    assert desktop["bundled_source_revision"] == "b" * 40
+    assert desktop["pairing"] == "paired"
+    assert desktop["changes_applied"] is True
+    assert stages == [
+        "Preparing signed App update",
+        "Restarting App to apply update and verify services",
+        "Verifying App readiness (starting_services)",
+        "Verifying App readiness (ready)",
+    ]
+    assert snapshot["stalled"] is False
+    assert snapshot["stage"] == "Verifying App readiness (ready)"
