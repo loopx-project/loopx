@@ -116,10 +116,14 @@ Paired diffs do not certify translation accuracy.
   ([中文版](loopx-overall-roadmap-v0.zh-CN.md))
   - **Delivery on `main`:** Planning and audit evidence, not runtime promotion.
   - **Current boundary:** Maps every primary RFC and important
-    non-RFC domains into 13 streams, G0–G5 product milestones and R1–R7 core
-    execution cards. Covers product, multi-LoopX-Agent collaboration/handoff,
-    kernel, hosts, memory, cost, security, operations, research, releases,
-    community and adoption. Domain contracts retain their authority gates.
+    non-RFC domains into 13 streams, G0–G5 product milestones, R1–R7 core
+    execution cards, **Verify Tree-centered evolution & subtraction** (`#9664`
+    proposal, `#9262`, `#9508`, `#9570`), and the **#9852 Architecture Convergence
+    & Stabilization** program (P0-1–P2-2, including refined P1-1 KV-cache-first
+    / VerifyTree-gated context delivery and P0-3 VerifyTree-backed Two-Tier CI).
+    Covers product, multi-LoopX-Agent collaboration/handoff, kernel, hosts,
+    memory, cost, security, operations, research, releases, community and
+    adoption. Domain contracts retain their authority gates.
 
 - [App conversations and reusable asynchronous work delivery](app-conversation-and-async-inbox-v0.md)
   ([中文版](app-conversation-and-async-inbox-v0.zh-CN.md))
@@ -144,21 +148,27 @@ Paired diffs do not certify translation accuracy.
   ([中文版](composable-state-machines-recovery-verification-v0.zh-CN.md))
   - **Delivery on `main`:** Bounded Turn/provider/File-journal recovery is
     implemented and exercised through the production Turn entrypoint with a
-    synthetic provider ledger; full M2 composition qualification remains open.
+    synthetic provider ledger; full M2 composition qualification remains open;
+    [PR #9664](https://github.com/loopx-project/loopx/pull/9664) proposes the
+    Verify Tree extension (4-layer structure, 4-method division of labor, and
+    3 evolutionary loops).
   - **Current boundary:** Typed provider admission, exact retry and readback
     retain prepared intent and prevent duplicate effects in that slice. Lease
-    transfer, stale-owner races, PostgreSQL authority, successor scheduling and
-    App/Lark delivery need separate qualification; no new runtime or state writer.
+    transfer, stale-owner races, PostgreSQL authority, successor scheduling,
+    App/Lark delivery, and the proposed Verify Tree formal model / real-host
+    composition replay need separate qualification; no new runtime or state writer.
 
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; tracking [#5072](https://github.com/loopx-project/loopx/issues/5072).
+  - **Delivery on `main`:** Proposal only; tracking [#5072](https://github.com/loopx-project/loopx/issues/5072) (paired with `#9852` P2-1 physical split & slim CLI proposal).
   - **Current boundary:** One design for directory ownership, `loopx-core` /
     `loopx-workspace` / optional distributions, and minimal/standard runtime
-    composition over one governance implementation. Preserves import
-    compatibility and adds demand-loading, activation, context, managed-task
-    recovery and matched product/benchmark qualification. Original packaging
-    milestones and decisions remain; no runtime, default, licence or schema change.
+    composition over one governance implementation. Current `prepare.py` copy
+    still leaves ~85% in `loopx-core`; `#9852` P2-1 targets physical
+    `importlib.metadata.entry_points` extraction (`<150K LOC` core) and
+    converging the CLI onto ~15 core verbs after P0-2/P0-3 twin deletion.
+    Original packaging milestones and decisions remain; no runtime, default,
+    licence or schema change.
 
 - [Automatic Execution Admission v0](automatic-execution-admission-v0.md)
   ([中文版](automatic-execution-admission-v0.zh-CN.md))
@@ -203,10 +213,8 @@ Paired diffs do not certify translation accuracy.
     qualification without changing defaults or launching experiments.
 - [Verifier Hook Co-Design v0](verifier-hook-co-design-v0.md)
   ([中文版](verifier-hook-co-design-v0.zh-CN.md))
-  - **Delivery on `main`:** Bilingual RFC, TypeScript interface and executable contract fixture.
-  - **Current boundary:** The first live acceptance slice connects one verified child
-    return to the existing history working-set reader. It covers original receipt
-    readback, missing evidence, native recovery and exact C1 settlement replay.
+  - **Delivery on `main`:** Bilingual RFC, TypeScript interface and executable contract fixture ([#9262](https://github.com/loopx-project/loopx/pull/9262)), plus BYOC Domain Verifier isolation ([#9570](https://github.com/loopx-project/loopx/pull/9570)).
+  - **Current boundary:** Defines `VerifiedClose` (`KeepRaw -> FoldToReceipt -> EpochReset`), out-of-tree Oracle vs. Yardstick separation, and L0–L2 capability tiers. Live Todo-unit folding ([#9503](https://github.com/loopx-project/loopx/pull/9503)) and history working-set consumer integration remain open / unqualified, converging onto `VerifiedScopeIdentity` receipts with matched Stop-Hook counterfactuals.
 - [Recoverable History Working Sets and Context Policy Extensions v0](history-working-set-context-policy-v0.md)
   ([中文版](history-working-set-context-policy-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal only; tracking [#8450](https://github.com/loopx-project/loopx/issues/8450).
@@ -526,11 +534,12 @@ Paired diffs do not certify translation accuracy.
     `ssh_host_catalog_v0` readiness projection, and Turn/lease-fenced handover
     guards (`loopx/control_plane/collaboration/session_quota_fabric.ts`) ship on
     this baseline while downstream UI/daemon convergence milestones remain
-    staged.
-  - **Current boundary:** Extracts SSH host observation and quota-aware handover
-    from Calli/LooChat proposals into an optional L0 contract converging into
-    the single Goal Workbench (`apps/presentation/dashboard`) instead of a second
-    frontend shell or parallel Task authority.
+    staged (and `#9852` P0-1 proposes converging onto `apps/workbench` TS Daemon).
+  - **Current boundary:** Extracts SSH host observation, opaque quota windows,
+    and Turn/lease-fenced handover invariants into an optional L0 contract;
+    following `apps/workbench` landing on `main`, `#9852` P0-1 supersedes the
+    RFC's earlier prohibition of `apps/workbench` as a convergence proposal
+    retiring `apps/presentation/dashboard` and the Python Chat HTTP layer.
 - [Goal Channel Collaboration v0](goal-channel-collaboration-v0.md)
   ([中文版](goal-channel-collaboration-v0.zh-CN.md))
   - **Delivery on `main`:** Lark vertical implemented.

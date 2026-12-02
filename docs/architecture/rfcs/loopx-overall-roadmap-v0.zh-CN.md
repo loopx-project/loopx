@@ -7,8 +7,12 @@
   `08e290fb5`。管家故障复现基线单独保留在第 8 节。历史工作集 RFC 的清单新增
   使用 2026-11-09 的 `701795db2`；面向终局目标的切片选择、零仪式感渐进式入口、
   结构性护城河及所选当前优先级／RFC 边界依据 2026-11-11 的 `bf8a66eb9c` 核对更新，
-  并依据 `e235cde9c8` 细化 Bitter-Lesson 减法纪律与六大结构性护城河，
-  不代表对所有历史子系统重新审计。
+  并依据 `e235cde9c8` 细化 Bitter-Lesson 减法纪律与六大结构性护城河。2026-12-02
+  依据 `main@255aef4da` 与 `#9852` 架构审计（`0950cea5`）完成新一轮核对，将
+  **以 Verify Tree 为核心的演化与减法**（`#9664` 提案、`#9262`、`#9508`、`#9570`）
+  与 **#9852 架构收敛与稳定性重构**（P0-1–P2-2，含细化后的 P1-1 KV-Cache 优先／VerifyTree
+  门控上下文交付与 P0-3 VerifyTree 支撑双层 CI）提升为总纲一级支柱；不代表对所有历史
+  子系统重新审计，也不将未合并提案写为已交付默认值。
 - 责任：总纲拥有产品目标、跨领域依赖、优先级和组合验收；领域 RFC/稳定协议拥有具体规则；运行 Todo 拥有执行状态。
 - 语言：[English](loopx-overall-roadmap-v0.md) 与本文互为语义镜像。
 
@@ -101,8 +105,9 @@ LoopX 内部保持严格、唯一 owner 的类型化内核（`AuthorityStore`、
    （`当前模型试验 -> 校准预期 -> 学习预算分配`；见[联合决策](target-yardstick-stride-decisions-v0.zh-CN.md)）。
 2. **树外确定性 Merge、Visual 与 Boundary 门禁（`S5/S8/S11/S12`）：**
    在求解器写边界之外执行宿主与进程隔离的确定性验证——包含 `benchmark_integrity_audit_v0` 的
-   verifier/挂载隔离与反 Reward-Hacking 根因认证、公私边界扫描、精确 head 的 `loopx pr-review` 与
-   merge-readiness 契约，以及高信息密度首屏视觉与行为证据；Agent 无法在文本中改写、伪造或自证通过。
+   verifier/挂载隔离、树外 BYOC 领域验证树（`#9570`）、`VerifiedClose` 权威 Oracle 回执（`#9262`）、
+   公私边界扫描、精确 head 的 `loopx pr-review` 与 merge-readiness 契约，以及锚定 **Verify Tree**
+   约束与 `VerifiedScopeIdentity` 回执的高信息密度首屏视觉与行为证据；Agent 无法在文本中改写、伪造或自证通过。
 3. **唯一 owner `AuthorityStore` + CAS + 默认拒绝 ACL（`S2/S3/S9`、`R4/R5/R6`）：**
    将 Goal/Todo/effect 真相锚定在事务化事件、投影与回执提交中，跨 File/SQLite/NoKV/PostgreSQL
    provider 强制条件版本 `CAS`、独占 `claim/lease` 与代际围栏、显式 `ambiguous_commit` 处理、
@@ -111,11 +116,12 @@ LoopX 内部保持严格、唯一 owner 的类型化内核（`AuthorityStore`、
    通过作用域受限的 `collaboration_brief_v0` 委派载荷、有界 `remaining_work` 投影与类型化
    `resume_when` 恢复谓词完成跨 Agent 协作与原路回报，使管家与 controller 会话在已验证唤醒触发器
    到达前保持休眠（**零空轮询循环**）。
-5. **前缀 KV-Cache 保序上下文交付（`S2/S6/S7`、`T02`）：**
-   保持单调仅追加的规范前缀稳定性与精确 full/delta 传输（`progressive_context.ts` /
-   `context_delivery.ts` 配合回执门控的 `KeepRaw` / `FoldToReceipt` / `EpochReset` 状态迁移；
-   见[历史工作集策略](history-working-set-context-policy-v0.zh-CN.md#51-单一投影-owner)），
-   避免回合中破坏前缀缓存的动态改写，并分别计量 cached 与 uncached 前缀 token 成本。
+5. **前缀 KV-Cache 保序与 VerifyTree 门控的上下文交付（`S2/S6/S7`、`T02`）：**
+   标准化冻结静态系统前缀（Static System Prefix）+ `<4KB` 仅追加 `TurnDirective` 与分组 `--select`
+   （`#9763`、`#9833`/`#9843`），同时**保留并瘦身**受回执门控的 `KeepRaw` / `FoldToReceipt` /
+   `EpochReset (Stage-then-Swap)`（`#9213`、`#9262`、`#9503`；见[历史工作集策略](history-working-set-context-policy-v0.zh-CN.md#51-单一投影-owner)），
+   要求折叠仅在叶节点 `VerifiedScopeIdentity` 回执与净 token 收益同时满足时触发，避免回合中破坏前缀缓存的改写，
+   并分别计量 cached 与 uncached 输入 token 成本。
 6. **持久状态与临时沙盒分离（`S2/S4/S10/S11`、`R5/R6`）：**
    将持久 `AuthorityStore`、capture 与静默 checkpoint 状态——可在已消耗预算 $t_0$ 处精确恢复，
    支持端云异构连续性与同状态反事实接续（$\tau_B(s; a, a_0, \pi)$），而非混淆起点的观察动作日志——与
@@ -152,6 +158,55 @@ LoopX 的权威与决策基座（`AuthorityStore`、`CAS`、`claim/lease`、`Tur
 - **漏斗验证门禁：** `BoundaryCLI`、`OrchestratedApp` 与 `InTree` 的协同优化（`Quiet-Turn`、
   `EpochReset`、`Subagent Scope`、`FoldAndPrefetch`）在通过[四层漏斗验证协议](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#55-四层漏斗验证协议)前均为架构与设计目标，不直接等同已测收益或默认切换。
 
+### 以 Verify Tree 为核心的演化与减法架构
+
+为保证架构减法与模型升级过程中的行为不退化，LoopX 将拟议的 **Verify Tree** 体系
+（[PR #9664](https://github.com/loopx-project/loopx/pull/9664)，拟扩展[可组合状态机与恢复验证 RFC](composable-state-machines-recovery-verification-v0.zh-CN.md)）
+确立为一级工程支柱：
+
+- **四层 Verify Tree 结构：**
+  1. **用户成果（User Outcomes）：** 明确用户真正要的结果与项目希望保护的取舍。
+  2. **约束与不变量（Constraints / Invariants）：** 写清所属 owner、作用域、触发事件、预期状态或效果、必需检查、条件性适用与性能预算，令规则可被维护者直接审阅。
+  3. **洞见与可复现反例（Insights & Reproducible Counterexamples）：** 保存观察、成立条件、反证、最小可复跑轨迹与正常对照；洞见须经所属合同评审才升级为必需规则。
+  4. **版本化证据（Versioned Evidence）：** 关联精确源码基线、产物、verifier 身份、作用域与运行条件；规则变化时保留历史版本，并在依据变更时重新核验受影响消费者。
+- **四种验证方法分工：**
+  1. **Typecheck（排除非法状态）：** 在编译与解码边界拒绝畸形状态与不兼容报文（如 [PR #9849](https://github.com/loopx-project/loopx/pull/9849) 将 TS 控制面测试 `tsc` 覆盖率从 `27.4%` 提升至 `87.5%`，以及 `#9852` P0-3 全仓 `mypy` 存量基线棘轮）。
+  2. **TLA+ & TLC（事件交错与有条件活性）：** 对不可逆提交、回执观测与下游发布开展有界模型检验，并在声明可用性、公平调度与前置条件下检查有条件推进。
+  3. **Lean 4（稳定纯规则的全输入域证明）：** 对排序、分页、节拍、租约与身份等纯规则做机检证明——如 Steward 精确 head 评审排序/关联/分页（[#9546](https://github.com/loopx-project/loopx/pull/9546) 已合入；[#9548](https://github.com/loopx-project/loopx/pull/9548) 候选反例捕获混代同计数不同 ID 分页）、周期报告独立节拍准入（[#9525](https://github.com/loopx-project/loopx/pull/9525)）、委托租约跨墙钟回拨过期判定（[#9523](https://github.com/loopx-project/loopx/pull/9523)）、争用恢复保留原 Turn（[#9805](https://github.com/loopx-project/loopx/pull/9805)）以及重放后继作用域身份保留（[#9813](https://github.com/loopx-project/loopx/pull/9813)）——同时对提供时间与身份的适配层保留独立实现测试。
+  4. **真入口回放与双模型“行为先于效率”微基准：** 将最小反例映射回真实 CLI/生产入口与 File/SQLite 后端做故障注入回放，并运行双模型（Codex GPT + DeepSeek Ark）M1–M3 微基准（[PR #9508](https://github.com/loopx-project/loopx/pull/9508)）：要求 Base 与 Head 两端均先通过必需行为不变量，才允许归因效率提升。
+- **三层演化闭环：**
+  1. **Loop 1 — 固定树下的任务内提升：** 固定 Verify Tree 与裁决 verifier，用低成本检查与反例选择下一步修复，仅在强检查能改变准入、验收或接续决策时调用强验证。
+  2. **Loop 2 — 基于留出样本的 Verify Tree 演化：** 将反复出现的边缘反例或洞见（含旧规则可复现失败、预期判定与留出对照）沉淀为树规则；对同一批轨迹回放新旧规则以防漏检与误拒，再交由所属 owner 审阅，并将强独立检查置于求解器写边界之外。
+  3. **Loop 3 — 面向固定树的架构重写与减法：** 冻结 Verify Tree、样本与测量口径，通过真实入口对照可回退替换／删减切片与基线——**先保住强制约束，再比较独立验收成功率、墙钟延迟、完整 Token/USD 成本与人工注意力**（含同等强检查的 Stop-Hook 反事实对照）。
+- **五条验证面收敛至同一 `VerifiedScopeIdentity` 回执谱系：**
+  围绕 Goal、Todo、父 epoch、子作用域、`candidate_sha`、`acceptance_digest` 与 `verifier_version` 统一验证血缘：
+  1. *合入前与代码变更门禁：* `canary premerge`、变更质量回执（`CQR`）与精确 head 的 `loopx pr-review`。
+  2. *运行时 `VerifiedClose` / `task_postcondition` 与上下文折叠门禁（[#9262](https://github.com/loopx-project/loopx/pull/9262)、[#9503](https://github.com/loopx-project/loopx/pull/9503)）：* 要求 `FoldToReceipt` / `EpochReset` 持有当前候选与验收基线匹配的叶节点验证器回执，闭合“通用完成回执绕过叶节点验证器直接触发折叠”的真实反例。
+  3. *Goal / 团队 `acceptance_verification`：* 小团队协作周期中的独立验收与聚合 Goal 关闭。
+  4. *树外 BYOC 领域验证树（[#9570](https://github.com/loopx-project/loopx/pull/9570)）：* 位于求解器写边界之外、进程与回环隔离的领域验证插件与快尺，附带试验回执及对 Oracle 的排序保真核查。
+  5. *微基准（[#9508](https://github.com/loopx-project/loopx/pull/9508)）与 Stop-Hook 反事实基准：* 双模型 M1–M3 行为×效率套件与同条件 Stop-Hook 反事实对比。
+
+### 架构收敛与稳定性重构专项（#9852 细化路线）
+
+[Issue #9852](https://github.com/loopx-project/loopx/issues/9852) 在 `main@0950cea5`
+（全仓约 `3.05M LOC`）上的源码审计表明，LoopX 已有实证支撑的四项内核壁垒（独占租约与代际围栏、
+仅一次幂等结算回执、默认拒绝权威隔离、树外验证门禁）正被双产品栈分裂、跨语言短连接 IPC 与存储税、
+瘫痪的 Python CI、破坏前缀缓存的上下文交付以及失控成本缺口所掩埋。总纲因此将 `#9852` 收敛与稳定性重构
+（含细化后的 VerifyTree 支撑双层 CI `P0-3` 与 KV-Cache 优先／VerifyTree 门控上下文交付 `P1-1`）
+确立为核心执行主线（Hotfix → P0 底座 → P1 效果与防失控 → P2 物理拆包与 OS 沙盒）：
+
+| 优先级 | 支柱与范围 | 核心收敛与减法方向 | 锚定 PR / 契约 |
+| --- | --- | --- | --- |
+| **Hotfix** | 紧急安全与类型盲区止血 | 修复 `#9424` 公开边界原始凭据漏检（`PRESENTATION_PUBLIC_BOUNDARY_PATTERNS` 与 `contract.py` bearer 检查），将 TS `tsc` 测试覆盖率从 `27.4%` 提至 `87.5%` 并对遗留 53 文件加棘轮，推进大小写/Unicode 租约重叠修复（`#7243`/`#9205`） | [#9848](https://github.com/loopx-project/loopx/pull/9848)、[#9849](https://github.com/loopx-project/loopx/pull/9849) |
+| **P0-1** | 单一产品栈收口 | 确立 `apps/workbench` 常驻 TS Daemon（`node:sqlite` + WS + React）为唯一本地交互与控制面宿主；将 `apps/presentation/dashboard` 不可替代的 Goal/Todo/Gate 治理视图并入统一前端；合并 4 个 Python `ThreadingHTTPServer` 并退役 Python `chat*/native_chat` HTTP 层；将 Tauri Desktop 瘦身为薄壳／单 Sidecar | [#9852](https://github.com/loopx-project/loopx/issues/9852)、[session-and-quota-fabric-v0](session-and-quota-fabric-v0.zh-CN.md) |
+| **P0-2** | 传输与存储底座重建 | **立即停止**机械化的 `s1-wave142+` 单函数 `effect_runtime_request_scope()` 微包装（顶层 CLI 分发器已在 `#9850` 覆盖 Request Scope）；通过 Keep-Alive TCP 持久连接池（非 Scope 路径实测提速 `14.1×`）、wheel 构建期不可变指纹（消灭冷启全树 `scandir`）、常驻 `DatabaseSync` WAL SQLite 连接池（消除 `openSelectedLocal` 双开并拆除 30 秒外层 `O_EXCL` 锁）、规范化表 + 事务 Outbox（`ACTIVE_GOAL_STATE.md` 改为异步非阻塞投影）以及整条热路径 TS 化并同 PR 硬删 `47` 对 `.py/.ts` 双胞胎完成收敛 | [#9850](https://github.com/loopx-project/loopx/pull/9850)、[R5](#r5-ts-收敛与本地持久化) |
+| **P0-3** | VerifyTree 支撑的双层 CI 与仓库卫生 | 用进程内共享 CLI 夹具与 worker 级常驻 Daemon 将 `~509m` Python CI（6×60m 全超时）压至 `<40m` Nightly 全量验收；补齐 `<5–8m` 轻量 PR 级 CI（`kernel-static-checks` + 全量 TS `tsc` + VerifyTree L0 不变量 + 受影响快速 Python 测试，闭合 `99.6%` / `1,665/1,671` 测试盲区），同时**保持**本地优先零等待 CI 规则（[CI 按职责分层](../../development/ci-impact-selection.md) 中的 `wait_for_ci=false`）；推行全仓 `mypy` 存量报错基线棘轮；将带日期实验日记剥离双语强制门禁，并将 Git Tag 限制为仅 Release/Nightly 生成 | [#9849](https://github.com/loopx-project/loopx/pull/9849)、[CI 按职责分层](../../development/ci-impact-selection.md) |
+| **P1-1** | KV-Cache 优先 Turn 与 VerifyTree 门控上下文交付 | 消除实测造成 `+11.2%–+40.5%` 耗时退化与首 2 小时 `+304.7%` 未命中输入 token 的缓存杀手：移除每轮 6–10KB 动态拼接提示词、随机 `loopx_<32hex>` profile、动态 `--output-schema`/env 抖动、`session_scope="todo"` 清缓存重置与 15 遍可变 `should-run`；标准化冻结静态系统前缀 + `<4KB` 仅追加 `TurnDirective` + 分组 `--select`；**保留并瘦身**受 VerifyTree 回执门控的 `KeepRaw -> FoldToReceipt -> EpochReset (Stage-then-Swap)` 而非一刀切删除，并由 `#9508` M1–M3 双模型微基准实证裁决 | [#9213](https://github.com/loopx-project/loopx/pull/9213)、[#9262](https://github.com/loopx-project/loopx/pull/9262)、[#9503](https://github.com/loopx-project/loopx/pull/9503)、[#9508](https://github.com/loopx-project/loopx/pull/9508)、[#9763](https://github.com/loopx-project/loopx/pull/9763)、[#9777](https://github.com/loopx-project/loopx/pull/9777)、[#9833](https://github.com/loopx-project/loopx/pull/9833)、[#9843](https://github.com/loopx-project/loopx/pull/9843) |
+| **P1-2** | 失控成本与循环熔断治理 | 将整数 Slot 配额（`ORIGINAL_TURN_SPEND_SLOTS = 1`）升级为真实 Token/USD/墙钟硬账本（覆盖失败、重试与唤醒）；在 Daemon 侧增加 Pre-Model 唤醒闸门；落地跨 Bot `@mention` 冷却与传递委派 DAG 环检测及 `max_hop_depth` 熔断器，加上 Lead 终态失败级联止损 | [#9852](https://github.com/loopx-project/loopx/issues/9852) |
+| **P1-3** | Host 驱动收口统一 | 将 ~60K+ LOC 私有宿主抓取与 6 套重复 `should-run` 轮询循环收口至 **ACP v1 / OAR / `codex app-server`** + Workbench `AgentAdapter` 薄传输层 + Core 唯一续跑调度器 + 统一 `HostHarnessCapabilities` 描述符 | [#7568](https://github.com/loopx-project/loopx/pull/7568)、[#9389](https://github.com/loopx-project/loopx/pull/9389)、[#9654](https://github.com/loopx-project/loopx/pull/9654) |
+| **P2-1** | 物理 Open-Core 拆包与极简 CLI | 通过 `importlib.metadata.entry_points` 物理剥离非核业务（飞书/媒体/财经/ML）出 `loopx-core`（目标 `<150K LOC`）；用编译期静态清单取代 1,489 模块回退加载器，将 CLI 收敛至 ~15 个核心动词（冷启与报错 `<50ms`） | [monorepo-distribution-split-v0](monorepo-distribution-split-v0.zh-CN.md) |
+| **P2-2** | 生产级 OS 沙盒与凭据代理 | 将 Linux `unshare`/`pivot_root`/`--net`/seccomp/Landlock、macOS Seatbelt 与 Windows AppContainer/JobObject 泛化为普通 Turn 沙盒；子进程白名单清空 `os.environ`，由宿主机凭据代理 Broker 注入并配合 `HostOutputLines` 流式脱敏 | [#9852](https://github.com/loopx-project/loopx/issues/9852) |
+
 ### 总纲与现有文档的关系
 
 - 本页是跨产品、工程、研究和采用的路线总纲；第 2 节定义 S1–S13 工作流，第 3 节定义 G0–G5 组合里程碑，第 4 节映射全部 RFC，第 5–6 节细化多 Agent 核心路径，第 8 节保存可复核审计。
@@ -183,17 +238,17 @@ managed 与 attached 的工作对话都应能持续在 LoopX 中进行：沿用�
 | 工作流 | 目标及当前基础 | 下一完整切片、前置与退出证据 |
 | --- | --- | --- |
 | **S1 产品与持久管家 · P0** | 从需求、调查、分解到验收回报；现有 manager runtime、team intake 和 settings 是基础，端到端持续工作未完整证明 | 以 R1/R2 为第一批：承诺保留、已绑定 worker 实际推进、用户补充方向后继续；CLI/packaged frontend/Lark 分别标记资格。以两轮依赖产物及独立验收关闭最小旅程 |
-| **S2 typed 内核与 durable authority · P0/P1** | Effect/Todo/quota/recovery owner 及 canonical File/SQLite/PostgreSQL 路径已存在；2.0 普通 writer 与未迁移读取截止已集成，完整恢复、适用安装升级及 D2/D3 证据仍未全闭合 | 每次迁移一个真实事务/恢复生命周期，先语义反例再切换/删除旧 owner；R1 正确性先于迁移数量。真实 backend、并发/fence、ambiguous commit、保留/导出恢复、bridge 成本及 D1–D3 资格 |
-| **S3 目标规划与 multi-Agent 协作 · P0/P1** | Vision/replan、peer frontier、claim/lease、directory、manager_context 和显式接续有基础；通用 handoff/共享修订未闭环 | R2 必须证明 peer 依赖；R3 完成并行汇合、流水线、求助/复核、接续、自动回报；R4 做一个保持 intent 的 amendment class。检查依赖环、输入失效、拒绝/延期、lease 转移、同基线竞争及 aggregate acceptance |
-| **S4 runtime/host/daemon · P0/P1** | attached/managed、Turn、broker、runtime connector 和 Desktop 修复存在；“registered”不等于可执行 | 选择一个真实合格组合完成多 Turn supervision；restart/cancel/drain/stop 不丢工作且旧 executor 被 fence。之后扩 host parity、service-profile 唯一 owner、干净安装与版本升级；按 adapter 能力显示不支持项 |
-| **S5 前端、Lark 与人机交互 · P0/P1** | 本地对话、settings、proposal 和部分 Goal Channel vertical 已有；Goal 概览、任务、W1 工作地图、用量、验收回读与生命周期停止作为分散区域已交付，但没有统一页面 owner；统一受众/会话/工作回读仍需资格 | 用一个团队旅程贯穿设置、工作图、handoff、阻塞、成本、修订、产物和回报。**页面：**[Goal 工作区](goal-workspace-surface-v0.zh-CN.md)在共享 typed projection 之上按 Goal 组合这条旅程：带限定范围停止的常驻页头、每个数字只有一种含义的指标（标明窗口与覆盖度，未知不是零）、按负责人分组的工作、成果与全部工作侧栏；先做 M1–M2，将具体首屏放入 PR description；获准方向内的细化不重复确认。**场景：**验证重连/重复点击/stale/原路反馈。**实时 IM** 复用 Chat/Turn：先让同一 listener 下的独立会话互不阻塞，再按[共享运行契约](capable-manager-semantic-handoff-v0.zh-CN.md#10-运行契约)验收普通私聊开通、显式角色选择、忙碌会话准入、临时进度、媒体和精确权限回调。**团队：**[团队实时工作区](live-team-workspace-v0.zh-CN.md)让交换、修订与原协调员继续推进可见；其[工作尺度地图分线](live-team-workspace-v0.zh-CN.md#11-交付顺序与激进推进-r2-的关系)先画出每个 Goal 的类型化 Todo 关系（W1，即 Goal 工作区的地图镜头），再在同一节点叠加实时状态与产出。再做 intelligent review、无障碍键盘流程与只作启动器的命令面板、中英术语、错误可恢复和离线降级；只在真实决策处打断人 |
+| **S2 typed 内核与 durable authority · P0/P1** | Effect/Todo/quota/recovery owner 及 canonical File/SQLite/PostgreSQL 路径已存在；2.0 普通 writer 与未迁移读取截止已集成，完整恢复、适用安装升级及 D2/D3 证据仍未全闭合 | 按 `#9852` P0-2 停止机械化的 `s1-wave142+` 单函数 `effect_runtime_request_scope()` 微包装，收敛至 Keep-Alive IPC（`#9850`）、wheel 构建期指纹、常驻 `DatabaseSync` WAL 连接池（拆除 30 秒 `O_EXCL` 锁）、规范化表 + 事务 Outbox（异步 `ACTIVE_GOAL_STATE.md`）与整条热路径 TS 化（同 PR 硬删 `47` 对 `.py/.ts` 双胞胎）。每次迁移一个真实事务/恢复生命周期，按 Verify Tree Loop 3 先语义反例再切换/删除旧 owner；真实 backend、并发/fence、ambiguous commit、保留/导出恢复、bridge 成本及 D1–D3 资格 |
+| **S3 目标规划与 multi-Agent 协作 · P0/P1** | Vision/replan、peer frontier、claim/lease、directory、manager_context 和显式接续有基础；通用 handoff/共享修订未闭环 | R2 必须证明 peer 依赖；R3 完成并行汇合、流水线、求助/复核、接续、自动回报；R4 做一个保持 intent 的 amendment class。按 `#9852` P1-2 落地跨 Bot `@mention` 冷却与传递委派 DAG 环及 `max_hop_depth` 熔断。检查依赖环、输入失效、拒绝/延期、lease 转移、同基线竞争及 aggregate acceptance |
+| **S4 runtime/host/daemon · P0/P1** | attached/managed、Turn、broker、runtime connector 和 Desktop 修复存在；“registered”不等于可执行 | 按 `#9852` P0-1 / P1-3 收敛至 `apps/workbench` 常驻 TS Daemon 唯一宿主与瘦身 Tauri Desktop，并将宿主驱动统一至 ACP v1 / OAR / `codex app-server`（`#7568` + Workbench `AgentAdapter`）+ Core 唯一续跑调度器 + `HostHarnessCapabilities`（`#9389`/`#9654`）。选择一个真实合格组合完成多 Turn supervision；restart/cancel/drain/stop 不丢工作且旧 executor 被 fence；按 adapter 能力显示不支持项 |
+| **S5 前端、Lark 与人机交互 · P0/P1** | 本地对话、settings、proposal 和部分 Goal Channel vertical 已有；Goal 概览、任务、W1 工作地图、用量、验收回读与生命周期停止作为分散区域已交付，但没有统一页面 owner；`apps/workbench` 与遗留 `apps/presentation/dashboard` + Python `chat*/native_chat` 当前仍双栈并存 | 按 `#9852` P0-1 将 `apps/presentation/dashboard` 不可替代的 Goal/Todo/Gate 治理视图并入统一 `apps/workbench` 前端并退役 4 个 Python `ThreadingHTTPServer` 与 Python Chat HTTP 层，保留 `session-and-quota-fabric-v0` L0 不变量。用一个团队旅程贯穿设置、工作图、handoff、阻塞、成本、修订、产物和回报。**页面：**[Goal 工作区](goal-workspace-surface-v0.zh-CN.md)在共享 typed projection 之上按 Goal 组合这条旅程：带限定范围停止的常驻页头、每个数字只有一种含义的指标（标明窗口与覆盖度，未知不是零）、按负责人分组的工作、成果与全部工作侧栏；先做 M1–M2，将具体首屏放入 PR description；获准方向内的细化不重复确认。**场景：**验证重连/重复点击/stale/原路反馈。**实时 IM** 复用 Chat/Turn：先让同一 listener 下的独立会话互不阻塞，再按[共享运行契约](capable-manager-semantic-handoff-v0.zh-CN.md#10-运行契约)验收普通私聊开通、显式角色选择、忙碌会话准入、临时进度、媒体和精确权限回调。**团队：**[团队实时工作区](live-team-workspace-v0.zh-CN.md)让交换、修订与原协调员继续推进可见；其[工作尺度地图分线](live-team-workspace-v0.zh-CN.md#11-交付顺序与激进推进-r2-的关系)先画出每个 Goal 的类型化 Todo 关系（W1，即 Goal 工作区的地图镜头），再在同一节点叠加实时状态与产出。再做 intelligent review、无障碍键盘流程与只作启动器的命令面板、中英术语、错误可恢复和离线降级；只在真实决策处打断人 |
 | **S6 材料、证据、记忆与学习 · P1** | authority registry、material lifecycle/frontier、decision context、reward memory、turn recall 已有；方向基线和部分归因仍是提案 | 先打通“材料 revision→同 Agent 阅读→决策引用→产物/结果”；失效、撤销、来源消失与遗忘策略可回读。handoff 保存影响决策的摘要与授权 artifact；OpenViking/Obelisk 按可选 provider 资格化。utility 的因果收益另以对照证明，不把相关性当提升 |
-| **S7 预算、调度与 fleet 规模 · P0 观测/P1–P2 扩展** | quota/scheduler 与部分 usage aggregate 存在；全 provider 成本、分布式资源预留及百 Agent 并发尚需证据 | 先区分配置预算、准入、消耗与估算；未知成本不记零、重复事件不双记。R7 分页/有界摘要及[完整历史传输](typescript-control-plane-migration-v0.zh-CN.md)，验收超出 RPC 上限后的写回/重放/单次扣记；provider/host 限流、公平性、背压、事件唤醒与失败隔离；分别报告注册数/活跃数/吞吐量和每个验收成果成本 回执支持的语义进展已能关闭原 host Turn，保留未完成/等待中的 Todo；file/SQLite guard 回放覆盖 frontier 改变，边界见[quota 结算契约](../../quota-allocation.md#receipt-backed-settlement-progress)。external-wait authoring 现复用 resume owner 从锁定 Todo 快照重算后继，以完成依赖/monitor 代际证明恢复，不再相信展示字段；[#8491](https://github.com/loopx-project/loopx/pull/8491) 也在 File/SQLite CLI 上将受因果前置阻塞的任务归入同一 resume owner 下的静默等待（quiet pending wait）；源证据续接与真实 Host backoff/readback 仍须分别验收。这项有界修复不证明 fleet 规模或宿主延迟。 当前连续计数有界修复让 status 与 Goal-frontier 调用方共用一个 typed Monitor 过期规则。File/SQLite Codex CLI 回读保留计数及等待中的工作：过期及恰好到期的 Monitor 不再引起当前计数重规划；活跃但未来 due 的监控及独立历史触发保持。源码行为、安装采用与完整 Goal/CI 资格分别验收。 |
-| **S8 能力、扩展与领域集成 · P1/P2** | 已有 capability catalog、extension 生命周期、hook、工程/研究/content/office 能力及 computer-use 合同 | 优先用现有 issue-fix/PR-review 和材料/研究 caller 检验共享控制面；每个 provider 带 readiness、版本、权限、默认关闭、卸载/回滚、失败隔离与真实入口证据。新 domain effect 从模拟单操作闭环开始，不先建市场或通用工作流 DSL |
-| **S9 身份、权限、隐私与信任 · P0 持续/P1–P2 远端** | public/private 边界、作用域、capability gate、fence 与确认合同分布在已有 owner | 随 R1/R3 验 sender/audience/artifact scope 和 stale authority；远端 R6 必须认证 tenant/Goal/actor/host、轮换撤销与最小权限。凭据保管、非可信工具/文档输入、依赖供应链、审计留存/删除及漏洞响应纳入真实路径；角色、消息或 memory 不铸造写权限 |
-| **S10 可靠性、诊断与运行运营 · P0/P1** | recovery/canary、read-only diagnostics 原型及 DSH event adapter 已有；C0/C1、开销和完整运营资格仍未闭合 | 故障分类→可观察状态→恢复演练→防复发；覆盖进程/存储/网络/投递故障和数据增长。Chat 上下文或 provider 读取晚于停止等待返回时，按持久 Turn 和精确 Session claim 判断：即使新请求已完成，也不得再启动旧请求或交接迟到结果。迟到的队列恢复只能释放它观察到的 Turn claim；必须保留新 Turn 的活动声明，并保持已关闭 Session 的关闭状态。这项有界 GQ08 修复不证明上游 interrupt 保真，也不取消其他 owner 已准入的效果；完整恢复仍遵循[共享对话运行契约](capable-manager-semantic-handoff-v0.md#10-operational-contract)。定义并冻结 SLO、RPO/RTO、容量/保留边界，实测后标 qualified；Lark 传输背压与 drain 保留 App consumer lease；未持久化的缓冲消息不算已受理工作或完成回执。运行手册含升级、备份恢复、停止与人工接管，不以测试数代替恢复结果 |
-| **S11 评测与科学研究 · P1 持续/P2 研究** | benchmark toolkit、限定任务的 Explore 证据和独立 Research 阅读入口已集成；完整成本覆盖、实际决策采用及匹配研究收益仍是独立缺口 | 固定 native/passive/governed arm、模型/harness/预算/task split 与 evaluator；报告原生分数、成本、失败、人工介入和不确定性。sequential evidence、continuation、stride 为早期研究；memory、formal kernel、curriculum/evolution、主动实验与多尺度状态按 T01–T10 分阶段，不自动影响生产 |
-| **S12 发布、开发体验与社区治理 · P0 卫生/P1** | 安装、源码验证、扩展注册、DCO/PR、测试层级、contributor route 与双语文档已存在 | 从干净机器/发布包验一条首次工作和一次升级/回滚；host/OS 支持以 release contract 为准。缩短合理改动的定位、测试和 review 成本；公开精确 head、可重复 fixture、兼容窗口、维护者路由和贡献归属，退休重复协议及过时证据 |
+| **S7 预算、调度与 fleet 规模 · P0 观测/P1–P2 扩展** | quota/scheduler 与部分 usage aggregate 存在；全 provider 成本、分布式资源预留及百 Agent 并发尚需证据 | 按 `#9852` P1-2 将整数 Slot 配额（`ORIGINAL_TURN_SPEND_SLOTS = 1`）升级为真实 Token/USD/墙钟硬账本（覆盖失败、重试与唤醒），并落地 Daemon 侧 Pre-Model 唤醒闸门与 Lead 终态失败级联止损。先区分配置预算、准入、消耗与估算；未知成本不记零、重复事件不双记。R7 分页/有界摘要及[完整历史传输](typescript-control-plane-migration-v0.zh-CN.md)，验收超出 RPC 上限后的写回/重放/单次扣记；provider/host 限流、公平性、背压、事件唤醒与失败隔离；分别报告注册数/活跃数/吞吐量和每个验收成果成本 回执支持的语义进展已能关闭原 host Turn，保留未完成/等待中的 Todo；file/SQLite guard 回放覆盖 frontier 改变，边界见[quota 结算契约](../../quota-allocation.md#receipt-backed-settlement-progress)。external-wait authoring 现复用 resume owner 从锁定 Todo 快照重算后继，以完成依赖/monitor 代际证明恢复，不再相信展示字段；[#8491](https://github.com/loopx-project/loopx/pull/8491) 也在 File/SQLite CLI 上将受因果前置阻塞的任务归入同一 resume owner 下的静默等待（quiet pending wait）；源证据续接与真实 Host backoff/readback 仍须分别验收。这项有界修复不证明 fleet 规模或宿主延迟。 当前连续计数有界修复让 status 与 Goal-frontier 调用方共用一个 typed Monitor 过期规则。File/SQLite Codex CLI 回读保留计数及等待中的工作：过期及恰好到期的 Monitor 不再引起当前计数重规划；活跃但未来 due 的监控及独立历史触发保持。源码行为、安装采用与完整 Goal/CI 资格分别验收。 |
+| **S8 能力、扩展与领域集成 · P1/P2** | 已有 capability catalog、extension 生命周期、hook、工程/研究/content/office 能力及 computer-use 合同 | 优先用现有 issue-fix/PR-review、树外 BYOC 领域验证树（`#9570`）和材料/研究 caller 检验共享控制面。按 `#9852` P2-1 通过 `importlib.metadata.entry_points` 将非核业务（飞书/媒体/财经/ML）物理剥离出 `loopx-core`。每个 provider 带 readiness、版本、权限、默认关闭、卸载/回滚、失败隔离与真实入口证据。新 domain effect 从模拟单操作闭环开始，不先建市场或通用工作流 DSL |
+| **S9 身份、权限、隐私与信任 · P0 持续/P1–P2 远端** | public/private 边界、作用域、capability gate、fence 与确认合同分布在已有 owner | Hotfix（`#9848`）：修复 `#9424` `PRESENTATION_PUBLIC_BOUNDARY_PATTERNS` 原始凭据漏检并加固 `contract.py` bearer 校验。随 R1/R3 验 sender/audience/artifact scope 和 stale authority；远端 R6 必须认证 tenant/Goal/actor/host、轮换撤销与最小权限。按 `#9852` P2-2 推进生产级 OS 沙盒（Linux `unshare`/`pivot_root`/`--net`/seccomp/Landlock、macOS Seatbelt、Windows AppContainer/JobObject），子进程清空 `os.environ`，由宿主机凭据代理注入并配合 `HostOutputLines` 流式脱敏；角色、消息或 memory 不铸造写权限 |
+| **S10 可靠性、诊断与运行运营 · P0/P1** | recovery/canary、read-only diagnostics 原型及 DSH event adapter 已有；C0/C1、开销和完整运营资格仍未闭合 | 将五条验证面收敛至 `VerifiedScopeIdentity`（`canary premerge`/CQR/`pr-review`、`VerifiedClose`、Goal/团队验收、BYOC 验证树、微基准/Stop-Hook）。故障分类→可观察状态→恢复演练→防复发；覆盖进程/存储/网络/投递故障和数据增长。Chat 上下文或 provider 读取晚于停止等待返回时，按持久 Turn 和精确 Session claim 判断：即使新请求已完成，也不得再启动旧请求或交接迟到结果。迟到的队列恢复只能释放它观察到的 Turn claim；必须保留新 Turn 的活动声明，并保持已关闭 Session 的关闭状态。这项有界 GQ08 修复不证明上游 interrupt 保真，也不取消其他 owner 已准入的效果；完整恢复仍遵循[共享对话运行契约](capable-manager-semantic-handoff-v0.md#10-operational-contract)。定义并冻结 SLO、RPO/RTO、容量/保留边界，实测后标 qualified；Lark 传输背压与 drain 保留 App consumer lease；未持久化的缓冲消息不算已受理工作或完成回执。运行手册含升级、备份恢复、停止与人工接管，不以测试数代替恢复结果 |
+| **S11 评测与科学研究 · P1 持续/P2 研究** | benchmark toolkit、限定任务的 Explore 证据和独立 Research 阅读入口已集成；完整成本覆盖、实际决策采用及匹配研究收益仍是独立缺口 | 固定 native/passive/governed arm、模型/harness/预算/task split 与 evaluator；执行 Verify Tree 三层循环与 `#9508` M1–M3 双模型“行为先于效率”门禁及 Stop-Hook 反事实对照；报告原生分数、成本、失败、人工介入和不确定性。sequential evidence、continuation、stride 为早期研究；memory、formal kernel、curriculum/evolution、主动实验与多尺度状态按 T01–T10 分阶段，不自动影响生产 |
+| **S12 发布、开发体验与社区治理 · P0 卫生/P1** | 安装、源码验证、扩展注册、DCO/PR、测试层级、contributor route 与双语文档已存在 | 按 `#9852` P0-3 与 P2-1：将 `~509m` Python CI 压至 `<40m` Nightly，新增 `<5–8m` 轻量 PR 级 CI（`kernel-static` + 全量 TS `tsc` `#9849` + VerifyTree L0 不变量 + 受影响快速 Python 测试闭合 `99.6%` 盲区），同时**保持**本地优先 `wait_for_ci=false`；推行全仓 `mypy` 基线棘轮；剥离带日期 RFC 实验日记出双语强制门禁；改为 Release/Nightly-only Tag；CLI 精简至 ~15 核心动词（`<50ms` 冷启/报错）。从干净机器/发布包验一条首次工作和一次升级/回滚；保留精确 head、可重复 fixture、兼容窗口、维护者路由和贡献归属 |
 | **S13 采用、生态与商业可持续性 · P1 发现/P2 试点** | 公开 adoption loop、showcase、license/governance、observer-first 产品合同已存在；付费 PMF 未证明 | 先收集真实独立首次使用/重复使用/退出原因，做可复现案例和有固定预算/验收/回滚的试点；沉淀 reusable adapter 与交付手册。核算模型/计算/存储/支持成本及维护负担；满足重复需求后再决策商业托管边界、支持等级和分发，不承诺 SLA 或擅改开源条款 |
 
 **S3/S7 行政收尾检查点。** [#7117](https://github.com/loopx-project/loopx/pull/7117)
@@ -324,10 +379,11 @@ RFC。然后比较验收成果和完整成本。晚期已验证提升是仍有�
 
 对长周期、多 Outcome 的本地 Goal 的结构审计表明，从持久权威状态（`head.projection`、checkpoint 与 commit delta）到单轮上下文投影（`loopx_turn_envelope_v1`、`context_delivery` 及渐进读取器）的映射存在两类性质不同的瓶颈。为优先压缩直接影响模型推理与执行成本的开销、避免阻塞在底层存储重构上，优化拆分为两条优先级明确的路径（以下仅记录单机有界观测与交付排序，不代表百 Agent 规模通过或修改默认行为）：
 
-- **Track A（优先）— 直接面向 Agent 效率与效果的优化：** 直接削减每轮输入冗余、启动读取往返次数、重复上下文干扰与 Prefix KV-Cache 失效的操作：
-  1. *包内细粒度去重（超越整包相等匹配）：* **`#9328` 已落地** 当 `goal_objective` 等外层摘要不同但内部 `outcome_requirements` 完全相同时，通过 `outcome_requirements_ref` 在 `work_context`、`agent_todo_summary` 与 `planning_horizon` 间共享同一份完整要求列表（保留原 source hash 与 CLI/replan 读回）。另一方面，既有的普通 quota CLI 展示投影会在 `heartbeat_recommendation.blocked_priority_fallback` 与根诊断完全一致时输出 `blocked_priority_fallback_ref = "$.blocked_priority_fallback"`，而原始完整 Turn 决策（`loopx_turn_envelope_v1`）、保存的 capture 与 `--include-detail agent-todos` 仍完整保留两份内联 fallback 诊断（其余决策载体中尚未覆盖的重复切片沿同源身份规则按需收敛）。
-  2. *压缩启动 CLI 往返税：* **有界 `normal_run` CLI 开场已通过 `#9253` 落地**——在满足 `MAX_INLINE_WORK_RESPONSE_BYTES` 与输出上限时直接内联 `work_opening` / `before_work` 并保留绑定摘要的 `first_read_command` / `recovery`；后续仅针对超预算情形及其他仍需多跳 `should-run -> context-read --initial-read -> context-read --select` 的准入入口，不弱化必读约束与权限边界。
-  3. *KV-Cache 友好的单调前缀（`KeepRaw` / `FoldToReceipt` / `EpochReset`）：* 同一 epoch 内严格保持前缀追加稳定、仅压缩动态尾部，避免轨迹中途重写已发前缀（见[可回读历史工作集 RFC](history-working-set-context-policy-v0.zh-CN.md#51-单一投影-owner)）。
+- **Track A（优先）— 直接面向 Agent 效率与效果的优化（`#9852` P1-1 KV-Cache 优先与 VerifyTree 门控上下文交付）：** 直接削减每轮输入冗余、启动读取往返次数、重复上下文干扰与 Prefix KV-Cache 失效的操作，并由 `#9508` M1–M3 双模型微基准实证约束：
+  1. *消除 KV-Cache 杀手与回合中动态改写：* 移除每轮 6–10KB 动态拼接协议套话、随机 `loopx_<32hex>` profile、动态 `--output-schema`/env 抖动、`session_scope="todo"` 清缓存重置与 15 遍可变 `should-run` 字典变异；标准化冻结静态系统前缀 + `<4KB` 仅追加 `TurnDirective` + 固定工具序/schema + 默认 `agent` 长会话与 KV 命中率遥测。
+  2. *包内细粒度去重（超越整包相等匹配）：* **`#9328` 已落地** 当 `goal_objective` 等外层摘要不同但内部 `outcome_requirements` 完全相同时，通过 `outcome_requirements_ref` 在 `work_context`、`agent_todo_summary` 与 `planning_horizon` 间共享同一份完整要求列表（保留原 source hash 与 CLI/replan 读回）。另一方面，既有的普通 quota CLI 展示投影会在 `heartbeat_recommendation.blocked_priority_fallback` 与根诊断完全一致时输出 `blocked_priority_fallback_ref = "$.blocked_priority_fallback"`，而原始完整 Turn 决策（`loopx_turn_envelope_v1`）、保存的 capture 与 `--include-detail agent-todos` 仍完整保留两份内联 fallback 诊断（其余决策载体中尚未覆盖的重复切片沿同源身份规则按需收敛）。
+  3. *压缩启动 CLI 往返税与分组 `--select`：* **有界 `normal_run` CLI 开场已通过 `#9253` 落地**——在满足 `MAX_INLINE_WORK_RESPONSE_BYTES` 与输出上限时直接内联 `work_opening` / `before_work` 并保留绑定摘要的 `first_read_command` / `recovery`；配合分组 `--select`（`#9763` 已合并，`#9833`/`#9843` 在途）与冷捕获补读归因（`#9777` 已合并）压缩多跳 `should-run -> context-read` 往返，不弱化必读约束与权限边界。
+  4. *保留并瘦身 VerifyTree 门控单调前缀框架（`KeepRaw -> FoldToReceipt -> EpochReset (Stage-then-Swap)`）：* 不一刀切删除折叠与预取原语，而是在同一 epoch 内保持前缀追加稳定（`#9213` 已合并），并要求 `FoldToReceipt` / `EpochReset`（`#9262`、`#9503` 在途）严格以叶节点 `VerifiedScopeIdentity` 回执、零未结义务、低重叠与净 token/prefill 收益同时成立为门禁（见[可回读历史工作集 RFC](history-working-set-context-policy-v0.zh-CN.md#51-单一投影-owner)）。
 - **Track B（延后工程项）— 纯存储与本地传输工程优化：** 改善本地磁盘占用、序列化 CPU 与写放大，但不直接改变模型可见决策质量的工作；排在 Track A 之后或由容量阈值触发：
   1. *实体归一化／子树哈希化权威快照：* 将单体大 JSON 投影（`head.projection` 与周期性 `checkpoints`）逐步演进为按实体／子树哈希索引及有界保留策略。
   2. *面向大跨度数组修改的按实体 ID 索引 delta：* 现行 `arraySpliceOperations` 已会裁剪共享前缀与共享后缀，因此队首或中间单条插入只记录单个新增项；真正产生放大的是把尾部移至队首等大跨度重排或跨长区间的多点修改（会重放中间区间内所有历史条目），实体 ID 补丁用于收敛此类大跨度 commit delta 并保持回放 proof 不变。
@@ -385,9 +441,9 @@ S 工作流表示长期责任，G 里程碑表示一次可验收的产品组合�
 | **G4 百 Agent 资格** | 10→30→100+ 的活跃 cohort 分级满足预先冻结的吞吐/延迟/成本/恢复 SLO；宏观目标经历方向变化仍收敛，管家不成为消息瓶颈 | G3；R7；S5/S7/S10/S11。注册百行不能替代该门槛 |
 | **G5 可重复采用与生态** | 外部用户可独立安装、复现、升级、导出/回滚；至少工程及知识/研究两类旅程形成可验证案例；支持成本、维护归属、试点成效有记录 | S8/S10–S13 从 G0 并行投入；小范围采用不等待 G4。商业服务须额外明确运营与许可边界 |
 
-首批资源顺序：先完成 R1 的用户承诺与恢复闭环，再验 G1 的真实小团队；允许一个相邻 TS 事务/投递修复切片和一个只读诊断/材料资格切片同期准备，但不得让后续设计掩盖 P0。每个实现切片只有一个主 owner、一个主验收结果和明确依赖；同时进行多少项按实际 review 与验证容量决定，不按 Agent 数填满任务板。
+首批资源顺序：先落地 `#9852` 紧急止血盲区修复（`#9848`、`#9849`），再与 R1 用户承诺/恢复闭环及 G1 小团队验收同期推进 `#9852` P0 底座重建（P0-1 单一 `apps/workbench` TS Daemon 栈、P0-2 Keep-Alive IPC / WAL SQLite 连接池 / Outbox / 硬删双胞胎并停发 `s1-wave142+`、P0-3 保留 `wait_for_ci=false` 的 VerifyTree 支撑双层 CI）。随后在该 P0 底座上推进 P1 效果与安全升级（P1-1 KV-Cache 优先与 VerifyTree 门控上下文交付、P1-2 Token/USD 硬账本与循环熔断、P1-3 ACP/OAR 宿主驱动收口），最终完成 P2 物理 Open-Core 拆包（`P2-1`）与生产级 OS 沙盒（`P2-2`）。每个实现切片只有一个主 owner、一个主验收结果和明确依赖；同时进行多少项按实际 review 与验证容量决定，不按 Agent 数填满任务板。
 
-暂停/降级条件：新方案复制权威或扩大默认权限、真实 backend 资格缺失、改动无法独立回滚、成本或人工干预随规模失控、benchmark integrity 失败、用户无法解释当前工作与阻塞。保留事实/回执，停止相关新 admission，修复规则或缩小 cohort；不能靠放松验收、删失败样本、刷测试预期或换名晋级。
+暂停/降级条件：新方案复制权威或扩大默认权限、真实 backend 资格缺失、改动无法独立回滚、Verify Tree Loop 1–3 行为约束失败、成本或人工干预随规模失控、benchmark integrity 失败、用户无法解释当前工作与阻塞。保留事实/回执，停止相关新 admission，修复规则或缩小 cohort；不能靠放松验收、删失败样本、刷测试预期或换名晋级。
 
 ### 近期本地 Agent 产品与发布路线
 
@@ -527,37 +583,48 @@ Muse 设计页在浏览器超时，其文章通过网页检索读取。本次调
 | RFC | 工作流 | 当前边界 | 下一切片 / 验收要求 |
 | --- | --- | --- | --- |
 | [完整状态恢复与受控重新激活 v0](complete-state-recovery-v0.zh-CN.md) | S2/S10 | 已接受；备份创建、仅配置的隔离恢复，以及有界 M1 `backup-state verify` + 打包 Settings/Capability Center 只读 File/SQLite 审计（`execution_authority_granted=false`，v0 仍保持 hold）已存在；M2 捕获一致性与 M3 受控重新激活尚不存在 | M2：捕获一致性及字节流／静默 checkpoint 不变量；M3：恢复一个 packaged local 文件／SQLite Goal、继续未完成工作，并记录找回／丢失工作、人工成本、hold、owner 复用及零受保护重复 operation |
-| [可组合状态机与恢复验证 v0](composable-state-machines-recovery-verification-v0.zh-CN.md) | S2/S3/S10 | 仅设计；复用局部 conformance 证据 | P1：一条 typed 边界，再验 ownership/writeback/settlement 故障序列与有条件推进；真实入口及后端证据 |
+| [可组合状态机与恢复验证 v0](composable-state-machines-recovery-verification-v0.zh-CN.md) | S2/S3/S10 | 已接受；已有有界 Turn 恢复局部实现；[PR #9664](https://github.com/loopx-project/loopx/pull/9664) 新增 Verify Tree 扩展（四层结构、四种验证方法分工：Typecheck / TLA+ & TLC / Lean 4 / 真入口回放与双模型微基准，以及三层演化闭环），当前为**提案**；新形式化模型与真实宿主回放尚待后续实施 | P1：沿 Loop 1–3 组合验证 ownership/writeback/settlement 故障序列与有条件推进，将 Steward（`#9546`/`#9548`）与 `VerifiedClose` 安全折叠分支绑定至 `VerifiedScopeIdentity`，并在真实生产入口与后端验收 |
+| [面向独立验证的 Hook 协同契约（v0）](verifier-hook-co-design-v0.zh-CN.md) | S2/S4/S6/S11 | 已接受；双语 RFC、TypeScript 接口及可执行契约样例已合入（[#9262](https://github.com/loopx-project/loopx/pull/9262)），定义 `VerifiedClose`（`KeepRaw -> FoldToReceipt -> EpochReset`）、树外 Oracle 与 Yardstick 分离及 L0–L2 能力档位；树外 BYOC 领域验证隔离已合入（[#9570](https://github.com/loopx-project/loopx/pull/9570)）；真实 Todo 单元折叠（[#9503](https://github.com/loopx-project/loopx/pull/9503)）与历史工作集消费者接入仍开放／未资格化 | 将运行时 `VerifiedClose` / `task_postcondition` 与折叠门禁收敛至 `VerifiedScopeIdentity` 回执；在实际安装宿主上验收 L0–L2 Hook、缺证/陈旧回执拒绝以及同条件 Stop-Hook 反事实对照 |
 | [Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.zh-CN.md) | S2 | Accepted；核心已实现，继续采用 | P0：复用 effect/recovery，先补 R1 部分提交反例，保持 replan ACK domain-local |
 | [Controller / Executor 与统一工作契约](controller-executor-unified-contract-v0.zh-CN.md) | S2/S4/S6/S7/S11 | 仅设计；schema cutover 与双会话未实现 | P1：C1–C9 收敛统一契约、精确差分、角色绑定、共享生命周期与 benchmark/App 采用；独立成果和完整成本先于默认提升 |
-| [可回读历史工作集与上下文策略扩展 v0](history-working-set-context-policy-v0.zh-CN.md) | S2/S4/S6/S8/S11 | 仅提案；#8450 细化 T02，尚未交付历史策略或插件端口 | 与在审 C1 协调；先验证一个最终模型输入消费者与同 capture 恢复，再验证来源绑定的可选历史视图、扩展生命周期及含控制面税在内的可比成果/完整成本，之后才评审推广 |
-| [TypeScript Control-Plane Migration Direction v0](typescript-control-plane-migration-v0.zh-CN.md) | S2 | Accepted；整笔事务迁移中 | P0/P1：R1–R4 热事务优先；T0–T4 caller/删除/成本证据；不是百 Agent 前全量重写 |
+| [可回读历史工作集与上下文策略扩展 v0](history-working-set-context-policy-v0.zh-CN.md) | S2/S4/S6/S8/S11 | 仅提案；#8450 细化 T02；`#9213` Stage-then-Swap EpochReset 遥测默认关闭落地，但真实 `#9503` Todo 单元折叠与历史策略消费者资格仍开放／未验收 | 按 `#9852` P1-1 保留并瘦身受 VerifyTree 回执门控的 `KeepRaw -> FoldToReceipt -> EpochReset (Stage-then-Swap)`，与冻结静态前缀 + `<4KB` `TurnDirective` + 分组 `--select`（`#9763`/`#9833`/`#9843`）配合，在推广前通过 `#9508` M1–M3 双模型微基准验收 |
+| [机制收敛与经验复用闭环（v0）](mechanism-convergence-and-learning-loop-v0.zh-CN.md) | S6/S7/S11 | 已接受；部分源码链路关联已存在；C1 / `#9508` / `#9777` 实测记录上下文分页带来 `+11.2%–+40.5%` 墙钟耗时与首 2 小时 `+304.7%` 未命中 token；方法净收益与收敛目标架构仍为**提案**／未验收 | 执行 `#9852` P1-1 KV-Cache 优先 Turn 与 VerifyTree 门控上下文交付，经 `#9508` M1–M3“行为先于效率”双模型套件评估，证明真实反馈采用与可比全预算净提升后再推进校准与学习型分配 |
+| [Monorepo 发行拆分与小内核运行时装配（v0）](monorepo-distribution-split-v0.zh-CN.md) | S2/S8/S12 | 已接受，仅**提案**（D1–D7 未决，[#5072](https://github.com/loopx-project/loopx/issues/5072)）；当前 `prepare.py` 拷贝仍使约 85%（`645K LOC`）留在 `loopx-core` | 先执行 `#9852` P0-2/P0-3 双胞胎删除与模块卫生，再落实 P2-1 基于 `importlib.metadata.entry_points` 的物理拆包（目标内核 `<150K LOC`），将非核域（飞书/媒体/财经/ML）移出核心并用编译期清单与 ~15 动词精简 CLI 取代 1,489 模块回退加载器 |
+| [TypeScript Control-Plane Migration Direction v0](typescript-control-plane-migration-v0.zh-CN.md) | S2 | Accepted；整笔事务迁移中 | P0/P1：按 `#9852` P0-2 停发机械化 `s1-wave142+` 单函数包装，落地 `#9850` Keep-Alive IPC + WAL SQLite 连接池 + Outbox，整条热路径（`quota should-run`/`status`/`todo`）切为 TS 并硬删 `47` 对 `.py/.ts` 双胞胎；R1–R4 热事务附 T0–T4 caller/删除/成本证据 |
 | [Semantic Vocabulary Convergence and Commit-Time Drift Checks (v0)](semantic-vocabulary-convergence-v0.zh-CN.md) | S2 | 已接受；registry/inventory/drift 与后续 typed 切片存在 | P1：按语义角色收敛 vocabulary；盘点真实 producer/consumer；不凭枚举同名合并，schema 改动单独审阅 |
-| [LoopX Shared Control-Plane Authority and Pluggable State Providers (v0)](shared-goal-authority-state-provider-v0.zh-CN.md) | S2/S3/S7 | 已接受；store、局部事务和 service admission 基础已存在 | P1→P2：R5 本地 D1–D3；R6 认证跨 host；真实 backend/soak/恢复资格后才晋升 |
+| [LoopX Shared Control-Plane Authority and Pluggable State Providers (v0)](shared-goal-authority-state-provider-v0.zh-CN.md) | S2/S3/S7 | 已接受；store、局部事务和 service admission 基础已存在 | P1→P2：R5 本地 D1–D3（含 P0-2 常驻 `DatabaseSync` WAL 连接池与事务 Outbox）；R6 认证跨 host；真实 backend/soak/恢复资格后才晋升 |
 | [Shared Goal Alignment and Governed Amendment Protocol (v0)](shared-goal-alignment-and-governed-amendment-v0.zh-CN.md) | S3 | 已接受；Stage 1/2 与有界本地 root/template commit，通用采纳未闭合 | P1：R4 一个 work-graph amendment class；CAS/lease impact、冲突及丢响应回执 |
 | [Goal 契约演化与有界工作上下文 v0](goal-contract-evolution-v0.zh-CN.md) | S3/S5/S6/S7 | 提案；main 的目标修订与只增成果仍分离 | R4/R5 M1：已满 Goal 接收纠正、精确保留、有界完整读取及打包恢复；M2 统一变更／peer 采用；S11、R6/R7 验行为、共享权威及完整成本 |
+| [持久化 Goal 成果细化（v0）](goal-outcome-refinement-v0.zh-CN.md) | S1/S3/S5 | 已接受；安装态/模型采用与比较收益仍未资格化 | 跨 Goal 验收与重规划保留累积成果；真实模型采用与 EdgeBench 结果独立验收 |
+| [后续设计：重启与实例替换中的 Goal 连续性](goal-immutability-coherence-defense-v0.zh-CN.md) | S2/S3/S10 | 已接受（非规范性延后设计跟踪）；不新增运行时契约 | 相关场景归属 Goal 实例、方向基线、修订与交接 RFC，不另建第二套状态 owner |
+| [Goal 实例身份与孤儿状态恢复（v0）](goal-instance-identity-and-orphan-recovery-v0.zh-CN.md) | S2/S3/S4 | 已接受；部分来源会话生命周期与绑定 owner 已实现（`#5389` 配额）；激活、孤儿恢复与产品验收仍处于 hold | 在 R5/#5206 补齐剩余绑定/效果围栏与旧 writer 兼容后，再解除身份激活或孤儿重建的 hold |
 | [Goal Direction Baseline (v0)](goal-direction-baseline-v0.zh-CN.md) | S3/S6 | 已接受；只读设计 | P1：合成 fixture 验同 Agent/current revision 的材料阅读；不写 Vision、不自动建 Todo |
 | [Goal Artifact Lifecycle Projection (milestone / guard / next-transition) v0](goal-artifact-lifecycle-projection-v0.zh-CN.md) | S3/S5 | 已接受；只读设计 | P1：从现有 typed facts 显示 milestone/guard/next transition；不加流程引擎 |
+| [App 会话与可复用的异步工作投递](app-conversation-and-async-inbox-v0.zh-CN.md) | S1/S3/S5 | 已接受；对话入口修复已交付；完整托管/附着 App 旅程未验收 | 在 `#9852` P0-1 单一工作台收敛下验收“App 请求 → 合格负责人推进 → 采纳纠偏 → 恢复 → 原会话回报” |
 | [Capable Agent Manager and Semantic Work Handoff (v0)](capable-manager-semantic-handoff-v0.zh-CN.md) | S1/S3 | 已接受；共享请求评估/Core 链接上下文与沙盒关联工作已验证，M1–M4 未完整验收 | P0→P1：R1/R2 真实团队及 R3 验证接收方采用、实际工作与原路回传；接续矩阵及 A1–A20 |
+| [管家统一入口——让既有管家同时管住所有会话与 LoopX Goal（v0）](steward-unified-entry-v0.zh-CN.md) | S1/S3/S4/S5 | 已接受；仅**提案**（复用已合入 `#9320` 缓存与 Goal monitor 基础） | 按 `#9852` P0-1/P1-2 在非 Goal 工作台线程、围栏 `session_handoff`、飞书 Topic Lanes 与渐进 Goal 升级中验收 S1–S4 与 A1–A10 |
 | [Manager runtime profile v0](manager-runtime-profile-v0.zh-CN.md) | S1/S4 | 已接受；private Codex profile 已有，通用资格未完成 | P0：真实工具/会话/恢复与权限分级；runtime label 不代替资格 |
 | [DSH / Pi: L1 Observation and Managed Runtime Selection](harness-selection-dsh-pi-v0.zh-CN.md) | S4 | 持续选型记录；局部 runtime 与 team card 证据 | P0：沿已合格 binding 验 R2；按 harness/model/profile/host 记录资格，不据一次 smoke 统一晋级 |
 | [Explicit Todo continuation: Stage A](cross-session-memory-substrate-v0.zh-CN.md) | S3/S6 | Stage A 已交付；文件名不代表通用 memory substrate | P1：R3 复用 prepare/inspect/adopt；同机无 lease 限制保留至新接续路径验收 |
 | [Agent Session Execution Modes (v0)](agent-session-execution-modes-v0.zh-CN.md) | S4 | 已接受；attached binding/broker/fence 局部实现 | P0→P2：一个 binding 一个 executor，managed supervision，再做跨 host admission；禁止静默模式切换 |
-| [Single-Owner Local Daemon (v0)](single-owner-local-daemon-v0.md) | S4/S10 | 已接受；现有 Desktop ownership repair 不等于 loopxd | P1：按 service-profile 唯一 owner/readiness/drain/restart 验最小组合；无第二 scheduler |
+| [面向单一工作台收敛的 L0 会话与额度底座（v0）](session-and-quota-fabric-v0.zh-CN.md) | S4/S5/S7 | 已接受，部分 M0 L0 契约（`session_quota_fabric.ts`、`ssh_host_catalog_v0` 与 Turn/租约围栏交接保护已交付）；`apps/workbench` 合入 `main` 后，原禁止 `apps/workbench` 的条款已由 `#9852` P0-1 **提案**替代（收敛至 workbench 常驻 TS Daemon 并退役 `apps/presentation/dashboard` 与 Python HTTP 层）；P0-1 收敛与 M1/M2 仍未交付 | 保留 L0 不透明额度、SSH 主机目录与 Turn/租约围栏交接不变量，并将前端/守护进程收敛至 `apps/workbench` TS Daemon（`P0-1`）与统一 Token/USD 账本（`P1-2`） |
+| [Single-Owner Local Daemon (v0)](single-owner-local-daemon-v0.md) | S4/S10 | 已接受；现有 Desktop ownership repair 不等于 loopxd | P1：收敛至 `apps/workbench` 常驻 TS Daemon（`#9852` P0-1），按 service-profile 唯一 owner/readiness/drain/restart 验最小组合；无第二 scheduler |
 | [回滚全程保留所选运行目录 v0](self-update-explicit-runtime-route-v0.zh-CN.md) | S4/S12 | 已接受；#8470 有界回滚路由传递与失败子检查有界 CLI 输出已实现 | P1：安装态回滚验收与隔离回滚、生产存储恢复分开验证 |
-| [LoopX Desktop Execution Frontends v0](desktop-execution-frontends-v0.zh-CN.md) | S4/S5 | 已接受；attached/managed/UI 基础存在，统一旅程未完整验收 | P0→P1：本地设置→绑定→团队→修订→恢复→回报，packaged frontend 实测；保留直接 worker 对话 |
+| [LoopX Desktop Execution Frontends v0](desktop-execution-frontends-v0.zh-CN.md) | S4/S5 | 已接受；attached/managed/UI 基础存在，统一旅程未完整验收 | P0→P1：收敛至 `apps/workbench` + 薄壳 Tauri（`#9852` P0-1）；本地设置→绑定→团队→修订→恢复→回报，packaged frontend 实测；保留直接 worker 对话 |
 | [Goal Channel Collaboration v0](goal-channel-collaboration-v0.zh-CN.md) | S5 | 已接受；Lark vertical 局部已交付 | P1：team card/回报/幂等/受众实测；Goal channel 与 Agent session binding 不混同 |
 | [Provider-Neutral Turn-Start Inbox Hook v0](provider-neutral-turn-start-inbox-hook-v0.md) | S3/S8 | 显式配置下已实现 | P0 硬化：有界读→语义 triage→ACK/replay；默认关闭与 provider 私有 cursor 保持 |
 | [Provider-Neutral Post-Writeback Capability Hooks v0](provider-neutral-post-writeback-capability-hooks-v0.zh-CN.md) | S3/S8 | 已接受；periodic-report 首个 vertical 已实现 | P1：R3 返回/后继复用 durable intent；hook 失败隔离，不能加入主事务或直接执行 effect |
 | [Agent IM, LoopX, And OpenViking Collaboration v0](agent-im-openviking-collaboration-v0.md) | S3/S6/S8 | 已接受；三 owner 集成仍待资格 | P1/P2：IM 投递、LoopX work authority、OV context 分离；断线重放/权限撤销/来源失效 |
 | [外部证据研究能力 v0](external-evidence-research-capability-v0.zh-CN.md) | S8/S11 | 已接受；已实现类型化 Core/CLI；[已运行有界 host-method 与公开来源 connector 复用](ledger/external-evidence-research-capability-v0/2026-10-11-host-provider-reuse.zh-CN.md) | P1：沿既有同源投影验收 provider 撤权/失败/恢复、带认证范围与真实 frontend/Lark 送达 |
 | [自动执行准入 v0](automatic-execution-admission-v0.zh-CN.md) | S7/S2/S4 | 已接受；本地候选，宿主未推广 | P0：App 调度建议下限优先；M2 原子启动/hook 验收，M3 设置验收 |
-| [Per-Goal Usage, Token, and Cost Surfacing v0](goal-usage-token-cost-v0.md) | S7/S5 | 已接受；Codex aggregate/cost 展示已有切片 | P0 观测→P1 多 provider：未知不作零、重复扣费去重、价格来源/时效；usage 不自动授权预算 |
+| [Per-Goal Usage, Token, and Cost Surfacing v0](goal-usage-token-cost-v0.md) | S7/S5 | 已接受；Codex aggregate/cost 展示已有切片 | P0 观测→P1 多 provider 与 `#9852` P1-2 真实 Token/USD/墙钟硬账本：未知不作零、重复扣费去重、价格来源/时效；usage 不自动授权预算 |
 | [Intelligent Review and Dynamic Presentation Surfaces v0](intelligent-review-presentation-surfaces-v0.zh-CN.md) | S5 | 已接受；action/attention 纵切及本地交付链/验收复盘已实现 | P1：跨渠道披露和受治理的修订/结算复盘；本地可见性不代表 G2 通过 |
-| [Goal Workspace Surface v0](goal-workspace-surface-v0.zh-CN.md) | S5/S7 | 已接受；在已交付的概览、任务、W1 地图、用量、验收回读与生命周期停止之上的组合提案 | P1：M1 常驻页头与停止回读，以及带规范窗口/覆盖度/未知语义的指标；M2 按负责人的工作、全部工作侧栏与共享选中。设为默认前将具体首屏证据放入 PR description；不新增权限、Todo 字段或累计用量 |
+| [Goal Workspace Surface v0](goal-workspace-surface-v0.zh-CN.md) | S5/S7 | 已接受；在已交付的概览、任务、W1 地图、用量、验收回读与生命周期停止之上的组合提案 | P1：M1 常驻页头与停止回读，以及带规范窗口/覆盖度/未知语义的指标；M2 在收敛后的 `apps/workbench` 界面（`#9852` P0-1）中落地按负责人的工作、全部工作侧栏与共享选中。设为默认前将具体首屏证据放入 PR description；不新增权限、Todo 字段或累计用量 |
+| [团队实时工作区 v0](live-team-workspace-v0.zh-CN.md) | S5/S3 | 已接受；有界团队检查与 Goal Chat 对比（`#4828`）已交付；托管非 Chat 回读与空间流式展示仍未资格化 | L1 在打包 UI 完成真实异议→修订→验收→采用闭环，随后验收 L2 两轮协调员推进与 L3 有界展示规模 |
 | [Human Attention Wishlist v0](human-attention-wishlist-v0.zh-CN.md) | S5/S11 | 已接受；Held | P3：第二个重复真实需求出现才重开；sidecar 不改变 gate/quota/调度 |
 | [Human-confirmed domain operations (v0)](human-confirmed-domain-operations-v0.zh-CN.md) | S8/S9 + R2/R3 | 已接受；规范操作接缝存在，受管原生传输待 owner review | 验收来源上下文与已准入执行者分离、精确用户批准→单次消费→垂域证据→原路返回；自有 Turn/delegation 不等待 Desktop 认证。真实批准/效果/唤醒仍未资格化；金融 provider 保持独立 |
 | [Provider 在效果接受点执行授权（v0）](provider-effect-acceptance-v0.zh-CN.md) | S8/S9，S2/S4 支撑 | 已接受设计；尚未接入 runtime，也未准入 provider | M1：controlled provider 与 deterministic revoke/crash/replay conformance；strict production 接线仍需精确 Goal 生命周期、receipt retention 与独立 provider 资格 |
+| [Agent 判断与可选独立评估——以 Jev 为候选方案（v0）](optional-semantic-assistance-jev-v0.zh-CN.md) | S6/S11 | 已接受；仅研究**提案**；未确立任何模型资格或自动纠偏收益 | 仅接纳 M0 讨论输入；后续探索沿既有领域 owner、留出校准与完整成本门推进，不新增运行权限 |
 | [Research Exploration Control Plane v0](research-exploration-control-plane-v0.zh-CN.md) | S11/S3 | 已接受；M2 composition/successor 局部实现；§11.5 result/adoption 修订为提案 | P1：一条真实 provider result -> 有范围 interpretation -> adopted step/successor，精确 lineage/shared write gate 与 packaged readback；shadow 资格先于 opt-in，保留 composition gap；推断与 M4 portfolio 排序继续 defer |
 | [LoopX × LayerFS 复杂工程探索与效果评测 v0](layerfs-engineering-exploration-evaluation-v0.zh-CN.md) | S4/S8/S11 | 提案；无集成或收益声明 | 有界实验：真实环境 fork/handoff/干净导出，然后匹配预热 worktree 与控制策略进行比较；保留现有研究状态/权限 owner，计入完整成本和负结果；不新增优先级或默认值 |
 | [面向模型与沙箱双中立的快照与分叉 SPI v0](provider-neutral-sandbox-snapshot-fork-spi-v0.zh-CN.md) | S4/S8/S11 | 提案；含 M0 `replay_runtime` 契约一致性测试切片，未接入真实微虚拟机扩展 | 由默认关闭扩展承载 `pause`/`resume`/`snapshot`/`fork`/`destroy` 原语，保持 LoopX 租约/结算权威外置与 `SandboxFidelityTier -> ReplayFidelity` 映射，先过 M1–M3 实机与对照验收 |
@@ -567,7 +634,7 @@ Muse 设计页在浏览器超时，其文章通过网页检索读取。本次调
 | [Post-Outcome Memory Utility Attribution v0](post-outcome-memory-utility-attribution-v0.zh-CN.md) | S6/S11 | 已接受；Stage 1 verified-outcome 绑定 | P1 只读 reducer→P2 pilot：区分 recalled/applied/utility，归因不自动改 ranking |
 | [Obelisk Session Evidence Provider v0](obelisk-session-evidence-provider-v0.zh-CN.md) | S6/S8 | 已接受；可选只读评估 | P2：显式 gap recall、来源与权限可解析、关闭不影响主流程；不当 work authority |
 | [Frontier Science Research Program v0](frontier-science-research-program-v0.zh-CN.md) | S11 | 已接受；十轨研究提案 | P2：优先 sequential evidence/continuation/stride；T01–T10 按现有 owner、冻结实验与升降级门槛 |
-| [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.zh-CN.md) | S11 | 已接受；活跃六基准研究计划；#8441/#8461 §8.7 预算内规划协议与 #8499 `main` EdgeBench `--worker turn-resume` 单 worker 原唤醒恢复接缝已集成（#8480 为 C1 分支验证；仅 E1/E2 工程接缝，E3/C2 收益未证） | P1 持续：ALE/LHTB/DeepSWE/StartupBench/LoopsBench/WideSearch 原生结果、静默同状态 checkpoint 反事实接续（$\tau_B(s; a, a_0, \pi)$）与全成本 $\Delta J(B \mid s_0)$ 比较；研究环境不进入产品运行面 |
+| [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.zh-CN.md) | S11 | 已接受；活跃六基准研究计划；#8441/#8461 §8.7 预算内规划协议与 #8499 `main` EdgeBench `--worker turn-resume` 单 worker 原唤醒恢复接缝已集成（#8480 为 C1 分支验证；仅 E1/E2 工程接缝，E3/C2 收益未证） | P1 持续：ALE/LHTB/DeepSWE/StartupBench/LoopsBench/WideSearch 原生结果、`#9508` M1–M3 双模型微基准、静默同状态 checkpoint 反事实接续（$\tau_B(s; a, a_0, \pi)$）与全成本 $\Delta J(B \mid s_0)$ 比较；研究环境不进入产品运行面 |
 | [Benchmark Study Upload and Dashboard Projection v0](benchmark-study-upload-dashboard-v0.md) | S11/S5 | 已接受；manifest/upload projection 提案 | P2：紧凑 public-safe study→readback，保留 benchmark-native score authority；显式 opt-in upload |
 | [Long-Running Agent Reliability Diagnostics and Governed Delivery v0](long-running-agent-reliability-diagnostics-governed-delivery-v0.zh-CN.md) | S10/S13 | 已接受；L1 default-off 原型与 DSH event adapter 存在，P0 未验收 | P1：C0 adapter fidelity/C1 non-interference/overhead；再讨论 L2 advice/L3 governed seams/L4 adoption |
 
@@ -930,9 +997,9 @@ L2/L5 终结检查点：Agent 完成、Monitor 停止现使用绑定来源的 TS
 
 L3 检查点：独立领取/接管、原子 claim 准入与维护共用 typed lease facts/rules 和 provider opening；原领取重试校验当前执行 proof，真实 CLI 完成可恢复缺失 Markdown 展示。覆盖完整 scope 冲突、进程中断及 File/SQLite/PostgreSQL 只读演练。[剩余 executor 与集成边界](../../reference/canonical-lease-renew.md)；R5、D2/D3 和默认化资格仍未完成。
 
-- **Owner：** TS RFC T0–T4、shared-authority D1–D3；保留两套编号及原门禁。
-- **选择规则：** 优先迁移 R1–R4 热路径的一笔完整事务或恢复生命周期，附前后 caller/owner/crossing 表、实际删除和性能证据。不要继续按单字段增加 Python→TS RPC；不要重建已合入的 Todo update。
-- **交付：** 用已选本地 profile 验证完整来源读取、单向 Markdown 投影、event/receipt 保留、重启恢复、容量与长期成本；source 失败不能回退 legacy。R1 不能把大计划正文塞入 coordination head。
+- **Owner：** TS RFC T0–T4、shared-authority D1–D3；保留两套编号及原门禁，并与 `#9852` P0-2 传输与存储底座收敛对齐。
+- **选择规则与传输/存储收敛（`#9852` P0-2）：** **立即停止**机械化的 `s1-wave142+` 单函数 `effect_runtime_request_scope()` 微包装（顶层 CLI 分发器已在 [#9850](https://github.com/loopx-project/loopx/pull/9850) 覆盖 `effect_runtime_request_scope`）。通过五步收敛传输与持久化：(1) Keep-Alive TCP 持久连接池（`#9850`），(2) wheel 构建期不可变指纹以消灭冷启全树 `scandir`，(3) 常驻 `DatabaseSync` WAL SQLite 连接池（消除 `openSelectedLocal` 双开并拆除 30 秒外层用户态 `O_EXCL` 锁），(4) 规范化关系表 + 事务 **Outbox**（将 `ACTIVE_GOAL_STATE.md` 改为异步非阻塞投影，收口分散 JSON/JSONL 至单一 ACID 事务并退役 `shadow_lock_host.py`），以及 (5) 整条热路径 TS 化（`quota should-run`、`status`、`todo`）并在同 PR 硬删 `47` 对 `.py/.ts` 双胞胎。每次切换按 Verify Tree Loop 3 约束（先守住 Typecheck/`mypy` 棘轮、TLA+/TLC、Lean 4 与真实 File/SQLite 回放不变量，再证明延迟/成本/删减收益）。停止按单字段增加 Python→TS RPC；不重建已合入的 Todo update。
+- **交付：** 用已选本地 profile 验证完整来源读取、单向异步/非阻塞 Markdown 投影、event/receipt 保留、重启恢复、容量与长期成本；source 失败不能回退 legacy。R1 不能把大计划正文塞入 coordination head。
 - **退出：** 按 shared-authority 7.2 分别决定有界改动、可回退自愿 cohort、发布默认值，各自在适用范围具备真实 CLI/backend、独立基线、负例和恢复证据。正式 D2 保留适用容量及至少十日证据，cohort 不必等该证书。D3 保留明确切换权限。本计划没有启动 soak 或晋升 provider。
 - **回滚：** 按已审阅的 fenced export/import 和 schema-aware downgrade，不能靠替换二进制恢复旧写权威。
 
