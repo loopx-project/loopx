@@ -544,6 +544,7 @@ def select_quota_todo_contexts(
     user_canonical: object, user_asset: object, agent_canonical: object, agent_asset: object,
     *, agent_identity: PayloadView | None, available_capabilities: object,
     reuse_fresh_canonical_snapshot: bool = False,
+    consume_vision_wait_basis: bool = True,
 ) -> tuple[Payload | None, Payload | None, dict[str, list[Payload]], list[Payload]]:
     """The quota caller explicitly consumes both summaries and Agent displays.
 
@@ -573,7 +574,7 @@ def select_quota_todo_contexts(
         summary_req = _as_dict(request.get("summary_request"))
         if summary_req is not None:
             summary_req["consume_source_summary"] = role == "user"
-            summary_req["consume_vision_wait_basis"] = role == "agent"
+            summary_req["consume_vision_wait_basis"] = role == "agent" and consume_vision_wait_basis
         requests.append(request)
     summaries: dict[str, Payload] = {}
     views: dict[str, list[Payload]] = {"summary": [], "planning": [], "terminal": []}
@@ -602,13 +603,14 @@ def select_quota_todo_contexts(
                     )
                     for name, rows in raw.items()
                 }
-                basis = _as_dict(wire_dict.get("vision_wait_basis")) if wire_dict is not None else None
-                if basis is None:
-                    raise RuntimeError("invalid prepared quota vision wait basis")
-                summaries[role] = cast(Payload, _QuotaProjectedSummary(
-                    summaries[role], basis, views["terminal"],
-                    (agent_identity or {}).get("agent_id"),
-                ))
+                if consume_vision_wait_basis:
+                    basis = _as_dict(wire_dict.get("vision_wait_basis")) if wire_dict is not None else None
+                    if basis is None:
+                        raise RuntimeError("invalid prepared quota vision wait basis")
+                    summaries[role] = cast(Payload, _QuotaProjectedSummary(
+                        summaries[role], basis, views["terminal"],
+                        (agent_identity or {}).get("agent_id"),
+                    ))
     return summaries.get("user"), summaries.get("agent"), views, user_rows
 
 

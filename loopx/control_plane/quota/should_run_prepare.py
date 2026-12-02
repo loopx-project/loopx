@@ -38,6 +38,7 @@ from ..effect_program import ReceiptBoundMonitorPhase, ReceiptBoundReplayPhase
 from ..goals.goal_frontier import (
     build_goal_frontier_projection_context_from_status,
 )
+from ..goals.goal_frontier.semantic_history import latest_agent_vision_from_status_payload
 from ..quota.blocked_transition_notice import build_blocked_transition_notice
 from ..quota.error_codes import HeartbeatReceiptIdentityConflictError
 from ..effect_runtime import EffectRuntimeRejected
@@ -772,6 +773,11 @@ def _prepare_quota_should_run_item(
     if not goal_health_ok:
         reason = "status or contract health is not ok; skip automatic compute"
     agent_identity = build_quota_agent_identity(item, agent_id=requested_agent_id)
+    agent_frontier_id = (
+        normalize_todo_claimed_by(agent_identity.get("agent_id"))
+        if isinstance(agent_identity, dict)
+        else None
+    )
     item, project_asset, agent_lane_recommendation = _scope_status_item_to_agent_lane(
         item=item,
         latest_runs=_goal_latest_runs(status_payload, goal_id=safe_goal_id),
@@ -783,6 +789,11 @@ def _prepare_quota_should_run_item(
         item=item, project_asset=project_asset, available=available_capabilities,
     )
     effective_available_capabilities = availability["effective"]
+    # Prepared facts only accelerate waits for an active vision. The frontier
+    # can still build wait facts from its terminal rows when needed.
+    latest_vision = latest_agent_vision_from_status_payload(
+        status_payload, goal_id=safe_goal_id, agent_id=agent_frontier_id,
+    )
     user_todo_summary, agent_todo_summary, agent_todo_display_views, user_todo_source_items = select_quota_todo_contexts(
         item.get("user_todos"),
         project_asset.get("user_todos") if project_asset else None,
@@ -791,6 +802,7 @@ def _prepare_quota_should_run_item(
         agent_identity=agent_identity,
         available_capabilities=effective_available_capabilities,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+        consume_vision_wait_basis=latest_vision is not None,
     )
     # Only this Agent source is consumed as summary, planning and retained
     # terminal rows below. User-source and general display calls stay single-view.
@@ -1035,11 +1047,6 @@ def _prepare_quota_should_run_item(
         capability_monitor_fallback = scoped_user_gate_fallback = workspace_guard = None
     else:
         workspace_guard = None
-    agent_frontier_id = (
-        normalize_todo_claimed_by(agent_identity.get("agent_id"))
-        if isinstance(agent_identity, dict)
-        else None
-    )
     registered_agent_ids = (
         list(agent_identity.get("registered_agents") or [])
         if isinstance(agent_identity, dict)
