@@ -653,6 +653,14 @@ def load_rollout_events(log_path: Path, *, limit: int | None = None) -> list[dic
     return _recent_rollout_events(log_path, limit=limit)
 
 
+def _validate_reverse_chunk_size(chunk_size: int) -> int:
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValueError(
+            f"reverse rollout scan chunk_size must be a positive integer, got {chunk_size!r}"
+        )
+    return chunk_size
+
+
 def _iter_reverse_rollout_candidate_lines(
     handle: BinaryIO,
     marker: bytes,
@@ -660,25 +668,30 @@ def _iter_reverse_rollout_candidate_lines(
     chunk_size: int = 1024 * 1024,
 ) -> Iterator[bytes]:
     """Read backward in blocks, skipping complete interior lines that cannot match."""
-    position = handle.seek(0, 2)
-    fragments: list[bytes] = []
-    while position > 0:
-        size = min(position, chunk_size)
-        position -= size
-        handle.seek(position)
-        chunk = handle.read(size)
-        first_nl = chunk.find(b"\n")
-        if first_nl < 0:
-            fragments.append(chunk)
-            continue
-        last_nl = chunk.rfind(b"\n")
-        yield b"".join([chunk[last_nl + 1 :], *reversed(fragments)])
-        fragments.clear()
-        if last_nl > first_nl and (not marker or marker in chunk or b"\\u" in chunk):
-            yield from reversed(chunk[first_nl + 1 : last_nl].split(b"\n"))
-        fragments.append(chunk[:first_nl])
-    if fragments:
-        yield b"".join(reversed(fragments))
+    validated_chunk_size = _validate_reverse_chunk_size(chunk_size)
+
+    def _iterate() -> Iterator[bytes]:
+        position = handle.seek(0, 2)
+        fragments: list[bytes] = []
+        while position > 0:
+            size = min(position, validated_chunk_size)
+            position -= size
+            handle.seek(position)
+            chunk = handle.read(size)
+            first_nl = chunk.find(b"\n")
+            if first_nl < 0:
+                fragments.append(chunk)
+                continue
+            last_nl = chunk.rfind(b"\n")
+            yield b"".join([chunk[last_nl + 1 :], *reversed(fragments)])
+            fragments.clear()
+            if last_nl > first_nl and (not marker or marker in chunk or b"\\u" in chunk):
+                yield from reversed(chunk[first_nl + 1 : last_nl].split(b"\n"))
+            fragments.append(chunk[:first_nl])
+        if fragments:
+            yield b"".join(reversed(fragments))
+
+    return _iterate()
 
 
 def iter_reverse_rollout_events_by_kind(
@@ -688,27 +701,34 @@ def iter_reverse_rollout_events_by_kind(
     chunk_size: int = 1024 * 1024,
 ) -> Iterator[dict[str, Any]]:
     """Yield events matching ``event_kind`` newest-first, skipping non-matching JSON parses."""
-    marker = event_kind.encode("utf-8")
-    try:
-        handle = log_path.open("rb")
-    except OSError:
-        return
-    with handle:
-        raw_lines: Iterator[bytes] = (
-            reversed(list(handle))
-            if not handle.seekable()
-            else _iter_reverse_rollout_candidate_lines(handle, marker, chunk_size=chunk_size)
-        )
-        for encoded in raw_lines:
-            if marker and b"\\u" not in encoded and marker not in encoded:
-                continue
-            try:
-                line = encoded.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            event = _parse_rollout_event_line(line)
-            if event is not None and event.get("event_kind") == event_kind:
-                yield event
+    validated_chunk_size = _validate_reverse_chunk_size(chunk_size)
+
+    def _iterate() -> Iterator[dict[str, Any]]:
+        marker = event_kind.encode("utf-8")
+        try:
+            handle = log_path.open("rb")
+        except OSError:
+            return
+        with handle:
+            raw_lines: Iterator[bytes] = (
+                reversed(list(handle))
+                if not handle.seekable()
+                else _iter_reverse_rollout_candidate_lines(
+                    handle, marker, chunk_size=validated_chunk_size
+                )
+            )
+            for encoded in raw_lines:
+                if marker and b"\\u" not in encoded and marker not in encoded:
+                    continue
+                try:
+                    line = encoded.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                event = _parse_rollout_event_line(line)
+                if event is not None and event.get("event_kind") == event_kind:
+                    yield event
+
+    return _iterate()
 
 
 class RolloutEventSnapshot:

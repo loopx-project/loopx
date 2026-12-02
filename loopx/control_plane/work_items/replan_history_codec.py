@@ -76,7 +76,7 @@ def _assemble_run_fact(
     run: Mapping[str, Any],
     ack_recorded: Callable[..., bool],
     *,
-    run_history_agent_id: Callable[[Mapping[str, Any]], str],
+    run_history_agent_id: Callable[[Mapping[str, Any]], str | None],
     run_history_monitor_target: Callable[[Mapping[str, Any]], dict[str, Any] | None],
     progress_turn_instance_id: Callable[[Mapping[str, Any]], str | None],
     progress_observation_from_run: Callable[[Mapping[str, Any]], Any],

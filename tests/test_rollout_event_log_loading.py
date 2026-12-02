@@ -478,7 +478,7 @@ def test_iter_reverse_rollout_events_by_kind_chunk_skipping_preserves_boundaries
         rows[2],
         rows[0],
     ]
-    for size in (64, 128, 256, 1024 * 1024):
+    for size in (1, 17, 64, 128, 256, 1024 * 1024):
         got = list(
             rollout_event_log.iter_reverse_rollout_events_by_kind(
                 log_path,
@@ -508,3 +508,78 @@ def test_iter_reverse_rollout_events_by_kind_chunk_skipping_preserves_boundaries
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("bad_chunk_size", [0, -1, -64, False, True])
+def test_reverse_rollout_scan_rejects_nonpositive_or_bool_chunk_size_immediately(
+    tmp_path: Path,
+    bad_chunk_size: int,
+) -> None:
+    log_path = tmp_path / "events.jsonl"
+    row = {
+        "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+        "event_kind": "pr_review_ack",
+        "id": "only-row",
+    }
+    log_path.write_bytes(json.dumps(row, sort_keys=True).encode("utf-8") + b"\n")
+
+    with pytest.raises(ValueError, match="chunk_size must be a positive integer"):
+        rollout_event_log.iter_reverse_rollout_events_by_kind(
+            log_path,
+            event_kind="pr_review_ack",
+            chunk_size=bad_chunk_size,
+        )
+
+    with log_path.open("rb") as handle:
+        with pytest.raises(ValueError, match="chunk_size must be a positive integer"):
+            rollout_event_log._iter_reverse_rollout_candidate_lines(
+                handle,
+                b"pr_review_ack",
+                chunk_size=bad_chunk_size,
+            )
+
+
+def test_iter_reverse_rollout_events_by_kind_matches_line_by_line_reverse_for_small_and_large_chunks(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "utf8-events.jsonl"
+    rows = [
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "pr_review_ack",
+            "summary": "中文摘要-1",
+            "id": "r1",
+        },
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "quota_spend",
+            "summary": "忽略行-" + ("雪" * 12),
+            "id": "r2",
+        },
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_kind": "pr_review_ack",
+            "summary": "多字节边界-雪花",
+            "id": "r3",
+        },
+    ]
+    log_path.write_bytes(
+        b"\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True).encode("utf-8") for row in rows)
+        + b"\n"
+    )
+    baseline = [
+        event
+        for event in reversed(list(iter_rollout_events(log_path)))
+        if event.get("event_kind") == "pr_review_ack"
+    ]
+    for size in (1, 17, 1024 * 1024):
+        assert (
+            list(
+                rollout_event_log.iter_reverse_rollout_events_by_kind(
+                    log_path,
+                    event_kind="pr_review_ack",
+                    chunk_size=size,
+                )
+            )
+            == baseline
+        )

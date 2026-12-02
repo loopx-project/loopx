@@ -180,9 +180,23 @@ def test_replan_history_build_run_facts_matches_single_run_fact():
             "classification": "invalid",
             "generated_at": {"unexpected": 1},
         },
+        {
+            "agent_id": None,
+            "classification": "validated_progress",
+            "generated_at": "2026-11-28T00:25:00Z",
+        },
+        {
+            "classification": "quota_monitor_poll",
+            "generated_at": "2026-11-28T00:26:00Z",
+        },
     ]
 
     def ack_fn(row):
         return row.get("classification") == "validated_progress"
 
-    assert _build_run_facts(runs, ack_fn) == [_run_fact(row, ack_fn) for row in runs]
+    facts = _build_run_facts(runs, ack_fn)
+    assert facts == [_run_fact(row, ack_fn) for row in runs]
+    for none_agent_fact in facts[-2:]:
+        assert none_agent_fact["agent_id"] is None
+        assert none_agent_fact["monitor_agent_id"] is None
+        assert none_agent_fact["public_agent_id"] is None
