@@ -43,6 +43,28 @@ def exchange(tmp_path):
     return tmp_path, registry, rid, healthy
 
 
+def test_inbox_resolves_one_runtime_revision_outside_the_goal_guard(exchange, monkeypatch):
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.file_lock import try_exclusive_file_lock
+
+    root, registry, _, healthy = exchange
+    resolve = effect_runtime._runtime_fingerprint
+    guard_was_free = []
+
+    def observe_resolution():
+        with try_exclusive_file_lock(guard_path(registry, "delivery"), preserve_holder=True) as lock:
+            guard_was_free.append(lock is not None)
+        return resolve()
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", observe_resolution)
+    page = read_inbox(root, registry, "delivery", "receiver")
+    assert [item["request_id"] for item in page["items"]] == [healthy]
+    receipt_path = root / ".local/manager-context/reads" / f"{healthy}.json"
+    assert json.loads(receipt_path.read_text())["request_id"] == healthy
+    assert guard_was_free == [True]
+
+
 @pytest.mark.parametrize("damage", ["json", "identity", "instance", "decision", "empty", "non_json_number"])
 def test_unreadable_conclusion_remains_visible_and_recovers_without_reexecution(exchange, damage):
     root, registry, rid, healthy = exchange
