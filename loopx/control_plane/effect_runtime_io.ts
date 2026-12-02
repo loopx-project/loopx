@@ -1,18 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants,
   fstatSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readSync,
   writeFileSync,
 } from "node:fs";
-import { mkdir, open, readFile, rename, rm, rmdir, stat } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, readFile, rename, rm, rmdir, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import type { JsonObject } from "./effect_program.ts";
-import { EffectRuntimeLockTimeoutError } from "./effect_runtime_errors.ts";
+import { EffectRuntimeLockTimeoutError, EffectRuntimeRequestError } from "./effect_runtime_errors.ts";
 
 const MUTATION_LOCK_TIMEOUT_MS = 5_000;
 const MUTATION_LOCK_POLL_MS = 25;
@@ -516,17 +518,179 @@ export async function atomicWriteJson(
   await atomicWriteTextFile(path, `${JSON.stringify(payload, null, 2)}\n`);
 }
 
+const JSONL_APPEND_NOT_EXCLUSIVE = "jsonl_append_not_exclusive";
+
+function jsonlAppendNotExclusive(message: string): EffectRuntimeRequestError {
+  return new EffectRuntimeRequestError(message, JSONL_APPEND_NOT_EXCLUSIVE);
+}
+
+function nodeErrorCode(error: unknown): string | undefined {
+  return error instanceof Error && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
+function exclusiveRegularFile(stats: { isFile(): boolean; nlink: number }): boolean {
+  // lstat().isFile() is true for a hard link. nlink === 1 is the exclusive entry.
+  return stats.isFile() && stats.nlink === 1;
+}
+
+interface AppendFileIdentity {
+  dev: number;
+  ino: number;
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+  nlink: number;
+  size: number;
+}
+
+function exclusiveAppendFlags(create: boolean): number {
+  const nofollow = constants.O_NOFOLLOW ?? 0;
+  const flags = constants.O_RDWR | constants.O_APPEND | nofollow;
+  return create ? flags | constants.O_CREAT | constants.O_EXCL : flags;
+}
+
+function planExistingAppend(stats: AppendFileIdentity | null): { dev: number; ino: number } | null {
+  if (stats === null) return null;
+  if (stats.isSymbolicLink()) {
+    throw jsonlAppendNotExclusive("JSONL append target must not be a symbolic link");
+  }
+  if (!exclusiveRegularFile(stats)) {
+    throw jsonlAppendNotExclusive(
+      stats.isFile()
+        ? "JSONL append target must not be a hard link"
+        : "JSONL append target must be an exclusive regular file",
+    );
+  }
+  return { dev: stats.dev, ino: stats.ino };
+}
+
+function assertOpenedExclusive(
+  opened: AppendFileIdentity,
+  expected: { dev: number; ino: number } | null,
+): void {
+  if (!exclusiveRegularFile(opened)) {
+    throw jsonlAppendNotExclusive(
+      opened.isFile()
+        ? "JSONL append target must not be a hard link"
+        : "JSONL append target must be an exclusive regular file",
+    );
+  }
+  if (
+    expected !== null &&
+    (expected.dev !== 0 || expected.ino !== 0) &&
+    (opened.dev !== 0 || opened.ino !== 0) &&
+    (opened.dev !== expected.dev || opened.ino !== expected.ino)
+  ) {
+    throw jsonlAppendNotExclusive("JSONL append target changed before it was opened");
+  }
+}
+
+function mapAppendOpenError(error: unknown): never {
+  if (nodeErrorCode(error) === "ELOOP") {
+    throw jsonlAppendNotExclusive("JSONL append target must not be a symbolic link");
+  }
+  throw error;
+}
+
+async function lstatOrAbsent(path: string): Promise<AppendFileIdentity | null> {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (nodeErrorCode(error) === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function lstatOrAbsentSync(path: string): AppendFileIdentity | null {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (nodeErrorCode(error) === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function openExclusiveAppend(path: string, allowCreateRace: boolean): Promise<FileHandle> {
+  const plan = planExistingAppend(await lstatOrAbsent(path));
+  if (plan === null) {
+    let handle: FileHandle;
+    try {
+      handle = await open(path, exclusiveAppendFlags(true), 0o600);
+    } catch (error) {
+      if (allowCreateRace && nodeErrorCode(error) === "EEXIST") return openExclusiveAppend(path, false);
+      mapAppendOpenError(error);
+    }
+    try {
+      assertOpenedExclusive(await handle.stat(), null);
+      return handle;
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  }
+  let handle: FileHandle;
+  try {
+    handle = await open(path, exclusiveAppendFlags(false), 0o600);
+  } catch (error) {
+    if (allowCreateRace && nodeErrorCode(error) === "ENOENT") return openExclusiveAppend(path, false);
+    mapAppendOpenError(error);
+  }
+  try {
+    assertOpenedExclusive(await handle.stat(), plan);
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+function openExclusiveAppendSync(path: string, allowCreateRace: boolean): number {
+  const plan = planExistingAppend(lstatOrAbsentSync(path));
+  if (plan === null) {
+    let fd: number;
+    try {
+      fd = openSync(path, exclusiveAppendFlags(true), 0o600);
+    } catch (error) {
+      if (allowCreateRace && nodeErrorCode(error) === "EEXIST") return openExclusiveAppendSync(path, false);
+      mapAppendOpenError(error);
+    }
+    try {
+      assertOpenedExclusive(fstatSync(fd), null);
+      return fd;
+    } catch (error) {
+      closeSync(fd);
+      throw error;
+    }
+  }
+  let fd: number;
+  try {
+    fd = openSync(path, exclusiveAppendFlags(false), 0o600);
+  } catch (error) {
+    if (allowCreateRace && nodeErrorCode(error) === "ENOENT") return openExclusiveAppendSync(path, false);
+    mapAppendOpenError(error);
+  }
+  try {
+    assertOpenedExclusive(fstatSync(fd), plan);
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
 export async function appendJsonLine(
   path: string,
   payload: JsonObject,
 ): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const handle = await open(path, "a+", 0o600);
+  const handle = await openExclusiveAppend(path, true);
   try {
-    const { size } = await handle.stat();
-    if (size > 0) {
+    const opened = await handle.stat();
+    assertOpenedExclusive(opened, null);
+    if (opened.size > 0) {
       const finalByte = new Uint8Array(1);
-      await handle.read(finalByte, 0, 1, size - 1);
+      await handle.read(finalByte, 0, 1, opened.size - 1);
       if (finalByte[0] !== 0x0a) await handle.writeFile("\n", "utf8");
     }
     await handle.writeFile(`${JSON.stringify(payload)}\n`, "utf8");
@@ -541,12 +705,13 @@ export function appendJsonLineSync(
   payload: JsonObject,
 ): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const fd = openSync(path, "a+", 0o600);
+  const fd = openExclusiveAppendSync(path, true);
   try {
-    const { size } = fstatSync(fd);
-    if (size > 0) {
+    const opened = fstatSync(fd);
+    assertOpenedExclusive(opened, null);
+    if (opened.size > 0) {
       const finalByte = Buffer.alloc(1);
-      readSync(fd, finalByte, 0, 1, size - 1);
+      readSync(fd, finalByte, 0, 1, opened.size - 1);
       if (finalByte[0] !== 0x0a) writeFileSync(fd, "\n", "utf8");
     }
     writeFileSync(fd, `${JSON.stringify(payload)}\n`, "utf8");

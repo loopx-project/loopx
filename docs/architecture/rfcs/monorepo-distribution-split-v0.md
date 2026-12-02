@@ -385,6 +385,34 @@ process-group behavior and Windows best-effort tree cleanup retain their
 existing qualification boundary. It is process supervision, not a sandbox;
 operator-selected tools retain only their already authorized effects.
 
+A configured local caller can use `start-goal --execute` to submit one goal
+sentence and run the first checked task in a fresh project. Selecting
+`--host codex-cli` uses the installed Codex CLI with read-only tools by default.
+An explicit `--write-dir` binds one project directory to the Goal and Task write
+scope. The native adapter confines file writes to that directory through an
+invocation-local Codex permission profile. The checker and its verification
+rules stay outside the writable directory. The generic route accepts its
+approved adapter. Both routes require
+the caller's independent check and recover through the original executor.
+Before first registration the native route looks for Codex on PATH. Adapter
+and check commands resolve from the task directory on POSIX and are checked
+for explicitly absolute paths on Windows. An unavailable program is
+reported before creating local Goal state or dispatching work, so the caller
+can correct the launch configuration and retry. First registration checks the
+caller's local Node even when the Effect daemon is already running. A missing
+or unsupported version reports `node_unavailable` and directs the caller to
+repeat the original command after setup. The entry uses the existing
+Goal, Todo, lease and Turn owners and defaults to project-local runtime state.
+Registration records the original operation and storage target before the
+initial source is written. The identical request can supply a missing initial
+source when the authority owner still needs it, and can recover the original
+task and Turn. The native operation records its selected host and any approved
+directory in the request identity. An existing generic operation retains its
+original identity.
+Settled work returns the recorded result even if the original executables
+have been removed. The ordinary guided
+entry continues to handle interactive hosts and connected projects.
+
 ### Responsibility and installation acceptance
 
 Directory regrouping and distribution splitting have separate acceptance.
@@ -699,8 +727,8 @@ changes no current default.
 | --- | --- | --- | --- |
 | Top-level module count never grows | `tests/architecture/test_top_level_module_budget.py` | fails when `len(loopx/*.py) > max_top_level_modules` | Does not judge module quality |
 | Old imports keep working after a move | import tests for every moved public name | pass with one `DeprecationWarning` | One minor release only |
-| Kernel-only install without Node | package-smoke lane on a runner without Node: `pip install loopx-core && loopx --help && loopx status --format json` | exit 0 | Effectful commands excluded |
-| Effectful command without Node fails typed | same runner: `loopx heartbeat-prompt ...` | `node_unavailable` diagnostic, exit non-zero | — |
+| Kernel-only install without Node | Install only the Core wheel. With Node unavailable and no running Effect runtime, run `loopx --help` and `loopx status --format json` in a fresh project and with a valid empty registry | Exit 0, report zero goals, and report that the projection envelope is unavailable | Full Goal status and projection cache operations still require the Effect runtime |
+| Effectful command without Node fails typed | Same runtime conditions, using `loopx --format json connect --project . --no-global-sync` in a clean project | `node_unavailable` diagnostic, non-zero exit, and no registry creation | A prompt-only command can complete without entering the Effect runtime |
 | Absent capability package = off state | install `loopx-core` only; `loopx capability list` | capability reported unavailable, core commands unaffected | — |
 | No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. The 13 pre-existing edges in Ark, Finance and JEV remain tracked migration debt, separate from MemT's 2 supported public integration imports. A green ratchet does not retire that debt or establish this row; supported public edges need not disappear |
 | Meta-package parity | `pip install loopx` then existing full smoke | identical to pre-split smoke | — |

@@ -24,20 +24,22 @@ from . import antigravity_cascade as _cascade
 from . import antigravity_discovery as _discovery
 from . import antigravity_observations as _obs
 from .manager_input import manager_input_matches as manager_input_matches
+from .rollover_history import (
+    MAX_MESSAGES as ANTIGRAVITY_ROLLOVER_MAX_MESSAGES,
+    MAX_ITEM_CHARS as ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS,
+    MAX_TOTAL_CHARS as ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS,
+    rollover_history as _rollover_history,
+)
 from .antigravity_cascade import (
     ANTIGRAVITY_IDLE_TIMEOUT_SEC,
     ANTIGRAVITY_LARGE_CASCADE_POLL_THRESHOLD,
     ANTIGRAVITY_MAX_CASCADE_STEPS,
-    ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS,
-    ANTIGRAVITY_ROLLOVER_MAX_MESSAGES,
-    ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS,
     _MISSING_STEPS,
     _check_hard_timeout,
     _check_positive_timeout,
     _max_cascade_steps,
     _native_completion_facts,
     _read_trajectory_steps as _read_trajectory_steps,
-    _rollover_history,
     _running_snapshot_steps,
     _turn_progress_snapshot as _turn_progress_snapshot,
     _validate_review_envelope,

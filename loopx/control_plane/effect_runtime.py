@@ -4,7 +4,7 @@ import atexit
 import errno
 import hashlib
 import json
-import math
+import math as math
 import os
 import secrets
 import socket
@@ -61,8 +61,15 @@ from .runtime.node_probe import (
     node_typescript_flags as _node_typescript_flags,
     probe_node as _probe_node,
 )
-from .runtime.private_permissions import protect_private_path, require_private_path
+from .runtime.private_permissions import (
+    prepare_private_snapshot_file as _prepare_private_snapshot_file,
+    protect_private_path, require_private_path,
+)
 from .runtime.stdio_transport import EffectRuntimeStdio
+from .runtime.tcp_pool import (
+    close_pooled_endpoint, encode_rpc_json as _encode_rpc_json,
+    exchange_tcp_frame, source_number_tokens as source_number_tokens, tcp_keepalive_eligible,
+)
 
 EFFECT_RUNTIME_REQUEST_SCHEMA_VERSION = "loopx_effect_runtime_request_v0"
 EFFECT_RUNTIME_RESPONSE_SCHEMA_VERSION = "loopx_effect_runtime_response_v1"
@@ -150,31 +157,6 @@ class _RuntimeInfo(TypedDict):
     runtime_identity: NotRequired[object]
 
 
-def source_number_tokens(value: object) -> list[list[object]]:
-    """Carry numeric IO spellings that a JavaScript number cannot distinguish.
-
-    This is transport metadata.
-    Fractional doubles and safe integers keep their existing object transport.
-    """
-    tokens: list[list[object]] = []
-
-    def visit(item: object, path: list[object]) -> None:
-        if isinstance(item, float) and not math.isfinite(item):
-            raise ValueError("Context source numbers must be finite")
-        if (isinstance(item, float) and item.is_integer()
-                or type(item) is int and abs(item) > 2**53 - 1):
-            tokens.append([path, json.dumps(item, allow_nan=False)])
-        elif isinstance(item, Mapping):
-            for key, child in item.items():
-                visit(child, [*path, key])
-        elif isinstance(item, (list, tuple)):
-            for index, child in enumerate(item):
-                visit(child, [*path, index])
-
-    visit(value, [])
-    return tokens
-
-
 class _RuntimeSourceChanged(RuntimeError):
     def __init__(self, snapshot: _RuntimeSourceSnapshot) -> None:
         super().__init__("runtime source changed while hashing")
@@ -197,6 +179,7 @@ class _RequestRuntimeRevision:
         # authority reads, clocks, mutation and settlement never enter here.
         self._todo_context: dict[bytes, bytes] = {}
         self._todo_context_bytes = 0
+        self._runtime_info: dict[tuple[str, str], _RuntimeInfo] = {}
 
     def try_join(self) -> bool:
         with self._lock:
@@ -213,6 +196,19 @@ class _RequestRuntimeRevision:
                 return self._revision
         return _RuntimeRevision(_runtime_fingerprint())
 
+    def runtime_info(self, key: tuple[str, str]) -> _RuntimeInfo | None:
+        with self._lock:
+            return None if self._closed else self._runtime_info.get(key)
+
+    def remember_runtime_info(self, key: tuple[str, str], info: _RuntimeInfo) -> None:
+        with self._lock:
+            if not self._closed:
+                self._runtime_info[key] = info
+
+    def invalidate_runtime_info(self, key: tuple[str, str] | None = None) -> None:
+        with self._lock:
+            self._runtime_info.clear() if key is None else self._runtime_info.pop(key, None)
+
     def leave(self) -> None:
         with self._lock:
             self._scope_count -= 1
@@ -221,6 +217,7 @@ class _RequestRuntimeRevision:
                 self._revision = None
                 self._todo_context.clear()
                 self._todo_context_bytes = 0
+                self._runtime_info.clear()
 
     def todo_context_result(self, key: bytes) -> bytes | None:
         with self._lock:
@@ -250,33 +247,61 @@ def _control_plane_root() -> Path:
     return Path(__file__).resolve().parent
 
 
+_DEFAULT_PATH_STAT = Path.stat
+
+
 def _scan_runtime_source_snapshot(root: Path) -> _RuntimeSourceSnapshot:
     snapshot: list[tuple[str, int, int, int]] = []
-    for directory, child_directories, filenames in os.walk(root):
-        child_directories.sort()
-        relative_directory = os.path.relpath(directory, root)
-        relative_prefix = (
-            "" if relative_directory == "." else relative_directory.replace(os.sep, "/") + "/"
-        )
-        for filename in sorted(filenames):
-            relative = relative_prefix + filename
-            dot = filename.rfind(".")
-            if ((dot <= 0 or filename[dot:] not in _RUNTIME_SOURCE_SUFFIXES)
-                    and relative not in _RUNTIME_SOURCE_PATHS):
-                continue
-            source = Path(directory, filename)
+    suffixes = _RUNTIME_SOURCE_SUFFIXES
+    exact_paths = _RUNTIME_SOURCE_PATHS
+    use_path_stat = Path.stat is not _DEFAULT_PATH_STAT
+    stack: list[tuple[str, str]] = [(os.fspath(root), "")]
+    while stack:
+        directory, relative_prefix = stack.pop()
+        try:
+            with os.scandir(directory) as entries:
+                directory_entries = list(entries)
+        except OSError:
+            continue
+        for entry in directory_entries:
+            name = entry.name
             try:
-                metadata = source.stat()
+                is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
-                # Preserve pathlib's missing-file and platform-specific error policy.
-                if not source.is_file():
-                    continue
-                raise
-            except ValueError:
                 continue
+            if is_dir:
+                if name != "__pycache__":
+                    stack.append((entry.path, f"{relative_prefix}{name}/"))
+                continue
+            relative = f"{relative_prefix}{name}"
+            dot = name.rfind(".")
+            if (dot <= 0 or name[dot:] not in suffixes) and relative not in exact_paths:
+                continue
+            if use_path_stat:
+                source = Path(directory, name)
+                try:
+                    metadata = source.stat()
+                except OSError:
+                    # Preserve pathlib's missing-file and platform-specific error policy.
+                    if not source.is_file():
+                        continue
+                    raise
+                except ValueError:
+                    continue
+            else:
+                try:
+                    metadata = entry.stat(follow_symlinks=True)
+                except OSError:
+                    # Preserve pathlib's missing-file and platform-specific error policy.
+                    if not Path(entry.path).is_file():
+                        continue
+                    raise
+                except ValueError:
+                    continue
             if stat.S_ISREG(metadata.st_mode):
                 snapshot.append((relative, metadata.st_mtime_ns, metadata.st_ctime_ns, metadata.st_size))
-    return tuple(sorted(snapshot))
+    snapshot.sort()
+    return tuple(snapshot)
 
 
 def _runtime_source_snapshot(root: Path | None = None) -> _RuntimeSourceSnapshot:
@@ -790,7 +815,11 @@ def _stop_effect_runtime(
     if info is None:
         close_stale_cleanup_sweeps(runtime_dir=info_path.parent)
         return _restart_result("not_running", stopped=False, identity=identity, info_path=info_path)
-    pid, serving_token = info.get("pid"), info.get("token")
+    pid, serving_token, port_value = info.get("pid"), info.get("token"), info.get("port")
+    if isinstance(port_value, int) and not isinstance(port_value, bool):
+        close_pooled_endpoint(str(info.get("host", "127.0.0.1")), port_value)
+    if (scope := _REQUEST_RUNTIME_REVISION.get()) is not None:
+        scope.invalidate_runtime_info()
     # A runtime that is already closing must still be reported as pending
     # rather than as a failed restart.
     with suppress(EffectRuntimeRejected, EffectRuntimeRemoteError, EffectRuntimeResponseAmbiguous, OSError):
@@ -822,11 +851,6 @@ def _stop_effect_runtime(
     )
 
 
-def _encode_rpc_json(value: Mapping[str, object]) -> bytes:
-    # Count and transmit UTF-8 bytes; lone surrogates retain valid JSON escapes.
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")
-
-
 def _tcp_response_frame(
     info: Mapping[str, object],
     encoded: bytes,
@@ -834,43 +858,19 @@ def _tcp_response_frame(
     method: str,
     timeout: float,
 ) -> bytes:
-    chunks: list[bytes] = []
-    size = 0
     port_value = info["port"]
     if not isinstance(port_value, (int, str, bytes)):
         raise TypeError(f"invalid runtime port: {type(port_value).__name__}")
-    try:
-        connection = socket.create_connection((str(info["host"]), int(port_value)), timeout=timeout)
-    except PermissionError as exc:
-        raise EffectRuntimeHostPermissionError() from exc
-    with connection:
-        try:
-            connection.settimeout(timeout)
-            # sendall can fail after dispatch. From here a retry needs a receipt.
-            connection.sendall(encoded)
-            while chunk := connection.recv(64 * 1024):
-                chunks.append(chunk)
-                size += len(chunk)
-                if size > MAX_RESPONSE_BYTES:
-                    raise RuntimeError("TypeScript Effect runtime response is oversized")
-                if b"\n" in chunk:
-                    break
-        except (OSError, RuntimeError) as exc:
-            raise EffectRuntimeResponseAmbiguous(method, timeout=timeout) from exc
-    return b"".join(chunks)
-
-
-def _prepare_private_snapshot_file(path: Path, data: bytes | None = None) -> None:
-    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    if data is None:
-        try:
-            protect_private_path(path)
-        finally:
-            os.close(descriptor)
-        return
-    with os.fdopen(descriptor, "wb") as file:
-        protect_private_path(path)
-        file.write(data)
+    host, port, token = str(info["host"]), int(port_value), str(info.get("token", ""))
+    use_pool = tcp_keepalive_eligible(method=method, connect_fn=socket.create_connection)
+    if method == "runtime.shutdown":
+        close_pooled_endpoint(host, port)
+    return exchange_tcp_frame(
+        host=host, port=port, token=token, encoded=encoded, timeout=timeout,
+        max_response_bytes=MAX_RESPONSE_BYTES, connect_fn=socket.create_connection,
+        use_pool=use_pool, permission_error=EffectRuntimeHostPermissionError,
+        ambiguous_error=lambda: EffectRuntimeResponseAmbiguous(method, timeout=timeout),
+    )
 
 
 def _request_with_info(
@@ -890,6 +890,8 @@ def _request_with_info(
         "method": method,
         "params": dict(params),
     }
+    if pipe is None and tcp_keepalive_eligible(method=method, connect_fn=socket.create_connection):
+        request["keep_alive"] = True
     with ExitStack() as stack:
         response_sink: Path | None = None
         if large_local_snapshot:
@@ -997,6 +999,9 @@ def _runtime_info_for_request(path: Path, *, fingerprint: str) -> _RuntimeInfo |
         return info
     _cleanup_stale_runtime_descriptors(path.parent, exclude_path=path)
     return _recover_runtime_info(path, _inspect_info(path, fingerprint=fingerprint), fingerprint=fingerprint)
+
+
+_DEFAULT_RUNTIME_INFO_FOR_REQUEST = _runtime_info_for_request
 
 
 def _runtime_descriptor_lock_file_active(
@@ -1809,17 +1814,31 @@ def effect_runtime_request(
             fingerprint, request_id=request_id, method=method, params=params,
             timeout=timeout, large_local_snapshot=large_local_snapshot,
         )
-    info_path = _runtime_info_path(fingerprint)
+    info_path: Path | None = None
     last_error: OSError | RuntimeError | None = None
-    for attempt in range(2 if retry_safe else 1):
+    scope = _REQUEST_RUNTIME_REVISION.get()
+    memoize_info = scope is not None and _runtime_info_for_request is _DEFAULT_RUNTIME_INFO_FOR_REQUEST
+    for attempt in range(2 if retry_safe or memoize_info else 1):
         info: _RuntimeInfo | None = None
+        cached_info: _RuntimeInfo | None = None
+        cache_key: tuple[str, str] | None = None
         try:
+            if info_path is None:
+                info_path = _runtime_info_path(fingerprint)
+            cache_key = (os.fspath(info_path), fingerprint)
             try:
-                info = _runtime_info_for_request(info_path, fingerprint=fingerprint)
+                if memoize_info and attempt == 0 and scope is not None:
+                    info = cached_info = scope.runtime_info(cache_key)
                 if info is None:
-                    info = _start_runtime(fingerprint=fingerprint, info_path=info_path)
+                    info = _runtime_info_for_request(info_path, fingerprint=fingerprint) or _start_runtime(
+                        fingerprint=fingerprint, info_path=info_path,
+                    )
+                    if memoize_info and scope is not None and method != "runtime.shutdown":
+                        scope.remember_runtime_info(cache_key, info)
             except PermissionError as exc:
                 raise EffectRuntimeHostPermissionError() from exc
+            if method == "runtime.shutdown" and scope is not None:
+                scope.invalidate_runtime_info(cache_key)
             return _request_with_info(
                 info, request_id=request_id, method=method, params=params,
                 timeout=timeout, large_local_snapshot=large_local_snapshot,
@@ -1829,8 +1848,9 @@ def effect_runtime_request(
             EffectRuntimeHostPermissionError, EffectRuntimeNodeProbeError,
         ):
             raise
-        except EffectRuntimeStartupError as exc:
-            last_error = exc
+        except EffectRuntimeStartupError:
+            if scope is not None and cache_key is not None:
+                scope.invalidate_runtime_info(cache_key)
             if attempt == 0 and retry_safe:
                 continue
             raise
@@ -1843,22 +1863,24 @@ def effect_runtime_request(
             ) from exc
         except (OSError, RuntimeError) as exc:
             last_error = exc
-            if attempt == 0 and retry_safe:
-                # Only pre-send connection failures reach this branch. Re-read
-                # the locator on retry: reap our own exited child first so a
-                # zombie is rejected by _read_info, while a live server may
-                # simply be draining. Even a token check followed by unlink would
-                # race with a replacement server publishing its own locator.
+            if scope is not None and cache_key is not None:
+                scope.invalidate_runtime_info(cache_key)
+            if attempt == 0 and (retry_safe or cached_info is not None) and info_path is not None:
+                # No request bytes were sent: refresh a stale cached endpoint
+                # even for non-retryable effects. Reap our exited child before
+                # reading the locator, while allowing a live server to drain.
+                # Never unlink here: even a token check would race with a
+                # replacement server publishing its own locator.
                 _reap_exited_runtime_child(info)
                 _wait_for_runtime_locator_turnover(
                     info_path, fingerprint=fingerprint, observed=info, timeout=timeout,
                 )
                 continue
             break
-    raise EffectRuntimeStartupError(
-        f"TypeScript Effect runtime request failed for {method}",
-        diagnostic_code="runtime_request_failed",
-    ) from last_error
+    reason = f"TypeScript Effect runtime request failed for {method}"
+    if info_path is None:
+        reason = "TypeScript Effect runtime temporary directory is unavailable. Check write access and free space."
+    raise EffectRuntimeStartupError(reason, diagnostic_code="runtime_request_failed") from last_error
 
 
 def effect_runtime_result(

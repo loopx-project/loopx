@@ -40,6 +40,7 @@ from .steward_turn_common import (
     as_dict_list,
     as_mapping,
     as_optional_dict,
+    has_committed_steward_result,
     monitor_controller_for,
     steward_monitor_for,
 )
@@ -902,10 +903,7 @@ class ManagedSessionReports(_StewardReportsBase):
         ):
             raise ValueError("the original report return changed identity")
         turn_id = str(turn["turn_id"])
-        if not any(
-            row.get("kind") == "native_loopx.result" and as_mapping(row.get("payload")).get("status") == "committed"
-            for row in self.controller.store.events_after(session_id, turn_id, None)
-        ):
+        if not has_committed_steward_result(self.controller.store, turn, runtime_root=self.root):
             return False
         folder = attempt_directory(self.root, typed_window)
         reg_path = cast(Path, self.controller.registry_path)

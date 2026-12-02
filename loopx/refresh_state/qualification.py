@@ -54,12 +54,6 @@ def _dict_or_empty(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _str_list_or_empty(value: object) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [str(item) for item in value if isinstance(item, str)]
-
-
 @dataclass(frozen=True)
 class RefreshQualificationOutcome:
     """Computed vision, recommendation, replan qualification, and completion facts."""
@@ -224,8 +218,7 @@ def qualify_vision_replan_and_completion(
             },
             goal_id=read_goal_id,
             agent_id=read_agent_id,
-            review_pages=_str_list_or_empty(explore_review.get("result_pages"))
-            or None,
+            review_pages=explore_review.get("result_pages"),
         )
 
     selected_obligation = settlement_replan_guard.get("selected_obligation_id")

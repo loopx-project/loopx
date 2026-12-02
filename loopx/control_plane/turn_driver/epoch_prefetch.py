@@ -1063,28 +1063,17 @@ def _external_verified_baseline(
     encoding_name: str,
     token_counter: Callable[[str], int] | None,
 ) -> tuple[int | None, int | None]:
-    raw_bytes = receipt.get("baseline_bytes")
-    fallback_bytes = (
-        int(raw_bytes) if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) else None
-    )
+    # A recorded measurement describes the staging read. Launch requires its
+    # source to still be readable with the same digest.
+    source_ref = receipt.get("source_ref")
     measured = _measure_verified_source_ref_tokens(
-        receipt.get("source_ref") if isinstance(receipt.get("source_ref"), Mapping) else None,
+        source_ref if isinstance(source_ref, Mapping) else None,
         encoding_name=encoding_name,
         token_counter=token_counter,
     )
     if measured is not None:
         return measured[0], measured[1]
-    receipt_tokens = receipt.get("baseline_tokens")
-    receipt_tokenizer = receipt.get("tokenizer")
-    if (
-        receipt.get("baseline_tokens_verified") is True
-        and isinstance(receipt_tokens, int)
-        and not isinstance(receipt_tokens, bool)
-        and isinstance(receipt_tokenizer, Mapping)
-        and receipt_tokenizer.get("encoding") == encoding_name
-    ):
-        return fallback_bytes, int(receipt_tokens)
-    return fallback_bytes, None
+    return None, None
 
 
 def _prompt_gate_policy(
@@ -1479,6 +1468,17 @@ def prepare_turn_epoch_context(
     return prefetch_receipt, quiet_meta, updated_request
 
 
+def project_epoch_prefetch_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the Turn verdict's content boundary when reading a Stage receipt."""
+    projected = dict(receipt)
+    if projected.get("operator") == "KeepRaw":
+        # Keep the Stage digest and failure facts for audit. Clear both copies
+        # of the rejected body using the same empty values as a Stage fallback.
+        projected["prefetched_output"] = ""
+        projected["hydrated_text"] = None
+    return projected
+
+
 def attach_turn_replay_epoch_metadata(
     payload: dict[str, Any],
     *,
@@ -1510,9 +1510,11 @@ def attach_turn_replay_epoch_metadata(
         host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
     )
     if replay_prefetch is not None:
-        payload["epoch_prefetch"] = replay_prefetch
+        payload["epoch_prefetch"] = project_epoch_prefetch_receipt(replay_prefetch)
     if replay_quiet is not None:
         payload["quiet_turn"] = replay_quiet
+    if isinstance(existing_journal.get("semantic_unit_fold"), Mapping):
+        payload["semantic_unit_fold"] = dict(existing_journal["semantic_unit_fold"])
     return payload
 
 
@@ -1531,6 +1533,11 @@ def prepare_turn_execution_epoch_context(
     needs_host: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Prepare opt-in Stage-then-Swap prefetch & Quiet-Turn state before Turn launch."""
+    from .todo_unit_settlement import (
+        extract_semantic_unit_fold_option,
+        prepare_turn_semantic_unit_context,
+    )
+
     epoch_prefetch = options.get("epoch_prefetch")
     quiet_turn = options.get("quiet_turn", False)
     decision_capture_payload = options.get("decision_capture_payload")
@@ -1540,7 +1547,10 @@ def prepare_turn_execution_epoch_context(
     quiet_opted_in = _is_turn_option_enabled(
         quiet_turn, decision_capture_payload, "quiet_turn", allow_bool_true=True,
     )
-    if not (epoch_opted_in or quiet_opted_in):
+    semantic_unit_opted_in = (
+        extract_semantic_unit_fold_option(options, decision_capture_payload) is not None
+    )
+    if not (epoch_opted_in or quiet_opted_in or semantic_unit_opted_in):
         return {}, dict(request)
 
     allow_execute = bool(
@@ -1551,24 +1561,49 @@ def prepare_turn_execution_epoch_context(
         )
     )
     effective_agent_id = _effective_agent_id(plan, settlement_lineage)
-    prefetch_receipt, quiet_meta, updated_request = prepare_turn_epoch_context(
-        plan=plan,
-        request=request,
-        journal_path=journal_path,
-        goal_id=goal_id,
-        agent_id=effective_agent_id,
-        turn_key=turn_key,
-        project=project,
-        epoch_prefetch=epoch_prefetch,
-        quiet_turn=quiet_turn,
-        decision_capture_payload=decision_capture_payload,
-        existing_journal=existing_journal,
-        capture=capture,
-        allow_execute=allow_execute,
-        host=options.get("host"),
-        host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
-    )
-    return {"epoch_prefetch": prefetch_receipt, "quiet_turn": quiet_meta}, updated_request
+    prefetch_receipt: dict[str, Any] | None = None
+    quiet_meta: dict[str, Any] | None = None
+    updated_request = dict(request)
+    if epoch_opted_in or quiet_opted_in:
+        prefetch_receipt, quiet_meta, updated_request = prepare_turn_epoch_context(
+            plan=plan,
+            request=updated_request,
+            journal_path=journal_path,
+            goal_id=goal_id,
+            agent_id=effective_agent_id,
+            turn_key=turn_key,
+            project=project,
+            epoch_prefetch=epoch_prefetch,
+            quiet_turn=quiet_turn,
+            decision_capture_payload=decision_capture_payload,
+            existing_journal=existing_journal,
+            capture=capture,
+            allow_execute=allow_execute,
+            host=options.get("host"),
+            host_input_renderer=options.get("host_input_renderer", UNSET_HOST_INPUT_RENDERER),
+        )
+    semantic_meta: dict[str, Any] | None = None
+    if semantic_unit_opted_in:
+        semantic_meta, updated_request = prepare_turn_semantic_unit_context(
+            plan=plan,
+            request=updated_request,
+            journal_path=journal_path,
+            goal_id=goal_id,
+            agent_id=effective_agent_id,
+            turn_key=turn_key,
+            settlement_lineage=settlement_lineage,
+            options=options,
+            existing_journal=existing_journal,
+            needs_host=needs_host,
+        )
+    metadata: dict[str, Any] = {}
+    if prefetch_receipt is not None or quiet_meta is not None:
+        metadata["epoch_prefetch"] = prefetch_receipt
+        metadata["quiet_turn"] = quiet_meta
+    if isinstance(semantic_meta, Mapping):
+        for key, value in semantic_meta.items():
+            metadata[str(key)] = value
+    return metadata, updated_request
 
 
 def attach_epoch_metadata_to_journal(
@@ -1581,9 +1616,13 @@ def attach_epoch_metadata_to_journal(
     prefetch_receipt = epoch_metadata.get("epoch_prefetch")
     quiet_meta = epoch_metadata.get("quiet_turn")
     if isinstance(prefetch_receipt, Mapping) and "epoch_prefetch" not in journal:
-        journal["epoch_prefetch"] = dict(prefetch_receipt)
+        journal["epoch_prefetch"] = project_epoch_prefetch_receipt(prefetch_receipt)
     if isinstance(quiet_meta, Mapping):
         journal["quiet_turn"] = dict(quiet_meta)
+    for key in ("semantic_unit_anchor", "semantic_unit_fold"):
+        value = epoch_metadata.get(key)
+        if isinstance(value, Mapping) and key not in journal:
+            journal[key] = dict(value)
 
 
 def reset_failed_turn_journal_with_epoch_metadata(

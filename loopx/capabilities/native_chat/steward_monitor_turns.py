@@ -8,11 +8,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import time
 from typing import Literal, NoReturn, Protocol, overload
 
 from ...chat_store import ChatSessionStore, _atomic_write_json
 from ...control_plane.effect_runtime import effect_runtime_result
+from ...control_plane.runtime.time import timestamp_age_at_least
+from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
 
 TARGET = "steward-portfolio-watch"
 FOLLOWUP_TARGET_PREFIX = "steward-monitor-followup:"
@@ -202,6 +203,8 @@ class StewardControllerProtocol(Protocol):
     lock: AbstractContextManager[object]
     closed: StewardClosedSignalProtocol
     project_contexts: StewardProjectContextsProtocol
+
+    def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None: ...
 
 
 class StewardHostProtocol(Protocol):
@@ -404,12 +407,9 @@ class StewardObservationAdapter:
 def monitor_turn_id(todo: Mapping[str, object]) -> str:
     # The native deadline, not a wall-clock tick, names this attempt. Restart
     # observes its original Core request; it never replays an unknown attempt.
-    return (
-        "monitor."
-        + hashlib.sha256(
-            json.dumps([todo["todo_id"], todo["next_due_at"]], sort_keys=True).encode()
-        ).hexdigest()[:40]
-    )
+    identity = json.dumps([todo["todo_id"], todo["next_due_at"]], sort_keys=True)
+    digest = hashlib.sha256(identity.encode()).hexdigest()[:40]
+    return f"monitor.{digest}"
 
 
 def advancement_turn_id(todo: Mapping[str, object]) -> str:
@@ -428,33 +428,30 @@ def advancement_turn_id(todo: Mapping[str, object]) -> str:
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
     "resume_failed", "runtime_unavailable", "model_auth_unavailable",
 })
+_TURN_DELIVERY_EFFECT_FIELDS = ("state_written", "quota_spent", "scheduler_acknowledged")
 
 
 def _past_precommit_cooldown(turn: Mapping[str, object], now: float | None) -> bool:
     """Return True when a finished turn has passed the precommit retry cooldown."""
-    from .steward_turn import _iso_timestamp_seconds
-
-    completed_ts = _iso_timestamp_seconds(turn.get("completed_at"))
-    if completed_ts is None:
-        return False
-    return (time.time() if now is None else now) - completed_ts >= ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+    return timestamp_age_at_least(
+        turn.get("completed_at"), ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, now=now,
+    )
 
 
 def _zero_write_advancement_response(
     turn: Mapping[str, object], *, now: float | None = None,
 ) -> Mapping[str, object] | None:
     """Return native_loopx payload only when a completed Turn wrote zero Steward outputs and passed cooldown."""
-    if turn.get("status") != "completed":
-        return None
     resp = turn.get("response")
-    if not isinstance(resp, Mapping):
+    if turn.get("status") != "completed" or not isinstance(resp, Mapping):
         return None
     if resp.get("steward_owner_report_queued") or resp.get("context_handoff") or resp.get("steward_user_action_receipts"):
         return None
     nl = resp.get("native_loopx")
     if not isinstance(nl, Mapping) or nl.get("ok") is not False:
         return None
-    return nl if _past_precommit_cooldown(turn, now) else None
+    version = nl.get("schema_version", LOOPX_TURN_EXECUTION_SCHEMA_VERSION)
+    return nl if version == LOOPX_TURN_EXECUTION_SCHEMA_VERSION and _past_precommit_cooldown(turn, now) else None
 
 
 def _is_zero_effect_pre_dispatch_failed_advancement_turn(
@@ -488,18 +485,24 @@ def _is_precommit_retryable_advancement_turn(
             isinstance(refusal, Mapping) and refusal.get("state") == "deferred"
             and refusal.get("reason_code") == "autonomous_replan"
             and isinstance(effects, Mapping) and effects.get("host_invoked") is True
-            and all(effects.get(k) is False for k in ("state_written", "quota_spent", "scheduler_acknowledged"))
+            and _has_no_turn_delivery_effects(effects)
         )
     if nl.get("status") != "failed" or nl.get("result_kind") not in {"validation_failed", "host_failure"}:
         return False
     receipt = nl.get("receipt")
-    elig = (receipt.get("commit_eligibility") if isinstance(receipt, Mapping) else None) or {}
-    eff = effects or {}
-    if not isinstance(elig, Mapping) or not isinstance(eff, Mapping):
+    eligibility = (receipt.get("commit_eligibility") if isinstance(receipt, Mapping) else None) or {}
+    recorded_effects = effects or {}
+    if not isinstance(eligibility, Mapping) or not isinstance(recorded_effects, Mapping):
         return False
-    return (elig.get("writeback") is False or eff.get("state_written") is False) and not any(
-        eff.get(k) is True for k in ("state_written", "quota_spent", "scheduler_acknowledged")
-    )
+    if nl.get("schema_version") == LOOPX_TURN_EXECUTION_SCHEMA_VERSION:
+        return _has_no_turn_delivery_effects(recorded_effects)
+    # Unversioned Chat records may only carry a writeback refusal or partial effects.
+    historical_refusal = eligibility.get("writeback") is False or recorded_effects.get("state_written") is False
+    return historical_refusal and not any(recorded_effects.get(key) is True for key in _TURN_DELIVERY_EFFECT_FIELDS)
+
+
+def _has_no_turn_delivery_effects(effects: Mapping[str, object]) -> bool:
+    return all(effects.get(key) is False for key in _TURN_DELIVERY_EFFECT_FIELDS)
 
 
 def _is_zero_effect_selection_deferred_advancement_turn(
@@ -512,8 +515,8 @@ def _is_zero_effect_selection_deferred_advancement_turn(
     return (
         nl is not None and nl.get("error_code") == "turn_todo_selection_deferred"
         and isinstance(refusal, Mapping) and refusal.get("state") == "deferred"
-        and isinstance(effects, Mapping)
-        and not any(effects.get(k) is not False for k in ("host_invoked", "state_written", "quota_spent", "scheduler_acknowledged"))
+        and isinstance(effects, Mapping) and effects.get("host_invoked") is False
+        and _has_no_turn_delivery_effects(effects)
     )
 
 

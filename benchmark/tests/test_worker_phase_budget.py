@@ -460,6 +460,18 @@ def _timeout_host_failure() -> dict[str, object]:
     return build_host_failure_record("executor_timeout", attempt=1)
 
 
+def _turn_timeout_execution() -> dict[str, object]:
+    return {
+        "ok": False,
+        "replayed": False,
+        "effects": {"host_invoked": True},
+        "result_kind": "host_failure",
+        "reason": "codex_cli_timeout",
+        "host_failure": _timeout_host_failure(),
+        "quota_slot_spend_count": 0,
+    }
+
+
 def _run_turn_scheduler_phase_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_payload: dict[str, object],
     *, work_seconds: float, cli_advance_clock_seconds: float, second_tick: bool = False,
@@ -528,13 +540,7 @@ def _run_turn_scheduler_phase_timeout(
 def test_turn_confirmed_phase_timeout_sets_budget_exhausted_and_stops_scheduler_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ):
-    payload = {
-        "ok": False,
-        "result_kind": "host_failure",
-        "reason": "codex_cli_timeout",
-        "host_failure": _timeout_host_failure(),
-        "quota_slot_spend_count": 0,
-    }
+    payload = _turn_timeout_execution()
     direct_dir = tmp_path / "direct"
     direct_dir.mkdir()
     env, _clock = _turn_phase_env(
@@ -542,7 +548,9 @@ def test_turn_confirmed_phase_timeout_sets_budget_exhausted_and_stops_scheduler_
         monkeypatch,
         work_seconds=30.0,
         cli_payload=payload,
-        cli_advance_clock_seconds=29.5,
+        # Core gives part of the requested timeout to closeout, so the
+        # supervised Host can time out before the worker's wall clock cap.
+        cli_advance_clock_seconds=25.5,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
     assert worker.main() == 75
@@ -555,7 +563,7 @@ def test_turn_confirmed_phase_timeout_sets_budget_exhausted_and_stops_scheduler_
         monkeypatch,
         payload,
         work_seconds=30.0,
-        cli_advance_clock_seconds=29.5,
+        cli_advance_clock_seconds=25.5,
     )
     assert rc == 0
     assert observed_statuses == []
@@ -611,18 +619,24 @@ def test_turn_stop_unconfirmed_at_deadline_preserves_failure_and_replan_unknown(
     [
         {
             "ok": False,
+            "replayed": False,
+            "effects": {"host_invoked": True},
             "result_kind": "host_failure",
             "reason": "codex_cli_timeout",
             "host_failure": {"kind": "timeout"},
         },
         {
             "ok": False,
+            "replayed": False,
+            "effects": {"host_invoked": True},
             "result_kind": "host_failure",
             "reason": "other_reason",
             "host_failure": {"kind": "timeout"},
         },
         {
             "ok": False,
+            "replayed": False,
+            "effects": {"host_invoked": True},
             "result_kind": "host_failure",
             "reason": "codex_cli_timeout",
         },
@@ -646,20 +660,20 @@ def test_turn_unregistered_or_invalid_host_failure_exits_1_without_budget_exhaus
     assert not receipt.get("budget_exhausted")
 
 
-def test_turn_codex_cli_timeout_with_remaining_budget_exits_1_without_budget_exhausted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("execution_fields", [
+    {"replayed": True},
+    {"effects": {"host_invoked": False}},
+    {"effects": None},
+])
+def test_turn_timeout_needs_evidence_of_current_host_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fields: dict[str, object],
 ):
     env, _clock = _turn_phase_env(
         tmp_path,
         monkeypatch,
         work_seconds=60.0,
-        cli_payload={
-            "ok": False,
-            "result_kind": "host_failure",
-            "reason": "codex_cli_timeout",
-            "host_failure": _timeout_host_failure(),
-        },
-        cli_advance_clock_seconds=30.0,
+        cli_payload=_turn_timeout_execution() | execution_fields,
+        cli_advance_clock_seconds=60.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
     assert worker.main() == 1
@@ -676,12 +690,7 @@ def test_turn_independent_earlier_timeout_does_not_set_budget_exhausted(
         monkeypatch,
         work_seconds=300.0,
         independent=10.0,
-        cli_payload={
-            "ok": False,
-            "result_kind": "host_failure",
-            "reason": "codex_cli_timeout",
-            "host_failure": _timeout_host_failure(),
-        },
+        cli_payload=_turn_timeout_execution(),
         cli_advance_clock_seconds=10.0,
     )
     monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
@@ -748,14 +757,14 @@ def test_turn_fresh_wake_exhausting_phase_budget_during_pending_turn_unlinks_and
     env, clock = _turn_phase_env(
         tmp_path,
         monkeypatch,
-        work_seconds=0.50,
+        work_seconds=1.25,
         cli_payload={"ok": False, "result_kind": "host_failure", "reason": "should_not_run"},
     )
     _set_unspawned_marker_cli(env, marker)
     orig_pending_turn = worker.pending_turn
 
-    def slow_pending_turn(path: Path, turn_id: str, execution):
-        result = orig_pending_turn(path, turn_id, execution)
+    def slow_pending_turn(*args, **kwargs):
+        result = orig_pending_turn(*args, **kwargs)
         clock[0] += 0.75
         return result
 
@@ -780,7 +789,7 @@ def test_turn_existing_pending_exhausting_phase_budget_during_pending_turn_prese
     env, clock = _turn_phase_env(
         tmp_path,
         monkeypatch,
-        work_seconds=0.50,
+        work_seconds=1.25,
         cli_payload={"ok": False, "result_kind": "host_failure", "reason": "should_not_run"},
     )
     _set_unspawned_marker_cli(env, marker)
@@ -799,8 +808,8 @@ def test_turn_existing_pending_exhausting_phase_budget_during_pending_turn_prese
     pending_path.write_text(json.dumps(prior_pending), encoding="utf-8")
     orig_pending_turn = worker.pending_turn
 
-    def slow_pending_turn(path: Path, turn_id: str, exec_cfg):
-        result = orig_pending_turn(path, turn_id, exec_cfg)
+    def slow_pending_turn(*args, **kwargs):
+        result = orig_pending_turn(*args, **kwargs)
         clock[0] += 0.75
         return result
 
@@ -826,7 +835,7 @@ def test_turn_before_popen_guard_rolls_back_new_pending_without_spawning_child(
     env, clock = _turn_phase_env(
         tmp_path,
         monkeypatch,
-        work_seconds=0.50,
+        work_seconds=1.25,
         cli_payload={"ok": False, "result_kind": "host_failure", "reason": "should_not_run"},
     )
     _set_unspawned_marker_cli(env, marker)
@@ -878,8 +887,8 @@ def test_turn_reduced_post_pending_budget_rebuilds_timeout_and_preserves_stop_un
     )
     orig_pending_turn = worker.pending_turn
 
-    def slow_pending_turn(path: Path, turn_id: str, execution):
-        result = orig_pending_turn(path, turn_id, execution)
+    def slow_pending_turn(*args, **kwargs):
+        result = orig_pending_turn(*args, **kwargs)
         clock[0] += 1.25
         return result
 
@@ -911,7 +920,10 @@ def test_turn_positive_shrink_reclamps_real_cli_timeout_before_popen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     import runpy
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+    )
 
     src = Path(__file__).resolve().parents[2]
     fixture_mod = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
@@ -1032,13 +1044,7 @@ out_path.write_text(json.dumps({{
 def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhausted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
-    payload = {
-        "ok": False,
-        "result_kind": "host_failure",
-        "reason": "codex_cli_timeout",
-        "host_failure": _timeout_host_failure(),
-        "quota_slot_spend_count": 0,
-    }
+    payload = _turn_timeout_execution()
     env, clock = _turn_phase_env(
         tmp_path,
         monkeypatch,
@@ -1081,3 +1087,206 @@ def test_turn_positive_shrink_flips_phase_selected_timeout_and_sets_budget_exhau
     receipt = _receipt(env)
     assert receipt["ok"] is False
     assert receipt["budget_exhausted"] is True
+
+
+@pytest.mark.parametrize("existing_pending", [False, True], ids=["fresh", "existing_pending"])
+def test_turn_entry_subsecond_phase_budget_exits_75_and_preserves_existing_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_pending: bool,
+):
+    marker = tmp_path / "child-ran"
+    env, _clock = _turn_phase_env(
+        tmp_path,
+        monkeypatch,
+        work_seconds=0.05,
+        cli_payload={"ok": False, "result_kind": "host_failure", "reason": "should_not_run"},
+    )
+    _set_unspawned_marker_cli(env, marker)
+    pending_path = Path(env["LOOPX_RUNTIME_ROOT"]) / "benchmark-pending-turn.json"
+    prior_turn_id = "prior-entry-turn-1"
+    prior_resume_key = "sha256:" + "d" * 64
+    if existing_pending:
+        execution = worker.Execution(
+            mode="turn",
+            context="resume",
+            sandbox=env.get("LOOPX_CODEX_SANDBOX", "danger-full-access"),
+            validation_command=json.loads(env["LOOPX_VALIDATION_COMMAND_JSON"]),
+        )
+        pending_path.write_text(
+            json.dumps(
+                {
+                    "turn_instance_id": prior_turn_id,
+                    "resume_turn_key": prior_resume_key,
+                    **execution.validation_receipt(),
+                }
+            ),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    assert worker.main() == 75
+    receipt = _receipt(env)
+    assert receipt["ok"] is True
+    assert receipt["budget_exhausted"] is True
+    assert receipt["host_invoked"] is False
+    assert not marker.exists()
+    if existing_pending:
+        assert pending_path.exists()
+        saved = json.loads(pending_path.read_text(encoding="utf-8"))
+        assert saved["turn_instance_id"] == prior_turn_id
+        assert saved["resume_turn_key"] == prior_resume_key
+    else:
+        assert not pending_path.exists()
+
+
+@pytest.mark.parametrize("authority_provider", ["file", "sqlite"])
+@pytest.mark.parametrize("existing_pending", [False, True], ids=["fresh", "existing_pending"])
+def test_turn_subsecond_shrink_below_native_floor_aborts_before_popen_and_preserves_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authority_provider: str,
+    existing_pending: bool,
+):
+    import runpy
+
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+    )
+
+    src = Path(__file__).resolve().parents[2]
+    fixture_mod = runpy.run_path(str(src / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
+    project, runtime, _, registry = fixture_mod["_write_fixture"](tmp_path, turn_count=2)
+    goal, agent = fixture_mod["GOAL_ID"], fixture_mod["AGENT_ID"]
+    state_path = project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md"
+    initialize_canonical_source_fixture(
+        runtime, goal, state_path=state_path, provider=authority_provider
+    )
+    if authority_provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    committed_marker = tmp_path / "fast-codex-ran"
+    codex = write_python_host_fixture(
+        tmp_path / "fast-codex",
+        f"""#!{sys.executable}
+import json, pathlib, re, sys, time
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
+print(json.dumps({{"type": "thread.started", "thread_id": "thr-subsec"}}), flush=True)
+time.sleep(0.26)
+pathlib.Path({str(committed_marker)!r}).write_text("committed")
+out_path = pathlib.Path(args[args.index("--output-last-message") + 1])
+out_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": "validated_progress",
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": "subsecond_floor_fixture",
+    "recommended_action": "Continue.",
+    "next_action": "Continue.",
+    "delivery_batch_scale": "single_surface",
+    "delivery_outcome": "outcome_progress",
+    "vision_unchanged_reason": "Unchanged.",
+    "summary": "Fast Turn must not run when remaining work is 50 ms below 1s native floor.",
+    "work_evidence": ["artifact:subsec"],
+    "validation_evidence": ["check:subsec"],
+}}), encoding="utf-8")
+""",
+    )
+    cli = write_python_host_fixture(
+        tmp_path / "loopx",
+        f"#!{sys.executable}\nfrom loopx.cli import main\nraise SystemExit(main())\n",
+    )
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    wake_logs = tmp_path / "logs" / "wakes"
+    validation_cmd = [sys.executable, "-c", "raise SystemExit(0)"]
+    pending_path = runtime / "benchmark-pending-turn.json"
+    prior_turn_id = "prior-subsec-turn-1"
+    prior_resume_key = "sha256:" + "a" * 64
+    if existing_pending:
+        execution = worker.Execution(
+            mode="turn",
+            context="resume",
+            sandbox="workspace-write",
+            validation_command=validation_cmd,
+        )
+        pending_path.write_text(
+            json.dumps(
+                {
+                    "turn_instance_id": prior_turn_id,
+                    "resume_turn_key": prior_resume_key,
+                    **execution.validation_receipt(),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    clock = [1000.0]
+    monotonic_clock = [500.0]
+    monkeypatch.setattr(
+        worker,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock[0],
+            time_ns=time.time_ns,
+            monotonic=lambda: monotonic_clock[0],
+        ),
+    )
+    popen_commands: list[list[str]] = []
+    orig_popen = worker.subprocess.Popen
+
+    def spy_popen(cmd, *args, **kwargs):
+        popen_commands.append(list(cmd))
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(worker.subprocess, "Popen", spy_popen)
+    orig_child = worker.child_process
+
+    @contextmanager
+    def shrink_to_50ms_before_popen(*args, **kwargs):
+        clock[0] += 23.95
+        monotonic_clock[0] += 23.95
+        with orig_child(*args, **kwargs) as proc:
+            yield proc
+
+    monkeypatch.setattr(worker, "child_process", shrink_to_50ms_before_popen)
+    env = worker_env(project) | {
+        "HOME": str(tmp_path / "isolated-home"),
+        "PYTHONPATH": str(src),
+        "LOOPX_CLI": str(cli),
+        "LOOPX_GOAL_ID": goal,
+        "LOOPX_AGENT_ID": agent,
+        "LOOPX_REGISTRY": str(registry),
+        "LOOPX_RUNTIME_ROOT": str(runtime),
+        "LOOPX_EXECUTION_MODE": "turn",
+        "LOOPX_TASK_ENTRY": "loopx-planned",
+        "LOOPX_ITERATION_CONTEXT": "resume",
+        "LOOPX_TASK_STAGE": "execute",
+        "LOOPX_CONTEXT_DELIVERY": "off",
+        "LOOPX_VALIDATION_COMMAND_JSON": json.dumps(validation_cmd),
+        "LOOPX_CODEX_HOME": str(tmp_path / "codex-home"),
+        "LOOPX_SHARED_SKILLS": str(skills),
+        "LOOPX_WAKE_LOG_DIR": str(wake_logs),
+        "LOOPX_CODEX_SANDBOX": "workspace-write",
+        "CODEX_BIN": str(codex),
+        "LOOPX_USAGE_PING": "0",
+        "LOOPX_PHASE_DEADLINE_EPOCH": str(1000.0 + 160.0 + 24.0),
+    }
+    monkeypatch.setenv("HOME", env["HOME"])
+    monkeypatch.setattr(worker, "os", SimpleNamespace(**(vars(os) | {"environ": env})))
+    rc = worker.main()
+    assert rc == 75
+    assert len(popen_commands) == 0
+    assert not committed_marker.exists()
+    receipt = _receipt(env)
+    assert receipt["ok"] is True
+    assert receipt["budget_exhausted"] is True
+    assert receipt["host_invoked"] is False
+    if existing_pending:
+        assert receipt["turn_instance_id"] == prior_turn_id
+        assert pending_path.exists()
+        saved = json.loads(pending_path.read_text(encoding="utf-8"))
+        assert saved["turn_instance_id"] == prior_turn_id
+        assert saved["resume_turn_key"] == prior_resume_key
+    else:
+        assert "turn_instance_id" not in receipt
+        assert not pending_path.exists()

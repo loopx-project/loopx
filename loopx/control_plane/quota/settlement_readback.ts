@@ -75,7 +75,7 @@ import {
 
 import {
   candidateReadbackBinding,
-  missingCloseoutReceipts,
+  assessCloseoutReceipts,
   selectCloseoutCandidates,
   type PriorHostTurnCloseoutCandidate,
 } from "./prior_turn_closeout.ts";
@@ -95,6 +95,7 @@ import {
   withBorrowedQuotaAccountingOwner,
   withQuotaAccountingOwner,
   type QuotaAccountingOwner,
+  type QuotaProjectionScope,
 } from "./source_admission.ts";
 
 export const QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA =
@@ -132,7 +133,7 @@ interface ReadbackRequest {
   tolerate_malformed_history: boolean;
   refresh_retry: RefreshRetryRequest | null;
   heartbeat_reentry_guard: JsonObject | null;
-  owner: QuotaAccountingOwner;
+  owner: QuotaProjectionScope;
 }
 
 export interface QuotaSettlementReadbackSnapshot {
@@ -233,7 +234,7 @@ function normalizeAgentId(value: unknown): string | null {
 function decodeRequest(
   value: unknown,
   admittedOwner?: QuotaAccountingOwner,
-): ReadbackRequest {
+): ReadbackRequest & {owner: QuotaAccountingOwner} {
   const request = requireJsonObject(value, "quota settlement readback request");
   if (request.schema_version !== QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA) {
     throw new EffectRuntimeRequestError(
@@ -488,7 +489,7 @@ function indexedRuns(
 export function committedMonitorPollFromSnapshot(
   snapshot: QuotaSettlementReadbackSnapshot,
   identity: Pick<SettlementIdentity, "goal_id" | "agent_id" | "turn_instance_id" | "todo_id">,
-  owner: QuotaAccountingOwner = {kind: "alias"},
+  owner: QuotaProjectionScope = {kind: "alias"},
 ): JsonObject | null {
   if (snapshot.goalId !== identity.goal_id) {
     throw new EffectRuntimeRequestError("monitor poll snapshot scope mismatch");
@@ -573,6 +574,7 @@ function requalifyHeartbeatReceipt(
   identity: SettlementIdentity,
   replayPhase: ReceiptBoundReplayPhase,
   closeoutStarted: boolean,
+  completedTurnEvent: JsonObject | null = null,
 ): JsonObject {
   const work = heartbeatWorkRequalification(
     heartbeatReceipt,
@@ -580,6 +582,7 @@ function requalifyHeartbeatReceipt(
     identity,
     replayPhase,
     closeoutStarted,
+    completedTurnEvent,
   );
   if (work.append === true || replayPhase !== "open" || closeoutStarted ||
       identity.binding_kind !== "autonomous_replan") return work;
@@ -706,7 +709,8 @@ function heartbeatValidationEvent(
   identity: SettlementIdentity,
 ): JsonObject | null {
   const continuation = (event: JsonObject): boolean => isHeartbeatLeaseReadiness(event)
-    || details(event).settlement_receipt_revision === "lease_takeover";
+    || details(event).settlement_receipt_revision === "lease_takeover"
+    || details(event).settlement_receipt_revision === "completed_lease_takeover";
   if (!continuation(receipt)) return receipt;
   // Readiness appends to the same Turn; only its original positive work
   // admission can serve as validation. Follow durable links toward that root.
@@ -1216,7 +1220,9 @@ function owedPriorTurnFromSnapshot(
     turnInstanceId,
     options,
   );
-  for (const {candidate: selected, requireWritebackForRecovery} of candidates) {
+  const closeoutScope = {runtimeRoot: request.runtime_root, goalId: request.goal_id, agentId};
+  for (const check of candidates) {
+    const selected = check.candidate;
     // A committed monitor poll is its own exact no-spend closeout. This is the
     // same acceptance rule the next-Turn preflight applies; using only the
     // advancement writeback/spend chain here incorrectly made every later
@@ -1230,7 +1236,7 @@ function owedPriorTurnFromSnapshot(
       }, request.owner)
       : null;
     const missingReceipts = monitorPoll === null
-      ? missingCloseoutReceipts(readQuotaSettlementFromRequest(
+      ? assessCloseoutReceipts(readQuotaSettlementFromRequest(
         {
           ...request,
           agent_id: agentId,
@@ -1244,7 +1250,7 @@ function owedPriorTurnFromSnapshot(
         },
         snapshot,
         false,
-      ), requireWritebackForRecovery)
+      ), check, closeoutScope)?.missingReceipts
       : null;
     if (missingReceipts != null) {
       return { ...selected, missing_receipts: missingReceipts };
@@ -1401,6 +1407,12 @@ function readQuotaSettlementFromRequest(
     matchedSpend.admissionSource = receiptDetails.quota_spend_source;
   }
   const completionEvent = findStepEvent(events, identity, "todo_complete");
+  if (
+    receiptDetails.settlement_receipt_revision === "completed_lease_takeover" &&
+    (completionEvent === null || receiptDetails.takeover_completion_event_id !== completionEvent.event_id)
+  ) {
+    throw new EffectRuntimeRequestError("completed lease takeover completion receipt mismatch", "malformed_settlement_state");
+  }
   const supersedeEvent = findStepEvent(events, identity, "todo_supersede");
   const executionLoss = writebackRun !== null && (
     writebackRun.classification === "execution_loss_closeout" ||
@@ -1441,8 +1453,9 @@ function readQuotaSettlementFromRequest(
         "malformed_settlement_state");
     }
   }
-  const closeoutStarted = [writebackRun, writebackEvent, spendRun, spendEvent, completionEvent, supersedeEvent]
+  const accountingStarted = [writebackRun, writebackEvent, spendRun, spendEvent, supersedeEvent]
     .some((receipt) => receipt !== null);
+  const closeoutStarted = accountingStarted || completionEvent !== null;
 
   const writeback = writebackResult(identity, writebackRun, writebackEvent);
   const spend = spendResult(identity, spendRun, spendEvent);
@@ -1613,7 +1626,8 @@ function readQuotaSettlementFromRequest(
     ),
     ...(request.heartbeat_reentry_guard === null ? {} : {
       heartbeat_reentry_qualification: requalifyHeartbeatReceipt(heartbeatReceipt,
-        request.heartbeat_reentry_guard, identity, replayPhase, closeoutStarted),
+        request.heartbeat_reentry_guard, identity, replayPhase, closeoutStarted,
+        !accountingStarted ? completionEvent : null),
     }),
   };
 }
@@ -1630,6 +1644,27 @@ export function readQuotaSettlementFromSnapshot(
     );
   }
   return readQuotaSettlementFromRequest(request, snapshot);
+}
+
+/** Qualify the actual writeback for a Todo Turn from an immutable history
+ * snapshot. A history scope only filters receipts and grants no admission. */
+export function settledTodoWritebackFromSnapshot(
+  snapshot: QuotaSettlementReadbackSnapshot,
+  owner: QuotaProjectionScope,
+  identity: SettlementIdentity,
+): JsonObject | null {
+  if (identity.binding_kind !== "todo") return null;
+  const request = decodeRequest({
+    schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+    runtime_root: snapshot.runtimeRoot, goal_id: identity.goal_id, agent_id: identity.agent_id,
+    todo_id: identity.todo_id, turn_instance_id: identity.turn_instance_id,
+    infer_turn_instance_id: false, allow_unbound_binding: false,
+  });
+  const readback = readQuotaSettlementFromRequest({...request, owner}, snapshot, false);
+  if (jsonObject(readback.progress)?.state !== "settled" ||
+      readback.replay_phase !== "settled" || readback.monitor_phase === "settled") return null;
+  const run = jsonObject(readback.writeback_run);
+  return jsonObject(run?.settlement_identity)?.effect_id === identity.effect_id ? run : null;
 }
 
 /** Read under a source admission already adopted by the enclosing transaction. */

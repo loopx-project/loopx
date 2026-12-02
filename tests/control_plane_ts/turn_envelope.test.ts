@@ -249,6 +249,44 @@ test("operation preflight optionally shares the existing normalized session line
   assert.deepEqual(complete, before);
 });
 
+test("a native write directory agrees with both captured work scopes", () => {
+  const scope = "reports/**";
+  const source = payload();
+  (source.goal_boundary as JsonObject).write_scope = [scope];
+  (source.selected_todo as JsonObject).required_write_scopes = [scope];
+  const request = {operation: "host_dispatch_context",
+    complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"a".repeat(64)}`}};
+  const capture = () => evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const complete = capture();
+  assert.deepEqual(evaluateTurnEnvelope({...request, payload: complete, required_write_scope: scope}),
+    evaluateTurnEnvelope({...request, payload: complete}));
+  assert.throws(() => evaluateTurnEnvelope({...request, payload: complete, required_write_scope: "src/**"}),
+    /write directory must match the admitted task and goal scope/);
+  (source.selected_todo as JsonObject).required_write_scopes = [];
+  assert.throws(() => evaluateTurnEnvelope({...request, payload: capture(), required_write_scope: scope}),
+    /write directory must match the admitted task and goal scope/);
+
+  const selected = source.selected_todo as JsonObject;
+  const agent = (source.interaction_contract as JsonObject).agent_channel as JsonObject;
+  const sourceTodo = {todo_id: selected.todo_id, required_write_scopes: [scope]};
+  agent.work_context = {
+    complete: true,
+    selected_todo_ref: "selected_todo",
+    instruction: "Read full task requirements.",
+    selected_todo_text_verified: true,
+    sources: [{source: "selected_todo", content: {todo: sourceTodo}}],
+  };
+  delete selected.required_write_scopes;
+  const compact = capture();
+  assert.deepEqual(evaluateTurnEnvelope({...request, payload: compact, required_write_scope: scope}),
+    evaluateTurnEnvelope({...request, payload: compact}));
+
+  sourceTodo.required_write_scopes = ["src/**"];
+  selected.required_write_scopes = [scope];
+  assert.throws(() => evaluateTurnEnvelope({...request, payload: capture(), required_write_scope: scope}),
+    /write directory must match the admitted task and goal scope/);
+});
+
 test("Host task presentation is source-checked and keeps task and backlog facts", () => {
   const source = payload();
   source.normal_delivery_allowed = true;
@@ -500,6 +538,33 @@ test("complete recovery keeps request and replan identity qualification with the
       assert.throws(() => evaluateTurnEnvelope({operation: "driver_lineage", payload: contract, complete_host_request: header}));
     }
   }
+});
+
+test("a blocked prior replan keeps its settlement readback without binding the new Turn", () => {
+  const source = payload();
+  source.selected_todo = null;
+  source.effective_action = "unsettled_host_turn_recovery";
+  const interaction = source.interaction_contract as JsonObject;
+  const agent = interaction.agent_channel as JsonObject;
+  agent.delivery_allowed = false;
+  const identity = settlementIdentityPayload({
+    goal_id: "goal-turn-envelope", agent_id: "agent-ts",
+    replan_obligation_id: "replan-original", turn_instance_id: "original-turn",
+  });
+  const settlement = {schema_version: "quota_settlement_plan_v1", identity, ordered_steps: []};
+  (interaction.cli_channel as JsonObject).settlement_plan = settlement;
+  const compose = () => evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const plan = (payload: JsonObject) => evaluateTurnEnvelope({
+    operation: "planning_facts", payload, turn_instance_id: "fresh-turn",
+  });
+  const facts = plan(compose());
+  assert.equal(facts.route, "blocked");
+  assert.equal(facts.scoped_settlement_identity, null);
+  assert.equal(facts.scoped_identity_error, null);
+  assert.deepEqual(((facts.work as JsonObject).writeback as JsonObject).settlement_plan, settlement);
+
+  agent.delivery_allowed = true;
+  assert.throws(() => plan(compose()), /settlement identity does not match/);
 });
 
 test("complete validation and replan reads preserve the original shared source", () => {

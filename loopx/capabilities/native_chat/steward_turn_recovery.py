@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 from typing import Protocol, cast
 
+from ...control_plane.runtime.time import timestamp_age_at_least
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
 from .steward_monitor import (
     actor_steward_binding_id,
@@ -16,6 +17,7 @@ from .steward_monitor import (
 )
 from .steward_turn_common import (
     MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS,
+    SAVED_REPORT_CANDIDATE_SUFFIX,
     MonitorRestartCarrier,
     StewardStoreProtocol,
     StewardTurnHostProtocol,
@@ -26,7 +28,6 @@ from .steward_turn_common import (
     as_mapping,
     as_optional_dict,
     as_optional_str,
-    iso_timestamp_seconds,
     monitor_store_for,
     native_steward_client_id,
     steward_monitor_for,
@@ -198,12 +199,8 @@ def monitor_restart_request(
                 or (isinstance(msg, str) and _FILE_LOCK_TIMEOUT_ERROR_RE.fullmatch(msg) is not None)
             )
         )
-        completed_ts = iso_timestamp_seconds(original.get("completed_at"))
-        current_ts = time.time() if now is None else now
-        if (
-            not post_context_error
-            or completed_ts is None
-            or current_ts - completed_ts < MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS
+        if not post_context_error or not timestamp_age_at_least(
+            original.get("completed_at"), MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, now=now,
         ):
             return None
     return {**prior, "monitor_restart_recovery": {"original_turn_id": original["turn_id"]}}
@@ -609,7 +606,7 @@ def has_recoverable_stopped_report(
         goal_id=goal_id,
         agent_id=agent_id,
         todo_id=todo_id,
-        turn_instance_id=turn_instance_id + ".saved-candidate",
+        turn_instance_id=turn_instance_id + SAVED_REPORT_CANDIDATE_SUFFIX,
     )
     if saved_key is not None and (folder / "private-generation.json").exists():
         return True
@@ -701,7 +698,7 @@ def settle_stopped_report_candidate(
         raise ValueError("the recovered candidate digest does not match the frozen report")
     if not typed_reports.delivery_current(owner_key, window):
         raise ValueError("the original report authorization changed before settlement recovery")
-    saved_instance_id = str(request["turn_instance_id"]) + ".saved-candidate"
+    saved_instance_id = str(request["turn_instance_id"]) + SAVED_REPORT_CANDIDATE_SUFFIX
     argv = [
         "turn",
         "run-once",
@@ -789,7 +786,7 @@ def recover_report_settlement(
             goal_id=goal_id,
             agent_id=agent_id,
             todo_id=str(todo["todo_id"]),
-            turn_instance_id=turn_instance_id + ".saved-candidate",
+            turn_instance_id=turn_instance_id + SAVED_REPORT_CANDIDATE_SUFFIX,
         )
         key = saved_key or find_loopx_turn_key_by_settlement_identity(
             reports.root,

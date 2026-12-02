@@ -30,7 +30,10 @@ from .goal_portfolio import (
 )
 from .chat import redact_local_paths
 from .control_plane.collaboration import conversation_scope
-from .control_plane.effect_runtime import effect_runtime_result
+from .control_plane.effect_runtime import (
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .control_plane.goals.goal_ref_validation import exact_goal_ref
 from .control_plane.projects.registry_codec import SOURCE_SESSION_PROFILE_ID
 
@@ -806,6 +809,32 @@ def unavailable_manager_context(
 
 
 def collect_manager_turn_context(
+    registry_path: Path | None,
+    session: dict[str, Any],
+    runtime_root: Path,
+    scope_resolver: Callable[[dict[str, Any]], list[str] | None] | None = None,
+    *,
+    include_details: bool = True,
+    include_stopped: bool = False,
+    read_goal_status: bool = True,
+    remote_evidence: bool = False,
+    remote_runner=None,
+) -> dict[str, Any]:
+    with effect_runtime_request_scope():
+        return _collect_manager_turn_context_in_scope(
+            registry_path,
+            session,
+            runtime_root,
+            scope_resolver=scope_resolver,
+            include_details=include_details,
+            include_stopped=include_stopped,
+            read_goal_status=read_goal_status,
+            remote_evidence=remote_evidence,
+            remote_runner=remote_runner,
+        )
+
+
+def _collect_manager_turn_context_in_scope(
     registry_path: Path | None,
     session: dict[str, Any],
     runtime_root: Path,

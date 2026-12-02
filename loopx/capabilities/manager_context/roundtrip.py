@@ -677,7 +677,7 @@ def _return_transaction(host, path, phase, request):
     observed = dict(request["facts"])
     for field, keys in {
         "session": ("session_id", "goal_id", "channel_id", "status", "project_context", "steward_context"),
-        "turn": ("turn_id", "client_turn_id", "status"),
+        "turn": ("turn_id", "client_turn_id", "status", "origin"),
         "grant": ("source_id", "targets"),
     }.items():
         if isinstance(observed.get(field), dict):
@@ -736,10 +736,15 @@ def _return_provider(plan, source, sender, record_attempt):
             "idempotency_key": sent.get("idempotency_key")}
 
 
+class _PriorDispatchUnknown(Exception):
+    """The original worker could have sent before it saved a provider locator."""
+
+
 class _ReturnAttemptRecorder:
     """Keep dispatch and locator checkpoints fenced to the same return."""
 
-    def __init__(self, transact, checkpoint, exact):
+    def __init__(self, transact, checkpoint, exact, original_provider):
+        self.original_provider = original_provider
         self.transact = transact
         self.checkpoint = checkpoint
         self.exact = exact
@@ -747,11 +752,19 @@ class _ReturnAttemptRecorder:
     def _save(self, phase, **payload):
         result = self.transact(phase, **payload)
         self.checkpoint.update({key: result[key] for key in ("revision", "token")})
+        return result
 
     def before_provider_send(self):
         # Exact returns already persisted their sending admission at prepare.
         if not self.exact:
             self._save("dispatch")
+
+    def before_provider_dispatch(self, provider):
+        if not self.exact:
+            result = self._save("dispatch", dispatch_provider=provider,
+                                original_dispatch_provider=self.original_provider)
+            if result.get("dispatch_allowed") is not True:
+                raise _PriorDispatchUnknown
 
     def __call__(self, attempt):
         self._save("attempt", attempt=dict(attempt))
@@ -787,14 +800,27 @@ def _deliver_return(host, path, sender, frozen_route):
         recovered = transact("settle", private_readback=original)
         return recovered["processed"]
 
-    record_attempt = _ReturnAttemptRecorder(transact, checkpoint, host["exact"])
-
     try:
-        store.append_message(source["route"]["session_id"], role="agent", text=plan["text"],
-            turn_id=source["turn"]["turn_id"], origin="manager_followup", message_id=plan["message_id"])
+        provider = None
+        if plan.get("check_original_dispatch"):
+            identify = getattr(sender, "return_dispatch_provider", None)
+            if callable(identify):
+                # Resolve the original provider before writing the transcript.
+                # A transient binding read failure must leave the fresh result
+                # retryable rather than persisting an indistinguishable legacy row.
+                provider = identify(source["route"], source["session"])
+        original_message = store.append_message(source["route"]["session_id"], role="agent", text=plan["text"],
+            turn_id=source["turn"]["turn_id"], origin="manager_followup", message_id=plan["message_id"],
+            **({"return_dispatch_provider": provider} if provider else {}))
+        record_attempt = _ReturnAttemptRecorder(transact, checkpoint, host["exact"],
+            original_provider=original_message.get("return_dispatch_provider") if isinstance(original_message, dict) else None)
         if cancelled():
             return 0
         outcome = _return_provider(plan, source, sender, record_attempt)
+        if outcome["kind"] == "private" and source["turn"].get("origin") == "native_loopx":
+            outcome["original_message"] = original_message
+    except _PriorDispatchUnknown:
+        outcome = {"kind": "locator_unavailable"}
     except ChatMessagePayloadConflictError as exc:
         logging.getLogger(__name__).warning("Manager return payload conflict on %s: %s", plan["message_id"], exc.field)
         outcome = {"kind": "conflict"}

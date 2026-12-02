@@ -22,10 +22,11 @@ from ..file_lock import exclusive_file_lock, process_is_alive
 from .update_artifact import atomic_json
 
 
-def operation_root() -> Path:
+def operation_root(*, create: bool = True) -> Path:
     root = Path(os.environ.get("LOOPX_UPDATE_STATE_DIR") or Path.home() / ".local/state/loopx/updates")
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root.chmod(0o700)
+    if create:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        root.chmod(0o700)
     return root
 
 
@@ -42,7 +43,7 @@ def installation_key() -> str:
 
 
 def read_operation(operation_id: str | None = None) -> dict:
-    root = operation_root()
+    root = operation_root(create=False)
     if operation_id is None:
         try:
             operation_id = json.loads((root / f"{installation_key()}.active.json").read_text(encoding="utf-8"))["operation_id"]
@@ -113,8 +114,12 @@ def start_or_observe(args: argparse.Namespace, registry_path: Path, *, registry_
         # observer disconnect. No pipe backpressure can block the installation.
         with (folder / "worker.log").open("wb") as log:
             os.chmod(folder / "worker.log", 0o600)
+            # The two creation flags exist only on Windows; the POSIX analyzer types
+            # them out of `subprocess`, so resolve them the same way the other
+            # platform-specific callers in this package do.
             options = {"start_new_session": True} if os.name != "nt" else {
-                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP")
+                | getattr(subprocess, "DETACHED_PROCESS")}
             # Keep relative source/state routes in the caller's cwd, but import
             # the installation that admitted this update. Plain -m can load a
             # different LoopX checkout from cwd before the installed package.

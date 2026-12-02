@@ -873,11 +873,22 @@ def _review_conclusion(
             "is_bot": _as_dict(review.get("author")).get("is_bot"),
             "submitted_at": review.get("submittedAt"),
             "conclusion": conclusion,
+            **({"comment_provenance": review["comment_provenance"]}
+               if isinstance(review.get("comment_provenance"), str) else {}),
+            **({"thread_reply_only": True} if review.get("thread_reply_only") is True else {}),
             **({"review_body_valid": body_valid} if include_model_coverage else {})}
             for review, (conclusion, body_valid) in zip(reviews, evaluations, strict=True)
     ]
     history = {"head": head_oid, "author": pr_author,
         "reviews_complete": pr.get("reviews_complete") is True, "reviews": review_rows}
+    head_committed_at = next((
+        commit["committedDate"] for commit in _as_list(pr.get("commits"))
+        if isinstance(commit, Mapping)
+        and str(commit.get("oid") or "").casefold() == head_oid.casefold()
+        and isinstance(commit.get("committedDate"), str)
+    ), None)
+    if head_committed_at is not None:
+        history["head_committed_at"] = head_committed_at
     model_reports: list[tuple[str, str] | None] = []
     if include_model_coverage:
         from .capabilities.pr_review_queue.model_coverage import published_review_model
