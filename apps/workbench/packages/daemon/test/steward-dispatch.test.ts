@@ -61,6 +61,7 @@ class ControllableAdapter implements AgentAdapter {
     private readonly externalSessions: AgentSessionSummary[] = [],
     private readonly externalHistories: Record<string, HistoryTurn[]> = {},
     private readonly autoFinish = false,
+    private readonly deferCancel = false,
   ) {}
 
   async available(): Promise<boolean> {
@@ -147,7 +148,7 @@ class ControllableAdapter implements AgentAdapter {
         });
       },
       cancel: async () => {
-        currentCancel?.();
+        if (!this.deferCancel) currentCancel?.();
       },
       close: async () => {
         closed = true;
@@ -206,7 +207,7 @@ function callUnixSocket(
   });
 }
 
-async function createDispatchHarness(opts: { autoFinish?: boolean } = {}) {
+async function createDispatchHarness(opts: { autoFinish?: boolean; deferCancel?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-dispatch-'));
   const gitRepo = join(dir, 'repo-git');
   const plainDir = join(dir, 'plain-folder');
@@ -227,7 +228,7 @@ async function createDispatchHarness(opts: { autoFinish?: boolean } = {}) {
     'ext-outside': [{ text: 'secret', images: [], events: [] }],
   };
 
-  const adapter = new ControllableAdapter(extSessions, extHistories, opts.autoFinish === true);
+  const adapter = new ControllableAdapter(extSessions, extHistories, opts.autoFinish === true, opts.deferCancel === true);
   const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const store = new Store(join(dir, 'data'));
   const attachments = new AttachmentStore(join(dir, 'data'));
@@ -553,6 +554,103 @@ test('supervisor Unix socket enforces 403 ACL and HTTP endpoints expose Steward 
       method: 'POST',
     }).then((r) => r.json() as Promise<{ tasks: Array<{ threadId: string }> }>);
     assert.ok(httpApproved.tasks[0]?.threadId);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('async cancel keeps directory locked until the interrupted Turn emits its terminal event (no concurrent writer overlap)', async () => {
+  const h = await createDispatchHarness({ autoFinish: false, deferCancel: true });
+  try {
+    const p1 = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Slow cancel writer 1', objective: 'Step 1', cwd: h.plainDir, doneWhen: ['artifact 1'] }],
+    });
+    const p2 = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Queued writer 2', objective: 'Step 2', cwd: h.plainDir, doneWhen: ['artifact 2'] }],
+    });
+    const t1 = p1.tasks[0]!;
+    const t2 = p2.tasks[0]!;
+    assert.equal(t1.status, 'running');
+    assert.equal(t2.status, 'queued_workspace');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+
+    // Issue interrupt over real HTTP while ACP-style adapter only acks notification and prompt 1 is still active.
+    const interruptRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/agents/${encodeURIComponent(t1.threadId!)}/interrupt`, {
+      method: 'POST',
+    }).then((r) => r.json() as Promise<Record<string, any>>);
+    assert.equal(interruptRes.wasRunning, true);
+    assert.equal(interruptRes.dequeuedTaskId, null);
+
+    // Directory MUST remain held by t1; t2 MUST stay queued; active writers in plainDir MUST stay 1.
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(h.ledger.dispatch.getTask(t1.id)?.status, 'running');
+    assert.equal(h.ledger.dispatch.getTask(t2.id)?.status, 'queued_workspace');
+    assert.equal(h.adapter.activeByCwd.get(h.plainDir), 1);
+    assert.equal(h.adapter.maxConcurrentByCwd.get(h.plainDir), 1);
+
+    // Now the interrupted prompt actually terminates -> t1 becomes cancelled and t2 starts cleanly.
+    h.adapter.popTurn()!.finish('wound down after cancel');
+    await waitFor(() => h.ledger.dispatch.getTask(t1.id)?.status === 'cancelled');
+    await waitFor(() => h.ledger.dispatch.getTask(t2.id)?.status === 'running');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    assert.equal(h.adapter.maxConcurrentByCwd.get(h.plainDir), 1);
+
+    h.adapter.popTurn()!.finish('writer 2 done');
+    await waitFor(() => h.ledger.dispatch.getTask(t2.id)?.status === 'idle');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('thread preparation failure during FIFO dequeue settles head as failed and advances queue to next task', async () => {
+  const h = await createDispatchHarness({ autoFinish: false });
+  try {
+    const p1 = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Writer 1', objective: 'Step 1', cwd: h.plainDir, doneWhen: ['done 1'] }],
+    });
+    const p2 = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Writer 2 prep boom', objective: 'Step 2', cwd: h.plainDir, doneWhen: ['done 2'] }],
+    });
+    const p3 = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Writer 3 survivor', objective: 'Step 3', cwd: h.plainDir, doneWhen: ['done 3'] }],
+    });
+    const t1 = p1.tasks[0]!;
+    const t2 = p2.tasks[0]!;
+    const t3 = p3.tasks[0]!;
+    assert.equal(t1.status, 'running');
+    assert.equal(t2.status, 'queued_workspace');
+    assert.equal(t3.status, 'queued_workspace');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+
+    // Inject a thread-preparation error specifically for Writer 2 before startTurn runs.
+    const origCreateThread = h.manager.createThread.bind(h.manager);
+    h.manager.createThread = async (input) => {
+      if (input.title === 'Writer 2 prep boom') {
+        throw new Error('simulated_thread_prep_failure');
+      }
+      return origCreateThread(input);
+    };
+
+    // Finish Writer 1 -> Writer 2 fails preparation -> FIFO MUST mark Writer 2 failed and start Writer 3!
+    h.adapter.popTurn()!.finish('step 1 complete');
+    await waitFor(() => h.ledger.dispatch.getTask(t2.id)?.status === 'failed');
+    await waitFor(() => h.ledger.dispatch.getTask(t3.id)?.status === 'running');
+    await waitFor(() => h.adapter.pendingCount() === 1);
+
+    // Verify HTTP task readback matches exact settled & running statuses with active count = 1.
+    const listRes = await fetch(`http://127.0.0.1:${h.port}/api/steward/tasks`).then(
+      (r) => r.json() as Promise<{ tasks: Array<Record<string, any>> }>,
+    );
+    const byId = new Map(listRes.tasks.map((task) => [task.id, task]));
+    assert.equal(byId.get(t1.id)?.status, 'idle');
+    assert.equal(byId.get(t2.id)?.status, 'failed');
+    assert.match(byId.get(t2.id)?.errorMessage ?? '', /simulated_thread_prep_failure/);
+    assert.equal(byId.get(t2.id)?.workspaceResolved?.queued, false);
+    assert.equal(byId.get(t3.id)?.status, 'running');
+    assert.equal(h.adapter.activeByCwd.get(h.plainDir), 1);
+
+    h.adapter.popTurn()!.finish('step 3 complete');
+    await waitFor(() => h.ledger.dispatch.getTask(t3.id)?.status === 'idle');
   } finally {
     await h.cleanup();
   }

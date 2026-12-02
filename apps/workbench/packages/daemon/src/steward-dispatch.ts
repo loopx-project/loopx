@@ -290,6 +290,8 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
  */
 export class StewardDispatchService {
   private readonly dirMutexes = new Map<string, Promise<void>>();
+  /** Tracks tasks whose interrupt was requested while their Turn is still winding down. */
+  private readonly pendingInterrupts = new Map<string, string | null>();
   private readonly unsubscribe: () => void;
   private disposed = false;
 
@@ -467,14 +469,14 @@ export class StewardDispatchService {
     const row = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks WHERE id = ?`)
       .get(taskId) as unknown as StewardTaskRow | undefined;
-    return row ? rowToTask(row) : null;
+    return row ? this.hydrateTask(rowToTask(row)) : null;
   }
 
   latestTaskForThread(threadId: string): StewardTaskRecord | null {
     const row = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1`)
       .get(threadId) as unknown as StewardTaskRow | undefined;
-    return row ? rowToTask(row) : null;
+    return row ? this.hydrateTask(rowToTask(row)) : null;
   }
 
   listTasks(opts: { status?: StewardTaskStatus | null; planId?: string | null; limit?: number } = {}): StewardTaskRecord[] {
@@ -493,7 +495,19 @@ export class StewardDispatchService {
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks ${clause} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
       .all(...args, limit) as unknown as StewardTaskRow[];
-    return rows.map(rowToTask);
+    return rows.map((row) => this.hydrateTask(rowToTask(row)));
+  }
+
+  private hydrateTask(task: StewardTaskRecord): StewardTaskRecord {
+    if (task.status !== 'queued_workspace' || !task.lockDir) return task;
+    const occupant = this.occupyingTask(task.lockDir, task.id);
+    task.workspaceResolved = {
+      ...task.workspaceResolved,
+      queued: true,
+      queuedBehindTaskId: occupant?.id ?? null,
+      queuePosition: this.queuePositionFor(task.lockDir, task.id),
+    };
+    return task;
   }
 
   /** Find the current writable task occupying a non-worktree canonical directory, if any. */
@@ -623,52 +637,79 @@ export class StewardDispatchService {
     return adapter?.capabilities.workModes?.includes('plan') ? 'plan' : 'execute';
   }
 
-  private async launchThreadTurn(
-    task: StewardTaskRecord,
-    opts: { useWorktree: boolean; existingThreadId?: string | null; promptOverride?: string; queueIfThreadBusy?: boolean },
-  ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
+  private failTaskLaunch(task: StewardTaskRecord, err: unknown, suppressAutoDrain: boolean): void {
     const now = new Date().toISOString();
-    const targetThreadId = opts.existingThreadId ?? task.threadId;
-    const thread: ThreadView = targetThreadId
-      ? this.deps.manager.threadView(targetThreadId)
-      : await this.deps.manager.createThread({
-          agent: task.agent,
-          cwd: task.sourceCwd,
-          title: task.title,
-          worktree: opts.useWorktree,
-          permissionMode: this.permissionModeFor(task.agent, task.readonly),
-          workMode: this.workModeFor(task.agent, task.readonly),
-          model: task.model,
-          effort: task.effort,
-        });
-
-    const promptText = opts.promptOverride ?? (targetThreadId
-      ? task.objective
-      : buildWorkerPrompt({
-          title: task.title,
-          objective: task.objective,
-          doneWhen: task.doneWhen,
-          readonly: task.readonly,
-        }));
-
-    task.threadId = thread.id;
-    task.resolvedCwd = thread.cwd;
-    task.status = 'running';
-    task.startedAt = now;
+    task.status = 'failed';
+    task.errorMessage = err instanceof Error ? err.message : String(err);
+    task.settledAt = now;
     task.updatedAt = now;
-    task.settledAt = null;
-    task.errorMessage = null;
     task.workspaceResolved = {
-      path: thread.cwd,
-      worktree: thread.worktree ?? null,
+      ...task.workspaceResolved,
       queued: false,
       queuedBehindTaskId: null,
       queuePosition: null,
     };
-    // Persist running ownership before startTurn so concurrent dispatches observe the lock atomically.
     this.updateTask(task);
+    if (!suppressAutoDrain && task.lockDir) {
+      const lockDir = task.lockDir;
+      queueMicrotask(() => {
+        void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
+      });
+    }
+  }
 
+  private async launchThreadTurn(
+    task: StewardTaskRecord,
+    opts: {
+      useWorktree: boolean;
+      existingThreadId?: string | null;
+      promptOverride?: string;
+      queueIfThreadBusy?: boolean;
+      suppressAutoDrain?: boolean;
+    },
+  ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
+    const now = new Date().toISOString();
     try {
+      const targetThreadId = opts.existingThreadId ?? task.threadId;
+      const thread: ThreadView = targetThreadId
+        ? this.deps.manager.threadView(targetThreadId)
+        : await this.deps.manager.createThread({
+            agent: task.agent,
+            cwd: task.sourceCwd,
+            title: task.title,
+            worktree: opts.useWorktree,
+            permissionMode: this.permissionModeFor(task.agent, task.readonly),
+            workMode: this.workModeFor(task.agent, task.readonly),
+            model: task.model,
+            effort: task.effort,
+          });
+
+      const promptText = opts.promptOverride ?? (targetThreadId
+        ? task.objective
+        : buildWorkerPrompt({
+            title: task.title,
+            objective: task.objective,
+            doneWhen: task.doneWhen,
+            readonly: task.readonly,
+          }));
+
+      task.threadId = thread.id;
+      task.resolvedCwd = thread.cwd;
+      task.status = 'running';
+      task.startedAt = now;
+      task.updatedAt = now;
+      task.settledAt = null;
+      task.errorMessage = null;
+      task.workspaceResolved = {
+        path: thread.cwd,
+        worktree: thread.worktree ?? null,
+        queued: false,
+        queuedBehindTaskId: null,
+        queuePosition: null,
+      };
+      // Persist running ownership before startTurn so concurrent dispatches observe the lock atomically.
+      this.updateTask(task);
+
       const started = await this.deps.manager.startTurn(thread.id, {
         text: promptText,
         queue: opts.queueIfThreadBusy === true,
@@ -680,17 +721,7 @@ export class StewardDispatchService {
       this.updateTask(task);
       return { task, turnId, queuedId };
     } catch (err) {
-      task.status = 'failed';
-      task.errorMessage = err instanceof Error ? err.message : String(err);
-      task.settledAt = new Date().toISOString();
-      task.updatedAt = task.settledAt;
-      this.updateTask(task);
-      if (task.lockDir) {
-        const lockDir = task.lockDir;
-        queueMicrotask(() => {
-          void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
-        });
-      }
+      this.failTaskLaunch(task, err, opts.suppressAutoDrain === true);
       throw err;
     }
   }
@@ -705,7 +736,13 @@ export class StewardDispatchService {
   ): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> {
     const run = async (): Promise<{ task: StewardTaskRecord; turnId: string | null; queuedId: string | null }> => {
       const now = new Date().toISOString();
-      const ws = await this.resolveWorkspaceForTask(task.sourceCwd, task.workspacePolicy, task.readonly);
+      let ws: { useWorktree: boolean; lockDir: string | null; effectivePolicy: StewardWorkspacePolicy };
+      try {
+        ws = await this.resolveWorkspaceForTask(task.sourceCwd, task.workspacePolicy, task.readonly);
+      } catch (err) {
+        this.failTaskLaunch(task, err, true);
+        throw err;
+      }
       task.workspacePolicy = ws.effectivePolicy;
       task.lockDir = ws.lockDir;
 
@@ -1051,7 +1088,12 @@ export class StewardDispatchService {
     };
   }
 
-  /** Interrupt a running turn on a Workbench thread and immediately wake the next FIFO workspace waiter. */
+  /**
+   * Interrupt a running turn on a Workbench thread.
+   * Preserves directory lock occupancy while the active Turn is still stopping (e.g. async ACP cancel);
+   * only transitions to `cancelled` and wakes the next FIFO waiter once the Turn is confirmed stopped
+   * or emits its matching terminal event.
+   */
   async agentInterrupt(threadIdRaw: string): Promise<StewardAgentInterruptResult> {
     const threadId = (threadIdRaw ?? '').trim();
     if (!threadId) throw new HttpError(400, 'missing_thread_id');
@@ -1061,9 +1103,20 @@ export class StewardDispatchService {
     const wasRunning = thread.status === 'running';
     const activeTask = this.latestTaskForThread(threadId);
     const lockDir = activeTask?.status === 'running' ? activeTask.lockDir : null;
+    const activeTurnId = activeTask?.lastTurnId ?? this.deps.store.listTurns(threadId).at(-1)?.turnId ?? null;
+    if (activeTask && activeTask.status === 'running') {
+      this.pendingInterrupts.set(activeTask.id, activeTurnId);
+    }
+
     const cancelled = await this.deps.manager.cancelTurn(threadId);
+    // Allow immediate-stop adapters' prompt() microtasks to run turn.done + finally before inspecting state.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const stillRunning = this.deps.store.getThread(threadId)?.status === 'running';
     let dequeuedTaskId: string | null = null;
-    if (activeTask && lockDir) {
+    if (!stillRunning && activeTask) {
+      this.pendingInterrupts.delete(activeTask.id);
       const latest = this.getTask(activeTask.id);
       if (latest && latest.status === 'running') {
         const now = new Date().toISOString();
@@ -1072,16 +1125,9 @@ export class StewardDispatchService {
         latest.updatedAt = now;
         this.updateTask(latest);
       }
-      const next = await this.drainWorkspaceQueue(lockDir);
-      dequeuedTaskId = next?.id ?? this.occupyingTask(lockDir, activeTask.id)?.id ?? null;
-    } else if (activeTask && activeTask.status === 'running') {
-      const latest = this.getTask(activeTask.id);
-      if (latest && latest.status === 'running') {
-        const now = new Date().toISOString();
-        latest.status = 'cancelled';
-        latest.settledAt = now;
-        latest.updatedAt = now;
-        this.updateTask(latest);
+      if (lockDir) {
+        const next = await this.drainWorkspaceQueue(lockDir);
+        dequeuedTaskId = next?.id ?? this.occupyingTask(lockDir, activeTask.id)?.id ?? null;
       }
     }
     return {
@@ -1104,26 +1150,42 @@ export class StewardDispatchService {
     const now = new Date().toISOString();
     const isError = ev.type === 'turn.error';
     const stopReason = typeof ev.data?.stopReason === 'string' ? ev.data.stopReason : null;
-    const nextStatus: StewardTaskStatus = isError
-      ? 'failed'
-      : stopReason === 'cancelled'
-        ? 'cancelled'
-        : 'idle';
     const errMsg = isError && typeof ev.data?.message === 'string' ? ev.data.message : null;
     const lockDirs = new Set<string>();
 
     for (const row of rows) {
+      // Only settle and release directory occupancy on the SAME Turn's terminal event.
+      if (row.last_turn_id && ev.turnId && row.last_turn_id !== ev.turnId) continue;
+
+      const hasPendingInterrupt = this.pendingInterrupts.has(row.id);
+      const interruptedTurnId = this.pendingInterrupts.get(row.id) ?? null;
+      const interruptMatches =
+        hasPendingInterrupt && (!interruptedTurnId || !ev.turnId || interruptedTurnId === ev.turnId);
+      if (interruptMatches) {
+        this.pendingInterrupts.delete(row.id);
+      }
+
+      const nextStatus: StewardTaskStatus = interruptMatches
+        ? 'cancelled'
+        : isError
+          ? 'failed'
+          : stopReason === 'cancelled'
+            ? 'cancelled'
+            : 'idle';
+
       this.deps.store.db
         .prepare(
           `UPDATE steward_tasks SET status = ?, last_turn_id = COALESCE(?, last_turn_id),
            error_message = ?, settled_at = ?, updated_at = ? WHERE id = ?`,
         )
-        .run(nextStatus, ev.turnId ?? null, errMsg, now, now, row.id);
+        .run(nextStatus, ev.turnId ?? null, nextStatus === 'cancelled' ? null : errMsg, now, now, row.id);
       if (row.lock_dir) lockDirs.add(row.lock_dir);
     }
 
     for (const lockDir of lockDirs) {
-      void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
+      queueMicrotask(() => {
+        void this.drainWorkspaceQueue(lockDir).catch(() => undefined);
+      });
     }
   }
 
@@ -1131,17 +1193,42 @@ export class StewardDispatchService {
   async drainWorkspaceQueue(lockDir: string): Promise<StewardTaskRecord | null> {
     if (this.disposed) return null;
     return this.withDirMutex(lockDir, async () => {
-      if (this.disposed) return null;
-      if (this.occupyingTask(lockDir)) return null;
-      const nextRow = this.deps.store.db
-        .prepare(
-          `SELECT * FROM steward_tasks WHERE lock_dir = ? AND status = 'queued_workspace'
-           ORDER BY queue_seq ASC, created_at ASC LIMIT 1`,
-        )
-        .get(lockDir) as unknown as StewardTaskRow | undefined;
-      if (!nextRow) return null;
-      const res = await this.launchThreadTurn(rowToTask(nextRow), { useWorktree: false });
-      return res.task;
+      while (!this.disposed) {
+        if (this.occupyingTask(lockDir)) return null;
+        const nextRow = this.deps.store.db
+          .prepare(
+            `SELECT * FROM steward_tasks WHERE lock_dir = ? AND status = 'queued_workspace'
+             ORDER BY queue_seq ASC, created_at ASC LIMIT 1`,
+          )
+          .get(lockDir) as unknown as StewardTaskRow | undefined;
+        if (!nextRow) return null;
+
+        let nextTask: StewardTaskRecord;
+        try {
+          nextTask = rowToTask(nextRow);
+        } catch (err) {
+          const now = new Date().toISOString();
+          const errMsg = err instanceof Error ? err.message : String(err);
+          this.deps.store.db
+            .prepare(
+              `UPDATE steward_tasks SET status = 'failed', error_message = ?, settled_at = ?, updated_at = ?
+               WHERE id = ? AND status = 'queued_workspace'`,
+            )
+            .run(errMsg, now, now, nextRow.id);
+          continue;
+        }
+
+        try {
+          const res = await this.launchThreadTurn(nextTask, {
+            useWorktree: false,
+            suppressAutoDrain: true,
+          });
+          return res.task;
+        } catch {
+          // launchThreadTurn already settled nextTask as 'failed'; continue to the next FIFO item.
+        }
+      }
+      return null;
     });
   }
 }
