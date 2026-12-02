@@ -1,0 +1,354 @@
+"""End-to-end Phase 3 tests: OAR native-child observation, unified Goal Worker CLI, and Codex Chat decoupling."""
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from loopx.capabilities.multi_subagent.native_child_receipts import (
+    load_native_child_activity,
+)
+from loopx.chat.oar_codex_chat import is_ordinary_oar_codex_chat_eligible
+from loopx.chat_agent import CodexChatAgentError, CodexChatAgentSession
+from loopx.cli_commands.opencode2_goal_worker import (
+    handle_opencode2_goal_worker_command,
+    register_opencode2_goal_worker_command,
+)
+from loopx.control_plane.turn_driver.codex_cli import run_codex_cli_host
+from loopx.hosts.oar_client import OarSessionClient
+from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
+from tests.capabilities.test_native_child_receipts import AGENT, GOAL, TURN, _admit
+from tests.test_loopx_turn_codex_cli import _request
+
+
+def _scripted_client(tmp_path: Path) -> OarSessionClient:
+    return OarSessionClient(
+        runtime_dir=tmp_path / "oar-host",
+        idle_ms=30_000,
+        allow_scripted_runtime=True,
+    )
+
+
+def test_oar_codex_cli_host_observes_sanitized_native_child_receipts(tmp_path: Path) -> None:
+    _admit(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    request = _request()
+    request["turn_instance_id"] = TURN
+    request["host_attempt"] = 1
+    request["turn_envelope"].update(
+        goal_id=GOAL,
+        agent_id=AGENT,
+        agent_context={
+            "contributions": [
+                {"capability_id": "multi_subagent", "facts": {"max_children": 3}}
+            ]
+        },
+    )
+    request["turn_envelope"]["action"]["selected_todo"]["todo_id"] = "todo_native_oar_1"
+
+    parent_session = "parent-oar-1"
+    client = _scripted_client(tmp_path)
+    answer = json.dumps(
+        {
+            "result_kind": "validated_progress",
+            "classification": "oar_native_child_verified",
+            "summary": "Parent completed after observing OAR-streamed child receipt.",
+            "next_action": "Continue.",
+            "recommended_action": "Verify receipts.",
+            "vision_unchanged_reason": "Goal unchanged.",
+            "evidence": ["oar-native-child-verified"],
+            "child_execution_receipts": [],
+        }
+    )
+    try:
+        # Pre-seed an explicit resume id so scripted session uses parent_session as session.id
+        # by supplying a matching `senderThreadId` on our scripted child items via a direct
+        # session open + prompt OR using `resume` on scriptedRuntime (which adopts resume as session.id!).
+        from loopx.control_plane.turn_driver.codex_sessions import _lineage, _store_codex_cli_session
+
+        _store_codex_cli_session(
+            tmp_path,
+            lineage=_lineage(request),
+            session_id=parent_session,
+            session_scope="todo",
+            session_profile_digest=None,
+            goal_ref=None,
+        )
+        request["session"]["action"] = "resume"
+
+        result = run_codex_cli_host(
+            request,
+            runtime_root=tmp_path,
+            project=project,
+            codex_bin="codex",
+            oar_client=client,
+            oar_runtime_id="scripted",
+            oar_scripted_turns=[
+                {
+                    "nativeChildItems": [
+                        {
+                            "type": "collabAgentToolCall",
+                            "id": "call-oar-1",
+                            "senderThreadId": parent_session,
+                            "tool": "spawnAgent",
+                            "status": "completed",
+                            "receiverThreadIds": ["child-oar-1"],
+                            "prompt": "TOP_SECRET_CHILD_PROMPT",
+                            "agentsStates": {"child-oar-1": {"status": "running"}},
+                        },
+                        {
+                            "type": "collabAgentToolCall",
+                            "id": "wait-oar-1",
+                            "senderThreadId": parent_session,
+                            "tool": "wait",
+                            "status": "completed",
+                            "agentsStates": {
+                                "child-oar-1": {
+                                    "status": "completed",
+                                    "message": "private child summary",
+                                }
+                            },
+                        },
+                    ],
+                    "text": answer,
+                }
+            ],
+        )
+    finally:
+        client.shutdown()
+        client.close_transport()
+
+    assert result["result_kind"] == "validated_progress"
+    activity = load_native_child_activity(
+        tmp_path, goal_id=GOAL, agent_id=AGENT, turn_instance_id=TURN, configured_limit=3
+    )
+    assert activity["observation"] == "host_observed"
+    assert activity["host_attested"] is True
+    assert activity["launched_count"] == 1
+    assert activity["operations"][0]["result"] == "completed"
+    events = load_rollout_events(rollout_event_log_path(tmp_path, GOAL))
+    serialized_events = json.dumps(events)
+    assert "TOP_SECRET_CHILD_PROMPT" not in serialized_events
+    assert "private child summary" not in serialized_events
+
+
+def test_opencode2_goal_worker_cli_routes_oar_engine_while_keeping_api_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    register_opencode2_goal_worker_command(sub)
+
+    default_parsed = parser.parse_args(
+        ["opencode2-goal-worker", "--goal-id", "g1", "--directory", "/tmp"]
+    )
+    assert default_parsed.engine == "api"
+    assert default_parsed.runtime == "opencode"
+
+    oar_parsed = parser.parse_args(
+        [
+            "opencode2-goal-worker",
+            "--goal-id",
+            "g1",
+            "--directory",
+            "/tmp",
+            "--engine",
+            "oar",
+            "--runtime",
+            "pi",
+            "--model",
+            "gpt-5",
+            "--reasoning-effort",
+            "high",
+        ]
+    )
+    assert oar_parsed.engine == "oar"
+    assert oar_parsed.runtime == "pi"
+
+    launched: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+        stderr = iter(())
+
+        def communicate(self) -> tuple[str, None]:
+            return (
+                json.dumps(
+                    {
+                        "version": 1,
+                        "operation": "opencode2_goal_worker",
+                        "ok": True,
+                        "result": {"kind": "completed"},
+                    }
+                ),
+                None,
+            )
+
+    def _fake_popen(argv: list[str], **_kwargs: object) -> _FakeProc:
+        launched.append(argv)
+        return _FakeProc()
+
+    monkeypatch.setattr(
+        "loopx.cli_commands.opencode2_goal_worker.subprocess.Popen", _fake_popen
+    )
+    outputs: list[dict[str, object]] = []
+    args = SimpleNamespace(
+        format="json",
+        registry=None,
+        goal_id="g1",
+        directory="/tmp",
+        agent_id=None,
+        capability=[],
+        session_id=None,
+        task_body="Work.",
+        max_turns=10,
+        max_duration_minutes=None,
+        force_resume=False,
+        state_dir=None,
+        engine="oar",
+        runtime="pi",
+        model="gpt-5",
+        reasoning_effort="high",
+    )
+    rc = handle_opencode2_goal_worker_command(
+        args, lambda payload, _fmt, _r: outputs.append(payload)
+    )
+    assert rc == 0
+    assert outputs[0]["ok"] is True
+    assert launched and launched[0][0] == "node"
+    assert any(part.endswith("goal_worker.ts") for part in launched[0])
+    assert "--runtime" in launched[0] and "pi" in launched[0]
+    assert "--model" in launched[0] and "gpt-5" in launched[0]
+
+
+@pytest.mark.parametrize(
+    ("override_key", "override_val"),
+    [
+        ("permissions_profile", "loopx_workspace_only_read"),
+        ("worker_identity", object()),
+        ("dynamic_tools", [{"name": "loopx_operation"}]),
+        ("api_transport", object()),
+        ("retain_transport", True),
+        ("provider_override", "custom-provider"),
+        ("read_only_review", True),
+        ("metadata_review_context", {"kind": "meta"}),
+        ("answer_review_context", {"kind": "answer"}),
+        ("owner_git_write", True),
+        ("codex_home", Path("/tmp/isolated-codex-home")),
+        ("compatibility_catalog_path", Path("/tmp/catalog.json")),
+        ("fork_thread_id", "thread-fork-1"),
+        ("account_runtime_root", Path("/tmp/accounts")),
+        ("host_config", {"features": {"apps": False}}),
+        ("execution_mode", True),
+    ],
+)
+def test_codex_chat_oar_eligibility_fails_closed_for_every_isolation_flag(
+    override_key: str,
+    override_val: object,
+) -> None:
+    base: dict[str, object] = {
+        "resolved_binary": "/usr/local/bin/codex",
+        "permissions_profile": None,
+        "worker_identity": None,
+        "dynamic_tools": None,
+        "api_transport": None,
+        "retain_transport": False,
+        "provider_override": "",
+        "read_only_review": False,
+        "metadata_review_context": None,
+        "answer_review_context": None,
+        "owner_git_write": False,
+        "codex_home": None,
+        "compatibility_catalog_path": None,
+        "fork_thread_id": None,
+        "account_runtime_root": None,
+        "host_config": None,
+        "execution_mode": False,
+        "oar_client": object(),
+    }
+    assert is_ordinary_oar_codex_chat_eligible(**base) is True  # type: ignore[arg-type]
+    base[override_key] = override_val
+    assert is_ordinary_oar_codex_chat_eligible(**base) is False  # type: ignore[arg-type]
+
+
+def test_codex_chat_agent_session_ordinary_oar_streaming_steer_interrupt_and_close(
+    tmp_path: Path,
+) -> None:
+    client = _scripted_client(tmp_path)
+    observed_native_items: list[dict[str, object]] = []
+    events_1: list[tuple[str, dict[str, object]]] = []
+    session = CodexChatAgentSession.start(
+        codex_bin="codex",
+        work_dir=tmp_path,
+        goal_id="goal-chat-oar",
+        objective="Ordinary Codex Chat over OAR",
+        oar_client=client,
+        oar_runtime_id="scripted",
+        oar_scripted_turns=[
+            {
+                "chunks": ["Hello ", "from OAR Codex Chat!"],
+                "nativeChildItems": [
+                    {
+                        "type": "collabAgentToolCall",
+                        "id": "chat-child-1",
+                        "senderThreadId": "t-1",
+                        "tool": "spawnAgent",
+                        "status": "completed",
+                        "receiverThreadIds": ["c-1"],
+                        "prompt": "SECRET_NEVER_FORWARDED",
+                    }
+                ],
+            },
+            {"delayMs": 5_000, "text": "Should be interrupted."},
+        ],
+    )
+    try:
+        assert session._oar_session_key is not None
+        assert session.process is None
+
+        reply = session.send(
+            "Say hello.",
+            on_event=lambda kind, payload: events_1.append((kind, payload)),
+            on_native_item=lambda item: observed_native_items.append(item),
+        )
+        assert reply["message"] == "Hello from OAR Codex Chat!"
+        assert any(kind == "turn.started" for kind, _ in events_1)
+        assert any(kind == "answer.delta" for kind, _ in events_1)
+        assert any(
+            kind == "answer.final"
+            and isinstance(payload.get("response"), dict)
+            and payload["response"].get("message") == "Hello from OAR Codex Chat!"
+            for kind, payload in events_1
+        )
+        assert len(observed_native_items) == 1
+        assert "prompt" not in observed_native_items[0]
+
+        caught: list[BaseException] = []
+
+        def run_second() -> None:
+            try:
+                session.send("Long turn.")
+            except BaseException as exc:  # pragma: no cover - captured for assertion
+                caught.append(exc)
+
+        worker = threading.Thread(target=run_second)
+        worker.start()
+        time.sleep(0.15)
+        steered_id = session.steer("Focus on tests.", expected_turn_id=session.current_turn_id or "t-2")
+        assert steered_id
+        session.interrupt()
+        worker.join(timeout=10.0)
+        assert not worker.is_alive()
+        assert caught and isinstance(caught[0], CodexChatAgentError)
+        assert caught[0].error_code == "interrupted"
+    finally:
+        session.close()
+        assert client.list_sessions()["active_sessions"] == 0
+        client.shutdown()
+        client.close_transport()

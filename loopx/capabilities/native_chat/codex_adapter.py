@@ -1187,7 +1187,9 @@ class CodexAppServerAdapter:
             self.session.close()
 
     def healthcheck(self) -> bool:
-        return self.session.process.poll() is None
+        if self.session._oar_session_key is not None:
+            return True
+        return self.session.process is not None and self.session.process.poll() is None
 
 
 def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, message: str,
