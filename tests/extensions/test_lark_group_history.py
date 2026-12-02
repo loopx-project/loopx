@@ -564,16 +564,7 @@ def test_completed_cursor_compares_fractional_timestamp_bounds_chronologically(
     assert argv[argv.index("--end") + 1] == "2026-08-21T00:00:00.500000Z"
 
 
-def test_forward_window_resumes_pagination_with_original_requested_start(
-    tmp_path: Path,
-) -> None:
-    project, config = _project(tmp_path)
-    _catch_up(
-        project,
-        config,
-        _initial_context_page(),
-        execute=True,
-    )
+def _initial_history_page():
     later_now = datetime(2026, 8, 22, tzinfo=UTC)
     first_page = PageRunner(
         [
@@ -591,6 +582,20 @@ def test_forward_window_resumes_pagination_with_original_requested_start(
             }
         ]
     )
+    return later_now, first_page
+
+
+def test_forward_window_resumes_pagination_with_original_requested_start(
+    tmp_path: Path,
+) -> None:
+    project, config = _project(tmp_path)
+    _catch_up(
+        project,
+        config,
+        _initial_context_page(),
+        execute=True,
+    )
+    later_now, first_page = _initial_history_page()
     first_receipt = catch_up_lark_group_history(
         project=project,
         config_path=config,
@@ -664,23 +669,7 @@ def test_forward_window_after_earlier_backfill_resumes_from_covered_start(
         start="2026-08-19T00:00:00Z",
         execute=True,
     )
-    later_now = datetime(2026, 8, 22, tzinfo=UTC)
-    first_page = PageRunner(
-        [
-            {
-                "messages": [
-                    _message(
-                        "om_later_1",
-                        "first new page",
-                        create_time="2026-08-21T10:00:00Z",
-                    )
-                ],
-                "total": 2,
-                "has_more": True,
-                "page_token": "opaque-forward-page-2",
-            }
-        ]
-    )
+    later_now, first_page = _initial_history_page()
     catch_up_lark_group_history(
         project=project,
         config_path=config,

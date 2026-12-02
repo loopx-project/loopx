@@ -3743,14 +3743,7 @@ raise SystemExit(0 if artifact.read_text(encoding="utf-8") == "completed" else 7
     assert not any(replayed["effects"].values())
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_promoted_turn_completion_replays_after_commit_before_journal_crash(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    provider: str,
-) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+def _isolated_completion_argv(project, runtime, registry):
     host_project = project / "isolated-host-workspace"
     host_project.mkdir()
     host_script, validation_script = _completion_host_and_validation_scripts()
@@ -3761,6 +3754,18 @@ def test_promoted_turn_completion_replays_after_commit_before_journal_crash(
         host_script,
         validation_script,
     )
+    return argv
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_promoted_turn_completion_replays_after_commit_before_journal_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    argv = _isolated_completion_argv(project, runtime, registry)
     real_completion = turn_run_once_command.write_turn_validated_completion
     committed_results: list[dict[str, object]] = []
 
@@ -3914,16 +3919,7 @@ def test_turn_run_once_cli_repairs_committed_quota_spend_after_receipt_crash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project, runtime, registry = _write_live_fixture(tmp_path)
-    host_project = project / "isolated-host-workspace"
-    host_project.mkdir()
-    host_script, validation_script = _completion_host_and_validation_scripts()
-    argv = _turn_run_once_completion_argv(
-        host_project,
-        runtime,
-        registry,
-        host_script,
-        validation_script,
-    )
+    argv = _isolated_completion_argv(project, runtime, registry)
     append_rollout_event = turn_run_once_command.append_cli_rollout_event
 
     def crash_before_quota_receipt(
@@ -4095,16 +4091,7 @@ def test_turn_run_once_cli_terminal_recovery_ignores_stale_display_identity(
         todo_metadata_extra="no_followup=true",
         provider=provider,
     )
-    host_project = project / "isolated-host-workspace"
-    host_project.mkdir()
-    host_script, validation_script = _completion_host_and_validation_scripts()
-    argv = _turn_run_once_completion_argv(
-        host_project,
-        runtime,
-        registry,
-        host_script,
-        validation_script,
-    )
+    argv = _isolated_completion_argv(project, runtime, registry)
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         exit_code = cli_main(argv)
@@ -4273,16 +4260,7 @@ def test_turn_run_once_cli_replays_declared_successor_after_interruption(
             "task_class=advancement_task priority=P2 -->",
         ),
     )
-    host_project = project / "isolated-host-workspace"
-    host_project.mkdir()
-    host_script, validation_script = _completion_host_and_validation_scripts()
-    argv = _turn_run_once_completion_argv(
-        host_project,
-        runtime,
-        registry,
-        host_script,
-        validation_script,
-    )
+    argv = _isolated_completion_argv(project, runtime, registry)
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         exit_code = cli_main(argv)
@@ -4324,6 +4302,23 @@ def test_turn_run_once_cli_replays_declared_successor_after_interruption(
         "todo_id": "todo_fixture0001",
         "continuation": "successor",
         "successor_todo_ids": ["todo_fixture0002"],
+    }
+
+
+def _validated_progress(result):
+    return {
+        "status": "progress",
+        "validator_kind": "fixture",
+        "summary": "intermediate fixture progress is independently valid",
+        "exit_code": 10,
+        "reward_memory_reflection_validation": {
+            "schema_version": "reward_memory_reflection_validation_v0",
+            "status": "validated",
+            "reflection_digest": reward_memory_reflection_digest(
+                result["reward_memory_reflection_json"]
+            ),
+            "evidence_refs": ["artifact:fixture-validation"],
+        },
     }
 
 
@@ -4412,20 +4407,7 @@ def test_turn_run_once_commits_independently_validated_progress(
         goal_id="fixture-goal",
         timeout_seconds=10,
         execute=True,
-        task_validator=lambda _plan, result: {
-            "status": "progress",
-            "validator_kind": "fixture",
-            "summary": "intermediate fixture progress is independently valid",
-            "exit_code": 10,
-            "reward_memory_reflection_validation": {
-                "schema_version": "reward_memory_reflection_validation_v0",
-                "status": "validated",
-                "reflection_digest": reward_memory_reflection_digest(
-                    result["reward_memory_reflection_json"]
-                ),
-                "evidence_refs": ["artifact:fixture-validation"],
-            },
-        },
+        task_validator=lambda _plan, result: _validated_progress(result),
         writeback=lambda _result: {"ok": True, "appended": True},
         spend=lambda: {"ok": True, "appended": True, "slots": 1},
         scheduler=lambda _spend: {
@@ -4462,20 +4444,7 @@ def test_turn_run_once_commits_independently_validated_progress(
         goal_id="fixture-goal",
         timeout_seconds=10,
         execute=True,
-        task_validator=lambda _plan, result: {
-            "status": "progress",
-            "validator_kind": "fixture",
-            "summary": "intermediate fixture progress is independently valid",
-            "exit_code": 10,
-            "reward_memory_reflection_validation": {
-                "schema_version": "reward_memory_reflection_validation_v0",
-                "status": "validated",
-                "reflection_digest": reward_memory_reflection_digest(
-                    result["reward_memory_reflection_json"]
-                ),
-                "evidence_refs": ["artifact:fixture-validation"],
-            },
-        },
+        task_validator=lambda _plan, result: _validated_progress(result),
         writeback=lambda _result: {"ok": True, "appended": True},
         spend=lambda: {"ok": True, "appended": True, "slots": 1},
         scheduler=lambda _spend: {

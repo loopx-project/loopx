@@ -965,6 +965,14 @@ def test_codex_app_plan_rejects_ambiguous_settlement_binding(
         )
 
 
+def _selected_turn_context(*, selected_todo):
+    return {
+        "goal_id": GOAL_ID,
+        "agent_identity": {"agent_id": AGENT_ID},
+        "selected_todo": selected_todo,
+    }
+
+
 @pytest.mark.parametrize(
     "profile",
     (
@@ -977,11 +985,7 @@ def test_standard_app_actions_use_typed_settlement_before_turn_driver(
 ) -> None:
     todo_id = "todo_123456789abc"
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": todo_id},
-        },
+        _selected_turn_context(selected_todo={"todo_id": todo_id}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             profile
@@ -1001,11 +1005,7 @@ def test_codex_app_actions_preserve_a_concrete_admitted_turn_identity() -> None:
     turn_instance_id = "guided-start:concrete-turn"
 
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": todo_id},
-        },
+        _selected_turn_context(selected_todo={"todo_id": todo_id}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT
@@ -1031,11 +1031,7 @@ def test_unbound_native_goal_actions_require_host_identity_before_settlement(
 ) -> None:
     todo_id = "todo_visible_goal"
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": todo_id},
-        },
+        _selected_turn_context(selected_todo={"todo_id": todo_id}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             profile
@@ -1052,11 +1048,7 @@ def test_unbound_native_goal_actions_require_host_identity_before_settlement(
 
 def test_unbound_codex_app_ssh_goal_requires_a_guided_turn_before_delivery() -> None:
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": TODO_ID},
-        },
+        _selected_turn_context(selected_todo={"todo_id": TODO_ID}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE
@@ -1068,6 +1060,17 @@ def test_unbound_codex_app_ssh_goal_requires_a_guided_turn_before_delivery() -> 
     assert "--runtime-profile codex_app_ssh_goal" in actions[0]
     assert actions[0].endswith("--begin-turn")
     assert "spend-slot" not in actions[0]
+
+
+def _semantic_delta_obligation(*, obligation_id):
+    return {
+        "schema_version": "replan_action_packet_v0",
+        "obligation_id": obligation_id,
+        "required_outcome": "semantic_delta",
+        "uncovered_frontier": {"required_any_of": ["new_surface"]},
+        "writeback_contract": {},
+        "allowed_terminal": ["blocked"],
+    }
 
 
 @pytest.mark.parametrize(
@@ -1087,14 +1090,7 @@ def test_unbound_native_goal_requires_identity_before_replan(profile) -> None:
                 "must_attempt_work": True,
                 "delivery_allowed": True,
             },
-            "replan_action_packet": {
-                "schema_version": "replan_action_packet_v0",
-                "obligation_id": "replan-0000000000000001",
-                "required_outcome": "semantic_delta",
-                "uncovered_frontier": {"required_any_of": ["new_surface"]},
-                "writeback_contract": {},
-                "allowed_terminal": ["blocked"],
-            },
+            "replan_action_packet": _semantic_delta_obligation(obligation_id="replan-0000000000000001"),
         },
         mode="autonomous_replan",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
@@ -1125,11 +1121,7 @@ def test_turn_bound_native_goal_preserves_visible_goal_settlement(profile) -> No
     turn_instance_id = "guided-start:native-visible-goal"
 
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": TODO_ID},
-        },
+        _selected_turn_context(selected_todo={"todo_id": TODO_ID}),
         mode="bounded_delivery",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             profile
@@ -1156,11 +1148,7 @@ def test_turn_bound_native_goal_preserves_visible_goal_settlement(profile) -> No
 def test_interactive_visible_goal_reenters_before_exposing_bound_settlement(
     profile: SchedulerRuntimeProfile,
 ) -> None:
-    payload = {
-        "goal_id": GOAL_ID,
-        "agent_identity": {"agent_id": AGENT_ID},
-        "selected_todo": {"todo_id": TODO_ID},
-    }
+    payload = _selected_turn_context(selected_todo={"todo_id": TODO_ID})
     context = scheduler_execution_context_for_runtime_profile(profile)
 
     unbound = interaction_next_cli_actions(
@@ -1196,11 +1184,7 @@ def test_interactive_visible_goal_reenters_before_exposing_bound_settlement(
 def test_codex_app_external_observation_settles_only_substantive_writeback() -> None:
     todo_id = "todo_external_observation"
     actions = interaction_next_cli_actions(
-        {
-            "goal_id": GOAL_ID,
-            "agent_identity": {"agent_id": AGENT_ID},
-            "selected_todo": {"todo_id": todo_id},
-        },
+        _selected_turn_context(selected_todo={"todo_id": todo_id}),
         mode="external_evidence_observation",
         scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
             SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT
@@ -1278,14 +1262,7 @@ def test_todo_bound_replan_projects_one_settlement_binding_and_full_chain() -> N
             "must_attempt_work": True,
             "delivery_allowed": True,
         },
-        "replan_action_packet": {
-            "schema_version": "replan_action_packet_v0",
-            "obligation_id": obligation_id,
-            "required_outcome": "semantic_delta",
-            "uncovered_frontier": {"required_any_of": ["new_surface"]},
-            "writeback_contract": {},
-            "allowed_terminal": ["blocked"],
-        },
+        "replan_action_packet": _semantic_delta_obligation(obligation_id=obligation_id),
     }
 
     contract = build_interaction_contract(
@@ -1337,14 +1314,7 @@ def test_unscoped_replan_keeps_compact_guidance_without_settlement_contract() ->
             "must_attempt_work": True,
             "delivery_allowed": True,
         },
-        "replan_action_packet": {
-            "schema_version": "replan_action_packet_v0",
-            "obligation_id": "replan-0000000000000001",
-            "required_outcome": "semantic_delta",
-            "uncovered_frontier": {"required_any_of": ["new_surface"]},
-            "writeback_contract": {},
-            "allowed_terminal": ["blocked"],
-        },
+        "replan_action_packet": _semantic_delta_obligation(obligation_id="replan-0000000000000001"),
     }
 
     contract = build_interaction_contract(

@@ -154,6 +154,14 @@ class FixtureWorkspaceObserver:
         }
 
 
+def _role_models():
+    return {
+        "planner": {"model": "gpt-5.5", "effort": "high"},
+        "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
+        "strong_worker": {"model": "gpt-5.5", "effort": "high"},
+    }
+
+
 def test_runtime_executes_selected_step_validates_and_emits_receipt(tmp_path: Path) -> None:
     planner = FakePlanner(executable_plan())
     worker = FixtureWorker()
@@ -167,11 +175,7 @@ def test_runtime_executes_selected_step_validates_and_emits_receipt(tmp_path: Pa
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert planner.calls == 1
@@ -214,11 +218,7 @@ def test_runtime_validation_failure_cannot_report_delivery_success(tmp_path: Pat
         ),
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -240,11 +240,7 @@ def test_runtime_strong_step_uses_strong_model_route(tmp_path: Path) -> None:
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "completed"
@@ -299,11 +295,7 @@ def test_runtime_ineligible_step_does_not_call_worker(
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert worker.calls == 0
@@ -324,11 +316,7 @@ def test_runtime_rejects_worker_changes_outside_plan_scope(tmp_path: Path) -> No
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -350,11 +338,7 @@ def test_runtime_rejects_unapproved_planner_validation_before_worker(
         validation_runner=fixture_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 approved.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert worker.calls == 0
@@ -428,11 +412,7 @@ def test_runtime_rejects_preexisting_symlink_escape_before_worker(
         ),
         workspace_observer=GitWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert worker.calls == 0
@@ -475,11 +455,7 @@ def test_runtime_revalidates_target_path_after_worker(tmp_path: Path) -> None:
         ),
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -526,11 +502,7 @@ def test_runtime_rejects_extra_symlink_when_extra_files_are_allowed(
         validation_runner=fixture_validation,
         workspace_observer=GitWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -556,11 +528,7 @@ def test_runtime_audits_validation_changes_before_success(tmp_path: Path) -> Non
         validation_runner=mutating_validation,
         workspace_observer=FixtureWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"
@@ -793,11 +761,7 @@ def test_runtime_rejects_special_file_even_when_planner_targets_it(
         validation_runner=validation,
         workspace_observer=GitWorkspaceObserver(),
         approved_validation_commands={"python3 verify.py"},
-        model_routes={
-            "planner": {"model": "gpt-5.5", "effort": "high"},
-            "cheap_worker": {"model": "deepseek-v4-flash", "effort": "medium"},
-            "strong_worker": {"model": "gpt-5.5", "effort": "high"},
-        },
+        model_routes=_role_models(),
     )
 
     assert receipt["status"] == "failed"

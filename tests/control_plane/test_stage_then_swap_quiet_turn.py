@@ -446,6 +446,15 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
         fifo_path.unlink()
 
 
+def _quiet_window(digest):
+    return {
+        "enabled": True,
+        "quiet_noop_allowed": True,
+        "current_state_digest": digest,
+        "skip_host_when_unchanged": True,
+    }
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
@@ -523,12 +532,7 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
         writeback=ok_noop,
         spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
         scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn={
-            "enabled": True,
-            "quiet_noop_allowed": True,
-            "current_state_digest": digest,
-            "skip_host_when_unchanged": True,
-        },
+        quiet_turn=_quiet_window(digest),
     )
     assert r1["status"] == "scheduler_action_required" and host_calls["n"] == 1
     assert r1["quiet_turn"]["skipped"] is False
@@ -547,12 +551,7 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
         writeback=ok_noop,
         spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
         scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn={
-            "enabled": True,
-            "quiet_noop_allowed": True,
-            "current_state_digest": digest,
-            "skip_host_when_unchanged": True,
-        },
+        quiet_turn=_quiet_window(digest),
     )
     assert r_open["status"] == "scheduler_action_required" and host_calls["n"] == 2
     assert r_open["quiet_turn"]["skipped"] is False
@@ -574,12 +573,7 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
         writeback=ok_noop,
         spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
         scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn={
-            "enabled": True,
-            "quiet_noop_allowed": True,
-            "current_state_digest": digest,
-            "skip_host_when_unchanged": True,
-        },
+        quiet_turn=_quiet_window(digest),
         epoch_prefetch={
             "enabled": True,
             "prefetch_command": ["rm", "-rf", "/should-never-run"],
@@ -875,12 +869,7 @@ def test_quiet_turn_failed_host_does_not_skip_next_turn_records_skip_telemetry_a
     def ok_noop(*_args, **_kwargs) -> dict:
         return {"ok": True, "appended": True, "classification": "quiet_probe", "recommended_action": "wait"}
 
-    qt_cfg = {
-        "enabled": True,
-        "quiet_noop_allowed": True,
-        "current_state_digest": digest,
-        "skip_host_when_unchanged": True,
-    }
+    qt_cfg = _quiet_window(digest)
 
     # Turn 1 fails inside host_runner: digest MUST NOT be committed prematurely.
     r1 = run_loopx_turn_once(
@@ -1358,6 +1347,33 @@ def test_collect_context_policy_telemetry_prefers_usage_prefix_kv_and_compacted_
     }
 
 
+def _prefetch_settings(cap, cap_sha):
+    return {
+        "enabled": True,
+        "prefetch_command": [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "quota",
+            "context-read",
+            "--capture-file",
+            str(cap),
+            "--capture-sha256",
+            cap_sha,
+            "--select",
+            "/summary",
+            "--offset",
+            "0",
+            "--page-bytes",
+            "4096",
+        ],
+        "timeout_ms": 10000,
+        "max_output_bytes": 16384,
+    }
+
+
 def test_real_cli_context_read_nonzero_offset_tail_fails_closed_vs_zero_offset_select(
     tmp_path: Path,
 ) -> None:
@@ -1411,30 +1427,7 @@ def test_real_cli_context_read_nonzero_offset_tail_fails_closed_vs_zero_offset_s
 
     # 2) Paired --offset 0 --select /summary complete compact page commits EpochReset!
     zero_select_receipt = resolve_or_execute_epoch_prefetch(
-        epoch_prefetch={
-            "enabled": True,
-            "prefetch_command": [
-                sys.executable,
-                "-m",
-                "loopx.cli",
-                "--format",
-                "json",
-                "quota",
-                "context-read",
-                "--capture-file",
-                str(cap),
-                "--capture-sha256",
-                cap_sha,
-                "--select",
-                "/summary",
-                "--offset",
-                "0",
-                "--page-bytes",
-                "4096",
-            ],
-            "timeout_ms": 10000,
-            "max_output_bytes": 16384,
-        },
+        epoch_prefetch=_prefetch_settings(cap, cap_sha),
         scope_key="offset-tail-guard:select-zero",
         context_epoch="epoch-tail-2",
         file_store_dir=tmp_path / "ep_zero_select",
@@ -1452,30 +1445,7 @@ def test_real_cli_context_read_nonzero_offset_tail_fails_closed_vs_zero_offset_s
     # 3) Paired --offset 0 with mismatched source_ref sha256 fails closed to KeepRaw.
     wrong_sha = ("0" if cap_sha[0] != "0" else "1") + cap_sha[1:]
     mismatch_receipt = resolve_or_execute_epoch_prefetch(
-        epoch_prefetch={
-            "enabled": True,
-            "prefetch_command": [
-                sys.executable,
-                "-m",
-                "loopx.cli",
-                "--format",
-                "json",
-                "quota",
-                "context-read",
-                "--capture-file",
-                str(cap),
-                "--capture-sha256",
-                cap_sha,
-                "--select",
-                "/summary",
-                "--offset",
-                "0",
-                "--page-bytes",
-                "4096",
-            ],
-            "timeout_ms": 10000,
-            "max_output_bytes": 16384,
-        },
+        epoch_prefetch=_prefetch_settings(cap, cap_sha),
         scope_key="offset-tail-guard:digest-mismatch",
         context_epoch="epoch-tail-3",
         file_store_dir=tmp_path / "ep_digest_mismatch",
@@ -1615,12 +1585,7 @@ def test_quiet_turn_never_skips_mandatory_todo_or_breaks_default_off_wait_across
     seen_hosts: list[str] = []
     admit_calls = {"n": 0}
     fake_admit, fake_host, ok_noop = _quiet_turn_fixture_callbacks(seen_hosts, admit_calls)
-    qt_cfg = {
-        "enabled": True,
-        "quiet_noop_allowed": True,
-        "current_state_digest": digest,
-        "skip_host_when_unchanged": True,
-    }
+    qt_cfg = _quiet_window(digest)
 
     # Seed baseline state_digest via a settled Turn 1.
     r1 = run_loopx_turn_once(

@@ -1641,6 +1641,20 @@ def test_invalid_host_result_reinvocation_reenters_admission(tmp_path: Path) -> 
     assert calls == {"host": 2, "admit": 3, "writeback": 1, "spend": 1, "scheduler": 1}
 
 
+def _host_execution_args(host, tmp_path, writeback, spend, scheduler):
+    return {
+        "host_runner": host,
+        "project": tmp_path,
+        "runtime_root": tmp_path / "runtime",
+        "goal_id": "fixture-goal",
+        "timeout_seconds": 5,
+        "execute": True,
+        "writeback": writeback,
+        "spend": spend,
+        "scheduler": scheduler,
+    }
+
+
 def test_run_once_bounds_provider_capacity_retries_without_spending_quota(
     tmp_path: Path,
 ) -> None:
@@ -1655,17 +1669,7 @@ def test_run_once_bounds_provider_capacity_retries_without_spending_quota(
             failure_kind="provider_capacity",
         )
 
-    common = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
+    common = _host_execution_args(host, tmp_path, writeback, spend, scheduler)
 
     first = run_loopx_turn_once(plan, **common)
     second = run_loopx_turn_once(plan, retry_failed=True, **common)
@@ -1697,17 +1701,7 @@ def test_run_once_never_blindly_retries_output_budget_exhaustion(
             failure_kind="output_budget_exhausted",
         )
 
-    common = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
+    common = _host_execution_args(host, tmp_path, writeback, spend, scheduler)
 
     failed = run_loopx_turn_once(plan, **common)
 
@@ -2377,6 +2371,17 @@ def test_recreation_cannot_publish_before_tail_hold_checkpoint(
     assert recreate_goal_instance(request)["ok"] is True
 
 
+def _no_followup_completion():
+    return {
+        "ok": True,
+        "appended": True,
+        "completion": {
+            "todo_id": "todo_fixture0001",
+            "continuation": "no_followup",
+        },
+    }
+
+
 @pytest.mark.parametrize(
     ("result_kind", "tail_step"),
     [
@@ -2417,14 +2422,7 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
                 "todo_id": "todo_fixture0001",
                 "continuation": "no_followup",
             },
-            "terminal_closeout": lambda _result: {
-                "ok": True,
-                "appended": True,
-                "completion": {
-                    "todo_id": "todo_fixture0001",
-                    "continuation": "no_followup",
-                },
-            },
+            "terminal_closeout": lambda _result: _no_followup_completion(),
         }
         if result_kind == "validated_completion"
         else {}
@@ -2895,6 +2893,17 @@ def test_run_once_legacy_plan_without_settlement_plan_is_upgraded(
     assert calls == {"writeback": 1, "spend": 1, "scheduler": 1}
 
 
+def _active_goal_completion():
+    return {
+        "ok": True,
+        "appended": True,
+        "completion": {
+            "todo_id": "todo_fixture0001",
+            "continuation": "active_goal",
+        },
+    }
+
+
 def test_adaptive_completion_upgrades_legacy_plan_with_primary_todo_identity(
     tmp_path: Path,
 ) -> None:
@@ -2906,14 +2915,7 @@ def test_adaptive_completion_upgrades_legacy_plan_with_primary_todo_identity(
 
     def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
         calls["completion"] += 1
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "active_goal",
-            },
-        }
+        return _active_goal_completion()
 
     committed = run_loopx_turn_once(
         plan,
@@ -2933,14 +2935,7 @@ def test_adaptive_completion_upgrades_legacy_plan_with_primary_todo_identity(
             "todo_id": "todo_fixture0001",
             "continuation": "active_goal",
         },
-        terminal_closeout=lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
+        terminal_closeout=lambda _result: _no_followup_completion(),
         spend=lambda: (
             calls.__setitem__("spend", calls["spend"] + 1)
             or {"ok": True, "appended": True}
@@ -3012,14 +3007,7 @@ def test_validated_completion_commits_once_with_lifecycle_outcome(
 
     def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
         calls["completion"] += 1
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "active_goal",
-            },
-        }
+        return _active_goal_completion()
 
     kwargs = {
         "host_argv": _host_argv(result_path, tmp_path / "host-count"),
@@ -3035,14 +3023,7 @@ def test_validated_completion_commits_once_with_lifecycle_outcome(
             "todo_id": "todo_fixture0001",
             "continuation": "active_goal",
         },
-        "terminal_closeout": lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
+        "terminal_closeout": lambda _result: _no_followup_completion(),
         "spend": spend,
         "scheduler": scheduler,
     }
@@ -3091,14 +3072,7 @@ def test_invalid_completion_outcome_fails_closed_without_spending(
             "todo_id": "todo_other",
             "continuation": "active_goal",
         },
-        terminal_closeout=lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
+        terminal_closeout=lambda _result: _no_followup_completion(),
         spend=lambda: (
             calls.__setitem__("spend", calls["spend"] + 1)
             or {
@@ -3150,14 +3124,7 @@ def test_terminal_closeout_runs_only_after_matching_spend_receipt(
         spend=lambda: events.append("spend") or {"ok": True, "appended": True},
         terminal_closeout=lambda _result: (
             events.append("terminal_closeout")
-            or {
-                "ok": True,
-                "appended": True,
-                "completion": {
-                    "todo_id": "todo_fixture0001",
-                    "continuation": "no_followup",
-                },
-            }
+            or _no_followup_completion()
         ),
         scheduler=lambda _spend: (
             events.append("scheduler") or {"completed": True, "acknowledged": True}
@@ -3199,14 +3166,7 @@ def test_terminal_closeout_lost_receipt_retries_without_repeating_effects(
                 "appended": False,
                 "reason": "terminal closeout receipt was interrupted",
             }
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        }
+        return _no_followup_completion()
 
     common = {
         "host_runner": lambda _request: _host_result(
@@ -3265,14 +3225,7 @@ def test_validated_completion_recovers_after_writeback_without_repeating_complet
 
     def completion_writeback(_result: dict[str, object]) -> dict[str, object]:
         calls["completion"] += 1
-        return {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "active_goal",
-            },
-        }
+        return _active_goal_completion()
 
     def interrupted_spend() -> dict[str, object]:
         calls["spend"] += 1
@@ -3303,14 +3256,7 @@ def test_validated_completion_recovers_after_writeback_without_repeating_complet
             "todo_id": "todo_fixture0001",
             "continuation": "active_goal",
         },
-        "terminal_closeout": lambda _result: {
-            "ok": True,
-            "appended": True,
-            "completion": {
-                "todo_id": "todo_fixture0001",
-                "continuation": "no_followup",
-            },
-        },
+        "terminal_closeout": lambda _result: _no_followup_completion(),
         "scheduler": scheduler,
     }
     with pytest.raises(SystemExit):
@@ -3516,17 +3462,7 @@ def test_run_once_recovers_saved_host_result_from_validation_without_host_retry(
         calls["validation"] += 1
         raise SystemExit(9)
 
-    common = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
+    common = _host_execution_args(host, tmp_path, writeback, spend, scheduler)
     with pytest.raises(SystemExit):
         run_loopx_turn_once(
             plan,
@@ -4028,17 +3964,7 @@ def test_run_once_retries_task_validation_without_reinvoking_host(
             "recovery_kind": "replan_required",
         }
 
-    common = {
-        "host_runner": host,
-        "project": tmp_path,
-        "runtime_root": tmp_path / "runtime",
-        "goal_id": "fixture-goal",
-        "timeout_seconds": 5,
-        "execute": True,
-        "writeback": writeback,
-        "spend": spend,
-        "scheduler": scheduler,
-    }
+    common = _host_execution_args(host, tmp_path, writeback, spend, scheduler)
     failed = run_loopx_turn_once(plan, task_validator=reject, **common)
     recovered = run_loopx_turn_once(
         plan,

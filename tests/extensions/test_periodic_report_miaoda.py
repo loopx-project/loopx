@@ -145,6 +145,14 @@ def _extension_activation() -> dict[str, Any]:
     }
 
 
+def _weak_receipt_request(*, execute, idempotency_key):
+    return {
+        "execute": execute,
+        "idempotency_key": idempotency_key,
+        "app_id": "app_example123",
+    }
+
+
 def _sent_miaoda_delivery_receipt_inputs() -> tuple[
     dict[str, Any], dict[str, Any], dict[str, Any]
 ]:
@@ -189,11 +197,7 @@ def _sent_miaoda_delivery_receipt_inputs() -> tuple[
     ).deliver(
         "miaoda_html_delivery",
         request["generation_bundle"]["artifacts"][0],
-        {
-            "execute": True,
-            "idempotency_key": "weak-receipt-test",
-            "app_id": "app_example123",
-        },
+        _weak_receipt_request(execute=True, idempotency_key="weak-receipt-test"),
     )
     return generation, readiness, sink_result
 
@@ -207,11 +211,7 @@ def test_miaoda_preview_runs_size_preflight_without_external_effects() -> None:
     result = _registry(publish=forbidden, readback=forbidden).deliver(
         "miaoda_html_delivery",
         artifact,
-        {
-            "execute": False,
-            "idempotency_key": "miaoda-preview",
-            "app_id": "app_example123",
-        },
+        _weak_receipt_request(execute=False, idempotency_key="miaoda-preview"),
     )
 
     assert result["status"] == "pending"
@@ -258,11 +258,7 @@ def test_miaoda_publish_requires_exact_app_and_url_readback() -> None:
     result = _registry(publish=publish, readback=readback).deliver(
         "miaoda_html_delivery",
         artifact,
-        {
-            "execute": True,
-            "idempotency_key": "miaoda-live",
-            "app_id": "app_example123",
-        },
+        _weak_receipt_request(execute=True, idempotency_key="miaoda-live"),
     )
 
     assert result["status"] == "sent"
@@ -320,22 +316,14 @@ def test_miaoda_publish_fails_closed_on_wrong_artifact_or_readback(
         registry.deliver(
             "miaoda_html_delivery",
             markdown,
-            {
-                "execute": False,
-                "idempotency_key": "wrong-renderer",
-                "app_id": "app_example123",
-            },
+            _weak_receipt_request(execute=False, idempotency_key="wrong-renderer"),
         )
 
     artifact = periodic_report_html_renderer_adapter().render(document)
     result = registry.deliver(
         "miaoda_html_delivery",
         artifact,
-        {
-            "execute": True,
-            "idempotency_key": "wrong-readback",
-            "app_id": "app_example123",
-        },
+        _weak_receipt_request(execute=True, idempotency_key="wrong-readback"),
     )
     assert result["status"] == "unknown"
     assert result["readback_verified"] is False
@@ -346,11 +334,7 @@ def test_miaoda_publish_fails_closed_on_wrong_artifact_or_readback(
         registry.deliver(
             "miaoda_html_delivery",
             artifact,
-            {
-                "execute": False,
-                "idempotency_key": "oversize",
-                "app_id": "app_example123",
-            },
+            _weak_receipt_request(execute=False, idempotency_key="oversize"),
         )
 
 
@@ -380,11 +364,7 @@ def test_miaoda_access_scope_failure_does_not_erase_finished_release() -> None:
     ).deliver(
         "miaoda_html_delivery",
         artifact,
-        {
-            "execute": True,
-            "idempotency_key": "scope-readback-unavailable",
-            "app_id": "app_example123",
-        },
+        _weak_receipt_request(execute=True, idempotency_key="scope-readback-unavailable"),
     )
 
     assert result["status"] == "sent"

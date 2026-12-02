@@ -99,6 +99,14 @@ def run_cli_result(root: Path, *args: str, registry_path: Path, runtime: Path) -
     return result.returncode, json.loads(result.stdout)
 
 
+def _two_slot_budget(*, allowed_slots):
+    return {
+        "compute": 1.0,
+        "window_hours": 24,
+        "allowed_slots": allowed_slots,
+    }
+
+
 def write_fixture(root: Path, *, initialize: bool = True) -> tuple[Path, Path, Path]:
     project = root / "project"
     runtime = root / "runtime"
@@ -152,11 +160,7 @@ def write_fixture(root: Path, *, initialize: bool = True) -> tuple[Path, Path, P
                             "status": "connected-read-only",
                         },
                         "authority_sources": [],
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 2,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=2),
                     }
                 ],
             },
@@ -238,11 +242,7 @@ def write_monitor_fixture(root: Path) -> tuple[Path, Path, Path]:
                             "agent_model": "peer_v1",
                         },
                         "authority_sources": [],
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 5,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=5),
                         "control_plane": {
                             "self_repair": {
                                 "enabled": True,
@@ -318,11 +318,7 @@ def write_external_evidence_fixture(
             "status": "connected-read-only",
         },
         "authority_sources": [],
-        "quota": {
-            "compute": 1.0,
-            "window_hours": 24,
-            "allowed_slots": 5,
-        },
+        "quota": _two_slot_budget(allowed_slots=5),
     }
     if registry_waiting_on:
         registry_goal["waiting_on"] = "external_evidence"
@@ -409,11 +405,7 @@ def write_external_monitor_advancement_fixture(root: Path) -> tuple[Path, Path, 
                             "status": "connected-read-only",
                         },
                         "authority_sources": [],
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 5,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=5),
                     }
                 ],
             },
@@ -498,11 +490,7 @@ def write_scoped_future_external_monitor_fixture(root: Path) -> tuple[Path, Path
                             "agent_model": "peer_v1",
                         },
                         "authority_sources": [],
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 5,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=5),
                     }
                 ],
             },
@@ -583,11 +571,7 @@ def write_operator_gate_fixture(root: Path) -> tuple[Path, Path, Path]:
                         "authority_sources": [],
                         "waiting_on": "controller",
                         "operator_gate": "controller_opt_in",
-                        "quota": {
-                            "compute": 1.0,
-                            "window_hours": 24,
-                            "allowed_slots": 5,
-                        },
+                        "quota": _two_slot_budget(allowed_slots=5),
                     }
                 ],
             },

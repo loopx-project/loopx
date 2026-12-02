@@ -240,6 +240,17 @@ def _small_projection() -> dict[str, object]:
     }
 
 
+def _graph_result(nodes, edges):
+    return {
+        "ok": True,
+        "goal_id": "goal-public-fixture",
+        "source_event_count": len(nodes) + len(edges),
+        "nodes": nodes,
+        "edges": edges,
+        "findings": [],
+    }
+
+
 def _complex_projection() -> dict[str, object]:
     nodes = [_node("root", status="open", tags=["decision"])]
     edges = []
@@ -260,14 +271,7 @@ def _complex_projection() -> dict[str, object]:
         )
     )
     edges.append(_edge("root", "candidate"))
-    return {
-        "ok": True,
-        "goal_id": "goal-public-fixture",
-        "source_event_count": len(nodes) + len(edges),
-        "nodes": nodes,
-        "edges": edges,
-        "findings": [],
-    }
+    return _graph_result(nodes, edges)
 
 
 def _lane_projection() -> dict[str, object]:
@@ -316,14 +320,7 @@ def _lane_projection() -> dict[str, object]:
             "edge_type": "subtopic_of",
         },
     ]
-    return {
-        "ok": True,
-        "goal_id": "goal-public-fixture",
-        "source_event_count": len(nodes) + len(edges),
-        "nodes": nodes,
-        "edges": edges,
-        "findings": [],
-    }
+    return _graph_result(nodes, edges)
 
 
 def test_small_graph_keeps_canonical_only_and_complete() -> None:
@@ -527,14 +524,7 @@ def test_executive_view_suppresses_dense_hub_scaffolding_edges() -> None:
             "edge_type": "leads_to",
         }
     )
-    projection = {
-        "ok": True,
-        "goal_id": "goal-public-fixture",
-        "source_event_count": len(nodes) + len(edges),
-        "nodes": nodes,
-        "edges": edges,
-        "findings": [],
-    }
+    projection = _graph_result(nodes, edges)
 
     bundle = build_explore_presentation_bundle(projection)
 
@@ -570,18 +560,22 @@ def test_presentation_rejects_a_bounded_canonical_finding_projection() -> None:
         build_explore_presentation_bundle(projection)
 
 
+def _board_config():
+    return {
+        "board": {
+            "base_token": "PUBLIC_FIXTURE_BASE",
+            "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
+        }
+    }
+
+
 def test_visual_configuration_preserves_legacy_and_supports_stage_boards(
     tmp_path,
 ) -> None:
     config_path = tmp_path / "lark-explore.json"
     write_lark_explore_local_config(
         config_path,
-        {
-            "board": {
-                "base_token": "PUBLIC_FIXTURE_BASE",
-                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
-            }
-        },
+        _board_config(),
     )
     configure_lark_explore_visual_sink(
         config_path=config_path,
@@ -687,12 +681,7 @@ def test_visual_configuration_rejects_out_of_range_stage_capacity(tmp_path) -> N
     config_path = tmp_path / "lark-explore.json"
     write_lark_explore_local_config(
         config_path,
-        {
-            "board": {
-                "base_token": "PUBLIC_FIXTURE_BASE",
-                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
-            }
-        },
+        _board_config(),
     )
 
     with pytest.raises(ValueError, match="between 10 and 20"):
@@ -714,12 +703,7 @@ def test_visual_configuration_can_create_all_stage_boards_from_docx(tmp_path) ->
     config_path = tmp_path / "lark-explore.json"
     write_lark_explore_local_config(
         config_path,
-        {
-            "board": {
-                "base_token": "PUBLIC_FIXTURE_BASE",
-                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
-            }
-        },
+        _board_config(),
     )
 
     configure_lark_explore_visual_sink(
@@ -936,12 +920,7 @@ def test_visual_configuration_auto_create_plans_without_writes(tmp_path) -> None
     config_path = tmp_path / "lark-explore.json"
     write_lark_explore_local_config(
         config_path,
-        {
-            "board": {
-                "base_token": "PUBLIC_FIXTURE_BASE",
-                "tables": {"nodes": "tblN", "edges": "tblE", "findings": "tblF"},
-            }
-        },
+        _board_config(),
     )
 
     planned = configure_lark_explore_visual_sink(
@@ -1434,6 +1413,14 @@ def test_mermaid_visual_readback_retries_lark_doc_applying(
     assert delays == [0.25]
 
 
+def _successful_cli_result(payload):
+    return {
+        "returncode": 0,
+        "stdout": json.dumps(payload),
+        "stderr": "",
+    }
+
+
 def test_mermaid_visual_readback_retries_until_remote_marker_is_visible(
     tmp_path,
     monkeypatch,
@@ -1477,11 +1464,7 @@ def test_mermaid_visual_readback_retries_until_remote_marker_is_visible(
                     ]
                 },
             }
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+        return _successful_cli_result(payload)
 
     synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
@@ -1514,11 +1497,7 @@ def test_mermaid_visual_publish_fails_closed_when_remote_marker_is_missing(
             if "+query" in args
             else {"ok": True}
         )
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+        return _successful_cli_result(payload)
 
     synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
@@ -1528,6 +1507,15 @@ def test_mermaid_visual_publish_fails_closed_when_remote_marker_is_missing(
     assert synced["readback"]["performed"] is True
     assert synced["readback"]["verified"] is False
     assert "expected delivery marker" in synced["error"]
+
+
+def _published_marker_result(published_markers, token):
+    return {
+        "ok": True,
+        "data": {
+            "nodes": [{"text": {"text": published_markers.get(token, "")}}]
+        },
+    }
 
 
 def test_visual_sync_creates_one_document_section_and_board_per_missing_stage(
@@ -1603,17 +1591,8 @@ def test_visual_sync_creates_one_document_section_and_board_per_missing_stage(
             payload = {"ok": True}
         else:
             token = args[args.index("--whiteboard-token") + 1]
-            payload = {
-                "ok": True,
-                "data": {
-                    "nodes": [{"text": {"text": published_markers.get(token, "")}}]
-                },
-            }
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+            payload = _published_marker_result(published_markers, token)
+        return _successful_cli_result(payload)
 
     synced = sync_explore_visuals_to_lark(
         config,
@@ -1726,17 +1705,8 @@ def test_stage_document_recreates_configured_board_missing_from_document(
             payload = {"ok": True}
         else:
             token = args[args.index("--whiteboard-token") + 1]
-            payload = {
-                "ok": True,
-                "data": {
-                    "nodes": [{"text": {"text": published_markers.get(token, "")}}]
-                },
-            }
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+            payload = _published_marker_result(published_markers, token)
+        return _successful_cli_result(payload)
 
     synced = sync_explore_visuals_to_lark(
         config,
@@ -1865,17 +1835,8 @@ def test_stage_document_reconciliation_removes_all_stale_duplicate_sections(
             payload = {"ok": True}
         else:
             token = args[args.index("--whiteboard-token") + 1]
-            payload = {
-                "ok": True,
-                "data": {
-                    "nodes": [{"text": {"text": published_markers.get(token, "")}}]
-                },
-            }
-        return {
-            "returncode": 0,
-            "stdout": json.dumps(payload),
-            "stderr": "",
-        }
+            payload = _published_marker_result(published_markers, token)
+        return _successful_cli_result(payload)
 
     synced = sync_explore_visuals_to_lark(
         config,
@@ -2096,12 +2057,7 @@ def test_sync_issue_fix_explore_reports_visual_sync_when_whiteboard_target_chang
         return {
             "returncode": 0,
             "stdout": json.dumps(
-                {
-                    "ok": True,
-                    "data": {
-                        "nodes": [{"text": {"text": published_markers.get(token, "")}}]
-                    },
-                }
+                _published_marker_result(published_markers, token)
             ),
             "stderr": "",
         }

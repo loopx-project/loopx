@@ -336,6 +336,17 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     assert local_watch_row(runtime, actor, created_todo_id)["result_hash"] == first_hash
 
 
+def _exact_head_approval():
+    return {
+        "effective_verdict": "APPROVE",
+        "has_review_conflict": False,
+        "stale_review_count": 0,
+        "exact_head_reviews": [
+            {"author_login": "bob", "reviewer_declaration": "GPT-5.4", "verdict": "APPROVE", "valid_verdict_review": True, "state": "APPROVED"},
+        ],
+    }
+
+
 def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos(
     steward, tmp_path, monkeypatch,
 ) -> None:
@@ -416,14 +427,7 @@ def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos
                 "author": {"login": "alice"},
                 "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
                 "bypassed_gates": [],
-                "review_summary": {
-                    "effective_verdict": "APPROVE",
-                    "has_review_conflict": False,
-                    "stale_review_count": 0,
-                    "exact_head_reviews": [
-                        {"author_login": "bob", "reviewer_declaration": "GPT-5.4", "verdict": "APPROVE", "valid_verdict_review": True, "state": "APPROVED"},
-                    ],
-                },
+                "review_summary": _exact_head_approval(),
             },
             {
                 "number": 9102,
@@ -558,6 +562,40 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
     assert _normalize_steward_advancement_kernel_candidate({"work_evidence": "not-a-list"})["work_evidence"] == "not-a-list"
 
 
+def _pull_request_watch(actor):
+    return {
+        "goal_id": actor["goal_id"],
+        "agent_id": actor["agent_id"],
+        "target": "Track mergeable approved PRs on acme/widgets and emit one aggregated report.",
+        "target_key": "steward-gpt-mergeable-pr-monitor",
+        "task_repository": "acme/widgets",
+        "cadence": "every_2_hours",
+        "timezone": "Asia/Shanghai",
+        "stop_condition": "watch_only",
+        "signal_scope": {
+            "schema_version": "steward_signal_monitor_scope_v0",
+            "include_portfolio": False,
+            "include_inbox": False,
+            "pr_filter": {
+                "exclude_drafts": True,
+                "exclude_conflicting": True,
+                "effective_verdicts": ["APPROVE"],
+                "required_approver_declarations": ["GPT", "OpenAI"],
+            },
+        },
+    }
+
+
+def _failed_validation(*, result_kind, receipt):
+    return {
+        "ok": False,
+        "status": "failed",
+        "result_kind": result_kind,
+        "receipt": receipt,
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+    }
+
+
 def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retry_unwedges_once(
     steward, tmp_path, monkeypatch,
 ) -> None:
@@ -579,27 +617,7 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
     preview = actions.preview({
         "action_kind": "monitor.create",
         "summary": "Track mergeable approved PRs on acme/widgets and send one aggregated report",
-        "normalized_parameters": {
-            "goal_id": actor["goal_id"],
-            "agent_id": actor["agent_id"],
-            "target": "Track mergeable approved PRs on acme/widgets and emit one aggregated report.",
-            "target_key": "steward-gpt-mergeable-pr-monitor",
-            "task_repository": "acme/widgets",
-            "cadence": "every_2_hours",
-            "timezone": "Asia/Shanghai",
-            "stop_condition": "watch_only",
-            "signal_scope": {
-                "schema_version": "steward_signal_monitor_scope_v0",
-                "include_portfolio": False,
-                "include_inbox": False,
-                "pr_filter": {
-                    "exclude_drafts": True,
-                    "exclude_conflicting": True,
-                    "effective_verdicts": ["APPROVE"],
-                    "required_approver_declarations": ["GPT", "OpenAI"],
-                },
-            },
-        },
+        "normalized_parameters": _pull_request_watch(actor),
         "context": {"kind": "goal", "goal_id": actor["goal_id"]},
         "idempotency_key": "create-gpt-mergeable-pr-monitor-retry",
     })
@@ -629,18 +647,7 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
             "author": {"login": "alice"},
             "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
             "bypassed_gates": [],
-            "review_summary": {
-                "effective_verdict": "APPROVE",
-                "has_review_conflict": False,
-                "stale_review_count": 0,
-                "exact_head_reviews": [{
-                    "author_login": "bob",
-                    "reviewer_declaration": "GPT-5.4",
-                    "verdict": "APPROVE",
-                    "valid_verdict_review": True,
-                    "state": "APPROVED",
-                }],
-            },
+            "review_summary": _exact_head_approval(),
         }],
     })
     poll_turns = pump_steward_monitors(runtime)
@@ -665,13 +672,10 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
         "status": "completed",
         "completed_at": recent_completed,
         "response": {
-            "native_loopx": {
-                "ok": False,
-                "status": "failed",
-                "result_kind": "validation_failed",
-                "receipt": {"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
-                "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
-            },
+            "native_loopx": _failed_validation(
+                result_kind="validation_failed",
+                receipt={"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
+            ),
         },
     }
     monkeypatch.setattr(store, "turn_for_client", lambda s, cid: simulated_failed_turn if (s == actor["session_id"] and cid == base_client) else None)
@@ -713,13 +717,10 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
         status="completed",
         completed_at=completed_ts,
         response={
-            "native_loopx": {
-                "ok": False,
-                "status": "failed",
-                "result_kind": "validation_failed",
-                "receipt": {"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
-                "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
-            },
+            "native_loopx": _failed_validation(
+                result_kind="validation_failed",
+                receipt={"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
+            ),
         },
     )
     store.release_active_turn(sid, failed_turn["turn_id"], last_activity_at=completed_ts, last_error_code=None)
@@ -816,18 +817,10 @@ def test_resolve_advancement_turn_id_handles_selection_deferral_and_precommit_re
         "status": "completed",
         "completed_at": old_completed,
         "response": {
-            "native_loopx": {
-                "ok": False,
-                "status": "failed",
-                "result_kind": "validation_failed",
-                "receipt": {"commit_eligibility": {"writeback": False}},
-                "effects": {
-                    "host_invoked": True,
-                    "state_written": False,
-                    "quota_spent": False,
-                    "scheduler_acknowledged": False,
-                },
-            },
+            "native_loopx": _failed_validation(
+                result_kind="validation_failed",
+                receipt={"commit_eligibility": {"writeback": False}},
+            ),
         },
     }
 
@@ -891,27 +884,7 @@ def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_foll
     preview = actions.preview({
         "action_kind": "monitor.create",
         "summary": "Track mergeable approved PRs on acme/widgets and send one aggregated report",
-        "normalized_parameters": {
-            "goal_id": actor["goal_id"],
-            "agent_id": actor["agent_id"],
-            "target": "Track mergeable approved PRs on acme/widgets and emit one aggregated report.",
-            "target_key": "steward-gpt-mergeable-pr-monitor",
-            "task_repository": "acme/widgets",
-            "cadence": "every_2_hours",
-            "timezone": "Asia/Shanghai",
-            "stop_condition": "watch_only",
-            "signal_scope": {
-                "schema_version": "steward_signal_monitor_scope_v0",
-                "include_portfolio": False,
-                "include_inbox": False,
-                "pr_filter": {
-                    "exclude_drafts": True,
-                    "exclude_conflicting": True,
-                    "effective_verdicts": ["APPROVE"],
-                    "required_approver_declarations": ["GPT", "OpenAI"],
-                },
-            },
-        },
+        "normalized_parameters": _pull_request_watch(actor),
         "context": {"kind": "goal", "goal_id": actor["goal_id"]},
         "idempotency_key": "create-gpt-mergeable-pr-monitor-inline-replan",
     })
@@ -932,18 +905,7 @@ def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_foll
             "author": {"login": "alice"},
             "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
             "bypassed_gates": [],
-            "review_summary": {
-                "effective_verdict": "APPROVE",
-                "has_review_conflict": False,
-                "stale_review_count": 0,
-                "exact_head_reviews": [{
-                    "author_login": "bob",
-                    "reviewer_declaration": "GPT-5.4",
-                    "verdict": "APPROVE",
-                    "valid_verdict_review": True,
-                    "state": "APPROVED",
-                }],
-            },
+            "review_summary": _exact_head_approval(),
         }
 
     # Route governance replan vs advancement responses in fake_codex via a clean helper module.
@@ -1177,27 +1139,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
     preview = actions.preview({
         "action_kind": "monitor.create",
         "summary": "Track mergeable approved PRs on acme/widgets and send one aggregated report",
-        "normalized_parameters": {
-            "goal_id": actor["goal_id"],
-            "agent_id": actor["agent_id"],
-            "target": "Track mergeable approved PRs on acme/widgets and emit one aggregated report.",
-            "target_key": "steward-gpt-mergeable-pr-monitor",
-            "task_repository": "acme/widgets",
-            "cadence": "every_2_hours",
-            "timezone": "Asia/Shanghai",
-            "stop_condition": "watch_only",
-            "signal_scope": {
-                "schema_version": "steward_signal_monitor_scope_v0",
-                "include_portfolio": False,
-                "include_inbox": False,
-                "pr_filter": {
-                    "exclude_drafts": True,
-                    "exclude_conflicting": True,
-                    "effective_verdicts": ["APPROVE"],
-                    "required_approver_declarations": ["GPT", "OpenAI"],
-                },
-            },
-        },
+        "normalized_parameters": _pull_request_watch(actor),
         "context": {"kind": "goal", "goal_id": actor["goal_id"]},
         "idempotency_key": "create-gpt-mergeable-pr-ag-replan",
     })
@@ -1343,18 +1285,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
             "author": {"login": "alice"},
             "checks_summary": {"state": "SUCCESS", "total": 1, "passing": 1, "failing": 0, "pending": 0},
             "bypassed_gates": [],
-            "review_summary": {
-                "effective_verdict": "APPROVE",
-                "has_review_conflict": False,
-                "stale_review_count": 0,
-                "exact_head_reviews": [{
-                    "author_login": "bob",
-                    "reviewer_declaration": "GPT-5.4",
-                    "verdict": "APPROVE",
-                    "valid_verdict_review": True,
-                    "state": "APPROVED",
-                }],
-            },
+            "review_summary": _exact_head_approval(),
         }
 
     # Turn 1: settle first advancement so periodic_review_due threshold=1 is reached.
@@ -1509,18 +1440,10 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     base_token = advancement_turn_id(adv_todo)
     aged_completed = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
     zero_write_failure = {
-        "native_loopx": {
-            "ok": False,
-            "status": "failed",
-            "result_kind": "host_failure",
-            "receipt": {"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
-            "effects": {
-                "host_invoked": True,
-                "state_written": False,
-                "quota_spent": False,
-                "scheduler_acknowledged": False,
-            },
-        },
+        "native_loopx": _failed_validation(
+            result_kind="host_failure",
+            receipt={"commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False}},
+        ),
     }
     for tok in (base_token, base_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
         cid = native_steward_client_id(actor, tok)

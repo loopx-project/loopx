@@ -91,6 +91,14 @@ def _rows() -> list[dict[str, object]]:
     ]
 
 
+def _successful_check(*, name, status, conclusion):
+    return {
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+    }
+
+
 def _fake_run_gh_json(args: list[str], *, cwd: Path | None = None):
     if args[0] == "pr" and args[1] == "list":
         return _rows()
@@ -100,16 +108,8 @@ def _fake_run_gh_json(args: list[str], *, cwd: Path | None = None):
             [{"name": "build", "status": "IN_PROGRESS", "conclusion": ""}]
             if number == "2"
             else [
-                {
-                    "name": "pytest",
-                    "status": "COMPLETED",
-                    "conclusion": "SUCCESS",
-                },
-                {
-                    "name": "lint",
-                    "status": "COMPLETED",
-                    "conclusion": "FAILURE",
-                },
+                _successful_check(name="pytest", status="COMPLETED", conclusion="SUCCESS"),
+                _successful_check(name="lint", status="COMPLETED", conclusion="FAILURE"),
             ]
         )
         return {
@@ -569,16 +569,8 @@ def _merge_ready_pr(
             }
         ],
         "statusCheckRollup": [
-            {
-                "name": "Sign-off",
-                "status": "COMPLETED",
-                "conclusion": "SUCCESS",
-            },
-            {
-                "name": "merge-gate",
-                "status": "COMPLETED",
-                "conclusion": "SUCCESS",
-            },
+            _successful_check(name="Sign-off", status="COMPLETED", conclusion="SUCCESS"),
+            _successful_check(name="merge-gate", status="COMPLETED", conclusion="SUCCESS"),
         ],
     }
 
@@ -1199,16 +1191,8 @@ def test_merge_readiness_rejects_review_text_for_pre_update_head() -> None:
 def test_merge_readiness_rejects_red_pending_and_unresolved_remote_gates() -> None:
     pr = _merge_ready_pr()
     pr["statusCheckRollup"] = [
-        {
-            "name": "Sign-off",
-            "status": "COMPLETED",
-            "conclusion": "FAILURE",
-        },
-        {
-            "name": "merge-gate",
-            "status": "IN_PROGRESS",
-            "conclusion": "",
-        },
+        _successful_check(name="Sign-off", status="COMPLETED", conclusion="FAILURE"),
+        _successful_check(name="merge-gate", status="IN_PROGRESS", conclusion=""),
     ]
     blocked = merge_readiness_module.build_pr_merge_readiness_packet(
         pull_request=pr,
@@ -1296,16 +1280,8 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
             "conclusion": "",
             "startedAt": "2026-09-09T11:05:00Z",
         },
-        {
-            "name": "legacy-context",
-            "status": "COMPLETED",
-            "conclusion": "FAILURE",
-        },
-        {
-            "name": "legacy-context",
-            "status": "COMPLETED",
-            "conclusion": "SUCCESS",
-        },
+        _successful_check(name="legacy-context", status="COMPLETED", conclusion="FAILURE"),
+        _successful_check(name="legacy-context", status="COMPLETED", conclusion="SUCCESS"),
     ]
     blocked = merge_readiness_module.build_pr_merge_readiness_packet(
         pull_request=pr,

@@ -700,6 +700,17 @@ def test_settle_no_followup_invalid_explore_rejects_before_todo_mutation_and_rec
     assert settled_todo["no_followup"] is True
 
 
+def _successor_proposal():
+    return {
+        "schema_version": "turn_replan_successor_v0",
+        "mode": "create_successor",
+        "text": "Follow-up step",
+        "priority": "P1",
+        "action_kind": "implement",
+        "target_key": "followup-step",
+    }
+
+
 def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
     *,
     monkeypatch: pytest.MonkeyPatch,
@@ -729,14 +740,7 @@ def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
             "vision_unchanged_reason": "Same path.",
             "agent_vision_json": "",
             "progress_observation_json": "",
-            "replan_successor_json": json.dumps({
-                "schema_version": "turn_replan_successor_v0",
-                "mode": "create_successor",
-                "text": "Follow-up step",
-                "priority": "P1",
-                "action_kind": "implement",
-                "target_key": "followup-step",
-            }),
+            "replan_successor_json": json.dumps(_successor_proposal()),
             "summary": "Attempt writeback.",
             "work_evidence": ["artifact:plan"],
             "validation_evidence": ["check:plan"],
@@ -929,14 +933,7 @@ def test_create_successor_with_unmarked_durable_vision_change_fails_in_validatio
             "vision_unchanged_reason": "",
             "agent_vision_json": json.dumps(bad_vision),
             "progress_observation_json": "",
-            "replan_successor_json": json.dumps({
-                "schema_version": "turn_replan_successor_v0",
-                "mode": "create_successor",
-                "text": "Follow-up step",
-                "priority": "P1",
-                "action_kind": "implement",
-                "target_key": "followup-step",
-            }),
+            "replan_successor_json": json.dumps(_successor_proposal()),
             "summary": "Attempt create_successor with unmarked durable vision edit.",
             "work_evidence": ["artifact:plan"],
             "validation_evidence": ["check:plan"],
@@ -1366,14 +1363,7 @@ def _staged_successor_responder(req: Mapping[str, Any], _p: str, _s: dict[str, A
         "vision_unchanged_reason": "Same path.",
         "agent_vision_json": "",
         "progress_observation_json": "",
-        "replan_successor_json": json.dumps({
-            "schema_version": "turn_replan_successor_v0",
-            "mode": "create_successor",
-            "text": "Follow-up step",
-            "priority": "P1",
-            "action_kind": "implement",
-            "target_key": "followup-step",
-        }),
+        "replan_successor_json": json.dumps(_successor_proposal()),
         "summary": "Stage successor.",
         "work_evidence": ["artifact:plan"],
         "validation_evidence": ["check:plan"],
@@ -2781,14 +2771,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
             "validation_evidence": ["check:dsh-plan"],
         }
         if not mode["missing"]:
-            payload["replan_successor_json"] = json.dumps({
-                "schema_version": "turn_replan_successor_v0",
-                "mode": "create_successor",
-                "text": "Follow-up step",
-                "priority": "P1",
-                "action_kind": "implement",
-                "target_key": "followup-step",
-            })
+            payload["replan_successor_json"] = json.dumps(_successor_proposal())
         return {
             "session_id": kwargs["session_id"],
             "finish_reason": "stop",

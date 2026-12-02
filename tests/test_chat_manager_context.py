@@ -1654,17 +1654,8 @@ def test_current_external_scope_is_fresh_and_excludes_other_labels(
     assert reads == ["currently-authorized"]
 
 
-@pytest.mark.parametrize("mode", ["metadata_touch", "bound_steward_goal_added"])
-def test_remote_evidence_without_ssh_grants_recollects_on_concurrent_registry_update(
-    monkeypatch, tmp_path, mode
-):
-    """Non-Codex stewards pass remote_evidence=True; without SSH grants they still recover once."""
-    registry = tmp_path / "registry.json"
-    payload = {"goals": [{"id": "authorized", "goal_instance_id": "ginst_" + "a" * 32}]}
-    registry.write_text(json.dumps(payload))
-    collect = context.build_goal_portfolio
-    calls = []
-    session = {
+def _bound_manager_session(tmp_path):
+    return {
         "goal_id": "loopx-manager",
         "channel_id": "manager.external.native." + "b" * 24 + "." + "c" * 24,
         "steward_context": {
@@ -1680,6 +1671,19 @@ def test_remote_evidence_without_ssh_grants_recollects_on_concurrent_registry_up
             "goal_ids": ["authorized"],
         },
     }
+
+
+@pytest.mark.parametrize("mode", ["metadata_touch", "bound_steward_goal_added"])
+def test_remote_evidence_without_ssh_grants_recollects_on_concurrent_registry_update(
+    monkeypatch, tmp_path, mode
+):
+    """Non-Codex stewards pass remote_evidence=True; without SSH grants they still recover once."""
+    registry = tmp_path / "registry.json"
+    payload = {"goals": [{"id": "authorized", "goal_instance_id": "ginst_" + "a" * 32}]}
+    registry.write_text(json.dumps(payload))
+    collect = context.build_goal_portfolio
+    calls = []
+    session = _bound_manager_session(tmp_path)
 
     def racing_collection(**kwargs):
         result = collect(**kwargs)
@@ -1733,22 +1737,7 @@ def test_bound_steward_survives_repeated_sync_timestamp_churn_but_rejects_semant
     registry.write_text(json.dumps(payload))
     collect = context.build_goal_portfolio
     calls = []
-    session = {
-        "goal_id": "loopx-manager",
-        "channel_id": "manager.external.native." + "b" * 24 + "." + "c" * 24,
-        "steward_context": {
-            "kind": "bound_steward",
-            "project_ref": "a" * 24,
-            "workspace_path": str(tmp_path),
-            "audience": "bound_owner",
-            "grant": "portfolio_read",
-            "binding_id": "b" * 24,
-            "source_ref": "c" * 24,
-            "provider_ref": "d" * 24,
-            "operator_ref": "e" * 24,
-            "goal_ids": ["authorized"],
-        },
-    }
+    session = _bound_manager_session(tmp_path)
 
     def racing_collection(**kwargs):
         result = collect(**kwargs)

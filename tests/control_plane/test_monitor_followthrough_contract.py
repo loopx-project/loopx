@@ -707,17 +707,7 @@ def test_same_turn_material_monitor_poll_is_no_spend_closeout_before_successor(
     assert next_turn["selected_todo"]["todo_id"] == successor_id
 
 
-def test_receipt_bound_monitor_without_poll_stays_poll_due_after_reschedule(
-    tmp_path: Path,
-) -> None:
-    registry, runtime, _state = _write_fixture(tmp_path)
-    monitor = _add_monitor(
-        registry,
-        text="[P1] Poll a public release target before settlement.",
-        target_key="public-release:missing-poll",
-        next_due_at="2000-01-01T00:00:00+00:00",
-    )
-    turn_id = "2026-08-21T10:47:02.405Z"
+def _check_monitor_turn(turn_id, registry, runtime):
     guard_args = (
         "quota",
         "should-run",
@@ -739,6 +729,21 @@ def test_receipt_bound_monitor_without_poll_stays_poll_due_after_reschedule(
         registry_path=registry,
         runtime_root=runtime,
     )
+    return guard_args, guard
+
+
+def test_receipt_bound_monitor_without_poll_stays_poll_due_after_reschedule(
+    tmp_path: Path,
+) -> None:
+    registry, runtime, _state = _write_fixture(tmp_path)
+    monitor = _add_monitor(
+        registry,
+        text="[P1] Poll a public release target before settlement.",
+        target_key="public-release:missing-poll",
+        next_due_at="2000-01-01T00:00:00+00:00",
+    )
+    turn_id = "2026-08-21T10:47:02.405Z"
+    guard_args, guard = _check_monitor_turn(turn_id, registry, runtime)
     assert guard["selected_todo"]["todo_id"] == monitor["todo_id"]
 
     update_goal_todo(
@@ -790,27 +795,7 @@ def test_same_turn_unchanged_monitor_poll_is_already_settled(tmp_path: Path) -> 
         next_due_at="2000-01-01T00:00:00+00:00",
     )
     turn_id = "2026-08-21T10:48:02.405Z"
-    guard_args = (
-        "quota",
-        "should-run",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--runtime-profile",
-        "generic_cli",
-        "--turn-instance-id",
-        turn_id,
-        "--available-capability",
-        "network",
-        "--available-capability",
-        "external_evidence_poll",
-    )
-    guard = run_json_cli(
-        *guard_args,
-        registry_path=registry,
-        runtime_root=runtime,
-    )
+    guard_args, guard = _check_monitor_turn(turn_id, registry, runtime)
     assert guard["selected_todo"]["todo_id"] == monitor["todo_id"]
     poll = run_json_cli(
         "quota",

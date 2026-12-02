@@ -848,6 +848,23 @@ def _reconcile_started_invocation(arguments, started, writeback, spend):
     )
 
 
+def _settlement_receipt(*, settlement_identity):
+    return {
+        "ok": True,
+        "appended": True,
+        "settlement_identity": settlement_identity,
+    }
+
+
+def _effect_receipt(context):
+    return {
+        "ok": True,
+        "appended": True,
+        "settlement_identity": context["settlement_identity"],
+        "effect_receipt_digest": context["effect_receipt_digest"],
+    }
+
+
 def test_material_reconcile_writes_receipt_before_spending_and_replays(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -860,20 +877,11 @@ def test_material_reconcile_writes_receipt_before_spending_and_replays(
 
     def writeback(context: Mapping[str, object]) -> dict[str, object]:
         calls.append("writeback")
-        return {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": context["settlement_identity"],
-            "effect_receipt_digest": context["effect_receipt_digest"],
-        }
+        return _effect_receipt(context)
 
     def spend(context: Mapping[str, object]) -> dict[str, object]:
         calls.append("spend")
-        return {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": context["settlement_identity"],
-        }
+        return _settlement_receipt(settlement_identity=context["settlement_identity"])
 
     committed = _reconcile_started_invocation(arguments, started, writeback, spend)
     assert runtime_operations == [
@@ -1091,19 +1099,11 @@ def test_material_settlement_fails_closed_without_effect_receipt_writeback(
 
     def incomplete_writeback(context: Mapping[str, object]) -> dict[str, object]:
         calls.append("writeback")
-        return {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": context["settlement_identity"],
-        }
+        return _settlement_receipt(settlement_identity=context["settlement_identity"])
 
     def spend(context: Mapping[str, object]) -> dict[str, object]:
         calls.append("spend")
-        return {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": context["settlement_identity"],
-        }
+        return _settlement_receipt(settlement_identity=context["settlement_identity"])
 
     failed = reconcile_governed_external_capability(
         run_dir=arguments["run_dir"],
@@ -1124,12 +1124,7 @@ def test_material_settlement_fails_closed_without_effect_receipt_writeback(
 
     def complete_writeback(context: Mapping[str, object]) -> dict[str, object]:
         calls.append("writeback")
-        return {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": context["settlement_identity"],
-            "effect_receipt_digest": context["effect_receipt_digest"],
-        }
+        return _effect_receipt(context)
 
     committed = reconcile_governed_external_capability(
         run_dir=arguments["run_dir"],
@@ -1177,12 +1172,7 @@ def test_material_reconcile_resumes_at_spend_without_repeating_writeback(
 
     def writeback(context: Mapping[str, object]) -> dict[str, object]:
         calls.append("writeback")
-        return {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": context["settlement_identity"],
-            "effect_receipt_digest": context["effect_receipt_digest"],
-        }
+        return _effect_receipt(context)
 
     def spend(context: Mapping[str, object]) -> dict[str, object]:
         nonlocal spend_attempts
@@ -1220,20 +1210,11 @@ def test_material_reconcile_recovers_completion_after_pre_receipt_crash(
 
     def writeback(context: Mapping[str, object]) -> dict[str, object]:
         calls.append("writeback")
-        return {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": context["settlement_identity"],
-            "effect_receipt_digest": context["effect_receipt_digest"],
-        }
+        return _effect_receipt(context)
 
     def spend(context: Mapping[str, object]) -> dict[str, object]:
         calls.append("spend")
-        return {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": context["settlement_identity"],
-        }
+        return _settlement_receipt(settlement_identity=context["settlement_identity"])
 
     def crash_before_completion_receipt(
         path: Path,
@@ -1413,11 +1394,7 @@ def test_governed_capability_execution_shares_single_effect_runtime_request_scop
             "settlement_identity": ctx["settlement_identity"],
             "effect_receipt_digest": ctx["effect_receipt_digest"],
         },
-        spend=lambda ctx: {
-            "ok": True,
-            "appended": True,
-            "settlement_identity": ctx["settlement_identity"],
-        },
+        spend=lambda ctx: _settlement_receipt(settlement_identity=ctx["settlement_identity"]),
     )
     assert reconciled["status"] == "committed"
     assert len(reconcile_revisions) >= 2

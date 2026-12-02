@@ -778,8 +778,17 @@ def _fixture(
     return store, registry_path, runtime_root, binding_path, target_path
 
 
-def _prepare(store: ChatActionStore, registry_path: Path) -> dict[str, Any]:
-    payload = {
+def _finance_extension(*, revision):
+    return {
+        "extension_id": "loopx-finance-execution",
+        "protocol": "finance_operation_executor_v0",
+        "permission": "finance.operation.simulate",
+        "revision": revision,
+    }
+
+
+def _limit_order():
+    return {
         "schema_version": "finance_order_intent_v0",
         "asset": "SYNTH",
         "side": "buy",
@@ -793,6 +802,10 @@ def _prepare(store: ChatActionStore, registry_path: Path) -> dict[str, Any]:
         "maximum_fee": "0.10",
         "fee_unit": "TEST",
     }
+
+
+def _prepare(store: ChatActionStore, registry_path: Path) -> dict[str, Any]:
+    payload = _limit_order()
     service = ChatActionService(store=store, registry_path=registry_path)
     return service.preview(
         {
@@ -829,12 +842,7 @@ def _prepare(store: ChatActionStore, registry_path: Path) -> dict[str, Any]:
                     datetime.now(timezone.utc) + timedelta(hours=1)
                 ).isoformat(),
                 "authorized_principals": [f"lark:{OPERATOR_ID}"],
-                "executor": {
-                    "extension_id": "loopx-finance-execution",
-                    "protocol": "finance_operation_executor_v0",
-                    "permission": "finance.operation.simulate",
-                    "revision": "simulator-v0",
-                },
+                "executor": _finance_extension(revision="simulator-v0"),
             },
         }
     )
@@ -1424,24 +1432,23 @@ def test_effectful_card_makes_secondary_confirmation_explicit(
     assert "第二步确认" in button["confirm"]["text"]["content"]
 
 
+def _simulated_trade_projection():
+    return {
+        "schema_version": "loopx_operation_projection_v0",
+        "title": "Simulated trade request",
+        "subtitle": "Synthetic fixture",
+        "focus": "BUY 1 SYNTH @ 10 TEST",
+        "fields": [{"label": "Order", "value": "Limit · GTC"}],
+        "warning": "Simulation only.",
+        "simulated": True,
+    }
+
+
 def test_cli_preparation_previews_without_write_then_persists_canonical_proposal(
     tmp_path: Path,
 ) -> None:
     store, registry, runtime, _binding, _target = _fixture(tmp_path)
-    order = {
-        "schema_version": "finance_order_intent_v0",
-        "asset": "SYNTH",
-        "side": "buy",
-        "quantity": "1.00",
-        "quantity_unit": "SYNTH",
-        "order_type": "limit",
-        "limit_price": "10.00",
-        "price_unit": "TEST",
-        "time_in_force": "GTC",
-        "reduce_only": False,
-        "maximum_fee": "0.10",
-        "fee_unit": "TEST",
-    }
+    order = _limit_order()
     request_path = tmp_path / "operation.json"
     request_path.write_text(
         json.dumps(
@@ -1453,26 +1460,13 @@ def test_cli_preparation_previews_without_write_then_persists_canonical_proposal
                 "payload_ref": "finance-order:cli-fixture",
                 "payload": order,
                 "payload_digest": _digest(order),
-                "projection": {
-                    "schema_version": "loopx_operation_projection_v0",
-                    "title": "Simulated trade request",
-                    "subtitle": "Synthetic fixture",
-                    "focus": "BUY 1 SYNTH @ 10 TEST",
-                    "fields": [{"label": "Order", "value": "Limit · GTC"}],
-                    "warning": "Simulation only.",
-                    "simulated": True,
-                },
+                "projection": _simulated_trade_projection(),
                 "destination_account_ref": "account:simulation",
                 "expires_at": (
                     datetime.now(timezone.utc) + timedelta(hours=1)
                 ).isoformat(),
                 "authorized_principals": [f"lark:{OPERATOR_ID}"],
-                "executor": {
-                    "extension_id": "loopx-finance-execution",
-                    "protocol": "finance_operation_executor_v0",
-                    "permission": "finance.operation.simulate",
-                    "revision": "simulator-v0",
-                },
+                "executor": _finance_extension(revision="simulator-v0"),
             }
         ),
         encoding="utf-8",
@@ -1575,6 +1569,22 @@ def _handle_operation_callback(event, runtime, store, runner, executor):
     )
 
 
+def _filled_outcome(operation):
+    return {
+        "schema_version": "loopx_operation_outcome_v0",
+        "outcome": "simulated_filled",
+        "projection_verified": True,
+        "operation_id": operation["operation_id"],
+        "payload_digest": operation["payload_digest"],
+        "claim_id": operation["claim"]["claim_id"],
+        "executor_revision": operation["executor_revision"],
+        "summary": "Simulation completed without an external venue write.",
+        "simulation": True,
+        "external_write_performed": False,
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def test_delivery_callback_simulation_and_replay_share_one_claim(
     tmp_path: Path,
 ) -> None:
@@ -1608,19 +1618,7 @@ def test_delivery_callback_simulation_and_replay_share_one_claim(
         nonlocal execution_count
         execution_count += 1
         operation = claimed["operation"]
-        return {
-            "schema_version": "loopx_operation_outcome_v0",
-            "outcome": "simulated_filled",
-            "projection_verified": True,
-            "operation_id": operation["operation_id"],
-            "payload_digest": operation["payload_digest"],
-            "claim_id": operation["claim"]["claim_id"],
-            "executor_revision": operation["executor_revision"],
-            "summary": "Simulation completed without an external venue write.",
-            "simulation": True,
-            "external_write_performed": False,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _filled_outcome(operation)
 
     first = _handle_operation_callback(event, runtime, store, runner, executor)
     replay = _handle_operation_callback(event, runtime, store, runner, executor)
@@ -1669,19 +1667,7 @@ def test_microsecond_callback_completes_simulation_and_result_delivery(
 
     def executor(claimed: dict[str, Any]) -> dict[str, Any]:
         operation = claimed["operation"]
-        return {
-            "schema_version": "loopx_operation_outcome_v0",
-            "outcome": "simulated_filled",
-            "projection_verified": True,
-            "operation_id": operation["operation_id"],
-            "payload_digest": operation["payload_digest"],
-            "claim_id": operation["claim"]["claim_id"],
-            "executor_revision": operation["executor_revision"],
-            "summary": "Simulation completed without an external venue write.",
-            "simulation": True,
-            "external_write_performed": False,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _filled_outcome(operation)
 
     receipt = _handle_operation_callback(event, runtime, store, runner, executor)
 
@@ -1749,19 +1735,7 @@ def test_card_v2_normalized_readback_and_callback_fallback_complete_simulation(
         nonlocal execution_count
         execution_count += 1
         operation = claimed["operation"]
-        return {
-            "schema_version": "loopx_operation_outcome_v0",
-            "outcome": "simulated_filled",
-            "projection_verified": True,
-            "operation_id": operation["operation_id"],
-            "payload_digest": operation["payload_digest"],
-            "claim_id": operation["claim"]["claim_id"],
-            "executor_revision": operation["executor_revision"],
-            "summary": "Simulation completed without an external venue write.",
-            "simulation": True,
-            "external_write_performed": False,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _filled_outcome(operation)
 
     receipt = _handle_operation_callback(event, runtime, store, runner, executor)
     replay = _handle_operation_callback(event, runtime, store, runner, executor)
@@ -1827,19 +1801,7 @@ def test_provider_normalized_card_v2_callback_and_replay_complete_simulation(
         nonlocal execution_count
         execution_count += 1
         operation = claimed["operation"]
-        return {
-            "schema_version": "loopx_operation_outcome_v0",
-            "outcome": "simulated_filled",
-            "projection_verified": True,
-            "operation_id": operation["operation_id"],
-            "payload_digest": operation["payload_digest"],
-            "claim_id": operation["claim"]["claim_id"],
-            "executor_revision": operation["executor_revision"],
-            "summary": "Simulation completed without an external venue write.",
-            "simulation": True,
-            "external_write_performed": False,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _filled_outcome(operation)
 
     first = _handle_operation_callback(event, runtime, store, runner, executor)
     replay = _handle_operation_callback(event, runtime, store, runner, executor)
@@ -2188,26 +2150,13 @@ def test_prepare_rejects_stale_executor_revision_before_any_persistence(
                 "payload_ref": "finance-order:stale-fixture",
                 "payload": {"asset": "SYNTH"},
                 "payload_digest": _digest({"asset": "SYNTH"}),
-                "projection": {
-                    "schema_version": "loopx_operation_projection_v0",
-                    "title": "Simulated trade request",
-                    "subtitle": "Synthetic fixture",
-                    "focus": "BUY 1 SYNTH @ 10 TEST",
-                    "fields": [{"label": "Order", "value": "Limit · GTC"}],
-                    "warning": "Simulation only.",
-                    "simulated": True,
-                },
+                "projection": _simulated_trade_projection(),
                 "destination_account_ref": "account:simulation",
                 "expires_at": (
                     datetime.now(timezone.utc) + timedelta(hours=1)
                 ).isoformat(),
                 "authorized_principals": [f"lark:{OPERATOR_ID}"],
-                "executor": {
-                    "extension_id": "loopx-finance-execution",
-                    "protocol": "finance_operation_executor_v0",
-                    "permission": "finance.operation.simulate",
-                    "revision": "requested-v1",
-                },
+                "executor": _finance_extension(revision="requested-v1"),
             }
         ),
         encoding="utf-8",
@@ -2258,26 +2207,13 @@ def test_prepare_rejects_unresolvable_executor_without_private_leak(
                 "payload_ref": "finance-order:unavailable-fixture",
                 "payload": {"asset": "SYNTH"},
                 "payload_digest": _digest({"asset": "SYNTH"}),
-                "projection": {
-                    "schema_version": "loopx_operation_projection_v0",
-                    "title": "Simulated trade request",
-                    "subtitle": "Synthetic fixture",
-                    "focus": "BUY 1 SYNTH @ 10 TEST",
-                    "fields": [{"label": "Order", "value": "Limit · GTC"}],
-                    "warning": "Simulation only.",
-                    "simulated": True,
-                },
+                "projection": _simulated_trade_projection(),
                 "destination_account_ref": "account:simulation",
                 "expires_at": (
                     datetime.now(timezone.utc) + timedelta(hours=1)
                 ).isoformat(),
                 "authorized_principals": [f"lark:{OPERATOR_ID}"],
-                "executor": {
-                    "extension_id": "loopx-finance-execution",
-                    "protocol": "finance_operation_executor_v0",
-                    "permission": "finance.operation.simulate",
-                    "revision": "simulator-v0",
-                },
+                "executor": _finance_extension(revision="simulator-v0"),
             }
         ),
         encoding="utf-8",

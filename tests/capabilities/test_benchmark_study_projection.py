@@ -33,6 +33,16 @@ def _loopx_json(*args: str) -> dict[str, object]:
     return json.loads(result.stdout)
 
 
+def _requirement_metric(*, metric_name, role):
+    return {
+        "metric_name": metric_name,
+        "role": role,
+        "unit": "tests",
+        "higher_is_better": True,
+        "binary": False,
+    }
+
+
 def _manifest(*, four_arm: bool = False) -> dict[str, object]:
     factors = [{"factor_id": "orchestrator", "levels": ["goal", "loopx"]}]
     arms: list[dict[str, object]] = [
@@ -97,20 +107,8 @@ def _manifest(*, four_arm: bool = False) -> dict[str, object]:
         "arms": arms,
         "baseline_arm_id": "goal_plain",
         "metrics": [
-            {
-                "metric_name": "requirements_passed",
-                "role": "primary",
-                "unit": "tests",
-                "higher_is_better": True,
-                "binary": False,
-            },
-            {
-                "metric_name": "regressions_passed",
-                "role": "guardrail",
-                "unit": "tests",
-                "higher_is_better": True,
-                "binary": False,
-            },
+            _requirement_metric(metric_name="requirements_passed", role="primary"),
+            _requirement_metric(metric_name="regressions_passed", role="guardrail"),
             {
                 "metric_name": "reward",
                 "role": "guardrail",
@@ -264,6 +262,15 @@ def test_unavailable_auxiliary_metric_is_not_counted_as_a_binary_transition():
     }
 
 
+def _feature_score(*, value, total):
+    return {
+        "value": value,
+        "total": total,
+        "unit": "tests",
+        "higher_is_better": True,
+    }
+
+
 def _row(
     *,
     arm_id: str,
@@ -293,18 +300,8 @@ def _row(
         "primary_metric": "requirements_passed",
         "guardrail_metrics": ["regressions_passed", "reward"],
         "metrics": {
-            "requirements_passed": {
-                "value": feature,
-                "total": 10,
-                "unit": "tests",
-                "higher_is_better": True,
-            },
-            "regressions_passed": {
-                "value": 20,
-                "total": 20,
-                "unit": "tests",
-                "higher_is_better": True,
-            },
+            "requirements_passed": _feature_score(value=feature, total=10),
+            "regressions_passed": _feature_score(value=20, total=20),
             "reward": {"value": reward, "higher_is_better": True},
         },
         "countability": {
@@ -1257,20 +1254,8 @@ def _example_dashboard() -> dict[str, object]:
         ],
         "baseline_arm_id": "goal_plain",
         "metrics": [
-            {
-                "metric_name": "feature",
-                "role": "primary",
-                "unit": "tests",
-                "higher_is_better": True,
-                "binary": False,
-            },
-            {
-                "metric_name": "preservation",
-                "role": "guardrail",
-                "unit": "tests",
-                "higher_is_better": True,
-                "binary": False,
-            },
+            _requirement_metric(metric_name="feature", role="primary"),
+            _requirement_metric(metric_name="preservation", role="guardrail"),
             {
                 "metric_name": "reward",
                 "role": "guardrail",
@@ -1310,18 +1295,8 @@ def _example_dashboard() -> dict[str, object]:
             "metrics": {}
             if running
             else {
-                "feature": {
-                    "value": feature,
-                    "total": 10,
-                    "unit": "tests",
-                    "higher_is_better": True,
-                },
-                "preservation": {
-                    "value": 20,
-                    "total": 20,
-                    "unit": "tests",
-                    "higher_is_better": True,
-                },
+                "feature": _feature_score(value=feature, total=10),
+                "preservation": _feature_score(value=20, total=20),
                 "reward": {"value": reward, "higher_is_better": True},
             },
             "countability": {

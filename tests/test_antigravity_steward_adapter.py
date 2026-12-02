@@ -1348,17 +1348,21 @@ def test_another_native_input_is_neither_adopted_nor_cancelled(tmp_path, languag
     assert len([1 for method, _ in language_server["calls"] if method == "SendUserCascadeMessage"]) == 1
 
 
+def _completed_input_step():
+    return {
+        "type": "CORTEX_STEP_TYPE_USER_INPUT",
+        "status": "CORTEX_STEP_STATUS_DONE",
+        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
+    }
+
+
 def test_multistep_planner_responses_insert_paragraph_breaks_between_steps(tmp_path, language_server, monkeypatch):
     frames = [
         {
             "at": 1.0,
             "status": "CASCADE_RUN_STATUS_RUNNING",
             "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-                },
+                _completed_input_step(),
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
@@ -1379,11 +1383,7 @@ def test_multistep_planner_responses_insert_paragraph_breaks_between_steps(tmp_p
             "at": 2.0,
             "status": "CASCADE_RUN_STATUS_IDLE",
             "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-                },
+                _completed_input_step(),
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
@@ -1444,11 +1444,7 @@ def test_multistep_planner_responses_preserve_split_control_marker_across_steps(
             "at": 1.0,
             "status": "CASCADE_RUN_STATUS_RUNNING",
             "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-                },
+                _completed_input_step(),
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
@@ -1463,11 +1459,7 @@ def test_multistep_planner_responses_preserve_split_control_marker_across_steps(
             "at": 2.0,
             "status": "CASCADE_RUN_STATUS_IDLE",
             "steps": [
-                {
-                    "type": "CORTEX_STEP_TYPE_USER_INPUT",
-                    "status": "CORTEX_STEP_STATUS_DONE",
-                    "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-                },
+                _completed_input_step(),
                 {
                     "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
                     "status": "CORTEX_STEP_STATUS_DONE",
@@ -1879,11 +1871,7 @@ def test_repeated_native_error_plus_thinking_only_planner_retry_times_out_and_ca
 def test_default_antigravity_adapter_has_no_idle_timeout_across_silent_gaps(
     tmp_path, language_server, monkeypatch
 ) -> None:
-    user = {
-        "type": "CORTEX_STEP_TYPE_USER_INPUT",
-        "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-    }
+    user = _completed_input_step()
     silent = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
         "status": "CORTEX_STEP_STATUS_GENERATING",
@@ -1922,11 +1910,7 @@ def test_explicit_idle_timeout_allows_active_recovery_and_resets_error_fence_aft
     from loopx.capabilities.native_chat.antigravity_adapter import _turn_progress_snapshot
     from loopx.chat_agent import CodexChatAgentError
 
-    user = {
-        "type": "CORTEX_STEP_TYPE_USER_INPUT",
-        "status": "CORTEX_STEP_STATUS_DONE",
-        "metadata": {"sourceTrajectoryStepInfo": {"stepIndex": 0}},
-    }
+    user = _completed_input_step()
     err1 = {
         "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
         "status": "CORTEX_STEP_STATUS_DONE",

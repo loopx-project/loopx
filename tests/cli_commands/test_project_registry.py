@@ -1150,17 +1150,31 @@ def test_project_bind_session_selects_one_active_foreground_goal(
     ]
 
 
+def _completed_import(*, id, project_id, status):
+    return {
+        "id": id,
+        "project_id": project_id,
+        "status": status,
+    }
+
+
+def _atlas_project(tmp_path):
+    return {
+        "project_id": "atlas",
+        "project_kind": "work",
+        "knowledge_root": str(tmp_path / "atlas"),
+        "repository_bindings": [],
+        "external_locator_bindings": [],
+    }
+
+
 @pytest.mark.parametrize(
     ("goals", "error"),
     [
         ([], "goal_id is not registered"),
         (
             [
-                {
-                    "id": "atlas-import",
-                    "project_id": "atlas",
-                    "status": "complete",
-                }
+                _completed_import(id="atlas-import", project_id="atlas", status="complete")
             ],
             "foreground goal is not active",
         ),
@@ -1181,13 +1195,7 @@ def test_project_bind_session_rejects_invalid_foreground_goal_without_writing(
         "schema_version": "0.1",
         "registry_role": "global-local",
         "projects": [
-            {
-                "project_id": "atlas",
-                "project_kind": "work",
-                "knowledge_root": str(tmp_path / "atlas"),
-                "repository_bindings": [],
-                "external_locator_bindings": [],
-            }
+            _atlas_project(tmp_path)
         ],
         "goals": goals,
     }
@@ -1226,20 +1234,10 @@ def test_project_unbind_session_removes_only_the_expected_session(
         json.dumps(
             {
                 "projects": [
-                    {
-                        "project_id": "atlas",
-                        "project_kind": "work",
-                        "knowledge_root": str(tmp_path / "atlas"),
-                        "repository_bindings": [],
-                        "external_locator_bindings": [],
-                    }
+                    _atlas_project(tmp_path)
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "complete",
-                    }
+                    _completed_import(id="atlas-import", project_id="atlas", status="complete")
                 ],
                 "session_bindings": [
                     {
@@ -1299,25 +1297,11 @@ def test_project_unbind_session_is_idempotent_and_rejects_stale_goal(
         json.dumps(
             {
                 "projects": [
-                    {
-                        "project_id": "atlas",
-                        "project_kind": "work",
-                        "knowledge_root": str(tmp_path / "atlas"),
-                        "repository_bindings": [],
-                        "external_locator_bindings": [],
-                    }
+                    _atlas_project(tmp_path)
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "active",
-                    },
-                    {
-                        "id": "atlas-other",
-                        "project_id": "atlas",
-                        "status": "active",
-                    },
+                    _completed_import(id="atlas-import", project_id="atlas", status="active"),
+                    _completed_import(id="atlas-other", project_id="atlas", status="active"),
                 ],
                 "session_bindings": [
                     {
@@ -1390,11 +1374,7 @@ def test_project_commands_reject_malformed_session_bindings(
                     }
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "active",
-                    }
+                    _completed_import(id="atlas-import", project_id="atlas", status="active")
                 ],
                 "session_bindings": {},
             }
@@ -1453,25 +1433,11 @@ def test_project_resolve_uses_session_binding_and_goal_project_id(
         json.dumps(
             {
                 "projects": [
-                    {
-                        "project_id": "atlas",
-                        "project_kind": "work",
-                        "knowledge_root": str(tmp_path / "atlas"),
-                        "repository_bindings": [],
-                        "external_locator_bindings": [],
-                    }
+                    _atlas_project(tmp_path)
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "active",
-                    },
-                    {
-                        "id": "other-active-goal",
-                        "project_id": "atlas",
-                        "status": "active",
-                    },
+                    _completed_import(id="atlas-import", project_id="atlas", status="active"),
+                    _completed_import(id="other-active-goal", project_id="atlas", status="active"),
                 ],
                 "session_bindings": [
                     {
@@ -1567,11 +1533,7 @@ def test_project_resolve_stale_session_does_not_fall_through_to_repository(
                     }
                 ],
                 "goals": [
-                    {
-                        "id": "atlas-import",
-                        "project_id": "atlas",
-                        "status": "inactive",
-                    }
+                    _completed_import(id="atlas-import", project_id="atlas", status="inactive")
                 ],
                 "session_bindings": [
                     {
@@ -1970,11 +1932,7 @@ def test_project_resolve_uses_fixed_evidence_precedence(
                     },
                 ],
                 "goals": [
-                    {
-                        "id": "goal-session",
-                        "project_id": "project-session",
-                        "status": "active",
-                    }
+                    _completed_import(id="goal-session", project_id="project-session", status="active")
                 ],
                 "session_bindings": [
                     {

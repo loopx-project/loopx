@@ -920,20 +920,24 @@ def _vision_gap_with_generated_at(generated_at: str) -> list[dict[str, object]]:
     ]
 
 
+def _empty_agent_frontier():
+    return {
+        "open_count": 0,
+        "claimed_advancement_open_count": 0,
+        "current_agent_claimed_advancement_count": 0,
+        "unclaimed_priority_open_items": [],
+        "executable_backlog_items": [],
+        "claim_scope": {"other_agent_claimed_items": []},
+    }
+
+
 def test_fresh_replan_ack_settles_repeat_vision_gap_on_empty_frontier() -> None:
     gap_time = "2026-08-13T08:00:00+08:00"
     ack_time = "2026-08-13T09:00:00+08:00"
 
     obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary={"open_count": 1},
-        agent_todo_summary={
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        agent_todo_summary=_empty_agent_frontier(),
         work_lane_contract={"lane": "advancement_task", "must_attempt_work": True},
         agent_id="current-agent",
         existing_replan_obligation=None,
@@ -950,14 +954,7 @@ def test_stale_ack_does_not_settle_newer_vision_gap() -> None:
 
     obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary={"open_count": 0},
-        agent_todo_summary={
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        agent_todo_summary=_empty_agent_frontier(),
         work_lane_contract={"lane": "advancement_task", "must_attempt_work": True},
         agent_id="current-agent",
         existing_replan_obligation=None,
@@ -973,14 +970,7 @@ def test_rearmed_vision_obligation_rotates_acked_generation_identity() -> None:
 
     summaries = {
         "user_todo_summary": {"open_count": 0},
-        "agent_todo_summary": {
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        "agent_todo_summary": _empty_agent_frontier(),
         "work_lane_contract": {
             "lane": "advancement_task",
             "must_attempt_work": True,
@@ -1051,14 +1041,7 @@ def test_open_user_action_owns_empty_frontier_without_obligation() -> None:
             "open_count": 1,
             "gate_open_items": [],
         },
-        agent_todo_summary={
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        agent_todo_summary=_empty_agent_frontier(),
         work_lane_contract={"lane": "advancement_task", "must_attempt_work": True},
         agent_id="current-agent",
         existing_replan_obligation=None,
@@ -1073,14 +1056,7 @@ def test_old_vision_ack_does_not_cover_later_gap(delta_kind: str) -> None:
 
     obligation = derive_goal_frontier_replan_obligation_from_summaries(
         user_todo_summary={"open_count": 0},
-        agent_todo_summary={
-            "open_count": 0,
-            "claimed_advancement_open_count": 0,
-            "current_agent_claimed_advancement_count": 0,
-            "unclaimed_priority_open_items": [],
-            "executable_backlog_items": [],
-            "claim_scope": {"other_agent_claimed_items": []},
-        },
+        agent_todo_summary=_empty_agent_frontier(),
         work_lane_contract={"lane": "advancement_task", "must_attempt_work": True},
         agent_id="current-agent",
         existing_replan_obligation=None,

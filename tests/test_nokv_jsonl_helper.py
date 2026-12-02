@@ -502,18 +502,22 @@ def test_static_route_requires_positive_generation_and_epoch_before_sdk_call(
     assert static_calls == []
 
 
+def _etcd_client_config():
+    return {
+        "root_id": "a" * 32,
+        "routing": {
+            "kind": "etcd",
+            "endpoints": ["http://unused.invalid"],
+            "key_prefix": "/nokv/control",
+            "lease_ttl_seconds": 10,
+        },
+        "object_store": {"kind": "memory"},
+    }
+
+
 def _in_memory_etcd_client():
     return build_client(
-        {
-            "root_id": "a" * 32,
-            "routing": {
-                "kind": "etcd",
-                "endpoints": ["http://unused.invalid"],
-                "key_prefix": "/nokv/control",
-                "lease_ttl_seconds": 10,
-            },
-            "object_store": {"kind": "memory"},
-        }
+        _etcd_client_config()
     )
 
 
@@ -575,16 +579,7 @@ def test_unknown_config_keys_fail_before_any_sdk_object_is_constructed(
         RoutingConfig=RoutingConfig,
     )
     monkeypatch.setitem(sys.modules, "nokv", module)
-    config = {
-        "root_id": "a" * 32,
-        "routing": {
-            "kind": "etcd",
-            "endpoints": ["http://unused.invalid"],
-            "key_prefix": "/nokv/control",
-            "lease_ttl_seconds": 10,
-        },
-        "object_store": {"kind": "memory"},
-    }
+    config = _etcd_client_config()
     secret_marker = "must-not-appear"
     if unknown_location == "top":
         config["routing_typo"] = secret_marker
@@ -722,16 +717,7 @@ def test_open_handshake_reports_the_qualified_sdk_contract(
             {
                 "request_id": "open-a",
                 "operation": "open",
-                "config": {
-                    "root_id": "a" * 32,
-                    "routing": {
-                        "kind": "etcd",
-                        "endpoints": ["http://unused.invalid"],
-                        "key_prefix": "/nokv/control",
-                        "lease_ttl_seconds": 10,
-                    },
-                    "object_store": {"kind": "memory"},
-                },
+                "config": _etcd_client_config(),
             }
         )
         + "\n"

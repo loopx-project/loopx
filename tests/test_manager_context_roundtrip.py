@@ -1047,10 +1047,7 @@ def test_legacy_route_is_recovered_only_from_exact_persisted_chat_receipt(flow):
     )
 
 
-def test_ambiguous_provider_write_is_not_blindly_resent(flow):
-    root, registry, store, create = flow
-    _, _, r = create(True)
-    rid = r["request_id"]
+def _adopt_research_reply(root, rid):
     acknowledge(root, "research", "worker", rid, "adopt", "Checked")
     report(
         root,
@@ -1060,6 +1057,13 @@ def test_ambiguous_provider_write_is_not_blindly_resent(flow):
         "conclusion",
         "Processed with a recorded validation result.",
     )
+
+
+def test_ambiguous_provider_write_is_not_blindly_resent(flow):
+    root, registry, store, create = flow
+    _, _, r = create(True)
+    rid = r["request_id"]
+    _adopt_research_reply(root, rid)
     calls = []
 
     def ambiguous(*args):
@@ -1147,6 +1151,16 @@ def test_accepted_return_with_missing_original_route_terminates_without_resend(f
     assert sender.sends == 1 and path.read_bytes() == saved
 
 
+def _provider_reply_attempt():
+    return {
+        "schema_version": "manager_return_delivery_attempt_v0",
+        "provider": "lark",
+        "message_ref": "om_provider_reply",
+        "intent_digest": "sha256:" + "a" * 64,
+        "provider_receipt": "sha256:" + "b" * 64,
+    }
+
+
 def test_known_provider_locator_is_verified_after_restart_without_resend(flow, monkeypatch):
     from loopx.capabilities.manager_context import roundtrip
 
@@ -1162,15 +1176,7 @@ def test_known_provider_locator_is_verified_after_restart_without_resend(flow, m
     root, registry, store, create = flow
     session, _, receipt = create(True)
     rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(
-        root,
-        "research",
-        "worker",
-        rid,
-        "conclusion",
-        "Processed with a recorded validation result.",
-    )
+    _adopt_research_reply(root, rid)
 
     class Transport:
         def __init__(self):
@@ -1180,13 +1186,7 @@ def test_known_provider_locator_is_verified_after_restart_without_resend(flow, m
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             self.send_calls += 1
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             raise RuntimeError("synthetic process interruption after provider send")
 
@@ -1765,13 +1765,7 @@ def test_provider_verification_outage_retries_read_only_without_resend(flow):
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             self.send_calls += 1
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             return {"external_write_performed": True, "reply_verified": False}
 
@@ -1843,13 +1837,7 @@ def test_provider_verification_stops_after_return_authority_revocation(flow):
 
         def send_with_attempt(self, route, session, turn, text, record_attempt):
             record_attempt(
-                {
-                    "schema_version": "manager_return_delivery_attempt_v0",
-                    "provider": "lark",
-                    "message_ref": "om_provider_reply",
-                    "intent_digest": "sha256:" + "a" * 64,
-                    "provider_receipt": "sha256:" + "b" * 64,
-                }
+                _provider_reply_attempt()
             )
             return {"external_write_performed": True, "reply_verified": False}
 
@@ -1910,13 +1898,7 @@ def test_legacy_verification_required_without_locator_is_never_resent(flow):
 
 
 def accepted_attempt():
-    return {
-        "schema_version": "manager_return_delivery_attempt_v0",
-        "provider": "lark",
-        "message_ref": "om_provider_reply",
-        "intent_digest": "sha256:" + "a" * 64,
-        "provider_receipt": "sha256:" + "b" * 64,
-    }
+    return _provider_reply_attempt()
 
 
 @pytest.mark.parametrize(
@@ -2187,15 +2169,7 @@ def test_provider_write_without_a_locator_is_terminal_and_not_repeated(flow):
     root, registry, store, create = flow
     session, _, receipt = create(True)
     rid = receipt["request_id"]
-    acknowledge(root, "research", "worker", rid, "adopt", "Checked")
-    report(
-        root,
-        "research",
-        "worker",
-        rid,
-        "conclusion",
-        "Processed with a recorded validation result.",
-    )
+    _adopt_research_reply(root, rid)
 
     class Transport:
         def __init__(self):

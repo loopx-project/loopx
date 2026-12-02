@@ -1303,6 +1303,23 @@ def test_existing_target_cli_bin_has_priority_for_connection(tmp_path: Path) -> 
     assert {call[0] for call in state["calls"]} == {"target-lark-cli"}
 
 
+def _unaddressed_result(*, reason):
+    return {
+        "matched": False,
+        "reason": reason,
+        "route": None,
+    }
+
+
+def _topic_message(*, chat_id, root_id, mentioned):
+    return {
+        "chat_id": chat_id,
+        "root_id": root_id,
+        "message_id": "om_incoming",
+        "mentioned": mentioned,
+    }
+
+
 def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> None:
     state: dict[str, Any] = {}
     runner = _runner(state)
@@ -1313,28 +1330,14 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
     unmentioned_decision = decide_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
         binding_payloads={"goal-alpha": read_goal_channel_binding(binding_path)},
-        event={
-            "chat_id": CHAT_ID,
-            "root_id": "om_topic_alpha",
-            "message_id": "om_incoming",
-            "mentioned": False,
-        },
+        event=_topic_message(chat_id=CHAT_ID, root_id="om_topic_alpha", mentioned=False),
     )
-    assert unmentioned_decision == {
-        "matched": False,
-        "reason": "not_addressed",
-        "route": None,
-    }
+    assert unmentioned_decision == _unaddressed_result(reason="not_addressed")
 
     unmentioned = route_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
         binding_payloads={"goal-alpha": read_goal_channel_binding(binding_path)},
-        event={
-            "chat_id": CHAT_ID,
-            "root_id": "om_topic_alpha",
-            "message_id": "om_incoming",
-            "mentioned": False,
-        },
+        event=_topic_message(chat_id=CHAT_ID, root_id="om_topic_alpha", mentioned=False),
     )
     assert unmentioned is None
 
@@ -1355,11 +1358,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
             "content": "@LoopX Mew hello",
         },
     )
-    assert invalid == {
-        "matched": False,
-        "reason": "invalid_routing_state",
-        "route": None,
-    }
+    assert invalid == _unaddressed_result(reason="invalid_routing_state")
 
     # Legacy bindings without capture_scope still derive it from incoming_mode.
     all_binding = read_goal_channel_binding(binding_path)
@@ -1373,12 +1372,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
     unmentioned_all_mode = route_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
         binding_payloads={"goal-alpha": all_binding},
-        event={
-            "chat_id": CHAT_ID,
-            "root_id": "om_topic_alpha",
-            "message_id": "om_incoming",
-            "mentioned": False,
-        },
+        event=_topic_message(chat_id=CHAT_ID, root_id="om_topic_alpha", mentioned=False),
     )
     assert unmentioned_all_mode is not None
     assert unmentioned_all_mode["goal_id"] == "goal-alpha"
@@ -1409,11 +1403,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
             "mentions": [{"name": "Alice", "id": "ou_alice_999"}],
         },
     )
-    assert other_user_decision == {
-        "matched": False,
-        "reason": "not_addressed",
-        "route": None,
-    }
+    assert other_user_decision == _unaddressed_result(reason="not_addressed")
 
     all_mention_decision = decide_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
@@ -1426,11 +1416,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
             "mentions": [{"key": "@_all", "name": "所有人"}],
         },
     )
-    assert all_mention_decision == {
-        "matched": False,
-        "reason": "not_addressed",
-        "route": None,
-    }
+    assert all_mention_decision == _unaddressed_result(reason="not_addressed")
 
     unrelated_mentions_decision = decide_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
@@ -1443,11 +1429,7 @@ def test_routes_bound_topic_messages_and_replies_in_thread(tmp_path: Path) -> No
             "mentions": [{"name": "Bob", "id": "ou_bob_888"}],
         },
     )
-    assert unrelated_mentions_decision == {
-        "matched": False,
-        "reason": "not_addressed",
-        "route": None,
-    }
+    assert unrelated_mentions_decision == _unaddressed_result(reason="not_addressed")
 
     route = route_lark_topic_event(
         target_payload=read_goal_channel_targets(target_path),
@@ -1613,21 +1595,11 @@ def test_topic_route_decision_reports_safe_reason_codes(tmp_path: Path) -> None:
     cases = [
         ({"chat_id": CHAT_ID}, "invalid_event"),
         (
-            {
-                "chat_id": "oc_other_fixture",
-                "root_id": "om_topic_alpha",
-                "message_id": "om_incoming",
-                "mentioned": True,
-            },
+            _topic_message(chat_id="oc_other_fixture", root_id="om_topic_alpha", mentioned=True),
             "chat_mismatch",
         ),
         (
-            {
-                "chat_id": CHAT_ID,
-                "root_id": "om_other_topic",
-                "message_id": "om_incoming",
-                "mentioned": True,
-            },
+            _topic_message(chat_id=CHAT_ID, root_id="om_other_topic", mentioned=True),
             "topic_mismatch",
         ),
         (
@@ -1756,11 +1728,7 @@ def test_configured_chat_all_fails_closed_when_multiple_goal_routes_match(
         },
     )
 
-    assert decision == {
-        "matched": False,
-        "reason": "route_ambiguous",
-        "route": None,
-    }
+    assert decision == _unaddressed_result(reason="route_ambiguous")
 
 
 def test_disconnect_removes_only_the_selected_goal_topic(tmp_path: Path) -> None:
@@ -2141,11 +2109,7 @@ def test_connection_readback_and_event_route_share_persisted_mode_rules(
     if expected is None:
         assert rows[0]["reply_ready"] is False
         assert rows[0]["health_error_code"] == "invalid_routing_state"
-        assert decision == {
-            "matched": False,
-            "reason": "invalid_routing_state",
-            "route": None,
-        }
+        assert decision == _unaddressed_result(reason="invalid_routing_state")
     else:
         assert rows[0]["reply_ready"] is True
         assert decision["matched"] is True
@@ -2673,6 +2637,14 @@ def test_manager_routes_structured_mentions_without_fabricating_a_topic(
     assert context_decision["route"]["capture_scope"] == "configured_chat_all"
 
 
+def _manager_mention(*, message_id):
+    return {
+        "chat_id": CHAT_ID,
+        "message_id": message_id,
+        "mentions": [{"id": APP_ID}],
+    }
+
+
 def test_manager_waits_for_actual_turn_in_its_own_audience_session(
     tmp_path: Path,
 ) -> None:
@@ -2683,11 +2655,7 @@ def test_manager_waits_for_actual_turn_in_its_own_audience_session(
     decision = decide_lark_topic_event(
         target_payload=read_goal_channel_targets(kwargs["target_path"]),
         binding_payloads={"goal-alpha": bindings},
-        event={
-            "chat_id": CHAT_ID,
-            "message_id": "om_manager_request",
-            "mentions": [{"id": APP_ID}],
-        },
+        event=_manager_mention(message_id="om_manager_request"),
     )
     route = {
         **decision["route"],
@@ -2770,11 +2738,7 @@ def test_ambiguous_manager_does_not_fan_out(tmp_path: Path) -> None:
         binding_payloads={
             "goal-alpha": read_goal_channel_binding(kwargs["binding_path"])
         },
-        event={
-            "chat_id": CHAT_ID,
-            "message_id": "om_request",
-            "mentions": [{"id": APP_ID}],
-        },
+        event=_manager_mention(message_id="om_request"),
     )
     assert decision == {"matched": False, "reason": "route_ambiguous", "route": None}
 
@@ -2920,11 +2884,7 @@ def test_manager_read_scope_follows_live_authorized_connection(tmp_path, mutatio
     decision = decide_lark_topic_event(
         target_payload=targets,
         binding_payloads={"goal-alpha": bindings},
-        event={
-            "chat_id": CHAT_ID,
-            "message_id": "om_scope_read",
-            "mentions": [{"id": APP_ID}],
-        },
+        event=_manager_mention(message_id="om_scope_read"),
     )
     route = decision["route"]
     session = {
@@ -3023,11 +2983,7 @@ def test_a_manager_connection_runs_on_the_executor_this_machine_selected(
         return decide_lark_topic_event(
             target_payload=read_goal_channel_targets(kwargs["target_path"]),
             binding_payloads={"goal-alpha": bindings},
-            event={
-                "chat_id": CHAT_ID,
-                "message_id": "om_manager_machine_endpoint",
-                "mentions": [{"id": APP_ID}],
-            },
+            event=_manager_mention(message_id="om_manager_machine_endpoint"),
             runtime_root=runtime_root,
         )["route"]
 
@@ -3101,11 +3057,7 @@ def test_an_authorized_manager_session_must_run_on_the_machine_executor(
     route = decide_lark_topic_event(
         target_payload=targets,
         binding_payloads={"goal-alpha": bindings},
-        event={
-            "chat_id": CHAT_ID,
-            "message_id": "om_manager_stale_session",
-            "mentions": [{"id": APP_ID}],
-        },
+        event=_manager_mention(message_id="om_manager_stale_session"),
         runtime_root=runtime_root,
     )["route"]
     snapshot = {"target_payload": targets, "binding_payloads": {"goal-alpha": bindings}}

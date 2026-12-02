@@ -651,6 +651,14 @@ def _chat_actions(tmp_path, global_registry):
     )
 
 
+def _owner_stop_request(*, goal_id, operation):
+    return {
+        "goal_id": goal_id,
+        "operation": operation,
+        "reason": "Owner confirmed from the workspace",
+    }
+
+
 def test_owner_confirmed_typed_action_stops_goal(
     connected_registries: tuple[Path, Path], tmp_path: Path
 ) -> None:
@@ -660,11 +668,7 @@ def test_owner_confirmed_typed_action_stops_goal(
         {
             "action_kind": "goal.lifecycle",
             "summary": "Stop a Goal",
-            "normalized_parameters": {
-                "goal_id": "goal-one",
-                "operation": "stop",
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation="stop"),
             "context": {"kind": "goal_directory"},
             "idempotency_key": "stop-goal-one",
         }
@@ -771,11 +775,7 @@ def test_owner_confirmed_lifecycle_action_rejects_a_changed_source_registry(
         {
             "action_kind": "goal.lifecycle",
             "summary": f"{operation.title()} a Goal",
-            "normalized_parameters": {
-                "goal_id": "goal-one",
-                "operation": operation,
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation=operation),
             "context": {"kind": "goal_directory"},
             "idempotency_key": f"{operation}-goal-one-before-source-change",
         }
@@ -808,11 +808,7 @@ def test_owner_confirmed_lifecycle_action_rejects_equal_content_source_route_cha
         {
             "action_kind": "goal.lifecycle",
             "summary": "Stop a Goal",
-            "normalized_parameters": {
-                "goal_id": "goal-one",
-                "operation": "stop",
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation="stop"),
             "context": {"kind": "goal_directory"},
             "idempotency_key": "stop-goal-one-before-source-route-change",
         }
@@ -849,11 +845,7 @@ def test_owner_confirmed_lifecycle_action_rechecks_source_inside_write_lock(
         {
             "action_kind": "goal.lifecycle",
             "summary": "Stop a Goal",
-            "normalized_parameters": {
-                "goal_id": "goal-one",
-                "operation": "stop",
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation="stop"),
             "context": {"kind": "goal_directory"},
             "idempotency_key": "stop-goal-one-before-lock-race",
         }
@@ -906,11 +898,7 @@ def test_owner_confirmed_lifecycle_action_rechecks_route_before_execute(
         {
             "action_kind": "goal.lifecycle",
             "summary": "Stop a Goal",
-            "normalized_parameters": {
-                "goal_id": "goal-one",
-                "operation": "stop",
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation="stop"),
             "context": {"kind": "goal_directory"},
             "idempotency_key": "stop-goal-one-before-execute-route-race",
         }
@@ -1007,11 +995,7 @@ def test_owner_confirmed_lifecycle_action_does_not_recover_across_route_change(
         {
             "action_kind": "goal.lifecycle",
             "summary": "Stop a Goal",
-            "normalized_parameters": {
-                "goal_id": "goal-one",
-                "operation": "stop",
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation="stop"),
             "context": {"kind": "goal_directory"},
             "idempotency_key": "stop-goal-one-before-route-recovery",
         }
@@ -1051,11 +1035,7 @@ def test_owner_confirmed_lifecycle_action_recovers_after_committed_stop(
         {
             "action_kind": "goal.lifecycle",
             "summary": "Stop a Goal",
-            "normalized_parameters": {
-                "goal_id": "goal-one",
-                "operation": "stop",
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation="stop"),
             "context": {"kind": "goal_directory"},
             "idempotency_key": "stop-goal-one-response-loss",
         }
@@ -1245,11 +1225,7 @@ def test_owner_confirmed_typed_action_deletes_stopped_goal(
         {
             "action_kind": "goal.lifecycle",
             "summary": "Delete a stopped Goal",
-            "normalized_parameters": {
-                "goal_id": "goal-one",
-                "operation": "delete",
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="goal-one", operation="delete"),
             "context": {"kind": "goal_directory"},
             "idempotency_key": "delete-goal-one",
         }
@@ -1875,11 +1851,7 @@ def test_owner_confirmed_typed_action_stops_orphaned_global_goal(
         {
             "action_kind": "goal.lifecycle",
             "summary": "Stop an orphaned Goal",
-            "normalized_parameters": {
-                "goal_id": "orphaned-goal",
-                "operation": "stop",
-                "reason": "Owner confirmed from the workspace",
-            },
+            "normalized_parameters": _owner_stop_request(goal_id="orphaned-goal", operation="stop"),
             "context": {"kind": "goal_directory"},
             "idempotency_key": "stop-orphaned-goal",
         }

@@ -60,6 +60,19 @@ def _setup_fixture_bot(registry, registry_path, binding_path):
     )
 
 
+def _chat_membership():
+    return {
+        "chats": [
+            {
+                "chatId": "chat-fixture",
+                "memberBots": [
+                    {"larkAppId": "bot-fixture", "inChat": True, "oncallChat": None}
+                ],
+            }
+        ]
+    }
+
+
 def test_botmux_runtime_facade_preserves_monkeypatch_seams_and_exports(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -99,16 +112,7 @@ def test_botmux_runtime_facade_preserves_monkeypatch_seams_and_exports(
                 ]
             }
         if path == "/api/groups":
-            return {
-                "chats": [
-                    {
-                        "chatId": "chat-fixture",
-                        "memberBots": [
-                            {"larkAppId": "bot-fixture", "inChat": True, "oncallChat": None}
-                        ],
-                    }
-                ]
-            }
+            return _chat_membership()
         if path == "/api/trigger":
             return {"ok": True, "action": "dry_run"}
         raise AssertionError(f"unexpected path: {path}")
@@ -187,20 +191,7 @@ def _setup_fixture_binding(
                 ]
             }
         if path == "/api/groups":
-            return {
-                "chats": [
-                    {
-                        "chatId": "chat-fixture",
-                        "memberBots": [
-                            {
-                                "larkAppId": "bot-fixture",
-                                "inChat": True,
-                                "oncallChat": None,
-                            }
-                        ],
-                    }
-                ]
-            }
+            return _chat_membership()
         if path == "/api/trigger":
             body = cast(Mapping[str, object], kwargs["payload"])
             options = cast(Mapping[str, object], body["options"])
