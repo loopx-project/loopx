@@ -462,3 +462,264 @@ def test_premerge_cleans_shared_compile_cache_on_exception_and_surfaces_cleanup_
     assert any("readonly compile cache" in str(item.get("reason")) for item in failed_gate["cleanup_failures"])
     assert "readonly compile cache" in render_premerge_validation_gate_markdown(failed_gate)
     assert runner._ACTIVE_NODE_COMPILE_CACHE.get() is None
+
+
+def test_downgrade_preserves_suite_guard_and_cleanup_failures_and_refreshes_reused_advisory() -> None:
+    assert premerge.TERMINAL_REUSABLE_STATUSES is runner.TERMINAL_REUSABLE_STATUSES
+
+    ratchet_check = {
+        "ok": False,
+        "status": "failed",
+        "returncode": 1,
+        "command": f"python3 {runner.MAINTAINABILITY_RATCHET_SCRIPT}",
+        "normalized": {
+            "ok": True,
+            "script": runner.MAINTAINABILITY_RATCHET_SCRIPT,
+            "argv": ["python3", runner.MAINTAINABILITY_RATCHET_SCRIPT],
+        },
+        "maintainability_failure_paths": ["loopx/unrelated_legacy_module.py"],
+    }
+    guard_failure = {
+        "schema_version": runner.CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION,
+        "status": "failed_tracked_side_effect",
+        "ok": False,
+        "reason": "parallel smoke-suite run produced tracked side effects",
+        "tracked_side_effects": ["tracked.txt"],
+    }
+    cleanup_failure = {
+        "ok": False,
+        "status": "failed",
+        "reason": "Node compile cache cleanup failed",
+    }
+    run_with_suite_failures: dict[str, Any] = {
+        "ok": False,
+        "status": "failed",
+        "failure_count": 3,
+        "tracked_side_effect_failure_count": 1,
+        "side_effect_guard": {
+            "enforced": True,
+            "git_status_ok": True,
+            "git_status_final_ok": True,
+            "tracked_side_effects": ["tracked.txt"],
+        },
+        "cleanup_failures": [cleanup_failure],
+        "selected_checks": [ratchet_check],
+        "failures": [ratchet_check, guard_failure, cleanup_failure],
+    }
+
+    adjusted = premerge.downgrade_inherited_baseline_failures(
+        run_with_suite_failures,
+        changed_files=["loopx/canary/premerge.py"],
+    )
+    assert adjusted is not None
+    assert ratchet_check["status"] == "advisory_inherited_failure"
+    assert ratchet_check["ok"] is True
+    assert adjusted["ok"] is False
+    assert adjusted["status"] == "failed"
+    assert adjusted["failure_count"] == 2
+    assert adjusted["advisory_failure_count"] == 1
+    assert any(
+        item.get("schema_version") == runner.CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION
+        for item in adjusted["failures"]
+    )
+    assert any(item is cleanup_failure for item in adjusted["failures"])
+
+    gate = premerge._gate_status(
+        execute=True,
+        changed_files=["loopx/canary/premerge.py"],
+        direct_checks=[],
+        catalog_run=adjusted,
+        risk_profile_run=None,
+        boundary_run=None,
+        manual_holds=[],
+    )
+    assert gate["status"] == "failed"
+    assert gate["merge_gate_passed"] is False
+
+    # Reused advisory check in risk_profile_run (changed_any=False) must still refresh advisory_failure_count.
+    reused_risk_run: dict[str, Any] = {
+        "ok": True,
+        "failure_count": 0,
+        "selected_checks": [
+            {
+                **ratchet_check,
+                "reused": True,
+                "reused_from_section": "catalog_canaries",
+            }
+        ],
+        "failures": [],
+    }
+    refreshed = premerge.downgrade_inherited_baseline_failures(
+        reused_risk_run,
+        changed_files=["loopx/canary/premerge.py"],
+    )
+    assert refreshed is not None
+    assert refreshed["advisory_failure_count"] == 1
+    assert refreshed["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "run_override",
+    [
+        {"side_effect_guard": {"enforced": True, "git_status_ok": True, "git_status_final_ok": False, "tracked_side_effects": []}},
+        {"side_effect_guard": {"enforced": True, "git_status_initial_ok": False, "git_status_final_ok": True, "tracked_side_effects": []}},
+        {"side_effect_guard": {"enforced": True, "git_status_ok": False, "git_status_final_ok": True, "tracked_side_effects": []}},
+        {"side_effect_guard": {"enforced": False, "git_status_ok": False, "tracked_side_effects": []}},
+        {"side_effect_guard": {}},
+        {"side_effect_guard": {"enforced": True, "git_status_ok": True, "git_status_final_ok": True, "tracked_side_effects": ["tracked.txt"]}},
+        {"tracked_side_effect_failure_count": 1},
+        {"tracked_side_effects": ["tracked.txt"]},
+        {"suite_guard_failures": [{"schema_version": runner.CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION, "ok": False}]},
+        {"side_effect_failures": [{"status": "failed_tracked_side_effect", "ok": False}]},
+        {
+            "failures": [
+                {
+                    "schema_version": runner.CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION,
+                    "status": "failed_tracked_side_effect",
+                    "ok": False,
+                    "tracked_side_effects": ["tracked.txt"],
+                }
+            ]
+        },
+    ],
+)
+def test_reusable_results_reject_entire_run_on_incomplete_guard_or_suite_side_effects(
+    run_override: dict[str, Any],
+) -> None:
+    base_run: dict[str, Any] = {
+        "executed_check_count": 2,
+        "tracked_side_effect_failure_count": 0,
+        "side_effect_guard": {
+            "enforced": True,
+            "git_status_ok": True,
+            "git_status_final_ok": True,
+            "tracked_side_effects": [],
+        },
+        "failures": [],
+        "selected_checks": [
+            {
+                "ok": True,
+                "status": "passed",
+                "command": "python3 examples/canary/catalog-planner-smoke.py",
+                "normalized": {
+                    "ok": True,
+                    "argv": ["python3", "examples/canary/catalog-planner-smoke.py"],
+                },
+            }
+        ],
+    }
+    assert premerge._reusable_results_from_run(
+        base_run,
+        section="catalog_canaries",
+        cli_output_base_ref="HEAD",
+    )
+
+    blocked_run = {**base_run, **run_override}
+    assert premerge._reusable_results_from_run(
+        blocked_run,
+        section="catalog_canaries",
+        cli_output_base_ref="HEAD",
+    ) == {}
+
+
+@pytest.mark.parametrize("parallel_jobs", [1, 2])
+@pytest.mark.parametrize("inject_tracked_write", [True, False])
+def test_premerge_parallel_and_serial_preserve_tracked_write_block_alongside_inherited_advisory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parallel_jobs: int,
+    inject_tracked_write: bool,
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    _clear_compile_cache_env(monkeypatch, scratch)
+    repo, _ = _write_repo_fixture(tmp_path, include_unique_risk_script=False)
+
+    from loopx.canary.maintainability_ratchet import MAINTAINABILITY_REPORT_SCHEMA_VERSION
+
+    ratchet_path = repo / runner.MAINTAINABILITY_RATCHET_SCRIPT
+    ratchet_path.parent.mkdir(parents=True, exist_ok=True)
+    ratchet_path.write_text(
+        "import json, sys\n"
+        "print(json.dumps({\n"
+        "    'ok': False,\n"
+        f"    'schema_version': {MAINTAINABILITY_REPORT_SCHEMA_VERSION!r},\n"
+        "    'invalid_exceptions': [],\n"
+        "    'stale_exceptions': [],\n"
+        "    'unreviewed_findings': [{'id': 'debt-1', 'path': 'loopx/unrelated_legacy_module.py', 'category': 'complexity'}],\n"
+        "    'unreviewed_count': 1,\n"
+        "    'magnitude_regressions': [],\n"
+        "    'magnitude_regression_count': 0,\n"
+        "}))\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    writer_script = repo / "examples" / "canary" / "catalog-planner-smoke.py"
+    if inject_tracked_write:
+        writer_script.write_text(
+            "from pathlib import Path\n"
+            "Path('tracked.txt').write_text('mutated-by-smoke\\n', encoding='utf-8')\n"
+            "print('wrote tracked file')\n",
+            encoding="utf-8",
+        )
+    else:
+        writer_script.write_text("print('clean smoke')\n", encoding="utf-8")
+
+    _git(repo, "add", "examples")
+    _git(repo, "commit", "-m", "add ratchet and writer fixtures")
+
+    batch_scripts = [
+        runner.MAINTAINABILITY_RATCHET_SCRIPT,
+        "examples/canary/catalog-planner-smoke.py",
+    ]
+    _wire_catalog_and_risk_scripts(monkeypatch, catalog_scripts=batch_scripts)
+    monkeypatch.setattr(
+        runner,
+        "_discover_smoke_suite_checks",
+        lambda **_kwargs: (
+            [
+                {"profile_id": "smoke-suite", "module": "canary", "command": f"python3 {script}"}
+                for script in batch_scripts
+            ],
+            [],
+        ),
+    )
+
+    payload = build_premerge_validation_gate(
+        repo_root=repo,
+        changed_files=["tracked.txt"],
+        base_ref="HEAD",
+        execute=True,
+        parallel_jobs=parallel_jobs,
+    )
+
+    catalog_run = payload["catalog_run"]
+    risk_run = payload["risk_profile_run"]
+    assert risk_run is not None
+    assert catalog_run["advisory_failure_count"] == 1
+
+    if inject_tracked_write:
+        assert payload["ok"] is False, payload
+        assert payload["gate"]["status"] == "failed"
+        assert payload["gate"]["merge_gate_passed"] is False
+        assert catalog_run["ok"] is False
+        assert catalog_run["failure_count"] >= 1
+        assert catalog_run["tracked_side_effect_failure_count"] >= 1
+        assert payload["validation_summary"]["failure_count"] >= 1
+        assert risk_run["reused_check_count"] == 0
+        if parallel_jobs > 1:
+            assert any(
+                item.get("schema_version") == runner.CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION
+                for item in catalog_run["failures"]
+            )
+    else:
+        assert payload["ok"] is True, payload
+        assert payload["gate"]["status"] == "passed"
+        assert payload["gate"]["merge_gate_passed"] is True
+        assert catalog_run["ok"] is True
+        assert catalog_run["failure_count"] == 0
+        assert risk_run["ok"] is True
+        assert risk_run["reused_check_count"] == 2
+        assert risk_run["advisory_failure_count"] == 1
+        assert payload["validation_summary"]["runs"]["risk_profile_run"]["advisory_failure_count"] == 1
+        assert payload["validation_summary"]["advisory_failure_count"] == 2

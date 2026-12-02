@@ -11,7 +11,9 @@ from typing import Any, Callable
 from ..contract import scan_public_boundary
 from .planner import REPO_ROOT, resolve_canary_catalog_path
 from .runner import (
+    CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION,
     MAINTAINABILITY_RATCHET_SCRIPT,
+    TERMINAL_REUSABLE_STATUSES,
     _coerce_parallel_jobs,
     _run_scoped_node_compile_cache,
     build_canary_smoke_suite_run,
@@ -863,21 +865,157 @@ def apply_change_quality_verification(
     return payload
 
 
-def _recompute_smoke_run_status(run: dict[str, Any]) -> None:
-    results = [
-        item for item in run.get("selected_checks", [])
-        if isinstance(item, dict) and item.get("status")
-    ]
-    failures = [item for item in results if not item.get("ok")]
-    run["failures"] = failures
-    run["failure_count"] = len(failures)
-    run["advisory_failure_count"] = len(
-        [
-            item for item in results
-            if item.get("status") == "advisory_inherited_failure"
-        ]
+def _is_suite_level_failure(
+    item: Mapping[str, Any],
+    *,
+    selected_check_ids: set[int],
+    suite_failure_ids: set[int],
+    selected_checks: list[dict[str, Any]],
+    downgraded_checks: list[dict[str, Any]],
+) -> bool:
+    if id(item) in suite_failure_ids:
+        return True
+    if item.get("schema_version") == CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION:
+        return True
+    if id(item) in selected_check_ids:
+        return False
+    item_command = item.get("command")
+    item_normalized = item.get("normalized")
+    item_script = (
+        item_normalized.get("script")
+        if isinstance(item_normalized, Mapping)
+        else None
     )
-    run["ok"] = not failures and not run.get("warning_count")
+    if item_command is None and item_script is None:
+        return True
+    item_index = item.get("check_index")
+    for check in (*downgraded_checks, *selected_checks):
+        check_normalized = check.get("normalized")
+        check_script = (
+            check_normalized.get("script")
+            if isinstance(check_normalized, Mapping)
+            else None
+        )
+        same_command = item_command is not None and item_command == check.get("command")
+        same_script = item_script is not None and item_script == check_script
+        if not (same_command or same_script):
+            continue
+        if (
+            item_index is not None
+            and check.get("check_index") is not None
+            and item_index != check.get("check_index")
+        ):
+            continue
+        return False
+    return True
+
+
+def _recompute_smoke_run_status(
+    run: dict[str, Any],
+    *,
+    downgraded_checks: list[dict[str, Any]] | None = None,
+) -> None:
+    selected_checks = [
+        item for item in run.get("selected_checks", [])
+        if isinstance(item, dict)
+    ]
+    results = [item for item in selected_checks if item.get("status")]
+    check_failures = [item for item in results if not item.get("ok")]
+
+    selected_check_ids = {id(item) for item in selected_checks}
+    downgraded = list(downgraded_checks or [])
+    explicit_suite_guard_failures = [
+        item for item in run.get("suite_guard_failures", [])
+        if isinstance(item, dict)
+    ]
+    explicit_cleanup_failures = [
+        item for item in run.get("cleanup_failures", [])
+        if isinstance(item, dict)
+    ]
+    explicit_side_effect_failures = [
+        item for item in run.get("side_effect_failures", [])
+        if isinstance(item, dict) and id(item) not in selected_check_ids
+    ]
+    suite_failure_ids = {
+        id(item)
+        for item in (
+            *explicit_suite_guard_failures,
+            *explicit_cleanup_failures,
+            *explicit_side_effect_failures,
+        )
+    }
+
+    preserved_suite_failures: list[dict[str, Any]] = []
+    preserved_ids: set[int] = set()
+
+    def _append_suite_failure(entry: dict[str, Any]) -> None:
+        if id(entry) in preserved_ids:
+            return
+        if any(entry == existing for existing in preserved_suite_failures):
+            return
+        preserved_ids.add(id(entry))
+        preserved_suite_failures.append(entry)
+
+    for existing_failure in run.get("failures", []):
+        if not isinstance(existing_failure, dict):
+            continue
+        if _is_suite_level_failure(
+            existing_failure,
+            selected_check_ids=selected_check_ids,
+            suite_failure_ids=suite_failure_ids,
+            selected_checks=selected_checks,
+            downgraded_checks=downgraded,
+        ):
+            _append_suite_failure(existing_failure)
+    for extra_failure in (
+        *explicit_suite_guard_failures,
+        *explicit_cleanup_failures,
+        *explicit_side_effect_failures,
+    ):
+        _append_suite_failure(extra_failure)
+
+    failures = [*check_failures, *preserved_suite_failures]
+    check_side_effect_count = sum(
+        1
+        for item in check_failures
+        if item.get("status") == "failed_tracked_side_effect"
+        or bool(item.get("tracked_side_effects"))
+    )
+    suite_side_effect_count = sum(
+        1
+        for item in preserved_suite_failures
+        if item.get("schema_version") == CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION
+        or item.get("status") == "failed_tracked_side_effect"
+        or bool(item.get("tracked_side_effects"))
+    )
+    guard = run.get("side_effect_guard")
+    guard_has_side_effects = isinstance(guard, Mapping) and bool(guard.get("tracked_side_effects"))
+    unrepresented_side_effect_count = max(
+        0,
+        int(run.get("tracked_side_effect_failure_count") or 0)
+        - (check_side_effect_count + suite_side_effect_count),
+    )
+    if (
+        guard_has_side_effects
+        and (check_side_effect_count + suite_side_effect_count + unrepresented_side_effect_count) == 0
+    ):
+        unrepresented_side_effect_count = 1
+
+    total_failure_count = len(failures) + unrepresented_side_effect_count
+    has_warnings = bool(run.get("warning_count")) or bool(run.get("warnings"))
+    has_dry_run_unsafe = bool(run.get("dry_run")) and int(run.get("unsafe_command_count") or 0) > 0
+
+    run["failures"] = failures
+    run["failure_count"] = total_failure_count
+    run["advisory_failure_count"] = sum(
+        1 for item in results if item.get("status") == "advisory_inherited_failure"
+    )
+    run["ok"] = total_failure_count == 0 and not has_warnings and not has_dry_run_unsafe
+    if "status" in run:
+        if run["ok"] and run.get("status") == "failed":
+            run["status"] = "passed"
+        elif not run["ok"] and run.get("status") == "passed":
+            run["status"] = "failed"
 
 
 def downgrade_inherited_baseline_failures(
@@ -896,7 +1034,7 @@ def downgrade_inherited_baseline_failures(
         if Path(path).suffix:
             changed_mentions.add(basename)
 
-    changed_any = False
+    downgraded_checks: list[dict[str, Any]] = []
     for check in run.get("selected_checks", []):
         if not isinstance(check, dict) or check.get("ok") or check.get("status") != "failed":
             continue
@@ -925,9 +1063,17 @@ def downgrade_inherited_baseline_failures(
                 ),
             }
         )
-        changed_any = True
-    if changed_any:
-        _recompute_smoke_run_status(run)
+        downgraded_checks.append(check)
+    if downgraded_checks:
+        _recompute_smoke_run_status(run, downgraded_checks=downgraded_checks)
+    else:
+        advisory_count = sum(
+            1
+            for item in run.get("selected_checks", [])
+            if isinstance(item, Mapping) and item.get("status") == "advisory_inherited_failure"
+        )
+        if advisory_count > 0 or "advisory_failure_count" in run:
+            run["advisory_failure_count"] = advisory_count
     return run
 
 
@@ -942,19 +1088,67 @@ def _tier_limits(tier: str) -> dict[str, int | bool]:
     return {"catalog_limit": 10, "profile_limit": 8, "deep": False}
 
 
-_REUSABLE_PREMERGE_STATUSES = frozenset({
-    "passed",
-    "failed",
-    "advisory_inherited_failure",
-    "timed_out",
-})
-
-
 def default_premerge_parallel_jobs(*, fail_fast: bool = False) -> int:
     """Return bounded default parallelism for premerge canary smoke sections."""
     if fail_fast:
         return 1
     return min(4, max(1, (os.cpu_count() or 2) // 2))
+
+
+def _side_effect_guard_allows_reuse(run: Mapping[str, Any]) -> bool:
+    if int(run.get("tracked_side_effect_failure_count") or 0) > 0:
+        return False
+    if (
+        run.get("tracked_side_effects")
+        or run.get("suite_guard_failures")
+        or run.get("side_effect_failures")
+    ):
+        return False
+    for failure in run.get("failures", []):
+        if not isinstance(failure, Mapping):
+            continue
+        if (
+            failure.get("schema_version") == CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION
+            or failure.get("status") == "failed_tracked_side_effect"
+            or bool(failure.get("tracked_side_effects"))
+        ):
+            return False
+    selected_checks = [
+        check for check in run.get("selected_checks", [])
+        if isinstance(check, Mapping)
+    ]
+    for check in selected_checks:
+        if check.get("status") == "failed_tracked_side_effect" or bool(check.get("tracked_side_effects")):
+            return False
+    guard = run.get("side_effect_guard")
+    if isinstance(guard, Mapping) and bool(guard.get("tracked_side_effects")):
+        return False
+
+    raw_executed = run.get("executed_check_count")
+    if raw_executed is not None:
+        executed_count = int(raw_executed)
+    else:
+        executed_count = sum(
+            1
+            for check in selected_checks
+            if check.get("status") in TERMINAL_REUSABLE_STATUSES
+            and not check.get("reused")
+        )
+    if executed_count > 0:
+        if not isinstance(guard, Mapping):
+            return False
+        if guard.get("enforced") is not True:
+            return False
+        has_initial_key = "git_status_initial_ok" in guard or "git_status_ok" in guard
+        if not has_initial_key:
+            return False
+        if "git_status_initial_ok" in guard and guard.get("git_status_initial_ok") is not True:
+            return False
+        if "git_status_ok" in guard and guard.get("git_status_ok") is not True:
+            return False
+        if guard.get("git_status_final_ok") is not True:
+            return False
+    return True
 
 
 def _reusable_results_from_run(
@@ -965,11 +1159,13 @@ def _reusable_results_from_run(
 ) -> dict[tuple[tuple[str, ...], str], dict[str, Any]]:
     if not isinstance(run, Mapping):
         return {}
+    if not _side_effect_guard_allows_reuse(run):
+        return {}
     reusable: dict[tuple[tuple[str, ...], str], dict[str, Any]] = {}
     for check in run.get("selected_checks", []):
         if not isinstance(check, dict):
             continue
-        if check.get("status") not in _REUSABLE_PREMERGE_STATUSES:
+        if check.get("status") not in TERMINAL_REUSABLE_STATUSES:
             continue
         if check.get("tracked_side_effects"):
             continue

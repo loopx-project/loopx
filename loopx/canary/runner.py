@@ -30,6 +30,7 @@ from .smoke_profiles import list_smoke_suite_profiles, resolve_smoke_suite_profi
 CANARY_RUN_SCHEMA_VERSION = "catalog_canary_run_v0"
 CANARY_SMOKE_SUITE_RUN_SCHEMA_VERSION = "canary_smoke_suite_run_v0"
 CANARY_SMOKE_SUITE_PROFILE_SCHEMA_VERSION = "canary_smoke_suite_profiles_v0"
+CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION = "canary_smoke_suite_guard_failure_v0"
 NO_WRITE_ARGS_BY_SCRIPT = {
     "canary-promotion-readiness-smoke.py": [
         "--no-write-evidence",
@@ -780,7 +781,7 @@ def _progress_check_started(
     )
 
 
-_TERMINAL_REUSABLE_STATUSES = frozenset({
+TERMINAL_REUSABLE_STATUSES = frozenset({
     "passed",
     "failed",
     "advisory_inherited_failure",
@@ -994,7 +995,7 @@ def build_canary_smoke_suite_run(
                 if (
                     isinstance(prior, Mapping)
                     and not prior.get("tracked_side_effects")
-                    and prior.get("status") in _TERMINAL_REUSABLE_STATUSES
+                    and prior.get("status") in TERMINAL_REUSABLE_STATUSES
                 ):
                     reusable_matches[index] = _reused_check_result(
                         check,
@@ -1201,7 +1202,7 @@ def build_canary_smoke_suite_run(
                     side_effect_guard["git_status_final_stderr_tail"] = final_stderr[-800:]
                 if effective_parallel_jobs > 1 and side_effects:
                     guard_failure = {
-                        "schema_version": "canary_smoke_suite_guard_failure_v0",
+                        "schema_version": CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION,
                         "status": "failed_tracked_side_effect",
                         "ok": False,
                         "reason": (
