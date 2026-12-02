@@ -541,6 +541,24 @@ def select_codex_cli_session(
     A present but invalid agent-scoped record is an error, never permission to
     silently create a replacement conversation.
     """
+    _, binding = _select_codex_cli_session_snapshot(
+        runtime_root, lineage=lineage, session_scope=session_scope, host=host,
+        goal_admission=goal_admission, session_file=session_file,
+    )
+    return binding
+
+
+def _select_codex_cli_session_snapshot(
+    runtime_root: Path,
+    *,
+    lineage: Mapping[str, str],
+    session_scope: str = "todo",
+    host: str = "codex-cli",
+    goal_admission: FirstPartyHostGoalAdmission | None = None,
+    session_file: NativeSessionFile = DEFAULT_NATIVE_SESSION_FILE,
+    fresh: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return the document read at selection and the binding qualified for reuse."""
     session_identity_fields(session_scope)
     _host_session_schema(host)
     session_file.require_host(host)
@@ -559,6 +577,11 @@ def select_codex_cli_session(
                 return {"malformed": True}
         return value
 
+    if fresh:
+        if goal_admission is not None:
+            goal_admission.require_current()
+        return read(), None
+
     value = (
         goal_admission.select_state(
             read_state=read,
@@ -573,7 +596,7 @@ def select_codex_cli_session(
         else read()
     )
     if value is None:
-        return None
+        return None, None
     if _codex_session_goal_ref(value, lineage=lineage, session_scope=session_scope, host=host) == {
         "malformed": True
     }:
@@ -581,8 +604,8 @@ def select_codex_cli_session(
             raise ValueError(
                 "invalid agent session binding; explicitly select fresh to replace it"
             )
-        return None
-    return dict(value)
+        return value, None
+    return value, dict(value)
 
 
 def validate_checkpoint_model_transition(value: Mapping[str, str]) -> None:
