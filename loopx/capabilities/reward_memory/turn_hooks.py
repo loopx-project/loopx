@@ -26,7 +26,8 @@ def _reward_memory_prompt_instructions(*, has_guidance: bool, ingest_enabled: bo
         instructions.append(
             "Recall: private, non-authoritative. Before the matching decision, "
             "apply only if evidence fits; "
-            "no new action authority."
+            "no new action authority. If the recalled action depends on current state, "
+            "inspect available task evidence before answering and report what it shows."
         )
     if ingest_enabled:
         if has_guidance:
