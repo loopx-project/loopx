@@ -1,0 +1,338 @@
+/**
+ * Standalone persistent Node 24 loopback NDJSON/TCP daemon for `OarSessionHub`.
+ *
+ * Intentionally decoupled from `effect_runtime_server.ts` so long-lived OAR
+ * agent sessions survive short-RPC control-plane restarts and idle shutdowns,
+ * while living in the same TypeScript codebase and sharing LoopX's in-process
+ * authority stores and `serveMcpTools` bridge.
+ */
+import { writeSync } from "node:fs";
+import { realpath } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
+
+import type { JsonObject } from "../effect_program.ts";
+import { effectRuntimeErrorPayload, EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { atomicWriteJson, withFileMutationLock } from "../effect_runtime_io.ts";
+import { retireRuntime } from "../effect_runtime_compile_cache.ts";
+import { isSupportedNodeVersion } from "../runtime/node_version.ts";
+import { requireNonEmptyString } from "../runtime_decode.ts";
+import { OarSessionHub, type OpenOarSessionParams, type SendPromptParams } from "./session_hub.ts";
+
+export const OAR_HOST_INFO_SCHEMA = "loopx_oar_session_host_info_v0";
+const STARTUP_ERROR_SCHEMA = "loopx_oar_session_host_startup_error_v0";
+const DEFAULT_IDLE_MS = 10 * 60 * 1_000;
+const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+
+function parseArg(name: string): string {
+  const index = process.argv.indexOf(name);
+  if (index < 0 || index + 1 >= process.argv.length) {
+    throw new Error(`missing ${name}`);
+  }
+  return requireNonEmptyString(process.argv[index + 1], name);
+}
+
+function failStartup(code: string, message: string): never {
+  writeSync(
+    2,
+    `${JSON.stringify({ schema_version: STARTUP_ERROR_SCHEMA, code, message })}\n`,
+  );
+  process.exit(2);
+}
+
+function parseIdleMs(raw: string | undefined): number {
+  if (raw === undefined) return DEFAULT_IDLE_MS;
+  if (!/^[0-9]+$/.test(raw)) {
+    failStartup("invalid_idle_timeout", "LOOPX_OAR_HOST_IDLE_MS must be a positive integer");
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 2 ** 31 - 1) {
+    failStartup("invalid_idle_timeout", "LOOPX_OAR_HOST_IDLE_MS out of bounds");
+  }
+  return parsed;
+}
+
+if (!isSupportedNodeVersion(process.versions.node)) {
+  failStartup(
+    "node_unsupported",
+    `LoopX OAR Session Host requires Node.js 24.0.0 or newer (observed ${process.versions.node})`,
+  );
+}
+
+const infoPath = parseArg("--info");
+const fingerprint = parseArg("--fingerprint");
+const token = requireNonEmptyString(process.env.LOOPX_OAR_HOST_TOKEN, "OAR host token");
+const idleMs = parseIdleMs(process.env.LOOPX_OAR_HOST_IDLE_MS);
+
+const hub = new OarSessionHub();
+let shutdownRequested = false;
+let pendingRequests = 0;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+let resolveDrain: (() => void) | undefined;
+let publicationComplete = false;
+let resolvePublication!: () => void;
+const publicationReady = new Promise<void>((resolve) => {
+  resolvePublication = resolve;
+});
+
+const sockets = new Set<Socket>();
+const activeSockets = new Set<Socket>();
+
+function resetIdleTimer(server: ReturnType<typeof createServer>): void {
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  // Never idle-exit while any OAR session or RPC request is active.
+  if (
+    !publicationComplete ||
+    pendingRequests > 0 ||
+    hub.activeSessionCount > 0 ||
+    shutdownRequested ||
+    !server.listening
+  ) {
+    return;
+  }
+  idleTimer = setTimeout(() => {
+    idleTimer = undefined;
+    server.close();
+    for (const socket of sockets) socket.destroy();
+  }, idleMs);
+  idleTimer.unref();
+}
+
+async function handleMethod(method: string, params: JsonObject): Promise<Record<string, unknown>> {
+  switch (method) {
+    case "oar.health":
+      return hub.health();
+    case "oar.probe_runtime":
+      return hub.probeRuntime(requireNonEmptyString(params.runtime_id, "runtime_id"), {
+        ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
+        ...(params.include_models === true ? { includeModels: true } : {}),
+      });
+    case "oar.open_session":
+      return hub.openSession(params as unknown as OpenOarSessionParams);
+    case "oar.prompt":
+      return hub.sendPrompt(params as unknown as SendPromptParams);
+    case "oar.steer_or_queue":
+      return hub.steerOrQueue({
+        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
+        input: requireNonEmptyString(params.input, "input"),
+        ...(typeof params.input_id === "string" ? { inputId: params.input_id } : {}),
+      });
+    case "oar.abort":
+      return hub.abortTurn(requireNonEmptyString(params.session_key, "session_key"));
+    case "oar.read_records":
+      return hub.readRecords({
+        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
+        ...(typeof params.after_seq === "number" ? { afterSeq: params.after_seq } : {}),
+        ...(typeof params.limit === "number" ? { limit: params.limit } : {}),
+        ...(params.include_view === true ? { includeView: true } : {}),
+      });
+    case "oar.sync_goal":
+      return hub.syncGoal({
+        sessionKey: requireNonEmptyString(params.session_key, "session_key"),
+        objective: requireNonEmptyString(params.objective, "objective"),
+        ...(typeof params.status === "string" ? { status: params.status } : {}),
+        ...(typeof params.token_budget === "number" ? { tokenBudget: params.token_budget } : {}),
+      });
+    case "oar.close_session":
+      return hub.closeSession(requireNonEmptyString(params.session_key, "session_key"));
+    case "oar.shutdown": {
+      shutdownRequested = true;
+      const disposed = await hub.disposeAll();
+      return {
+        schema_version: "loopx_oar_session_host_shutdown_v0",
+        status: "shutting_down",
+        disposed_sessions: disposed,
+      };
+    }
+    default:
+      throw new EffectRuntimeRequestError(`Unknown OAR host method: ${method}`, "unknown_method");
+  }
+}
+
+async function processLine(rawLine: string): Promise<{ frame: string; keepAlive: boolean }> {
+  let requestId: string | null = null;
+  let keepAlive = false;
+  try {
+    const parsed = JSON.parse(rawLine) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new EffectRuntimeRequestError("request must be a JSON object", "invalid_request");
+    }
+    const req = parsed as Record<string, unknown>;
+    requestId = typeof req.request_id === "string" ? req.request_id : null;
+    if (req.token !== token) {
+      return {
+        frame: `${JSON.stringify({ ok: false, request_id: requestId, error: { code: "unauthorized", message: "invalid runtime token" } })}\n`,
+        keepAlive: false,
+      };
+    }
+    const method = requireNonEmptyString(req.method, "method");
+    const params = req.params && typeof req.params === "object" && !Array.isArray(req.params)
+      ? (req.params as JsonObject)
+      : ({} as JsonObject);
+    keepAlive = req.keep_alive === true && method !== "oar.shutdown";
+    const result = await handleMethod(method, params);
+    return {
+      frame: `${JSON.stringify({ ok: true, request_id: requestId, result })}\n`,
+      keepAlive: keepAlive && !shutdownRequested,
+    };
+  } catch (error) {
+    const payload = effectRuntimeErrorPayload(error);
+    return {
+      frame: `${JSON.stringify({ ok: false, request_id: requestId, error: payload })}\n`,
+      keepAlive: keepAlive && !shutdownRequested,
+    };
+  }
+}
+
+async function dispatch(
+  server: ReturnType<typeof createServer>,
+  socket: Socket,
+  line: string,
+  onDone: (keepAlive: boolean) => void,
+): Promise<void> {
+  pendingRequests += 1;
+  activeSockets.add(socket);
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  let persist = false;
+  try {
+    await publicationReady;
+    const outcome = await processLine(line);
+    persist = outcome.keepAlive && !shutdownRequested && !socket.destroyed && socket.writable;
+    if (socket.destroyed || !socket.writable) {
+      persist = false;
+      socket.destroy();
+    } else if (persist) {
+      socket.write(outcome.frame);
+    } else {
+      socket.end(outcome.frame);
+    }
+  } catch {
+    persist = false;
+    socket.destroy();
+  } finally {
+    pendingRequests -= 1;
+    activeSockets.delete(socket);
+    if (pendingRequests === 0) {
+      resolveDrain?.();
+      resolveDrain = undefined;
+    }
+    if (shutdownRequested) {
+      persist = false;
+      if (server.listening) server.close();
+      for (const idleSocket of sockets) {
+        if (idleSocket !== socket && !activeSockets.has(idleSocket)) {
+          idleSocket.destroy();
+        }
+      }
+    }
+    onDone(persist);
+    resetIdleTimer(server);
+  }
+}
+
+const server = createServer((socket) => {
+  socket.setNoDelay(true);
+  sockets.add(socket);
+  resetIdleTimer(server);
+  socket.setEncoding("utf8");
+  let raw = "";
+  let receivedBytes = 0;
+  let inFlight = false;
+  let closedByPeer = false;
+
+  const consumeNext = (): void => {
+    if (inFlight || socket.destroyed || shutdownRequested) return;
+    const nl = raw.indexOf("\n");
+    if (nl < 0) return;
+    inFlight = true;
+    const line = raw.slice(0, nl);
+    raw = raw.slice(nl + 1);
+    receivedBytes = Buffer.byteLength(raw, "utf8");
+    socket.setTimeout(0);
+    socket.pause();
+    void dispatch(server, socket, line, (keepAlive) => {
+      if (!keepAlive || closedByPeer || socket.destroyed || !socket.writable || shutdownRequested) {
+        socket.removeAllListeners("data");
+        if (keepAlive && (closedByPeer || shutdownRequested) && !socket.destroyed) {
+          socket.end();
+        }
+        return;
+      }
+      inFlight = false;
+      socket.setTimeout(idleMs);
+      if (raw.includes("\n")) consumeNext();
+      else socket.resume();
+    });
+  };
+
+  socket.setTimeout(idleMs);
+  socket.on("timeout", () => {
+    if (!inFlight) socket.destroy();
+  });
+  socket.on("error", () => socket.destroy());
+  socket.on("end", () => {
+    closedByPeer = true;
+    if (!inFlight) socket.end();
+  });
+  socket.on("close", () => {
+    sockets.delete(socket);
+    activeSockets.delete(socket);
+  });
+  socket.on("data", (chunk: string) => {
+    receivedBytes += Buffer.byteLength(chunk, "utf8");
+    if (receivedBytes > MAX_REQUEST_BYTES) {
+      socket.removeAllListeners("data");
+      socket.end(
+        `${JSON.stringify({ ok: false, request_id: null, error: { code: "request_too_large", message: "request exceeded byte limit" } })}\n`,
+      );
+      return;
+    }
+    raw += chunk;
+    if (chunk.includes("\n")) consumeNext();
+  });
+});
+
+server.on("close", () => {
+  clearTimeout(idleTimer);
+  idleTimer = undefined;
+  void (async () => {
+    if (pendingRequests > 0) {
+      await new Promise<void>((resolve) => {
+        resolveDrain = resolve;
+      });
+    }
+    await hub.disposeAll();
+    await retireRuntime({ infoPath, token, pid: process.pid, fingerprint });
+  })().finally(() => process.exit(0));
+});
+
+server.once("error", (error: Error) => {
+  const { code } = effectRuntimeErrorPayload(error);
+  failStartup(code, `OAR Session Host failed to bind loopback socket (${code})`);
+});
+
+server.listen(0, "127.0.0.1", async () => {
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("invalid address");
+    await withFileMutationLock(infoPath, async () => {
+      await atomicWriteJson(infoPath, {
+        schema_version: OAR_HOST_INFO_SCHEMA,
+        fingerprint,
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: address.port,
+        token,
+        node_version: process.version,
+      });
+      await realpath(infoPath);
+    });
+    publicationComplete = true;
+    resolvePublication();
+    resetIdleTimer(server);
+  } catch (error) {
+    const { code } = effectRuntimeErrorPayload(error);
+    failStartup(code, `OAR Session Host could not publish locator (${code})`);
+  }
+});
