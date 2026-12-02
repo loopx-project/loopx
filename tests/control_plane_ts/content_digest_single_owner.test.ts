@@ -163,6 +163,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/presentation/goal_source_links.ts",
   "control_plane/presentation/report_review.ts",
   "control_plane/presentation/verification_workbench.ts",
+  "control_plane/quota/context_strategy_decision.ts",
   "control_plane/quota/execution_loss_closeout_record.ts",
   "control_plane/quota/heartbeat_receipt_identity.ts",
   "control_plane/quota/refresh_external_delivery.ts",
