@@ -2773,6 +2773,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     rc_ordinary, plan_ordinary = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "plan", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--session-scope", "agent",
         "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--turn-instance-id", f"dsh-ord-{provider}", "--include-transaction-detail",
     ])
@@ -2967,7 +2968,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     _assert_successor_published(registry, runtime, staged_id)
 
     # 7. _prepare_dsh_session handles agent-scoped Todo-less session persistence & resume.
-    monkeypatch.setattr(turn_dsh_host, "version", lambda _distribution: "0.2.2rc2")
+    monkeypatch.setattr(turn_dsh_host, "dsh_session_profile_digest", lambda _settings: "a" * 64)
     dsh_identity = {"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": ""}
     dsh_profile = {
         "provider": "deepseek-official", "model": "fixture-model", "reasoning_effort": "high",

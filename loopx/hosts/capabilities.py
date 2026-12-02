@@ -681,6 +681,14 @@ def get_host_capabilities(
     return target.get(alias) if descriptor is None and alias is not None else descriptor
 
 
+def get_builtin_host_capabilities(host_id: str) -> HostHarnessCapabilities | None:
+    """Read an exact built-in adapter's descriptor, independent of registry overrides."""
+    module = BUILTIN_HOST_ADAPTER_MODULES.get(host_id)
+    if module is None:
+        return None
+    return _resolve_loaded_builtin_descriptor(host_id, importlib.import_module(module))
+
+
 def host_supports_capability(
     host_id: str,
     capability: HostHarnessCapabilityFlag | str,
