@@ -1,4 +1,4 @@
-import {peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {peerInboxCandidates, peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -97,10 +97,12 @@ function readRecord(path: string): JsonObject {
     return requireJsonObject(parsed, "manager context record");
   } finally { closeSync(fd); }
 }
+function fileNames(folder: string): string[] {
+  try { return readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")); }
+  catch (error) { if (missing(error)) return []; throw error; }
+}
 function names(folder: string, resultsAfter?: string): string[] {
-  const messages = peerMessageNames(folder, resultsAfter);
-  try { return [...new Set([...readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")), ...messages])].sort(); }
-  catch (error) { if (missing(error)) return messages.sort(); throw error; }
+  return [...new Set([...fileNames(folder), ...peerMessageNames(folder, resultsAfter)])].sort();
 }
 function target(source: InboxSource, agent = source.agent): JsonObject {
   if (source.recipient) return {recipient: source.recipient};
@@ -274,10 +276,13 @@ async function pendingPage(source: InboxSource, params: JsonObject): Promise<Jso
   }
   const folder = join(source.root, "entries", digest(target(source)));
   const entries: {item: JsonObject; summary: boolean}[] = [];
-  for (const [index, name] of names(folder).entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
-    if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(name.slice(0, -5)) || name.slice(0, -5) <= after) continue;
-    const row = pendingEntry(source, join(folder, name)), state = receiptState(source.root, row);
+  const files = fileNames(folder).map(name => name.slice(0, -5))
+    .filter(id => id > after && BARE_SHA256_PATTERN.test(id)).sort();
+  let scanned = 0;
+  for (const id of peerInboxCandidates(folder, after, files)) {
+    if (scanned++ % 128 === 127) await yieldToRuntime();
+    if (!BARE_SHA256_PATTERN.test(id)) continue;
+    const row = pendingEntry(source, join(folder, id + ".json")), state = receiptState(source.root, row);
     if (state.kind === "settled" && !(source.recipient && params.include_settled === true)
         || !lifecycle(source, "inbox_observe", row)) continue;
     const summary = attentionOnly ? deliveredRemainderSummary(source, row, state) : null;

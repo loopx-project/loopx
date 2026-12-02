@@ -1263,6 +1263,9 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     acknowledge(root, "delivery", "reviewer", rid, "adopt", "Inspect the artifact")
     return_result(root, "delivery", "reviewer", rid, "First result", registry=registry)
     return_result(root, "delivery", "reviewer", rid, "Updated result", update_id="revision", registry=registry)
+    # The archived decision remains available without its compatibility file.
+    decision_path = _root(root) / "decisions" / (rid + ".json")
+    decision_path.unlink()
     read_inbox(root, registry, "delivery", "builder", turn_instance_id="first-turn")
     consume_return(root, "delivery", "builder", rid, turn_instance_id="first-turn", disposition="accepted")
     owner = _root(root)
@@ -1271,6 +1274,7 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert convert(original, owner, "file") == (1, 2)
     assert not (owner / DATABASE).exists()
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
+    assert json.loads(decision_path.read_text())["decision"] == "adopt"
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
     operation = next((legacy / "peer-operations").glob("*/*.json"))
@@ -1282,6 +1286,8 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert lock.exists() and not (owner / lock.relative_to(legacy)).exists()
     assert (owner / other.relative_to(legacy)).exists()
     assert (owner / DATABASE).is_file()
+    assert cli(root, registry, "reviewer", "read")["items"] == []
+    assert cli(root, registry, "reviewer", "read", "--request-id", rid)["items"][0]["inbox_state"] == "settled"
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
     route = legacy / "roundtrips" / (rid + ".json")
     route.write_text("{}")
@@ -1289,3 +1295,64 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     with pytest.raises(ValueError, match="return route"):
         convert(legacy, blocked, "sqlite")
     assert not blocked.exists() and route.read_text() == "{}"
+
+
+def test_peer_inbox_indexes_only_verified_completions_and_reopens_on_update(scenario, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.inbox import acknowledge
+    from loopx.control_plane.collaboration.peers import return_result
+
+    root, registry, brief, *_ = scenario
+    database = _root(root) / peer_mailbox.DATABASE
+    database.parent.mkdir()
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript(peer_mailbox._SCHEMA)
+    rid = request(root, registry, "delivery", "builder", "reviewer", "indexed", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review the artifact")
+
+    def final_result():
+        return return_result(root, "delivery", "reviewer", rid, "Reviewed", registry=registry)
+
+    def interrupt(*_args, **_kwargs):
+        raise OSError("interrupted before commit")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(peer_mailbox, "_record_receiver_settlement", interrupt)
+        with pytest.raises(OSError, match="interrupted before commit"):
+            final_result()
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (0,)
+    assert [item["request_id"] for item in pending(root, "delivery", "reviewer")["items"]] == [rid]
+    assert returns(root, "delivery", "builder")["items"] == []
+
+    final_result()
+    assert cli(root, registry, "reviewer", "read")["items"] == []
+    (_root(root) / "decisions" / (rid + ".json")).unlink()
+    exact = cli(root, registry, "reviewer", "read", "--request-id", rid)["items"][0]
+    assert exact["inbox_state"] == "settled" and exact["recorded_decision"] == "adopt"
+
+    return_result(root, "delivery", "reviewer", rid, "More evidence needed", registry=registry,
+        update_id="more-review", remaining_work={"summary": "Check the second artifact", "resume_when": "Artifact arrives"})
+    reopened = cli(root, registry, "reviewer", "read")["items"]
+    assert [item["request_id"] for item in reopened] == [rid]
+    assert reopened[0]["remaining_work"]["summary"] == "Check the second artifact"
+
+    return_result(root, "delivery", "reviewer", rid, "Checked both artifacts", registry=registry, update_id="done")
+    assert cli(root, registry, "reviewer", "read")["items"] == []
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE results SET body='invalid' WHERE request_id=? AND result_key='conclusion'", (rid,))
+    damaged = pending(root, "delivery", "reviewer")["items"]
+    assert [item["inbox_state"] for item in damaged] == ["receipt_unavailable"]
+
+    pending_ids = [request(root, registry, "delivery", "builder", "reviewer", f"queued-{n}", brief)["request_id"]
+                   for n in range(23)]
+    # An earlier File request remains in the same cursor order as indexed peer mail.
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("DELETE FROM requests WHERE request_id=?", (pending_ids[0],))
+    first = cli(root, registry, "reviewer", "read")
+    second = cli(root, registry, "reviewer", "read", "--cursor", first["next_cursor"])
+    assert [item["request_id"] for item in first["items"] + second["items"]] == sorted([rid, *pending_ids])
+    assert not second["has_more"]

@@ -420,11 +420,13 @@ def acknowledge(
                 "current_request_revision": plan["view"]["revision"], "request_control": plan["view"]}
         if request_revision is not None or request_revision_digest is not None:
             raise ValueError("explicit revision assessment requires a controlled request")
-        if path.exists():
-            if {k: v for k, v in _read(path).items() if k != "decided_at"} != value:
-                raise ValueError("context decision already recorded")
-        else:
+        try:
+            saved = _read(path)
+        except FileNotFoundError:
             _write(path, value | {"decided_at": _now()})
+        else:
+            if {k: v for k, v in saved.items() if k != "decided_at"} != value:
+                raise ValueError("context decision already recorded")
     return {"ok": True, **value}
 
 
@@ -464,8 +466,6 @@ def record_read(root: Path, items: list[dict], *, scope: CollaborationGoalScope 
 
 def _receipt(root: Path, lane: str, row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     path = _root(root) / lane / (row["request_id"] + ".json")
-    if not path.exists():
-        return {}, None
     try:
         value = _read(path)
         if any(
@@ -502,6 +502,8 @@ def _receipt(root: Path, lane: str, row: dict[str, Any]) -> tuple[dict[str, Any]
                 ):
                     raise ValueError("invalid linked reference")
         return value, None
+    except FileNotFoundError:
+        return {}, None
     except (OSError, ValueError, TypeError):
         return {}, lane + "_unreadable_or_conflicting"
 
@@ -567,7 +569,11 @@ def record_result(
         path = folder / (plan["result_key"] + ".json")
         if not plan["replay"]:
             value = plan["value"] | {"created_at": _now()}
-            if phase != "conclusion" or row.get("source_kind") != "peer" or not peer_mailbox.publish_result(path, value):
+            local_peer = phase == "conclusion" and row.get("source_kind") == "peer"
+            # Controlled and mixed-file histories still need per-receipt observation.
+            canonical_decision = decision if (local_peer and "request_control" not in row
+                and not error and not result_paths(folder, include_peer=False)) else None
+            if not local_peer or not peer_mailbox.publish_result(path, value, receiver_decision=canonical_decision):
                 _write(path, value)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,

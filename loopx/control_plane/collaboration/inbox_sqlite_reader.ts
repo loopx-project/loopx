@@ -8,7 +8,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
-const readers = new AsyncLocalStorage<DatabaseSync | null>();
+const readers = new AsyncLocalStorage<{db: DatabaseSync; indexed: boolean} | null>();
 
 export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
   const folder = join(root, "peer-mailbox-v1");
@@ -21,13 +21,14 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
   try {
     db.exec("PRAGMA busy_timeout=5000");
     if (writable) db.exec("PRAGMA synchronous=FULL");
-    return await readers.run(db, read);
+    const indexed = Number(db.prepare("PRAGMA user_version").get()?.user_version) >= 1;
+    return await readers.run({db, indexed}, read);
   }
   finally { db.close(); }
 }
 
 export function peerMessageNames(folder: string, resultsAfter?: string): string[] {
-  const db = readers.getStore();
+  const db = readers.getStore()?.db;
   if (!db) return [];
   const lane = basename(dirname(folder));
   if (resultsAfter !== undefined && lane === "peer-operations") {
@@ -40,18 +41,61 @@ export function peerMessageNames(folder: string, resultsAfter?: string): string[
   return sql ? db.prepare(sql).all(basename(folder)).map(row => String(row.id) + ".json") : [];
 }
 
+/** Merge the old file view with a keyset scan of current receiver candidates. */
+export function* peerInboxCandidates(folder: string, after: string, fileIds: string[]): Generator<string> {
+  const reader = readers.getStore();
+  if (!reader) { yield* fileIds; return; }
+  const {db, indexed} = reader;
+  const scope = basename(folder);
+  const batchSize = 128;
+  const pending = db.prepare(`SELECT request_id FROM requests WHERE receiver_scope=? AND request_id>?
+    ${indexed ? "AND receiver_settled=0" : ""} ORDER BY request_id LIMIT ?`);
+  // Probe each supplied legacy id. Scanning the receiver's history first
+  // repeats the entire history for every batch of filenames.
+  const hidden = indexed ? db.prepare(`SELECT request_id FROM json_each(?) CROSS JOIN requests
+    ON request_id=json_each.value WHERE receiver_scope=? AND receiver_settled=1`) : null;
+
+  function* legacy(): Generator<string> {
+    for (let offset = 0; offset < fileIds.length; offset += batchSize) {
+      const batch = fileIds.slice(offset, offset + batchSize);
+      const settled = new Set(hidden?.all(JSON.stringify(batch), scope).map(row => row.request_id));
+      for (const id of batch) if (!settled.has(id)) yield id;
+    }
+  }
+
+  const files = legacy();
+  let file = files.next();
+  let cursor = after;
+  while (true) {
+    const batch = pending.all(scope, cursor, batchSize);
+    if (!batch.length) break;
+    for (const row of batch) {
+      const id = String(row.request_id);
+      while (!file.done && file.value < id) { yield file.value; file = files.next(); }
+      if (!file.done && file.value === id) file = files.next();
+      yield id;
+      cursor = id;
+    }
+  }
+  while (!file.done) { yield file.value; file = files.next(); }
+}
+
 export function peerMessage(path: string): JsonObject | null {
-  const db = readers.getStore();
-  if (!db) return null;
+  const reader = readers.getStore();
+  if (!reader) return null;
+  const {db, indexed} = reader;
   const folder = dirname(path), lane = basename(dirname(folder)), key = basename(path, ".json");
   const consumed = lane === "replies" && /^conclusion(?:-[0-9]{8})?\.consumed$/.test(key);
-  const sql = lane === "entries" ? queries.receiver
+  const decision = indexed && basename(folder) === "decisions" && /^[a-f0-9]{64}$/.test(key);
+  const sql = decision ? queries.receiverDecision : lane === "entries" ? queries.receiver
     : consumed ? queries.consumption
     : lane === "peer-operations" ? queries.operation
     : lane === "replies" && /^conclusion(?:-[0-9]{8})?$/.test(key)
       ? queries.result : null;
   if (!sql) return null;
-  const row = db.prepare(sql).get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
+  const statement = db.prepare(sql);
+  const row = decision ? statement.get(key)
+    : statement.get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
   if (!row) return null;
   if (typeof row.body !== "string" || Buffer.byteLength(row.body) > 128000) throw new EffectRuntimeRequestError("invalid peer message body");
   let value: unknown;
@@ -66,7 +110,7 @@ export function peerMessage(path: string): JsonObject | null {
 }
 
 export function updatePeerReceiver(path: string, entry: JsonObject): void {
-  const reader = readers.getStore();
+  const reader = readers.getStore()?.db;
   if (!reader) return;
   const folder = dirname(path), receiver = basename(folder), id = basename(path, ".json");
   reader.prepare(queries.updateReceiver)

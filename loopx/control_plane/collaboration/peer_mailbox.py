@@ -41,6 +41,35 @@ CREATE TABLE results (
 CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHERE consumed IS NULL;
 """
 
+_RECEIVER_INDEX_SCHEMA = (
+    "ALTER TABLE requests ADD COLUMN receiver_decision TEXT",
+    "ALTER TABLE requests ADD COLUMN receiver_settled INTEGER NOT NULL DEFAULT 0 CHECK (receiver_settled IN (0, 1))",
+    "CREATE INDEX receiver_pending ON requests(receiver_scope, request_id) WHERE receiver_settled=0",
+    """CREATE TRIGGER peer_result_reopens_inbox AFTER INSERT ON results
+       BEGIN UPDATE requests SET receiver_settled=0 WHERE request_id=NEW.request_id; END""",
+    """CREATE TRIGGER peer_changed_result_reopens_inbox AFTER UPDATE OF body ON results
+       BEGIN UPDATE requests SET receiver_settled=0 WHERE request_id=NEW.request_id; END""",
+    """CREATE TRIGGER peer_deleted_result_reopens_inbox AFTER DELETE ON results
+       BEGIN UPDATE requests SET receiver_settled=0 WHERE request_id=OLD.request_id; END""",
+    """CREATE TRIGGER peer_revision_reopens_inbox AFTER UPDATE OF body, receiver_override ON requests
+       WHEN NEW.body IS NOT OLD.body OR NEW.receiver_override IS NOT OLD.receiver_override
+       BEGIN UPDATE requests SET receiver_settled=0 WHERE request_id=NEW.request_id; END""",
+    """CREATE TRIGGER peer_changed_decision_reopens_inbox AFTER UPDATE OF receiver_decision ON requests
+       WHEN OLD.receiver_decision IS NOT NULL AND NEW.receiver_decision IS NOT OLD.receiver_decision
+       BEGIN UPDATE requests SET receiver_settled=0 WHERE request_id=NEW.request_id; END""",
+    "PRAGMA user_version=1",
+)
+
+
+def _receiver_index_ready(db: sqlite3.Connection) -> bool:
+    return db.execute("PRAGMA user_version").fetchone()[0] >= 1
+
+
+def _ensure_receiver_index(db: sqlite3.Connection) -> None:
+    if not _receiver_index_ready(db):
+        for statement in _RECEIVER_INDEX_SCHEMA:
+            db.execute(statement)
+
 
 def _database(root: Path, *, create: bool = False) -> Path | None:
     path = root / DATABASE
@@ -57,8 +86,10 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
         staging = Path(temporary) / path.parent.name
         staging.mkdir(mode=0o700)
         database = staging / path.name
-        with closing(sqlite3.connect(database)) as db:
+        with closing(sqlite3.connect(database)) as db, db:
             db.executescript(_SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            _ensure_receiver_index(db)
         fsync_state_directory(database)
         try:
             staging.rename(path.parent)
@@ -109,6 +140,10 @@ def _decode(body: str) -> dict:
 def read_message(path: Path) -> dict | None:
     if (len(path.parents) < 4 or path.parents[2].name != "manager-context"
             or path.parents[3].name != ".local" or path.suffix != ".json"):
+        if (len(path.parents) >= 3 and path.parent.name == "decisions"
+                and path.parents[1].name == "manager-context" and path.parents[2].name == ".local"
+                and path.suffix == ".json" and re.fullmatch(r"[0-9a-f]{64}", path.stem)):
+            return receiver_decision(path)
         return None
     lane = path.parent.parent.name
     if lane == "entries" and re.fullmatch(r"[0-9a-f]{64}", path.stem):
@@ -142,6 +177,17 @@ def receiver_entry(path: Path) -> dict | None:
     body, delivered_at = rows[0]
     entry = _decode(body)
     return entry if delivered_at is None else {**entry, "delivered_at": delivered_at}
+
+
+def receiver_decision(path: Path) -> dict | None:
+    database = _database(path.parents[1])
+    if database is None:
+        return None
+    with _connection(database) as db:
+        if not _receiver_index_ready(db):
+            return None
+        row = db.execute(_QUERIES["receiverDecision"], (path.stem,)).fetchone()
+    return _decode(row[0]) if row else None
 
 
 def update_receiver(path: Path, value: dict) -> None:
@@ -183,18 +229,48 @@ def result(path: Path) -> dict | None:
     return _decode(rows[0][0]) if rows else None
 
 
-def publish_result(path: Path, value: dict) -> bool:
+def publish_result(path: Path, value: dict, *, receiver_decision: dict | None = None) -> bool:
     root = path.parents[2]
     database = _database(root)
     if database is None:
         return False
     with _connection(database, write=True) as db:
+        if receiver_decision is not None:
+            db.execute("BEGIN IMMEDIATE")
+            _ensure_receiver_index(db)
         written = db.execute("""
             INSERT INTO results (request_id, result_key, body, sender_scope, recipient_scope, operation)
             SELECT request_id, ?, ?, receiver_scope, sender_scope, operation FROM requests
             WHERE request_id=?
         """, (path.stem, _body(value), path.parent.name)).rowcount
+        if written and receiver_decision is not None:
+            _record_receiver_settlement(db, path.parent.name, receiver_decision, settled="remaining_work" not in value)
         return bool(written)
+
+
+def _record_receiver_settlement(db: sqlite3.Connection, request_id: str, decision: dict, *, settled: bool) -> None:
+    canonical = _body(decision)
+    saved = db.execute(_QUERIES["receiverDecision"], (request_id,)).fetchone()
+    if saved is not None and _decode(saved[0]) != decision:
+        raise ValueError("peer receiver decision identity conflict")
+    db.execute(
+        "UPDATE requests SET receiver_decision=COALESCE(receiver_decision,?), receiver_settled=? WHERE request_id=?",
+        (canonical, int(settled), request_id),
+    )
+
+
+def index_verified_receiver_history(root: Path, decisions: list[tuple[str, dict]]) -> None:
+    """Promote settled receipts already verified on an isolated cold snapshot."""
+    if not decisions:
+        return
+    database = _database(root)
+    if database is None:
+        raise ValueError("receiver history requires SQLite mailbox")
+    with _connection(database, write=True) as db:
+        db.execute("BEGIN IMMEDIATE")
+        _ensure_receiver_index(db)
+        for request_id, decision in decisions:
+            _record_receiver_settlement(db, request_id, decision, settled=True)
 
 
 def consumption(path: Path) -> dict | None:

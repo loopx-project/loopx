@@ -17,6 +17,7 @@ from pathlib import Path
 from loopx.control_plane.collaboration import peer_mailbox
 from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, _write_file
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.document_io import fsync_state_directory
 
 
@@ -150,10 +151,57 @@ def _export(owner: Path) -> tuple[int, int]:
                 if receipt is not None:
                     _store(consumed, receipt)
                 results += 1
+            decision_path = owner / "decisions" / (rid + ".json")
+            decision = peer_mailbox.receiver_decision(decision_path)
+            if decision is not None:
+                _store(decision_path, decision)
             count += 1
     database.unlink()
     database.parent.rmdir()  # Unexpected files block publication of the staging copy.
     return count, results
+
+
+@effect_runtime_request_scope()
+def _index_receiver_history(owner: Path) -> None:
+    from loopx.control_plane.collaboration.inbox import _pending_receipt_states, _receipt, result_paths
+
+    database = owner / peer_mailbox.DATABASE
+    if not database.exists():
+        return
+    runtime = owner.parents[1]
+    after = ""
+    while True:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("""
+                SELECT request_id, sender_scope, operation, receiver_scope, COALESCE(receiver_override, body) FROM requests
+                WHERE request_id>? AND EXISTS (SELECT 1 FROM results
+                    WHERE results.request_id=requests.request_id AND result_key='conclusion')
+                ORDER BY request_id LIMIT 128
+            """, (after,)).fetchall()
+        if not rows:
+            return
+        after = rows[-1][0]
+        candidates = []
+        for rid, sender, operation, receiver, body in rows:
+            row = json.loads(body)
+            if row.get("request_id") != rid or "request_control" in row:
+                continue
+            try:
+                entry, _ = _addresses(owner, sender, operation, row)
+            except (FileNotFoundError, ValueError):
+                # The exact legacy evidence remains visible for manual recovery.
+                continue
+            if entry.parent.name != receiver or result_paths(owner / "replies" / rid, include_peer=False):
+                continue
+            decision, error = _receipt(runtime, "decisions", row)
+            if decision and not error:
+                candidates.append((row, decision))
+        if candidates:
+            states = _pending_receipt_states(runtime, [row for row, _ in candidates])
+            peer_mailbox.index_verified_receiver_history(owner, [
+                (row["request_id"], decision)
+                for (row, decision), state in zip(candidates, states, strict=True) if state["kind"] == "settled"
+            ])
 
 
 def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
@@ -163,12 +211,14 @@ def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
     if not source.is_dir() or output.exists() or output.is_symlink() or output.resolve().is_relative_to(source):
         raise ValueError("select a cold source directory and an unused destination outside it")
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
-        stage = Path(temp) / "manager-context"
+        stage = Path(temp) / ".local" / "manager-context"
         shutil.copytree(source, stage, symlinks=True)
         if any(path.is_symlink() for path in stage.rglob("*")):
             raise ValueError("snapshot contains a symlink")
         stage.chmod(0o700)
         counts = _import(stage) if backend == "sqlite" else _export(stage)
+        if backend == "sqlite":
+            _index_receiver_history(stage)
         if output.exists() or output.is_symlink():
             raise FileExistsError(output)
         stage.rename(output)

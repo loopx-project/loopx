@@ -62,6 +62,24 @@ Compare the current file backend and candidate on the same machine with equivale
 
 Suggested gates to agree before measurement: at 100k history and fixed backlog, reduce warm p95 for both first-page reads and due-batch discovery by at least 30%. Limit eight-writer commit p99 regression to 10%. Require zero missing items, duplicate consumption or unreported failures at equal operation count. Retain failed trials and hold default promotion on failure. Review a dedicated database versus reusing the Goal database. The recommendation is a dedicated database because collaboration spans conversations and has an independent lifecycle. Qualify a complete isolated send, adoption, return and consumption before deciding whether to migrate existing runtimes. See the implementation PR for measurements on bounded workloads.
 
+### Pending receiver index
+
+For an ordinary local peer request, publication of a validated SQLite conclusion also stores the immutable receiver decision and the receiver's settled state in the same transaction. A conclusion with remaining work clears settlement. A change to the addressed revision or saved result reopens the candidate for normal receipt checks. Work acceptance, requester consumption and the Turn agenda retain their own rules.
+
+The normal Inbox page selects SQLite candidates in bounded batches by receiver and existing request cursor. It merges legacy file entries in the same order and avoids loading receipt bodies for requests whose SQLite transaction already established settlement. The exact request read still includes the archived decision and result. Controlled requests, mixed file result chains and unverified history use the existing receipt inspection.
+
+An older SQLite store is readable before the index is installed. A new eligible result installs the schema on write. To qualify historical entries, run the existing offline converter with `--to sqlite` on a cold File or SQLite snapshot and a fresh output directory. It checks the original route and existing typed receipt state before indexing a historical request. The source stays intact. Reverse export materializes the stored decision as well as the existing request and result records. Upgrade every reader and writer for the runtime before using the indexed snapshot.
+
+A paired CLI comparison kept 100 pending requests at the tail of the same settled history and verified identical first-page IDs before and after offline indexing. The table reports p50 and nearest-rank p95 in milliseconds across six warm reads per layout on one local temporary volume. Each call started a fresh CLI and reused a running Effect worker.
+
+| Settled requests before 100 pending | Without index p50 / p95 | With index p50 / p95 |
+|---:|---:|---:|
+| 0 | 384 / 412 | 404 / 470 |
+| 1,000 | 809 / 990 | 577 / 765 |
+| 10,000 | 2,542 / 2,738 | 754 / 830 |
+
+An initial compatibility query repeatedly scanned the receiver's history for each batch of file names. The measured implementation uses one indexed point lookup per supplied file name. Directory enumeration and the separate Turn agenda still contribute to wall time. Large persistent backlogs and 100k incoming history remain to qualify.
+
 ### Core peer mailbox measurements
 
 The production return-inbox reader was exercised against the File baseline and the SQLite candidate on the same local disk. Both fixtures included a retained lock filename per sender operation, as observed after real publication. Each history had 100 pending results at the end of operation order. Each warm read requested 20 and checked the exact returned IDs. Values are milliseconds over three runs of five reads per backend and size.
