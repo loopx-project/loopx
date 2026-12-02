@@ -52,7 +52,7 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("qualification complete", result.stdout)
 
-    def test_closed_pr_cancels_same_lane_and_skips_qualification(self):
+    def test_pr_lifecycle_isolates_non_qualification_labels(self):
         workflow = yaml.load(
             (Path(__file__).resolve().parents[2] / ".github/workflows/python-tests.yml").read_text(),
             Loader=yaml.BaseLoader,
@@ -69,38 +69,56 @@ class GateTests(unittest.TestCase):
         self.assertNotEqual(workflow["name"], maintenance["name"])
         concurrency = workflow["concurrency"]
         jobs = workflow["jobs"]
+        self.assertNotIn("merge-gate", jobs)
+        gate = jobs["merge-qualification"]
 
         # These workflow clauses use only string comparisons and Boolean logic.
         # Exercise the configured clauses against GitHub's documented ref change.
-        def expression(value, action, *, number=17, event="pull_request"):
+        def expression(value, action, *, number=17, event="pull_request", label=""):
             ref = "refs/heads/main" if action == "closed" or event != "pull_request" else f"refs/pull/{number}/merge"
             github = SimpleNamespace(event_name=event, ref=ref, event=SimpleNamespace(
-                action=action, number=number, pull_request=SimpleNamespace(number=number)))
-            return eval(value.strip().removeprefix("${{").removesuffix("}}").strip()
+                action=action, number=number, pull_request=SimpleNamespace(number=number),
+                label=SimpleNamespace(name=label)))
+            source = " ".join(value.split()).removeprefix("${{").removesuffix("}}").strip()
+            return eval(source
                         .replace("&&", "and").replace("||", "or").replace("!cancelled()", "not cancelled()"),
                         {"__builtins__": {}}, {"github": github, "always": lambda: True,
                             "cancelled": lambda: False,
-                            "format": lambda template, number: template.format(number)})
+                            "format": lambda template, *args: template.format(*args)})
 
         def lane(action, **kwargs):
             return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(expression(match[0], action, **kwargs)),
-                          concurrency["group"])
+                          concurrency["group"], flags=re.DOTALL)
 
         self.assertEqual(lane("synchronize"), lane("closed"))
         self.assertNotEqual(lane("closed"), lane("closed", number=18))
         self.assertNotEqual(lane("closed"), lane("closed", event="push"))
-        for action in ("opened", "synchronize", "reopened", "closed"):
+        for action in ("opened", "synchronize", "reopened", "ready_for_review", "closed"):
             self.assertTrue(expression(concurrency["cancel-in-progress"], action))
-            for name in ("changes", "merge-gate"):
+            for name in ("changes", "merge-qualification"):
                 self.assertEqual(bool(expression(jobs[name]["if"], action)), action != "closed")
+            self.assertEqual(expression(gate["name"], action), "merge-gate")
+        for action in ("labeled", "unlabeled"):
+            self.assertIn(action, workflow["on"]["pull_request"]["types"])
+            for label in ("ci:full", "needs-rebase", "documentation"):
+                with self.subTest(action=action, label=label):
+                    qualifies = label == "ci:full"
+                    label_lane = lane(action, label=label)
+                    self.assertEqual(label_lane == lane("synchronize"), qualifies)
+                    self.assertNotEqual(label_lane, lane(action, label=label, number=18))
+                    for name in ("changes", "merge-qualification"):
+                        self.assertEqual(bool(expression(jobs[name]["if"], action, label=label)), qualifies)
+                    check_name = expression(gate["name"], action, label=label)
+                    self.assertEqual(check_name, "merge-gate" if qualifies else "PR label update")
         for event in ("push", "schedule", "workflow_dispatch", "merge_group"):
             self.assertFalse(expression(concurrency["cancel-in-progress"], "", event=event))
-            for name in ("changes", "merge-gate"):
+            for name in ("changes", "merge-qualification"):
                 self.assertTrue(expression(jobs[name]["if"], "", event=event))
+            self.assertEqual(expression(gate["name"], "", event=event), "merge-gate")
         self.assertEqual(concurrency["queue"], "single")
         self.assertEqual([name for name, job in jobs.items() if not job.get("needs")],
                          ["changes"])
-        for name in ("changes", "merge-gate"):
+        for name in ("changes", "merge-qualification"):
             self.assertFalse(expression(jobs[name]["if"], "closed", event="pull_request_target"))
         self.assertEqual(set(maintenance["jobs"]), {"inspect-pr-diff", "cancel-obsolete-pr"})
         inspection = maintenance["jobs"]["inspect-pr-diff"]
@@ -123,7 +141,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(len(cleanup["steps"]), 1)
         self.assertEqual(cleanup["steps"][0]["uses"], "actions/github-script@v8")
         for name, job in jobs.items():
-            if "always()" in job.get("if", "") and name != "merge-gate":
+            if "always()" in job.get("if", "") and name != "merge-qualification":
                 self.assertIn("needs.changes.outputs.", job["if"])
                 self.assertIn("== 'true'", job["if"])
 
@@ -252,7 +270,7 @@ await assert.rejects(run({first:{...pr,head:{...pr.head,repo:null}}}),/no verifi
     def test_summary_runs_the_real_renderer_without_changing_the_gate_verdict(self):
         root = Path(__file__).resolve().parents[2]
         workflow = yaml.load((root / ".github/workflows/python-tests.yml").read_text(), Loader=yaml.BaseLoader)
-        gate = workflow["jobs"]["merge-gate"]
+        gate = workflow["jobs"]["merge-qualification"]
         verdict = next(step for step in gate["steps"] if step.get("id") == "verdict")
         report = gate["steps"][-1]
         self.assertEqual(gate["permissions"], {"contents": "read", "actions": "read"})

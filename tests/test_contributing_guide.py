@@ -70,6 +70,6 @@ def test_contributing_names_every_merge_gate_dependency() -> None:
         CONTRIBUTING.read_text(encoding="utf-8"), "### What CI runs on a pull request"
     )
     workflow = yaml.safe_load((WORKFLOWS / "python-tests.yml").read_text(encoding="utf-8"))
-    needs = set(workflow["jobs"]["merge-gate"]["needs"]) - {"changes"}
+    needs = set(workflow["jobs"]["merge-qualification"]["needs"]) - {"changes"}
     missing = sorted(job for job in needs if f"`{job}`" not in section)
     assert not missing, f"CONTRIBUTING.md does not name merge-gate jobs {missing}"
