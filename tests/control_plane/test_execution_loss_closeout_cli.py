@@ -13,7 +13,7 @@ from loopx.agent_registry import registered_agent_ids_for_goal
 
 from canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
 from codex_checkpoint_fixture import read_cli_policy_payload
-from loopx.cli import main as cli_main
+from loopx.entrypoint import main as cli_main
 from loopx.control_plane.coordination import local_authority
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.goals.source_session_registration import (
@@ -491,11 +491,24 @@ def _reject_without_effect(context, argv, *, expected_code=None):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("source_profile", [False, True], ids=["legacy", "exact-source"])
+@pytest.mark.parametrize(("source_profile", "implicit_runtime"), [
+    pytest.param(False, False, id="legacy"),
+    pytest.param(True, False, id="exact-source"),
+    pytest.param(True, True, id="exact-source-default-runtime"),
+])
 def test_closeout_preserves_the_original_turn_and_releases_the_next_guard(
-    tmp_path, monkeypatch, capsys, provider, source_profile,
+    tmp_path, monkeypatch, capsys, provider, source_profile, implicit_runtime,
 ):
     context = _fixture(tmp_path, monkeypatch, capsys, provider, source_profile=source_profile)
+
+    def closeout(*args):
+        if not implicit_runtime:
+            return context["cli"](*args)
+        with monkeypatch.context() as isolated:
+            isolated.chdir(context["project"])
+            rc = cli_main(["--registry", str(context["registry"]), "--format", "json", *args])
+        return rc, read_cli_policy_payload(capsys.readouterr().out, returncode=rc)
+
     original = _readback(context)
     _assert_original_prepared_generation(context, original)
     assert not original.writeback.receipts and not original.spend.receipts
@@ -503,12 +516,12 @@ def test_closeout_preserves_the_original_turn_and_releases_the_next_guard(
     # Administrative no-spend closeout stays explicit. A same-owner guard now
     # resumes work through a fenced takeover instead of discarding its result.
     before = _unchanged_state(context)
-    code, preview = context["cli"](*argv, "--dry-run")
+    code, preview = closeout(*argv, "--dry-run")
     assert code == 0 and preview["would_close_without_spend"] is True, preview
     assert preview["appended"] is False and preview["replay_phase"] == "open"
     assert _unchanged_state(context) == before
 
-    code, closed = context["cli"](*argv)
+    code, closed = closeout(*argv)
     assert code == 0 and closed["appended"] is True, closed
     assert closed["settlement_identity"] == original.identity.value.as_dict()
     assert closed["settlement_progress"]["state"] == "settled"
