@@ -5,7 +5,14 @@
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
-    "node": ">=22.22.3"
+    "node": ">=24.0.0"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "minimatch": "^11.0.10",
+    "@botiverse/bottega": {
+      "undici": "^7.30.2"
+    }
   },
   "scripts": {
     "test:control-plane": "node --no-warnings --experimental-sqlite --experimental-strip-types --test --test-concurrency=4 tests/control_plane_ts/*.test.ts",
@@ -22,5 +29,8 @@
     "istanbul-reports": "^3.2.0",
     "typescript": "^6.0.3",
     "v8-to-istanbul": "^9.3.0"
+  },
+  "dependencies": {
+    "@botiverse/oar": "0.142.0"
   }
 }

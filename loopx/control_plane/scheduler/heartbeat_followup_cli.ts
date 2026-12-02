@@ -346,7 +346,7 @@ async function main(): Promise<number> {
   try {
     if (!isSupportedNodeVersion(process.versions.node)) {
       throw new EffectRuntimeRequestError(
-        "native scheduler follow-up requires Node.js 22.22.3 or newer",
+        "native scheduler follow-up requires Node.js 24.0.0 or newer",
         "node_unsupported",
       );
     }

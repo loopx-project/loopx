@@ -72,10 +72,10 @@ const GOAL_ID = "goal-runtime-matrix";
 const MATRIX_SCHEMA = "loopx_sqlite_runtime_matrix_v0";
 const AUDIT_SCHEMA = "loopx_sqlite_authority_history_audit_v0";
 const PROCESS_PATH = new URL("./sqlite_authority_runtime_matrix_process.ts", import.meta.url);
-const NODE_FLOOR = [22, 22, 3];
+const NODE_FLOOR = [24, 0, 0];
 // The documented qualification reference pair.
-const REFERENCE_NODE = "v22.22.3";
-const REFERENCE_SQLITE = "3.51.3";
+const REFERENCE_NODE = "v24.21.0";
+const REFERENCE_SQLITE = "3.53.4";
 const LEDGER_COUNT = 65;
 const LEDGER_PADDING_BYTES = 512;
 const CHILD_DEADLINE_MS = 30000;
@@ -456,7 +456,7 @@ async function assertFailClosedRow(session: ChildSession, oracle: RawDriverOracl
     // The refusal names the observed embedded driver and the documented floor.
     assert.match(result.reason!, new RegExp(driverPair.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
       `${label}: ${name} reason names the observed driver pair`);
-    assert.match(result.reason!, /Node 22\.22\.3 or newer/, `${label}: ${name} reason names the floor`);
+    assert.match(result.reason!, /Node 24\.0\.0 or newer/, `${label}: ${name} reason names the floor`);
     assert.match(result.reason!, driverRequirement, `${label}: ${name} reason names the driver requirement`);
     // Never half-works: no success payload ever escapes the refused runtime.
     assert.ok(!("provider_revision" in result) && !("cursor" in result), `${label}: ${name} leaks no revision`);
@@ -626,7 +626,7 @@ test("OS/runtime matrix: a qualified runtime holds the full SQLite authority-sto
         return;
       }
     } else if (!probeIsQualified(probe)) {
-      assert.fail(`this suite must run under the documented qualified runtime (Node >=22.22.3 with an ` +
+      assert.fail(`this suite must run under the documented qualified runtime (Node >=24.0.0 with an ` +
         `admitted embedded SQLite driver) or pin LOOPX_TEST_SQLITE_FLOOR_NODE; observed ` +
         `${probe.nodeVersion} / ${String(probe.sqliteVersion)} on ${probe.platform}/${probe.arch}`);
     }
@@ -645,7 +645,7 @@ test("OS/runtime matrix: a below-floor Node runtime fails closed through the emb
     if (belowFloor === null) {
       // A disclosed evidence gap, never an invented row: this host exposes no
       // Node below the documented floor.
-      t.skip("no locally available Node below the 22.22.3 floor (set LOOPX_TEST_SQLITE_BELOW_FLOOR_NODE)");
+      t.skip("no locally available Node below the 24.0.0 floor (set LOOPX_TEST_SQLITE_BELOW_FLOOR_NODE)");
       return;
     }
     const directory = await mkdtemp(join(tmpdir(), "sqlite-runtime-matrix-below-"));

@@ -377,7 +377,7 @@ jobs:
       - name: Set up the qualified SQLite runtime
         uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
           cache: npm
           cache-dependency-path: package-lock.json
 
@@ -421,7 +421,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci --ignore-scripts
@@ -481,7 +481,7 @@ jobs:
       - name: Set up the qualified Node.js runtime
         uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
           cache: npm
           cache-dependency-path: |
             package-lock.json
@@ -546,7 +546,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
       - run: npm ci --ignore-scripts
       - run: node --test scripts/ci/merge-dashboard-coverage.test.mjs
       - uses: actions/download-artifact@v7
@@ -589,7 +589,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Qualify the public minimum Node.js runtime
@@ -1151,7 +1151,7 @@ jobs:
       - name: Set up the qualified SQLite runtime for settlement recovery
         uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
 
       - name: Qualify native PowerShell settlement recovery and its immutable baseline
         run: >-
@@ -1285,7 +1285,7 @@ jobs:
       - name: Set up the qualified SQLite runtime
         uses: actions/setup-node@v6
         with:
-          node-version: "22.22.3"
+          node-version: "24.21.0"
 
       - name: Run SQLite CLI integration
         run: python -m pytest -q tests/control_plane/test_sqlite_authority_cli.py

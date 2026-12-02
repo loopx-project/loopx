@@ -128,7 +128,7 @@ class WindowsLaneCoverageTests(unittest.TestCase):
         self.assertLess(setup_index, test_index)
         self.assertLess(test_index, restore_index)
         self.assertEqual(setup["uses"], "actions/setup-node@v6")
-        self.assertEqual(setup["with"]["node-version"], "22.22.3")
+        self.assertEqual(setup["with"]["node-version"], "24.21.0")
         self.assertEqual(restore["uses"], "actions/setup-node@v6")
         self.assertEqual(restore["with"]["node-version"], "24")
         self.assertIn("--basetemp", recovery["run"])

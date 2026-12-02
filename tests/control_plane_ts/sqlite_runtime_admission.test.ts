@@ -141,7 +141,7 @@ test("unqualified SQLite runtime fails before creating authority files", async t
     await rm(target, {recursive: true});
   } else {
     assert.equal(identity.status, "failed");
-    if (identity.status === "failed") assert.match(identity.reason, /Node 22\.22\.3/);
+    if (identity.status === "failed") assert.match(identity.reason, /Node 24\.0\.0/);
     assert.equal(existsSync(target), false);
     assert.equal((await store.commitAuthority({operation_id: "unsupported", expected_provider_revision: null,
       events: [], receipts: [], next_projection: {}})).status, "failed");

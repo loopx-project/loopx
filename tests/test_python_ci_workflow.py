@@ -135,7 +135,7 @@ def test_minimum_node_lane_exercises_sqlite_without_a_skip_list() -> None:
         "  node-forward-compatibility:\n", 1,
     )[0]
 
-    assert 'node-version: "22.22.3"' in minimum
+    assert 'node-version: "24.21.0"' in minimum
     assert 'LOOPX_TEST_REQUIRE_SQLITE_QUALIFIED: "1"' in minimum
     assert "tests/control_plane_ts/sqlite_runtime_admission.test.ts" in minimum
     assert "tests/control_plane_ts/deferred_hard_lease_lifecycle.test.ts" in minimum
@@ -840,7 +840,7 @@ def test_typescript_core_shards_feed_one_complete_coverage_report() -> None:
     report = WORKFLOW.split("  typescript-coverage:\n", 1)[1].split("  dashboard-browser:\n", 1)[0]
     assert "shard: [1, 2, 3]" in core
     assert "fail-fast: false" in core
-    assert 'node-version: "22.22.3"' in core
+    assert 'node-version: "24.21.0"' in core
     assert 'LOOPX_TEST_REQUIRE_SQLITE_QUALIFIED: "1"' in core
     assert "--shards 3 --shard ${{ matrix.shard }}" in core
     assert "--test-name-pattern" not in core

@@ -386,7 +386,7 @@ def test_staged_capture_preserves_optional_bridge_startup_diagnostic(
             spend=unexpected_effect, scheduler=unexpected_effect, admit_start=unexpected_effect,
             decision_capture_payload=original, require_decision_capture=True)
     assert refused.value.diagnostic_code == "node_unavailable"
-    assert str(refused.value) == "LoopX Effect runtime requires Node.js 22.22.3 or newer on PATH"
+    assert str(refused.value) == "LoopX Effect runtime requires Node.js 24.0.0 or newer on PATH"
     assert len(probes) == (2 if optional_context else 1)
     assert len(operations) == len(probes)
     if optional_context:
