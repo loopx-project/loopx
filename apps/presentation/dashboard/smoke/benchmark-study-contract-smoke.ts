@@ -26,6 +26,13 @@ if (packet.contrasts.goal_hint?.binary_metric_transitions.reward?.same !== 2) th
 if (packet.cases[1]?.largest_eligible_primary_contrast?.metric_deltas.feature?.delta !== 2) throw new Error("case-level eligible contrast missing");
 if (packet.cases[0]?.arms.some((cell) => cell.score_countable && !cell.metrics.preservation)) throw new Error("countable cell guardrail missing");
 
+const overflowFixture = structuredClone(fixture);
+overflowFixture.arms[0]!.terminal_effort.token_count = { measured_run_count: 2, observed_sum: null };
+const overflowTotal = parseBenchmarkStudyDashboard(overflowFixture).arms[0]?.terminal_effort?.token_count;
+if (overflowTotal?.measured_run_count !== 2 || overflowTotal.observed_sum !== null) {
+  throw new Error("an unrepresentable total must retain its measured coverage");
+}
+
 const ratioFixture = structuredClone(fixture);
 const ratioMetric = ratioFixture.cases[1]!.largest_eligible_primary_contrast!.metric_deltas.feature;
 Object.assign(ratioMetric, { delta: -41, delta_rate: 0.4, direction: "improved" });

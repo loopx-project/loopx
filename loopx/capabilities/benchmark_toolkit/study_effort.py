@@ -47,8 +47,11 @@ def aggregate_terminal_effort(rows: Sequence[PayloadView]) -> Payload:
     output: Payload = {}
     for field in ("duration_ms", "token_count", "estimated_cost_usd"):
         values = _reported_effort_values(rows, field)
-        observed_sum = sum(values) if values else None
-        if isinstance(observed_sum, float) and not math.isfinite(observed_sum):
+        try:
+            total = sum(values)
+            # JSON numbers must remain finite when the dashboard reads them.
+            observed_sum = total if values and math.isfinite(total) else None
+        except OverflowError:
             observed_sum = None
         output[field] = {
             "measured_run_count": len(values),

@@ -843,7 +843,10 @@ def test_dashboard_exposes_denominators_native_metrics_and_existing_comparisons(
     assert dashboard["authority"]["manifest_changes_scores"] is False
 
 
-def test_dashboard_sums_reported_effort_across_closed_attempts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unrepresentable_sum", [False, True], ids=["finite", "overflow"])
+def test_dashboard_sums_reported_effort_across_closed_attempts(
+    tmp_path: Path, unrepresentable_sum: bool
+) -> None:
     manifest_path = tmp_path / "study.json"
     manifest_path.write_text(json.dumps(_manifest()), encoding="utf-8")
     store = tmp_path / "uploads.jsonl"
@@ -884,6 +887,10 @@ def test_dashboard_sums_reported_effort_across_closed_attempts(tmp_path: Path) -
         "status": "running",
         "effort": {"token_count": 999},
     }
+    if unrepresentable_sum:
+        # Each attempt fits in a browser Number, while the two amounts do not sum to one.
+        for row in (failed, cancelled):
+            row["effort"].update(token_count=10**308, estimated_cost_usd=1e308)
     for row in (baseline, failed, retry, cancelled, running):
         simulate_benchmark_upload(
             store,
@@ -906,8 +913,14 @@ def test_dashboard_sums_reported_effort_across_closed_attempts(tmp_path: Path) -
     assert (treatment_arm["terminal_run_count"], treatment_arm["run_count"]) == (3, 4)
     assert treatment_arm["terminal_effort"] == {
         "duration_ms": {"measured_run_count": 3, "observed_sum": 90000},
-        "token_count": {"measured_run_count": 2, "observed_sum": 150},
-        "estimated_cost_usd": {"measured_run_count": 3, "observed_sum": 0.005},
+        "token_count": {
+            "measured_run_count": 3 if unrepresentable_sum else 2,
+            "observed_sum": None if unrepresentable_sum else 150,
+        },
+        "estimated_cost_usd": {
+            "measured_run_count": 3,
+            "observed_sum": None if unrepresentable_sum else 0.005,
+        },
     }
 
 
