@@ -4,6 +4,7 @@ import {AgentScopeFrontierAction} from "../agents/agent_scope_frontier.generated
  * addressed in the immutable source. This plan changes no canonical state. */
 import {isDeepStrictEqual} from "node:util";
 import {visionAuthoringContract} from "../goals/vision_checkpoint.ts";
+import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
 import {matchesQuestionYardstick} from "../work_items/meta_goal_measurements.ts";
 import type {JsonObject} from "../effect_program.ts";
@@ -320,6 +321,52 @@ function observedTextAppend(value: unknown, proof: unknown, identity: ReturnType
   return {prefixBytes, suffix: bytes.subarray(prefixBytes).toString("utf8")};
 }
 
+function deferReadySettlementAuthoring(payload: JsonObject, deferred: JsonObject[],
+    instructions: JsonObject[], deferExplore: boolean): void {
+  const interaction = jsonObject(payload.interaction_contract);
+  if (!interaction || !readySettlementIdentity(payload, interaction, jsonObject(at(payload, SETTLEMENT_PLAN_PATH)))
+      || payload.autonomous_replan_obligation != null || payload.replan_action_packet != null) return;
+  const vision = reusableVisionAuthoring(payload);
+  if (!vision) return;
+  // Keep the decision rules and executable templates in the ready view.
+  // The full authoring contract remains in the pinned source for this Turn.
+  const value = jsonObject(at(payload, vision.path))!;
+  deferred.push({path: vision.path, read_instruction:
+    "Before composing a Vision, select its supporting_material_pointer from this capture through context_details. "});
+  instructions.push({path: vision.path, value: {
+    schema_version: value.schema_version,
+    rule: value.rule,
+    continuation_review: value.continuation_review,
+    supporting_material_pointer: pointer(vision.path),
+  }});
+
+  if (!deferExplore) return;
+  const path = [...vision.path.slice(0, -1), "optional_attachments"];
+  const attachments = at(payload, path);
+  const explore = exploreResultWritebackAffordance();
+  if (!isDeepStrictEqual(attachments, [explore])) return;
+  const sources = at(payload, ["interaction_contract", "agent_channel", "work_context", "sources"]);
+  // Existing Explore references resolve in this view. Preserve their owner
+  // when the graph already shares the attachment's guidance.
+  if (Array.isArray(sources) && sources.some(value => {
+    const source = jsonObject(value);
+    const graph = jsonObject(jsonObject(source?.content)?.graph);
+    return source?.kind === "explore_turn_context" && graph && Object.hasOwn(graph, "result_writeback_guidance_ref");
+  })) return;
+  deferred.push({path, read_instruction:
+    "Before using the optional Explore attachment, select its supporting_material_pointer through context_details. "});
+  instructions.push({path, value: [{
+    capability_id: explore.capability_id,
+    option: explore.option,
+    inline_option: explore.inline_option,
+    inline_field: explore.inline_field,
+    attachment_schema: explore.attachment_schema,
+    required: explore.required,
+    path_delta_attachment_schema: explore.path_delta_attachment_schema,
+    supporting_material_pointer: pointer(path),
+  }]});
+}
+
 /** Digests stay in the private observed-read journal, never repeated to the model.
  * The existing exact-source identity preserves non-JS numeric spellings. */
 export function contextReadSectionDigests(request: JsonObject, paths: Path[], exactBody?: ReusableExactBody): JsonObject {
@@ -544,6 +591,8 @@ export function progressiveContextPlan(request: JsonObject,
     extraReferences: readonly JsonObject[] = []): JsonObject {
   const includeGoalAcceptanceDetail = request.include_goal_acceptance_detail === undefined ? false
     : requireBoolean(request.include_goal_acceptance_detail, "include_goal_acceptance_detail");
+  const includeVisionDetail = request.include_vision_detail === undefined ? false
+    : requireBoolean(request.include_vision_detail, "include_vision_detail");
   if (request.include_agent_todos_detail !== undefined) {
     requireBoolean(request.include_agent_todos_detail, "include_agent_todos_detail");
   }
@@ -586,6 +635,7 @@ export function progressiveContextPlan(request: JsonObject,
     && !requiredCapabilities.has("explore")
     && payload.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
     && payload.replan_action_packet == null;
+  if (!includeVisionDetail) deferReadySettlementAuthoring(payload, deferred, instructions, allowExploreGraphDeferral);
   const sources = at(payload, sourcePath);
   if (Array.isArray(sources)) sources.forEach((value, i) => {
     const source = jsonObject(value), content = jsonObject(source?.content);
@@ -740,13 +790,26 @@ export function progressiveContextPlan(request: JsonObject,
 
 const pathStartsWith = (path: Path, start: Path) => start.every((key, i) => path[i] === key);
 
-function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSourceValues,
-    plan = progressiveContextPlan({
-      payload: request.context,
-      surface: request.surface,
-      ...(request.include_goal_acceptance_detail === undefined ? {} : {include_goal_acceptance_detail: request.include_goal_acceptance_detail}),
-      ...(request.include_agent_todos_detail === undefined ? {} : {include_agent_todos_detail: request.include_agent_todos_detail}),
-    })):
+function contextProjectionPlan(request: JsonObject): JsonObject {
+  return progressiveContextPlan({
+    payload: request.context,
+    surface: request.surface,
+    ...(request.include_vision_detail === undefined ? {} : {include_vision_detail: request.include_vision_detail}),
+    ...(request.include_goal_acceptance_detail === undefined ? {} : {include_goal_acceptance_detail: request.include_goal_acceptance_detail}),
+    ...(request.include_agent_todos_detail === undefined ? {} : {include_agent_todos_detail: request.include_agent_todos_detail}),
+  });
+}
+
+function retainReadyAuthoring(plan: JsonObject): JsonObject {
+  const parent = [...SETTLEMENT_PLAN_PATH, "ordered_steps"];
+  const authoringEdit = (edit: JsonObject) => Array.isArray(edit.path) && edit.path.length === parent.length + 2
+    && pathStartsWith(edit.path, parent) && ["vision_authoring", "optional_attachments"].includes(edit.path.at(-1));
+  const deferred = (plan.deferred as JsonObject[]).filter(edit => !authoringEdit(edit));
+  if (deferred.length === (plan.deferred as JsonObject[]).length) return plan;
+  return {...plan, deferred, instructions: (plan.instructions as JsonObject[]).filter(edit => !authoringEdit(edit))};
+}
+
+function requiredNativeContext(request: JsonObject, sourceValues: ProjectionSourceValues, plan: JsonObject):
     {context: JsonObject; tokens: [Path, string][]; projected: boolean} {
   const original = requireJsonObject(request.context, "current projection");
   const staged = jsonObject(plan.staged_context);
@@ -920,28 +983,41 @@ function nativeContextContinuity(codec: JsonObject): JsonObject {
 /** Plan and encode one native capture without sending its intermediate view
  * back through Python. Capture publication and native locking remain Host IO. */
 export function prepareProgressiveContextDelivery(request: JsonObject, legacyFields: readonly string[],
-    decisionFields: readonly string[], plan?: JsonObject, exactBody?: ReusableExactBody, inlineOpening?: JsonObject): JsonObject {
+    decisionFields: readonly string[], plan = contextProjectionPlan(request),
+    exactBody?: ReusableExactBody, inlineOpening?: JsonObject): JsonObject {
   if (request.include_initial_read_plan !== undefined)
     requireBoolean(request.include_initial_read_plan, "include_initial_read_plan");
-  const sourceValues: ProjectionSourceValues = new WeakMap();
-  const required = requiredNativeContext(request, sourceValues, plan);
+  const options = jsonObject(request.native_projection);
+  const firstReadBytes = options?.initial_read_output_bytes;
+  const openingBudget = typeof firstReadBytes === "number" && Number.isSafeInteger(firstReadBytes) && firstReadBytes > 0
+    ? firstReadBytes : undefined;
+  const withReader = request.include_initial_read_plan === true;
+  const prepare = (projection: JsonObject) => {
+    const sourceValues: ProjectionSourceValues = new WeakMap();
+    const required = requiredNativeContext(request, sourceValues, projection);
+    const observe = request.observe_first_read === true && !!jsonObject(required.context.selected_todo)?.todo_id;
+    const groups = observe || withReader
+      ? initialContextReadGroups(required.context, decisionFields, openingBudget, request.include_vision_detail === true)
+      : undefined;
+    const openingSplit = withReader && groups ? prepareInitialOpening(required.context, groups, exactBody?.path) : undefined;
+    const pointers = groups ? [...groups.opening, ...groups.remaining] : [];
+    const initial = withReader && groups ? nativeContextReadPlan(required.context, pointers, groups, openingSplit) : undefined;
+    return {required, sourceValues, observe, pointers, openingSplit, initial};
+  };
+  const inlinePlan = retainReadyAuthoring(plan);
+  let selected = prepare(withReader ? plan : inlinePlan);
+  if (withReader && options?.progressive_enabled !== false && plan !== inlinePlan) {
+    const baseline = prepare(inlinePlan);
+    if (!selected.required.projected || !reducesInitialRead(
+      selected.required.context, selected.initial, baseline.required.context, baseline.initial)) selected = baseline;
+  }
+  const {required, sourceValues, observe, pointers, openingSplit, initial} = selected;
   const codec = nativeContextContinuity({...request, context: required.context,
     ...(request.source_number_tokens === undefined ? {} : {source_number_tokens: required.tokens})});
   const delivery = encodeContextDelivery(codec, legacyFields, sourceValues, fileNavigationPaths(required.context), request);
   // The Python edit adapter already reconstructs this exact required view.
   // Full native delivery can use that copy; delta still carries its own edits.
   if (request.source_edits === true && delivery.mode === "full") delete delivery.context;
-  const observe = request.observe_first_read === true && !!jsonObject(required.context.selected_todo)?.todo_id;
-  const firstReadBytes = jsonObject(request.native_projection)?.initial_read_output_bytes;
-  const openingBudget = typeof firstReadBytes === "number" && Number.isSafeInteger(firstReadBytes) && firstReadBytes > 0
-    ? firstReadBytes : undefined;
-  const groups = observe || request.include_initial_read_plan === true
-    ? initialContextReadGroups(required.context, decisionFields, openingBudget) : undefined;
-  const openingSplit = request.include_initial_read_plan === true && groups
-    ? prepareInitialOpening(required.context, groups, exactBody?.path) : undefined;
-  const pointers = groups ? [...groups.opening, ...groups.remaining] : [];
-  const initial = request.include_initial_read_plan === true && groups
-    ? nativeContextReadPlan(required.context, pointers, groups, openingSplit) : undefined;
   const observed = observe && pointers.length
     ? withLinkedObservedRemainder(observedFirstRead(codec, pointers, exactBody), initial, openingSplit?.details) : undefined;
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
@@ -956,9 +1032,27 @@ export function prepareProgressiveContextDelivery(request: JsonObject, legacyFie
  * retained baseline or admission identity. Hosts may add delta independently. */
 export function prepareProgressiveContext(request: JsonObject, plan?: JsonObject): JsonObject {
   const values: ProjectionSourceValues = new WeakMap();
-  const required = requiredNativeContext(request, values, plan);
+  const required = requiredNativeContext(request, values, retainReadyAuthoring(plan ?? contextProjectionPlan(request)));
   const {operation: _operation, source_edits: _edits, source_number_tokens: _numbers, ...source} = request;
   return contextProjectionChanges(source, {context: required.context, projected: required.projected}, values, undefined, true);
+}
+
+/** The saved-view gate cannot tell what the model's first reader will render.
+ * Compare the verified selections, including navigation and both window shapes
+ * the native reader can choose. The optional full bodies use the same source. */
+function reducesInitialRead(context: JsonObject, initial: ReturnType<typeof nativeContextReadPlan> | undefined,
+    baseline: JsonObject, baselineRead: typeof initial): boolean {
+  if (!initial?.initial || !baselineRead?.initial ||
+      !isDeepStrictEqual(initial.deferred_suggested_outcomes, baselineRead.deferred_suggested_outcomes)) return false;
+  const sizes = (view: JsonObject, plan: NonNullable<typeof initial>) => {
+    const size = (part: JsonObject) => Buffer.byteLength(JSON.stringify({schema_version: "context_capture_selection_v1",
+      selections: (part.selections as ReadSelection[]).map(({pointer, path}) => ({
+        pointer, value: pointer === "/context_details/instruction" && plan.opening_context_instruction
+          ? plan.opening_context_instruction : at(view, path),
+      }))})) + 1;
+    return plan.opening && plan.remaining ? [size(plan.plan), size(plan.opening) + size(plan.remaining)] : [size(plan.plan)];
+  };
+  return Math.max(...sizes(context, initial)) < Math.min(...sizes(baseline, baselineRead));
 }
 
 type InitialOpeningSplit = {controls: Map<string, string[]>; details: string[]; linkedDetail: string};
@@ -1084,8 +1178,9 @@ function nativeContextReadPlan(context: JsonObject, pointers: string[],
     ...(openingInstruction ? {opening_context_instruction: openingInstruction} : {})};
 }
 
-export function initialContextReadPointers(context: JsonObject, decisionFields: readonly string[]): string[] {
-  const {opening, remaining} = initialContextReadGroups(context, decisionFields);
+export function initialContextReadPointers(context: JsonObject, decisionFields: readonly string[],
+    includeVisionDetail = false): string[] {
+  const {opening, remaining} = initialContextReadGroups(context, decisionFields, undefined, includeVisionDetail);
   return [...opening, ...remaining];
 }
 
@@ -1208,7 +1303,8 @@ function managerReturnAttention(value: unknown, requiredReads: unknown[]): JsonO
   return attention;
 }
 
-function initialContextReadGroups(context: JsonObject, decisionFields: readonly string[], openingBudget?: number): {
+function initialContextReadGroups(context: JsonObject, decisionFields: readonly string[], openingBudget?: number,
+    includeVisionDetail = false): {
   opening: string[]; remaining: string[]; deferredSuggestedOutcomes?: string[];
 } {
   const object = (value: unknown): JsonObject | undefined =>
@@ -1506,6 +1602,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     include(...source, "content", "todo", "text");
     include(...source, "content", "todo", "note");
     include(...source, "content", "graph", "guidance");
+    if (includeVisionDetail && sourceRow?.kind === "explore_turn_context")
+      include(...source, "content", "graph", "result_writeback_guidance_ref");
     include(...source, "content", "graph", "recent_findings");
     include(...source, "content", "graph", "result_page");
     include(...source, "content", "harness", "guidance");
@@ -1552,13 +1650,16 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       const step = object(value), stepPath = [...planPath, "ordered_steps", stepIndex];
       if (!step) { include(...stepPath); return; }
       for (const field of Object.keys(step)) {
-        if (field === "vision_authoring" && knownVisionAuthoring(step)) {
+        if (!includeVisionDetail && field === "vision_authoring" && knownVisionAuthoring(step)) {
           // Keep the decision and continuation policy at admission. Field limits
           // and worked examples are read from this step when writing the Vision.
           for (const key of ["schema_version", "rule", "continuation_review"]) include(...stepPath, field, key);
           continue;
         }
-        if (field !== "optional_attachments" || !Array.isArray(step[field])) { include(...stepPath, field); continue; }
+        if (includeVisionDetail || field !== "optional_attachments" || !Array.isArray(step[field])) {
+          include(...stepPath, field);
+          continue;
+        }
         step[field].forEach((attachment, attachmentIndex) => {
           const path = [...stepPath, field, attachmentIndex];
           if (object(attachment)?.required !== false) { include(...path); return; }

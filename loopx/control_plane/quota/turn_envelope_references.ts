@@ -830,6 +830,9 @@ export function requireCompleteTurnDecision(value: unknown, numberTokens?: unkno
   if (typeof binding.scheduler_execution_args !== "string") {
     throw new EffectRuntimeRequestError("Turn scheduler execution binding must be a string");
   }
+  if (binding.include_vision_detail !== undefined && typeof binding.include_vision_detail !== "boolean") {
+    throw new EffectRuntimeRequestError("Turn include_vision_detail binding must be a boolean");
+  }
   const unsignedBinding = {...binding};
   delete unsignedBinding.content_hash;
   const content = {...decision, contract_binding: unsignedBinding};
