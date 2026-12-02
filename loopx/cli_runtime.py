@@ -96,6 +96,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 ) | _WORKSPACE_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
+_CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -453,8 +454,13 @@ def _handle_registry_inspection_command(
 
 
 def _build_selected_parser(command: str) -> LoopXArgumentParser:
-	parser, subparsers = build_cli_parser(parser_class=_SelectedArgumentParser)
-	if command == "workbench":
+	parser_class = LoopXArgumentParser if command in _CORE_UPDATE_COMMANDS else _SelectedArgumentParser
+	parser, subparsers = build_cli_parser(parser_class=parser_class)
+	if command in _CORE_UPDATE_COMMANDS:
+		from .cli_commands.support_control_update import register_update_command
+
+		register_update_command(subparsers, add_subcommand_format, standalone_core=True)
+	elif command == "workbench":
 		from .cli_commands.workbench import register_workbench_command
 
 		register_workbench_command(subparsers, add_subcommand_format)
@@ -1040,6 +1046,15 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 			args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
 			output_format=output_format, print_payload=print_payload,
 		)
+	elif args.command in _CORE_UPDATE_COMMANDS:
+		from .cli_commands.support_control_update import handle_update_command
+
+		result = handle_update_command(
+			args, registry_path=registry_path,
+			registry_was_supplied=user_supplied_registry(raw_argv),
+			output_format=output_format, print_payload=print_payload,
+			standalone_core=True,
+		)
 	elif args.command == "heartbeat-prequota":
 		from .cli_commands.support_control_heartbeat import handle_heartbeat_prequota_command
 
@@ -1135,7 +1150,7 @@ def _available_selected_commands() -> frozenset[str]:
 	from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
 	from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
 
-	commands = set(_SELECTED_COMMANDS)
+	commands = set(_SELECTED_COMMANDS | _CORE_UPDATE_COMMANDS)
 	if benchmark_toolkit_installed(builtin_cli_present=False):
 		commands.add("benchmark")
 	if agent_turn_recall_installed(builtin_cli_present=False):
@@ -1364,6 +1379,9 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 	if command == "history" and "loopx.cli" in sys.modules:
 		# An explicitly loaded facade keeps its existing handler/renderer bindings.
 		return _run_full_cli(raw_argv)
+	if command in _CORE_UPDATE_COMMANDS and _standalone_core():
+		args = parse_cli_args(_build_selected_parser(command), raw_argv)
+		return _dispatch_selected(args, raw_argv)
 	if command in _SELECTED_COMMANDS or (
 		command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
 	):
