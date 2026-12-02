@@ -1461,7 +1461,6 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
           || view.agent_id !== agentId || (view.todo_id !== undefined && view.todo_id !== selectedTodo.todo_id)
           || typeof object(graph?.work_yardstick_capture)?.guidance !== "string") continue;
       const graphPath = [...work, "sources", index, "content", "graph"];
-      include(...graphPath, "work_yardstick_capture", "guidance");
       const measurements = graph?.work_measurements;
       if (Array.isArray(measurements)) {
         const current = measurements.findIndex(card => object(card)?.todo_id === selectedTodo.todo_id);
@@ -1476,6 +1475,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
         });
         if (current >= 0) include(...graphPath, "work_yardsticks", current);
       }
+      // Read existing comparisons before instructions for recording another one.
+      include(...graphPath, "work_yardstick_capture", "guidance");
       break;
     }
   }
