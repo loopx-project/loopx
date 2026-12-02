@@ -72,9 +72,13 @@ def read_linked_work(root, registry_path, item, todos_cache, *, include_core_det
             todos_cache[cache_key] = None
     core = todos_cache.get(cache_key)
     linked = []
+    work_reassigned = False
     for tid in tids:
         todo = core.get(tid) if core is not None else None
         belongs = todo and aid in (todo.get("claimed_by"), todo.get("bound_agent"))
+        if (todo and todo.get("status") == "open" and not belongs
+                and (todo.get("claimed_by") or todo.get("bound_agent"))):
+            work_reassigned = True
         linked.append({
             "todo_id": tid,
             "status": todo.get("status") if belongs else "unknown",
@@ -86,6 +90,7 @@ def read_linked_work(root, registry_path, item, todos_cache, *, include_core_det
         "evidence_refs": links.get("evidence_ids", []),
         "warnings": [error] if error else [],
         "evidence_unavailable": bool(error) or any(t["status"] == "unknown" for t in linked),
+        "work_reassigned": work_reassigned,
     }
 
 
@@ -98,6 +103,7 @@ def receiver_work_observations(root, registry_path, items):
             "kind": item["inbox_state"], "recorded_decision": item["recorded_decision"],
             "linked_todos": work["linked_todos"], "evidence_refs": work["evidence_refs"],
             "evidence_unavailable": work["evidence_unavailable"],
+            "work_reassigned": work["work_reassigned"],
         })
         if work["warnings"]:
             item.setdefault("warnings", []).extend(work["warnings"])

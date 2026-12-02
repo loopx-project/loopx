@@ -30,6 +30,9 @@ function receiverFollowthrough(value: unknown): JsonObject {
     (ref) => typeof ref !== "string" || !ENVELOPED_SHA256_PATTERN.test(ref))) {
     throw new EffectRuntimeRequestError("receiver evidence references need at most 16 opaque SHA256 identifiers");
   }
+  const workReassigned = params.work_reassigned === undefined ? false
+    : requireBoolean(params.work_reassigned, "linked work reassignment");
+  const reportHandoff = kind === "awaiting_conclusion" && decision === "adopt" && workReassigned;
   const evidenceUnavailable = requireBoolean(params.evidence_unavailable, "receiver evidence availability");
   // Only explicit request links can establish its work. A busy Agent, a
   // matching title, and an unrelated rolling review task are not such links.
@@ -46,6 +49,8 @@ function receiverFollowthrough(value: unknown): JsonObject {
     evidence_refs: refs,
     answer_owed: kind !== "settled",
     request_completion: "not_established_by_receipts_or_todo_status",
+    ...(reportHandoff ? {next_action: "Linked work has a different current owner. Leave that work with its current owner "
+      + "and report the handoff to the original requester. Preserve the original adoption and work link."} : {}),
   };
 }
 
