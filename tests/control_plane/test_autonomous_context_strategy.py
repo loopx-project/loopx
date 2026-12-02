@@ -362,6 +362,7 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
         session_scope="agent",
         strategy_config=strategy_cfg,
         persist_backup=True,
+        candidate_turn_key="epoch-candidate-turn-2",
     )
     assert exec_ctx == "fresh"
     assert "hello.txt" in str(exec_handoff.get("prefetched_output") or "")
@@ -398,6 +399,7 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
         agent_id=agent_id,
         session_scope="agent",
         candidate_document=candidate_doc,
+        candidate_turn_key="epoch-candidate-turn-2",
     ) is True
     restored = restore_session_binding_on_unsettled_epoch_reset(
         runtime_root=runtime_root,
@@ -406,6 +408,7 @@ def test_end_to_end_settlement_stages_fresh_turn_and_rollback_preserves_prior_se
         session_scope="agent",
         strategy_config=strategy_cfg,
         turn_result={"ok": False, "status": "failed", "failed_phase": "validation"},
+        candidate_turn_key="epoch-candidate-turn-2",
     )
     assert restored is True
     doc_after_rollback = _read_codex_cli_session_document(
@@ -934,12 +937,14 @@ print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=T
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_failed_epoch_reset_rollback_preserves_newer_concurrent_session_binding(
+@pytest.mark.parametrize("successor", ["concurrent-binding", "explicit-fresh"])
+def test_failed_epoch_reset_rollback_does_not_adopt_another_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    successor: str,
 ) -> None:
-    """Failed candidate rollback must CAS against the candidate binding and preserve newer bindings."""
+    """Only the staged candidate can return the session binding to the previous epoch."""
     import contextlib
     import io
     from loopx.cli import main as cli_main
@@ -1022,48 +1027,47 @@ print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=T
     fake_codex.chmod(0o700)
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    # Turn 1 succeeds on `sess-candidate-1` and stages EpochReset.
-    buf1 = io.StringIO()
-    with contextlib.redirect_stdout(buf1):
-        rc1 = cli_main(
-            [
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                "--format",
-                "json",
-                "turn",
-                "run-once",
-                "--host",
-                "codex-cli",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--scheduler-owner",
-                "outer_controller",
-                "--session-scope",
-                "agent",
-                "--iteration-context",
-                "resume",
-                "--turn-instance-id",
-                "cas-t1",
-                "--project",
-                str(project),
-                "--codex-bin",
-                str(fake_codex),
-                "--validation-command-json",
-                json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
-                "--validation-command-scope",
-                "selected_todo",
-                "--context-strategy-mode",
-                "auto",
-                "--no-global-sync",
-                "--execute",
-            ]
+    def run_turn(instance_id: str, *, iteration: str = "resume", validator: list[str]) -> tuple[int, dict]:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = cli_main([
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+                "--agent-id", "codex-fixture", "--scheduler-owner", "outer_controller",
+                "--session-scope", "agent", "--iteration-context", iteration,
+                "--turn-instance-id", instance_id, "--project", str(project), "--codex-bin", str(fake_codex),
+                "--validation-command-json", json.dumps(validator), "--validation-command-scope", "selected_todo",
+                "--context-strategy-mode", "auto", "--no-global-sync", "--execute",
+            ])
+        return rc, json.loads(output.getvalue())
+
+    def binding_id() -> str:
+        document = _read_codex_cli_session_document(
+            runtime,
+            lineage={"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": "todo_fixture0002"},
+            session_scope="agent",
         )
-    assert rc1 == 0
+        assert document is not None
+        return document["session_id"]
+
+    # Turn 1 succeeds on `sess-candidate-1` and stages EpochReset.
+    rc, result = run_turn("cas-t1", validator=[sys.executable, "-c", "raise SystemExit(0)"])
+    assert rc == 0 and result["status"] == "committed", result
+
+    if successor == "explicit-fresh":
+        reject = [sys.executable, "-c", "raise SystemExit(1)"]
+        rc, result = run_turn("cas-t2", validator=reject)
+        assert rc == 1 and result["ok"] is False, result
+        assert count_file.read_text() == "2"
+        assert binding_id() == "sess-candidate-1"
+
+        # The failed automatic replacement's backup belongs to Turn 2. Turn 3
+        # is a separate, explicitly fresh attempt, even if it also fails validation.
+        rc, result = run_turn("cas-t3", iteration="fresh", validator=reject)
+        assert rc == 1 and result["ok"] is False, result
+        assert count_file.read_text() == "3", result
+        assert binding_id() == "sess-candidate-3"
+        return
 
     # Turn 2 validator commits a valid newer session binding under the native session lock
     # BEFORE exiting non-zero!
@@ -1096,56 +1100,9 @@ raise SystemExit(1)
         encoding="utf-8",
     )
 
-    buf2 = io.StringIO()
-    with contextlib.redirect_stdout(buf2):
-        rc2 = cli_main(
-            [
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                "--format",
-                "json",
-                "turn",
-                "run-once",
-                "--host",
-                "codex-cli",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--scheduler-owner",
-                "outer_controller",
-                "--session-scope",
-                "agent",
-                "--iteration-context",
-                "resume",
-                "--turn-instance-id",
-                "cas-t2",
-                "--project",
-                str(project),
-                "--codex-bin",
-                str(fake_codex),
-                "--validation-command-json",
-                json.dumps([sys.executable, str(validator_script)]),
-                "--validation-command-scope",
-                "selected_todo",
-                "--context-strategy-mode",
-                "auto",
-                "--no-global-sync",
-                "--execute",
-            ]
-        )
-    out2 = json.loads(buf2.getvalue())
-    assert rc2 == 1 and out2["ok"] is False
-
-    persisted_after = _read_codex_cli_session_document(
-        runtime,
-        lineage={"goal_id": "loopx-turn-fixture", "agent_id": "codex-fixture", "todo_id": "todo_fixture0002"},
-        session_scope="agent",
-    )
-    assert persisted_after is not None
-    assert persisted_after["session_id"] == "sess-newer-concurrent"
+    rc, result = run_turn("cas-t2", validator=[sys.executable, str(validator_script)])
+    assert rc == 1 and result["ok"] is False, result
+    assert binding_id() == "sess-newer-concurrent"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

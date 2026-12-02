@@ -1309,7 +1309,8 @@ retain `KeepRaw`. Before dispatching a staged `EpochReset`, both planning and
 session/rollout provenance—retaining `resume` and omitting the rejected handoff
 if the source moved—and failed-candidate rollback restores the backed-up
 binding under the native session lock only if the persisted binding is still
-that candidate.
+that candidate. The backup belongs to the Turn that staged it and is retired
+after rollback. A later explicit `fresh` Turn owns its observed native binding.
 
 中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
 显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
@@ -1322,6 +1323,7 @@ LoopX 分别记录 Agent 提议、宿主 `HostCapabilities` 物理执行方式�
 token 节省不足时，一律回退 `KeepRaw`。在投递已暂存 `EpochReset` 前，规划与 `run-once` 共用来源
 核验（校验当前作用域、来源摘要及原生会话／rollout 一致性），来源失效时续用原会话并省去已拒交接；新会话
 候选若校验失败，仅在原生会话锁下确认当前绑定仍为本次候选时才恢复备份，保留并发提交的较新绑定。
+备份绑定到暂存它的 Turn，并在回滚后清除。之后显式选择 `fresh` 的 Turn 保留自己观测到的原生绑定。
 
 ## Adapter Requirements
 
