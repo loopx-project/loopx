@@ -105,9 +105,21 @@ An isolated local comparison used installed Core and eight bound MCP writers fro
 
 Two further trials with one installed build interleaved 250 ms and 5 s waits at random across eight writers. Each configuration committed all 256 requests per trial. The shorter wait had a lower commit p99 in one trial and a higher p99 in the other. When both groups used 250 ms, the write-window p99 also differed between them. This small, closed-loop workload leaves the write-tail gate open.
 
-The large-history writer rehearsal used cold copies of one SQLite snapshot containing 100,000 settled requests and 100 pending requests. Three trials per revision sent 384 requests each through eight bound MCP writers. With the original 5 s wait, all 1,152 calls committed. With 250 ms waits before publication retries, 22 calls returned `SQLITE_BUSY`. A second three-run comparison reproduced 17 busy failures on that revision. The snapshot contains SQLite historical rows and measures the local write path. File-backend write timing and full rollout acceptance remain separate.
+The large-history writer rehearsal used cold copies of one SQLite snapshot containing 100,000 settled requests and 100 pending requests. Three trials per revision sent 384 requests each through eight bound MCP writers. With the original 5 s wait, all 1,152 calls committed. With 250 ms waits before publication retries, 22 calls returned `SQLITE_BUSY`. A second three-run comparison reproduced 17 busy failures on that revision. The snapshot contains SQLite historical rows and measures the local write path.
 
 With bounded publication retry and verification inside the transaction, another three runs acknowledged all 1,152 requests. Twenty requests retried a failed write statement. Independent readback found one row per acknowledged request and the historical row digest and initial pending IDs matched. Per-run MCP p99 ranged from 614 to 942 ms. In a separate run holding a real SQLite writer lock for 700 ms from the first attempted write, the retrying build completed 32/32 calls. The prior 250 ms build returned busy for 20/32 calls. A retried request then passed receiver adoption, result return, and idempotent requester consumption through CLI and bound MCP.
+
+The paired File and SQLite write comparison used the same 100,000 closed requests, 100 pending requests, eight Goal identities and receiver projections. The installed File reference used the pre-SQLite request path. The installed candidate used SQLite with its receiver projections. Each implementation ran three alternating trials with 384 sends per trial. All 1,152 sends per implementation were confirmed on the first call. Each paired trial produced identical request IDs.
+
+| MCP publication confirmation, pooled milliseconds | File | SQLite candidate |
+|---|---:|---:|
+| p50 | 49.70 | 41.34 |
+| p95 | 72.55 | 100.87 |
+| p99 | 278.23 | 308.98 |
+
+The pooled MCP p99 was 11.1% higher for the SQLite candidate. This timing includes the authority checks, storage and confirmation path. The independent commit-tail and rollout gates remain open. The File history digest, SQLite source snapshot and shared receiver projections matched before and after the paired trials.
+
+One return journey per implementation adopted the same newly published request and wrote its result. The File requester reached its roughly 10 s read budget and received an uncertain-delivery response. A separate File rehearsal returned the same outcome on two reads in one Turn. Its result was still on disk and no terminal consumption receipt existed. The SQLite requester read the result in 47 ms and recorded one terminal consumption across two acknowledgements.
 
 A paired CLI comparison kept 100 pending requests at the tail of the same settled history and verified identical first-page IDs before and after offline indexing. The table reports p50 and nearest-rank p95 in milliseconds across six warm reads per layout on one local temporary volume. Each call started a fresh CLI and reused a running Effect worker.
 
