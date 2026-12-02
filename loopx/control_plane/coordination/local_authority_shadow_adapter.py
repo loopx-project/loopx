@@ -13,7 +13,7 @@ from typing import Any
 
 from ...paths import effective_runtime_root as effective_runtime_root, resolve_runtime_root
 from ...registry import find_registry_goal
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from . import local_authority_shadow_outbox as outbox
 from .coordination_state_contract_generated import (
     LOCAL_AUTHORITY_SHADOW_COMMIT_ENTRY_RESULT_SCHEMA,
@@ -167,18 +167,19 @@ def drain_local_authority_shadow_outbox(
                     and not outbox.outbox_root(resolved_root, goal_id).exists()):
                 return result
             schema = SHADOW_EXACT_DRAIN_SCHEMA if scope.exact else SHADOW_DRAIN_SCHEMA
-            raw = effect_runtime_result(
-                "coordination.runtime_shadow.drain",
-                {"schema_version": schema, "runtime_root": str(resolved_root),
-                 "goal_id": goal_id, "python_executable": sys.executable,
-                 "config_enabled": result.config_enabled, "max_entries": max_entries,
-                 "budget_seconds": budget_seconds, "lock_timeout_seconds": lock_timeout_seconds,
-                 **({"goal_ref": scope.goal_ref} if scope.goal_ref is not None else {})},
-                timeout=max(15.0, budget_seconds + 15.0), retry_safe=False,
-            )
-            if not isinstance(raw, dict) or raw.get("schema_version") != schema or raw.get("goal_id") != goal_id:
-                raise ValueError("invalid native drain result")
-            return DrainResult(**{item.name: raw[item.name] for item in fields(DrainResult)})
+            with effect_runtime_request_scope():
+                raw = effect_runtime_result(
+                    "coordination.runtime_shadow.drain",
+                    {"schema_version": schema, "runtime_root": str(resolved_root),
+                     "goal_id": goal_id, "python_executable": sys.executable,
+                     "config_enabled": result.config_enabled, "max_entries": max_entries,
+                     "budget_seconds": budget_seconds, "lock_timeout_seconds": lock_timeout_seconds,
+                     **({"goal_ref": scope.goal_ref} if scope.goal_ref is not None else {})},
+                    timeout=max(15.0, budget_seconds + 15.0), retry_safe=False,
+                )
+                if not isinstance(raw, dict) or raw.get("schema_version") != schema or raw.get("goal_id") != goal_id:
+                    raise ValueError("invalid native drain result")
+                return DrainResult(**{item.name: raw[item.name] for item in fields(DrainResult)})
     except Exception:
         result.outcome = "stopped"
         result.reason_code = "shadow_drain_outcome_unknown"

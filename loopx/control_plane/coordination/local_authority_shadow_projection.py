@@ -96,7 +96,11 @@ MAX_TRANSFER_BYTES: int = COORDINATION_STATE_CONTRACT["source_transfer_limits"][
 
 def source_effect_runtime_result(method: str, request: dict[str, Any], **kwargs: Any) -> Any:
     """Keep RPC envelopes small without truncating a source or its result."""
-    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ..effect_runtime import (
+        EffectRuntimeRejected,
+        effect_runtime_request_scope,
+        effect_runtime_result,
+    )
 
     def reject(message: str) -> NoReturn:
         raise EffectRuntimeRejected(message, diagnostic_code="coordination_source_transfer_invalid")
@@ -107,7 +111,10 @@ def source_effect_runtime_result(method: str, request: dict[str, Any], **kwargs:
     request_digest = hashlib.sha256(encoded).hexdigest()
     # A timed-out TS handler can still hold its output open on Windows. Preserve
     # the ambiguous-operation error even when the OS cannot yet unlink that file.
-    with tempfile.TemporaryDirectory(prefix="loopx-coordination-", ignore_cleanup_errors=True) as temporary:
+    with (
+        effect_runtime_request_scope(),
+        tempfile.TemporaryDirectory(prefix="loopx-coordination-", ignore_cleanup_errors=True) as temporary,
+    ):
         directory = Path(temporary).resolve()
         source = directory / "request.json"
         with source.open("xb") as writer:
