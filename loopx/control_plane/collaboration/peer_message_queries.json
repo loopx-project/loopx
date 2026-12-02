@@ -3,6 +3,7 @@
   "receiver": "SELECT COALESCE(receiver_override, body) AS body, CASE WHEN receiver_override IS NULL THEN delivered_at END AS delivered_at FROM requests WHERE receiver_scope=? AND request_id=?",
   "receiverDecision": "SELECT receiver_decision AS body FROM requests WHERE request_id=? AND receiver_decision IS NOT NULL",
   "result": "SELECT body FROM results WHERE request_id=? AND result_key=?",
+  "delivery": "SELECT delivery AS body FROM results WHERE request_id=? AND result_key=? AND delivery IS NOT NULL",
   "consumption": "SELECT consumed AS body FROM results WHERE request_id=? AND result_key=? AND consumed IS NOT NULL",
   "resultKeys": "SELECT result_key AS id FROM results WHERE request_id=? ORDER BY result_key",
   "updateReceiver": "UPDATE requests SET receiver_override=? WHERE receiver_scope=? AND request_id=?"

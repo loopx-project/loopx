@@ -1,4 +1,4 @@
-import {isPeerMailboxBusy, peerRequestCandidates, peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {isPeerMailboxBusy, peerRequestCandidates, peerMessage, peerMessageNames, recordPeerDeliveryPage, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -98,6 +98,10 @@ function readRecord(path: string): JsonObject {
     }
     return requireJsonObject(parsed, "manager context record");
   } finally { closeSync(fd); }
+}
+function optionalRecord(path: string): JsonObject | null {
+  try { return readRecord(path); }
+  catch (error) { if (missing(error)) return null; throw error; }
 }
 function fileNames(folder: string): string[] {
   try { return readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")); }
@@ -436,7 +440,7 @@ function replyStatuses(root: string, row: JsonObject): JsonObject[] {
     try {
       reply = readRecord(join(folder, key + ".json"));
       const path = join(folder, key + ".delivery.json");
-      state = present(path) ? readRecord(path) : {};
+      state = optionalRecord(path) ?? {};
     } catch (error) {
       if (!recordFailure(error)) throw error;
       return {...identity, status: "explicit_unverified", created_at: null, delivered_at: null, error: "delivery_state_unreadable"};
@@ -591,6 +595,37 @@ async function turnContext(source: InboxSource, params: JsonObject, allowBusyPar
   return projectDelegationTurnContext({batches, scan_complete: complete && !contended, unavailable_count: unavailable,
     observed_at: params.observed_at, read_command: params.read_command}, contended);
 }
+function planPeerDelivery(stored: JsonObject, key: string, reply: JsonObject, prior: JsonObject | null,
+    turn: string | null, params: JsonObject): {receipt: JsonObject | null; token: string | undefined} {
+  const scope = peerDeliveryScope(stored);
+  const identity = {...scope, request_id: requestId(stored.request_id), result_key: key};
+  const bound = prior !== null && Object.hasOwn(prior, "request_id");
+  const expected = bound ? identity
+    : {...scope, ...(Object.hasOwn(reply, "result_key") || Object.hasOwn(prior ?? {}, "result_key")
+      ? {result_key: key} : {})};
+  if (prior && Object.entries(expected).some(([field, value]) => !equal(prior[field], value))) {
+    fail("peer return delivery receipt scope mismatch");
+  }
+  // An older receipt may come from another request in the same scope.
+  // Bind it on a fresh delivery of this result without inheriting its Turn.
+  const priorTurn = bound ? jsonObject(prior?.model_turn) : null;
+  const sameTurn = turn !== null && priorTurn?.turn_instance_id === turn;
+  const priorToken = sameTurn ? priorTurn?.read_token : undefined;
+  if (priorToken !== undefined && (typeof priorToken !== "string" || !BARE_SHA256_PATTERN.test(priorToken))) {
+    fail("peer return read token is invalid");
+  }
+  // Stamping the Turn can succeed before the focused response reaches its caller.
+  // The same result retains its token on reread, including across host restarts.
+  const token = priorToken ?? (turn !== null && params.operation === "returns" ? randomBytes(32).toString("hex") : undefined);
+  const receipt = !bound || turn !== null && (!sameTurn || token !== priorToken)
+    ? {...identity,
+      delivered_at: (bound ? prior?.delivered_at : null) ?? params.observed_at, kind: "requester_cli_read",
+      ...(turn !== null ? {model_turn: {turn_instance_id: turn,
+        supplied_at: sameTurn ? priorTurn?.supplied_at : params.observed_at,
+        ...(token !== undefined ? {read_token: token} : {})}} : {})} : null;
+  return {receipt, token};
+}
+
 async function recordReads(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   const nativeResultIds = params.native_child_result_ids ?? [];
   const turn = params.turn_instance_id == null ? null
@@ -631,7 +666,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
     }));
   }
   const peerReadTokens: Record<string, string> = {};
-  for (const raw of params.deliveries) {
+  const deliveries = params.deliveries.map(raw => {
     const delivered = requireJsonObject(raw, "supplied peer result"), key = requireNonEmptyString(delivered.key, "result key");
     if (!RESULT_KEY.test(key)) fail("invalid peer result key");
     const row = requireJsonObject(delivered.request, "peer request"), reply = requireJsonObject(delivered.reply, "peer result");
@@ -640,44 +675,30 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
       || (row.requester as JsonObject)?.agent_id !== source.agent : row.goal_id !== source.goal)
       || Object.hasOwn(reply, "result_key") && reply.result_key !== key) fail("peer return scope mismatch");
     const id = requestId(row.request_id);
-    const path = join(source.root, "replies", id, key + ".delivery.json");
-    const lock = source.exact ? join(source.root, "request-locks", id) : join(dirname(path), key + ".lock");
-    const readToken = await withFileMutationLock(lock, async () => {
-      const stored = conversation ? entry({...source, recipient: normalizeOriginalConversationRecipient(row.recipient)}, String(row.request_id))
-        : entry(source, String(row.request_id), requireNonEmptyString(row.agent_id, "peer Agent"));
-      if (stored.source_agent_id !== source.agent) fail("peer return scope mismatch");
-      if (!conversation) lifecycle(source, "read_record", stored);
-      const prior = present(path) ? readRecord(path) : null;
-      const scope = peerDeliveryScope(stored);
-      const identity = {...scope, request_id: id, result_key: key};
-      const bound = prior !== null && Object.hasOwn(prior, "request_id");
-      const expected = bound ? identity
-        : {...scope, ...(Object.hasOwn(reply, "result_key") || Object.hasOwn(prior ?? {}, "result_key")
-          ? {result_key: key} : {})};
-      if (prior && Object.entries(expected).some(([field, value]) => !equal(prior[field], value))) {
-        fail("peer return delivery receipt scope mismatch");
-      }
-      // An older receipt may come from another request in the same scope.
-      // Bind it on a fresh delivery of this result without inheriting its Turn.
-      const priorTurn = bound ? jsonObject(prior?.model_turn) : null;
-      const sameTurn = turn !== null && priorTurn?.turn_instance_id === turn;
-      const priorToken = sameTurn ? priorTurn?.read_token : undefined;
-      if (priorToken !== undefined && (typeof priorToken !== "string" || !BARE_SHA256_PATTERN.test(priorToken))) {
-        fail("peer return read token is invalid");
-      }
-      // Stamping the Turn can succeed before the focused response reaches its caller.
-      // The same result retains its token on reread, including across host restarts.
-      const token = priorToken ?? (turn !== null && params.operation === "returns" ? randomBytes(32).toString("hex") : undefined);
-      if (!bound || turn !== null && (!sameTurn || token !== priorToken)) {
-        await atomicWriteJson(path, {...identity,
-          delivered_at: (bound ? prior?.delivered_at : null) ?? params.observed_at, kind: "requester_cli_read",
-          ...(turn !== null ? {model_turn: {turn_instance_id: turn,
-            supplied_at: sameTurn ? priorTurn?.supplied_at : params.observed_at,
-            ...(token !== undefined ? {read_token: token} : {})}} : {})});
-      }
-      return token;
+    return {row, reply, conversation, id, key, path: join(source.root, "replies", id, key + ".delivery.json")};
+  });
+
+  const record = ({row, reply, conversation, id, key, path}: typeof deliveries[number]) => {
+    const stored = conversation ? entry({...source, recipient: normalizeOriginalConversationRecipient(row.recipient)}, id)
+      : entry(source, id, requireNonEmptyString(row.agent_id, "peer Agent"));
+    if (stored.source_agent_id !== source.agent) fail("peer return scope mismatch");
+    if (!conversation) lifecycle(source, "read_record", stored);
+    const {receipt, token} = planPeerDelivery(stored, key, reply, optionalRecord(path), turn, params);
+    if (token !== undefined) peerReadTokens[`${id}:${key}`] = token;
+    return receipt;
+  };
+
+  // Exact Goal admission covers the public operation. The SQLite writer
+  // serializes these receipts against result changes and consumption.
+  const recorded = recordPeerDeliveryPage(source.exact ? deliveries.filter(item => !item.conversation) : [],
+    digest(target(source)), record);
+  for (const item of deliveries) {
+    if (recorded.has(item)) continue;
+    const lock = source.exact ? join(source.root, "request-locks", item.id) : join(dirname(item.path), item.key + ".lock");
+    await withFileMutationLock(lock, async () => {
+      const receipt = record(item);
+      if (receipt) await atomicWriteJson(item.path, receipt);
     });
-    if (readToken !== undefined) peerReadTokens[`${id}:${key}`] = readToken;
   }
   if (nativeResultIds.length) {
     await nativeChildResultInbox({operation: "mark_delivered", runtime_root: params.runtime_root,

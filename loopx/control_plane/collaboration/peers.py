@@ -433,7 +433,7 @@ def _deferred_acknowledgement(
 
 
 def _record_return_disposition_locked(
-    folder: Path, result_key: str, acknowledgement: dict[str, Any],
+    folder: Path, result_key: str, acknowledgement: dict[str, Any], *, delivery: dict | None = None,
 ) -> bool:
     """Record the disposition under the caller's request lock and report replay."""
     consumed_path = folder / (result_key + ".consumed.json")
@@ -455,7 +455,7 @@ def _record_return_disposition_locked(
         return _deferred_acknowledgement(acknowledgement_path, acknowledgement, record=True)
     _deferred_acknowledgement(acknowledgement_path, acknowledgement, record=False)
     receipt = {**acknowledgement, "consumed_at": _now()}
-    peer_mailbox.consume(consumed_path, receipt)
+    peer_mailbox.consume(consumed_path, receipt, observed_delivery=delivery)
     _write(consumed_path, receipt)
     return False
 
@@ -582,8 +582,6 @@ def consume_return(
     if result_path is None:
         raise ValueError("read the peer conclusion before acknowledging it; requested result is unavailable")
     delivery_path = result_path.with_name(result_key + ".delivery.json")
-    if not delivery_path.exists():
-        raise ValueError("read the peer conclusion before acknowledging it")
     reply = _read(result_path)
     if not result_identity_matches(reply, row, result_path) or reply.get("phase") != "conclusion" or any(
         reply.get(k) != row.get(k)
@@ -608,12 +606,15 @@ def consume_return(
     }
     mutation_lock = folder / (result_key + ".acknowledgement.lock")
     with _request_lock(root, request_id, scope, mutation_lock):
-        delivery = _read(delivery_path)
-        if delivery.get("status") != "delivered" or (
-            "result_key" in reply and delivery.get("result_key") != result_key
-        ) or (
-            "goal_ref" in row and delivery.get("goal_ref") != row["goal_ref"]
-        ):
+        try:
+            delivery = _read(delivery_path)
+        except FileNotFoundError as exc:
+            raise ValueError("read the peer conclusion before acknowledging it") from exc
+        bound = "request_id" in delivery
+        if (delivery.get("status") != "delivered"
+                or bound and delivery["request_id"] != request_id
+                or (bound or "result_key" in reply) and delivery.get("result_key") != result_key
+                or "goal_ref" in row and delivery.get("goal_ref") != row["goal_ref"]):
             raise ValueError("read the peer conclusion before acknowledging it")
         _require_peer_result_readback(delivery, turn_instance_id, read_token, conclusion="the peer conclusion")
         if scope is not None:
@@ -623,7 +624,7 @@ def consume_return(
                 record=row,
                 route=route,
             )
-        replay = _record_return_disposition_locked(folder, result_key, acknowledgement)
+        replay = _record_return_disposition_locked(folder, result_key, acknowledgement, delivery=delivery)
     return {
         "ok": True,
         "request_id": request_id,

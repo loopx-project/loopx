@@ -669,7 +669,10 @@ def reply_status(root, row, *, include_result_key=None, observe_result=None):
         state_path = path.with_name(path.stem + ".delivery.json")
         try:
             reply = _read(path)
-            state = _read(state_path) if state_path.exists() else {}
+            try:
+                state = _read(state_path)
+            except FileNotFoundError:
+                state = {}
         except (OSError, ValueError):
             result.append({
                 "phase": phase, "status": "explicit_unverified",

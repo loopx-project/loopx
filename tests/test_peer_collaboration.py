@@ -1046,10 +1046,12 @@ def test_peer_update_rejects_another_results_read_and_consumption_receipts(scena
     update = return_result(root, "delivery", "reviewer", rid, "Review complete.", update_id="reviewed")
     folder = root / ".local/manager-context/replies" / rid
     delivery = folder / (update["result_key"] + ".delivery.json")
-    delivery.write_bytes((folder / "conclusion.delivery.json").read_bytes())
-    with pytest.raises(ValueError, match="read the peer"):
-        consume_return(root, "delivery", "builder", rid, result_key=update["result_key"],
-            turn_instance_id="turn-first-update", disposition="accepted")
+    prior = json.loads((folder / "conclusion.delivery.json").read_text())
+    for wrong in (prior, {**prior, "result_key": update["result_key"], "request_id": "a" * 64}):
+        delivery.write_text(json.dumps(wrong))
+        with pytest.raises(ValueError, match="read the peer"):
+            consume_return(root, "delivery", "builder", rid, result_key=update["result_key"],
+                turn_instance_id="turn-first-update", disposition="accepted")
     consumed = folder / (update["result_key"] + ".consumed.json")
     consumed.write_bytes((folder / "conclusion.consumed.json").read_bytes())
     with pytest.raises(ValueError, match="receipt scope"):
@@ -1857,6 +1859,7 @@ def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scen
                     DROP INDEX receiver_agenda;
                     DROP INDEX sender_agenda;
                     ALTER TABLE requests DROP COLUMN agenda_settled;
+                    ALTER TABLE results DROP COLUMN delivery;
                     PRAGMA user_version=1;
                 """)
             upgraded = root / "with-agenda-index"
@@ -1864,7 +1867,7 @@ def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scen
             with closing(sqlite3.connect(older_db)) as old:
                 assert old.execute("PRAGMA user_version").fetchone() == (1,)
             with closing(sqlite3.connect(upgraded / peer_mailbox.DATABASE)) as new:
-                assert new.execute("PRAGMA user_version").fetchone() == (2,)
+                assert new.execute("PRAGMA user_version").fetchone() == (3,)
                 assert new.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (1,)
 
             link(root, registry, "delivery", "reviewer", rid, [], ["sha256:" + "e" * 64])

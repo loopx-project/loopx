@@ -1,4 +1,4 @@
-/** Read the same immutable peer messages that the publication adapter committed. */
+/** Read committed peer messages and record local delivery against their result rows. */
 import queries from "./peer_message_queries.json" with {type: "json"};
 import {AsyncLocalStorage} from "node:async_hooks";
 import {statSync} from "node:fs";
@@ -9,7 +9,8 @@ import {EffectRuntimeRequestError, EffectRuntimeTransientIOError} from "../effec
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
-const readers = new AsyncLocalStorage<{db: DatabaseSync; version: number; writerConfigured: boolean} | null>();
+type MailboxConnection = {db: DatabaseSync; version: number; writerConfigured: boolean};
+const readers = new AsyncLocalStorage<MailboxConnection | null>();
 const SQLITE_BUSY = 5;
 
 export function isPeerMailboxBusy(error: unknown): boolean {
@@ -104,17 +105,17 @@ export function peerMessage(path: string): JsonObject | null {
   if (!reader) return null;
   const {db, version} = reader;
   const folder = dirname(path), lane = basename(dirname(folder)), key = basename(path, ".json");
-  const consumed = lane === "replies" && /^conclusion(?:-[0-9]{8})?\.consumed$/.test(key);
+  const receipt = lane === "replies" && /^(conclusion(?:-[0-9]{8})?)\.(consumed|delivery)$/.exec(key);
   const decision = version >= 1 && basename(folder) === "decisions" && BARE_SHA256_PATTERN.test(key);
   const sql = decision ? queries.receiverDecision : lane === "entries" ? queries.receiver
-    : consumed ? queries.consumption
+    : receipt ? (receipt[2] === "consumed" ? queries.consumption : version >= 3 ? queries.delivery : null)
     : lane === "peer-operations" ? queries.operation
     : lane === "replies" && /^conclusion(?:-[0-9]{8})?$/.test(key)
       ? queries.result : null;
   if (!sql) return null;
   const statement = db.prepare(sql);
   const row = decision ? statement.get(key)
-    : statement.get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
+    : statement.get(basename(folder), receipt ? receipt[1] : key);
   if (!row) return null;
   if (typeof row.body !== "string" || Buffer.byteLength(row.body) > 128000) throw new EffectRuntimeRequestError("invalid peer message body");
   let value: unknown;
@@ -128,17 +129,58 @@ export function peerMessage(path: string): JsonObject | null {
   return lane === "entries" && row.delivered_at != null ? {...message, delivered_at: row.delivered_at} : message;
 }
 
+function configureWriter(connection: MailboxConnection): void {
+  if (!connection.writerConfigured) {
+    connection.db.exec("PRAGMA synchronous=FULL");
+    connection.writerConfigured = true;
+  }
+}
+
+type DeliveryAddress = {id: string; key: string};
+
+/** Commit the SQLite rows of a page together. The recorder must stay synchronous. */
+export function recordPeerDeliveryPage<T extends DeliveryAddress>(
+    candidates: T[], recipient: string, record: (item: T) => JsonObject | null): Set<T> {
+  const connection = readers.getStore();
+  if (!connection || connection.version < 3 || !candidates.length) return new Set();
+  const {db} = connection;
+  const lookup = db.prepare("SELECT recipient_scope, consumed, delivery FROM results WHERE request_id=? AND result_key=?");
+  const handled = new Set<T>();
+  const writes: {item: T; previous: string | null; body: string}[] = [];
+  for (const item of candidates) {
+    const row = lookup.get(item.id, item.key);
+    if (!row) continue;
+    if (row.recipient_scope !== recipient) throw new EffectRuntimeRequestError("peer return scope mismatch");
+    if (row.consumed !== null) throw new EffectRuntimeRequestError("peer result changed before read recording; repeat the Inbox read");
+    const receipt = record(item);
+    if (receipt) writes.push({item, previous: row.delivery as string | null, body: JSON.stringify(receipt)});
+    handled.add(item);
+  }
+  if (!writes.length) return handled;
+
+  // Prepare receipts outside the write lock. The Goal fence still covers this
+  // operation, and the conditional update rejects a changed or consumed row.
+  configureWriter(connection);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const write = db.prepare(`UPDATE results SET delivery=? WHERE request_id=? AND result_key=?
+      AND recipient_scope=? AND consumed IS NULL AND delivery IS ?`);
+    for (const {item, previous, body} of writes) {
+      if (write.run(body, item.id, item.key, recipient, previous).changes !== 1) {
+        throw new EffectRuntimeRequestError("peer result changed before read recording; repeat the Inbox read");
+      }
+    }
+    db.exec("COMMIT");
+    return handled;
+  } finally {
+    if (db.isTransaction) db.exec("ROLLBACK");
+  }
+}
+
 export function updatePeerReceiver(path: string, entry: JsonObject): void {
   const reader = readers.getStore();
   if (!reader) return;
-  const {db} = reader;
-  if (!reader.writerConfigured) {
-    // Most read receipts are separate files. Set durability on this
-    // connection only when publishing a SQLite receiver update.
-    db.exec("PRAGMA synchronous=FULL");
-    reader.writerConfigured = true;
-  }
+  configureWriter(reader);
   const folder = dirname(path), receiver = basename(folder), id = basename(path, ".json");
-  db.prepare(queries.updateReceiver)
-    .run(JSON.stringify(entry), receiver, id);
+  reader.db.prepare(queries.updateReceiver).run(JSON.stringify(entry), receiver, id);
 }

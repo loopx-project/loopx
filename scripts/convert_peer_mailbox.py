@@ -18,6 +18,7 @@ from loopx.control_plane.collaboration.inbox import _hash, _project_peer_entry, 
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.control_plane.runtime.document_io import fsync_state_directory
+from loopx.turn_identity import TURN_INSTANCE_ID_RE
 
 
 def _record(path: Path) -> dict:
@@ -130,6 +131,33 @@ def _import(owner: Path) -> tuple[int, int]:
     return count, results
 
 
+def _export_delivery(path: Path, request: dict, key: str) -> None:
+    receipt = peer_mailbox.delivery_receipt(path)
+    if receipt is None:
+        return
+    scope = {"status": "delivered", "kind": "requester_cli_read", "goal_ref": request.get("goal_ref")}
+    identity = {**scope, "request_id": request["request_id"], "result_key": key}
+    if (not request.get("goal_ref") or any(receipt.get(field) != value for field, value in identity.items())):
+        raise ValueError("peer delivery receipt identity conflict")
+    if "model_turn" in receipt:
+        turn = receipt["model_turn"]
+        if (not isinstance(turn, dict) or not isinstance(turn.get("turn_instance_id"), str)
+                or not TURN_INSTANCE_ID_RE.fullmatch(turn["turn_instance_id"])
+                or "read_token" in turn and (not isinstance(turn["read_token"], str)
+                or not BARE_SHA256_PATTERN.fullmatch(turn["read_token"]))):
+            raise ValueError("peer delivery receipt has invalid Turn evidence")
+    if path.exists():
+        prior = _record(path)
+        # A validated File fallback can be older than the canonical SQLite receipt.
+        expected = {field: value for field, value in identity.items()
+                    if field != "kind" and (field in scope or field in prior)}
+        if any(prior.get(field) != value for field, value in expected.items()):
+            raise ValueError("conflicting File delivery receipt in snapshot")
+        if prior == receipt:
+            return
+    _write_file(path, receipt)
+
+
 def _export(owner: Path) -> tuple[int, int]:
     database = peer_mailbox._database(owner)
     if database is None:
@@ -156,6 +184,7 @@ def _export(owner: Path) -> tuple[int, int]:
                     raise ValueError("SQLite peer result is unavailable")
                 _require_result_identity(value, row, result_key)
                 _store(result_path, value)
+                _export_delivery(result_path.with_name(result_key + ".delivery.json"), row, result_key)
                 consumed = result_path.with_name(result_key + ".consumed.json")
                 receipt = peer_mailbox.consumption(consumed)
                 if receipt is None and consumed.exists():

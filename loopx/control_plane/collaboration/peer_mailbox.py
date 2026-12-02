@@ -128,6 +128,14 @@ def _ensure_agenda_index(db: sqlite3.Connection) -> None:
             db.execute(statement)
 
 
+def _ensure_delivery_receipts(db: sqlite3.Connection) -> None:
+    _ensure_agenda_index(db)
+    if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+        db.execute("""ALTER TABLE results ADD COLUMN delivery TEXT
+            CHECK (delivery IS NULL OR length(CAST(delivery AS BLOB)) <= 128000)""")
+        db.execute("PRAGMA user_version=3")
+
+
 def _database(root: Path, *, create: bool = False) -> Path | None:
     path = root / DATABASE
     if path.parent.exists():
@@ -146,7 +154,7 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
         with _connection(database, create=True) as db:
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
-            _ensure_agenda_index(db)
+            _ensure_delivery_receipts(db)
         fsync_state_directory(database)
         try:
             staging.rename(path.parent)
@@ -215,8 +223,11 @@ def read_message(path: Path) -> dict | None:
         return receiver_entry(path)
     if lane == "peer-operations" and re.fullmatch(r"[0-9a-f]{64}", path.stem):
         return operation(path)
-    if lane == "replies" and re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
-        return result(path)
+    if lane == "replies":
+        if re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
+            return result(path)
+        if re.fullmatch(r"conclusion(?:-[0-9]{8})?\.delivery", path.stem):
+            return delivery_receipt(path)
     return None
 
 
@@ -297,6 +308,17 @@ def result(path: Path) -> dict | None:
     rows = _read(path.parents[2], _QUERIES["result"],
                  (path.parent.name, path.stem))
     return _decode(rows[0][0]) if rows else None
+
+
+def delivery_receipt(path: Path) -> dict | None:
+    database = _database(path.parents[2])
+    if database is None:
+        return None
+    with _connection(database) as db:
+        if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+            return None
+        row = db.execute(_QUERIES["delivery"], (path.parent.name, path.name.removesuffix(".delivery.json"))).fetchone()
+        return _decode(row[0]) if row else None
 
 
 def publish_result(path: Path, value: dict, *, receiver_decision: dict | None = None) -> bool:
@@ -398,13 +420,13 @@ def reopen_agenda_for_link(root: Path, request_id: str) -> None:
 
 
 def prepare_agenda_history(root: Path) -> None:
-    """Rebuild closure from verified receipts on a staging copy."""
+    """Upgrade the mailbox and rebuild closure on a staging copy."""
     database = _database(root)
     if database is None:
         raise ValueError("agenda history requires SQLite mailbox")
     with _connection(database, write=True) as db:
         db.execute("BEGIN IMMEDIATE")
-        _ensure_agenda_index(db)
+        _ensure_delivery_receipts(db)
         db.execute("UPDATE requests SET agenda_settled=0 WHERE agenda_settled=1")
 
 
@@ -430,12 +452,17 @@ def consumption(path: Path) -> dict | None:
     return _decode(rows[0][0]) if rows else None
 
 
-def consume(path: Path, value: dict) -> None:
+def consume(path: Path, value: dict, *, observed_delivery: dict | None = None) -> None:
     database = _database(path.parents[2])
     if database is None:
         return
     with _connection(database, write=True) as db:
         key = path.name.removesuffix(".consumed.json")
+        if observed_delivery is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 3:
+            db.execute("BEGIN IMMEDIATE")
+            saved = db.execute(_QUERIES["delivery"], (path.parent.name, key)).fetchone()
+            if saved is not None and _decode(saved[0]) != observed_delivery:
+                raise ValueError("peer result read receipt changed; repeat the Inbox read before acknowledging it")
         updated = db.execute("""
             UPDATE results SET consumed=? WHERE request_id=? AND result_key=? AND consumed IS NULL
         """, (_body(value), path.parent.name, key))
