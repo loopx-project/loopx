@@ -52,11 +52,11 @@ private collaboration execution receipts and `provider-receipts/`. They are loca
 experiment records, not publishable fixtures. Canonical readback:
 
 ```bash
-uv run --no-sync --extra test python -m loopx.cli \
+uv run --no-sync --extra test loopx \
   --registry "$DEMO_ROOT/registry.json" --runtime-root "$DEMO_ROOT/runtime" \
   --format json todo list --goal-id synthetic-managed-research
 
-uv run --no-sync --extra test python -m loopx.cli \
+uv run --no-sync --extra test loopx \
   --registry "$DEMO_ROOT/registry.json" --runtime-root "$DEMO_ROOT/runtime" \
   --format json goal-acceptance verify --goal-id synthetic-managed-research --execute
 ```
@@ -130,7 +130,7 @@ uv run --no-sync --extra test python examples/managed-research-team/research_tea
   prepare-chat "$DEMO_ROOT" --model "$ARK_MODEL_ID" --environment-id "$ARK_ENVIRONMENT_ID"
 
 export LOOPX_RESEARCH_DEMO_ROOT="$DEMO_ROOT"
-uv run --no-sync --extra test python -m loopx.cli \
+uv run --no-sync --extra test loopx \
   --registry "$DEMO_ROOT/registry.json" --runtime-root "$DEMO_ROOT/runtime" \
   chat --port 5310
 ```
