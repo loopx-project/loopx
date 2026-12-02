@@ -400,6 +400,20 @@ function* currentCandidateVerifications(
   }
 }
 
+/** Keep the latest verification and, if needed, one other current passing result. */
+function* latestAndPassingVerifications(
+  work: Iterable<MetaGoalWork>, questionRef: string, basis: MetaGoalMeasurementBasis,
+  settled: SettledTodoWork | undefined,
+) {
+  let first = true;
+  for (const verification of currentCandidateVerifications(work, questionRef, basis, settled)) {
+    const passing = passesMetaGoalVerification(verification.result, basis);
+    if (first || passing) yield verification;
+    if (passing) return;
+    first = false;
+  }
+}
+
 function sharedDecisionCitations(path: unknown, stride: JsonObject | null): string[] {
   const pathRefs = objectOrNull(path)?.evidence_refs;
   const reviewRefs = objectOrNull(stride?.previous_review)?.evidence_refs;
@@ -502,12 +516,8 @@ function metaGoalEvidencePreview(
   if (question && basis) {
     const selected = new Map<string, MetaGoalWork>();
     const work = metaGoalWorkEvidence(scoped, recorded.goal.todo_id, question.row, settled);
-    for (const {item, result} of currentCandidateVerifications(work, question.ref, basis, settled)) {
-      if (selected.size === 0) selected.set(item.ref, item);
-      if (passesMetaGoalVerification(result, basis)) {
-        selected.set(item.ref, item);
-        break;
-      }
+    for (const {item} of latestAndPassingVerifications(work, question.ref, basis, settled)) {
+      selected.set(item.ref, item);
     }
     for (const item of visible) {
       if (selected.size === limit) break;
@@ -555,12 +565,16 @@ function todoMetaGoal(
     const showVerification = request.include_evidence === "latest_verification" || request.include_evidence === true;
     if (showVerification && !previous.goal.resolution && previous.question && basis?.verification) {
       if (!settled) current.evidence_unavailable = true;
-      for (const {ref, writeback} of metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled)) {
-        const result = settledMetaGoalVerification(writeback, previous.question.ref, basis, settled?.readExecutedMeasurements);
-        if (result) {
-          current.latest_verification = {evidence_ref: ref, verification_result: result};
+      const work = metaGoalWorkEvidence(scoped, todoId, previous.question.row, settled);
+      for (const {item, result} of latestAndPassingVerifications(work, previous.question.ref, basis, settled)) {
+        const verification = {evidence_ref: item.ref, verification_result: result};
+        if (current.latest_verification !== undefined) {
+          current.current_passing_verification = verification;
           break;
         }
+        current.latest_verification = verification;
+        // Full Todo detail already includes any other passing result in its evidence preview.
+        if (request.include_evidence === true) break;
       }
     }
     if (request.include_evidence === true) {
