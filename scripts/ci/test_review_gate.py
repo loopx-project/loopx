@@ -1,6 +1,7 @@
 """An intentionally exempt job must be skipped; all required jobs must pass."""
 from __future__ import annotations
 import copy
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,34 @@ class GateTests(unittest.TestCase):
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("qualification complete", result.stdout)
+
+    def test_core_gate_exit_code_rejects_a_failed_planned_lane(self):
+        packet = needs(jobs=CHECK_OUTPUT)
+        packet["dashboard-acceptance"]["result"] = "failure"
+        script = Path(__file__).with_name("review_gate.py")
+        result = subprocess.run(
+            [sys.executable, str(script), "verify-core"],
+            env={**os.environ, "NEEDS_JSON": json.dumps(packet)},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("dashboard-acceptance must be success", result.stderr)
+
+    def test_core_gate_requires_every_planned_parallel_lane(self):
+        jobs = ("kernel-static-checks", "kernel-contracts", "typescript-coverage",
+                "dashboard-acceptance", "chat-bundle-browser")
+        for kind in ("full", "mixed", "backend", "presentation"):
+            packet = needs(kind, jobs=jobs)
+            expected = tuple(packet[job]["result"] for job in jobs)
+            for states in product(("success", "failure", "cancelled", "skipped"), repeat=len(jobs)):
+                for job, state in zip(jobs, states):
+                    packet[job]["result"] = state
+                with self.subTest(kind=kind, states=states):
+                    if states == expected:
+                        verify_checks(packet)
+                    else:
+                        with self.assertRaises(ValueError):
+                            verify_checks(packet)
 
     def test_closed_pr_cancels_same_lane_and_skips_qualification(self):
         workflow = yaml.load(
