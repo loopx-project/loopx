@@ -94,6 +94,15 @@ The same failure handling applies to the first request in an empty runtime. SQLi
 
 Under writer contention, Python mailbox connections wait at most 250 ms for each SQLite lock attempt. This bounds the time a competing writer holds the Goal and request fences while waiting for SQLite. The synchronous Inbox connection on the shared Effect runtime returns a retryable `io_busy` diagnostic with `SQLITE_BUSY` without waiting on the event loop. A contended Inbox request can be repeated after release. Request identity, the rollback journal and FULL synchronization still govern the commits.
 
+An isolated local comparison used installed Core and eight bound MCP writers from independent Goals sharing one SQLite database. Three alternating trials per revision sent 384 requests each with FULL synchronization and a rollback journal. Every request committed once and receiver readback and integrity checks passed. Timing covered the actual SQL calls. The write window ran from the start of `INSERT` through `COMMIT`, including any lock wait inside `INSERT`.
+
+| Timing, p99 in ms | Median across trials, before → after | All 1,152 requests per revision, before → after |
+|---|---:|---:|
+| SQLite `COMMIT` | 6.92 → 6.55 | 6.24 → 8.49 |
+| SQLite write window | 62.70 → 89.81 | 66.05 → 69.18 |
+
+Two further trials with one installed build interleaved 250 ms and 5 s waits at random across eight writers. Each configuration committed all 256 requests per trial. The shorter wait had a lower commit p99 in one trial and a higher p99 in the other. When both groups used 250 ms, the write-window p99 also differed between them. This small, closed-loop workload leaves the write-tail gate open. The large-history and File comparisons remain separate.
+
 A paired CLI comparison kept 100 pending requests at the tail of the same settled history and verified identical first-page IDs before and after offline indexing. The table reports p50 and nearest-rank p95 in milliseconds across six warm reads per layout on one local temporary volume. Each call started a fresh CLI and reused a running Effect worker.
 
 | Settled requests before 100 pending | Without index p50 / p95 | With index p50 / p95 |
