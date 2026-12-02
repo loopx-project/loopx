@@ -60,6 +60,7 @@ def _role_options(workspace: Path, binary: str, timeout: float) -> list[str]:
     config.update(approval_policy="never", features={
         "apps": False, "multi_agent": False, "multi_agent_v2": False, "hooks": False,
         "plugins": False, "remote_plugin": False, "plugin_sharing": False, "goals": False,
+        "browser_use": False, "computer_use": False, "code_mode": False,
     })
     # An empty map does not erase native project or account MCP entries.
     # Inspect only the native inventory and mask its names before either role starts.
