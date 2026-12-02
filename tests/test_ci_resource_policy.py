@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import json
+import shlex
 import subprocess
 from functools import cache
 from pathlib import Path
@@ -412,13 +413,23 @@ def test_package_smoke_prepares_each_distribution_output_once_before_workspace()
     # The combined gate can delegate companion installation to a required job.
     steps = jobs["core-companions"]["steps"] if "core-companions" in dependencies else core["steps"]
     prepare_outputs: list[str] = []
+    distributions: set[str] = set()
+    prepare = ["uv", "run", "--extra", "test", "python", "packages/loopx-core/prepare.py"]
     for step in steps:
         normalized = re.sub(r"\\\n\s*", " ", str(step.get("run", "")))
         for line in normalized.splitlines():
-            if "packages/loopx-core/prepare.py" in line:
-                match = re.search(r'--output\s+"([^"]+)"|--output\s+(\S+)', line)
-                assert match is not None, line
-                prepare_outputs.append(match.group(1) or match.group(2))
+            if not line.lstrip().startswith("uv run "):
+                continue
+            command = shlex.split(line)
+            if command[:len(prepare)] != prepare:
+                continue
+            distribution = (
+                command[command.index("--distribution") + 1] if "--distribution" in command else "loopx-core"
+            )
+            assert distribution not in distributions, distribution
+            distributions.add(distribution)
+            assert "--output" in command, command
+            prepare_outputs.append(command[command.index("--output") + 1])
     assert len(prepare_outputs) == len(set(prepare_outputs)), prepare_outputs
     benchmark_output = "$RUNNER_TEMP/benchmark-source"
     workspace_output = "$RUNNER_TEMP/workspace-source"
