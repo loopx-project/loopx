@@ -50,6 +50,7 @@ from .host_candidate import assert_turn_host_request_version, execution_profile_
 from .host_process_transport import (
     HostOutputLines,
     HostProcessInterruptionUnconfirmed,
+    HostRequestFinalizer,
     run_host_process,
 )
 from .transaction import (
@@ -973,7 +974,7 @@ def _run_codex_exec(
     command: list[str],
     *,
     project: Path,
-    input_text: str,
+    input_text: str | Callable[[], str],
     timeout_seconds: float | None,
     on_stdout: Callable[[str], None],
     on_stderr: Callable[[str], None],
@@ -1008,6 +1009,7 @@ def run_codex_cli_host(
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     registry_path: Path | None = None,
     write_directory: Path | None = None,
+    finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
@@ -1121,14 +1123,22 @@ def run_codex_cli_host(
         temporary = Path(directory)
         schema_path = temporary / "result-schema.json"
         output_path = temporary / "last-message.json"
-        input_text, result_schema = prepare_codex_cli_input(request, **write_context)
-        schema_path.write_text(
-            json.dumps(
-                result_schema,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-            encoding="utf-8",
+        prepared_input: str | None = None
+
+        def prepare_input() -> str:
+            nonlocal prepared_input
+            source = finalize_request(request) if finalize_request is not None else request
+            prompt, result_schema = prepare_codex_cli_input(source, **write_context)
+            schema_path.write_text(
+                json.dumps(result_schema, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            prepared_input = prompt
+            return prompt
+
+        # A staged prefetch is finalized under the transport's launch guard.
+        input_text: str | Callable[[], str] = (
+            prepare_input() if finalize_request is None else prepare_input
         )
         command = _codex_command(
             codex_bin=str(resolved),
@@ -1178,7 +1188,7 @@ def run_codex_cli_host(
             assert admission is not None
             admission.require_running(operation="codex_cli_host_continue")
 
-        with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
+        with capture_codex_input_source(project, lambda: prepared_input, lineage["goal_id"], observed_session):
             observed = _run_codex_exec(
                 command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
                 on_stdout=events.feed, on_stderr=diagnostics.feed,

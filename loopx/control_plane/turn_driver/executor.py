@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import AbstractContextManager, nullcontext
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,15 @@ Scheduler = Callable[[dict[str, Any]], dict[str, Any]]
 HostRunner = Callable[[Mapping[str, Any]], dict[str, Any]]
 JournalPersist = Callable[[Mapping[str, Any]], None]
 
+
+@dataclass(frozen=True)
+class LaunchFinalizingHostRunner:
+    """A built-in Host that can finalize its request inside its launch guard."""
+
+    run: Callable[[Mapping[str, Any], HostRequestFinalizer | None], dict[str, Any]]
+
+    def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        return self.run(request, None)
 
 
 def build_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -901,9 +911,16 @@ def _run_host_runner(
     request: Mapping[str, Any],
     *,
     runner: HostRunner,
+    finalize_request: HostRequestFinalizer | None = None,
 ) -> dict[str, Any]:
+    if isinstance(runner, LaunchFinalizingHostRunner):
+        invoke = partial(runner.run, request, finalize_request)
+    else:
+        if finalize_request is not None:
+            request = finalize_request(request)
+        invoke = partial(runner, request)
     try:
-        value = runner(request)
+        value = invoke()
     except BuiltInHostError as exc:
         return {
             "ok": False,
@@ -996,8 +1013,9 @@ def _host_result_stage(
             ):
                 host_observation = (
                     _run_host_runner(
-                        finalize_request(request) if finalize_request is not None else request,
+                        request,
                         runner=host_runner,
+                        finalize_request=finalize_request,
                     )
                     if host_runner is not None
                     else _run_host(
