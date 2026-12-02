@@ -1375,9 +1375,12 @@ def test_merge_readiness_retires_cancelled_unexpanded_matrix_after_complete_reru
 
 
 @pytest.mark.parametrize(
-    "proof", ["same", "different-workflow", "wrong-head", "wrong-repo", "duplicate", "missing", "denied"],
+    "proof", [
+        "same", "different-workflow", "case-distinct-job", "duplicate-old-placeholder", "new-placeholder",
+        "wrong-head", "wrong-repo", "duplicate", "missing", "denied",
+    ],
 )
-def test_github_matrix_supersession_uses_verified_workflow_identity(monkeypatch, proof):
+def test_github_matrix_supersession_uses_verified_workflow_identity(monkeypatch, tmp_path, proof):
     import subprocess
 
     pr = _merge_ready_pr()
@@ -1395,7 +1398,17 @@ def test_github_matrix_supersession_uses_verified_workflow_identity(monkeypatch,
         {"id": 101, "head_sha": HEAD_1, "repository": {"full_name": "Owner/Repo"}, "workflow_id": 201},
         {"id": 102, "head_sha": HEAD_1, "repository": {"full_name": "Owner/Repo"}, "workflow_id": 201},
     ]
-    if proof == "different-workflow":
+    if proof == "case-distinct-job":
+        pr["statusCheckRollup"][1]["name"] = "Checks (1/1)"
+    elif proof == "duplicate-old-placeholder":
+        pr["statusCheckRollup"].append({
+            **failed, "detailsUrl": "https://github.com/owner/repo/actions/runs/101/job/1003",
+        })
+    elif proof == "new-placeholder":
+        pr["statusCheckRollup"].append({
+            **failed, "detailsUrl": "https://github.com/owner/repo/actions/runs/102/job/1003",
+        })
+    elif proof == "different-workflow":
         runs[1]["workflow_id"] = 202
     elif proof == "wrong-head":
         runs[1]["head_sha"] = "f" * 40
@@ -1419,14 +1432,26 @@ def test_github_matrix_supersession_uses_verified_workflow_identity(monkeypatch,
         return {"workflow_runs": runs}
 
     monkeypatch.setattr(merge_readiness_module, "_run_gh_json", github)
-    scanned = merge_readiness_module.fetch_github_pull_request(repo="owner/repo", number=4110)
-    assert len(reads) == 1
-    packet = merge_readiness_module.build_pr_merge_readiness_packet(
-        pull_request=scanned, repository="owner/repo", expected_exact_head=f"4110@{HEAD_1}",
-        reviewer_login="maintainer", review_threads=_complete_review_threads(), source="github_cli",
+    monkeypatch.setattr(pr_review_cli_module, "resolve_current_github_login", lambda: "maintainer")
+    monkeypatch.setattr(
+        pr_review_cli_module, "fetch_github_review_thread_summary", lambda **_: _complete_review_threads(),
     )
-    assert packet["ready"] is (proof == "same"), packet
-    assert packet["checks"]["superseded"] == int(proof == "same")
+    out: list[dict[str, object]] = []
+    result = pr_review_cli_module.handle_pr_review_command(
+        _merge_readiness_args(goal_id=None),
+        runtime_root=tmp_path,
+        registry_path=_goal_registry(tmp_path),
+        output_format=lambda _args: "json",
+        print_payload=_capture_payload(out),
+    )
+
+    assert len(reads) == 1
+    ready = proof == "same"
+    assert result == (0 if ready else 1)
+    assert out[0]["ready"] is ready, out[0]
+    assert out[0]["checks"]["superseded"] == int(ready)
+    if not ready:
+        assert failed["name"] in out[0]["checks"]["failures"]
 
 
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (

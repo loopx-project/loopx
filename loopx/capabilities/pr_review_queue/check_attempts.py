@@ -96,7 +96,7 @@ def _matrix_check_identity(
         return None
     if shard is not None and shard > total:
         return None
-    family = (repository, workflow_id, name["job"].casefold(), total)
+    family = (repository, workflow_id, name["job"], total)
     return family, run_id, shard
 
 
@@ -106,7 +106,7 @@ def _remove_superseded_matrix_placeholders(
 ) -> list[dict[str, Any]]:
     """Recognize a cancelled Actions job name that never expanded into shards."""
 
-    runs: dict[tuple[str, int, str, int], dict[str, list[tuple[int, float, bool]]]] = defaultdict(
+    runs: dict[tuple[str, int, str, int], dict[str, list[tuple[int | None, float, bool]]]] = defaultdict(
         lambda: defaultdict(list)
     )
     cancelled: list[tuple[int, tuple[str, int, str, int], str, float]] = []
@@ -118,19 +118,22 @@ def _remove_superseded_matrix_placeholders(
         family, run, shard = identity
         completed = str(item.get("status") or "").upper() == "COMPLETED"
         conclusion = str(item.get("conclusion") or "").upper()
-        if shard is not None:
-            runs[family][run].append((shard, started_at, completed and conclusion == "SUCCESS"))
-        elif started_at and completed and conclusion == "CANCELLED":
+        runs[family][run].append((shard, started_at, completed and conclusion == "SUCCESS"))
+        if shard is None and started_at and completed and conclusion == "CANCELLED":
             cancelled.append((index, family, run, started_at))
 
     superseded: set[int] = set()
     for index, family, cancelled_run, cancelled_at in cancelled:
         total = family[3]
-        for run, jobs in runs.get(family, {}).items():
+        family_runs = runs[family]
+        if len(family_runs[cancelled_run]) != 1:
+            continue
+        for run, jobs in family_runs.items():
             if (
                 run != cancelled_run
                 and len(jobs) == len({shard for shard, _, _ in jobs}) == total
-                and all(success and started_at > cancelled_at for _, started_at, success in jobs)
+                and all(shard is not None and success and started_at > cancelled_at
+                        for shard, started_at, success in jobs)
             ):
                 superseded.add(index)
                 break
@@ -150,7 +153,9 @@ def latest_check_attempts(
     occurrences = Counter(identity for identity in matrix_identities if identity is not None)
     identities = [_attempt_identity(item, matrix) for item, matrix in zip(items, matrix_identities, strict=True)]
     latest_by_identity: dict[tuple[str, ...], float] = {}
-    for item, identity in zip(items, identities, strict=True):
+    for item, matrix_identity, identity in zip(items, matrix_identities, identities, strict=True):
+        if matrix_identity is not None and occurrences[matrix_identity] > 1:
+            continue
         timestamp = _attempt_timestamp(item)
         if identity is not None and timestamp:
             latest_by_identity[identity] = max(
@@ -164,7 +169,7 @@ def latest_check_attempts(
             (matrix_identity is not None and occurrences[matrix_identity] > 1)
             or identity is None
             or not timestamp
-            or timestamp >= latest_by_identity[identity]
+            or timestamp >= latest_by_identity.get(identity, timestamp)
         ):
             effective.append(item)
     return effective, original_count - len(effective)

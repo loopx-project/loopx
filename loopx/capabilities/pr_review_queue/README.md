@@ -950,7 +950,8 @@ only the latest attempt and reports raw and superseded counts; ambiguous rows ar
 retained so the gate fails closed. An unexpanded, cancelled GitHub Actions
 numeric matrix placeholder is superseded when one newer run of the same
 repository and workflow reports exactly one successful job for each shard
-index. Same-run duplicate indexes stay visible and cannot qualify the rerun.
+index with the same case-sensitive job label. Additional placeholders and
+duplicate indexes stay visible and cannot qualify the rerun.
 The GitHub adapter resolves run IDs to stable workflow IDs using the Actions
 API and checks the repository and head SHA. Missing or ambiguous run metadata
 keeps the matrix checks visible, including the cancelled placeholder.
