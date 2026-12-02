@@ -1352,12 +1352,15 @@ def test_summarize_rollout_token_usage_verified_missing_and_unverified(tmp_path)
         "cli_round_trips": 0,
         "prompt_tokens": None,
         "cached_tokens": None,
+        "cached_prompt_tokens": None,
         "uncached_prompt_tokens": None,
         "completion_tokens": None,
         "reasoning_tokens": None,
         "total_tokens": None,
         "usage_verified": False,
         "usage_status": "missing_rollout",
+        "cache_breakdown_verified": False,
+        "cache_accounting_status": "missing_rollout",
     }
 
     # 2. Verified multi-session rollouts with duplicate trailing token_count snapshot & reasoning tokens.
@@ -1409,12 +1412,15 @@ def test_summarize_rollout_token_usage_verified_missing_and_unverified(tmp_path)
         "cli_round_trips": 3,
         "prompt_tokens": 3000,
         "cached_tokens": 1200,
+        "cached_prompt_tokens": 1200,
         "uncached_prompt_tokens": 1800,
         "completion_tokens": 310,
         "reasoning_tokens": 100,
         "total_tokens": 3310,
         "usage_verified": True,
         "usage_status": "verified",
+        "cache_breakdown_verified": True,
+        "cache_accounting_status": "verified",
     }
 
     # Optional reasoning_output_tokens omitted on one rollout -> reasoning_tokens is None.
@@ -1451,12 +1457,15 @@ def test_summarize_rollout_token_usage_verified_missing_and_unverified(tmp_path)
         "cli_round_trips": None,
         "prompt_tokens": None,
         "cached_tokens": None,
+        "cached_prompt_tokens": None,
         "uncached_prompt_tokens": None,
         "completion_tokens": None,
         "reasoning_tokens": None,
         "total_tokens": None,
         "usage_verified": False,
         "usage_status": "unverified_rollout",
+        "cache_breakdown_verified": False,
+        "cache_accounting_status": "unverified_rollout",
     }
 
     invalid_cache_rollout = _write_synthetic_rollout(
@@ -1474,6 +1483,82 @@ def test_summarize_rollout_token_usage_verified_missing_and_unverified(tmp_path)
     assert summarize_rollout_token_usage([invalid_cache_rollout])["usage_status"] == "unverified_rollout"
     assert summarize_rollout_token_usage([invalid_cache_rollout])["usage_verified"] is False
     assert summarize_rollout_token_usage([invalid_cache_rollout])["prompt_tokens"] is None
+
+    # 4. Exact duplicate session files deduplicate to 1x; conflicting same-session files fail closed.
+    dup_root = tmp_path / "dup-sessions"
+    _write_synthetic_rollout(
+        dup_root / "copy-a" / "sessions" / "rollout-1.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000044",
+        snapshots=[{"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20, "total_tokens": 120}],
+    )
+    _write_synthetic_rollout(
+        dup_root / "copy-b" / "sessions" / "rollout-2.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000044",
+        snapshots=[{"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20, "total_tokens": 120}],
+    )
+    deduped = summarize_rollout_token_usage([dup_root])
+    assert deduped["usage_verified"] is True
+    assert deduped["session_count"] == 1
+    assert deduped["prompt_tokens"] == 100
+    assert deduped["cached_tokens"] == 40
+    assert deduped["uncached_prompt_tokens"] == 60
+
+    _write_synthetic_rollout(
+        dup_root / "copy-c" / "sessions" / "rollout-conflict.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000044",
+        snapshots=[{"input_tokens": 250, "cached_input_tokens": 40, "output_tokens": 20, "total_tokens": 270}],
+    )
+    conflicted = summarize_rollout_token_usage([dup_root])
+    assert conflicted["usage_verified"] is False
+    assert conflicted["usage_status"] == "unverified_rollout"
+    assert conflicted["prompt_tokens"] is None
+
+    # 5. Mixed naive/aware timestamps fail closed without raising TypeError.
+    mixed_tz_file = tmp_path / "mixed-tz" / "sessions" / "rollout.jsonl"
+    mixed_tz_file.parent.mkdir(parents=True)
+    mixed_tz_file.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-02T00:00:00Z",
+                        "type": "session_meta",
+                        "payload": {"session_id": "019f0000-0000-7000-8000-000000000055", "timestamp": "2026-12-02T00:00:00Z"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-02T00:00:02",
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {"total_token_usage": {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10}},
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mixed_tz_res = summarize_rollout_token_usage([mixed_tz_file])
+    assert mixed_tz_res["usage_verified"] is False
+    assert mixed_tz_res["usage_status"] == "unverified_rollout"
+
+    # 6. Omitted cache breakdown keeps prompt_tokens verified while marking cache breakdown unverified/None.
+    no_cache_file = _write_synthetic_rollout(
+        tmp_path / "no-cache" / "sessions" / "rollout.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000066",
+        snapshots=[{"input_tokens": 25, "output_tokens": 5, "total_tokens": 30}],
+    )
+    no_cache_res = summarize_rollout_token_usage([no_cache_file])
+    assert no_cache_res["usage_verified"] is True
+    assert no_cache_res["prompt_tokens"] == 25
+    assert no_cache_res["cached_tokens"] is None
+    assert no_cache_res["cached_prompt_tokens"] is None
+    assert no_cache_res["uncached_prompt_tokens"] is None
+    assert no_cache_res["cache_breakdown_verified"] is False
+    assert no_cache_res["cache_accounting_status"] == "unverified_cache_breakdown"
 
 
 def test_summarize_trial_telemetry_merges_verified_missing_and_untimed_states(tmp_path):
@@ -1521,12 +1606,15 @@ def test_summarize_trial_telemetry_merges_verified_missing_and_untimed_states(tm
         "cli_round_trips": 1,
         "prompt_tokens": 1500,
         "cached_tokens": 500,
+        "cached_prompt_tokens": 500,
         "uncached_prompt_tokens": 1000,
         "completion_tokens": 200,
         "reasoning_tokens": 50,
         "total_tokens": 1700,
         "usage_verified": True,
         "usage_status": "verified",
+        "cache_breakdown_verified": True,
+        "cache_accounting_status": "verified",
     }
 
     # 2. Missing wake receipt + missing rollout.

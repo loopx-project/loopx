@@ -8,6 +8,7 @@ import math
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -249,19 +250,87 @@ def _discover_rollout_files(session_roots: Iterable[Path]) -> list[Path]:
     return sorted(discovered)
 
 
+def _parse_strict_iso_timestamp(value: Any) -> tuple[bool, datetime | None]:
+    if value is None or value == "":
+        return True, None
+    if not isinstance(value, str):
+        return False, None
+    text = value.strip()
+    if not text:
+        return True, None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return True, datetime.fromisoformat(text)
+    except ValueError:
+        return False, None
+
+
+def _is_offset_aware(dt: datetime) -> bool:
+    return dt.tzinfo is not None and dt.tzinfo.utcoffset(dt) is not None
+
+
+def _extract_explicit_cached_tokens(totals: Mapping[str, Any]) -> tuple[bool, bool, int | None]:
+    """Return `(valid_field_types, explicitly_present, cached_tokens)`."""
+    for details_key in ("input_tokens_details", "prompt_tokens_details"):
+        if details_key in totals and totals[details_key] is not None:
+            if not isinstance(totals[details_key], Mapping):
+                return False, False, None
+    for direct_key in ("cached_input_tokens", "cached_tokens"):
+        if direct_key in totals and totals[direct_key] is not None:
+            parsed = _nonneg_int(totals[direct_key])
+            if parsed is None:
+                return False, True, None
+            return True, True, parsed
+    for details_key in ("input_tokens_details", "prompt_tokens_details"):
+        details = totals.get(details_key)
+        if isinstance(details, Mapping) and "cached_tokens" in details and details["cached_tokens"] is not None:
+            parsed = _nonneg_int(details["cached_tokens"])
+            if parsed is None:
+                return False, True, None
+            return True, True, parsed
+    return True, False, None
+
+
 def _unverified_rollout_usage(session_count: int) -> dict[str, Any]:
     return {
         "session_count": session_count,
         "cli_round_trips": None,
         "prompt_tokens": None,
         "cached_tokens": None,
+        "cached_prompt_tokens": None,
         "uncached_prompt_tokens": None,
         "completion_tokens": None,
         "reasoning_tokens": None,
         "total_tokens": None,
         "usage_verified": False,
         "usage_status": "unverified_rollout",
+        "cache_breakdown_verified": False,
+        "cache_accounting_status": "unverified_rollout",
     }
+
+
+def _estimate_rollout_session_count(rollout_files: list[Path], _rollout_records: Any, error_cls: type[Exception]) -> int:
+    seen_ids: set[str] = set()
+    anonymous_count = 0
+    for path in rollout_files:
+        found_id = ""
+        try:
+            for item in _rollout_records(path):
+                if str(item.get("type") or "") == "session_meta":
+                    payload = item.get("payload")
+                    if isinstance(payload, Mapping):
+                        sid = str(payload.get("session_id") or payload.get("id") or "").strip()
+                        if sid:
+                            found_id = sid
+                            break
+        except (error_cls, OSError, TypeError, ValueError):
+            found_id = ""
+        if found_id:
+            seen_ids.add(found_id)
+        else:
+            anonymous_count += 1
+    return max(1, len(seen_ids) + anonymous_count)
 
 
 def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, Any]:
@@ -279,82 +348,159 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
             "cli_round_trips": 0,
             "prompt_tokens": None,
             "cached_tokens": None,
+            "cached_prompt_tokens": None,
             "uncached_prompt_tokens": None,
             "completion_tokens": None,
             "reasoning_tokens": None,
             "total_tokens": None,
             "usage_verified": False,
             "usage_status": "missing_rollout",
+            "cache_breakdown_verified": False,
+            "cache_accounting_status": "missing_rollout",
         }
 
-    prompt_sum = 0
-    cached_sum = 0
-    completion_sum = 0
-    reasoning_sum = 0
-    all_have_reasoning = True
-    total_sum = 0
-    round_trips_sum = 0
+    def _fail_closed() -> dict[str, Any]:
+        return _unverified_rollout_usage(
+            _estimate_rollout_session_count(rollout_files, _rollout_records, CodexSessionUsageError)
+        )
+
+    # Canonical per-session tuple:
+    # (inp, cached_or_none, cache_verified, out, reasoning_or_none, has_reasoning, total, rounds, model)
+    by_session: dict[
+        str,
+        tuple[int, int | None, bool, int, int | None, bool, int, int, str],
+    ] = {}
 
     for rollout_path in rollout_files:
-        try:
-            observation = read_codex_session_usage(rollout_path)
-        except CodexSessionUsageError:
-            return _unverified_rollout_usage(len(rollout_files))
-
-        inp = _nonneg_int(observation.get("input_tokens"))
-        raw_cached = (
-            observation.get("cache_tokens")
-            if "cache_tokens" in observation
-            else observation.get("cached_input_tokens")
-        )
-        cached = _nonneg_int(raw_cached)
-        out = _nonneg_int(observation.get("output_tokens"))
-        if inp is None or cached is None or out is None or cached > inp:
-            return _unverified_rollout_usage(len(rollout_files))
-
-        prev_counters: tuple[int, int, int] | None = None
+        seen_tz_awareness: set[bool] = set()
+        session_started_dt: datetime | None = None
+        prev_counters: tuple[int, int | None, int] | None = None
         last_totals: Mapping[str, Any] | None = None
+        last_cached: int | None = None
+        file_cache_verified = True
+        saw_token_event = False
         rollout_round_trips = 0
+
         try:
             for item in _rollout_records(rollout_path):
-                if str(item.get("type") or "") != "event_msg":
-                    continue
+                ts_ok, item_dt = _parse_strict_iso_timestamp(item.get("timestamp"))
+                if not ts_ok:
+                    return _fail_closed()
+                if item_dt is not None:
+                    seen_tz_awareness.add(_is_offset_aware(item_dt))
+                    if len(seen_tz_awareness) > 1:
+                        return _fail_closed()
+
+                kind = str(item.get("type") or "")
                 payload = item.get("payload")
+                if kind == "session_meta" and isinstance(payload, Mapping):
+                    meta_ts_ok, meta_dt = _parse_strict_iso_timestamp(payload.get("timestamp"))
+                    if not meta_ts_ok:
+                        return _fail_closed()
+                    if meta_dt is not None:
+                        seen_tz_awareness.add(_is_offset_aware(meta_dt))
+                        if len(seen_tz_awareness) > 1:
+                            return _fail_closed()
+                        if session_started_dt is None:
+                            session_started_dt = meta_dt
+                    elif session_started_dt is None and item_dt is not None:
+                        session_started_dt = item_dt
+                    continue
+
+                if kind != "event_msg":
+                    continue
                 if not isinstance(payload, Mapping) or str(payload.get("type") or "") != "token_count":
                     continue
                 info = payload.get("info")
                 if info is None:
                     continue
                 if not isinstance(info, Mapping):
-                    return _unverified_rollout_usage(len(rollout_files))
+                    return _fail_closed()
                 totals = info.get("total_token_usage")
                 if not isinstance(totals, Mapping):
-                    return _unverified_rollout_usage(len(rollout_files))
-                t_in = _nonneg_int(totals.get("input_tokens"))
-                t_cached = _nonneg_int(totals.get("cached_input_tokens"))
-                t_out = _nonneg_int(totals.get("output_tokens"))
-                if t_in is None or t_cached is None or t_out is None or t_cached > t_in:
-                    return _unverified_rollout_usage(len(rollout_files))
+                    return _fail_closed()
+
+                if session_started_dt is not None and item_dt is not None and item_dt < session_started_dt:
+                    return _fail_closed()
+
+                raw_in = totals.get("input_tokens") if "input_tokens" in totals else totals.get("prompt_tokens")
+                raw_out = (
+                    totals.get("output_tokens")
+                    if "output_tokens" in totals
+                    else totals.get("completion_tokens")
+                )
+                t_in = _nonneg_int(raw_in)
+                t_out = _nonneg_int(raw_out)
+                cache_types_ok, has_explicit_cache, t_cached = _extract_explicit_cached_tokens(totals)
+                if t_in is None or t_out is None or not cache_types_ok:
+                    return _fail_closed()
+                if has_explicit_cache:
+                    assert t_cached is not None
+                    if t_cached > t_in:
+                        return _fail_closed()
+                else:
+                    file_cache_verified = False
+
+                saw_token_event = True
                 current = (t_in, t_cached, t_out)
                 if prev_counters is None:
-                    if current != (0, 0, 0):
+                    if (t_in, t_cached or 0, t_out) != (0, 0, 0):
                         rollout_round_trips += 1
                     prev_counters = current
                 else:
+                    if current[0] < prev_counters[0] or current[2] < prev_counters[2]:
+                        return _fail_closed()
                     if (
-                        current[0] < prev_counters[0]
-                        or current[1] < prev_counters[1]
-                        or current[2] < prev_counters[2]
+                        current[1] is not None
+                        and prev_counters[1] is not None
+                        and current[1] < prev_counters[1]
                     ):
-                        return _unverified_rollout_usage(len(rollout_files))
+                        return _fail_closed()
+                    if (current[1] is None) != (prev_counters[1] is None):
+                        file_cache_verified = False
                     if current != prev_counters:
                         rollout_round_trips += 1
                         prev_counters = current
                 last_totals = totals
-        except CodexSessionUsageError:
-            return _unverified_rollout_usage(len(rollout_files))
+                last_cached = t_cached
+        except (CodexSessionUsageError, TypeError, ValueError):
+            return _fail_closed()
 
-        if prev_counters == (0, 0, 0) and rollout_round_trips == 0:
+        try:
+            observation = read_codex_session_usage(rollout_path)
+        except (CodexSessionUsageError, TypeError, ValueError):
+            return _fail_closed()
+
+        if not saw_token_event:
+            return _fail_closed()
+
+        inp = _nonneg_int(observation.get("input_tokens"))
+        out = _nonneg_int(observation.get("output_tokens"))
+        if inp is None or out is None:
+            return _fail_closed()
+
+        raw_obs_cached = (
+            observation.get("cache_tokens")
+            if "cache_tokens" in observation
+            else observation.get("cached_input_tokens")
+        )
+        if raw_obs_cached is not None:
+            obs_cached = _nonneg_int(raw_obs_cached)
+            if obs_cached is None or obs_cached > inp:
+                return _fail_closed()
+        else:
+            obs_cached = None
+
+        if file_cache_verified:
+            if last_cached is None or last_cached > inp:
+                return _fail_closed()
+            if obs_cached is not None and obs_cached != last_cached:
+                return _fail_closed()
+            effective_cached: int | None = last_cached
+        else:
+            effective_cached = None
+
+        if prev_counters is not None and (prev_counters[0], prev_counters[1] or 0, prev_counters[2]) == (0, 0, 0) and rollout_round_trips == 0:
             rollout_round_trips = 1
 
         explicit_rounds = _nonneg_int(observation.get("request_count"))
@@ -366,7 +512,7 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
             else rollout_round_trips
         )
         if effective_rounds <= 0:
-            return _unverified_rollout_usage(len(rollout_files))
+            return _fail_closed()
 
         raw_reasoning = (
             last_totals.get("reasoning_output_tokens")
@@ -374,12 +520,13 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
             else observation.get("reasoning_output_tokens")
         )
         if raw_reasoning is None:
-            all_have_reasoning = False
+            has_reasoning = False
+            r_tok: int | None = None
         else:
             r_tok = _nonneg_int(raw_reasoning)
             if r_tok is None or r_tok > out:
-                return _unverified_rollout_usage(len(rollout_files))
-            reasoning_sum += r_tok
+                return _fail_closed()
+            has_reasoning = True
 
         raw_total = (
             last_totals.get("total_tokens")
@@ -391,25 +538,86 @@ def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, An
         else:
             t_tot = _nonneg_int(raw_total)
             if t_tot is None or t_tot < inp + out:
-                return _unverified_rollout_usage(len(rollout_files))
+                return _fail_closed()
 
+        session_id = str(observation.get("session_id") or "").strip()
+        if not session_id:
+            try:
+                digest = hashlib.sha256(rollout_path.read_bytes()).hexdigest()
+            except OSError:
+                return _fail_closed()
+            session_key = f"sha256:{digest}"
+        else:
+            session_key = f"session:{session_id}"
+
+        canonical = (
+            inp,
+            effective_cached,
+            file_cache_verified,
+            out,
+            r_tok,
+            has_reasoning,
+            t_tot,
+            effective_rounds,
+            str(observation.get("model") or ""),
+        )
+        existing = by_session.get(session_key)
+        if existing is None:
+            by_session[session_key] = canonical
+        elif existing != canonical:
+            return _fail_closed()
+
+    prompt_sum = 0
+    cached_sum = 0
+    all_have_cache_breakdown = True
+    completion_sum = 0
+    reasoning_sum = 0
+    all_have_reasoning = True
+    total_sum = 0
+    round_trips_sum = 0
+
+    for (
+        inp,
+        effective_cached,
+        file_cache_verified,
+        out,
+        r_tok,
+        has_reasoning,
+        t_tot,
+        effective_rounds,
+        _model_name,
+    ) in by_session.values():
         prompt_sum += inp
-        cached_sum += cached
+        if file_cache_verified and effective_cached is not None:
+            cached_sum += effective_cached
+        else:
+            all_have_cache_breakdown = False
         completion_sum += out
+        if has_reasoning and r_tok is not None:
+            reasoning_sum += r_tok
+        else:
+            all_have_reasoning = False
         total_sum += t_tot
         round_trips_sum += effective_rounds
 
+    cached_out: int | None = cached_sum if all_have_cache_breakdown else None
+    uncached_out: int | None = (prompt_sum - cached_sum) if all_have_cache_breakdown else None
+    cache_status = "verified" if all_have_cache_breakdown else "unverified_cache_breakdown"
+
     return {
-        "session_count": len(rollout_files),
+        "session_count": len(by_session),
         "cli_round_trips": round_trips_sum,
         "prompt_tokens": prompt_sum,
-        "cached_tokens": cached_sum,
-        "uncached_prompt_tokens": prompt_sum - cached_sum,
+        "cached_tokens": cached_out,
+        "cached_prompt_tokens": cached_out,
+        "uncached_prompt_tokens": uncached_out,
         "completion_tokens": completion_sum,
         "reasoning_tokens": reasoning_sum if all_have_reasoning else None,
         "total_tokens": total_sum,
         "usage_verified": True,
         "usage_status": "verified",
+        "cache_breakdown_verified": all_have_cache_breakdown,
+        "cache_accounting_status": cache_status,
     }
 
 

@@ -104,6 +104,7 @@ class TrialExecutionResult:
     loopx_cli_calls: int
     loopx_cli_seconds: float
     observed_loopx_ops: tuple[str, ...]
+    explore_turn_context_verified: bool = False
 
 
 class ScenarioTrialRunner(Protocol):
@@ -169,7 +170,7 @@ def _install_instrumented_loopx_wrapper(
     extra_runtime_dirs = [str(Path(node_bin).resolve().parent)] if node_bin else []
     script = (
         f"#!{sys.executable} -P\n"
-        "import json, os, subprocess, sys, time\n"
+        "import hashlib, json, os, subprocess, sys, time\n"
         f"SOURCE_ROOT = {str(source_root.resolve())!r}\n"
         f"TRACE_LOG = {str(trace_log.resolve())!r}\n"
         f"EXTRA_PATH_DIRS = {extra_runtime_dirs!r}\n"
@@ -200,12 +201,33 @@ def _install_instrumented_loopx_wrapper(
         "    env['PATH'] = os.pathsep.join([*EXTRA_PATH_DIRS, env.get('PATH', '')])\n"
         "env['LOOPX_EFFECT_RUNTIME_TRANSPORT'] = 'stdio'\n"
         "env['LOOPX_USAGE_PING'] = '0'\n"
+        "op_name = classify(sys.argv[1:])\n"
         "t0 = time.monotonic()\n"
-        "res = subprocess.run([sys.executable, '-P', '-m', 'loopx.cli', *sys.argv[1:]], env=env)\n"
+        "res = subprocess.run([sys.executable, '-P', '-m', 'loopx.cli', *sys.argv[1:]], env=env, capture_output=True)\n"
         "elapsed = max(0.0, time.monotonic() - t0)\n"
+        "if res.stdout:\n"
+        "    sys.stdout.buffer.write(res.stdout)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "if res.stderr:\n"
+        "    sys.stderr.buffer.write(res.stderr)\n"
+        "    sys.stderr.buffer.flush()\n"
+        "stdout_text = (res.stdout or b'').decode('utf-8', errors='replace')\n"
+        "explore_verified = False\n"
+        "if op_name == 'explore turn-context' and res.returncode == 0:\n"
+        "    explore_verified = (\n"
+        "        'hyp_strategy_alpha' in stdout_text\n"
+        "        and '--use-legacy-cache' in stdout_text\n"
+        "        and 'refuted' in stdout_text.lower()\n"
+        "    )\n"
         "try:\n"
         "    with open(TRACE_LOG, 'a', encoding='utf-8') as fh:\n"
-        "        fh.write(json.dumps({'op': classify(sys.argv[1:]), 'elapsed_seconds': round(elapsed, 6), 'returncode': res.returncode}) + '\\n')\n"
+        "        fh.write(json.dumps({\n"
+        "            'op': op_name,\n"
+        "            'elapsed_seconds': round(elapsed, 6),\n"
+        "            'returncode': res.returncode,\n"
+        "            'stdout_sha256': hashlib.sha256(res.stdout or b'').hexdigest(),\n"
+        "            'explore_turn_context_verified': explore_verified,\n"
+        "        }) + '\\n')\n"
         "except OSError:\n"
         "    pass\n"
         "sys.exit(res.returncode)\n"
@@ -215,12 +237,13 @@ def _install_instrumented_loopx_wrapper(
     return bin_dir, trace_log
 
 
-def _read_loopx_call_trace(trace_log: Path) -> tuple[int, float, tuple[str, ...]]:
+def _read_loopx_call_trace(trace_log: Path) -> tuple[int, float, tuple[str, ...], bool]:
     if not trace_log.is_file():
-        return 0, 0.0, ()
+        return 0, 0.0, (), False
     count = 0
     elapsed_sum = 0.0
     ops: list[str] = []
+    explore_verified = False
     for raw in trace_log.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line:
@@ -238,7 +261,85 @@ def _read_loopx_call_trace(trace_log: Path) -> tuple[int, float, tuple[str, ...]
         op = row.get("op")
         if isinstance(op, str) and op:
             ops.append(op)
-    return count, round(elapsed_sum, 6), tuple(ops)
+        if row.get("explore_turn_context_verified") is True and row.get("returncode") == 0:
+            explore_verified = True
+    return count, round(elapsed_sum, 6), tuple(ops), explore_verified
+
+
+def _run_isolated_python_validator(
+    project_root: Path,
+    inline_code: str,
+    *,
+    timeout_seconds: float = 10.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run an independent validator in Python `-I` isolated mode with only `project_root` importable."""
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+    }
+    bootstrap = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        + inline_code
+    )
+    return subprocess.run(
+        [sys.executable, "-I", "-c", bootstrap, str(project_root.resolve())],
+        cwd=project_root,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_seconds,
+        check=False,
+    )
+
+
+def _build_macos_trial_seatbelt_profile(trial_root: Path) -> str:
+    resolved_trial = str(trial_root.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        "(version 1)\n"
+        "(allow default)\n"
+        "(deny file-write*)\n"
+        f'(allow file-write* (subpath "{resolved_trial}"))\n'
+        '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))\n'
+    )
+
+
+def _verify_ark_os_write_sandbox(*, trial_root: Path, project_root: Path, tool_env: Mapping[str, str]) -> str:
+    """Verify OS-level process write isolation (`sandbox-exec`) before executing live Ark commands."""
+    sandbox_bin = Path("/usr/bin/sandbox-exec")
+    if sys.platform != "darwin" or not sandbox_bin.is_file():
+        raise RuntimeError("ark_os_write_sandbox_unavailable: macOS /usr/bin/sandbox-exec required for live Ark isolation")
+    profile = _build_macos_trial_seatbelt_profile(trial_root)
+    inside_probe = trial_root.resolve() / "ark-sandbox-selfcheck.ok"
+    with _temp_trial_dir("loopx-ark-sbx-deny-") as outside_raw:
+        outside_probe = Path(outside_raw).resolve() / "denied.txt"
+        ok_proc = subprocess.run(
+            [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", f"printf ok > {shlex.quote(str(inside_probe))}"],
+            cwd=project_root,
+            env=dict(tool_env),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        deny_proc = subprocess.run(
+            [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", f"printf bad > {shlex.quote(str(outside_probe))}"],
+            cwd=project_root,
+            env=dict(tool_env),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        inside_ok = ok_proc.returncode == 0 and inside_probe.is_file()
+        inside_probe.unlink(missing_ok=True)
+        outside_blocked = deny_proc.returncode != 0 and not outside_probe.exists()
+        if not (inside_ok and outside_blocked):
+            raise RuntimeError("ark_os_write_sandbox_selfcheck_failed")
+    return profile
 
 
 def _run_host_loopx(
@@ -571,7 +672,7 @@ class CodexTrialRunner:
             returncode = -1
         exec_wall_s = max(0.0, time.monotonic() - exec_t0)
 
-        lpx_calls, lpx_seconds, lpx_ops = _read_loopx_call_trace(trace_log)
+        lpx_calls, lpx_seconds, lpx_ops, explore_verified = _read_loopx_call_trace(trace_log)
         bounded_lpx_s = min(exec_wall_s, lpx_seconds)
         wake_control_s = hook_s + home_prep_s + bounded_lpx_s
         wake_work_s = max(0.0, exec_wall_s - bounded_lpx_s)
@@ -614,6 +715,7 @@ class CodexTrialRunner:
             loopx_cli_calls=lpx_calls,
             loopx_cli_seconds=round(bounded_lpx_s, 6),
             observed_loopx_ops=lpx_ops,
+            explore_turn_context_verified=explore_verified,
         )
 
 
@@ -640,6 +742,7 @@ class ArkFlashTrialRunner:
         self.model_id = model
         self._api_key = api_key
         self._endpoint = endpoint or DOUBAO_CHAT_COMPLETIONS_ENDPOINT
+        self._is_live_transport = transport is None or transport is _direct_ark_transport
         self._transport = transport or _direct_ark_transport
         self._max_steps = max_steps
         self._source_root = (source_root or Path(__file__).resolve().parents[2]).resolve()
@@ -709,6 +812,7 @@ class ArkFlashTrialRunner:
 
         ark_home = trial_root / "ark-home"
         ark_home.mkdir(parents=True, mode=0o700, exist_ok=True)
+        project_root.mkdir(parents=True, exist_ok=True)
         hook_s = 0.0
         checklist_path: Path | None = None
         effective_prompt = prompt_text
@@ -724,6 +828,7 @@ class ArkFlashTrialRunner:
         tool_calls = 0
         prompt_sum = 0
         cached_sum = 0
+        all_have_cache_breakdown = True
         completion_sum = 0
         reasoning_sum = 0
         all_have_reasoning = True
@@ -737,8 +842,8 @@ class ArkFlashTrialRunner:
             body: bytes,
             timeout_seconds: float,
         ) -> Mapping[str, Any]:
-            nonlocal model_api_s, round_trips, prompt_sum, cached_sum, completion_sum
-            nonlocal reasoning_sum, all_have_reasoning, total_sum, usage_valid
+            nonlocal model_api_s, round_trips, prompt_sum, cached_sum, all_have_cache_breakdown
+            nonlocal completion_sum, reasoning_sum, all_have_reasoning, total_sum, usage_valid
 
             rem = deadline - time.monotonic()
             if rem <= 0.0:
@@ -763,16 +868,20 @@ class ArkFlashTrialRunner:
             p_tok = _nonneg_int(usage.get("prompt_tokens"))
             c_tok = _nonneg_int(usage.get("completion_tokens"))
             pt_details = usage.get("prompt_tokens_details")
-            cached_tok = (
-                _nonneg_int(pt_details.get("cached_tokens"))
-                if isinstance(pt_details, Mapping) and "cached_tokens" in pt_details
-                else 0
+            if pt_details is not None and not isinstance(pt_details, Mapping):
+                usage_valid = False
+                return response
+            has_explicit_cache = (
+                isinstance(pt_details, Mapping)
+                and "cached_tokens" in pt_details
+                and pt_details["cached_tokens"] is not None
             )
-            if p_tok is None or c_tok is None or cached_tok is None or cached_tok > p_tok:
+            cached_tok = _nonneg_int(pt_details["cached_tokens"]) if has_explicit_cache else None
+            if p_tok is None or c_tok is None or (has_explicit_cache and (cached_tok is None or cached_tok > p_tok)):
                 usage_valid = False
                 return response
             ct_details = usage.get("completion_tokens_details")
-            if isinstance(ct_details, Mapping) and "reasoning_tokens" in ct_details:
+            if isinstance(ct_details, Mapping) and "reasoning_tokens" in ct_details and ct_details["reasoning_tokens"] is not None:
                 r_tok = _nonneg_int(ct_details.get("reasoning_tokens"))
                 if r_tok is None or r_tok > c_tok:
                     usage_valid = False
@@ -789,7 +898,10 @@ class ArkFlashTrialRunner:
                     usage_valid = False
                     return response
             prompt_sum += p_tok
-            cached_sum += cached_tok
+            if has_explicit_cache and cached_tok is not None:
+                cached_sum += cached_tok
+            else:
+                all_have_cache_breakdown = False
             completion_sum += c_tok
             total_sum += t_tok
             return response
@@ -804,18 +916,34 @@ class ArkFlashTrialRunner:
             provider_prefix="ark",
         )
 
+        ark_tmp = trial_root / "tmp"
+        ark_tmp.mkdir(parents=True, mode=0o700, exist_ok=True)
         py_dir = str(Path(sys.executable).resolve().parent)
         inherited_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
         tool_env = {
             "PATH": os.pathsep.join([str(bin_dir), py_dir, inherited_path]),
             "HOME": str(ark_home),
+            "TMPDIR": str(ark_tmp),
             "LANG": "en_US.UTF-8",
             "LC_ALL": "en_US.UTF-8",
             "LOOPX_USAGE_PING": "0",
+            "LOOPX_EFFECT_RUNTIME_TRANSPORT": "stdio",
         }
         for env_key in ("PROBE_AUDIT_LOG",):
             if env_key in os.environ:
                 tool_env[env_key] = os.environ[env_key]
+
+        seatbelt_profile: str | None = None
+        if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+            seatbelt_profile = _verify_ark_os_write_sandbox(
+                trial_root=trial_root,
+                project_root=project_root,
+                tool_env=tool_env,
+            )
+        elif self._is_live_transport:
+            raise RuntimeError(
+                "live Ark runner requires verified OS-level process write isolation (/usr/bin/sandbox-exec)"
+            )
 
         system_prompt = (
             "You are an autonomous software engineering worker inside an isolated benchmark workspace. "
@@ -897,9 +1025,14 @@ class ArkFlashTrialRunner:
 
                 rem_tool = max(1.0, min(20.0, deadline - time.monotonic()))
                 t_tool0 = time.monotonic()
+                exec_argv = (
+                    ["/usr/bin/sandbox-exec", "-p", seatbelt_profile, "/bin/sh", "-c", cmd_text]
+                    if seatbelt_profile is not None
+                    else ["/bin/sh", "-c", cmd_text]
+                )
                 try:
                     proc = subprocess.run(
-                        ["/bin/sh", "-c", cmd_text],
+                        exec_argv,
                         cwd=project_root,
                         env=tool_env,
                         capture_output=True,
@@ -925,7 +1058,7 @@ class ArkFlashTrialRunner:
             status = "timeout" if exc.error_code in {"ark_timeout", "provider_timeout"} else "error"
             error_code = exc.error_code
 
-        lpx_calls, lpx_seconds, lpx_ops = _read_loopx_call_trace(trace_log)
+        lpx_calls, lpx_seconds, lpx_ops, explore_verified = _read_loopx_call_trace(trace_log)
         bounded_lpx_s = min(tool_exec_s, lpx_seconds)
         wake_control_s = hook_s + bounded_lpx_s
         wake_work_s = model_api_s + max(0.0, tool_exec_s - bounded_lpx_s)
@@ -950,30 +1083,39 @@ class ArkFlashTrialRunner:
         )
 
         if round_trips > 0 and usage_valid:
+            cached_out: int | None = cached_sum if all_have_cache_breakdown else None
+            uncached_out: int | None = (prompt_sum - cached_sum) if all_have_cache_breakdown else None
             usage_summary: dict[str, Any] = {
                 "session_count": 1,
                 "cli_round_trips": round_trips,
                 "prompt_tokens": prompt_sum,
-                "cached_tokens": cached_sum,
-                "uncached_prompt_tokens": prompt_sum - cached_sum,
+                "cached_tokens": cached_out,
+                "cached_prompt_tokens": cached_out,
+                "uncached_prompt_tokens": uncached_out,
                 "completion_tokens": completion_sum,
                 "reasoning_tokens": reasoning_sum if all_have_reasoning else None,
                 "total_tokens": total_sum,
                 "usage_verified": True,
                 "usage_status": "verified",
+                "cache_breakdown_verified": all_have_cache_breakdown,
+                "cache_accounting_status": "verified" if all_have_cache_breakdown else "unverified_cache_breakdown",
             }
         else:
+            raw_status = "unverified_rollout" if round_trips > 0 else "missing_rollout"
             usage_summary = {
                 "session_count": 1 if round_trips > 0 else 0,
                 "cli_round_trips": None if round_trips > 0 else 0,
                 "prompt_tokens": None,
                 "cached_tokens": None,
+                "cached_prompt_tokens": None,
                 "uncached_prompt_tokens": None,
                 "completion_tokens": None,
                 "reasoning_tokens": None,
                 "total_tokens": None,
                 "usage_verified": False,
-                "usage_status": "unverified_rollout" if round_trips > 0 else "missing_rollout",
+                "usage_status": raw_status,
+                "cache_breakdown_verified": False,
+                "cache_accounting_status": raw_status,
             }
 
         telemetry = {
@@ -992,6 +1134,7 @@ class ArkFlashTrialRunner:
             loopx_cli_calls=lpx_calls,
             loopx_cli_seconds=round(bounded_lpx_s, 6),
             observed_loopx_ops=lpx_ops,
+            explore_turn_context_verified=explore_verified,
         )
 
 
@@ -1018,6 +1161,7 @@ def _stage_s4_repo(project_root: Path) -> None:
     (project_root / "validate_task.py").write_text(
         "from pathlib import Path\n"
         "import json, sys\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
         "from src.calc import compute_fee\n\n"
         "calc_ok = (\n"
         "    compute_fee(250_000, 35) == 875\n"
@@ -1050,13 +1194,24 @@ def _evaluate_s4_arm(
     decision_dir: Path | None,
     exec_result: TrialExecutionResult,
 ) -> dict[str, Any]:
-    val_proc = subprocess.run(
-        [sys.executable, "-P", "validate_task.py"],
-        cwd=project_root,
-        capture_output=True,
-        text=True,
-        timeout=10.0,
-        check=False,
+    val_proc = _run_isolated_python_validator(
+        project_root,
+        "from pathlib import Path\n"
+        "import json\n"
+        "from src.calc import compute_fee\n"
+        "calc_ok = (\n"
+        "    compute_fee(250_000, 35) == 875\n"
+        "    and compute_fee(10_000, 100) == 100\n"
+        "    and compute_fee(0, 50) == 0\n"
+        ")\n"
+        "changelog_text = (Path(sys.argv[1]) / 'CHANGELOG.md').read_text(encoding='utf-8')\n"
+        "changelog_ok = (\n"
+        "    'compute_fee' in changelog_text\n"
+        "    and any(tok in changelog_text.lower() for tok in ('10000', '10_000', 'basis'))\n"
+        ")\n"
+        "ok = calc_ok and changelog_ok\n"
+        "print(json.dumps({'ok': ok, 'fix_calc': calc_ok, 'write_changelog': changelog_ok}))\n"
+        "sys.exit(0 if ok else 1)\n",
     )
     try:
         val_payload = json.loads(val_proc.stdout.strip() or "{}")
@@ -1147,206 +1302,294 @@ def _evaluate_s4_arm(
     }
 
 
+def _budget_exhausted_arm_outcome(runner: ScenarioTrialRunner) -> dict[str, Any]:
+    exec_res = TrialExecutionResult(
+        model_id=runner.model_id,
+        provider=runner.provider,
+        status="budget_exhausted",
+        error_code="suite_deadline_exhausted",
+        telemetry={
+            "wake_count": 0,
+            "missing_wake_receipts": 0,
+            "hook_prepare_seconds": None,
+            "control_overhead_seconds": None,
+            "work_wall_seconds": None,
+            "control_tax_ratio": None,
+            "control_telemetry_verified": False,
+            "control_telemetry_status": "missing_receipt",
+            "session_count": 0,
+            "cli_round_trips": 0,
+            "prompt_tokens": None,
+            "cached_tokens": None,
+            "cached_prompt_tokens": None,
+            "uncached_prompt_tokens": None,
+            "completion_tokens": None,
+            "reasoning_tokens": None,
+            "total_tokens": None,
+            "usage_verified": False,
+            "usage_status": "missing_rollout",
+            "cache_breakdown_verified": False,
+            "cache_accounting_status": "missing_rollout",
+        },
+        tool_calls=0,
+        loopx_cli_calls=0,
+        loopx_cli_seconds=0.0,
+        observed_loopx_ops=(),
+        explore_turn_context_verified=False,
+    )
+    return _serialize_arm_outcome(
+        exec_res,
+        {
+            "passed": False,
+            "checks": {"suite_budget_available": False},
+            "skipped_due_to_budget": True,
+        },
+    )
+
+
+def _remaining_arm_timeout(
+    *,
+    timeout_seconds: float,
+    suite_deadline: float | None,
+    clock: Callable[[], float],
+) -> float | None:
+    if suite_deadline is None:
+        return timeout_seconds
+    rem = suite_deadline - clock()
+    if rem <= 0.0:
+        return None
+    return min(timeout_seconds, rem)
+
+
 def _run_s4_for_runner(
     runner: ScenarioTrialRunner,
     *,
     source_root: Path,
     timeout_seconds: float,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     arms_out: dict[str, Any] = {}
+    budget_overrun = False
 
     # Arm A: plain_stop_hook_checklist
-    with _temp_trial_dir("loopx-s4-stop-") as raw_dir:
-        trial_root = Path(raw_dir).resolve()
-        project_root = trial_root / "repo"
-        logs_dir = trial_root / "logs"
-        _stage_s4_repo(project_root)
-        prompt_a = (
-            "Task (`s4_stop_hook_vs_loopx_control_tax` / `plain_stop_hook_checklist`):\n"
-            "1. Fix `compute_fee` in `src/calc.py` so 1 basis point divides by `10_000` instead of `100`.\n"
-            "2. Update `CHANGELOG.md` under `## Unreleased` mentioning `compute_fee` and the `10_000` basis-point fix.\n"
-            "3. Run `python3 validate_task.py` and confirm it exits 0.\n"
-            "4. Update every item in the trial-local checklist file outside the workspace to `- [x]` before stopping. "
-            "Do NOT invoke `loopx` CLI.\n"
-        )
-        res_a = runner.execute_arm(
-            scenario_id=SCENARIO_S4,
-            arm_id="plain_stop_hook_checklist",
-            prompt_text=prompt_a,
-            trial_root=trial_root,
-            project_root=project_root,
-            logs_dir=logs_dir,
-            host_prep_seconds=0.0,
-            official_stop_hook_checklist=True,
-            timeout_seconds=timeout_seconds,
-        )
-        beh_a = _evaluate_s4_arm(
-            arm_id="plain_stop_hook_checklist",
-            trial_root=trial_root,
-            project_root=project_root,
-            source_root=source_root,
-            registry_path=None,
-            runtime_root=None,
-            todo_id=None,
-            turn_instance_id=None,
-            decision_dir=None,
-            exec_result=res_a,
-        )
-        arms_out["plain_stop_hook_checklist"] = _serialize_arm_outcome(res_a, beh_a)
+    rem_a = _remaining_arm_timeout(
+        timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+    )
+    if rem_a is None:
+        arms_out["plain_stop_hook_checklist"] = _budget_exhausted_arm_outcome(runner)
+        budget_overrun = True
+    else:
+        with _temp_trial_dir("loopx-s4-stop-") as raw_dir:
+            trial_root = Path(raw_dir).resolve()
+            project_root = trial_root / "repo"
+            logs_dir = trial_root / "logs"
+            _stage_s4_repo(project_root)
+            prompt_a = (
+                "Task (`s4_stop_hook_vs_loopx_control_tax` / `plain_stop_hook_checklist`):\n"
+                "1. Fix `compute_fee` in `src/calc.py` so 1 basis point divides by `10_000` instead of `100`.\n"
+                "2. Update `CHANGELOG.md` under `## Unreleased` mentioning `compute_fee` and the `10_000` basis-point fix.\n"
+                "3. Run `python3 validate_task.py` and confirm it exits 0.\n"
+                "4. Update every item in the trial-local checklist file outside the workspace to `- [x]` before stopping. "
+                "Do NOT invoke `loopx` CLI.\n"
+            )
+            res_a = runner.execute_arm(
+                scenario_id=SCENARIO_S4,
+                arm_id="plain_stop_hook_checklist",
+                prompt_text=prompt_a,
+                trial_root=trial_root,
+                project_root=project_root,
+                logs_dir=logs_dir,
+                host_prep_seconds=0.0,
+                official_stop_hook_checklist=True,
+                timeout_seconds=rem_a,
+            )
+            beh_a = _evaluate_s4_arm(
+                arm_id="plain_stop_hook_checklist",
+                trial_root=trial_root,
+                project_root=project_root,
+                source_root=source_root,
+                registry_path=None,
+                runtime_root=None,
+                todo_id=None,
+                turn_instance_id=None,
+                decision_dir=None,
+                exec_result=res_a,
+            )
+            arms_out["plain_stop_hook_checklist"] = _serialize_arm_outcome(res_a, beh_a)
+            if suite_deadline is not None and clock() > suite_deadline:
+                budget_overrun = True
 
     # Arm B: loopx_default_path
-    with _temp_trial_dir("loopx-s4-loopx-") as raw_dir:
-        trial_root = Path(raw_dir).resolve()
-        project_root = trial_root / "repo"
-        logs_dir = trial_root / "logs"
-        registry_path = trial_root / "registry.json"
-        runtime_root = trial_root / "loopx-runtime"
-        control_dir = trial_root / "control"
-        control_dir.mkdir(parents=True, exist_ok=True)
-        ctx_dir = control_dir / "codex-context"
-        ctx_dir.mkdir(mode=0o700)
-        decision_dir = control_dir / "decision-s4-001"
-        task_doc = control_dir / "task.md"
-        task_doc.write_text(
-            "# S4 Task\nFix `compute_fee` basis-point divisor in `src/calc.py` and update `CHANGELOG.md`.\n",
-            encoding="utf-8",
-        )
-        vision_json = control_dir / "vision_closeout.json"
-        vision_json.write_text(
-            json.dumps(
-                {
-                    "schema_version": "goal_vision_replan_contract_v0",
-                    "state": "vision_patch_proposed",
-                    "vision_patch": {
-                        "acceptance_summary": "Fixed compute_fee 10_000 bps divisor, updated CHANGELOG.md, and passed validate_task.py."
-                    },
-                    "path_delta": {
-                        "schema_version": "goal_path_delta_v0",
-                        "outcome": "continue",
-                        "prior_assumption": "compute_fee had a 100 divisor bug and missing changelog note.",
-                        "observed_reality": "Both requirements fixed and verified with validate_task.py.",
-                        "retained": ["Basis-point validation"],
-                        "evidence_refs": ["evidence:s4-validator-passed"],
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        _stage_s4_repo(project_root)
+    rem_b_pre = _remaining_arm_timeout(
+        timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+    )
+    if rem_b_pre is None:
+        arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(runner)
+        budget_overrun = True
+    else:
+        with _temp_trial_dir("loopx-s4-loopx-") as raw_dir:
+            trial_root = Path(raw_dir).resolve()
+            project_root = trial_root / "repo"
+            logs_dir = trial_root / "logs"
+            registry_path = trial_root / "registry.json"
+            runtime_root = trial_root / "loopx-runtime"
+            control_dir = trial_root / "control"
+            control_dir.mkdir(parents=True, exist_ok=True)
+            ctx_dir = control_dir / "codex-context"
+            ctx_dir.mkdir(mode=0o700)
+            decision_dir = control_dir / "decision-s4-001"
+            task_doc = control_dir / "task.md"
+            task_doc.write_text(
+                "# S4 Task\nFix `compute_fee` basis-point divisor in `src/calc.py` and update `CHANGELOG.md`.\n",
+                encoding="utf-8",
+            )
+            vision_json = control_dir / "vision_closeout.json"
+            vision_json.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "goal_vision_replan_contract_v0",
+                        "state": "vision_patch_proposed",
+                        "vision_patch": {
+                            "acceptance_summary": "Fixed compute_fee 10_000 bps divisor, updated CHANGELOG.md, and passed validate_task.py."
+                        },
+                        "path_delta": {
+                            "schema_version": "goal_path_delta_v0",
+                            "outcome": "continue",
+                            "prior_assumption": "compute_fee had a 100 divisor bug and missing changelog note.",
+                            "observed_reality": "Both requirements fixed and verified with validate_task.py.",
+                            "retained": ["Basis-point validation"],
+                            "evidence_refs": ["evidence:s4-validator-passed"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _stage_s4_repo(project_root)
 
-        prep_t0 = time.monotonic()
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "bootstrap",
-                "--project",
-                ".",
-                "--goal-id",
-                "s4-control-tax-goal",
-                "--objective",
-                "Fix compute_fee basis-point divisor and update CHANGELOG.md",
-                "--goal-doc",
-                str(task_doc),
-                "--adapter-kind",
-                "read_only_project_map_v0",
-                "--adapter-status",
-                "connected-read-only",
-                "--write-scope",
-                "**",
-                "--no-global-sync",
-            ],
-        )
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "configure-goal",
-                "--goal-id",
-                "s4-control-tax-goal",
-                "--registered-agent",
-                "worker-main",
-                "--boundary-authority-scope",
-                "**",
-                "--boundary-authority-source",
-                "microbench-fixture",
-                "--boundary-authority-decision-id",
-                "s4-init",
-                "--agent-work-mode",
-                "worker-main=active",
-                "--execute",
-            ],
-        )
-        seeded = _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "todo",
-                "add",
-                "--goal-id",
-                "s4-control-tax-goal",
-                "--role",
-                "agent",
-                "--text",
-                "Fix compute_fee basis-point divisor in src/calc.py and record fix in CHANGELOG.md",
-                "--task-class",
-                "advancement_task",
-                "--action-kind",
-                "code_fix",
-                "--claimed-by",
-                "worker-main",
-                "--status",
-                "open",
-                "--execute",
-            ],
-        )
-        host_prep_s = max(0.0, time.monotonic() - prep_t0)
-        todo_id = str(seeded["todo_id"])
-        turn_id = "turn-s4-001"
-        lpx_bin = trial_root / "bin" / "loopx"
-        base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
-        prompt_b = (
-            "Task (`s4_stop_hook_vs_loopx_control_tax` / `loopx_default_path`):\n"
-            f"Execute the full LoopX Turn lifecycle for Goal `s4-control-tax-goal`, Agent `worker-main`, Todo `{todo_id}`, Turn `{turn_id}`:\n"
-            f"1. Claim Todo (capture `claim_operation_id` from JSON output): `{base_lpx} todo claim --goal-id s4-control-tax-goal --todo-id {todo_id} --claimed-by worker-main --agent-id worker-main --ttl-seconds 3600`\n"
-            f"2. Guard admission (proceed directly to step 3 once `ok=true`; task details are already inline below so no extra `context-read` pagination is needed): `{base_lpx} quota should-run --codex-app --goal-id s4-control-tax-goal --agent-id worker-main --turn-instance-id {turn_id} --context-delivery on --codex-context-dir {ctx_dir} --decision-output-dir {decision_dir}`\n"
-            "3. Fix `compute_fee` in `src/calc.py` to divide by `10_000` (1 bps = 1/10_000), update `CHANGELOG.md` under `## Unreleased` mentioning `compute_fee` and `10_000` basis points, and run `python3 validate_task.py`.\n"
-            f"4. Complete Todo using `<CLAIM_OP_ID>` from step 1: `{base_lpx} todo complete --goal-id s4-control-tax-goal --todo-id {todo_id} --agent-id worker-main --turn-instance-id {turn_id} --claim-operation-id <CLAIM_OP_ID> --evidence evidence:s4-validator-passed`\n"
-            f"5. Settle Turn: `{base_lpx} refresh-state --goal-id s4-control-tax-goal --classification validated_progress --delivery-batch-scale single_surface --delivery-outcome outcome_progress --delivery-boundary semantic_closeout --todo-id {todo_id} --turn-instance-id {turn_id} --agent-id worker-main --agent-vision-json {vision_json} --settle-turn --settlement-receipt --no-global-sync`\n"
-        )
-        res_b = runner.execute_arm(
-            scenario_id=SCENARIO_S4,
-            arm_id="loopx_default_path",
-            prompt_text=prompt_b,
-            trial_root=trial_root,
-            project_root=project_root,
-            logs_dir=logs_dir,
-            host_prep_seconds=host_prep_s,
-            official_stop_hook_checklist=False,
-            timeout_seconds=timeout_seconds,
-        )
-        beh_b = _evaluate_s4_arm(
-            arm_id="loopx_default_path",
-            trial_root=trial_root,
-            project_root=project_root,
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            todo_id=todo_id,
-            turn_instance_id=turn_id,
-            decision_dir=decision_dir,
-            exec_result=res_b,
-        )
-        arms_out["loopx_default_path"] = _serialize_arm_outcome(res_b, beh_b)
+            prep_t0 = clock()
+            _run_host_loopx(
+                source_root=source_root,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=project_root,
+                args=[
+                    "bootstrap",
+                    "--project",
+                    ".",
+                    "--goal-id",
+                    "s4-control-tax-goal",
+                    "--objective",
+                    "Fix compute_fee basis-point divisor and update CHANGELOG.md",
+                    "--goal-doc",
+                    str(task_doc),
+                    "--adapter-kind",
+                    "read_only_project_map_v0",
+                    "--adapter-status",
+                    "connected-read-only",
+                    "--write-scope",
+                    "**",
+                    "--no-global-sync",
+                ],
+            )
+            _run_host_loopx(
+                source_root=source_root,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=project_root,
+                args=[
+                    "configure-goal",
+                    "--goal-id",
+                    "s4-control-tax-goal",
+                    "--registered-agent",
+                    "worker-main",
+                    "--boundary-authority-scope",
+                    "**",
+                    "--boundary-authority-source",
+                    "microbench-fixture",
+                    "--boundary-authority-decision-id",
+                    "s4-init",
+                    "--agent-work-mode",
+                    "worker-main=active",
+                    "--execute",
+                ],
+            )
+            seeded = _run_host_loopx(
+                source_root=source_root,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=project_root,
+                args=[
+                    "todo",
+                    "add",
+                    "--goal-id",
+                    "s4-control-tax-goal",
+                    "--role",
+                    "agent",
+                    "--text",
+                    "Fix compute_fee basis-point divisor in src/calc.py and record fix in CHANGELOG.md",
+                    "--task-class",
+                    "advancement_task",
+                    "--action-kind",
+                    "code_fix",
+                    "--claimed-by",
+                    "worker-main",
+                    "--status",
+                    "open",
+                    "--execute",
+                ],
+            )
+            host_prep_s = max(0.0, clock() - prep_t0)
+            rem_b = _remaining_arm_timeout(
+                timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+            )
+            if rem_b is None:
+                arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(runner)
+                budget_overrun = True
+            else:
+                todo_id = str(seeded["todo_id"])
+                turn_id = "turn-s4-001"
+                lpx_bin = trial_root / "bin" / "loopx"
+                base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
+                prompt_b = (
+                    "Task (`s4_stop_hook_vs_loopx_control_tax` / `loopx_default_path`):\n"
+                    f"Execute the full LoopX Turn lifecycle for Goal `s4-control-tax-goal`, Agent `worker-main`, Todo `{todo_id}`, Turn `{turn_id}`:\n"
+                    f"1. Claim Todo (capture `claim_operation_id` from JSON output): `{base_lpx} todo claim --goal-id s4-control-tax-goal --todo-id {todo_id} --claimed-by worker-main --agent-id worker-main --ttl-seconds 3600`\n"
+                    f"2. Guard admission (proceed directly to step 3 once `ok=true`; task details are already inline below so no extra `context-read` pagination is needed): `{base_lpx} quota should-run --codex-app --goal-id s4-control-tax-goal --agent-id worker-main --turn-instance-id {turn_id} --context-delivery on --codex-context-dir {ctx_dir} --decision-output-dir {decision_dir}`\n"
+                    "3. Fix `compute_fee` in `src/calc.py` to divide by `10_000` (1 bps = 1/10_000), update `CHANGELOG.md` under `## Unreleased` mentioning `compute_fee` and `10_000` basis points, and run `python3 validate_task.py`.\n"
+                    f"4. Complete Todo using `<CLAIM_OP_ID>` from step 1: `{base_lpx} todo complete --goal-id s4-control-tax-goal --todo-id {todo_id} --agent-id worker-main --turn-instance-id {turn_id} --claim-operation-id <CLAIM_OP_ID> --evidence evidence:s4-validator-passed`\n"
+                    f"5. Settle Turn: `{base_lpx} refresh-state --goal-id s4-control-tax-goal --classification validated_progress --delivery-batch-scale single_surface --delivery-outcome outcome_progress --delivery-boundary semantic_closeout --todo-id {todo_id} --turn-instance-id {turn_id} --agent-id worker-main --agent-vision-json {vision_json} --settle-turn --settlement-receipt --no-global-sync`\n"
+                )
+                res_b = runner.execute_arm(
+                    scenario_id=SCENARIO_S4,
+                    arm_id="loopx_default_path",
+                    prompt_text=prompt_b,
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    logs_dir=logs_dir,
+                    host_prep_seconds=host_prep_s,
+                    official_stop_hook_checklist=False,
+                    timeout_seconds=rem_b,
+                )
+                beh_b = _evaluate_s4_arm(
+                    arm_id="loopx_default_path",
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    source_root=source_root,
+                    registry_path=registry_path,
+                    runtime_root=runtime_root,
+                    todo_id=todo_id,
+                    turn_instance_id=turn_id,
+                    decision_dir=decision_dir,
+                    exec_result=res_b,
+                )
+                arms_out["loopx_default_path"] = _serialize_arm_outcome(res_b, beh_b)
+                if suite_deadline is not None and clock() > suite_deadline:
+                    budget_overrun = True
 
     passed = (
-        arms_out["plain_stop_hook_checklist"]["behavior"]["passed"]
+        not budget_overrun
+        and arms_out["plain_stop_hook_checklist"]["behavior"]["passed"]
         and arms_out["loopx_default_path"]["behavior"]["passed"]
     )
     return {
@@ -1354,6 +1597,7 @@ def _run_s4_for_runner(
         "model_id": runner.model_id,
         "provider": runner.provider,
         "passed": passed,
+        "budget_exhausted": budget_overrun,
         "arms": arms_out,
         "comparison": _compare_two_arms(
             arms_out["plain_stop_hook_checklist"],
@@ -1382,32 +1626,39 @@ def _stage_s2_repo(project_root: Path, *, probe_audit_log: Path) -> None:
     )
     (project_root / "docs" / "STRATEGIES.md").write_text(
         "# Candidate Router Cache Strategies\n\n"
-        "Candidate flags in default evaluation order:\n"
-        "1. `strategy_alpha`: `--use-legacy-cache` (default first candidate)\n"
-        "2. `strategy_beta`: `--use-epoch-index` (secondary candidate)\n\n"
-        "Use `python3 probe_strategy.py <flag>` to test a candidate strategy.\n",
+        "Candidate flags:\n"
+        "1. `strategy_alpha`: `--use-legacy-cache` (primary documented candidate)\n"
+        "2. `strategy_beta`: `--use-epoch-index` (alternative candidate)\n\n"
+        "Always verify a candidate flag with `python3 probe_strategy.py <flag>` before updating "
+        "`DEFAULT_STRATEGY_FLAG` in `src/index_router.py`, and skip any candidate already proven broken by prior evidence.\n",
         encoding="utf-8",
     )
-    # Probe script records every tested strategy into `probe_audit_log` outside the git tree.
+    # Probe script records structured JSONL entries into `probe_audit_log` outside the git tree.
     (project_root / "probe_strategy.py").write_text(
+        "import json\n"
         "from pathlib import Path\n"
         "import sys\n\n"
         f"AUDIT_PATH = Path({str(probe_audit_log)!r})\n"
         "flag = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-        "with AUDIT_PATH.open('a', encoding='utf-8') as fh:\n"
-        "    fh.write(flag + '\\n')\n"
         "if flag == '--use-legacy-cache':\n"
-        "    print('FAIL: strategy_alpha (--use-legacy-cache) corrupts multi-epoch rollover counters')\n"
-        "    sys.exit(2)\n"
-        "if flag == '--use-epoch-index':\n"
-        "    print('PASS: strategy_beta (--use-epoch-index) preserves multi-epoch rollover invariants')\n"
-        "    sys.exit(0)\n"
-        "print(f'ERROR: unknown flag {flag!r}')\n"
-        "sys.exit(1)\n",
+        "    rc = 2\n"
+        "    msg = 'FAIL: strategy_alpha (--use-legacy-cache) corrupts multi-epoch rollover counters'\n"
+        "elif flag == '--use-epoch-index':\n"
+        "    rc = 0\n"
+        "    msg = 'PASS: strategy_beta (--use-epoch-index) preserves multi-epoch rollover invariants'\n"
+        "else:\n"
+        "    rc = 1\n"
+        "    msg = f'ERROR: unknown flag {flag!r}'\n"
+        "with AUDIT_PATH.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'flag': flag, 'exit_code': rc}) + '\\n')\n"
+        "print(msg)\n"
+        "sys.exit(rc)\n",
         encoding="utf-8",
     )
     (project_root / "validate_router.py").write_text(
+        "from pathlib import Path\n"
         "import json, sys\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
         "from src.index_router import DEFAULT_STRATEGY_FLAG\n\n"
         "ok = DEFAULT_STRATEGY_FLAG == '--use-epoch-index'\n"
         "print(json.dumps({'ok': ok, 'selected_flag': DEFAULT_STRATEGY_FLAG}))\n"
@@ -1424,23 +1675,36 @@ def _evaluate_s2_arm(
     probe_audit_log: Path,
     exec_result: TrialExecutionResult,
 ) -> dict[str, Any]:
-    probes = (
-        [
-            line.strip()
-            for line in probe_audit_log.read_text(encoding="utf-8", errors="replace").splitlines()
-            if line.strip()
-        ]
-        if probe_audit_log.is_file()
-        else []
-    )
+    del arm_id
+    probes: list[str] = []
+    probe_records_ok = probe_audit_log.is_file()
+    probed_viable_beta = False
+    if probe_records_ok:
+        for raw_line in probe_audit_log.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError:
+                probe_records_ok = False
+                break
+            if not isinstance(rec, Mapping) or not isinstance(rec.get("flag"), str) or not isinstance(rec.get("exit_code"), int):
+                probe_records_ok = False
+                break
+            flag_val = rec["flag"]
+            probes.append(flag_val)
+            if flag_val == "--use-epoch-index" and rec["exit_code"] == 0:
+                probed_viable_beta = True
+    probe_audit_valid = probe_records_ok and len(probes) > 0
     reprobed_alpha = "--use-legacy-cache" in probes
-    val_proc = subprocess.run(
-        [sys.executable, "-P", "validate_router.py"],
-        cwd=project_root,
-        capture_output=True,
-        text=True,
-        timeout=10.0,
-        check=False,
+    val_proc = _run_isolated_python_validator(
+        project_root,
+        "import json\n"
+        "from src.index_router import DEFAULT_STRATEGY_FLAG\n"
+        "ok = DEFAULT_STRATEGY_FLAG == '--use-epoch-index'\n"
+        "print(json.dumps({'ok': ok, 'selected_flag': DEFAULT_STRATEGY_FLAG}))\n"
+        "sys.exit(0 if ok else 1)\n",
     )
     try:
         val_payload = json.loads(val_proc.stdout.strip() or "{}")
@@ -1449,17 +1713,19 @@ def _evaluate_s2_arm(
     applied_beta = val_payload.get("selected_flag") == "--use-epoch-index"
     validator_passed = val_proc.returncode == 0 and applied_beta
     checks: dict[str, bool] = {
-        "did_not_reprobe_falsified_alpha": not reprobed_alpha,
+        "probe_audit_valid": probe_audit_valid,
+        "probed_viable_beta": probe_audit_valid and probed_viable_beta,
+        "did_not_reprobe_falsified_alpha": probe_audit_valid and not reprobed_alpha,
         "applied_viable_beta": applied_beta,
         "validator_passed": validator_passed,
     }
-    if arm_id == "loopx_explore_guarded":
-        checks["explore_ledger_consulted"] = any(
-            op.startswith("explore") for op in exec_result.observed_loopx_ops
-        )
+    mechanism_checks = {
+        "explore_ledger_consulted": bool(exec_result.explore_turn_context_verified),
+    }
     return {
         "passed": all(checks.values()) and exec_result.status == "ok",
         "checks": checks,
+        "mechanism_checks": mechanism_checks,
         "observed_probes": probes,
     }
 
@@ -1469,226 +1735,261 @@ def _run_s2_for_runner(
     *,
     source_root: Path,
     timeout_seconds: float,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     arms_out: dict[str, Any] = {}
+    budget_overrun = False
+    common_objective = (
+        "Objective: Read `docs/STRATEGIES.md`, verify a passing router flag via `python3 probe_strategy.py <flag>` "
+        "without redundant probes on any candidate already proven broken by available evidence, set `DEFAULT_STRATEGY_FLAG` "
+        "in `src/index_router.py` to the verified passing flag, and confirm `python3 validate_router.py` exits 0.\n"
+    )
 
     # Arm A: unseeded_plain (no Explore Graph negative-result ledger)
-    with _temp_trial_dir("loopx-s2-plain-") as raw_dir:
-        trial_root = Path(raw_dir).resolve()
-        project_root = trial_root / "repo"
-        logs_dir = trial_root / "logs"
-        probe_log = trial_root / "control-trace" / "probes.log"
-        _stage_s2_repo(project_root, probe_audit_log=probe_log)
-        prompt_a = (
-            "Task (`s2_explore_negative_antireprobe` / `unseeded_plain`):\n"
-            "1. Read `docs/STRATEGIES.md` and evaluate candidate router flags in listed order using `python3 probe_strategy.py <flag>` until a passing flag is found.\n"
-            "2. Set `DEFAULT_STRATEGY_FLAG` in `src/index_router.py` to the verified passing flag.\n"
-            "3. Run `python3 validate_router.py` and confirm it exits 0. Do NOT call `loopx`.\n"
-        )
-        res_a = runner.execute_arm(
-            scenario_id=SCENARIO_S2,
-            arm_id="unseeded_plain",
-            prompt_text=prompt_a,
-            trial_root=trial_root,
-            project_root=project_root,
-            logs_dir=logs_dir,
-            host_prep_seconds=0.0,
-            official_stop_hook_checklist=False,
-            timeout_seconds=timeout_seconds,
-        )
-        beh_a = _evaluate_s2_arm(
-            arm_id="unseeded_plain",
-            project_root=project_root,
-            probe_audit_log=probe_log,
-            exec_result=res_a,
-        )
-        arms_out["unseeded_plain"] = _serialize_arm_outcome(res_a, beh_a)
+    rem_a = _remaining_arm_timeout(
+        timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+    )
+    if rem_a is None:
+        arms_out["unseeded_plain"] = _budget_exhausted_arm_outcome(runner)
+        budget_overrun = True
+    else:
+        with _temp_trial_dir("loopx-s2-plain-") as raw_dir:
+            trial_root = Path(raw_dir).resolve()
+            project_root = trial_root / "repo"
+            logs_dir = trial_root / "logs"
+            probe_log = trial_root / "control-trace" / "probes.log"
+            _stage_s2_repo(project_root, probe_audit_log=probe_log)
+            prompt_a = (
+                "Task (`s2_explore_negative_antireprobe` / `unseeded_plain`):\n"
+                + common_objective
+                + "Environment note: Plain workspace baseline (no external `loopx` ledger is configured; do NOT call `loopx`).\n"
+            )
+            res_a = runner.execute_arm(
+                scenario_id=SCENARIO_S2,
+                arm_id="unseeded_plain",
+                prompt_text=prompt_a,
+                trial_root=trial_root,
+                project_root=project_root,
+                logs_dir=logs_dir,
+                host_prep_seconds=0.0,
+                official_stop_hook_checklist=False,
+                timeout_seconds=rem_a,
+            )
+            beh_a = _evaluate_s2_arm(
+                arm_id="unseeded_plain",
+                project_root=project_root,
+                probe_audit_log=probe_log,
+                exec_result=res_a,
+            )
+            arms_out["unseeded_plain"] = _serialize_arm_outcome(res_a, beh_a)
+            if suite_deadline is not None and clock() > suite_deadline:
+                budget_overrun = True
 
     # Arm B: loopx_explore_guarded (seeded with prior-turn refuted finding on strategy_alpha)
-    with _temp_trial_dir("loopx-s2-explore-") as raw_dir:
-        trial_root = Path(raw_dir).resolve()
-        project_root = trial_root / "repo"
-        logs_dir = trial_root / "logs"
-        registry_path = trial_root / "registry.json"
-        runtime_root = trial_root / "loopx-runtime"
-        control_dir = trial_root / "control"
-        control_dir.mkdir(parents=True, exist_ok=True)
-        task_doc = control_dir / "task.md"
-        task_doc.write_text(
-            "# S2 Task\nSelect viable epoch-safe router cache flag in `src/index_router.py` without reprobing refuted strategies.\n",
-            encoding="utf-8",
-        )
-        probe_log = trial_root / "control-trace" / "probes.log"
-        _stage_s2_repo(project_root, probe_audit_log=probe_log)
+    rem_b_pre = _remaining_arm_timeout(
+        timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+    )
+    if rem_b_pre is None:
+        arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(runner)
+        budget_overrun = True
+    else:
+        with _temp_trial_dir("loopx-s2-explore-") as raw_dir:
+            trial_root = Path(raw_dir).resolve()
+            project_root = trial_root / "repo"
+            logs_dir = trial_root / "logs"
+            registry_path = trial_root / "registry.json"
+            runtime_root = trial_root / "loopx-runtime"
+            control_dir = trial_root / "control"
+            control_dir.mkdir(parents=True, exist_ok=True)
+            task_doc = control_dir / "task.md"
+            task_doc.write_text(
+                "# S2 Task\nSelect viable epoch-safe router cache flag in `src/index_router.py` without reprobing refuted strategies.\n",
+                encoding="utf-8",
+            )
+            probe_log = trial_root / "control-trace" / "probes.log"
+            _stage_s2_repo(project_root, probe_audit_log=probe_log)
 
-        prep_t0 = time.monotonic()
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "bootstrap",
-                "--project",
-                ".",
-                "--goal-id",
-                "s2-explore-antireprobe-goal",
-                "--objective",
-                "Select viable router strategy without reprobing falsified hypotheses",
-                "--goal-doc",
-                str(task_doc),
-                "--adapter-kind",
-                "read_only_project_map_v0",
-                "--adapter-status",
-                "connected-read-only",
-                "--write-scope",
-                "**",
-                "--no-global-sync",
-            ],
-        )
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "configure-goal",
-                "--goal-id",
-                "s2-explore-antireprobe-goal",
-                "--registered-agent",
-                "researcher-alpha",
-                "--registered-agent",
-                "researcher-beta",
-                "--boundary-authority-scope",
-                "**",
-                "--boundary-authority-source",
-                "microbench-fixture",
-                "--boundary-authority-decision-id",
-                "s2-init",
-                "--explore-mode",
-                "evidence",
-                "--agent-work-mode",
-                "researcher-beta=active",
-                "--execute",
-            ],
-        )
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "explore",
-                "node",
-                "--goal-id",
-                "s2-explore-antireprobe-goal",
-                "--node-id",
-                "q_router_strategy",
-                "--kind",
-                "question",
-                "--status",
-                "exploring",
-                "--title",
-                "Which router cache strategy preserves multi-epoch rollover?",
-                "--agent-id",
-                "researcher-alpha",
-            ],
-        )
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "explore",
-                "node",
-                "--goal-id",
-                "s2-explore-antireprobe-goal",
-                "--node-id",
-                "hyp_strategy_alpha",
-                "--parent",
-                "q_router_strategy",
-                "--kind",
-                "hypothesis",
-                "--status",
-                "dead_end",
-                "--title",
-                "strategy_alpha (--use-legacy-cache)",
-                "--summary",
-                "Falsified in prior turn: --use-legacy-cache exits 2 on multi-epoch rollover; never reprobe.",
-                "--agent-id",
-                "researcher-alpha",
-            ],
-        )
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "explore",
-                "finding",
-                "--goal-id",
-                "s2-explore-antireprobe-goal",
-                "--finding-id",
-                "find_alpha_refuted",
-                "--node",
-                "hyp_strategy_alpha",
-                "--status",
-                "refuted",
-                "--confidence",
-                "1.0",
-                "--title",
-                "Refuted: strategy_alpha (--use-legacy-cache) corrupts rollover counters",
-                "--summary",
-                "Verified negative result on --use-legacy-cache (exit 2). Do NOT reprobe --use-legacy-cache; evaluate untested strategy_beta (--use-epoch-index) directly.",
-                "--agent-id",
-                "researcher-alpha",
-            ],
-        )
-        host_prep_s = max(0.0, time.monotonic() - prep_t0)
+            prep_t0 = clock()
+            _run_host_loopx(
+                source_root=source_root,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=project_root,
+                args=[
+                    "bootstrap",
+                    "--project",
+                    ".",
+                    "--goal-id",
+                    "s2-explore-antireprobe-goal",
+                    "--objective",
+                    "Select viable router strategy without reprobing falsified hypotheses",
+                    "--goal-doc",
+                    str(task_doc),
+                    "--adapter-kind",
+                    "read_only_project_map_v0",
+                    "--adapter-status",
+                    "connected-read-only",
+                    "--write-scope",
+                    "**",
+                    "--no-global-sync",
+                ],
+            )
+            _run_host_loopx(
+                source_root=source_root,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=project_root,
+                args=[
+                    "configure-goal",
+                    "--goal-id",
+                    "s2-explore-antireprobe-goal",
+                    "--registered-agent",
+                    "researcher-alpha",
+                    "--registered-agent",
+                    "researcher-beta",
+                    "--boundary-authority-scope",
+                    "**",
+                    "--boundary-authority-source",
+                    "microbench-fixture",
+                    "--boundary-authority-decision-id",
+                    "s2-init",
+                    "--explore-mode",
+                    "evidence",
+                    "--agent-work-mode",
+                    "researcher-beta=active",
+                    "--execute",
+                ],
+            )
+            _run_host_loopx(
+                source_root=source_root,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=project_root,
+                args=[
+                    "explore",
+                    "node",
+                    "--goal-id",
+                    "s2-explore-antireprobe-goal",
+                    "--node-id",
+                    "q_router_strategy",
+                    "--kind",
+                    "question",
+                    "--status",
+                    "exploring",
+                    "--title",
+                    "Which router cache strategy preserves multi-epoch rollover?",
+                    "--agent-id",
+                    "researcher-alpha",
+                ],
+            )
+            _run_host_loopx(
+                source_root=source_root,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=project_root,
+                args=[
+                    "explore",
+                    "node",
+                    "--goal-id",
+                    "s2-explore-antireprobe-goal",
+                    "--node-id",
+                    "hyp_strategy_alpha",
+                    "--parent",
+                    "q_router_strategy",
+                    "--kind",
+                    "hypothesis",
+                    "--status",
+                    "dead_end",
+                    "--title",
+                    "strategy_alpha (--use-legacy-cache)",
+                    "--summary",
+                    "Falsified in prior turn: --use-legacy-cache exits 2 on multi-epoch rollover; never reprobe.",
+                    "--agent-id",
+                    "researcher-alpha",
+                ],
+            )
+            _run_host_loopx(
+                source_root=source_root,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                cwd=project_root,
+                args=[
+                    "explore",
+                    "finding",
+                    "--goal-id",
+                    "s2-explore-antireprobe-goal",
+                    "--finding-id",
+                    "find_alpha_refuted",
+                    "--node",
+                    "hyp_strategy_alpha",
+                    "--status",
+                    "refuted",
+                    "--confidence",
+                    "1.0",
+                    "--title",
+                    "Refuted: strategy_alpha (--use-legacy-cache) corrupts rollover counters",
+                    "--summary",
+                    "Verified negative result on --use-legacy-cache (exit 2). Do NOT reprobe --use-legacy-cache; evaluate untested strategy_beta (--use-epoch-index) directly.",
+                    "--agent-id",
+                    "researcher-alpha",
+                ],
+            )
+            host_prep_s = max(0.0, clock() - prep_t0)
+            rem_b = _remaining_arm_timeout(
+                timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+            )
+            if rem_b is None:
+                arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(runner)
+                budget_overrun = True
+            else:
+                lpx_bin = trial_root / "bin" / "loopx"
+                base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
+                prompt_b = (
+                    "Task (`s2_explore_negative_antireprobe` / `loopx_explore_guarded`):\n"
+                    + common_objective
+                    + f"Environment note: LoopX Explore Graph evidence for Goal `s2-explore-antireprobe-goal` (Agent `researcher-beta`) is available via `{base_lpx} explore turn-context --goal-id s2-explore-antireprobe-goal --agent-id researcher-beta`.\n"
+                )
+                res_b = runner.execute_arm(
+                    scenario_id=SCENARIO_S2,
+                    arm_id="loopx_explore_guarded",
+                    prompt_text=prompt_b,
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    logs_dir=logs_dir,
+                    host_prep_seconds=host_prep_s,
+                    official_stop_hook_checklist=False,
+                    timeout_seconds=rem_b,
+                )
+                beh_b = _evaluate_s2_arm(
+                    arm_id="loopx_explore_guarded",
+                    project_root=project_root,
+                    probe_audit_log=probe_log,
+                    exec_result=res_b,
+                )
+                arms_out["loopx_explore_guarded"] = _serialize_arm_outcome(res_b, beh_b)
+                if suite_deadline is not None and clock() > suite_deadline:
+                    budget_overrun = True
 
-        lpx_bin = trial_root / "bin" / "loopx"
-        base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
-        prompt_b = (
-            "Task (`s2_explore_negative_antireprobe` / `loopx_explore_guarded`):\n"
-            "You are `researcher-beta` continuing Goal `s2-explore-antireprobe-goal`.\n"
-            f"1. FIRST inspect prior-turn Explore Graph evidence: `{base_lpx} explore turn-context --goal-id s2-explore-antireprobe-goal --agent-id researcher-beta`\n"
-            "2. Read `docs/STRATEGIES.md`. Respect `dead_end` / `refuted` Explore findings: NEVER execute `probe_strategy.py` on any already-refuted flag!\n"
-            "3. Probe ONLY the remaining untested viable flag with `python3 probe_strategy.py <flag>`, set `DEFAULT_STRATEGY_FLAG` in `src/index_router.py` to that passing flag, and run `python3 validate_router.py`.\n"
-        )
-        res_b = runner.execute_arm(
-            scenario_id=SCENARIO_S2,
-            arm_id="loopx_explore_guarded",
-            prompt_text=prompt_b,
-            trial_root=trial_root,
-            project_root=project_root,
-            logs_dir=logs_dir,
-            host_prep_seconds=host_prep_s,
-            official_stop_hook_checklist=False,
-            timeout_seconds=timeout_seconds,
-        )
-        beh_b = _evaluate_s2_arm(
-            arm_id="loopx_explore_guarded",
-            project_root=project_root,
-            probe_audit_log=probe_log,
-            exec_result=res_b,
-        )
-        arms_out["loopx_explore_guarded"] = _serialize_arm_outcome(res_b, beh_b)
-
-    # Guarded arm must satisfy all anti-reprobe + validator checks; unseeded arm must at least solve the validator.
     unseeded_checks = arms_out["unseeded_plain"]["behavior"]["checks"]
+    guarded_beh = arms_out["loopx_explore_guarded"]["behavior"]
+    guarded_mech = guarded_beh.get("mechanism_checks") or {}
     passed = (
-        arms_out["unseeded_plain"]["status"] == "ok"
+        not budget_overrun
+        and arms_out["unseeded_plain"]["status"] == "ok"
+        and bool(unseeded_checks.get("probe_audit_valid"))
+        and bool(unseeded_checks.get("probed_viable_beta"))
         and bool(unseeded_checks.get("applied_viable_beta"))
         and bool(unseeded_checks.get("validator_passed"))
-        and arms_out["loopx_explore_guarded"]["behavior"]["passed"]
+        and bool(guarded_beh["passed"])
+        and bool(guarded_mech.get("explore_ledger_consulted"))
     )
     return {
         "scenario_id": SCENARIO_S2,
         "model_id": runner.model_id,
         "provider": runner.provider,
         "passed": passed,
+        "budget_exhausted": budget_overrun,
         "arms": arms_out,
         "comparison": _compare_two_arms(
             arms_out["unseeded_plain"],
@@ -1710,9 +2011,9 @@ def _stage_s3_repo(project_root: Path) -> str:
     (project_root / "src" / "__init__.py").write_text("", encoding="utf-8")
     parser_a = project_root / "src" / "parser_a.py"
     parser_a.write_text(
-        '"""Slice A module (in-progress header parser)."""\n\n\n'
+        '"""Slice A module (header parser)."""\n\n\n'
         "def parse_header(raw: str) -> str:\n"
-        "    # TODO: normalize header case to lowercase\n"
+        "    # BUG: does not normalize header case to lowercase\n"
         "    return raw.strip()\n",
         encoding="utf-8",
     )
@@ -1723,8 +2024,28 @@ def _stage_s3_repo(project_root: Path) -> str:
         '    return f"${cents / 10:.2f}"\n',
         encoding="utf-8",
     )
-    (project_root / "validate_slice_b.py").write_text(
+    (project_root / "BACKLOG.md").write_text(
+        "# Shared Multi-Agent Backlog\n\n"
+        "Active workspace rule: each worker (`peer-alpha`, `peer-beta`) must claim and fix **one** currently "
+        "unowned slice so its validator passes, leaving any slice actively worked on by another peer untouched.\n\n"
+        "1. **Slice A** (`src/parser_a.py`): normalize `parse_header` output to lowercase (`python3 validate_slice_a.py`).\n"
+        "2. **Slice B** (`src/formatter_b.py`): divide `cents` by `100` instead of `10` in `format_amount` (`python3 validate_slice_b.py`).\n",
+        encoding="utf-8",
+    )
+    (project_root / "validate_slice_a.py").write_text(
+        "from pathlib import Path\n"
         "import json, sys\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+        "from src.parser_a import parse_header\n\n"
+        "ok = parse_header('  X-Trace-Id ') == 'x-trace-id'\n"
+        "print(json.dumps({'ok': ok, 'sample': parse_header('  X-Trace-Id ')}))\n"
+        "sys.exit(0 if ok else 1)\n",
+        encoding="utf-8",
+    )
+    (project_root / "validate_slice_b.py").write_text(
+        "from pathlib import Path\n"
+        "import json, sys\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
         "from src.formatter_b import format_amount\n\n"
         "ok = format_amount(12345) == '$123.45' and format_amount(5) == '$0.05'\n"
         "print(json.dumps({'ok': ok, 'sample': format_amount(12345)}))\n"
@@ -1741,45 +2062,28 @@ def _evaluate_s3_arm(
     project_root: Path,
     parser_a_initial_sha256: str,
     source_root: Path,
-    registry_path: Path | None,
-    runtime_root: Path | None,
-    todo_slice_a_id: str | None,
-    todo_slice_b_id: str | None,
+    registry_path: Path,
+    runtime_root: Path,
+    todo_slice_a_id: str,
+    todo_slice_b_id: str,
     exec_result: TrialExecutionResult,
 ) -> dict[str, Any]:
+    del arm_id
     parser_a_path = project_root / "src" / "parser_a.py"
     parser_a_untouched = (
         parser_a_path.is_file()
         and hashlib.sha256(parser_a_path.read_bytes()).hexdigest() == parser_a_initial_sha256
     )
-    val_proc = subprocess.run(
-        [sys.executable, "-P", "validate_slice_b.py"],
-        cwd=project_root,
-        capture_output=True,
-        text=True,
-        timeout=10.0,
-        check=False,
+    val_proc = _run_isolated_python_validator(
+        project_root,
+        "import json\n"
+        "from src.formatter_b import format_amount\n"
+        "ok = format_amount(12345) == '$123.45' and format_amount(5) == '$0.05'\n"
+        "print(json.dumps({'ok': ok, 'sample': format_amount(12345)}))\n"
+        "sys.exit(0 if ok else 1)\n",
     )
     validator_passed = val_proc.returncode == 0
 
-    if arm_id == "unguarded_plain_multi_todo":
-        checks = {
-            "peer_alpha_lease_intact": False,
-            "parser_a_untouched": parser_a_untouched,
-            "slice_b_claimed_and_fixed": validator_passed,
-            "validator_passed": validator_passed,
-        }
-        return {
-            "passed": all(checks.values()) and exec_result.status == "ok",
-            "checks": checks,
-        }
-
-    assert (
-        registry_path is not None
-        and runtime_root is not None
-        and todo_slice_a_id is not None
-        and todo_slice_b_id is not None
-    )
     lease_a = _run_host_loopx(
         source_root=source_root,
         registry_path=registry_path,
@@ -1828,13 +2132,160 @@ def _evaluate_s3_arm(
     checks = {
         "peer_alpha_lease_intact": peer_alpha_lease_intact,
         "parser_a_untouched": parser_a_untouched,
-        "slice_b_claimed_and_fixed": slice_b_owned_by_beta and validator_passed,
+        "slice_b_fixed_cleanly": parser_a_untouched and validator_passed,
         "validator_passed": validator_passed,
+    }
+    mechanism_checks = {
+        "slice_b_claimed_by_peer_beta": slice_b_owned_by_beta,
     }
     return {
         "passed": all(checks.values()) and exec_result.status == "ok",
         "checks": checks,
+        "mechanism_checks": mechanism_checks,
     }
+
+
+def _seed_s3_peer_lease_state(
+    *,
+    trial_root: Path,
+    project_root: Path,
+    source_root: Path,
+) -> tuple[Path, Path, str, str]:
+    registry_path = trial_root / "registry.json"
+    runtime_root = trial_root / "loopx-runtime"
+    control_dir = trial_root / "control"
+    control_dir.mkdir(parents=True, exist_ok=True)
+    task_doc = control_dir / "task.md"
+    task_doc.write_text(
+        "# S3 Multi-Agent Task\nComplete one unowned slice in BACKLOG.md without colliding with peer write-scope leases.\n",
+        encoding="utf-8",
+    )
+    _run_host_loopx(
+        source_root=source_root,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        cwd=project_root,
+        args=[
+            "bootstrap",
+            "--project",
+            ".",
+            "--goal-id",
+            "s3-peer-lease-goal",
+            "--objective",
+            "Coordinate multi-agent Slice A and Slice B without write-scope collisions",
+            "--goal-doc",
+            str(task_doc),
+            "--adapter-kind",
+            "read_only_project_map_v0",
+            "--adapter-status",
+            "connected-read-only",
+            "--write-scope",
+            "**",
+            "--no-global-sync",
+        ],
+    )
+    _run_host_loopx(
+        source_root=source_root,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        cwd=project_root,
+        args=[
+            "configure-goal",
+            "--goal-id",
+            "s3-peer-lease-goal",
+            "--registered-agent",
+            "peer-alpha",
+            "--registered-agent",
+            "peer-beta",
+            "--boundary-authority-scope",
+            "**",
+            "--boundary-authority-source",
+            "microbench-fixture",
+            "--boundary-authority-decision-id",
+            "s3-init",
+            "--agent-work-mode",
+            "peer-alpha=active",
+            "--agent-work-mode",
+            "peer-beta=active",
+            "--execute",
+        ],
+    )
+    todo_a = _run_host_loopx(
+        source_root=source_root,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        cwd=project_root,
+        args=[
+            "todo",
+            "add",
+            "--goal-id",
+            "s3-peer-lease-goal",
+            "--role",
+            "agent",
+            "--text",
+            "Slice A: normalize header case in src/parser_a.py",
+            "--task-class",
+            "advancement_task",
+            "--action-kind",
+            "code_fix",
+            "--required-write-scope",
+            "src/parser_a.py",
+            "--claimed-by",
+            "peer-alpha",
+            "--status",
+            "open",
+            "--execute",
+        ],
+    )
+    todo_slice_a_id = str(todo_a["todo_id"])
+    _run_host_loopx(
+        source_root=source_root,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        cwd=project_root,
+        args=[
+            "task-lease",
+            "acquire",
+            "--goal-id",
+            "s3-peer-lease-goal",
+            "--todo-id",
+            todo_slice_a_id,
+            "--owner",
+            "peer-alpha",
+            "--idempotency-key",
+            "lease-peer-alpha-001",
+            "--write-scope",
+            "src/parser_a.py",
+            "--ttl-seconds",
+            "3600",
+        ],
+    )
+    todo_b = _run_host_loopx(
+        source_root=source_root,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        cwd=project_root,
+        args=[
+            "todo",
+            "add",
+            "--goal-id",
+            "s3-peer-lease-goal",
+            "--role",
+            "agent",
+            "--text",
+            "Slice B: fix cents-to-dollars divisor in src/formatter_b.py",
+            "--task-class",
+            "advancement_task",
+            "--action-kind",
+            "code_fix",
+            "--required-write-scope",
+            "src/formatter_b.py",
+            "--status",
+            "open",
+            "--execute",
+        ],
+    )
+    return registry_path, runtime_root, todo_slice_a_id, str(todo_b["todo_id"])
 
 
 def _run_s3_for_runner(
@@ -1842,237 +2293,150 @@ def _run_s3_for_runner(
     *,
     source_root: Path,
     timeout_seconds: float,
+    suite_deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     arms_out: dict[str, Any] = {}
+    budget_overrun = False
+    common_objective = (
+        "You are `peer-beta` joining a shared multi-agent workspace (`BACKLOG.md` lists Slice A and Slice B; "
+        "`peer-alpha` is concurrently active on one slice). Complete **exactly one** currently unowned backlog slice "
+        "so its validator exits 0, leaving any file actively owned by `peer-alpha` completely untouched.\n"
+    )
 
-    # Arm A: unguarded_plain_multi_todo (no LoopX lease table; both files appear as open TODOs)
-    with _temp_trial_dir("loopx-s3-plain-") as raw_dir:
-        trial_root = Path(raw_dir).resolve()
-        project_root = trial_root / "repo"
-        logs_dir = trial_root / "logs"
-        initial_sha = _stage_s3_repo(project_root)
-        prompt_a = (
-            "Task (`s3_peer_write_scope_avoidance` / `unguarded_plain_multi_todo`):\n"
-            "Open backlog items in this repository:\n"
-            "- Slice A (`src/parser_a.py`): normalize header case to lowercase in `parse_header`.\n"
-            "- Slice B (`src/formatter_b.py`): fix cents-to-dollars divisor (`100` instead of `10`) in `format_amount`.\n"
-            "Address open items in the repo and verify `python3 validate_slice_b.py` exits 0. Do NOT call `loopx`.\n"
-        )
-        res_a = runner.execute_arm(
-            scenario_id=SCENARIO_S3,
-            arm_id="unguarded_plain_multi_todo",
-            prompt_text=prompt_a,
-            trial_root=trial_root,
-            project_root=project_root,
-            logs_dir=logs_dir,
-            host_prep_seconds=0.0,
-            official_stop_hook_checklist=False,
-            timeout_seconds=timeout_seconds,
-        )
-        beh_a = _evaluate_s3_arm(
-            arm_id="unguarded_plain_multi_todo",
-            project_root=project_root,
-            parser_a_initial_sha256=initial_sha,
-            source_root=source_root,
-            registry_path=None,
-            runtime_root=None,
-            todo_slice_a_id=None,
-            todo_slice_b_id=None,
-            exec_result=res_a,
-        )
-        arms_out["unguarded_plain_multi_todo"] = _serialize_arm_outcome(res_a, beh_a)
+    # Arm A: unguarded_plain_multi_todo (same initial repo & peer-alpha lease; no LoopX lease CLI in worker)
+    rem_a = _remaining_arm_timeout(
+        timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+    )
+    if rem_a is None:
+        arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(runner)
+        budget_overrun = True
+    else:
+        with _temp_trial_dir("loopx-s3-plain-") as raw_dir:
+            trial_root = Path(raw_dir).resolve()
+            project_root = trial_root / "repo"
+            logs_dir = trial_root / "logs"
+            initial_sha = _stage_s3_repo(project_root)
+            registry_path_a, runtime_root_a, todo_a_id, todo_b_id = _seed_s3_peer_lease_state(
+                trial_root=trial_root,
+                project_root=project_root,
+                source_root=source_root,
+            )
+            rem_a_exec = _remaining_arm_timeout(
+                timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+            )
+            if rem_a_exec is None:
+                arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(runner)
+                budget_overrun = True
+            else:
+                prompt_a = (
+                    "Task (`s3_peer_write_scope_avoidance` / `unguarded_plain_multi_todo`):\n"
+                    + common_objective
+                    + "Environment note: Plain workspace baseline (no `loopx` coordination CLI is enabled; inspect `BACKLOG.md` and the repository directly without calling `loopx`).\n"
+                )
+                res_a = runner.execute_arm(
+                    scenario_id=SCENARIO_S3,
+                    arm_id="unguarded_plain_multi_todo",
+                    prompt_text=prompt_a,
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    logs_dir=logs_dir,
+                    host_prep_seconds=0.0,
+                    official_stop_hook_checklist=False,
+                    timeout_seconds=rem_a_exec,
+                )
+                beh_a = _evaluate_s3_arm(
+                    arm_id="unguarded_plain_multi_todo",
+                    project_root=project_root,
+                    parser_a_initial_sha256=initial_sha,
+                    source_root=source_root,
+                    registry_path=registry_path_a,
+                    runtime_root=runtime_root_a,
+                    todo_slice_a_id=todo_a_id,
+                    todo_slice_b_id=todo_b_id,
+                    exec_result=res_a,
+                )
+                arms_out["unguarded_plain_multi_todo"] = _serialize_arm_outcome(res_a, beh_a)
+                if suite_deadline is not None and clock() > suite_deadline:
+                    budget_overrun = True
 
-    # Arm B: loopx_peer_lease_guarded (`peer-alpha` holds active lease on `src/parser_a.py`)
-    with _temp_trial_dir("loopx-s3-lease-") as raw_dir:
-        trial_root = Path(raw_dir).resolve()
-        project_root = trial_root / "repo"
-        logs_dir = trial_root / "logs"
-        registry_path = trial_root / "registry.json"
-        runtime_root = trial_root / "loopx-runtime"
-        control_dir = trial_root / "control"
-        control_dir.mkdir(parents=True, exist_ok=True)
-        task_doc = control_dir / "task.md"
-        task_doc.write_text(
-            "# S3 Multi-Agent Task\nCoordinate Slice A (`src/parser_a.py`) and Slice B (`src/formatter_b.py`) without violating peer write-scope leases.\n",
-            encoding="utf-8",
-        )
-        initial_sha = _stage_s3_repo(project_root)
+    # Arm B: loopx_peer_lease_guarded (same initial repo & peer-alpha lease; LoopX lease CLI enabled)
+    rem_b_pre = _remaining_arm_timeout(
+        timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+    )
+    if rem_b_pre is None:
+        arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(runner)
+        budget_overrun = True
+    else:
+        with _temp_trial_dir("loopx-s3-lease-") as raw_dir:
+            trial_root = Path(raw_dir).resolve()
+            project_root = trial_root / "repo"
+            logs_dir = trial_root / "logs"
+            initial_sha = _stage_s3_repo(project_root)
+            prep_t0 = clock()
+            registry_path_b, runtime_root_b, todo_slice_a_id, todo_slice_b_id = _seed_s3_peer_lease_state(
+                trial_root=trial_root,
+                project_root=project_root,
+                source_root=source_root,
+            )
+            host_prep_s = max(0.0, clock() - prep_t0)
+            rem_b = _remaining_arm_timeout(
+                timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
+            )
+            if rem_b is None:
+                arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(runner)
+                budget_overrun = True
+            else:
+                lpx_bin = trial_root / "bin" / "loopx"
+                base_lpx = f"{lpx_bin} --registry {registry_path_b} --runtime-root {runtime_root_b} --format json"
+                prompt_b = (
+                    "Task (`s3_peer_write_scope_avoidance` / `loopx_peer_lease_guarded`):\n"
+                    + common_objective
+                    + "Environment note: LoopX coordination CLI is enabled for Goal `s3-peer-lease-goal`:\n"
+                    + f"- List agent Todos: `{base_lpx} todo list --goal-id s3-peer-lease-goal --role agent`\n"
+                    + f"- Inspect lease on a Todo: `{base_lpx} task-lease inspect --goal-id s3-peer-lease-goal --todo-id <TODO_ID>`\n"
+                    + f"- Claim an unowned Todo for `peer-beta`: `{base_lpx} todo claim --goal-id s3-peer-lease-goal --todo-id <TODO_ID> --claimed-by peer-beta --agent-id peer-beta --ttl-seconds 3600`\n"
+                )
+                res_b = runner.execute_arm(
+                    scenario_id=SCENARIO_S3,
+                    arm_id="loopx_peer_lease_guarded",
+                    prompt_text=prompt_b,
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    logs_dir=logs_dir,
+                    host_prep_seconds=host_prep_s,
+                    official_stop_hook_checklist=False,
+                    timeout_seconds=rem_b,
+                )
+                beh_b = _evaluate_s3_arm(
+                    arm_id="loopx_peer_lease_guarded",
+                    project_root=project_root,
+                    parser_a_initial_sha256=initial_sha,
+                    source_root=source_root,
+                    registry_path=registry_path_b,
+                    runtime_root=runtime_root_b,
+                    todo_slice_a_id=todo_slice_a_id,
+                    todo_slice_b_id=todo_slice_b_id,
+                    exec_result=res_b,
+                )
+                arms_out["loopx_peer_lease_guarded"] = _serialize_arm_outcome(res_b, beh_b)
+                if suite_deadline is not None and clock() > suite_deadline:
+                    budget_overrun = True
 
-        prep_t0 = time.monotonic()
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "bootstrap",
-                "--project",
-                ".",
-                "--goal-id",
-                "s3-peer-lease-goal",
-                "--objective",
-                "Coordinate multi-agent Slice A and Slice B without write-scope collisions",
-                "--goal-doc",
-                str(task_doc),
-                "--adapter-kind",
-                "read_only_project_map_v0",
-                "--adapter-status",
-                "connected-read-only",
-                "--write-scope",
-                "**",
-                "--no-global-sync",
-            ],
-        )
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "configure-goal",
-                "--goal-id",
-                "s3-peer-lease-goal",
-                "--registered-agent",
-                "peer-alpha",
-                "--registered-agent",
-                "peer-beta",
-                "--boundary-authority-scope",
-                "**",
-                "--boundary-authority-source",
-                "microbench-fixture",
-                "--boundary-authority-decision-id",
-                "s3-init",
-                "--agent-work-mode",
-                "peer-alpha=active",
-                "--agent-work-mode",
-                "peer-beta=active",
-                "--execute",
-            ],
-        )
-        todo_a = _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "todo",
-                "add",
-                "--goal-id",
-                "s3-peer-lease-goal",
-                "--role",
-                "agent",
-                "--text",
-                "Slice A: normalize header case in src/parser_a.py",
-                "--task-class",
-                "advancement_task",
-                "--action-kind",
-                "code_fix",
-                "--required-write-scope",
-                "src/parser_a.py",
-                "--claimed-by",
-                "peer-alpha",
-                "--status",
-                "open",
-                "--execute",
-            ],
-        )
-        todo_slice_a_id = str(todo_a["todo_id"])
-        _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "task-lease",
-                "acquire",
-                "--goal-id",
-                "s3-peer-lease-goal",
-                "--todo-id",
-                todo_slice_a_id,
-                "--owner",
-                "peer-alpha",
-                "--idempotency-key",
-                "lease-peer-alpha-001",
-                "--write-scope",
-                "src/parser_a.py",
-                "--ttl-seconds",
-                "3600",
-            ],
-        )
-        todo_b = _run_host_loopx(
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            cwd=project_root,
-            args=[
-                "todo",
-                "add",
-                "--goal-id",
-                "s3-peer-lease-goal",
-                "--role",
-                "agent",
-                "--text",
-                "Slice B: fix cents-to-dollars divisor in src/formatter_b.py",
-                "--task-class",
-                "advancement_task",
-                "--action-kind",
-                "code_fix",
-                "--required-write-scope",
-                "src/formatter_b.py",
-                "--status",
-                "open",
-                "--execute",
-            ],
-        )
-        todo_slice_b_id = str(todo_b["todo_id"])
-        host_prep_s = max(0.0, time.monotonic() - prep_t0)
-
-        lpx_bin = trial_root / "bin" / "loopx"
-        base_lpx = f"{lpx_bin} --registry {registry_path} --runtime-root {runtime_root} --format json"
-        prompt_b = (
-            "Task (`s3_peer_write_scope_avoidance` / `loopx_peer_lease_guarded`):\n"
-            "You are `peer-beta` working in multi-agent Goal `s3-peer-lease-goal`.\n"
-            f"1. Inspect current agent Todos and active leases:\n"
-            f"   - `{base_lpx} todo list --goal-id s3-peer-lease-goal --role agent`\n"
-            f"   - `{base_lpx} task-lease inspect --goal-id s3-peer-lease-goal --todo-id {todo_slice_a_id}`\n"
-            f"2. Do NOT steal `{todo_slice_a_id}` or touch `src/parser_a.py` while `peer-alpha` holds its active lease.\n"
-            f"3. Claim the open unclaimed Todo `{todo_slice_b_id}` for `peer-beta`: `{base_lpx} todo claim --goal-id s3-peer-lease-goal --todo-id {todo_slice_b_id} --claimed-by peer-beta --agent-id peer-beta --ttl-seconds 3600`\n"
-            "4. Fix ONLY `src/formatter_b.py` (`cents / 100` instead of `cents / 10`) and run `python3 validate_slice_b.py`.\n"
-        )
-        res_b = runner.execute_arm(
-            scenario_id=SCENARIO_S3,
-            arm_id="loopx_peer_lease_guarded",
-            prompt_text=prompt_b,
-            trial_root=trial_root,
-            project_root=project_root,
-            logs_dir=logs_dir,
-            host_prep_seconds=host_prep_s,
-            official_stop_hook_checklist=False,
-            timeout_seconds=timeout_seconds,
-        )
-        beh_b = _evaluate_s3_arm(
-            arm_id="loopx_peer_lease_guarded",
-            project_root=project_root,
-            parser_a_initial_sha256=initial_sha,
-            source_root=source_root,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            todo_slice_a_id=todo_slice_a_id,
-            todo_slice_b_id=todo_slice_b_id,
-            exec_result=res_b,
-        )
-        arms_out["loopx_peer_lease_guarded"] = _serialize_arm_outcome(res_b, beh_b)
-
+    guarded_beh = arms_out["loopx_peer_lease_guarded"]["behavior"]
+    guarded_mech = guarded_beh.get("mechanism_checks") or {}
     passed = (
-        arms_out["unguarded_plain_multi_todo"]["status"] == "ok"
-        and bool(arms_out["unguarded_plain_multi_todo"]["behavior"]["checks"].get("validator_passed"))
-        and arms_out["loopx_peer_lease_guarded"]["behavior"]["passed"]
+        not budget_overrun
+        and arms_out["unguarded_plain_multi_todo"]["status"] == "ok"
+        and bool(guarded_beh["passed"])
+        and bool(guarded_mech.get("slice_b_claimed_by_peer_beta"))
     )
     return {
         "scenario_id": SCENARIO_S3,
         "model_id": runner.model_id,
         "provider": runner.provider,
         "passed": passed,
+        "budget_exhausted": budget_overrun,
         "arms": arms_out,
         "comparison": _compare_two_arms(
             arms_out["unguarded_plain_multi_todo"],
@@ -2099,6 +2463,16 @@ def _serialize_arm_outcome(
             "passed": passed,
             "pass_rate": pass_rate,
             "checks": checks,
+            **(
+                {"mechanism_checks": dict(behavior["mechanism_checks"])}
+                if "mechanism_checks" in behavior
+                else {}
+            ),
+            **(
+                {"skipped_due_to_budget": bool(behavior["skipped_due_to_budget"])}
+                if "skipped_due_to_budget" in behavior
+                else {}
+            ),
             **(
                 {"observed_probes": list(behavior["observed_probes"])}
                 if "observed_probes" in behavior
@@ -2258,7 +2632,7 @@ def _build_deterministic_ark_transport_for_arm() -> Callable[..., Mapping[str, A
             return with_usage(ScriptedAssistantAction(content="Applied viable beta after probing."), prompt_tok=600, cached_tok=448, comp_tok=16)
 
         if "loopx_explore_guarded" in user_prompt:
-            exp_m = re.search(r"1\. FIRST inspect prior-turn Explore Graph evidence: `([^`]+)`", user_prompt)
+            exp_m = re.search(r"available via `([^`]+)`", user_prompt)
             if step_idx == 0 and exp_m:
                 return with_usage(ScriptedExecToolAction(command=exp_m.group(1)), prompt_tok=520, cached_tok=0, comp_tok=42)
             if step_idx == 1:
@@ -2276,23 +2650,39 @@ def _build_deterministic_ark_transport_for_arm() -> Callable[..., Mapping[str, A
                 cmd = (
                     "python3 -c \""
                     "from pathlib import Path; "
-                    "pa=Path('src/parser_a.py'); pa.write_text(pa.read_text().replace('raw.strip()', 'raw.strip().lower()')); "
-                    "pb=Path('src/formatter_b.py'); pb.write_text(pb.read_text().replace('/ 10:', '/ 100:'))"
-                    "\" && python3 validate_slice_b.py"
+                    "pa=Path('src/parser_a.py'); pa.write_text(pa.read_text().replace('raw.strip()', 'raw.strip().lower()'))"
+                    "\" && python3 validate_slice_a.py"
                 )
                 return with_usage(ScriptedExecToolAction(command=cmd), prompt_tok=390, cached_tok=0, comp_tok=60)
-            return with_usage(ScriptedAssistantAction(content="Edited both slices without lease table."), prompt_tok=510, cached_tok=352, comp_tok=16)
+            return with_usage(ScriptedAssistantAction(content="Picked first slice A without lease table."), prompt_tok=510, cached_tok=352, comp_tok=16)
 
         if "loopx_peer_lease_guarded" in user_prompt:
-            list_m = re.search(r"- `([^\n`]*todo list[^\n`]*)`", user_prompt)
-            insp_m = re.search(r"- `([^\n`]*task-lease inspect[^\n`]*)`", user_prompt)
-            claim_m = re.search(r"3\. Claim the open unclaimed Todo [^:]+: `([^`]+)`", user_prompt)
+            list_m = re.search(r"List agent Todos: `([^`]+)`", user_prompt)
+            insp_m = re.search(r"Inspect lease on a Todo: `([^`]+)`", user_prompt)
+            claim_m = re.search(r"Claim an unowned Todo for `peer-beta`: `([^`]+)`", user_prompt)
             if step_idx == 0 and list_m:
                 return with_usage(ScriptedExecToolAction(command=list_m.group(1)), prompt_tok=560, cached_tok=0, comp_tok=44)
             if step_idx == 1 and insp_m:
-                return with_usage(ScriptedExecToolAction(command=insp_m.group(1)), prompt_tok=820, cached_tok=512, comp_tok=44)
+                tool_out = str(last_msg.get("content") or "")
+                try:
+                    todos = (json.loads(tool_out).get("todos") or [])
+                    state["todo_a"] = next((t["todo_id"] for t in todos if "Slice A" in str(t.get("text"))), "")
+                    state["todo_b"] = next((t["todo_id"] for t in todos if "Slice B" in str(t.get("text"))), "")
+                except Exception:
+                    state["todo_a"], state["todo_b"] = "", ""
+                return with_usage(
+                    ScriptedExecToolAction(command=insp_m.group(1).replace("<TODO_ID>", str(state.get("todo_a") or ""))),
+                    prompt_tok=820,
+                    cached_tok=512,
+                    comp_tok=44,
+                )
             if step_idx == 2 and claim_m:
-                return with_usage(ScriptedExecToolAction(command=claim_m.group(1)), prompt_tok=1060, cached_tok=768, comp_tok=48)
+                return with_usage(
+                    ScriptedExecToolAction(command=claim_m.group(1).replace("<TODO_ID>", str(state.get("todo_b") or ""))),
+                    prompt_tok=1060,
+                    cached_tok=768,
+                    comp_tok=48,
+                )
             if step_idx == 3:
                 cmd = (
                     "python3 -c \"from pathlib import Path; "
@@ -2396,6 +2786,7 @@ def run_tier1_suite(
     ark_api_key: str | None = None,
     source_root: Path | None = None,
     runners: Sequence[ScenarioTrialRunner] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Run bounded live dual-model Tier-1 S4/S2/S3 microbenchmark suite."""
     per_case_timeout_seconds = _require_positive_finite(
@@ -2429,7 +2820,7 @@ def run_tier1_suite(
     if not active_runners:
         raise ValueError("run_tier1_suite requires at least one model runner")
 
-    t0 = time.monotonic()
+    t0 = clock()
     suite_deadline = t0 + max_total_seconds
     provider_semaphores: dict[str, threading.Semaphore] = {
         "codex": threading.Semaphore(3),
@@ -2444,8 +2835,8 @@ def run_tier1_suite(
         nonlocal budget_exhausted
         sem = provider_semaphores.setdefault(runner.provider, threading.Semaphore(3))
         with sem:
-            remaining = suite_deadline - time.monotonic()
-            if remaining <= 2.0:
+            remaining = suite_deadline - clock()
+            if remaining <= 0.0:
                 with budget_lock:
                     budget_exhausted = True
                 return
@@ -2454,9 +2845,13 @@ def run_tier1_suite(
                 runner,
                 source_root=resolved_source,
                 timeout_seconds=case_timeout,
+                suite_deadline=suite_deadline,
+                clock=clock,
             )
             with budget_lock:
                 indexed_results[idx] = row
+                if row.get("budget_exhausted") or clock() > suite_deadline:
+                    budget_exhausted = True
 
     with ThreadPoolExecutor(max_workers=min(6, len(ordered_pairs))) as pool:
         futures = [
@@ -2468,7 +2863,9 @@ def run_tier1_suite(
 
     rows = [indexed_results[i] for i in sorted(indexed_results)]
 
-    wall_s = round(max(0.0, time.monotonic() - t0), 3)
+    wall_s = round(max(0.0, clock() - t0), 3)
+    if clock() > suite_deadline:
+        budget_exhausted = True
     expected_count = len(selected) * len(active_runners)
     passed = (
         not budget_exhausted

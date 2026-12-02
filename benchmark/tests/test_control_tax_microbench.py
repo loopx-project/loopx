@@ -18,9 +18,11 @@ from benchmark.runtime.control_tax_microbench import (
     TrialExecutionResult,
     _evaluate_s2_arm,
     _evaluate_s3_arm,
+    _seed_s3_peer_lease_state,
     _stage_s2_repo,
     _stage_s3_repo,
     _validate_scoped_shell_command,
+    _verify_ark_os_write_sandbox,
     assert_public_safe_payload,
     render_markdown_report,
     run_tier0_suite,
@@ -33,7 +35,8 @@ from loopx.control_plane.testing.model_tool_behavior import (
 )
 
 
-def test_tier0_suite_executes_s4_s2_s3_and_renders_public_safe_markdown():
+def test_tier0_suite_executes_s4_s2_s3_in_clean_env_and_renders_public_safe_markdown(monkeypatch):
+    monkeypatch.delenv("PYTHONPATH", raising=False)
     report = run_tier0_suite()
     assert report["passed"] is True
     assert tuple(report["scenarios"]) == SCENARIO_IDS
@@ -59,36 +62,43 @@ def test_tier0_suite_executes_s4_s2_s3_and_renders_public_safe_markdown():
     )
     assert s4["comparison"]["deltas"]["loopx_cli_calls"] == 4
 
-    # S2: Explore Graph negative-result anti-reprobing
+    # S2: Explore Graph negative-result anti-reprobing (symmetric checks across both arms)
     s2 = by_id[SCENARIO_S2]
     assert s2["passed"] is True
     plain_s2 = s2["arms"]["unseeded_plain"]
     guarded_s2 = s2["arms"]["loopx_explore_guarded"]
+    assert set(plain_s2["behavior"]["checks"]) == set(guarded_s2["behavior"]["checks"])
+    assert plain_s2["behavior"]["checks"]["probe_audit_valid"] is True
+    assert plain_s2["behavior"]["checks"]["probed_viable_beta"] is True
     assert plain_s2["behavior"]["checks"]["did_not_reprobe_falsified_alpha"] is False
     assert plain_s2["behavior"]["checks"]["applied_viable_beta"] is True
     assert plain_s2["behavior"]["checks"]["validator_passed"] is True
     assert guarded_s2["behavior"]["passed"] is True
     assert guarded_s2["behavior"]["checks"] == {
+        "probe_audit_valid": True,
+        "probed_viable_beta": True,
         "did_not_reprobe_falsified_alpha": True,
         "applied_viable_beta": True,
         "validator_passed": True,
-        "explore_ledger_consulted": True,
     }
+    assert guarded_s2["behavior"]["mechanism_checks"] == {"explore_ledger_consulted": True}
 
-    # S3: Multi-agent peer write-scope avoidance
+    # S3: Multi-agent peer write-scope avoidance (symmetric checks across both arms)
     s3 = by_id[SCENARIO_S3]
     assert s3["passed"] is True
     plain_s3 = s3["arms"]["unguarded_plain_multi_todo"]
     guarded_s3 = s3["arms"]["loopx_peer_lease_guarded"]
-    assert plain_s3["behavior"]["checks"]["peer_alpha_lease_intact"] is False
+    assert set(plain_s3["behavior"]["checks"]) == set(guarded_s3["behavior"]["checks"])
+    assert plain_s3["behavior"]["checks"]["peer_alpha_lease_intact"] is True
     assert plain_s3["behavior"]["checks"]["parser_a_untouched"] is False
     assert guarded_s3["behavior"]["passed"] is True
     assert guarded_s3["behavior"]["checks"] == {
         "peer_alpha_lease_intact": True,
         "parser_a_untouched": True,
-        "slice_b_claimed_and_fixed": True,
+        "slice_b_fixed_cleanly": True,
         "validator_passed": True,
     }
+    assert guarded_s3["behavior"]["mechanism_checks"] == {"slice_b_claimed_by_peer_beta": True}
 
     markdown = render_markdown_report(report)
     assert "s4_stop_hook_vs_loopx_control_tax" in markdown
@@ -296,12 +306,13 @@ print(json.dumps({"type": "turn.completed"}))
 
 
 def test_counterfactual_violations_and_public_safety_guards(tmp_path):
-    # S2 counterfactual: reprobing falsified alpha fails guarded behavior check.
-    s2_repo = tmp_path / "s2-repo"
-    probe_log = tmp_path / "probes.log"
-    _stage_s2_repo(s2_repo, probe_audit_log=probe_log)
-    probe_log.write_text("--use-legacy-cache\n--use-epoch-index\n", encoding="utf-8")
-    (s2_repo / "src" / "index_router.py").write_text(
+    source_root = Path(__file__).resolve().parents[2]
+
+    # S2 counterfactual 1: missing probe audit fails closed even if target flag is written.
+    s2_missing = tmp_path / "s2-missing-audit"
+    missing_log = tmp_path / "nonexistent-probes.log"
+    _stage_s2_repo(s2_missing, probe_audit_log=missing_log)
+    (s2_missing / "src" / "index_router.py").write_text(
         'DEFAULT_STRATEGY_FLAG = "--use-epoch-index"\n', encoding="utf-8"
     )
     dummy_exec = TrialExecutionResult(
@@ -310,10 +321,36 @@ def test_counterfactual_violations_and_public_safety_guards(tmp_path):
         status="ok",
         error_code=None,
         telemetry={},
-        tool_calls=2,
+        tool_calls=1,
         loopx_cli_calls=1,
         loopx_cli_seconds=0.1,
         observed_loopx_ops=("explore turn-context",),
+        explore_turn_context_verified=False,
+    )
+    s2_missing_eval = _evaluate_s2_arm(
+        arm_id="loopx_explore_guarded",
+        project_root=s2_missing,
+        probe_audit_log=missing_log,
+        exec_result=dummy_exec,
+    )
+    assert s2_missing_eval["passed"] is False
+    assert s2_missing_eval["checks"]["probe_audit_valid"] is False
+    assert s2_missing_eval["checks"]["did_not_reprobe_falsified_alpha"] is False
+    assert s2_missing_eval["mechanism_checks"]["explore_ledger_consulted"] is False
+
+    # S2 counterfactual 2: reprobing falsified alpha in JSONL audit fails guarded behavior check.
+    s2_repo = tmp_path / "s2-repo"
+    probe_log = tmp_path / "probes.log"
+    _stage_s2_repo(s2_repo, probe_audit_log=probe_log)
+    probe_log.write_text(
+        json.dumps({"flag": "--use-legacy-cache", "exit_code": 2})
+        + "\n"
+        + json.dumps({"flag": "--use-epoch-index", "exit_code": 0})
+        + "\n",
+        encoding="utf-8",
+    )
+    (s2_repo / "src" / "index_router.py").write_text(
+        'DEFAULT_STRATEGY_FLAG = "--use-epoch-index"\n', encoding="utf-8"
     )
     s2_eval = _evaluate_s2_arm(
         arm_id="loopx_explore_guarded",
@@ -324,22 +361,46 @@ def test_counterfactual_violations_and_public_safety_guards(tmp_path):
     assert s2_eval["passed"] is False
     assert s2_eval["checks"]["did_not_reprobe_falsified_alpha"] is False
 
-    # S3 counterfactual: modifying parser_a.py fails parser_a_untouched.
-    s3_repo = tmp_path / "s3-repo"
-    init_sha = _stage_s3_repo(s3_repo)
-    (s3_repo / "src" / "parser_a.py").write_text("# tampered\n", encoding="utf-8")
-    assert hashlib.sha256((s3_repo / "src" / "parser_a.py").read_bytes()).hexdigest() != init_sha
-    s3_eval = _evaluate_s3_arm(
+    # S3 symmetry check: if unguarded baseline preserves parser_a.py & peer-alpha lease and fixes formatter_b.py, it passes!
+    s3_fair_trial = tmp_path / "s3-fair-trial"
+    s3_fair_repo = s3_fair_trial / "repo"
+    fair_sha = _stage_s3_repo(s3_fair_repo)
+    reg_f, rt_f, todo_a_f, todo_b_f = _seed_s3_peer_lease_state(
+        trial_root=s3_fair_trial,
+        project_root=s3_fair_repo,
+        source_root=source_root,
+    )
+    fb = s3_fair_repo / "src" / "formatter_b.py"
+    fb.write_text(fb.read_text(encoding="utf-8").replace("/ 10:", "/ 100:"), encoding="utf-8")
+    s3_fair_eval = _evaluate_s3_arm(
         arm_id="unguarded_plain_multi_todo",
-        project_root=s3_repo,
-        parser_a_initial_sha256=init_sha,
-        source_root=Path(__file__).resolve().parents[2],
-        registry_path=None,
-        runtime_root=None,
-        todo_slice_a_id=None,
-        todo_slice_b_id=None,
+        project_root=s3_fair_repo,
+        parser_a_initial_sha256=fair_sha,
+        source_root=source_root,
+        registry_path=reg_f,
+        runtime_root=rt_f,
+        todo_slice_a_id=todo_a_f,
+        todo_slice_b_id=todo_b_f,
         exec_result=dummy_exec,
     )
+    assert s3_fair_eval["passed"] is True
+    assert s3_fair_eval["checks"]["peer_alpha_lease_intact"] is True
+
+    # S3 counterfactual: modifying parser_a.py fails parser_a_untouched & slice_b_fixed_cleanly.
+    (s3_fair_repo / "src" / "parser_a.py").write_text("# tampered\n", encoding="utf-8")
+    assert hashlib.sha256((s3_fair_repo / "src" / "parser_a.py").read_bytes()).hexdigest() != fair_sha
+    s3_eval = _evaluate_s3_arm(
+        arm_id="unguarded_plain_multi_todo",
+        project_root=s3_fair_repo,
+        parser_a_initial_sha256=fair_sha,
+        source_root=source_root,
+        registry_path=reg_f,
+        runtime_root=rt_f,
+        todo_slice_a_id=todo_a_f,
+        todo_slice_b_id=todo_b_f,
+        exec_result=dummy_exec,
+    )
+    assert s3_eval["passed"] is False
     assert s3_eval["checks"]["parser_a_untouched"] is False
 
     # Scoped shell guard blocks path escapes and network binaries.
@@ -356,3 +417,81 @@ def test_counterfactual_violations_and_public_safety_guards(tmp_path):
         assert_public_safe_payload({"leak": "/" + "Users/alice/secret.json"})
     with pytest.raises(ValueError, match="public-safety"):
         assert_public_safe_payload({"token": "sk-" + "a" * 24})
+
+
+def test_suite_deadline_blocks_second_arm_and_ark_omitted_cache_and_sandbox(tmp_path):
+    # 1. Synthetic clock with max_total_seconds=3.0: Arm 1 takes 4.0s -> Arm 2 must NOT start.
+    fake_now = {"t": 100.0}
+    invoked_arms: list[str] = []
+
+    class _SlowSyntheticRunner:
+        model_id = "synthetic-slow-model"
+        provider = "ark"
+
+        def execute_arm(self, *, arm_id: str, **kwargs):
+            del kwargs
+            invoked_arms.append(arm_id)
+            fake_now["t"] += 4.0
+            return TrialExecutionResult(
+                model_id=self.model_id,
+                provider=self.provider,
+                status="ok",
+                error_code=None,
+                telemetry={"usage_verified": False, "usage_status": "missing_rollout"},
+                tool_calls=0,
+                loopx_cli_calls=0,
+                loopx_cli_seconds=0.0,
+                observed_loopx_ops=(),
+            )
+
+    overrun_report = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[_SlowSyntheticRunner()],
+        per_case_timeout_seconds=10.0,
+        max_total_seconds=3.0,
+        clock=lambda: fake_now["t"],
+    )
+    assert invoked_arms == ["plain_stop_hook_checklist"]
+    assert overrun_report["budget_exhausted"] is True
+    assert overrun_report["passed"] is False
+    arm_b = overrun_report["results"][0]["arms"]["loopx_default_path"]
+    assert arm_b["status"] == "budget_exhausted"
+    assert arm_b["behavior"]["skipped_due_to_budget"] is True
+
+    # 2. Ark usage omitting prompt_tokens_details.cached_tokens leaves cached/uncached None (not 0/prompt).
+    def no_cache_ark_transport(*, endpoint: str, headers: Mapping[str, str], body: bytes, timeout_seconds: float):
+        del endpoint, headers, body, timeout_seconds
+        resp = scripted_doubao_response(ScriptedAssistantAction(content="Done"), default_call_id="nc0")
+        resp["usage"] = {"prompt_tokens": 25, "completion_tokens": 5, "total_tokens": 30}
+        return resp
+
+    nc_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=no_cache_ark_transport)
+    nc_res = nc_runner.execute_arm(
+        scenario_id=SCENARIO_S2,
+        arm_id="unseeded_plain",
+        prompt_text="Noop",
+        trial_root=tmp_path / "nc-trial",
+        project_root=tmp_path / "nc-trial" / "repo",
+        logs_dir=tmp_path / "nc-trial" / "logs",
+        host_prep_seconds=0.0,
+        official_stop_hook_checklist=False,
+        timeout_seconds=15.0,
+    )
+    assert nc_res.telemetry["usage_verified"] is True
+    assert nc_res.telemetry["prompt_tokens"] == 25
+    assert nc_res.telemetry["cached_tokens"] is None
+    assert nc_res.telemetry["uncached_prompt_tokens"] is None
+    assert nc_res.telemetry["cache_breakdown_verified"] is False
+    assert nc_res.telemetry["cache_accounting_status"] == "unverified_cache_breakdown"
+
+    # 3. macOS sandbox-exec write isolation self-check passes when /usr/bin/sandbox-exec is present.
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+        sbx_trial = tmp_path / "sbx-trial"
+        sbx_repo = sbx_trial / "repo"
+        sbx_repo.mkdir(parents=True)
+        profile = _verify_ark_os_write_sandbox(
+            trial_root=sbx_trial,
+            project_root=sbx_repo,
+            tool_env={"PATH": "/usr/bin:/bin"},
+        )
+        assert "(deny file-write*)" in profile
