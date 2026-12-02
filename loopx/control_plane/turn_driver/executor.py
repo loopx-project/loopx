@@ -48,7 +48,7 @@ from .driver import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     selected_turn_todo, turn_host_lineage,
 )
-from .decision_capture import stage_turn_decision_capture
+from .decision_capture import StagedTurnDecisionCapture, stage_turn_decision_capture
 from .epoch_prefetch import (
     HostInputRenderer,
     UNSET_HOST_INPUT_RENDERER,
@@ -281,6 +281,31 @@ def _build_staged_dispatch_request(plan: Mapping[str, Any]) -> dict[str, Any]:
         # source with host_dispatch_context before admission or publication.
         return captured_turn_host_input(request)
     return _complete_loopx_turn_host_request(request)
+
+
+def _stage_host_dispatch(
+    plan: Mapping[str, Any], request: Mapping[str, Any], *,
+    journal_path: Path, journal: Mapping[str, Any] | None,
+    decision: Mapping[str, Any] | None, require_capture: bool,
+    runner: HostRunner | None,
+) -> StagedTurnDecisionCapture | None:
+    """Check the captured input and selected scope before reserving a start."""
+    from ..quota.turn_envelope import complete_turn_host_source
+
+    capture = stage_turn_decision_capture(
+        journal["plan"] if journal is not None else plan, journal_path=journal_path,
+        decision=decision, existing_journal=journal is not None,
+    ) if require_capture else None
+    source = _build_staged_dispatch_request(capture.plan) if capture is not None else request
+    if isinstance(runner, JournaledRoleHostRunner):
+        from ...extensions.codex_native_child import configured_native_child_limit
+
+        if configured_native_child_limit(source) is not None:
+            raise ValueError("Codex role preview cannot reuse an admitted native-child topology")
+        complete_turn_host_source(source, operation="host_dispatch_context", required_write_scope=runner.write_scope)
+    else:
+        complete_turn_host_source(source, operation="host_dispatch_context")
+    return capture
 
 
 def _bounded_public_evidence(
@@ -1794,29 +1819,10 @@ def run_loopx_turn_once(
             empty_effects=empty_effects, payload_builder=execution_payload, options=quiet_options,
         )) is not None:
             return quiet_skip_payload
-        capture = stage_turn_decision_capture(
-            journal["plan"] if journal is not None else plan, journal_path=journal_path,
-            decision=decision_capture_payload, existing_journal=journal is not None,
-        ) if require_decision_capture and needs_host else None
-        if needs_host:
-            from ..quota.turn_envelope import complete_turn_host_source
-
-            # Check the exact input selected for publication before reserving
-            # an automatic start or writing a new journal/capture. A refusal
-            # must not put otherwise eligible work into an interval wait.
-            # Saved typed results retain their original finalization path.
-            dispatch_source = _build_staged_dispatch_request(capture.plan) if capture is not None else request
-            if isinstance(host_runner, JournaledRoleHostRunner):
-                from ...extensions.codex_native_child import configured_native_child_limit
-
-                if configured_native_child_limit(dispatch_source) is not None:
-                    raise ValueError("Codex role preview cannot reuse an admitted native-child topology")
-            complete_turn_host_source(
-                dispatch_source,
-                operation="host_dispatch_context",
-                **({"required_write_scope": host_runner.write_scope}
-                   if isinstance(host_runner, JournaledRoleHostRunner) else {}),
-            )
+        capture = _stage_host_dispatch(
+            plan, request, journal_path=journal_path, journal=journal, decision=decision_capture_payload,
+            require_capture=require_decision_capture, runner=host_runner,
+        ) if needs_host else None
         admission = None
         if needs_host and admit_start is not None:
             admission = admit_start(
