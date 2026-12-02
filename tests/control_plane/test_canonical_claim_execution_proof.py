@@ -220,7 +220,7 @@ def test_expired_claim_packet_recovers_without_help_or_list(expired_managed_clai
     assert "todo claim" in rendered and f"todo {command}" in rendered
     assert "--claim-operation-id" in rendered and "task-lease" not in rendered
     assert snapshot() == before, "a rejected operation and its recovery preview have no effects"
-    prepared = cli(recovery["claim"]["cli_args"], use_fixture_route=False)
+    prepared = cli(recovery["claim"]["cli_args"], use_fixture_route=False, via_subprocess=True)
     assert prepared["ok"] and prepared["execution_managed"]
     current = snapshot()
     assert current[2]["lease"]["lease_epoch"] > original["lease"]["lease_epoch"]
@@ -329,7 +329,7 @@ def test_expired_claim_with_cas_reconciles_only_selected_todo(
     if intervening_edit == "before-claim":
         author(todo_patch={"text": "Preserve another writer's accepted correction"})
         before = snapshot()
-    prepared = cli(recovery["claim"]["cli_args"], use_fixture_route=False)
+    prepared = cli(recovery["claim"]["cli_args"], use_fixture_route=False, via_subprocess=True)
     assert prepared["ok"] and prepared["todo_changed"] is False
     # Claim only describes its own change, not changes since the old caller read.
     current = cli(recovery["inspect"]["cli_args"], use_fixture_route=False)
