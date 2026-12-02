@@ -628,3 +628,126 @@ def test_read_editable_direct_url_rejects_null_dir_info_and_unreadable_file_on_p
         assert release_manifest._owned_runtime_files(installed) == {}
     finally:
         direct_url.rmdir()
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected_core", "expected_monolithic"),
+    [
+        ("bare-core", True, False),
+        ("split-meta", True, False),
+        ("monolithic", False, True),
+        ("unrelated-core", False, True),
+    ],
+)
+def test_cli_install_mode_follows_the_loaded_core(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout, expected_core, expected_monolithic,
+) -> None:
+    from importlib.metadata import PackageNotFoundError
+    from importlib.machinery import ModuleSpec
+
+    from loopx import python_install_owner
+
+    active = tmp_path / "active"
+    core_root = tmp_path / "elsewhere" if layout == "unrelated-core" else active
+    core = PathDistribution(core_root / "loopx_core-2.0.0.dist-info")
+    installed = {}
+    if layout != "monolithic":
+        installed["loopx-core"] = core
+    if layout != "bare-core":
+        installed["loopx"] = PathDistribution(active / "loopx-2.0.0.dist-info")
+
+    def lookup(name: str) -> PathDistribution:
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        return installed[name]
+
+    def find_parser(name: str) -> ModuleSpec | None:
+        assert name == "loopx.cli"
+        return None if layout == "bare-core" else ModuleSpec(name, loader=None)
+
+    monkeypatch.setattr(python_install_owner, "__file__", str(active / "loopx/python_install_owner.py"))
+    monkeypatch.setattr(python_install_owner, "distribution", lookup)
+    monkeypatch.setattr(python_install_owner, "find_spec", find_parser)
+
+    assert python_install_owner.active_core_distribution() is (core if expected_core else None)
+    assert python_install_owner.monolithic_cli_available() is expected_monolithic
+
+
+@pytest.mark.parametrize(
+    ("assembly", "reason"),
+    [
+        ("complete", None),
+        ("missing-pin", "invalid_companion_metadata"),
+        ("missing-dependency", "release_dependency_unavailable"),
+        ("different-version", "release_dependency_unavailable"),
+    ],
+)
+def test_split_cli_compatibility_requires_exact_release_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assembly: str, reason: str | None,
+) -> None:
+    from importlib.metadata import PackageNotFoundError
+    from importlib.machinery import ModuleSpec
+
+    from loopx import python_install_owner
+
+    version = "2.0.0"
+    packages = (
+        "loopx-core", "loopx-workspace", "loopx-capability-agent-turn-recall",
+        "loopx-capability-benchmark-toolkit", "loopx-capability-issue-fix",
+        "loopx-capability-pull-request-review", "loopx-capability-research",
+    )
+    compatibility_assets = (
+        "loopx/cli.py", "loopx/canary/__init__.py", "loopx/canary/planner.py",
+        "loopx/canary/premerge.py", "loopx/canary/runner.py",
+    )
+    origins = {
+        "loopx.cli": tmp_path / "loopx/cli.py",
+        "loopx.canary": tmp_path / "loopx/canary/__init__.py",
+    }
+
+    def write_distribution(name: str, release: str, *, pins=(), assets=()) -> PathDistribution:
+        info = tmp_path / f"{name.replace('-', '_')}-{release}.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {release}\n"
+            + "".join(f"Requires-Dist: {pin}\n" for pin in pins),
+            encoding="utf-8",
+        )
+        (info / "RECORD").write_text("".join(f"{asset},,\n" for asset in assets), encoding="utf-8")
+        for asset in assets:
+            path = tmp_path / asset
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        return PathDistribution(info)
+
+    installed = {}
+    for name in packages:
+        if name == "loopx-workspace" and assembly == "missing-dependency":
+            continue
+        release = "1.9.0" if name == "loopx-workspace" and assembly == "different-version" else version
+        installed[name] = write_distribution(name, release)
+    pins = tuple(f"{name}=={version}" for name in packages)
+    installed["loopx-cli-compat"] = write_distribution(
+        "loopx-cli-compat", version,
+        pins=pins[:-1] if assembly == "missing-pin" else pins, assets=compatibility_assets,
+    )
+
+    def lookup(name: str) -> PathDistribution:
+        if name not in installed:
+            raise PackageNotFoundError(name)
+        return installed[name]
+
+    monkeypatch.setattr(python_install_owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
+    monkeypatch.setattr(python_install_owner, "distribution", lookup)
+    monkeypatch.setattr(
+        python_install_owner, "find_spec", lambda name: ModuleSpec(name, loader=None, origin=str(origins[name])),
+    )
+
+    state = python_install_owner.inspect_cli_compatibility_distribution()
+
+    assert state["installed"] is True
+    assert state["ready"] is (reason is None)
+    assert state["reason"] == reason
+    assert state.get("unavailable_dependencies", []) == (
+        [f"loopx-workspace=={version}"] if reason == "release_dependency_unavailable" else []
+    )
