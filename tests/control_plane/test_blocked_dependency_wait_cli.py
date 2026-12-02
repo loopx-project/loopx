@@ -119,17 +119,31 @@ def test_pending_peer_dependency_does_not_hide_independent_or_due_work(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_missing_peer_source_cannot_qualify_a_quiet_wait(tmp_path, isolated_effect, provider):
+def test_missing_peer_source_records_observation_before_quiet_wait(
+    tmp_path, isolated_effect, provider,
+):
     registry, runtime, state, waiting_ids = mixed_wait_fixture(tmp_path, target_status=None)
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
+    turn_id = "mixed-unknown-source"
     rc, guard = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                    "--agent-id", AGENT, "--turn-instance-id", "mixed-unknown-source")
+                    "--agent-id", AGENT, "--turn-instance-id", turn_id)
     assert rc == 0, guard
     wait = guard["vision_wait_state"]
     assert wait["waiting_todo_count"] == len(waiting_ids)
     assert wait["pending_resume_count"] == len(waiting_ids) - 1
-    assert guard["interaction_contract"]["agent_channel"]["must_attempt"] is True
-    assert guard["interaction_contract"]["agent_channel"]["quiet_noop_allowed"] is False
+    receipt = guard["heartbeat_receipt"]
+    assert receipt["status"] == "committed"
+    assert receipt["stall_observation"] == "appended"
+    assert "settlement_identity" not in receipt
+    channel = guard["interaction_contract"]["agent_channel"]
+    assert channel["must_attempt"] is False
+    assert channel["quiet_noop_allowed"] is True
+
+    index = runtime / f"goals/{GOAL}/runs/index.jsonl"
+    events = [json.loads(line) for line in index.read_text().splitlines()]
+    observations = [event for event in events if event.get("classification") == "quota_monitor_poll"]
+    assert [event["turn_instance_id"] for event in observations] == [turn_id]
+    assert all(event.get("classification") != "quota_slot_spent" for event in events)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

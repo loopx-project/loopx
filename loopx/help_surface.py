@@ -237,7 +237,7 @@ COMMAND_GROUPS: list[dict[str, object]] = [
             },
             {"command": "loopx upgrade-plan", "purpose": "Plan default heartbeat upgrade propagation."},
             {
-                "command": "loopx update [check|plan|apply] / loopx upgrade",
+                "command": "loopx update check / loopx update plan / loopx update apply / loopx upgrade",
                 "purpose": (
                     "Inspect installation ownership, then explicitly apply archive updates, "
                     "or run one command that upgrades the CLI and the installed macOS App."

@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+from ..control_plane.turn_driver.executor import LaunchFinalizingHostRunner
+from ..control_plane.turn_driver.host_process_transport import HostRequestFinalizer
 
 
 def prepare_turn_host_arguments(
@@ -103,8 +105,11 @@ def build_codex_cli_host_runner(
     on_session_stored: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Bind the existing Codex adapter; resolve options/admission only at launch."""
+    operation_tools = getattr(args, "codex_operation_tools", False)
+
     def run_built_in_host(
         request: Mapping[str, Any],
+        finalize_request: HostRequestFinalizer | None = None,
     ) -> dict[str, Any]:
         options = {
             "runtime_root": runtime_root,
@@ -122,7 +127,7 @@ def build_codex_cli_host_runner(
                 planned_goal_ref=goal_ref, agent_id=args.agent_id,
             )
         ).with_launch_decision(current_launch_decision)
-        if getattr(args, "codex_operation_tools", False):
+        if operation_tools:
             from ..control_plane.turn_driver.codex_operation_host import (
                 run_codex_operation_host,
             )
@@ -155,6 +160,18 @@ def build_codex_cli_host_runner(
                 accepts = False
             if accepts:
                 options["on_session_stored"] = on_session_stored
+        if finalize_request is not None:
+            import inspect
+
+            try:
+                params = inspect.signature(run_codex_cli_host).parameters
+                accepts_finalize = "finalize_request" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_finalize = True
+            if accepts_finalize:
+                options["finalize_request"] = finalize_request
         return run_codex_cli_host(request, registry_path=registry_path, **options)
 
-    return run_built_in_host
+    return run_built_in_host if operation_tools else LaunchFinalizingHostRunner(run_built_in_host)

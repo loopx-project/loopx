@@ -437,3 +437,24 @@ def test_extend_turn_start_dispatch_shares_effect_runtime_request_scope(tmp_path
     assert len(seen) == 2
     assert all(token is not None for token in seen)
     assert len({id(token) for token in seen}) == 1
+
+
+@pytest.mark.parametrize(
+    ("action", "extra", "reason"),
+    [
+        ("remember", ("--key", "Not-A-Key"), "must be a stable lower-case key"),
+        ("remember", ("--key", "style", "--expires-at", "2020-01-01T00:00:00Z"), "expires_at must be in the future"),
+        ("retire", ("--key", "never_set"), "retire requires an existing preference key"),
+    ],
+)
+def test_rejected_preference_request_reports_its_reason(tmp_path, action, extra, reason):
+    project, runtime, registry = _write_fixture(tmp_path, provider="sqlite")
+    args = ["semantic-preference", "agent", action, "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+            "--expected-revision", "none", "--source-ref", "chat:1", "--source-quote", "be brief",
+            "--operation-id", "op-1", *extra]
+    if action == "remember":
+        args += ["--statement", "Use short answers"]
+    rc, payload = _run_cli(registry, runtime, *args)
+    assert rc != 0 and payload["ok"] is False and payload["status"] == "invalid_request"
+    # Not the effect runtime's generic internal-failure text.
+    assert reason in payload["error"]

@@ -750,6 +750,32 @@ def _dispatch_common_command(
 	if args.command in PROJECT_LIFECYCLE_COMMANDS:
 		from .cli_commands.project_lifecycle import handle_project_lifecycle_command
 		from .cli_rollout import append_cli_rollout_event
+		if args.command == "refresh-state":
+			from .control_plane.runtime.runtime_projection_route import resolve_goal_command_source
+
+			try:
+				lifecycle_registry = None
+				if args.execution_loss_closeout and not args.runtime_root:
+					from .control_plane.projects.registry_codec import load_project_registry
+
+					lifecycle_registry = load_project_registry(registry_path)
+				registry_path, args.runtime_root = resolve_goal_command_source(
+					registry_path, args.runtime_root, args.goal_id, registry=lifecycle_registry,
+				)
+			except (OSError, RuntimeError, ValueError) as exc:
+				from .presentation.renderers.state_refresh_markdown import render_state_refresh_markdown
+
+				print_payload(
+					{
+						"ok": False, "registry": str(registry_path), "runtime_root": args.runtime_root,
+						"goal_id": args.goal_id, "classification": args.classification,
+						"appended": False, "dry_run": bool(args.dry_run), "error": str(exc),
+						"external_sink_delivery_authorized": False,
+					},
+					output_format(args),
+					render_state_refresh_markdown,
+				)
+				return 1
 		if args.command != "refresh-state" or getattr(args, "execution_loss_closeout", False):
 			return handle_project_lifecycle_command(
 				args, registry_path=registry_path, print_payload=print_payload,
@@ -933,6 +959,26 @@ def _dispatch_common_command(
 			)
 		from .cli_commands.todo import handle_todo_command
 		from .cli_rollout import append_cli_rollout_event
+		if getattr(args, "turn_instance_id", None) and (
+			args.todo_command in {"complete", "supersede"}
+			or (args.todo_command == "add" and args.replan_obligation_id)
+		):
+			from .control_plane.runtime.runtime_projection_route import resolve_goal_command_source
+
+			try:
+				registry_path, args.runtime_root = resolve_goal_command_source(
+					registry_path, args.runtime_root, args.goal_id,
+				)
+			except ValueError as exc:
+				from .cli_commands.todo_event import todo_error_payload
+				from .control_plane.todos.markdown import render_todo_markdown
+
+				print_payload(
+					todo_error_payload(args, exc, registry_path=registry_path, runtime_root_arg=args.runtime_root),
+					output_format(args),
+					render_todo_markdown,
+				)
+				return 1
 		if args.todo_command == "complete":
 			from .capabilities.periodic_report.post_writeback_hook import (
 				build_periodic_report_post_writeback_projection,
@@ -1408,6 +1454,8 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 			args = parse_cli_args(_build_selected_parser(command), raw_argv)
 		except _SelectedParseRejected:
 			return _run_full_cli(raw_argv)
+		if command == "capability" and args.capability_command == "inspect" and _standalone_core():
+			return _dispatch_selected(args, raw_argv)
 		if command == "history" and args.history_action is not None and not _standalone_core():
 			# Select ordinary reads; maintenance keeps its complete original route.
 			return _run_full_cli(raw_argv)
