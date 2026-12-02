@@ -142,6 +142,16 @@ def _ledger(root: Path, goal_id: str) -> list[dict[str, object]]:
     ]
 
 
+def _stop_goal_as_owner(global_registry, *, goal_id, execute):
+    return set_goal_activation_state(
+        registry_path=global_registry,
+        goal_id=goal_id,
+        state="stopped",
+        actor_kind="owner",
+        execute=execute,
+    )
+
+
 def test_stop_runs_closeout_once_and_dry_run_does_not(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     project = tmp_path / "project"
@@ -172,22 +182,10 @@ def test_stop_runs_closeout_once_and_dry_run_does_not(tmp_path: Path) -> None:
     payload_path = tmp_path / "payloads.jsonl"
     _configure_closeout(runtime_root, payload_path)
 
-    preview = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=False,
-    )
+    preview = _stop_goal_as_owner(global_registry, goal_id="goal-one", execute=False)
     assert "closeout" not in preview
 
-    stopped = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    stopped = _stop_goal_as_owner(global_registry, goal_id="goal-one", execute=True)
     assert stopped["ok"] is True, stopped
     assert stopped["closeout"]["status"] == "success", stopped
     payload = json.loads(payload_path.read_text(encoding="utf-8").splitlines()[0])
@@ -197,13 +195,7 @@ def test_stop_runs_closeout_once_and_dry_run_does_not(tmp_path: Path) -> None:
     rows = _ledger(runtime_root, "goal-one")
     assert len(rows) == 1
 
-    repeated = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    repeated = _stop_goal_as_owner(global_registry, goal_id="goal-one", execute=True)
     assert "closeout" not in repeated
     assert len(_ledger(runtime_root, "goal-one")) == 1
 
@@ -373,13 +365,7 @@ def test_stop_resolves_relative_state_file_to_project_root(tmp_path: Path) -> No
     payload_path = tmp_path / "payloads.jsonl"
     _configure_closeout(runtime_root, payload_path)
 
-    stopped = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="relative-stop",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    stopped = _stop_goal_as_owner(global_registry, goal_id="relative-stop", execute=True)
     assert stopped["ok"] is True, stopped
     assert stopped["closeout"]["status"] == "success", stopped
     payload = json.loads(payload_path.read_text(encoding="utf-8").splitlines()[0])
@@ -433,13 +419,7 @@ def test_stop_keeps_committed_receipt_when_registry_read_fails_after_commit(
 
     monkeypatch.setattr(activation_service, "load_registry", _flaky_load_registry)
 
-    stopped = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="masked-stop",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    stopped = _stop_goal_as_owner(global_registry, goal_id="masked-stop", execute=True)
     assert stopped["ok"] is True, stopped
     assert stopped["written"] is True, stopped
     assert stopped["after_state"] == "stopped", stopped
@@ -765,13 +745,7 @@ def test_stop_runs_closeout_for_committed_transition_when_projection_fails(
         activation_service, "sync_project_registry_to_global", _flaky_sync
     )
 
-    first = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="projected-stop",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    first = _stop_goal_as_owner(global_registry, goal_id="projected-stop", execute=True)
     # The projection failed, but the source stop committed and the hook still
     # ran once for that committed transition.
     assert first["ok"] is False, first
@@ -780,13 +754,7 @@ def test_stop_runs_closeout_for_committed_transition_when_projection_fails(
     assert first["closeout"]["status"] == "success", first
     assert len(_ledger(runtime_root, "projected-stop")) == 1
 
-    second = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="projected-stop",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    second = _stop_goal_as_owner(global_registry, goal_id="projected-stop", execute=True)
     assert second["ok"] is True, second
     assert second["projection_reconciled"] is True, second
     assert "closeout" not in second
@@ -845,13 +813,7 @@ def test_stop_runs_closeout_when_shared_registry_writer_raises_eio(
 
     monkeypatch.setattr(global_registry_module, "write_json", _flaky_write)
 
-    first = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="eio-stop",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    first = _stop_goal_as_owner(global_registry, goal_id="eio-stop", execute=True)
     # The projection raised, but the committed source stop keeps its receipt
     # and still dispatches the configured hook exactly once.
     assert first["written"] is True, first
@@ -861,13 +823,7 @@ def test_stop_runs_closeout_when_shared_registry_writer_raises_eio(
     assert first["closeout"]["status"] == "success", first
     assert len(_ledger(runtime_root, "eio-stop")) == 1
 
-    second = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="eio-stop",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    second = _stop_goal_as_owner(global_registry, goal_id="eio-stop", execute=True)
     assert second["ok"] is True, second
     assert second["projection_reconciled"] is True, second
     assert "closeout" not in second
@@ -918,13 +874,7 @@ def test_stop_runs_closeout_when_readback_raises(
         activation_service, "_readback", _raising_readback
     )
 
-    first = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="readback-stop",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    first = _stop_goal_as_owner(global_registry, goal_id="readback-stop", execute=True)
     assert first["written"] is True, first
     assert first["ok"] is False, first
     assert first["partial_write"] is True, first
@@ -965,13 +915,7 @@ def test_stop_without_hook_ignores_unusable_state_file(tmp_path: Path) -> None:
     assert synced["ok"] is True
     global_registry = runtime_root / "registry.global.json"
 
-    stopped = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="stale-stop",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    stopped = _stop_goal_as_owner(global_registry, goal_id="stale-stop", execute=True)
     assert stopped["ok"] is True, stopped
     assert stopped["written"] is True, stopped
     assert stopped["closeout"]["status"] == "not_configured", stopped

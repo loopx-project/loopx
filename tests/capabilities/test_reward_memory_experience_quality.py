@@ -301,9 +301,8 @@ def test_finance_experience_cannot_cross_to_a_different_surface() -> None:
     assert provider.retrieve_calls == 0
 
 
-def test_qualified_experience_is_preserved_and_exactly_read_back() -> None:
-    provider = FakeProvider()
-    receipt = ingest_scoped_feedback_reward_memory_event(
+def _ingest_fixture_reward(provider):
+    return ingest_scoped_feedback_reward_memory_event(
         event(),
         corpus=corpus(),
         standing_policy=policy(),
@@ -312,6 +311,11 @@ def test_qualified_experience_is_preserved_and_exactly_read_back() -> None:
         execute=True,
         provider=provider,
     )
+
+
+def test_qualified_experience_is_preserved_and_exactly_read_back() -> None:
+    provider = FakeProvider()
+    receipt = _ingest_fixture_reward(provider)
 
     assert receipt["status"] == "activated"
     assert receipt["exact_readback_verified"] is True
@@ -391,15 +395,7 @@ def test_recall_respects_revision_policy_after_corpus_update(mode) -> None:
 
 def test_exact_readback_without_destination_recall_is_not_available() -> None:
     provider = DestinationMissProvider()
-    receipt = ingest_scoped_feedback_reward_memory_event(
-        event(),
-        corpus=corpus(),
-        standing_policy=policy(),
-        provider_binding=binding(),
-        observed_at=OBSERVED_AT,
-        execute=True,
-        provider=provider,
-    )
+    receipt = _ingest_fixture_reward(provider)
 
     assert receipt["exact_readback_verified"] is True
     assert receipt["destination_recall"]["verified"] is False
@@ -412,15 +408,7 @@ def test_exact_readback_without_destination_recall_is_not_available() -> None:
 
 def test_legacy_fact_only_procedural_record_is_not_recalled() -> None:
     provider = FakeProvider()
-    receipt = ingest_scoped_feedback_reward_memory_event(
-        event(),
-        corpus=corpus(),
-        standing_policy=policy(),
-        provider_binding=binding(),
-        observed_at=OBSERVED_AT,
-        execute=True,
-        provider=provider,
-    )
+    receipt = _ingest_fixture_reward(provider)
     target, serialized = next(iter(provider.resources.items()))
     legacy = json.loads(serialized)
     legacy.pop("experience")
@@ -478,15 +466,7 @@ def test_legacy_fact_only_procedural_record_is_not_recalled() -> None:
 
 def test_malformed_procedural_experience_reports_quality_filter() -> None:
     provider = FakeProvider()
-    receipt = ingest_scoped_feedback_reward_memory_event(
-        event(),
-        corpus=corpus(),
-        standing_policy=policy(),
-        provider_binding=binding(),
-        observed_at=OBSERVED_AT,
-        execute=True,
-        provider=provider,
-    )
+    receipt = _ingest_fixture_reward(provider)
     target, serialized = next(iter(provider.resources.items()))
     malformed = json.loads(serialized)
     del malformed["experience"]["future_behavior"]["action"]

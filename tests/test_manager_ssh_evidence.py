@@ -487,12 +487,8 @@ def test_only_registered_evidence_hosts_are_declared(tmp_path):
     assert drift["reason"] == "ssh_alias_not_configured"
 
 
-def test_registered_source_is_read_once_then_served_from_the_cache(tmp_path):
-    config, channel = _evidence_root(tmp_path)
-    calls = []
-    runner = _packet_runner(calls)
-
-    first = remote_evidence(
+def _collect_remote_window(tmp_path, channel, config, runner):
+    return remote_evidence(
         tmp_path,
         channel,
         False,
@@ -501,6 +497,14 @@ def test_registered_source_is_read_once_then_served_from_the_cache(tmp_path):
         config_path=config,
         runner=runner,
     )
+
+
+def test_registered_source_is_read_once_then_served_from_the_cache(tmp_path):
+    config, channel = _evidence_root(tmp_path)
+    calls = []
+    runner = _packet_runner(calls)
+
+    first = _collect_remote_window(tmp_path, channel, config, runner)
     assert first["read_status"] == "read"
     assert first["sources"][0]["status"] == "read"
     assert first["sources"][0]["fresh"] is True
@@ -508,15 +512,7 @@ def test_registered_source_is_read_once_then_served_from_the_cache(tmp_path):
     assert first["rows"][0]["source_freshness"] == "current"
     assert len(calls) == 1
 
-    second = remote_evidence(
-        tmp_path,
-        channel,
-        False,
-        window_days=7,
-        scope_valid=lambda: True,
-        config_path=config,
-        runner=runner,
-    )
+    second = _collect_remote_window(tmp_path, channel, config, runner)
     # A second Turn inside the TTL reuses the read instead of dialling again.
     assert len(calls) == 1
     assert second["sources"][0]["status"] == "cached"
@@ -759,15 +755,7 @@ def test_grant_change_invalidates_the_cached_source_read(tmp_path):
     config, channel = _evidence_root(tmp_path)
     calls = []
     runner = _packet_runner(calls)
-    remote_evidence(
-        tmp_path,
-        channel,
-        False,
-        window_days=7,
-        scope_valid=lambda: True,
-        config_path=config,
-        runner=runner,
-    )
+    _collect_remote_window(tmp_path, channel, config, runner)
     configure(
         tmp_path,
         channel=channel,
@@ -776,15 +764,7 @@ def test_grant_change_invalidates_the_cached_source_read(tmp_path):
         execute=True,
         config_path=config,
     )
-    result = remote_evidence(
-        tmp_path,
-        channel,
-        False,
-        window_days=7,
-        scope_valid=lambda: True,
-        config_path=config,
-        runner=runner,
-    )
+    result = _collect_remote_window(tmp_path, channel, config, runner)
     # A widened grant must not be answered from the narrower cached read.
     assert len(calls) == 2 and result["sources"][0]["status"] == "read"
 
@@ -847,15 +827,7 @@ def test_an_authentication_failure_is_reported_as_such_not_as_a_dead_host(
             stderr="operator@203.0.113.7: Permission denied (gssapi-with-mic).",
         )
 
-    packet = remote_evidence(
-        tmp_path,
-        channel,
-        False,
-        window_days=7,
-        scope_valid=lambda: True,
-        config_path=config,
-        runner=runner,
-    )
+    packet = _collect_remote_window(tmp_path, channel, config, runner)
 
     assert packet["read_status"] == "unavailable"
     source = packet["sources"][0]
@@ -906,15 +878,7 @@ def test_every_failed_read_declares_a_bounded_typed_limitation(
             argv, returncode, stdout="", stderr=stderr
         )
 
-    packet = remote_evidence(
-        tmp_path,
-        channel,
-        False,
-        window_days=7,
-        scope_valid=lambda: True,
-        config_path=config,
-        runner=runner,
-    )
+    packet = _collect_remote_window(tmp_path, channel, config, runner)
 
     assert packet["read_status"] == "unavailable"
     assert packet["sources"][0]["status"] == "unavailable"
@@ -941,15 +905,7 @@ def test_remote_read_rejects_malformed_utf8_stdout(tmp_path):
     def runner(argv, **kwargs):
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
 
-    packet = remote_evidence(
-        tmp_path,
-        channel,
-        False,
-        window_days=7,
-        scope_valid=lambda: True,
-        config_path=config,
-        runner=runner,
-    )
+    packet = _collect_remote_window(tmp_path, channel, config, runner)
 
     assert packet["read_status"] == "unavailable"
     assert packet["sources"][0]["status"] == "unavailable"
@@ -976,15 +932,7 @@ def test_remote_read_accepts_valid_utf8_chinese_stdout(tmp_path):
             stderr="",
         )
 
-    packet = remote_evidence(
-        tmp_path,
-        channel,
-        False,
-        window_days=7,
-        scope_valid=lambda: True,
-        config_path=config,
-        runner=runner,
-    )
+    packet = _collect_remote_window(tmp_path, channel, config, runner)
 
     assert packet["read_status"] == "read"
     assert packet["sources"][0]["status"] == "read"
