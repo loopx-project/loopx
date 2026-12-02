@@ -1133,6 +1133,16 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     adapter = workspace / "original-adapter.py"
     adapter.write_text(HOST_SOURCE)
     arguments[arguments.index("--host-adapter-command-json") + 1] = json.dumps([core_python, "-I", str(adapter)])
+    watched_validator = VALIDATOR_SOURCE.replace(
+        "json.load(sys.stdin)\n",
+        "json.load(sys.stdin)\n"
+        "with pathlib.Path('validator-invocations').open('a') as log:\n"
+        "    log.write('called\\n')\n",
+        1,
+    )
+    arguments[arguments.index("--validation-command-json") + 1] = json.dumps(
+        [core_python, "-I", "-c", watched_validator],
+    )
     process = subprocess.Popen(_command(core_python, arguments), cwd=workspace,
         env=_environment(core_python), stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True)
@@ -1164,6 +1174,8 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     adapter.unlink()
     assert not journal.get("quota_spend")
     assert _spends(runtime) == 0
+    validator_invocations = workspace / "validator-invocations"
+    assert validator_invocations.read_text().splitlines() == ["called"]
     resume = _resume_without_adapter(arguments, journal["turn_key"], needs_validator=True)
     if lease_change:
         todo_id = journal["plan"]["work_contract"]["selected_todo"]["todo_id"]
@@ -1175,6 +1187,9 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
             "--expected-version", str(lease["version"])], workspace)
         rejected = json.loads(_run(core_python, resume, workspace, expected=1).stdout)
         assert rejected["status"] == "failed"
+        assert validator_invocations.read_text().splitlines() == ["called"]
+        assert rejected["validation"]["status"] == "unavailable"
+        assert "original task lease" in rejected["validation"]["summary"].lower()
         assert rejected["effects"]["host_invoked"] is False
         assert rejected["effects"]["state_written"] is False
         assert rejected["effects"]["quota_spent"] is False
@@ -1198,6 +1213,7 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     settled = json.loads(_run(core_python, replay, workspace).stdout)
     assert settled["replayed"] is True and all(value is False for value in settled["effects"].values())
     assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
+    assert validator_invocations.read_text().splitlines() == ["called", "called"]
 
 
 def test_installed_core_resume_without_adapter_refuses_new_host_attempt(core_python, task):
