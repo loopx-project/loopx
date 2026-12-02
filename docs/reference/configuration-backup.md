@@ -488,8 +488,8 @@ proposals. The first preparation or dispatch binds the runtime to its journal.
 When upgrading an existing runtime, keep its current journal setting until
 LoopX binds it. To move a bound journal, stop its writers and move the entire
 directory, including its hidden identity file. Remove the original directory
-before enabling the new setting. An empty replacement directory blocks
-preparation and dispatch.
+before enabling the new setting. A mismatched route blocks preparation and
+dispatch with `delivery_outcome_unknown`.
 
 Use the same persistent account home and resolved runtime path for every
 writer. LoopX keeps the binding under `~/.loopx-operation-delivery-routes/`,
@@ -502,7 +502,7 @@ restoring a runtime snapshot.
 `LOOPX_OPERATION_DELIVERY_JOURNAL_DIR` 配到 runtime 之外可写的绝对持久目录，
 并为该 runtime 的 CLI 和宿主统一配置。首次准备或派发会绑定日志，预览只核验。
 升级现有 runtime 时，先沿用原配置完成绑定。迁移时先停止写入，移动完整目录及其中的隐藏标识文件，
-确认原目录已移走后再启用新配置。空目录会阻止准备和派发。
+确认原目录已移走后再启用新配置。路由不匹配时，准备和派发均返回 `delivery_outcome_unknown`。
 所有写入进程需使用同一持久账户主目录和同一 runtime 路径。绑定保存在
 `~/.loopx-operation-delivery-routes/` 下。如果 runtime 包含此目录，绑定保存在 runtime 同级。
 完整备份排除绑定、默认日志、当前配置的日志和上次绑定的日志。恢复时需保留绑定和原日志。

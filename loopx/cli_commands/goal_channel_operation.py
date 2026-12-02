@@ -14,7 +14,7 @@ from typing import Any, ClassVar, Self
 from ..chat_action_store import ActionConflictError, ChatActionStore
 from ..chat_actions import ChatActionService
 from ..control_plane.collaboration.operation_delivery_journal import (
-    OperationDeliveryJournal, OperationDeliveryJournalUnavailable,
+    OperationDeliveryJournal, OperationDeliveryJournalRouteConflict, OperationDeliveryJournalUnavailable,
 )
 from ..control_plane.effect_runtime import (
     EffectRuntimeConflict,
@@ -379,6 +379,8 @@ def run_goal_channel_operation(
             blocker="operation_handoff_conflict",
             summary=str(exc),
         )
+    except OperationDeliveryJournalRouteConflict as exc:
+        return _operation_error_packet(request=request, blocker=exc.blocker, summary=str(exc))
     except OperationDeliveryJournalUnavailable as exc:
         return _operation_error_packet(request=request, blocker="invalid_configuration", summary=str(exc))
     except ValueError as exc:

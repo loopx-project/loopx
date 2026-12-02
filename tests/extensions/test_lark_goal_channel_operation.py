@@ -31,7 +31,7 @@ from loopx.cli_commands.goal_channel_operation import (
 )
 from loopx.control_plane.collaboration.operation_handoff import agent_operation_action
 from loopx.control_plane.collaboration.operation_delivery_journal import (
-    OperationDeliveryJournal, OperationDeliveryJournalUnavailable,
+    OperationDeliveryJournal, OperationDeliveryJournalRouteConflict, OperationDeliveryJournalUnavailable,
 )
 from loopx.control_plane.collaboration.inbox import pending
 from loopx.extensions.lark.goal_channel_contracts import (
@@ -1564,15 +1564,15 @@ def test_restored_runtime_reuses_original_card_only_after_complete_journal_move(
     original_record = evidence.read_bytes()
     monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "replacement"))
     for execute in (False, True):
-        with pytest.raises(OperationDeliveryJournalUnavailable, match="retain and move the existing"):
+        with pytest.raises(OperationDeliveryJournalRouteConflict, match="retain and move the existing"):
             deliver(execute)
-        with pytest.raises(OperationDeliveryJournalUnavailable, match="retain and move the existing"):
+        with pytest.raises(OperationDeliveryJournalRouteConflict, match="retain and move the existing"):
             _prepare_goal_channel_operation(**options, execute=execute)
 
     runtime.rename(tmp_path / "replaced-runtime")
     snapshot.rename(runtime)
     for execute in (False, True):
-        with pytest.raises(OperationDeliveryJournalUnavailable, match="retain and move the existing"):
+        with pytest.raises(OperationDeliveryJournalRouteConflict, match="retain and move the existing"):
             _prepare_goal_channel_operation(**options, execute=execute)
     selected = OperationDeliveryJournal(runtime).root
     assert not selected.exists() and store.list() == []

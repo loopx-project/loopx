@@ -9,13 +9,21 @@ structure JournalRoute where
 def excluded (route : JournalRoute) : List Nat :=
   route.legacy :: route.configured.toList
 
-def canPrepare (route : JournalRoute) (writable retainedLegacy : Bool) : Bool :=
+def storageAvailable (route : JournalRoute) (writable retainedLegacy : Bool) : Bool :=
   match route.configured with
   | none => writable
   | some _ => writable && !retainedLegacy
 
-def proposalCount (route : JournalRoute) (writable retainedLegacy execute : Bool) : Nat :=
-  if execute && canPrepare route writable retainedLegacy then 1 else 0
+def canPrepare (route : JournalRoute) (writable retainedLegacy : Bool)
+    (bound observed : Option Nat := none) (originalElsewhere : Bool := false) : Bool :=
+  storageAvailable route writable retainedLegacy &&
+    match bound with
+    | none => true
+    | some identity => observed == some identity && !originalElsewhere
+
+def proposalCount (route : JournalRoute) (writable retainedLegacy execute : Bool)
+    (bound observed : Option Nat := none) (originalElsewhere : Bool := false) : Nat :=
+  if execute && canPrepare route writable retainedLegacy bound observed originalElsewhere then 1 else 0
 
 theorem historical_journal_is_excluded (route : JournalRoute) :
     route.legacy ∈ excluded route := by simp [excluded]
@@ -30,9 +38,19 @@ theorem writable_configured_journal_permits_new_preparation (legacy selected : N
     canPrepare ⟨legacy, some selected⟩ true false = true := rfl
 
 theorem retained_evidence_blocks_route_switch (legacy selected : Nat) (writable : Bool) :
-    canPrepare ⟨legacy, some selected⟩ writable true = false := by simp [canPrepare]
+    canPrepare ⟨legacy, some selected⟩ writable true = false := by simp [canPrepare, storageAvailable]
 
 theorem preview_writes_no_proposal (route : JournalRoute) (writable retainedLegacy : Bool) :
     proposalCount route writable retainedLegacy false = 0 := rfl
+
+theorem empty_replacement_blocks_reenrollment (route : JournalRoute) (identity : Nat)
+    (writable retainedLegacy execute originalElsewhere : Bool) :
+    proposalCount route writable retainedLegacy execute (some identity) none originalElsewhere = 0 := by
+  simp [proposalCount, canPrepare]
+
+theorem moved_journal_retains_admission (route : JournalRoute) (identity : Nat)
+    (writable retainedLegacy : Bool) :
+    canPrepare route writable retainedLegacy (some identity) (some identity) false =
+      storageAvailable route writable retainedLegacy := by simp [canPrepare]
 
 end OperationDeliveryJournalRoute

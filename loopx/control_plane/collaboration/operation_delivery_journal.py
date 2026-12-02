@@ -22,7 +22,6 @@ from .action_store_common import (
 
 _SCHEMA = "loopx_operation_delivery_journal_v0"
 _MAX_BYTES = 131_072
-_ROUTE_MISMATCH = "retain and move the existing operation delivery journal before changing its directory"
 _WRITE_UNAVAILABLE = (
     "operation delivery journal is not writable. "
     f"Set {OPERATION_DELIVERY_JOURNAL_DIR_ENV} to a writable persistent directory outside the runtime snapshot"
@@ -31,6 +30,13 @@ _WRITE_UNAVAILABLE = (
 
 class OperationDeliveryJournalUnavailable(ValueError):
     """The original operation's journal cannot be safely opened for delivery."""
+
+
+class OperationDeliveryJournalRouteConflict(OperationDeliveryJournalUnavailable):
+    blocker = "delivery_outcome_unknown"
+
+    def __init__(self) -> None:
+        super().__init__("retain and move the existing operation delivery journal before changing its directory")
 
 
 def _require_writable_directory(directory: Path) -> None:
@@ -68,18 +74,18 @@ class OperationDeliveryJournal:
 
     def _binding(self) -> tuple[Path, str] | None:
         if self._route_file.resolve() != self._route_file:
-            raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+            raise OperationDeliveryJournalRouteConflict()
         bound = self._read_document(self._route_file)
         if bound is None:
             return None
         original, identity = bound.get("root"), bound.get("journal_id")
         if not isinstance(original, str) or not isinstance(identity, str) or not identity:
-            raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+            raise OperationDeliveryJournalRouteConflict()
         path = Path(original)
         if not path.is_absolute() or path not in operation_delivery_journal_roots(
             self.runtime_root, configured_directory=str(path.parent),
         ):
-            raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+            raise OperationDeliveryJournalRouteConflict()
         return path, identity
 
     def retained_roots(self) -> tuple[Path, ...]:
@@ -94,7 +100,7 @@ class OperationDeliveryJournal:
             return None
         identity = marker.get("journal_id")
         if not isinstance(identity, str) or not identity or marker != {"journal_id": identity}:
-            raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+            raise OperationDeliveryJournalRouteConflict()
         return identity
 
     def _checked_root(self) -> Path:
@@ -109,13 +115,13 @@ class OperationDeliveryJournal:
                 except FileNotFoundError:
                     retained = False
                 if retained or _is_redirected_path(legacy):
-                    raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+                    raise OperationDeliveryJournalRouteConflict()
             binding = self._binding()
             identity = self._journal_identity(root)
             if binding is not None:
                 original, bound_identity = binding
                 if identity != bound_identity or (original != root and os.path.lexists(original)):
-                    raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+                    raise OperationDeliveryJournalRouteConflict()
             return root
         except OSError as exc:
             raise OperationDeliveryJournalUnavailable(_WRITE_UNAVAILABLE) from exc

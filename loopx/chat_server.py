@@ -32,6 +32,7 @@ from .chat.attachments import (
 )
 from .chat_actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
 from .chat_action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
+from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from .chat.goal_subagent_api import (
     GoalSubagentConfigurationRequestMixin,
     add_goal_subagent_capability,
@@ -1146,6 +1147,9 @@ class ChatRequestHandler(
                 },
                 status=409,
             )
+            return
+        except OperationDeliveryJournalRouteConflict as exc:
+            self._send_error(str(exc), status=409, error_code=exc.blocker)
             return
         except ActionConflictError as exc:
             self._send_error(str(exc), status=409, error_code="action_conflict")
