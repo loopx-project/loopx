@@ -848,6 +848,43 @@ def execute_turn_run_once(
                 host_dispatch_turn_key=host_dispatch_turn_key,
             )
 
+        from ..capabilities.context_strategy import (
+            record_candidate_session_binding_for_epoch_reset,
+            resolve_context_strategy_config,
+            restore_session_binding_on_unsettled_epoch_reset,
+        )
+
+        strategy_config = resolve_context_strategy_config(
+            cli_mode=getattr(args, "context_strategy_mode", None),
+            cli_json=getattr(args, "context_strategy_json", None),
+            registry_path=registry_path,
+            goal_id=args.goal_id,
+            decision=decision if isinstance(decision, Mapping) else None,
+        )
+        planned_session_info = payload.get("session") if isinstance(payload.get("session"), Mapping) else {}
+        planned_context_policy = (
+            planned_session_info.get("context_policy")
+            if isinstance(planned_session_info.get("context_policy"), Mapping)
+            else {}
+        )
+        planned_binding_scope = str(
+            planned_context_policy.get("binding_scope") or getattr(args, "session_scope", "agent")
+        )
+        planned_turn_key = str(transaction.get("turn_key") or "") or None
+        on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
+        if args.execute and strategy_config.get("mode") == "auto":
+            def _record_candidate_doc(written_doc: dict[str, Any]) -> None:
+                record_candidate_session_binding_for_epoch_reset(
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    session_scope=planned_binding_scope,
+                    candidate_document=written_doc,
+                    candidate_turn_key=planned_turn_key,
+                )
+
+            on_candidate_session_stored = _record_candidate_doc
+
         if args.host == "codex-app-server":
             native_admission = (goal_admission or FirstPartyHostGoalAdmission.for_plan(
                 registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref,
@@ -866,6 +903,7 @@ def execute_turn_run_once(
                 goal_admission=goal_admission,
                 current_launch_decision=current_launch_decision,
                 run_codex_cli_host=run_codex_cli_host,
+                on_session_stored=on_candidate_session_stored,
             )
 
             def resolve_built_in_session_binding(
@@ -911,6 +949,7 @@ def execute_turn_run_once(
                         bind_heartbeat_settlement_receipt,
                         host_dispatch_turn_key=transaction["turn_key"],
                     ) if native_dsh_dispatch else None),
+                    on_session_stored=on_candidate_session_stored,
                 )
             if dsh_operation or (not getattr(args, "dsh_runner", None)
                                  and (payload.get("session") or {}).get("action") == "resume"):
@@ -1036,6 +1075,7 @@ def execute_turn_run_once(
             scheduler=scheduler if args.execute else None,
             post_settlement=(configured_post_settlement(
                 payload, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
+                runtime_root=runtime_root, project=project, context_strategy_config=strategy_config,
             ) if args.execute else None),
             admit_start=admit_managed_start if args.execute else None,
             confirm_start=managed_cadence.confirm if args.execute else None,
@@ -1049,6 +1089,16 @@ def execute_turn_run_once(
             semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
             **({"host_input_renderer": None} if unmeasurable_host_input else {}),
         )
+        if args.execute and strategy_config.get("mode") == "auto":
+            restore_session_binding_on_unsettled_epoch_reset(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                session_scope=planned_binding_scope,
+                strategy_config=strategy_config,
+                turn_result=result,
+                candidate_turn_key=planned_turn_key,
+            )
         if args.execute:
             if result.get("status") == "committed":
                 publish_settled_replan_successor(

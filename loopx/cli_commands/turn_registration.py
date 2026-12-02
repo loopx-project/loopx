@@ -472,3 +472,19 @@ def _add_turn_decision_arguments(
         dest="available_capabilities",
         action="append",
     )
+    parser.add_argument(
+        "--context-strategy-mode",
+        choices=["off", "auto"],
+        default=None,
+        help=(
+            "Opt-in autonomous context working-set strategy mode (default off; "
+            "auto piggybacks KeepRaw / FoldToReceipt / EpochReset proposals onto "
+            "continuation/settlement Turns with HostCapabilities and Core gates)."
+        ),
+    )
+    parser.add_argument(
+        "--context-strategy-json",
+        type=json.loads,
+        default=None,
+        help="Optional context-strategy threshold and policy parameters JSON (default-off).",
+    )
