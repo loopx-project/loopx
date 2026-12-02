@@ -241,7 +241,7 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Scenario | Required composition evidence |
 | --- | --- |
 | Same work across entries | Ordinary, wait, replan, Stop, interruption/replay retain obligations, original identity, once-only settlement and no duplicate Host work. Common rules change in one place after migration; native/plain controls remain. |
-| Globally linked Goal | With separate shared and source runtimes, resolve the Goal's source before quota admission or a Turn command. Stop checks, execution preparation, pending recovery and original receipt and journal reads use that source. Honor an explicit runtime override and reject a missing linked source before any guarded work. |
+| Globally linked Goal | With separate shared and source runtimes, resolve the Goal's source before quota admission, a Turn command or Turn-bound writeback. Stop checks, execution preparation, pending recovery and original receipt and journal reads use that source. Honor an explicit runtime override and reject a missing linked source before any guarded work. |
 | Changed budget or evidence | Reconsider choice/confirmation for the same state with a different remaining budget. Refuted key expectations affect real work; supporting evidence may justify continuation. |
 | Multiple signals and optional capabilities | Preserve original trigger/discharge rules; full review absorbs local evidence without another mandatory Controller, global user gate or per-tool reflection. |
 | Stale, conflicting, late and unknown evidence | Reject wrong scopes/revisions. Forecasts precede results and revisions retain history; late evidence belongs to the original experiment, pending is not zero, and future facts are not backfilled. |
@@ -252,6 +252,16 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
 
 For an existing Todo-bound Turn, `turn plan` and `turn run-once` read the original heartbeat receipt through the same selection owner as `quota should-run`. A pending dependency keeps the original Todo's closeout command and blocks Host dispatch. An admitted attached heartbeat without a Host journal retains its original quota recovery command. An explicit replacement Todo produces `heartbeat_receipt_identity_conflict`. After closeout, the original Turn stays closed and a fresh Turn can select the successor. [File and SQLite regression](../../../tests/test_quota_bound_wait_recovery.py)
+
+`refresh-state` uses the same source resolution before settlement admission
+and post-writeback hook selection. File and SQLite close the linked heartbeat
+at the original guard and replay it through the existing source command with
+zero debit. The shared runtime receives the configured projection while the
+source retains the Turn guard. A missing source refuses writeback, and an
+explicit runtime override retains its existing precedence.
+[Linked closeout regression](../../../tests/test_quota_bound_wait_recovery.py)
+Direct execution-loss closeout can use the default runtime from its lifecycle
+registry. [Lifecycle closeout regression](../../../tests/control_plane/test_execution_loss_closeout_cli.py)
 
 App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.
 
