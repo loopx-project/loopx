@@ -81,7 +81,8 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
 # Retired from Core-only suppression once Explore CLI ships via RESEARCH_DISTRIBUTION.
 # Full-install selected commands bypass the eager full-CLI facade while
 # preserving standalone-core distribution checks and install-hint refusals.
-_WORKSPACE_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_WORKSPACE_CHAT_COMMANDS = frozenset({"chat", "chat-endpoint", "dashboard"})
+_WORKSPACE_COMMANDS = _WORKSPACE_CHAT_COMMANDS | {"serve-status"}
 _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 	{
 		"explore",
@@ -93,7 +94,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
 		"external-evidence",
 		"agent-turn-recall",
 	}
-) | _WORKSPACE_COMMANDS
+) | _WORKSPACE_CHAT_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
 _CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
@@ -1427,9 +1428,14 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 				"this command is unavailable in the standalone core; "
 				"install the matching loopx-workspace wheel in this environment"
 			)
-		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+		if command == "serve-status":
+			from .cli_commands.support_control import register_serve_status_command
 
-		register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+			register_serve_status_command(subparsers)
+		else:
+			from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+
+			register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "version":
 		version_exports = sys.modules.get("loopx.cli_commands")
