@@ -15,7 +15,6 @@ import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideSt
 import {PROGRESS_RESULT_CLASSES} from "./replan_history.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "./delivery_outcome.ts";
 import {EXPLORE_RESULT_ATTACHMENT_SCHEMA} from "../capabilities/explore_context_delivery.ts";
-import {groupExploreMeasurements, normalizeExploreMeasurements} from "../capabilities/explore_measurements.ts";
 
 const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
@@ -410,12 +409,16 @@ function metaGoalCitations(
   return refs;
 }
 
-function settledMeasurementPreview(writeback: JsonObject, byteBudget: number): JsonObject | undefined {
+type ExploreMeasurements = typeof import("../capabilities/explore_measurements.ts");
+
+function settledMeasurementPreview(
+  writeback: JsonObject, byteBudget: number, measurements: ExploreMeasurements,
+): JsonObject | undefined {
   const attachment = objectOrNull(writeback.explore_result);
   if (attachment?.schema_version !== EXPLORE_RESULT_ATTACHMENT_SCHEMA || attachment.status !== "confirmed"
     || typeof attachment.node_id !== "string" || !Array.isArray(attachment.measurements)) return undefined;
   try {
-    const comparisons = groupExploreMeasurements(normalizeExploreMeasurements(
+    const comparisons = measurements.groupExploreMeasurements(measurements.normalizeExploreMeasurements(
       attachment.measurements, attachment.measurement_context, attachment.execution_observation));
     const preview: JsonObject = {node_id: attachment.node_id, comparisons: []};
     const visible = preview.comparisons as JsonObject[];
@@ -434,7 +437,7 @@ function settledMeasurementPreview(writeback: JsonObject, byteBudget: number): J
 }
 
 function metaGoalEvidencePreview(
-  recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, includeMeasurements = false,
+  recorded: MetaGoalDecision, scoped: JsonObject[], settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
 ): JsonObject[] {
   if (recorded.goal.resolution) return [];
   let remainingBytes = META_GOAL_MEASUREMENT_BYTES;
@@ -443,8 +446,8 @@ function metaGoalEvidencePreview(
       result_class: objectOrNull(row.progress_observation)?.result_class ?? null};
     // Only the writeback returned by the settlement owner can supply values.
     // A later standalone Explore finding can reuse its Turn ID.
-    const measurement = includeMeasurements && remainingBytes > 0
-      ? settledMeasurementPreview(writeback, remainingBytes) : undefined;
+    const measurement = measurements && remainingBytes > 0
+      ? settledMeasurementPreview(writeback, remainingBytes, measurements) : undefined;
     if (measurement) {
       remainingBytes -= Buffer.byteLength(JSON.stringify(measurement)) + 1;
       preview.measurement_preview = measurement;
@@ -504,7 +507,8 @@ function todoMetaGoal(
 }
 
 function projectTodoMetaGoals(
-  rows: JsonObject[], request: JsonObject, goal: string, agent: string, settled: SettledTodoWork | undefined,
+  rows: JsonObject[], request: JsonObject, goal: string, agent: string,
+  settled: SettledTodoWork | undefined, measurements?: ExploreMeasurements,
 ): JsonObject[] {
   if (!rows.some(row => metaGoalTodoId(row) !== undefined)) return [];
   const scoped = orderedDecisionRows(rows, request.goal_facts, true);
@@ -518,7 +522,7 @@ function projectTodoMetaGoals(
   }
   return displayed.map(recorded => ({
     ...metaGoalView(recorded),
-    evidence: metaGoalEvidencePreview(recorded, scoped, settled, true),
+    evidence: metaGoalEvidencePreview(recorded, scoped, settled, measurements),
     ...(!settled && !recorded.goal.resolution ? {evidence_unavailable: true} : {}),
   }));
 }
@@ -908,6 +912,10 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
     return projectReplanContext(request);
   }
   const checked = new Map<JsonObject, JsonObject | null>();
+  // Only a scoped meta-goal projection with a readable settlement source
+  // displays measurements. Ordinary context reads share this entry point.
+  const measurements = request.operation === "project"
+    ? await import("../capabilities/explore_measurements.ts") : undefined;
   return projectReplanContext(request, row => {
     if (checked.has(row)) return checked.get(row) ?? null;
     const source = objectOrNull(row._source_facts);
@@ -922,10 +930,12 @@ export async function readAndProjectReplanContext(value: unknown): Promise<JsonO
     const sourceWriteback = matched ? writeback : null;
     checked.set(row, sourceWriteback);
     return sourceWriteback;
-  });
+  }, measurements);
 }
 
-export function projectReplanContext(value: unknown, settled?: SettledTodoWork): JsonObject {
+export function projectReplanContext(
+  value: unknown, settled?: SettledTodoWork, measurements?: ExploreMeasurements,
+): JsonObject {
   const request = requireJsonObject(value, "replan context request");
   if (request.operation === "validate") return validateReplanContext(request.context);
   if (request.operation !== "project" && request.operation !== "resolve" && request.operation !== "review_evidence" &&
@@ -1079,7 +1089,7 @@ export function projectReplanContext(value: unknown, settled?: SettledTodoWork):
   const followthrough = agent
     ? decisionFollowthrough(rows, request.goal_facts, request.from_full_index === true, request.todo_items) : null;
   const todoMetaGoals = agent && request.todo_items != null
-    ? projectTodoMetaGoals(rows, request, goal, agent, settled) : [];
+    ? projectTodoMetaGoals(rows, request, goal, agent, settled, measurements) : [];
   // The selected review's source can add compact numerical readback. Keep the
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(entry => ({...entry,
