@@ -78,7 +78,13 @@ A paired CLI comparison kept 100 pending requests at the tail of the same settle
 | 1,000 | 809 / 990 | 577 / 765 |
 | 10,000 | 2,542 / 2,738 | 754 / 830 |
 
-An initial compatibility query repeatedly scanned the receiver's history for each batch of file names. The measured implementation uses one indexed point lookup per supplied file name. Directory enumeration and the separate Turn agenda still contribute to wall time. Large persistent backlogs and 100k incoming history remain to qualify.
+The first compatibility query repeatedly scanned the receiver's history for each batch of file names. The measured implementation uses one indexed point lookup per supplied file name. Directory enumeration and the separate Turn agenda still contribute to wall time.
+
+A 100k rehearsal used identical synthetic evidence and 100 outstanding requests on one local disk. On a dedicated Effect worker, the indexed layout completed all six warm CLI reads with p50/p95 of 1.36/1.53 s. It returned the same 100 expected request IDs over five pages. The pre-index SQLite layout exhausted the existing 10 s response budget on both isolated attempts. No baseline p95 was available.
+
+A shared-worker rehearsal with separate Goal registries reproduced a coupled failure. The pre-index receiver scan timed out, and the indexed reader timed out while recording reads and projecting the Turn agenda. Direct Node attribution completed the indexed pending lookup in about 0.27 s and the agenda in about 0.62 s. A separate trace of the pre-index scan spent most sampled self time opening and reading legacy files. The mixed-store startup and recovery case remains open.
+
+In a separate sustained exchange, 100 registered Agents ran three waves at eight concurrent calls. All 300 requests were adopted and returned to their original requester. The receiver backlog returned to the same 100 parked requests after each wave. Exchange p95 ranged from 3.78 to 4.64 s. Requester consumption and live Host delivery require separate evidence. A 1k pre-index cold copy and validation rehearsal took 18 s on the local disk. The capture was dominated by copy and validation work. The 100k cold migration and the original File comparison and pump gates remain open.
 
 ### Core peer mailbox measurements
 
