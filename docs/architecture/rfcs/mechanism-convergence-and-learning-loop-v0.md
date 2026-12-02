@@ -566,6 +566,20 @@ with a trial adapter. Durable product role generations, product adapter
 recovery, Workbench integration, and comparable outcome and full-cost
 evidence remain open.
 
+The headless variant ran Codex CLI 0.172.0 `exec` and `exec resume` through the
+same `generic-cli` trial boundary. Each File and SQLite case used five native
+processes, with separate Controller and Worker session IDs and three resumes.
+The Controller received the C1 input, read the provisional artifact, requested
+a correction, and read the revised artifact. The Worker used the same working
+directory with workspace-only permissions. Its tools could update the artifact
+and were denied read and write access to a synthetic file outside that directory.
+An independent Core validator accepted the corrected artifact with one debit
+per backend. Replay returned the original receipt without launching a Host.
+A counterfactual validator rejected the same artifact on both backends with
+zero debit. The native processes used deterministic loopback model responses.
+This qualifies the headless transport for the trial. The product adapter still
+needs to own role selection, durable binding, and recovery.
+
 ### C1 same-session warm continuation
 
 Four File arms used the native Codex App server 0.172.0 with GPT-5.6-Sol at
