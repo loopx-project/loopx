@@ -1274,6 +1274,31 @@ def test_mailbox_storage_full_preserves_error_code_and_rolls_back(tmp_path):
         assert db.execute("SELECT body FROM messages").fetchall() == [("committed",)]
 
 
+def test_first_mailbox_request_can_retry_after_schema_write_fails(scenario, monkeypatch, capsys):
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.entrypoint import main
+
+    root, registry, brief, *_ = scenario
+    brief_path = root / "first-peer-request.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    send = ("--peer-agent-id", "reviewer", "--operation-id", "first-peer-request", "--brief-file", str(brief_path))
+    with monkeypatch.context() as exhausted:
+        exhausted.setattr(peer_mailbox, "_SCHEMA", "PRAGMA max_page_count=1;\n" + peer_mailbox._SCHEMA)
+        assert main([
+            "--runtime-root", str(root), "--registry", str(registry),
+            "manager-inbox", "request", "--goal-id", "delivery", "--agent-id", "builder", *send,
+        ]) == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["ok"] is False and "SQLITE_FULL" in failure["error"]
+    assert not (_root(root) / peer_mailbox.DATABASE).parent.exists()
+    assert cli(root, registry, "reviewer", "read")["items"] == []
+
+    committed = cli(root, registry, "builder", "request", *send)
+    assert committed["replayed"] is False
+    assert cli(root, registry, "builder", "request", *send) == {**committed, "replayed": True}
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [committed["request_id"]]
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result

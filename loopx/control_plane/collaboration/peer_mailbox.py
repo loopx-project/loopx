@@ -87,7 +87,7 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
         staging = Path(temporary) / path.parent.name
         staging.mkdir(mode=0o700)
         database = staging / path.name
-        with closing(sqlite3.connect(database)) as db, db:
+        with _connection(database, create=True) as db:
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
             _ensure_receiver_index(db)
@@ -102,11 +102,11 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
 
 
 @contextmanager
-def _connection(path: Path, *, write: bool = False):
-    mode = "rw" if write else "ro"
+def _connection(path: Path, *, write: bool = False, create: bool = False):
+    mode = "rwc" if create else "rw" if write else "ro"
     try:
         with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True)) as db, db:
-            if write:
+            if write or create:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
             yield db

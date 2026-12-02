@@ -90,6 +90,8 @@ A separate cold File-to-SQLite-to-File rehearsal used real CLI and bound MCP pro
 
 A disk-exhaustion rehearsal with installed Core put only the mailbox database on a disposable 40 MiB volume. After the volume reported no free space, sending a request, reporting a result and acknowledging a return all failed with SQLite's `SQLITE_CANTOPEN` in this setup. After freeing space, the durable request and result rows matched the pre-failure snapshot and a fresh bound MCP session read the original token. Replaying all three operations preserved one row per message and one terminal consumption. A separate regression caps the database page count, verifies the `SQLITE_FULL` error name and checks that the partial write rolls back.
 
+The same failure handling applies to the first request in an empty runtime. SQLite initializes the database in a staging directory. A schema write failure leaves no published database or visible request, and the caller receives the SQLite error name. A CLI regression exhausts the database page budget during initialization, restores it, and retries the original operation. The receiver sees one request with a stable ID.
+
 A paired CLI comparison kept 100 pending requests at the tail of the same settled history and verified identical first-page IDs before and after offline indexing. The table reports p50 and nearest-rank p95 in milliseconds across six warm reads per layout on one local temporary volume. Each call started a fresh CLI and reused a running Effect worker.
 
 | Settled requests before 100 pending | Without index p50 / p95 | With index p50 / p95 |
