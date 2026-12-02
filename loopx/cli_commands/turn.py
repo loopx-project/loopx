@@ -375,7 +375,7 @@ def _handle_turn_command_scoped(
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
             )
-            if delegated_context is not None:
+            if delegated_context:
                 # Invocation material shares normal capture/delivery. It is not a
                 # capability observation, another decision or a new read command.
                 for key in ("required_reads", "contexts"):
@@ -486,7 +486,9 @@ def _handle_turn_command_scoped(
                 inspect_plan=(args.turn_command == "plan" and not args.include_transaction_detail
                               and output_format(args) == "json"),
             )
-            if delegated_context and delegated_context.get("request_subject") is not None:
+            if delegated_context is not None and (
+                getattr(args, "execute", False) or delegated_context.get("request_subject") is not None
+            ):
                 import json
                 # Private operation metadata stays outside model input. A resumed
                 # Turn keeps this locator and its original captured request.
