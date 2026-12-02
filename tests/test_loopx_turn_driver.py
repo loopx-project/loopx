@@ -993,6 +993,34 @@ def test_turn_help_omits_legacy_agent_loop_entrypoint() -> None:
     assert "turn" in output.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        (["--host", "codex-cli", "--dsh-context-pages"], "--dsh-context-pages requires the ordinary DSH SDK host"),
+        (
+            ["--dsh-operation-module", "relative.js", "--dsh-runner", "unused.py"],
+            "--dsh-operation-module requires the dsh SDK host without --dsh-runner",
+        ),
+        (
+            ["--dsh-operation-module", "relative.js", "--dsh-runner", "unused.py", "--dsh-context-pages"],
+            "--dsh-context-pages requires the ordinary DSH SDK host",
+        ),
+    ],
+)
+def test_dsh_cli_rejects_conflicting_transport_options_before_launch(tmp_path, capsys, options, error):
+    project, runtime, registry = _write_live_fixture(tmp_path)
+    code = cli_main([
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "dsh", "--project", str(project), "--no-global-sync", "--execute", *options,
+    ])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 1 and payload["error"] == error
+    assert payload["effects"]["host_invoked"] is False
+    assert payload["effects"]["quota_spent"] is False
+
+
 def test_turn_plan_resumes_only_a_matching_session_binding() -> None:
     payload = build_loopx_turn_plan(
         _envelope(),
