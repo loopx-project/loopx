@@ -6,7 +6,10 @@ import test from "node:test";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 
-import { readReceiptLogSnapshot as read } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
+import {
+  isDeeplyFrozenReceiptLogRecords,
+  readReceiptLogSnapshot as read,
+} from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
 
 async function fixture(run: (path: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "loopx-receipt-history-"));
@@ -353,5 +356,29 @@ test("peer-preserving retention keeps alternating logs warm without thrashing or
     const grownPeer = (await read(peer, undefined, [], tight))!;
     assert.equal(grownPeer.records[0], tightPeer1.records[0]);
     assert.equal(grownPeer.records.at(-1)?.id, "peer-new");
+  });
+});
+
+test("certifies only reader-owned deeply frozen record arrays", async () => {
+  await fixture(async (path) => {
+    await writeFile(path, JSON.stringify({ code_refs: { pr_ref: "owner/repo#7" } }) + "\n");
+    const committed = (await read(path))!;
+    assert.equal(isDeeplyFrozenReceiptLogRecords(committed.records), true);
+    assert.equal(Object.isFrozen(committed.records[0].code_refs), true);
+
+    const shallowCopy = Object.freeze([...committed.records]);
+    assert.equal(isDeeplyFrozenReceiptLogRecords(shallowCopy), false);
+
+    const externalShallowFrozen = Object.freeze([
+      Object.freeze({ code_refs: { pr_ref: "owner/repo#7" } }),
+    ]);
+    assert.equal(isDeeplyFrozenReceiptLogRecords(externalShallowFrozen), false);
+
+    // Unterminated valid tail rows are also recursively frozen by decodeLine.
+    await appendFile(path, JSON.stringify({ code_refs: { pr_ref: "owner/repo#8" } }));
+    const withTail = (await read(path))!;
+    assert.equal(withTail.unterminatedRecordLine, 2);
+    assert.equal(isDeeplyFrozenReceiptLogRecords(withTail.records), true);
+    assert.equal(Object.isFrozen(withTail.records[1].code_refs), true);
   });
 });

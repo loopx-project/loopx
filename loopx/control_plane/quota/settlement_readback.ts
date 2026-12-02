@@ -3,7 +3,10 @@ import {isDeepStrictEqual} from "node:util";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 
-import { readReceiptLogSnapshot } from "../runtime/receipt_log_snapshot.ts";
+import {
+  isDeeplyFrozenReceiptLogRecords,
+  readReceiptLogSnapshot,
+} from "../runtime/receipt_log_snapshot.ts";
 import {
   committedGoalRolloutEvents,
   heartbeatReceiptsFromEvents,
@@ -396,8 +399,8 @@ function freezeIndexedBuckets(index: Map<string, JsonObject[]>): void {
 }
 
 function indexEventsByTurn(events: readonly JsonObject[]): ReadonlyMap<string, readonly JsonObject[]> {
-  const frozen = Object.isFrozen(events);
-  if (frozen) {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(events);
+  if (cacheable) {
     const cached = eventsByTurnCache.get(events);
     if (cached !== undefined) return cached;
   }
@@ -413,7 +416,7 @@ function indexEventsByTurn(events: readonly JsonObject[]): ReadonlyMap<string, r
       event,
     );
   }
-  if (frozen) {
+  if (cacheable) {
     freezeIndexedBuckets(eventsByTurn);
     eventsByTurnCache.set(events, eventsByTurn);
   }
@@ -421,8 +424,8 @@ function indexEventsByTurn(events: readonly JsonObject[]): ReadonlyMap<string, r
 }
 
 function indexRunsRecords(runs: readonly JsonObject[]): CachedRunsIndex {
-  const frozen = Object.isFrozen(runs);
-  if (frozen) {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(runs);
+  if (cacheable) {
     const cached = runsIndexCache.get(runs);
     if (cached !== undefined) return cached;
   }
@@ -452,7 +455,7 @@ function indexRunsRecords(runs: readonly JsonObject[]): CachedRunsIndex {
     }
   }
   const result: CachedRunsIndex = { runsByTurn, runsByEffectRef, runPositions };
-  if (frozen) {
+  if (cacheable) {
     freezeIndexedBuckets(runsByTurn);
     freezeIndexedBuckets(runsByEffectRef);
     runsIndexCache.set(runs, result);

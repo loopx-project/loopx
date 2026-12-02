@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { completionDependencyCycles } from "./completion_dependency.ts";
 
 import { readGoalRolloutEventSnapshotWithStat } from "../rollout_receipt_log.ts";
-import type { ReceiptLogStat } from "../runtime/receipt_log_snapshot.ts";
+import {
+  isDeeplyFrozenReceiptLogRecords,
+  type ReceiptLogStat,
+} from "../runtime/receipt_log_snapshot.ts";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { monitorScopeGeneration, normalizeMonitorChangeScope } from "./monitor_scope.ts";
@@ -349,8 +352,8 @@ interface PrMergedEvent {
 const prMergedEventsCache = new WeakMap<readonly unknown[], readonly PrMergedEvent[]>();
 
 function prMergedEvents(rolloutEvents: readonly unknown[]): readonly PrMergedEvent[] {
-  const frozen = Object.isFrozen(rolloutEvents);
-  if (frozen) {
+  const cacheable = isDeeplyFrozenReceiptLogRecords(rolloutEvents);
+  if (cacheable) {
     const cached = prMergedEventsCache.get(rolloutEvents);
     if (cached !== undefined) return cached;
   }
@@ -360,7 +363,7 @@ function prMergedEvents(rolloutEvents: readonly unknown[]): readonly PrMergedEve
     if (!PR_MERGED_EVENT_KINDS.has(normalizedString(event.event_kind))) continue;
     result.push({ event, refs: rolloutEventPrRefs(event) });
   }
-  if (frozen) {
+  if (cacheable) {
     Object.freeze(result);
     prMergedEventsCache.set(rolloutEvents, result);
   }

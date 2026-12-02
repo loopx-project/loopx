@@ -61,6 +61,24 @@ const MAX_RETAINED_LOGS = 4;
 const prefixes = new Map<string, Prefix>();
 let retainedBytes = 0;
 const decoding = new Map<string, { bytes: Buffer; result: Promise<ReceiptLogSnapshot> }>();
+const deeplyFrozenRecords = new WeakSet<readonly JsonObject[]>();
+
+function certifyDeeplyFrozenRecords(records: JsonObject[]): readonly JsonObject[] {
+  const frozen = Object.freeze(records);
+  deeplyFrozenRecords.add(frozen);
+  return frozen;
+}
+
+/**
+ * True only for record arrays produced and recursively frozen by this snapshot
+ * reader. Callers must not treat `Object.isFrozen(array)` alone as proof that
+ * nested record objects are immutable.
+ */
+export function isDeeplyFrozenReceiptLogRecords(
+  records: readonly unknown[],
+): records is readonly JsonObject[] {
+  return deeplyFrozenRecords.has(records as readonly JsonObject[]);
+}
 
 export interface ReadReceiptLogSnapshotOptions {
   readonly maxRetainedBytes?: number;
@@ -200,7 +218,7 @@ async function parseThrough(
     }
   }
   return Object.freeze({
-    records: Object.freeze(records),
+    records: certifyDeeplyFrozenRecords(records),
     recordLines: Object.freeze(recordLines),
     malformedLines: Object.freeze(malformedLines),
     firstErrorLine, lines, unterminatedRecordLine: null,
@@ -455,7 +473,7 @@ async function parseSnapshot(
   if (!tail.trim()) return prefix;
   try {
     return Object.freeze({
-      records: Object.freeze([...prefix.records, decodeLine(tail, schemaVersion)]),
+      records: certifyDeeplyFrozenRecords([...prefix.records, decodeLine(tail, schemaVersion)]),
       recordLines: Object.freeze([...prefix.recordLines, prefix.lines + 1]),
       malformedLines: prefix.malformedLines,
       firstErrorLine: prefix.firstErrorLine,
