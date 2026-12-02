@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
 import {createInterface} from "node:readline";
-import {mkdir} from "node:fs/promises";
+import {mkdir, readFile} from "node:fs/promises";
 import {resolve} from "node:path";
 import {resolveTestPython} from "../../../../scripts/test-python.mjs";
 import {launchBrowser, loadPlaywright, waitForHttp} from "../../../../examples/dashboard-browser-smoke-support.mjs";
@@ -11,7 +11,7 @@ import {launchBrowser, loadPlaywright, waitForHttp} from "../../../../examples/d
 process.env.LOOPX_PERSONAL_WORKSPACE_PACKAGED = "1";
 const {repoRoot, outputDir, port, startServer} = await import("../../../../examples/personal-workspace-browser/fixture.mjs");
 const {openWorkspacePage} = await import("../../../../examples/personal-workspace-browser/scenario-context.mjs");
-const child = spawn(resolveTestPython({repoRoot}), ["-u", "apps/presentation/dashboard/smoke/conversation-history-http-fixture.py", "--manager", "--find"],
+const child = spawn(resolveTestPython({repoRoot}), ["-u", "apps/presentation/dashboard/smoke/conversation-history-http-fixture.py", "--manager", "--find", "--cancelled"],
   {cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"]});
 const exited = once(child, "exit"), lines = createInterface({input: child.stdout});
 const iterator = lines[Symbol.asyncIterator]();
@@ -47,6 +47,32 @@ try {
     }});
     const {page, api} = workspace;
     await page.getByRole("navigation", {name: zh ? "管家视图" : "Manager view"}).getByRole("button", {name: /^(Chat|对话)$/}).click();
+    const save = page.locator(".personal-conversation-download");
+    async function download(format) {
+      const event = page.waitForEvent("download");
+      await save.getByRole("button", {name: format, exact: true}).click();
+      const result = await event;
+      assert.equal(await result.failure(), null);
+      return readFile(await result.path(), "utf8");
+    }
+    await save.locator("summary").click();
+    const partial = JSON.parse(await download("JSON"));
+    assert.equal(partial.history_incomplete, true);
+    assert(partial.messages.some(message => message.text === "Current public report"));
+    assert(!partial.messages.some(message => message.text === "Earlier public report"));
+    assert(!JSON.stringify(partial).includes("Unrelated conversation"));
+    const partialMarkdown = await download("Markdown");
+    await page.getByText(zh ? "已取消排队" : "Cancelled before starting", {exact: true}).waitFor();
+    const cancelled = partial.messages.find(message => message.text === "Do not execute this cancelled instruction.");
+    assert(cancelled, "The original cancelled input remains in the transcript");
+    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 1});
+    assert.deepEqual({json: cancelled.queue_input_cancelled === true,
+      markdown: partialMarkdown.includes('"queue_input_cancelled":true')},
+      {json: true, markdown: true}, "Both downloads must preserve the real cancellation receipt shown by the timeline");
+    assert.equal(partial.messages.find(message => message.text === "Current public report").queue_input_cancelled, false);
+    assert.match(partialMarkdown, /History incomplete: true/);
+    for (const message of partial.messages) assert(partialMarkdown.includes(message.text));
+    await save.locator("summary").click();
     const toggle = page.getByRole("button", {name: zh ? "查找对话" : "Find in conversation", exact: true});
     await toggle.click();
     const input = page.getByRole("searchbox", {name: zh ? "查找已加载消息" : "Find in loaded messages"});
@@ -59,6 +85,23 @@ try {
     await page.getByRole("button", {name: zh ? "重试读取" : "Retry history", exact: true}).click();
     await bar.getByRole("status").filter({hasText: "2 / 3"}).waitFor();
     assert.equal(await active.getAttribute("data-timeline-id"), retained, "Backfill preserves the selected original message");
+    await save.locator("summary").click();
+    const complete = JSON.parse(await download("JSON"));
+    assert.equal(complete.history_incomplete, false);
+    assert.equal(complete.messages.length, 6, "Exports all loaded messages, not just Find matches");
+    assert(complete.messages.some(message => message.text === "Earlier public report"));
+    assert(complete.messages.some(message => message.text.endsWith("Keep the lunar evidence. 保留原始证据。")));
+    assert(!JSON.stringify(complete).includes("Unrelated conversation"));
+    const completeMarkdown = await download("Markdown");
+    for (const message of complete.messages) assert(completeMarkdown.includes(message.text));
+    await page.evaluate(() => {window.savedCreateObjectURL = URL.createObjectURL; URL.createObjectURL = () => {throw new Error("synthetic download failure");};});
+    await save.getByRole("button", {name: "JSON", exact: true}).click();
+    await save.getByRole("alert").waitFor();
+    await page.evaluate(() => {URL.createObjectURL = window.savedCreateObjectURL; delete window.savedCreateObjectURL;});
+    const retry = JSON.parse(await download("JSON"));
+    assert.deepEqual(retry.messages, complete.messages);
+    assert.equal(await save.getByRole("alert").count(), 0);
+    await save.locator("summary").click();
     // Reopen the timeline after the complete read to exercise folded history.
     await page.locator(".personal-goal-link").first().click();
     await page.locator(".personal-manager-link").click();
@@ -120,6 +163,17 @@ try {
     await page.setViewportSize({width: 390, height: 844});
     assert(await page.locator("body").evaluate(body => body.scrollWidth <= innerWidth + 1));
     await page.screenshot({path: resolve(outputDir, `conversation-find-${locale}-mobile.png`), animations: "disabled"});
+    await save.locator("summary").click();
+    for (const width of [1200, 390]) {
+      await page.setViewportSize({width, height: 844});
+      for (const format of ["JSON", "Markdown"]) {
+        const bounds = await save.getByRole("button", {name: format, exact: true}).boundingBox();
+        assert(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width && bounds.y >= 0 && bounds.y + bounds.height <= 844);
+      }
+      assert(await page.locator("body").evaluate(body => body.scrollWidth <= innerWidth + 1));
+      await page.screenshot({path: resolve(outputDir, `conversation-download-${locale}-${width}.png`), animations: "disabled"});
+    }
+    await save.locator("summary").click();
     await input.fill("[no such literal message]");
     await bar.getByRole("status").filter({hasText: zh ? "没有匹配消息" : "No matching messages"}).waitFor();
     assert.equal(await active.count(), 0);
@@ -134,7 +188,7 @@ try {
     await page.getByRole("navigation", {name: zh ? "管家视图" : "Manager view"}).getByRole("button", {name: /^(Chat|对话)$/}).click();
     assert.equal(await input.count(), 0, "Changing the conversation discards its private search");
     assert.equal(api.turnRequests.length, 0);
-    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 0});
+    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 1});
     await workspace.close(); workspace = null;
   }
   console.log("conversation-find: packaged HTTP/store, en/zh, full-text expansion, navigation/wrap, literal no-match, scope reset, narrow layout and zero writes passed");

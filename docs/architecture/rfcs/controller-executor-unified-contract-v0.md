@@ -4,7 +4,7 @@
 
 - **RFC status:** Accepted, existing contract. Router, binding-unit and session-discovery/shared-environment extensions are proposed.
 - **Supersedes / closes:** none
-- **Delivery maturity:** The single-worker EdgeBench entry is merged. #8484 qualifies a generic dual-role Turn on C1. Cross-admission continuity, multi-case benefit and conversation adoption remain open.
+- **Delivery maturity:** The single-worker EdgeBench entry is merged. The [closed dual-role prototype](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) ran on the former C1 branch. The [product CLI at `6760bd90c3`](https://github.com/loopx-project/loopx/blob/6760bd90c3037ae0ff6fa4407d404789be7f1dac/loopx/cli_commands/turn_registration.py) has no Controller/Worker topology selector. Cross-admission continuity, multi-case benefit and conversation adoption remain open.
 - **Authors / owners:** LoopX maintainers; control-plane and runtime owners
 - **Created:** 2026-10-27
 - **Last normative revision:** 2026-11-17
@@ -1107,10 +1107,7 @@ flowchart TB
 
 **First consumer and reference.** Run the public Turn provider through EdgeBench.
 Keep standard `heartbeat-resume` with its ordinary quota decision as the reference.
-At a new admission, select `--turn-topology single-worker` or `controller-worker`
-on the same benchmark entry. The standalone product entry is
-`loopx turn run-once --host codex-cli --execution-mode isolated-headless --topology controller-worker`.
-Single worker remains the default. The capability and its recovery belong to Turn.
+The prototype selected the topology at admission. Its benchmark and product CLI switches belong to the historical experiment. Verify the available product options with `loopx turn run-once --help`. Single worker remains the default. The capability and its recovery belong to Turn.
 The benchmark adapter supplies the profile, task validator and judge settings.
 [Single-worker integration](https://github.com/loopx-project/loopx/pull/8480) ·
 [Product provider and experiment controls](https://github.com/loopx-project/loopx/pull/8484)
