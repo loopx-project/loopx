@@ -773,36 +773,63 @@ def context_strategy_turn_registration(
                 "instructions": [],
                 "result_fields": {},
             }
-        state = read_context_strategy_state(
-            runtime_root,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            session_scope=session_scope,
-        )
-        pending = _as_dict(state.get("pending_handoff")) or None
         route = _as_dict(payload.get("route"))
         selected_todo = _as_dict(route.get("selected_todo"))
         todo_id = str(selected_todo.get("todo_id") or "")
         planned_mode = context_policy.get("mode")
-        if pending is not None:
-            if (
-                pending.get("adopted_operator") == "EpochReset"
-                and planned_mode is not None
-                and planned_mode != "fresh"
-            ):
-                pending = None
-            else:
-                valid, _reason = verify_staged_handoff_provenance(
-                    pending,
-                    runtime_root=runtime_root,
-                    goal_id=goal_id,
-                    agent_id=agent_id,
-                    todo_id=todo_id,
-                    session_scope=session_scope,
-                    host_id=host_id,
-                )
-                if not valid:
+        planned_tx = _as_dict(payload.get("transaction"))
+        planned_turn_key = str(planned_tx.get("turn_key") or "") or None
+
+        pending: dict[str, Any] | None = None
+        if strategy_config.get("finalize_auto_epoch_reset") is True:
+            final_ctx, verified_pending = prepare_planned_iteration_context_for_strategy(
+                runtime_root=runtime_root,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                todo_id=todo_id,
+                host=host_id,
+                requested_iteration_context="resume",
+                session_scope=session_scope,
+                strategy_config=strategy_config,
+                persist_backup=True,
+                candidate_turn_key=planned_turn_key,
+            )
+            state = read_context_strategy_state(
+                runtime_root,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                session_scope=session_scope,
+            )
+            if final_ctx == "fresh" and verified_pending is not None:
+                pending = verified_pending
+        else:
+            state = read_context_strategy_state(
+                runtime_root,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                session_scope=session_scope,
+            )
+            pending = _as_dict(state.get("pending_handoff")) or None
+            if pending is not None:
+                if (
+                    pending.get("adopted_operator") == "EpochReset"
+                    and planned_mode is not None
+                    and planned_mode != "fresh"
+                ):
                     pending = None
+                else:
+                    valid, _reason = verify_staged_handoff_provenance(
+                        pending,
+                        runtime_root=runtime_root,
+                        goal_id=goal_id,
+                        agent_id=agent_id,
+                        todo_id=todo_id,
+                        session_scope=session_scope,
+                        host_id=host_id,
+                    )
+                    if not valid:
+                        pending = None
+
         public_handoff = _public_safe_handoff_view(pending)
         contract = {
             "schema_version": CONTEXT_STRATEGY_CONTRACT_SCHEMA,
@@ -820,6 +847,7 @@ def context_strategy_turn_registration(
                 "active_epoch": contract["active_epoch"],
                 "handoff_delivered": public_handoff is not None,
                 "handoff_operator": public_handoff.get("adopted_operator") if public_handoff else None,
+                "handoff_sha256": public_handoff.get("handoff_sha256") if public_handoff else None,
             }
         }
         return {
@@ -966,9 +994,10 @@ def evaluate_and_commit_turn_context_strategy(
             and (not task_val or task_val.get("ok") is not False)
         )
 
-        # If this Turn itself settled a previously staged EpochReset fresh candidate,
+        # If this Turn actually delivered a staged EpochReset handoff onto a fresh session,
         # finalize adoption and clear the old-session rollback backup (#9717 alignment).
-        # If this Turn ran in resume mode (e.g. stale source rejected), retire the stale pending handoff.
+        # If the staged handoff was NOT delivered (e.g. rejected due to stale source or bypassed
+        # by an explicit non-handoff fresh/resume choice), record it as discarded rather than adopted.
         pending_prior = _as_dict(state.get("pending_handoff"))
         planned_mode = context_policy.get("mode")
         if (
@@ -976,7 +1005,17 @@ def evaluate_and_commit_turn_context_strategy(
             and pending_prior.get("status") == "staged_for_next_turn"
             and pending_prior.get("adopted_operator") == "EpochReset"
         ):
-            if planned_mode == "fresh" or planned_mode is None:
+            if "context_strategy_state" in plan:
+                cs_rb = _as_dict(plan.get("context_strategy_state"))
+                handoff_delivered_ok = (
+                    planned_mode == "fresh"
+                    and cs_rb.get("handoff_delivered") is True
+                    and cs_rb.get("handoff_sha256") == pending_prior.get("handoff_sha256")
+                )
+            else:
+                handoff_delivered_ok = planned_mode == "fresh" or planned_mode is None
+
+            if handoff_delivered_ok:
                 state["last_settled_epoch_reset"] = {
                     **pending_prior,
                     "status": "adopted_and_settled",

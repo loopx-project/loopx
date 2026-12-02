@@ -1146,3 +1146,208 @@ raise SystemExit(1)
     )
     assert persisted_after is not None
     assert persisted_after["session_id"] == "sess-newer-concurrent"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_late_rollout_append_after_fresh_planning_falls_back_to_resume_and_rejects_adoption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """If native rollout appends after initial planning selects `fresh` but before context freeze,
+    the same `turn run-once` must restore `resume` on the original session, omit the handoff,
+    and record the staged EpochReset as discarded rather than `adopted_and_settled`.
+    """
+    import contextlib
+    import io
+    from loopx.cli import main as cli_main
+    import loopx.capabilities.turn_context as turn_context_mod
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    project, runtime, registry = _write_live_fixture(
+        tmp_path / provider,
+        provider=provider,
+        extra_agent_todo_lines=(
+            "- [ ] [P1] Implement Todo 2 after Todo 1 settles.",
+            "  <!-- loopx:todo todo_id=todo_fixture0002 status=open "
+            "task_class=advancement_task action_kind=fixture claimed_by=codex-fixture priority=P1 -->",
+            "- [ ] [P1] Implement Todo 3 after Todo 2 settles.",
+            "  <!-- loopx:todo todo_id=todo_fixture0003 status=open "
+            "task_class=advancement_task action_kind=fixture claimed_by=codex-fixture priority=P1 -->",
+        ),
+    )
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    codex_home = tmp_path / provider / "codex-home"
+    (codex_home / "sessions").mkdir(parents=True)
+    invocations_log = tmp_path / provider / "late_invocations.jsonl"
+    fake_codex = tmp_path / provider / "fake-codex"
+    fake_codex.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+codex_home = Path(os.environ["CODEX_HOME"])
+log_path = Path({str(invocations_log)!r})
+turn_idx = (len(log_path.read_text(encoding="utf-8").splitlines()) if log_path.exists() else 0) + 1
+is_resume = "resume" in args
+session_id = args[-2] if is_resume else f"sess-native-{{turn_idx}}"
+out_path = Path(args[args.index("--output-last-message") + 1])
+
+rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
+prior = rollout_path.read_text(encoding="utf-8") if rollout_path.exists() else ""
+blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx in (1, 2) else "done"
+rollout_path.write_text(prior + json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
+
+turn_key = ""
+for line in prompt.splitlines():
+    if line.startswith('{{"'):
+        turn_key = json.loads(line).get("turn_key") or ""
+        break
+
+proposal = ""
+if turn_idx in (1, 2):
+    proposal = json.dumps({{
+        "schema_version": "turn_context_strategy_proposal_v0",
+        "proposed_operator": "EpochReset",
+        "boundary_kind": "todo_settled",
+        "rationale": f"Todo {{turn_idx}} complete",
+        "failure_facts": [f"marker-fact-turn-{{turn_idx}}"],
+        "open_obligations": [f"todo-{{turn_idx + 1}}-obligation"],
+        "next_command": ["git", "status", "--short"],
+    }}, separators=(",", ":"))
+
+out_path.write_text(json.dumps({{
+    "schema_version": "loopx_turn_result_v0",
+    "turn_key": turn_key,
+    "result_kind": "validated_completion",
+    "completed_phases": ["host_execute", "typed_result"],
+    "classification": f"turn_{{turn_idx}}_done",
+    "recommended_action": "continue",
+    "next_action": "advance",
+    "delivery_batch_scale": "single_surface",
+    "delivery_outcome": "outcome_progress",
+    "vision_unchanged_reason": "aligned",
+    "path_delta_mode": "unchanged",
+    "agent_vision_json": "",
+    "progress_observation_json": "",
+    "replan_successor_json": "",
+    "summary": f"Turn {{turn_idx}} finished",
+    "work_evidence": ["ok"],
+    "validation_evidence": ["ok"],
+    "context_strategy_proposal_json": proposal,
+}}), encoding="utf-8")
+
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "turn_idx": turn_idx,
+        "argv": args,
+        "is_resume": is_resume,
+        "session_id": session_id,
+        "has_t1_handoff": "marker-fact-turn-1" in prompt,
+        "has_t2_handoff": "marker-fact-turn-2" in prompt,
+    }}) + "\\n")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o700)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    def _run_cli_turn(instance_id: str, *, iter_ctx: str = "resume") -> dict[str, object]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(
+                [
+                    "--registry",
+                    str(registry),
+                    "--runtime-root",
+                    str(runtime),
+                    "--format",
+                    "json",
+                    "turn",
+                    "run-once",
+                    "--host",
+                    "codex-cli",
+                    "--goal-id",
+                    "loopx-turn-fixture",
+                    "--agent-id",
+                    "codex-fixture",
+                    "--scheduler-owner",
+                    "outer_controller",
+                    "--session-scope",
+                    "agent",
+                    "--iteration-context",
+                    iter_ctx,
+                    "--turn-instance-id",
+                    instance_id,
+                    "--project",
+                    str(project),
+                    "--codex-bin",
+                    str(fake_codex),
+                    "--validation-command-json",
+                    json.dumps([sys.executable, "-c", "raise SystemExit(0)"]),
+                    "--validation-command-scope",
+                    "selected_todo",
+                    "--context-strategy-mode",
+                    "auto",
+                    "--no-global-sync",
+                    "--execute",
+                ]
+            )
+        out = json.loads(buf.getvalue())
+        assert rc == 0 and out["ok"] is True, out
+        return out
+
+    # Turn 1 settles Todo 1 on `sess-native-1` and stages EpochReset for Turn 2.
+    _run_cli_turn("late-t1")
+
+    # Inject a benign append to `rollout-sess-native-1.jsonl` AFTER initial planning
+    # already chose `fresh`, right when `attach_turn_context` begins assembling host input!
+    orig_attach = turn_context_mod.attach_turn_context
+    injected_once = {"done": False}
+
+    def _late_append_before_context_freeze(payload, **kwargs):
+        if not injected_once["done"]:
+            injected_once["done"] = True
+            assert payload["session"]["context_policy"]["mode"] == "fresh"
+            rollout_1 = codex_home / "sessions" / "rollout-sess-native-1.jsonl"
+            with rollout_1.open("a", encoding="utf-8") as fh:
+                fh.write('{"type":"event_msg","payload":{"text":"late benign append after planning"}}\n')
+        return orig_attach(payload, **kwargs)
+
+    monkeypatch.setattr(turn_context_mod, "attach_turn_context", _late_append_before_context_freeze)
+    t2_out = _run_cli_turn("late-t2")
+    monkeypatch.setattr(turn_context_mod, "attach_turn_context", orig_attach)
+
+    assert t2_out["status"] == "committed"
+    rows = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
+    assert rows[1]["is_resume"] is True
+    assert "resume" in rows[1]["argv"] and "sess-native-1" in rows[1]["argv"]
+    assert rows[1]["session_id"] == "sess-native-1"
+    assert rows[1]["has_t1_handoff"] is False
+
+    state_after_t2 = read_context_strategy_state(
+        runtime, goal_id="loopx-turn-fixture", agent_id="codex-fixture", session_scope="agent",
+    )
+    assert "last_settled_epoch_reset" not in state_after_t2
+    assert state_after_t2["last_invalidated_epoch_reset"]["status"] == "discarded_stale_source"
+    # Turn 2 itself proposed and staged a new EpochReset for Turn 3; now test explicit
+    # `--iteration-context fresh` when that Turn 2 rollout also changes before Turn 3:
+    # explicit `fresh` keeps `fresh` (`start_new`), omits stale handoff, and records discarded!
+    assert state_after_t2["pending_handoff"]["status"] == "staged_for_next_turn"
+    rollout_1 = codex_home / "sessions" / "rollout-sess-native-1.jsonl"
+    with rollout_1.open("a", encoding="utf-8") as fh:
+        fh.write('{"type":"event_msg","payload":{"text":"before explicit fresh turn 3"}}\n')
+
+    t3_out = _run_cli_turn("late-t3-explicit-fresh", iter_ctx="fresh")
+    assert t3_out["status"] == "committed"
+    rows = [json.loads(line) for line in invocations_log.read_text(encoding="utf-8").splitlines()]
+    assert rows[2]["is_resume"] is False
+    assert rows[2]["has_t2_handoff"] is False
+    state_after_t3 = read_context_strategy_state(
+        runtime, goal_id="loopx-turn-fixture", agent_id="codex-fixture", session_scope="agent",
+    )
+    assert "last_settled_epoch_reset" not in state_after_t3
+    assert state_after_t3["last_invalidated_epoch_reset"]["status"] == "discarded_stale_source"
