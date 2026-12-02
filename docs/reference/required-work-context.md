@@ -295,6 +295,14 @@ evidence and the complete operation/settlement contract before depending on them
 The original SHA-bound full recovery remains available; a selected page's EOF
 does not prove complete source delivery, model retention or fresh authority.
 
+If the local Effect runtime is unavailable during selection, the verified
+capture remains readable in full. The error returns a `recovery_command` that
+retries the original capture, selection and cursor after the runtime is
+restored. A native session can advance without changing the retry's source.
+
+选读时若本地 Effect 运行时不可用，仍可按原摘要读取完整捕获。运行时恢复后，使用返回的
+`recovery_command` 从原捕获、原选读范围和游标重试。原生会话推进后，重试仍读取原捕获。
+
 For an exact complete Turn bound to a Todo whose dated resume condition has
 fired, the starting selection puts the existing reopen and same-Turn guard
 commands and the current plan's obligations before the longer work context.
