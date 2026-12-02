@@ -1056,7 +1056,7 @@ def _host_result_stage(
             )
             # A failed retry must retain the original witness, including a
             # refusal after the earlier binding check but before native launch.
-            pinned_session = request.get("native_session_sha256")
+            pinned_session = (request.get("session") or {}).get("native_session_sha256")
             recovery_kind = "resume_session" if pinned_session is not None else host_observation.get("recovery_kind")
             if recovery_kind is not None:
                 journal["host_recovery"] = build_host_recovery_record(

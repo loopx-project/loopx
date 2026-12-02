@@ -50,11 +50,12 @@ class BuiltInHostError(RuntimeError):
 
 def bind_recovery_native_session(request: Mapping[str, Any], session_id: str | None) -> Mapping[str, Any]:
     """Check a saved native witness at launch and keep it out of the prompt."""
-    if "native_session_sha256" not in request:
+    session = request.get("session")
+    if not isinstance(session, Mapping) or "native_session_sha256" not in session:
         return request
-    if session_id is None or native_session_digest(session_id) != request["native_session_sha256"]:
+    if session_id is None or native_session_digest(session_id) != session["native_session_sha256"]:
         raise BuiltInHostError("failed_turn_native_session_binding_changed", failure_kind="contract_rejected")
-    return {field: value for field, value in request.items() if field != "native_session_sha256"}
+    return {**request, "session": {field: value for field, value in session.items() if field != "native_session_sha256"}}
 
 
 def require_host_failure_kind(value: str) -> str:

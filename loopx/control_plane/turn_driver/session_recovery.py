@@ -131,7 +131,9 @@ def assess_failed_turn_retry_request(
     if native_digest is not None:
         if session_binding is None or session_binding.get("native_session_sha256") != native_digest:
             return rejected("session_binding_identity_mismatch", "failed-Turn native session binding changed")
-        resolved["native_session_sha256"] = native_digest
+        # Dispatch may rebuild the original work source from its capture. The
+        # verified native thread belongs to the session selected for this attempt.
+        resolved["session"] = {**resolved["session"], "native_session_sha256": native_digest}
     return (
         resolved,
         {
