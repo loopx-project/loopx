@@ -203,7 +203,7 @@ class LaunchFinalizingHostRunner:
 class JournaledRoleHostRunner:
     """The native role adapter reports its process observations to the Turn owner."""
 
-    run: Callable[[Mapping[str, Any], Callable[[str, str], None], Callable[[str], None]], dict[str, Any]]
+    run: Callable[[Mapping[str, Any], Callable[[Mapping[str, Any]], None]], dict[str, Any]]
     profile_digest: str | None
     write_scope: str | None
     recover: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any] | None]
@@ -870,13 +870,12 @@ def _run_host_runner(
     *,
     runner: HostRunner,
     finalize_request: HostRequestFinalizer | None = None,
-    record_role_session: Callable[[str, str], None] | None = None,
-    record_controller_input: Callable[[str], None] | None = None,
+    record_role_observation: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if isinstance(runner, JournaledRoleHostRunner):
-        if finalize_request is not None or record_role_session is None or record_controller_input is None:
+        if finalize_request is not None or record_role_observation is None:
             raise ValueError("native role preview requires the original captured Turn and journal")
-        invoke = partial(runner.run, request, record_role_session, record_controller_input)
+        invoke = partial(runner.run, request, record_role_observation)
     elif isinstance(runner, LaunchFinalizingHostRunner):
         invoke = partial(runner.run, request, finalize_request)
     else:
@@ -970,16 +969,11 @@ def _host_result_stage(
 
         rejected_launch = None
 
-        def record_role_session(role: str, native_id: str) -> None:
+        def record_role_observation(fields: Mapping[str, Any]) -> None:
             observation = journal.setdefault("codex_role_observation", {
                 "attempt": journal["host_attempt_count"], "sessions": {},
             })
-            sessions = observation["sessions"]
-            sessions[role] = native_id
-            persist_journal(journal)
-
-        def record_controller_input(digest: str) -> None:
-            journal["codex_role_observation"]["controller_input_sha256"] = digest
+            observation.update(fields)
             persist_journal(journal)
 
         try:
@@ -993,7 +987,7 @@ def _host_result_stage(
                         request,
                         runner=host_runner,
                         finalize_request=finalize_request,
-                        **({"record_role_session": record_role_session, "record_controller_input": record_controller_input}
+                        **({"record_role_observation": record_role_observation}
                            if isinstance(host_runner, JournaledRoleHostRunner) else {}),
                     )
                     if host_runner is not None

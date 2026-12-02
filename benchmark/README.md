@@ -164,9 +164,11 @@ of `work`. The worker forwards this option to the [product Turn
 entry](../docs/reference/protocols/loopx-turn-v0.md#repeatable-codex-cli-qualification).
 Use the same option with a pending Turn. The original Turn deadline stays bound
 to the product profile, while the worker enforces its current phase deadline.
-The worker receipt exposes the product result and independently validated
-settlement. Fixed local responses qualify execution and recovery. Outcome and
-complete-cost comparisons require matched studies.
+The worker receipt exposes the product result, independently validated
+settlement and per-role cumulative tokens from the original Turn. Read each
+role's last reported total once. Use `unobserved_usage_roles` for coverage.
+Fixed local responses qualify execution and recovery. Outcome and complete-cost
+comparisons require matched studies.
 
 ## Matched model provider routing
 

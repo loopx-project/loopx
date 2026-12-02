@@ -175,6 +175,20 @@ test("native role observations stay distinct and append-only in the original Hos
     await commitTurnJournal({path, journal: delivery("a".repeat(64))});
     await commitTurnJournal({path, journal: delivery("b".repeat(64))});
     await assert.rejects(commitTurnJournal({path, journal: both}), /Controller delivery can only advance/);
+    const observed = delivery("b".repeat(64));
+    const usage = (token_usage: Record<string, unknown>) => ({
+      ...observed, codex_role_observation: {...observed.codex_role_observation, token_usage},
+    });
+    const counters = {input_tokens: 10, output_tokens: 3, cached_input_tokens: 4};
+    await assert.rejects(commitTurnJournal({path, journal: usage({other: counters})}), /codex_role_observation_invalid/);
+    await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, cached_input_tokens: 11}})}),
+      /codex_role_observation_invalid/);
+    await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, input_tokens: 2 ** 53}})}),
+      /codex_role_observation_invalid/);
+    await commitTurnJournal({path, journal: usage({controller: counters})});
+    await assert.rejects(commitTurnJournal({path, journal: usage({controller: {...counters, output_tokens: 4}})}),
+      /Final native role usage and session observations are immutable/);
+    await assert.rejects(commitTurnJournal({path, journal: observed}), /Final native role usage and session observations are immutable/);
   } finally {
     await rm(root, {recursive: true, force: true});
   }

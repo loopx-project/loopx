@@ -16,7 +16,7 @@ from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 from tests.control_plane.host_process_fixture import write_python_host_fixture
 
 
-def _codex_fixture(root: Path, *, marker: str, expected: str, collide: bool) -> Path:
+def _codex_fixture(root: Path, *, marker: str, expected: str, collide: bool, reset_usage: bool) -> Path:
     source = r'''
 import json
 import os
@@ -38,12 +38,15 @@ session = worker_session if worker else controller_session
 with Path(__ACTIVITY__).open("a", encoding="utf-8") as stream:
     stream.write(json.dumps([session, "resume" in args]) + "\n")
 print(json.dumps({"type": "thread.started", "thread_id": session}), flush=True)
+print(json.dumps({"type": "turn.started"}), flush=True)
 if worker:
+    tokens = {"input_tokens": 30, "output_tokens": 12}
     assert "turn_key" not in prompt and "Worker return:" not in prompt
     marker = Path(__MARKER__)
     marker.write_text(__EXPECTED__, encoding="utf-8")
     result = {"finding": "The artifact is ready", "artifacts": [marker.as_posix()]}
 elif prompt.startswith("Worker return:"):
+    tokens = {"input_tokens": 20 if __RESET_USAGE__ else 120, "output_tokens": 45, "cached_input_tokens": 5}
     assert "resume" in args and args[-2] == controller_session
     packet = json.loads(prompt.rsplit("\n", 1)[1])
     assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
@@ -73,6 +76,7 @@ elif prompt.startswith("Worker return:"):
         store.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER)")
         store.execute("INSERT INTO threads VALUES (?, ?, 0)", (session, str(path)))
 else:
+    tokens = {"input_tokens": 60, "output_tokens": 15, "cached_input_tokens": 3}
     turn_key = re.search(r'"turn_key":"([^"]+)"', prompt).group(1)
     Path(__TURN_KEY__).write_text(turn_key)
     assert "You are the Controller" in prompt
@@ -80,10 +84,11 @@ else:
 
 output = Path(args[args.index("--output-last-message") + 1])
 output.write_text(json.dumps(result), encoding="utf-8")
-print(json.dumps({"type": "turn.completed"}), flush=True)
+print(json.dumps({"type": "turn.completed", "usage": tokens}), flush=True)
 '''
     replacements = {
         "__COLLIDE__": collide,
+        "__RESET_USAGE__": reset_usage,
         "__ACTIVITY__": str(root / "native-actions.jsonl"),
         "__MARKER__": marker,
         "__EXPECTED__": expected,
@@ -95,7 +100,7 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("case", ["accepted", "rejected", "aliased_session", "scope_mismatch", "recovered"])
+@pytest.mark.parametrize("case", ["accepted", "rejected", "aliased_session", "scope_mismatch", "recovered", "usage_reset"])
 def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider, case):
     smoke = runpy.run_path(str(Path(__file__).resolve().parents[2] / "examples/loopx-turn-codex-cli-e2e-smoke.py"))
     project, runtime, workspace, registry = smoke["_write_fixture"](tmp_path, turn_count=1)
@@ -111,7 +116,8 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     registry.write_text(registry.read_text().replace('"docs/**"', '"work/**"'))
     smoke["initialize_canonical_source_fixture"](runtime, goal, state_path=goal_state, provider=provider)
     native_marker = smoke["_marker_value"](1)
-    executable = _codex_fixture(tmp_path, marker=marker, expected=native_marker, collide=case == "aliased_session")
+    executable = _codex_fixture(tmp_path, marker=marker, expected=native_marker, collide=case == "aliased_session",
+        reset_usage=case == "usage_reset")
     validator_marker = smoke["_marker_value"](2) if case == "rejected" else native_marker
     argv = smoke["_base_argv"](registry=registry, runtime=runtime, workspace=workspace, codex_bin=executable,
         model=None, timeout_seconds=25, expected_marker=validator_marker, turn_instance_id="first-party-roles")
@@ -154,7 +160,7 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     assert "codex_role_observation" in json.loads(first), completed
     observed = json.loads(first)["codex_role_observation"]
     scenarios = {"accepted": ("committed", 0, 1), "rejected": ("failed", 1, 0),
-        "aliased_session": ("failed", 1, 0), "recovered": ("committed", 0, 1)}
+        "aliased_session": ("failed", 1, 0), "recovered": ("committed", 0, 1), "usage_reset": ("committed", 0, 1)}
     status, exit_code, spent = scenarios[case]
     assert code == exit_code and completed["status"] == status, completed
     assert observed["attempt"] == 1 and smoke["_quota_spend_count"](runtime) == spent
@@ -171,9 +177,17 @@ def test_c3_uses_first_party_codex_role_preview(tmp_path, monkeypatch, provider,
     else:
         assert observed["sessions"] == {"controller": "controller-session", "worker": "worker-session"}
         assert completed["codex_role_preview"]["observed_roles"] == ["controller", "worker"]
+        expected_usage = {"worker": {"input_tokens": 30, "output_tokens": 12}}
+        if case != "usage_reset":
+            expected_usage["controller"] = {"input_tokens": 120, "output_tokens": 45, "cached_input_tokens": 5}
+        assert observed["token_usage"] == completed["codex_role_preview"]["token_usage"] == expected_usage
+        assert completed["codex_role_preview"]["unobserved_usage_roles"] == (["controller"] if case == "usage_reset" else [])
         for rendered in (render_loopx_turn_execution_markdown(completed),
                          render_loopx_turn_journal_inspection_markdown(inspection)):
             assert "- native_roles_observed: controller, worker" in rendered
+            assert '- worker_token_usage: {"input_tokens": 30, "output_tokens": 12}' in rendered
+            if case == "usage_reset":
+                assert "- unobserved_usage_roles: controller" in rendered
             assert all(native_id not in rendered for native_id in observed["sessions"].values())
         assert calls == [["controller-session", False], ["worker-session", False], ["controller-session", True]]
     index = argv.index("--turn-instance-id")

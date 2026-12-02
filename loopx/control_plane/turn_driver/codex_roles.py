@@ -38,6 +38,25 @@ def _object_schema(fields: dict[str, Any]) -> dict[str, Any]:
 _WORKER_RESULT = _object_schema({"finding": {"type": "string"},
     "artifacts": {"type": "array", "items": {"type": "string"}}})
 
+_TOKEN_COUNTERS = (
+    "input_tokens", "output_tokens", "cached_input_tokens",
+    "cache_write_input_tokens", "reasoning_output_tokens",
+)
+
+
+def _observe_role_tokens(value: object, previous: dict[str, int] | None) -> dict[str, int] | None:
+    """Keep a proven cumulative total, with missing or reset usage left unknown."""
+    if previous is None or not isinstance(value, Mapping):
+        return None
+    counters = {field: value[field] for field in _TOKEN_COUNTERS if field in value}
+    if any(type(count) is not int or not previous.get(field, 0) <= count <= 2**53 - 1
+           for field, count in counters.items()):
+        return None
+    inputs, outputs = counters.get("input_tokens"), counters.get("output_tokens")
+    if inputs is None or outputs is None or not (inputs or outputs) or counters.get("cached_input_tokens", 0) > inputs:
+        return None
+    return counters
+
 
 def _toml(value: Any) -> str:
     if isinstance(value, dict):
@@ -107,8 +126,7 @@ def run_codex_roles(
     request: Mapping[str, Any], *, workspace: Path, codex_bin: str,
     model: str | None, reasoning_effort: str | None, timeout_seconds: float, write_scope: str,
     profile_digest: str,
-    admission: FirstPartyHostGoalAdmission, record_session: Callable[[str, str], None],
-    record_controller_input: Callable[[str], None],
+    admission: FirstPartyHostGoalAdmission, record_observation: Callable[[Mapping[str, Any]], None],
 ) -> dict[str, Any]:
     """Keep role IO native and leave task acceptance and settlement with Core."""
     if request.get("schema_version") != "loopx_turn_host_request_v1":
@@ -131,6 +149,8 @@ def run_codex_roles(
     decision_schema = _object_schema({"instruction": {"type": ["string", "null"]},
         "result": {"anyOf": [result_schema, {"type": "null"}]}})
     sessions: dict[str, str] = {}
+    role_tokens: dict[str, dict[str, int] | None] = {}
+    role_token_floors: dict[str, dict[str, int]] = {}
 
     def check_running() -> None:
         remaining()
@@ -145,16 +165,20 @@ def run_codex_roles(
         previous = sessions.get(role)
         observed = completed = None
         native_error = None
+        usage, starts, usage_stream_valid = None, 0, True
 
         def observe(line: str) -> None:
-            nonlocal observed, completed, native_error
+            nonlocal observed, completed, native_error, usage, starts, usage_stream_valid
             if native_error is not None:
                 return
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                if line.strip():
+                    usage_stream_valid = False
                 return
             if not isinstance(event, dict):
+                usage_stream_valid = False
                 return
             if candidate := codex_cli_event_session_id(event):
                 if (observed not in (None, candidate) or previous not in (None, candidate)
@@ -162,14 +186,21 @@ def run_codex_roles(
                     native_error = "codex_role_session_identity_changed"
                     return
                 if observed is None and previous is None:
-                    record_session(role, candidate)
                     sessions[role] = candidate
+                    record_observation({"sessions": dict(sessions)})
                 observed = candidate
-            if event.get("type") == "turn.completed":
+            kind = event.get("type")
+            if kind == "turn.started":
+                starts += 1
+                usage_stream_valid = usage_stream_valid and observed is not None and not completed
+            elif kind == "turn.completed":
                 if observed is None or completed:
                     native_error = "codex_role_native_completion_ambiguous"
                     return
                 completed = True
+                usage = event.get("usage") if starts == 1 else None
+            elif not isinstance(kind, str) or kind == "turn.failed":
+                usage_stream_valid = False
 
         events = HostOutputLines(observe)
         with tempfile.TemporaryDirectory(prefix="loopx-codex-role-") as directory:
@@ -190,6 +221,13 @@ def run_codex_roles(
             if (status["outcome"] != "exited" or status["returncode"] != 0 or not status["output_complete"]
                     or not events.complete or not completed):
                 raise BuiltInHostError("codex_role_native_completion_unconfirmed")
+            floor = role_token_floors.setdefault(role, {})
+            tokens = _observe_role_tokens(usage if usage_stream_valid and starts == 1 else None,
+                floor if role_tokens.get(role, {}) is not None else None)
+            role_tokens[role] = tokens
+            if tokens is not None:
+                # An omitted optional counter does not erase its earlier lower bound.
+                floor.update(tokens)
             with os.fdopen(open_regular_capture(output), "rb") as stream:
                 data = stream.read(131073)
             if len(data) > 131072:
@@ -215,6 +253,7 @@ def run_codex_roles(
                 raise ValueError("Controller returned an ambiguous decision")
             if not worker_returned and result.get("result_kind") in MATERIAL_HOST_RESULT_KINDS:
                 raise ValueError("Controller material result requires a Worker return")
+            record_observation({"token_usage": {role: tokens for role, tokens in role_tokens.items() if tokens is not None}})
             return normalize_codex_result(request, result)
         if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 16000:
             raise ValueError("Controller returned an invalid scoped instruction")
@@ -224,7 +263,7 @@ def run_codex_roles(
         # The exact native user message identifies this delivery even when
         # successive Worker reports have identical content.
         message = f"Worker return:\nDelivery reference: {uuid.uuid4().hex}\n{report}"
-        record_controller_input(hashlib.sha256(message.encode()).hexdigest())
+        record_observation({"controller_input_sha256": hashlib.sha256(message.encode()).hexdigest()})
         worker_returned = True
 
 

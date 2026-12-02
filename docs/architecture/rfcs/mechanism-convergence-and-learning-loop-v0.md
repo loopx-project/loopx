@@ -94,6 +94,9 @@ verified independent rejection, one debit on success, and receipt replay
 without new model requests. On SQLite, after Core exited before recording the
 result, the worker found the original Turn by its instance ID and resumed at
 validation without a new model request. This qualifies the shared entrypoint.
+The same Turn retains each role's reported cumulative tokens as a stable
+measurement. Success, independent rejection, and recovery preserve the
+attribution. Incomplete reports stay unobserved.
 Matched accepted outcomes and complete costs remain to be measured.
 
 ### 4.4 Composition this design adds

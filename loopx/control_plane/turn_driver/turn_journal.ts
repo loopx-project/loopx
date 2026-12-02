@@ -582,6 +582,23 @@ function projectRecoveryAudit(value: unknown): TurnRecoveryAudit | null {
   };
 }
 
+function validCodexRoleTokenUsage(value: unknown, sessions: JsonObject): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const fields = ["input_tokens", "output_tokens", "cached_input_tokens",
+    "cache_write_input_tokens", "reasoning_output_tokens"];
+  return Object.entries(value).every(([role, raw]) => {
+    if (!Object.hasOwn(sessions, role)) return false;
+    const tokens = asObject(raw);
+    const inputs = tokens.input_tokens;
+    const outputs = tokens.output_tokens;
+    return typeof inputs === "number" && typeof outputs === "number"
+      && (inputs > 0 || outputs > 0)
+      && Object.entries(tokens).every(([field, count]) => fields.includes(field)
+        && typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+        && (field !== "cached_input_tokens" || count <= inputs));
+  });
+}
+
 function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boolean {
   const host = asObject(plan.host);
   if (!Object.hasOwn(host, "codex_role_preview")) return !Object.hasOwn(journal, "codex_role_observation");
@@ -592,7 +609,9 @@ function validCodexRoleObservation(journal: JsonObject, plan: JsonObject): boole
   const sessions = asObject(observation.sessions);
   const keys = Object.keys(sessions);
   const hasControllerInput = Object.hasOwn(observation, "controller_input_sha256");
-  return Object.keys(observation).length === (hasControllerInput ? 3 : 2)
+  const hasUsage = Object.hasOwn(observation, "token_usage");
+  return Object.keys(observation).length === 2 + Number(hasControllerInput) + Number(hasUsage)
+    && (!hasUsage || validCodexRoleTokenUsage(observation.token_usage, sessions))
     && (!hasControllerInput || (Object.hasOwn(sessions, "worker")
       && typeof observation.controller_input_sha256 === "string"
       && /^[0-9a-f]{64}$/.test(observation.controller_input_sha256)))

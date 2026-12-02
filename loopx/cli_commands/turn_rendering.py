@@ -213,8 +213,18 @@ def _codex_role_preview_lines(payload: dict[str, object]) -> list[str]:
         return []
     observed = role_preview.get("observed_roles")
     roles = ", ".join(role for role in observed if role in ("controller", "worker")) if isinstance(observed, list) else ""
-    return [f"- native_role_attempt: {role_preview.get('attempt') or 'not started'}",
-            f"- native_roles_observed: {roles or 'none'}"]
+    lines = [f"- native_role_attempt: {role_preview.get('attempt') or 'not started'}",
+             f"- native_roles_observed: {roles or 'none'}"]
+    token_usage = role_preview.get("token_usage")
+    if isinstance(token_usage, dict):
+        for role in ("controller", "worker"):
+            counters = token_usage.get(role)
+            if isinstance(counters, dict):
+                lines.append(f"- {role}_token_usage: {json.dumps(counters, sort_keys=True)}")
+    unobserved = role_preview.get("unobserved_usage_roles")
+    if isinstance(unobserved, list) and unobserved:
+        lines.append(f"- unobserved_usage_roles: {', '.join(role for role in unobserved if role in ('controller', 'worker'))}")
+    return lines
 
 
 def render_loopx_turn_execution_markdown(payload: dict[str, object]) -> str:
