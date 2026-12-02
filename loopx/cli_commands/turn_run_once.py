@@ -344,11 +344,18 @@ def execute_turn_run_once(
             ) -> Mapping[str, Any]:
                 # Launching an independent validator is a new command. A
                 # cached host result does not renew its execution authority.
+                # Non-completion writeback accepts a version advance in the
+                # captured lease generation. Completing the Todo uses exact CAS.
+                allows_renewal = result.get("result_kind") in (
+                    LoopXTurnResultKind.VALIDATED_PROGRESS.value,
+                    LoopXTurnResultKind.REPAIR_REQUIRED.value,
+                    LoopXTurnResultKind.REPLAN_REQUIRED.value,
+                )
                 if not active_task_lease_matches_prepared_receipt(
                     runtime_root=runtime_root, goal_id=args.goal_id,
                     todo_id=validation_todo_id, agent_id=args.agent_id,
                     prepared_lease=validation_lease,
-                    allow_same_generation_lease_renewal=False,
+                    allow_same_generation_lease_renewal=allows_renewal,
                 ):
                     return {
                         "status": "unavailable",

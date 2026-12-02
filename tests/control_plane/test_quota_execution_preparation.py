@@ -18,6 +18,7 @@ from loopx.control_plane.runtime.time import now_utc, utc_isoformat
 from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
 from loopx.control_plane.quota.execution_preparation import (
     RefreshTaskLeaseUnavailable,
+    active_task_lease_matches_prepared_receipt,
     apply_selected_todo_execution_preparation,
     guard_first_writeback_execution,
     prepared_lease_receipt_fields,
@@ -1489,6 +1490,12 @@ def test_same_generation_lease_renewal_admits_open_todo_writeback_and_rejects_mi
     settlement = make_settlement(prepared_lease=prepared, prepared_lease_required=True)
     stale_proof = {"idempotency_key": f"{AGENT}-execution", "expected_version": 1}
     renewed_proof = {"idempotency_key": f"{AGENT}-execution", "expected_version": 3}
+    validator_lease = dict(
+        runtime_root=tmp_path / "runtime", goal_id=GOAL, todo_id=TODO,
+        agent_id=AGENT, prepared_lease=prepared,
+    )
+    assert active_task_lease_matches_prepared_receipt(**validator_lease, allow_same_generation_lease_renewal=True)
+    assert not active_task_lease_matches_prepared_receipt(**validator_lease, allow_same_generation_lease_renewal=False)
 
     assert run_guard(
         requested_proof=stale_proof,
