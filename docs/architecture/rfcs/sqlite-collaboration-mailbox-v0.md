@@ -2,7 +2,7 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** SQLite is the default for new same-runtime Core peer mail on `main` ([#9880](https://github.com/loopx-project/loopx/pull/9880)). The receiver index and snapshot validation are proposed in [#9924](https://github.com/loopx-project/loopx/pull/9924).
+- **Delivery maturity:** SQLite is the default for new same-runtime Core peer mail on `main` ([#9880](https://github.com/loopx-project/loopx/pull/9880)). The receiver index, snapshot validation and v3 result read receipts are proposed in [#9924](https://github.com/loopx-project/loopx/pull/9924).
 - **Language mirror:** [中文版](sqlite-collaboration-mailbox-v0.zh-CN.md) is the semantic mirror.
 
 The implementation sections record observed behavior. The remaining rollout and performance thresholds are proposals for review.
@@ -57,6 +57,28 @@ The next local scaling step is to bound Turn agenda discovery by unresolved work
 For a local peer request bound to an exact Goal instance, the agenda can omit history once SQLite records receiver settlement and a valid terminal requester acknowledgement for each result. A confirmed terminal acknowledgement proves the requester received that result. An original-conversation handoff, an older unverified store, a controlled request or a request with linked evidence still uses receipt observation. Changes to the request, result or acknowledgement invalidate the SQLite projection. A new link invalidates it before the linked evidence is written. Exact reads retain their original receipt checks.
 
 New databases create the agenda indexes with the mailbox. Readers use the existing scan on older layouts. The cold converter can rebuild the indexes on a fresh destination after checking the retained receiver and result chain, and leaves the original store available for rollback. Upgrade the processes that publish mail, consume results and link evidence together before putting the converted copy into service. Compatibility filenames remain part of discovery. SQLite keysets avoid decoding verified closed messages and their receipt bodies.
+
+### Local result read receipts
+
+New mailboxes use schema v3. On an exact Goal, a result page commits its SQLite delivery receipts in one short transaction before returning any read token. The receipt belongs to the requesting Agent, result key and Turn. A replay in that Turn returns the same token. A later Turn may refresh the receipt. A terminal acknowledgement checks the observed receipt in the same transaction that records consumption. A transport-only read can record delivery but grants no new bound read token.
+
+The Goal lifetime fence covers authorization and receipt commit. The SQLite page transaction replaces the per-result File mutation locks for its rows. Prepare and verify receipts before taking the writer lock. Conditional writes check that the result remains unconsumed and the observed receipt is still current. A same-Turn replay that changes no receipt does not take the writer lock. If one write fails, the SQLite receipts in that page roll back together. Mixed pages still record legacy File results through their own locks. A response can be retried after either backend commits, using the same Turn and cursor. Existing requests, decisions and external return channels keep their current contracts. Acknowledged writes use FULL synchronization. Schema v0–v2 mailboxes keep their existing receipt path until cold conversion.
+
+### Order of multi-Agent work
+
+First qualify the complete local handoff with two Agents and an installed Host. The product cycle is dependency check, adoption or explicit refusal, lease-backed work, return to the original requester and independent acceptance. Recover from a lost response, worker restart and a superseded lease without resending the request, executing work twice or binding the result to a sibling Turn. Once the transport is recoverable, qualify automatic wake and readback on the existing conversation surfaces.
+
+Next qualify capacity with a lagging receiver and noisy-neighbor workloads. Use oldest unprocessed age, successful collaboration cycles, SQLite busy responses and commit tail latency to decide whether one writer is the limit. Make the limits and recovery visible through the existing product surfaces. Consider workspace isolation only after measuring that it protects a quiet workspace at equivalent durability. Cross-workspace dependencies then need a durable relay and replayable destination acceptance under the original request key. Host failover adds authority generation and reconciliation of ambiguous external effects. These are separate acceptance gates.
+
+### SQLite result receipt pages
+
+An installed Core comparison changed the result receipt path on the same composition. Both versions used one rollback-journal database with FULL durability, 100,000 closed requests and 100 retained pending requests. The quiet team sent 24 requests per trial while six hot pairs ran on the shared store. The hot team had 100 registered Agents. The workload used bound MCP calls from send through consumption, with the product's built-in retries and no extra client retries.
+
+The candidate completed all three short trials. The reference completed two and returned `SQLITE_BUSY` during `read_context` in the other. In the two matched completions, quiet-team `read_peer_returns` p95 fell from 77 to 31 ms and from 62 to 30 ms. Full-cycle p95 was 530 to 508 ms and 390 to 423 ms. The candidate retained the old backlog, recorded exactly one terminal consumption per completed result, and passed SQLite integrity and foreign-key checks. Some agenda reads reported a partial projection while the store was busy.
+
+Both versions completed 120 quiet-team cycles in one longer paired trial. In the quiet team's active window, the hot team completed 303 cycles on the reference and 339 on the candidate. Quiet-team read p95 fell from 66 to 44 ms and full-cycle p95 fell from 517 to 481 ms. The reference and candidate reported 14 and 8 partial agendas respectively. The workload used the same local store and durability settings throughout. This trial qualifies the tested load, and larger active teams still need a capacity measurement.
+
+The stdio regression forces the second receipt write to fail. No receipt from that SQLite page remains after the failure. A successful retry survives an MCP restart with the same tokens, a later Turn rejects an older token, and a cold File export preserves the canonical Turn and token over an older view. Removing the transaction in a disposable copy leaves the first receipt behind and fails the same regression.
 
 ## Proposed transaction boundaries
 
@@ -220,7 +242,7 @@ With lock filenames omitted from both fixtures, the 10k p95 values were 8,143.18
 
 Eight concurrent callers sent 128 requests per trial to one Goal in three trials. The median of the three successful-send p99 values was 3.08 s for File and 2.46 s for SQLite. Each backend had one Goal-lock timeout in 384 sends. Retrying that operation with its original key produced 384 distinct requests on both backends. This measures local send and warm return-page costs. The 100k history, cold reads, provider dispatch and model-driven end-to-end latency remain open.
 
-The implementation includes an offline conversion command, `uv run --extra test python scripts/convert_peer_mailbox.py --source-snapshot SNAPSHOT --output NEW_DIRECTORY --to sqlite`. Supply a quiesced manager-context directory. Use `--to file` to reverse-export. Both directions write a new directory, keep the input, and preserve file-owned routes, assessments and turn receipts. Restore to the original runtime path when resuming path-bound cursors. The regression converts a conversation containing an acknowledged result and a pending update in both directions, reads it through the CLI, and rejects a conflicting return route. A separate CLI process from the pre-refactor checkout read exactly the pending update after reverse export. Production admission fencing and live cutover remain operator steps.
+The implementation includes an offline conversion command, `uv run --extra test python scripts/convert_peer_mailbox.py --source-snapshot SNAPSHOT --output NEW_DIRECTORY --to sqlite`. Supply a quiesced manager-context directory. Use `--to file` to reverse-export. Both directions write a new directory, keep the input and preserve file-owned routes and assessments. File receipts remain readable after import. Reverse export materializes the canonical SQLite delivery receipt with its original Turn and token. Restore to the original runtime path when resuming path-bound cursors. The regression converts a conversation containing an acknowledged result and a pending update in both directions, reads it through the CLI, and rejects a conflicting return route. A separate CLI process from the pre-refactor checkout read exactly the pending update after reverse export. Production admission fencing and live cutover remain operator steps.
 
 ### SQLite return-page follow-up
 
