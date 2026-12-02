@@ -29,7 +29,7 @@ from .codex_sessions import (
     _valid_session_id,
     codex_cli_session_binding as codex_cli_session_binding,
     load_codex_cli_session as load_codex_cli_session,
-    select_codex_cli_session,
+    _select_codex_cli_session_snapshot,
     codex_session_profile_digest,
     require_codex_session_profile,
     approved_codex_workspace_write_resume,
@@ -1041,11 +1041,9 @@ def run_codex_cli_host(
         raise ValueError("iteration context policy must be fresh or resume")
     fresh_iteration = context_policy.get("mode") == "fresh"
     session_scope = str(context_policy.get("binding_scope") or "todo")
-    if fresh_iteration and goal_admission is not None:
-        goal_admission.require_current()
-    binding = None if fresh_iteration else select_codex_cli_session(
+    selected_document, binding = _select_codex_cli_session_snapshot(
         runtime_root, lineage=lineage, session_scope=session_scope,
-        goal_admission=goal_admission,
+        goal_admission=goal_admission, fresh=fresh_iteration,
     )
     profile_digest = (codex_session_profile_digest(
         project=project, codex_bin=str(resolved),
@@ -1088,6 +1086,7 @@ def run_codex_cli_host(
                 lineage=lineage,
                 session_id=observed_session_id,
                 session_scope=session_scope,
+                expected_document=selected_document,
                 session_profile_digest=profile_digest,
                 goal_ref=exact_goal_ref,
             )
@@ -1103,6 +1102,7 @@ def run_codex_cli_host(
                 runtime_root,
                 lineage=lineage,
                 session_scope=session_scope,
+                expected_document=selected_document,
             )
 
         if goal_admission is None:
@@ -1217,7 +1217,7 @@ def run_codex_cli_host(
                 recovery_kind=("resume_session" if observed_session else None),
             )
         category = failures.category(complete=not output_observation_incomplete)
-        if session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
+        if binding is not None and session_scope == "todo" and returncode != 0 and category in SESSION_INVALIDATING_FAILURE_CATEGORIES:
             discard_session()
         if observed_session and (
             returncode == 0 or category not in SESSION_INVALIDATING_FAILURE_CATEGORIES
