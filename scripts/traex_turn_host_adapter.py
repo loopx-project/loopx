@@ -182,10 +182,10 @@ def run_traex(
     argv.extend(["--output-last-message", str(output_path)])
     if model:
         argv.extend(["-m", model])
-    argv.append(prompt)
+    argv.append("-")
     return run_capped_process(
         argv,
-        stdin=b"",
+        stdin=prompt.encode("utf-8"),
         cwd=workspace,
         timeout_seconds=max(1.0, timeout_seconds),
         output_limit_bytes=TRAEX_OUTPUT_LIMIT_BYTES,

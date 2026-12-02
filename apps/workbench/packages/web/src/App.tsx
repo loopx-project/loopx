@@ -107,6 +107,7 @@ import { AccessSettings } from './components/AccessSettings';
 import { PwaInstallPromotion, PwaInstallSettings } from './components/PwaInstall';
 import { LinkLoginNotice, useAuthKind } from './components/LinkLoginNotice';
 import { StewardPage } from './components/StewardPage';
+import { StewardSignalReview } from './components/StewardSignalReview';
 import { StewardOverview } from './components/StewardOverview';
 import { useLoopxStatus } from './loopx/use-status';
 import { needsYouGoalIds, sortGoalTree } from './loopx/status';
@@ -3256,6 +3257,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
 
         {/* Rows that wait for a decision, in the flow of the page rather than over it: a newer
             build to load, a just-archived thread to bring back. */}
+        {api && !api.demo && hostUp && !showcase && (onSteward || (view === 'thread' && !selectedId && !threadPending)) && (
+          <StewardSignalReview key={hostId ?? 'local'} api={api} refreshKey={todosKey} />
+        )}
         {newVersion && (
           <div className="notice-row" role="status">
             <span>{t('app.newVersion')}</span>

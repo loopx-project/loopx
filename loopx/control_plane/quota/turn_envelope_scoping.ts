@@ -490,10 +490,18 @@ export function scopeTurnGoalAcceptance(
   };
 }
 
+type ExploreColdReadBase = {
+  cliArgv: readonly string[];
+  registry: unknown;
+  runtimeRoot: unknown;
+  goalId: string;
+  agentId: string;
+};
+
 function compactExploreGraphBoilerplate(
   sources: unknown[],
   affordance: JsonObject,
-  coldReadCommand: string,
+  coldReadBase: ExploreColdReadBase,
 ): {sources: unknown[]; changed: boolean} {
   let changed = false;
   const next = sources.map(value => {
@@ -515,7 +523,10 @@ function compactExploreGraphBoilerplate(
       }
     }
     nextGraph.result_writeback_guidance_summary_only = true;
-    nextGraph.result_writeback_guidance_cold_read_command = coldReadCommand;
+    nextGraph.result_writeback_guidance_cold_read_command = exploreColdReadCommand({
+      ...coldReadBase,
+      todoId: nonEmptyString(content.todo_id),
+    });
     changed = true;
     return {...item, content: {...content, graph: nextGraph}};
   });
@@ -524,9 +535,8 @@ function compactExploreGraphBoilerplate(
 
 function compactExploreBoilerplateForNonExploreTurn(
   payload: JsonObject,
-  options: CompactSettlementOptions,
   exploreEnabled: boolean,
-  exploreColdRead: string,
+  coldReadBase: ExploreColdReadBase,
 ): JsonObject {
   if (exploreEnabled) return payload;
   const action = payload.effective_action;
@@ -538,7 +548,7 @@ function compactExploreBoilerplateForNonExploreTurn(
   const workContext = jsonObject(agent?.work_context);
   if (!interaction || !agent || !workContext || !Array.isArray(workContext.sources)) return payload;
   const knownExplore = exploreResultWritebackAffordance();
-  const updated = compactExploreGraphBoilerplate(workContext.sources, knownExplore, exploreColdRead);
+  const updated = compactExploreGraphBoilerplate(workContext.sources, knownExplore, coldReadBase);
   if (!updated.changed) return payload;
   return {
     ...payload,
@@ -574,35 +584,38 @@ export function compactRoutineSettlementPlan(
   const exploreEnabled = requiredCaps.has("explore");
   const cliArgv = options.cliArgv ?? ["loopx"];
   const todoId = nonEmptyString(object(payload.selected_todo).todo_id ?? identityObj.todo_id);
-  const exploreColdRead = exploreColdReadCommand({
+  const exploreColdReadBase: ExploreColdReadBase = {
     cliArgv,
     registry: options.registry ?? payload.registry,
     runtimeRoot: options.runtimeRoot ?? payload.runtime_root,
     goalId,
     agentId,
+  };
+  const exploreColdRead = exploreColdReadCommand({
+    ...exploreColdReadBase,
     todoId,
   });
 
   if (!isRoutineNormalRun(payload)) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
   const frontier = object(payload.goal_frontier_projection);
   if (Array.isArray(frontier.acceptance_gaps) && frontier.acceptance_gaps.length > 0) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
 
   const interaction = jsonObject(payload.interaction_contract);
   const cli = jsonObject(interaction?.cli_channel);
   const plan = jsonObject(cli?.settlement_plan);
   if (!interaction || !cli || !plan || !Array.isArray(plan.ordered_steps)) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
 
   const identity = object(plan.identity);
   const isTodoBound = identity.binding_kind === "todo"
     || (identity.binding_kind === undefined && nonEmptyString(identity.todo_id) !== null && identity.replan_obligation_id == null);
   if (!isTodoBound) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
 
   const knownExplore = exploreResultWritebackAffordance();
@@ -651,7 +664,7 @@ export function compactRoutineSettlementPlan(
   });
 
   if (!planChanged) {
-    return compactExploreBoilerplateForNonExploreTurn(payload, options, exploreEnabled, exploreColdRead);
+    return compactExploreBoilerplateForNonExploreTurn(payload, exploreEnabled, exploreColdReadBase);
   }
 
   let nextInteraction: JsonObject = {
@@ -669,7 +682,7 @@ export function compactRoutineSettlementPlan(
     const agent = jsonObject(interaction.agent_channel);
     const workContext = jsonObject(agent?.work_context);
     if (agent && workContext && Array.isArray(workContext.sources)) {
-      const updated = compactExploreGraphBoilerplate(workContext.sources, knownExplore, exploreColdRead);
+      const updated = compactExploreGraphBoilerplate(workContext.sources, knownExplore, exploreColdReadBase);
       if (updated.changed) {
         nextInteraction = {
           ...nextInteraction,
@@ -694,5 +707,5 @@ export function compactRoutineSettlementPlan(
   };
   return compactedExploreAttachment
     ? nextPayload
-    : compactExploreBoilerplateForNonExploreTurn(nextPayload, options, exploreEnabled, exploreColdRead);
+    : compactExploreBoilerplateForNonExploreTurn(nextPayload, exploreEnabled, exploreColdReadBase);
 }

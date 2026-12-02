@@ -36,6 +36,7 @@ from .control_plane.status.monitor_display_projection import (
 )
 from .control_plane.status.registry_health_projection import (
     SOURCE_REGISTRY_SHADOW_FINDINGS,
+    collect_global_registry_health,
 )
 from .control_plane.status.run_projection import (
     AGENT_LANE_PROGRESS_SCOPE,
@@ -802,25 +803,6 @@ def merge_global_registry_attention_findings(
         history_items=history_items,
         findings=findings,
         goal_id_filter=goal_id_filter,
-    )
-
-
-def collect_global_registry_health(
-    *,
-    registry_path: Path,
-    runtime_root: Path,
-    current_registry: dict[str, object],
-    include_member_ids: bool = False,
-) -> dict[str, object]:
-    from .control_plane.status.registry_health_projection import (
-        collect_global_registry_health as _collect_global_registry_health,
-    )
-
-    return _collect_global_registry_health(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        current_registry=current_registry,
-        include_member_ids=include_member_ids,
     )
 
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -19,7 +20,9 @@ from collections.abc import Mapping
 
 from benchmark.runtime.codex import (
     Execution,
+    LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     claim_ttl_seconds_from_env,
+    normalize_semantic_unit_fold_json,
     reject_retired_turn_display,
     prepare_codex_home,
     process_environment,
@@ -313,18 +316,50 @@ def interrupt_checkpoint_process(process, *, timeout: float = 10) -> int:
         _reap_child_process(process)
 
 
-def pending_turn(path: Path, turn_id: str, execution: Execution) -> dict:
+def _resolved_semantic_unit_fold(
+    execution: Execution,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    raw_fold = execution.semantic_unit_fold_json
+    if raw_fold is None and env is not None:
+        raw_fold = env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None
+    fold_json = normalize_semantic_unit_fold_json(raw_fold)
+    if fold_json is not None and execution.mode != "turn":
+        raise ValueError("semantic_unit_fold_json requires mode=turn")
+    fold_sha256 = (
+        hashlib.sha256(fold_json.encode("utf-8")).hexdigest()
+        if fold_json is not None
+        else None
+    )
+    return fold_json, fold_sha256
+
+
+def pending_turn(
+    path: Path,
+    turn_id: str,
+    execution: Execution,
+    env: Mapping[str, str] | None = None,
+) -> dict:
     """The caller holds the trial lock until the product returns or the wake exits."""
     from loopx.control_plane.runtime.document_io import atomic_write_private_json
 
     validator = execution.validation_receipt()
+    fold_json, fold_sha256 = _resolved_semantic_unit_fold(execution, env)
     if not path.exists():
-        pending = {"turn_instance_id": turn_id, **validator}
+        pending = {
+            "turn_instance_id": turn_id,
+            **validator,
+            "semantic_unit_fold_sha256": fold_sha256,
+            **({"semantic_unit_fold_json": fold_json} if fold_json is not None else {}),
+        }
         atomic_write_private_json(path, pending)
         return pending
     pending = read_json(path.read_text())
     if pending.get("validation_argv_sha256") != validator["validation_argv_sha256"]:
         raise ValueError("Pending Turn requires its original validation command")
+    # Historical pending records without semantic_unit_fold_sha256 default to omitted (None).
+    if pending.get("semantic_unit_fold_sha256") != fold_sha256:
+        raise ValueError("Pending Turn requires its original semantic_unit_fold configuration")
     return pending
 
 
@@ -340,6 +375,7 @@ def turn_command(
         address = ["--resume-turn-key", resume_turn_key, "--retry-failed-turn"]
     elif recover_instance:
         address = ["--resume-turn-instance-id", turn_id, "--retry-failed-turn"]
+    fold_json, _ = _resolved_semantic_unit_fold(execution, env)
     return loopx_command(env) + [
         "turn",
         "run-once",
@@ -373,6 +409,7 @@ def turn_command(
         "--validation-command-json",
         json.dumps(execution.validation_command),
         *(["--validation-command-scope", "selected_todo"] if execution.validation_command else []),
+        *(["--semantic-unit-fold-json", fold_json] if fold_json is not None else []),
         "--available-capability",
         "shell",
         "--available-capability",
@@ -602,6 +639,7 @@ def run_once(env: dict[str, str]) -> dict:
                             if env.get("LOOPX_NATIVE_CHILD_LIMIT") else None),
         official_stop_hook=stop_hook == "1",
         official_stop_hook_mode=stop_hook_mode,
+        semantic_unit_fold_json=(env.get(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV) or None),
     )
     request_admission = False
     if env.get("LOOPX_PROVIDER_REQUEST_ADMISSION", "off") != "off":
@@ -622,7 +660,11 @@ def run_once(env: dict[str, str]) -> dict:
     wake.mkdir(parents=True, exist_ok=False)
     stdout_path, stderr_path = host_output_paths(wake)
     home = Path(env["LOOPX_CODEX_HOME"])
-    env = process_environment(home, base=env)
+    env = process_environment(
+        home,
+        base=env,
+        semantic_unit_fold_json=execution.semantic_unit_fold_json,
+    )
     if env.get("LOOPX_RUNTIME_ROOT"):
         env["LOOPX_RUNTIME_ROOT"] = _normalize_runtime_root(
             env["LOOPX_RUNTIME_ROOT"], env["LOOPX_PROJECT"]
@@ -647,6 +689,7 @@ def run_once(env: dict[str, str]) -> dict:
         "turn_id": turn_id,
         "mode": execution.mode,
         **execution.validation_receipt(),
+        **execution.semantic_unit_fold_receipt(),
         "context": execution.context,
         "task_entry": execution.task_entry,
         **({"execution_observation": observation_producer}
@@ -837,7 +880,7 @@ def run_once(env: dict[str, str]) -> dict:
                     lock = wake_context.enter_context(try_exclusive_file_lock(pending_path))
                     if lock is None:
                         raise RuntimeError("Another benchmark wake owns the pending Turn")
-                    pending = pending_turn(pending_path, turn_id, execution)
+                    pending = pending_turn(pending_path, turn_id, execution, env=env)
                     receipt["turn_instance_id"] = pending["turn_instance_id"]
                 command = (
                     turn_command(
@@ -909,7 +952,23 @@ def run_once(env: dict[str, str]) -> dict:
                     temporary.write_text(json.dumps(receipt["planning"]))
                     temporary.replace(target)
                 elif execution.mode == "turn" and stage == "execute":
-                    result = read_json(stdout_path.read_text())
+                    raw_stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+                    try:
+                        result = read_json(raw_stdout)
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        stderr_tail = (
+                            " ".join(
+                                stderr_path.read_text(encoding="utf-8", errors="replace").split()
+                            )[-300:]
+                            if stderr_path.is_file()
+                            else ""
+                        )
+                        stdout_tail = " ".join(raw_stdout.split())[-200:]
+                        raise RuntimeError(
+                            "Turn CLI returned non-JSON output "
+                            f"(returncode={receipt.get('return_code')}, "
+                            f"stdout={stdout_tail!r}, stderr={stderr_tail!r})"
+                        ) from exc
                     receipt["turn_execution"] = result
                     receipt["ok"] = receipt["ok"] and result.get("ok") is True
                     if receipt["ok"]:

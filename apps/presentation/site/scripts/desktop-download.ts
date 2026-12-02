@@ -2,8 +2,8 @@
 // complete-set, manifest-last contract. This does not select updater channels.
 const repository = "https://github.com/loopx-project/loopx";
 const api = "https://api.github.com/repos/loopx-project/loopx/releases";
+const stableTagRefs = "https://api.github.com/repos/loopx-project/loopx/git/matching-refs/tags/v";
 const manifestName = "DESKTOP-SHA256SUMS";
-const pageSize = 100;
 type Asset = { name: string; url: string; digest: string };
 type Candidate = { version: string; parts: number[]; assets: Asset[]; manifest: Asset };
 export type DesktopDownload = { version: string; url: string };
@@ -17,12 +17,18 @@ function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
 }
 
+const stableTag = /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/;
+
+function byVersionDescending(a: number[], b: number[]): number {
+  return b[0] - a[0] || b[1] - a[1] || b[2] - a[2];
+}
+
 function candidates(releases: unknown): Candidate[] {
   if (!Array.isArray(releases)) throw new Error("GitHub release inventory must be an array.");
   return releases.flatMap(value => {
     const release = record(value);
     const tag = typeof release.tag_name === "string" ? release.tag_name : "";
-    const match = /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(tag);
+    const match = stableTag.exec(tag);
     if (!match || release.draft !== false || release.prerelease !== false || !Array.isArray(release.assets)) return [];
     const version = match[1];
     const parts = version.split(".").map(Number);
@@ -42,81 +48,75 @@ function candidates(releases: unknown): Candidate[] {
   });
 }
 
-async function verifyDesktopCandidates(
-  inventory: Candidate[], readManifest: (url: string) => Promise<string>,
-): Promise<DesktopDownload> {
-  inventory.sort((a, b) => b.parts[0] - a.parts[0] || b.parts[1] - a.parts[1] || b.parts[2] - a.parts[2]);
-  for (const candidate of inventory) {
-    const body = await readManifest(candidate.manifest.url);
-    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body)))]
-      .map(byte => byte.toString(16).padStart(2, "0")).join("");
-    // Compare exact bytes/order with the canonical producer; no partial manifest.
-    const expected = candidate.assets.map(asset => `${asset.digest}  ${asset.name}\n`).join("");
-    if (hash !== candidate.manifest.digest || body !== expected) continue;
-    return { version: candidate.version,
-      url: candidate.assets.find(asset => asset.name === "LoopX.app.zip")!.url };
-  }
-  throw new Error("No complete stable desktop release is available; preserve the deployed site and retry publication.");
+async function verifiedDownload(
+  candidate: Candidate, readManifest: (url: string) => Promise<string>,
+): Promise<DesktopDownload | null> {
+  const body = await readManifest(candidate.manifest.url);
+  const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body)))]
+    .map(byte => byte.toString(16).padStart(2, "0")).join("");
+  // Compare exact bytes/order with the canonical producer; no partial manifest.
+  const expected = candidate.assets.map(asset => `${asset.digest}  ${asset.name}\n`).join("");
+  if (hash !== candidate.manifest.digest || body !== expected) return null;
+  return { version: candidate.version,
+    url: candidate.assets.find(asset => asset.name === "LoopX.app.zip")!.url };
 }
+
+const noCompleteRelease = "No complete stable desktop release is available; preserve the deployed site and retry publication.";
 
 export async function resolveDesktopDownload(
   releases: unknown, readManifest: (url: string) => Promise<string>,
 ): Promise<DesktopDownload> {
-  return verifyDesktopCandidates(candidates(releases), readManifest);
+  const inventory = candidates(releases).sort((a, b) => byVersionDescending(a.parts, b.parts));
+  for (const candidate of inventory) {
+    const download = await verifiedDownload(candidate, readManifest);
+    if (download) return download;
+  }
+  throw new Error(noCompleteRelease);
 }
 
 export async function fetchLatestDesktopDownload(
   { token, request = fetch }: { token?: string; request?: typeof fetch } = {},
 ): Promise<DesktopDownload> {
-  const inventory: Candidate[] = [];
-  const seenReleaseIds = new Set<number>();
   const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   // Bound inventory time independently of the growing release history.
   const inventoryDeadline = AbortSignal.timeout(150_000);
-  let needsEmptyPage = false;
-  for (let page = 1; ; page++) {
+  const getJson = async (url: string): Promise<{ status: number; body: unknown }> => {
     if (inventoryDeadline.aborted) throw new Error("GitHub release inventory timed out; retry the site build.");
     const signal = AbortSignal.any([inventoryDeadline, AbortSignal.timeout(15_000)]);
-    const response = await request(`${api}?per_page=${pageSize}&page=${page}`,
-      { headers, signal }).catch(cause => {
-        throw new Error("GitHub release inventory request failed; retry the site build.", { cause });
-      });
-    if (!response.ok) {
-      if (!token && response.status === 422) {
-        const error = record(await response.json().catch(() => null));
-        if (error.message === "Only the first 1000 results are available.") {
-          throw new Error(
-            "Anonymous GitHub release inventory is capped at 1,000 results. From the site directory, run " +
-            'GH_TOKEN="$(gh auth token)" LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1 npm run build',
-          );
-        }
-      }
-      throw new Error(`GitHub release inventory failed (HTTP ${response.status}); retry the site build.`);
-    }
-    const rows: unknown = await response.json().catch(cause => {
+    const response = await request(url, { headers, signal }).catch(cause => {
+      throw new Error("GitHub release inventory request failed; retry the site build.", { cause });
+    });
+    if (response.status === 404) return { status: 404, body: null };
+    if (!response.ok) throw new Error(`GitHub release inventory failed (HTTP ${response.status}); retry the site build.`);
+    const body: unknown = await response.json().catch(cause => {
       throw new Error("GitHub release inventory could not be read as JSON; retry the site build.", { cause });
     });
-    if (!Array.isArray(rows)) throw new Error("GitHub release inventory must be an array.");
-    if (needsEmptyPage && rows.length > 0) {
-      throw new Error("GitHub release inventory is incomplete; retry the site build.");
+    return { status: response.status, body };
+  };
+  // List stable tags rather than every release: per-commit runtime snapshot
+  // prereleases grow without bound, and the release list stops at 1,000
+  // entries for anonymous callers. matching-refs returns its complete result
+  // in one response and ignores pagination parameters.
+  const listing = await getJson(stableTagRefs);
+  if (listing.status === 404) throw new Error("GitHub release inventory failed (HTTP 404); retry the site build.");
+  if (!Array.isArray(listing.body)) throw new Error("GitHub release inventory must be an array.");
+  const seenRefs = new Set<string>();
+  const tags: { tag: string; parts: number[] }[] = [];
+  for (const row of listing.body) {
+    const ref = record(row).ref;
+    if (typeof ref !== "string") continue;
+    if (seenRefs.has(ref)) {
+      throw new Error("GitHub release inventory is incomplete because the tag listing repeated a ref. Retry the site build.");
     }
-    for (const row of rows) {
-      const id = record(row).id;
-      if (typeof id !== "number" || !Number.isSafeInteger(id)) continue;
-      if (seenReleaseIds.has(id)) {
-        throw new Error("GitHub release inventory is incomplete because a page repeated a release ID. Retry the site build.");
-      }
-      seenReleaseIds.add(id);
-    }
-    inventory.push(...candidates(rows));
-    // Use pagination metadata without forwarding credentials to a Link URL.
-    if (/;\s*rel="next"/i.test(response.headers.get("link") ?? "")) continue;
-    if (rows.length < pageSize) break;
-    // A full page without a next link still needs an empty tail to prove completeness.
-    needsEmptyPage = true;
+    seenRefs.add(ref);
+    const tag = ref.startsWith("refs/tags/") ? ref.slice("refs/tags/".length) : "";
+    const match = stableTag.exec(tag);
+    const parts = match?.[1].split(".").map(Number);
+    if (parts?.every(Number.isSafeInteger)) tags.push({ tag, parts });
   }
-  return verifyDesktopCandidates(inventory, async url => {
+  tags.sort((a, b) => byVersionDescending(a.parts, b.parts));
+  const readManifest = async (url: string): Promise<string> => {
     // Never forward the API token to GitHub asset redirects or visitor browsers.
     const manifest = await request(url, { signal: AbortSignal.timeout(15_000) }).catch(cause => {
       throw new Error("Desktop manifest request failed; retry the site build.", { cause });
@@ -125,5 +125,16 @@ export async function fetchLatestDesktopDownload(
     return manifest.text().catch(cause => {
       throw new Error("Desktop manifest body could not be read; retry the site build.", { cause });
     });
-  });
+  };
+  // Highest version first, so the first verified release is the highest complete one.
+  // A tag without a published release (404) is skipped like an incomplete release.
+  for (const { tag } of tags) {
+    const release = await getJson(`${api}/tags/${tag}`);
+    if (release.status === 404) continue;
+    for (const candidate of candidates([release.body])) {
+      const download = await verifiedDownload(candidate, readManifest);
+      if (download) return download;
+    }
+  }
+  throw new Error(noCompleteRelease);
 }

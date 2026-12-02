@@ -183,13 +183,14 @@ test('legacy signals reopen without material schema and gain the meeting index a
   f.store.insertSignal('legacy-meeting', { summary: 'Existing meeting', meeting: { event: 'ended', meetingId: 'meeting-a' } }, { outcome: 'router', pending: true }, at);
   f.store.insertSignal('legacy-message', { summary: 'Existing message', source: { type: 'lark-message', ref: 'message-a' } }, { outcome: 'filtered', reason: 'outside-watch-scope' }, at);
   const signals = f.store.listSignals();
-  f.reopen(db => db.exec('DROP TABLE signal_materials; DROP INDEX signals_meeting;'));
+  f.reopen(db => db.exec('DROP TABLE signal_materials; DROP INDEX signals_meeting; ALTER TABLE signals DROP COLUMN router_intake;'));
   assert.deepEqual(f.store.listSignals({ materialScope: 'scope' }), signals);
   assert.deepEqual(f.store.meetingSignals('meeting-a'), [f.store.getSignal('legacy-meeting')]);
   assert.equal(f.store.getSignalMaterial('legacy-meeting', 'scope', 'reference'), null);
   f.database(db => {
-    assert.deepEqual((db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>).map(column => column.name), ['key', 'at', 'payload', 'disposition', 'updated_at']);
+    assert.deepEqual((db.prepare('PRAGMA table_info(signals)').all() as Array<{ name: string }>).map(column => column.name), ['key', 'at', 'payload', 'disposition', 'updated_at', 'router_intake']);
     assert.equal((db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'signals_meeting'").get() as { name: string }).name, 'signals_meeting');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM signals WHERE router_intake IS NULL').get()?.n, 2);
     const foreignKeys = db.prepare('PRAGMA foreign_key_list(signal_materials)').all() as Array<{ table: string; from: string; to: string; on_delete: string }>;
     assert.deepEqual(foreignKeys.map(row => ({ table: row.table, from: row.from, to: row.to, on_delete: row.on_delete })), [
       { table: 'signals', from: 'signal_key', to: 'key', on_delete: 'CASCADE' },

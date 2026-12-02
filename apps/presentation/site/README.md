@@ -91,22 +91,22 @@ opts in with `LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1`. The resolver in
 contract owned by `scripts/desktop_release_artifacts.py`: all four desktop
 artifacts must be uploaded, nonempty and versioned in the official repository,
 and `DESKTOP-SHA256SUMS` must match their GitHub SHA-256 digests exactly. Draft,
-prerelease, plugin and mutable updater tags are excluded. An empty or incomplete
+prerelease, plugin and mutable updater tags are excluded. The resolver reads
+the complete stable `v*` tag listing once and fetches releases highest version
+first, so per-commit `runtime-main-*` snapshot prereleases and the release
+list's 1,000-result cap do not affect it. An empty or incomplete
 new release retains the previous complete version; API/download failure or no
 eligible release fails the build and preserves the existing deployment.
 
 The homepage shows the selected version, states the Python 3.11+ prerequisite
 and links to the first-launch guide. A successful public desktop-artifact
 publication triggers Pages to rebuild trusted current `main`; the existing
-six-hour schedule also refreshes inventory. `GH_TOKEN` authenticates build-time
-GitHub API requests and is omitted from asset requests and the browser bundle.
-No visitor API calls are needed. Ordinary local
+six-hour schedule also refreshes inventory. `GH_TOKEN` optionally authenticates
+only build-time GitHub API requests and is never sent to asset redirects or
+included in the browser bundle. No visitor API calls are needed. Ordinary local
 builds and Vite dev use the known v1.4.0 preview without network access. Use
 `LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1 npm run build` to validate live selection
-locally. When the release inventory exceeds GitHub's anonymous limit of 1,000
-results, run `GH_TOKEN="$(gh auth token)" LOOPX_SITE_RESOLVE_DESKTOP_RELEASE=1 npm run build`
-from this directory with an authenticated GitHub CLI session. Remove the
-build-time flag to use the offline preview.
+locally; removing this build-time flag restores the offline preview.
 This selection does not change the App's signed update channel or its runtime.
 The adjacent first-run CTA opens one setup dialog with an Agent path and a
 manual Shell path. The Agent option copies the localized, public-safe setup

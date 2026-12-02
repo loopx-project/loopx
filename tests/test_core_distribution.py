@@ -100,6 +100,9 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
     assert not (staged / ".loopx").exists()
     assert not (staged / "tests").exists()
+    skill = Path("skills/loopx-project/SKILL.md")
+    assert (staged / skill).read_bytes() == (REPOSITORY / skill).read_bytes()
+    assert not (staged / "skills/loopx-pr-merge").exists()
     recall = staged / "loopx/capabilities/agent_turn_recall"
     for name in ("core.py", "cli.py"):
         assert not (recall / name).exists()
@@ -341,6 +344,16 @@ print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core"
             assert "usage:" in result.stdout.lower(), (command, result.stdout)
 
 
+def test_installed_core_leased_delegation_launcher_uses_packaged_cli(core_python, tmp_path, without_node):
+    result = subprocess.run(
+        [core_python, "-P", "-m", "loopx.control_plane.turn_driver.delegated_cli", "--help"],
+        cwd=tmp_path, env=_environment(core_python, without_node),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "usage:" in result.stdout.lower()
+
+
 def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp_path):
     script = '''import importlib.util as u,json,loopx
 from pathlib import Path
@@ -577,6 +590,46 @@ def test_installed_core_catalog_entries_have_executable_parsers(core_python, tmp
                 _run(core_python, [*prefix, "--help"], tmp_path)
 
 
+def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):
+    from loopx.skill_install_readback import (
+        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        PACKAGED_HOST_SKILL_IDS,
+        SKILL_INSTALL_READBACK_FILENAME,
+    )
+
+    skills = tmp_path / "host skills"
+    registry = tmp_path / "registry.json"
+    runtime = tmp_path / "runtime"
+    arguments = [
+        "--registry", str(registry), "--runtime-root", str(runtime),
+        "workflow-skills", "--skills-dir", str(skills), "--format", "json",
+    ]
+
+    def workflow(*options):
+        result = _run(core_python, [*arguments, *options], tmp_path, environment=without_node)
+        return json.loads(result.stdout)
+
+    preview = workflow("--install", "--dry-run")
+    assert preview["source"]["kind"] == "python_distribution"
+    assert preview["operation"] == "inspect"
+    assert not skills.exists()
+
+    installed = workflow("--install")
+    assert installed["after"]["ready"]
+    assert set(installed["installed"]) == set(PACKAGED_HOST_SKILL_IDS)
+    assert (skills / "loopx-self-repair/scripts/lexical_retrieval.py").is_file()
+    manifest = json.loads((skills / SKILL_INSTALL_READBACK_FILENAME).read_text(encoding="utf-8"))
+    assert manifest["loopx_version"] == installed["source"]["distribution_version"]
+    repeated = workflow("--install")
+    assert set(repeated["installed"].values()) == {"unchanged"}
+    assert repeated["entry"]["status"] == "unchanged"
+
+    removed = workflow("--uninstall")
+    assert set(removed["result"]["removed"]) == set(ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS)
+    assert not (skills / SKILL_INSTALL_READBACK_FILENAME).exists()
+    assert not registry.exists() and not runtime.exists()
+
+
 def test_installed_core_reports_optional_turn_recall(core_python, tmp_path):
     detail = _run(core_python, ["capability", "show", "agent-turn-recall", "--format", "json"], tmp_path)
     record = json.loads(detail.stdout)["capability"]
@@ -768,6 +821,28 @@ def _spends(runtime):
     index = runtime / "goals" / GOAL / "runs/index.jsonl"
     return sum(json.loads(line).get("classification") == "quota_slot_spent"
                for line in index.read_text().splitlines()) if index.exists() else 0
+
+
+def test_installed_core_inspects_goal_capabilities_without_writes(core_python, task):
+    workspace, runtime, registry, _ = task
+    arguments = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "capability", "inspect", "--goal-id", GOAL,
+    ]
+    before = registry.read_bytes(), _spends(runtime)
+
+    observed = json.loads(_run(core_python, arguments, workspace).stdout)
+    assert observed["schema_version"] == "loopx_goal_capability_inspection_v0"
+    assert observed["read_only"] is True
+    assert observed["configuration"]["goal_id"] == GOAL
+    assert observed["agent_context_status"] == "not_requested"
+    assert observed["agent_context"] is None
+
+    invalid = json.loads(_run(
+        core_python, [*arguments, "--phase", "before_plan"], workspace, expected=2,
+    ).stdout)
+    assert invalid == {"ok": False, "read_only": True, "error": "--agent-id and --phase must be provided together"}
+    assert (registry.read_bytes(), _spends(runtime)) == before
 
 
 def test_installed_core_ordinary_turn_defers_explore_evaluation(core_python, task, tmp_path, monkeypatch):
@@ -1009,6 +1084,39 @@ def test_installed_core_executes_checks_and_replays_once(core_python, task, chec
         journal = json.loads(journal_path.read_text())
         assert journal["host_result"]["result_kind"] == "validated_completion"
         assert journal["host_result"]["agent_vision"]["path_delta"]["outcome"] == checkpoint
+
+
+def test_installed_core_reports_the_update_owner_without_replacing_packages(
+    core_python, tmp_path, without_node, monkeypatch,
+):
+    operation_root = tmp_path / "updates"
+    monkeypatch.setenv("LOOPX_UPDATE_STATE_DIR", str(operation_root))
+    registry, runtime = tmp_path / "registry.json", tmp_path / "runtime"
+    route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+
+    def update(*args, expected=0):
+        return json.loads(_run(
+            core_python, [*route, *args], tmp_path, environment=without_node, expected=expected,
+        ).stdout)
+
+    checked = update("update", "check")
+    assert checked["source_version_check"]["status"] == "delegated"
+    assert checked["install_lifecycle"]["owner"] == "python_package_manager"
+    assert checked["install_lifecycle"]["distribution_name"] == "loopx-core"
+    assert checked["source"] == {"distribution": "loopx-core"}
+    planned = update("update", "plan")
+    assert not planned["plan"]["apply_supported"]
+    assert planned["commands"]["apply"] is None
+    assert planned["commands"]["owner_upgrade"] is None
+    assert "separate environment" in planned["recommended_action"]
+    for command in (("update", "apply", "--background"), ("upgrade",)):
+        refused = update(*command, expected=1)
+        assert refused["changes_applied"] is False
+        assert not refused["plan"]["apply_supported"]
+    assert "separate environment" in update("update", "--rollback", "previous", expected=1)["error"]
+    assert update("update", "status")["status"] == "none"
+    assert not registry.exists()
+    assert not operation_root.exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="this qualification injects a POSIX SIGKILL")

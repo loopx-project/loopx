@@ -197,6 +197,17 @@ def test_callback_wake_uses_one_operator_granted_delegation_without_consuming(
         assert first["managed_turn_wake"]["state"] == "blocked"
 
 
+def _recover_bot_results(store, runner):
+    return recover_goal_channel_operation_results(
+        action_store_root=store.root,
+        profile_app_id=APP_ID,
+        allowed_chat_ids={CHAT_ID},
+        cli_bin="lark-cli",
+        profile="operation-bot",
+        runner=runner,
+    )
+
+
 @pytest.mark.parametrize("managed", [False, True])
 def test_authenticated_callback_hands_off_without_calling_any_executor_and_reconciles_original_result(
     tmp_path: Path,
@@ -351,14 +362,7 @@ def test_authenticated_callback_hands_off_without_calling_any_executor_and_recon
     assert pending(runtime, GOAL_ID, AGENT_ID)["operation_handoffs"][0][
         "needs_reconciliation"
     ]
-    recovered = recover_goal_channel_operation_results(
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        allowed_chat_ids={CHAT_ID},
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-    )
+    recovered = _recover_bot_results(store, runner)
     assert recovered["delivered"] == 1
     assert "不可重复提交" in normalized_card_text(next(iter(cards.values())))
     final = {
@@ -384,14 +388,7 @@ def test_authenticated_callback_hands_off_without_calling_any_executor_and_recon
     frame = goal_channel_operation._operation_review_frame(updated)
     assert frame["resultDeliveryVerified"] is False
     assert frame["resultKind"] == "not_executed"
-    recovered = recover_goal_channel_operation_results(
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        allowed_chat_ids={CHAT_ID},
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-    )
+    recovered = _recover_bot_results(store, runner)
     assert recovered["delivered"] == 1
     assert "已结束，未执行" in normalized_card_text(next(iter(cards.values())))
     assert store.load(proposal["proposal_id"])["operation"]["outcome"] == unknown
@@ -705,14 +702,7 @@ def test_internal_replacement_io_fixture_recovers_unknown_without_qualifying_hos
         store.load(proposal["proposal_id"])
     )
     assert frame["resultKind"] == "not_executed" and not frame["resultDeliveryVerified"]
-    recovered = recover_goal_channel_operation_results(
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        allowed_chat_ids={CHAT_ID},
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-    )
+    recovered = _recover_bot_results(store, runner)
     assert recovered["delivered"] == 1 and set(cards) == {message_id}
     assert "已结束，未执行" in normalized_card_text(cards[message_id])
     updated = store.load(proposal["proposal_id"])
@@ -788,8 +778,17 @@ def _fixture(
     return store, registry_path, runtime_root, binding_path, target_path
 
 
-def _prepare(store: ChatActionStore, registry_path: Path) -> dict[str, Any]:
-    payload = {
+def _finance_extension(*, revision):
+    return {
+        "extension_id": "loopx-finance-execution",
+        "protocol": "finance_operation_executor_v0",
+        "permission": "finance.operation.simulate",
+        "revision": revision,
+    }
+
+
+def _limit_order():
+    return {
         "schema_version": "finance_order_intent_v0",
         "asset": "SYNTH",
         "side": "buy",
@@ -803,6 +802,10 @@ def _prepare(store: ChatActionStore, registry_path: Path) -> dict[str, Any]:
         "maximum_fee": "0.10",
         "fee_unit": "TEST",
     }
+
+
+def _prepare(store: ChatActionStore, registry_path: Path) -> dict[str, Any]:
+    payload = _limit_order()
     service = ChatActionService(store=store, registry_path=registry_path)
     return service.preview(
         {
@@ -839,12 +842,7 @@ def _prepare(store: ChatActionStore, registry_path: Path) -> dict[str, Any]:
                     datetime.now(timezone.utc) + timedelta(hours=1)
                 ).isoformat(),
                 "authorized_principals": [f"lark:{OPERATOR_ID}"],
-                "executor": {
-                    "extension_id": "loopx-finance-execution",
-                    "protocol": "finance_operation_executor_v0",
-                    "permission": "finance.operation.simulate",
-                    "revision": "simulator-v0",
-                },
+                "executor": _finance_extension(revision="simulator-v0"),
             },
         }
     )
@@ -1434,24 +1432,23 @@ def test_effectful_card_makes_secondary_confirmation_explicit(
     assert "第二步确认" in button["confirm"]["text"]["content"]
 
 
+def _simulated_trade_projection():
+    return {
+        "schema_version": "loopx_operation_projection_v0",
+        "title": "Simulated trade request",
+        "subtitle": "Synthetic fixture",
+        "focus": "BUY 1 SYNTH @ 10 TEST",
+        "fields": [{"label": "Order", "value": "Limit · GTC"}],
+        "warning": "Simulation only.",
+        "simulated": True,
+    }
+
+
 def test_cli_preparation_previews_without_write_then_persists_canonical_proposal(
     tmp_path: Path,
 ) -> None:
     store, registry, runtime, _binding, _target = _fixture(tmp_path)
-    order = {
-        "schema_version": "finance_order_intent_v0",
-        "asset": "SYNTH",
-        "side": "buy",
-        "quantity": "1.00",
-        "quantity_unit": "SYNTH",
-        "order_type": "limit",
-        "limit_price": "10.00",
-        "price_unit": "TEST",
-        "time_in_force": "GTC",
-        "reduce_only": False,
-        "maximum_fee": "0.10",
-        "fee_unit": "TEST",
-    }
+    order = _limit_order()
     request_path = tmp_path / "operation.json"
     request_path.write_text(
         json.dumps(
@@ -1463,26 +1460,13 @@ def test_cli_preparation_previews_without_write_then_persists_canonical_proposal
                 "payload_ref": "finance-order:cli-fixture",
                 "payload": order,
                 "payload_digest": _digest(order),
-                "projection": {
-                    "schema_version": "loopx_operation_projection_v0",
-                    "title": "Simulated trade request",
-                    "subtitle": "Synthetic fixture",
-                    "focus": "BUY 1 SYNTH @ 10 TEST",
-                    "fields": [{"label": "Order", "value": "Limit · GTC"}],
-                    "warning": "Simulation only.",
-                    "simulated": True,
-                },
+                "projection": _simulated_trade_projection(),
                 "destination_account_ref": "account:simulation",
                 "expires_at": (
                     datetime.now(timezone.utc) + timedelta(hours=1)
                 ).isoformat(),
                 "authorized_principals": [f"lark:{OPERATOR_ID}"],
-                "executor": {
-                    "extension_id": "loopx-finance-execution",
-                    "protocol": "finance_operation_executor_v0",
-                    "permission": "finance.operation.simulate",
-                    "revision": "simulator-v0",
-                },
+                "executor": _finance_extension(revision="simulator-v0"),
             }
         ),
         encoding="utf-8",
@@ -1572,6 +1556,35 @@ def test_operation_delivery_never_uses_an_unbound_registered_target(
     assert calls == []
 
 
+def _handle_operation_callback(event, runtime, store, runner, executor):
+    return handle_goal_channel_operation_callback(
+        event,
+        runtime_root=runtime,
+        action_store_root=store.root,
+        profile_app_id=APP_ID,
+        cli_bin="lark-cli",
+        profile="operation-bot",
+        runner=runner,
+        executor=executor,
+    )
+
+
+def _filled_outcome(operation):
+    return {
+        "schema_version": "loopx_operation_outcome_v0",
+        "outcome": "simulated_filled",
+        "projection_verified": True,
+        "operation_id": operation["operation_id"],
+        "payload_digest": operation["payload_digest"],
+        "claim_id": operation["claim"]["claim_id"],
+        "executor_revision": operation["executor_revision"],
+        "summary": "Simulation completed without an external venue write.",
+        "simulation": True,
+        "external_write_performed": False,
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def test_delivery_callback_simulation_and_replay_share_one_claim(
     tmp_path: Path,
 ) -> None:
@@ -1605,40 +1618,10 @@ def test_delivery_callback_simulation_and_replay_share_one_claim(
         nonlocal execution_count
         execution_count += 1
         operation = claimed["operation"]
-        return {
-            "schema_version": "loopx_operation_outcome_v0",
-            "outcome": "simulated_filled",
-            "projection_verified": True,
-            "operation_id": operation["operation_id"],
-            "payload_digest": operation["payload_digest"],
-            "claim_id": operation["claim"]["claim_id"],
-            "executor_revision": operation["executor_revision"],
-            "summary": "Simulation completed without an external venue write.",
-            "simulation": True,
-            "external_write_performed": False,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _filled_outcome(operation)
 
-    first = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
-    replay = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
+    first = _handle_operation_callback(event, runtime, store, runner, executor)
+    replay = _handle_operation_callback(event, runtime, store, runner, executor)
 
     assert first["outcome"] == replay["outcome"] == "simulated_filled"
     assert first["card_update_verified"] is True
@@ -1684,30 +1667,9 @@ def test_microsecond_callback_completes_simulation_and_result_delivery(
 
     def executor(claimed: dict[str, Any]) -> dict[str, Any]:
         operation = claimed["operation"]
-        return {
-            "schema_version": "loopx_operation_outcome_v0",
-            "outcome": "simulated_filled",
-            "projection_verified": True,
-            "operation_id": operation["operation_id"],
-            "payload_digest": operation["payload_digest"],
-            "claim_id": operation["claim"]["claim_id"],
-            "executor_revision": operation["executor_revision"],
-            "summary": "Simulation completed without an external venue write.",
-            "simulation": True,
-            "external_write_performed": False,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _filled_outcome(operation)
 
-    receipt = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
+    receipt = _handle_operation_callback(event, runtime, store, runner, executor)
 
     assert receipt["outcome"] == "simulated_filled"
     assert receipt["card_update_verified"] is True
@@ -1773,40 +1735,10 @@ def test_card_v2_normalized_readback_and_callback_fallback_complete_simulation(
         nonlocal execution_count
         execution_count += 1
         operation = claimed["operation"]
-        return {
-            "schema_version": "loopx_operation_outcome_v0",
-            "outcome": "simulated_filled",
-            "projection_verified": True,
-            "operation_id": operation["operation_id"],
-            "payload_digest": operation["payload_digest"],
-            "claim_id": operation["claim"]["claim_id"],
-            "executor_revision": operation["executor_revision"],
-            "summary": "Simulation completed without an external venue write.",
-            "simulation": True,
-            "external_write_performed": False,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _filled_outcome(operation)
 
-    receipt = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
-    replay = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
+    receipt = _handle_operation_callback(event, runtime, store, runner, executor)
+    replay = _handle_operation_callback(event, runtime, store, runner, executor)
 
     assert receipt["outcome"] == "simulated_filled"
     assert replay["outcome"] == "simulated_filled"
@@ -1869,40 +1801,10 @@ def test_provider_normalized_card_v2_callback_and_replay_complete_simulation(
         nonlocal execution_count
         execution_count += 1
         operation = claimed["operation"]
-        return {
-            "schema_version": "loopx_operation_outcome_v0",
-            "outcome": "simulated_filled",
-            "projection_verified": True,
-            "operation_id": operation["operation_id"],
-            "payload_digest": operation["payload_digest"],
-            "claim_id": operation["claim"]["claim_id"],
-            "executor_revision": operation["executor_revision"],
-            "summary": "Simulation completed without an external venue write.",
-            "simulation": True,
-            "external_write_performed": False,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _filled_outcome(operation)
 
-    first = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
-    replay = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
+    first = _handle_operation_callback(event, runtime, store, runner, executor)
+    replay = _handle_operation_callback(event, runtime, store, runner, executor)
 
     assert first["outcome"] == replay["outcome"] == "simulated_filled"
     assert first["card_update_verified"] is True
@@ -2007,16 +1909,7 @@ def test_concurrent_callback_replay_dispatches_the_claim_once(tmp_path: Path) ->
     def invoke() -> None:
         try:
             receipts.append(
-                handle_goal_channel_operation_callback(
-                    event,
-                    runtime_root=runtime,
-                    action_store_root=store.root,
-                    profile_app_id=APP_ID,
-                    cli_bin="lark-cli",
-                    profile="operation-bot",
-                    runner=runner,
-                    executor=executor,
-                )
+                _handle_operation_callback(event, runtime, store, runner, executor)
             )
         except BaseException as exc:  # pragma: no cover - asserted below
             failures.append(exc)
@@ -2107,14 +2000,7 @@ def test_callback_does_not_claim_result_delivery_without_native_readback(
         "simulated_filled"
     )
 
-    recovered = recover_goal_channel_operation_results(
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        allowed_chat_ids={CHAT_ID},
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-    )
+    recovered = _recover_bot_results(store, runner)
 
     assert recovered == {"attempted": 1, "delivered": 1, "failed": 0}
     readback = ChatActionStore(store.root).load(proposal["proposal_id"])
@@ -2264,26 +2150,13 @@ def test_prepare_rejects_stale_executor_revision_before_any_persistence(
                 "payload_ref": "finance-order:stale-fixture",
                 "payload": {"asset": "SYNTH"},
                 "payload_digest": _digest({"asset": "SYNTH"}),
-                "projection": {
-                    "schema_version": "loopx_operation_projection_v0",
-                    "title": "Simulated trade request",
-                    "subtitle": "Synthetic fixture",
-                    "focus": "BUY 1 SYNTH @ 10 TEST",
-                    "fields": [{"label": "Order", "value": "Limit · GTC"}],
-                    "warning": "Simulation only.",
-                    "simulated": True,
-                },
+                "projection": _simulated_trade_projection(),
                 "destination_account_ref": "account:simulation",
                 "expires_at": (
                     datetime.now(timezone.utc) + timedelta(hours=1)
                 ).isoformat(),
                 "authorized_principals": [f"lark:{OPERATOR_ID}"],
-                "executor": {
-                    "extension_id": "loopx-finance-execution",
-                    "protocol": "finance_operation_executor_v0",
-                    "permission": "finance.operation.simulate",
-                    "revision": "requested-v1",
-                },
+                "executor": _finance_extension(revision="requested-v1"),
             }
         ),
         encoding="utf-8",
@@ -2334,26 +2207,13 @@ def test_prepare_rejects_unresolvable_executor_without_private_leak(
                 "payload_ref": "finance-order:unavailable-fixture",
                 "payload": {"asset": "SYNTH"},
                 "payload_digest": _digest({"asset": "SYNTH"}),
-                "projection": {
-                    "schema_version": "loopx_operation_projection_v0",
-                    "title": "Simulated trade request",
-                    "subtitle": "Synthetic fixture",
-                    "focus": "BUY 1 SYNTH @ 10 TEST",
-                    "fields": [{"label": "Order", "value": "Limit · GTC"}],
-                    "warning": "Simulation only.",
-                    "simulated": True,
-                },
+                "projection": _simulated_trade_projection(),
                 "destination_account_ref": "account:simulation",
                 "expires_at": (
                     datetime.now(timezone.utc) + timedelta(hours=1)
                 ).isoformat(),
                 "authorized_principals": [f"lark:{OPERATOR_ID}"],
-                "executor": {
-                    "extension_id": "loopx-finance-execution",
-                    "protocol": "finance_operation_executor_v0",
-                    "permission": "finance.operation.simulate",
-                    "revision": "simulator-v0",
-                },
+                "executor": _finance_extension(revision="simulator-v0"),
             }
         ),
         encoding="utf-8",

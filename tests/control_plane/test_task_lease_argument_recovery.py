@@ -12,6 +12,7 @@ import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.global_registry import sync_project_registry_to_global
 
 ROOT = Path(__file__).resolve().parents[2]
 GOAL, TODO = "lease-recovery", "todo_lease_recovery"
@@ -273,6 +274,90 @@ def test_grammar_rejection_precedes_runtime_resolution(monkeypatch):
                                     print_payload=lambda payload, *_: captured.append(payload)) == 1
     assert captured[0]["recovery"]["remove_flags"] == ["--write-worktree"]
     assert "canonical lease checks" in render_task_lease_markdown(captured[0])
+
+
+def test_linked_lease_commands_keep_original_authority_across_provider_cutover(lease_cli, tmp_path):
+    run, direct, prefix, runtime = lease_cli
+    registry = Path(prefix[prefix.index("--registry") + 1])
+    machine = tmp_path / "machine"
+    sync = sync_project_registry_to_global(registry_path=registry,
+        runtime_root_override=str(machine), goal_id=GOAL)
+    assert sync["ok"], sync
+    linked_prefix = ["--registry", sync["global_registry"], "--format", "json"]
+
+    def invoke(action, *flags, code=0, override=None):
+        runtime_option = [f"--runtime-root={override}"] if override is not None else []
+        return run([*linked_prefix, *runtime_option, "task-lease", action,
+                    "--goal-id", GOAL, "--todo-id", TODO, *flags], code=code)
+
+    def binding(owner, key, version):
+        return ["--owner", owner, "--idempotency-key", key, "--expected-version", str(version)]
+
+    original = run(direct("inspect"))
+    assert original["active"] and original["lease"]["version"] == 1
+    assert invoke("inspect") == original
+    refused = invoke("inspect", code=1, override=machine)
+    assert refused["ok"] is False
+    assert f"--runtime-root={machine}" in refused["inspection"]["cli_args"]
+
+    parked = registry.with_suffix(".unavailable")
+    registry.rename(parked)
+    try:
+        for operation, flags in (("inspect", []), ("release", binding("peer-a", "original", 1))):
+            refused = invoke(operation, *flags, code=1)
+            assert "source_registry is unavailable" in refused["error"], refused
+            assert not any(arg.startswith("--runtime-root") for arg in refused["inspection"]["cli_args"])
+    finally:
+        parked.rename(registry)
+    assert invoke("inspect") == original
+
+    renew = binding("peer-a", "original", 1)
+    renewed = invoke("renew", *renew, "--ttl-seconds", "600")
+    assert renewed["lease"]["version"] == 2
+    transfer = [*binding("peer-a", "original", 2), "--new-owner", "peer-b",
+                "--new-idempotency-key", "receiver", "--transfer-claim", "--ttl-seconds", "600"]
+    transferred = invoke("transfer", *transfer)
+    assert transferred["lease"]["version"] == 3
+    assert transferred["lease"]["owner"] == transferred["claimed_by"] == "peer-b"
+    release = binding("peer-b", "receiver", 3)
+    released = invoke("release", *release)
+    assert released["lease"]["status"] == "released"
+    assert released["lease"]["version"] == 3
+    assert released["lease"]["lease_epoch"] == transferred["lease"]["lease_epoch"]
+
+    target = "sqlite" if original["source_authority"] == "file_v0" else "file"
+    plan = tmp_path / "plan.json"
+    archive = [*prefix, "authority-archive"]
+    prepared = run([*archive, "plan-migration", "--goal-id", GOAL,
+                    "--provider", target, "--plan", str(plan)])
+    migrated = run([*archive, "migrate", "--goal-id", GOAL, "--plan", str(plan),
+                    "--plan-sha256", prepared["plan_sha256"], "--execute"])
+    assert migrated["status"] == "migrated"
+
+    current = invoke("inspect")
+    assert current["source_authority"] == f"{target}_v0"
+    assert not current["active"]
+    assert current["lease"] == released["lease"]
+    for operation, flags, original_result in (
+        ("renew", [*renew, "--ttl-seconds", "600"], renewed),
+        ("transfer", transfer, transferred),
+        ("release", release, released),
+    ):
+        replay = invoke(operation, *flags)
+        assert replay["status"] == "replayed" and replay["idempotent"] is True
+        assert replay["source_authority"] == f"{target}_v0"
+        assert replay["original_receipt"] == original_result["original_receipt"]
+        assert replay["lease"] == original_result["lease"]
+    assert invoke("inspect") == current
+
+    acquired = invoke("acquire", *binding("peer-b", "fresh", 3), "--write-scope", "src/**")
+    assert acquired["source_authority"] == f"{target}_v0"
+    assert acquired["lease"]["version"] == 4 and acquired["lease"]["owner"] == "peer-b"
+    assert acquired["lease"]["lease_epoch"] > released["lease"]["lease_epoch"]
+    assert invoke("release", *release)["status"] == "replayed"
+    assert invoke("inspect")["lease"] == acquired["lease"]
+    assert (runtime / "goals" / GOAL).is_dir()
+    assert not (machine / "goals" / GOAL).exists()
 
 
 def _retained_lifecycle_cli(tmp_path: Path, operation: str):

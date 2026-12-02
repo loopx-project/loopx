@@ -62,30 +62,9 @@ from ...control_plane.turn_driver.host_binding import (
 )
 from ...control_plane.turn_driver.host_failure import BuiltInHostError
 from ...entrypoint import pin_utf8_stdio
-from ..capabilities import (
-    HostHarnessCapabilities,
-    _register_builtin_host_capabilities,
-)
+from ..dsh_capabilities import DSH_HOST_CAPABILITIES as DSH_HOST_CAPABILITIES
 
 from .host_failure_map import classify_dsh_failure, classify_dsh_terminal_reason
-
-DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
-    HostHarnessCapabilities(
-        host_id="dsh",
-        integration_tier="in_tree_codesigned",
-        adapter_module="loopx.hosts.dsh",
-        supported_capabilities=(),
-        hook_events=(),
-        requires_utf8_stdio=True,
-        native_goal_primitive=False,
-        native_scheduler_primitive=False,
-        description=(
-            "DeepSeek Harness in-tree Turn adapter with typed failure mapping and "
-            "per-request max_tokens output limit only (no native input/context budget "
-            "management)."
-        ),
-    )
-)
 
 # The adapter reads the managed execution profile for these three fields; the
 # constants re-export the product defaults for callers that only need the
@@ -688,16 +667,24 @@ def run_dsh_host(
     detail_read_instruction = None
     with ExitStack() as cleanup:
         if config.decision_capture_dir is not None:
-            from .context_pages import DSH_CAPTURE_READ_INSTRUCTION, dsh_context_pages
+            from .context_pages import (
+                DSH_CAPTURE_READ_INSTRUCTION,
+                DSH_CAPTURE_RECOVERY_INSTRUCTION,
+                dsh_context_pages,
+            )
 
-            native_read = cleanup.enter_context(
+            delivery = cleanup.enter_context(
                 dsh_context_pages(request, capture_dir=config.decision_capture_dir)
             )
-            if native_read is not None:
+            if delivery is not None:
+                reader, native_read = delivery
                 model_input = authority["_model_input"]
-                detail = {**model_input["detail_ref"], "dsh_read": native_read}
+                detail = {**model_input["detail_ref"], "full_decision": reader}
+                detail_read_instruction = DSH_CAPTURE_RECOVERY_INSTRUCTION
+                if native_read is not None:
+                    detail["dsh_read"] = native_read
+                    detail_read_instruction += DSH_CAPTURE_READ_INSTRUCTION
                 authority = {**authority, "_model_input": {**model_input, "detail_ref": detail}}
-                detail_read_instruction = DSH_CAPTURE_READ_INSTRUCTION
         return _execute_turn_host_request(
             request,
             authority,

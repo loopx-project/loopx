@@ -20,7 +20,7 @@ def requeue_rejected_mention(core: ChatExternalConversations, request_ref: str, 
                              source_preflight: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
     """Admit an explicitly selected, independently verified private source once."""
     from ...chat import require_matching_replay
-    from ...chat_manager_context import manager_authorization_scope_is_current
+    from ...chat.manager_context import manager_authorization_scope_is_current
 
     if not re.fullmatch(r"[a-f0-9]{24}", request_ref) or not callable(source_preflight):
         raise ValueError("invalid original mention replay")

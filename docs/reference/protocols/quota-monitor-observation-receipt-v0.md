@@ -194,6 +194,12 @@ capabilities. External observation remains the caller's effect; `--result-hash`
 does not perform a network poll. Add `--material-change --next-agent-todo ...
 --next-action-kind ...` only for changed evidence that needs independent work.
 
+With `--material-change-scope`, the default Agent successor target identifies the
+admitted poll. Separate changes can create separate Todos with the same text.
+An explicit `--next-target-key` selects its declared target. Replaying a poll
+keeps its committed successor ID and target, including historical receipts
+written before scoped defaults were introduced.
+
 - The registered actor, claim, binding, exclusions and current lease are checked
   against the same canonical revision as observation/generation/successor writes.
   A stale key/version, expired lease, soft-claim lease request or missing hard-lease
@@ -448,6 +454,10 @@ Lark 命令或配置开关。
 version。调用方须已有合法 Monitor Turn 和所需 host capabilities；外部观察由调用方
 执行，`--result-hash` 不会自行发起网络轮询。只有新证据需要独立工作时才增加
 `--material-change --next-agent-todo ... --next-action-kind ...`。
+
+传入 `--material-change-scope` 后，默认 Agent 后续任务目标标识本次已准入的轮询。
+不同变化可以分别创建文案相同的 Todo。显式 `--next-target-key` 沿用指定目标。
+重放沿用原来提交的后续 Todo ID 和目标，早于本规则的历史收据也适用。
 
 - 注册 actor、claim、binding、exclusion 和当前租约在同一 canonical revision 上校验；
   观察、generation 与 successor 原子提交。过期、错 key/version、soft-claim 下携带租约

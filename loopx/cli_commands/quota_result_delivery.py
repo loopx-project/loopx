@@ -12,9 +12,14 @@ from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
 )
+from ..control_plane.scheduler.execution_context import HostSurface
 from ..control_plane.turn_driver.decision_capture import (
     context_capture_read_command,
     project_captured_context,
+)
+from ..control_plane.turn_driver.native_context_profile import (
+    ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES,
+    native_context_page_budget,
 )
 from .context_delivery_retention import maybe_prune_context_delivery_root
 from .quota_capture import (
@@ -376,6 +381,12 @@ def _publish_quota_result(
         )
     assert activation is not None
     context_delivery_enabled = activation["enabled"]
+    if (
+        activation.get("scenario") == HostSurface.ANTIGRAVITY_APP.value
+        and args.format == "json"
+        and getattr(args, "max_page_output_bytes", None) is None
+    ):
+        args.max_page_output_bytes = ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES
     bind_capture_selection_transport(payload, args, capture_directory=capture_directory)
     delivery_request = None
     if capture_directory is not None and payload.get("replan_action_packet"):
@@ -399,6 +410,7 @@ def _publish_quota_result(
         getattr(args, "codex_context_dir", None)
         or getattr(args, "codex_context_root", None)
     )
+    captured_file_host = activation.get("captured_file_host")
     scheduler_context = context.scheduler_context if context is not None else None
     if (capture_directory is not None and args.quota_command == "should-run"
             and isinstance(payload.get("interaction_contract"), Mapping)):
@@ -411,9 +423,11 @@ def _publish_quota_result(
             if isinstance(existing_detail_ref, Mapping)
             else {}
         )
+        page_bytes, output_bytes = native_context_page_budget(getattr(args, "max_page_output_bytes", None))
         payload = {**payload, "detail_ref": {
             **detail_ref,
             "full_decision": context_capture_read_command(source, "",
+                page_bytes=page_bytes, max_page_output_bytes=output_bytes,
                 reference_file=source.with_suffix(".reader.json"), reader_argv=reader_argv),
         }}
     pre_contract_decision = payload
@@ -511,6 +525,7 @@ def _publish_quota_result(
     decision_identity = ("", "")
     if (
         delivery_request is not None
+        or captured_file_host is not None
         or getattr(args, "codex_context_dir", None)
         or getattr(args, "codex_context_root", None)
     ):
@@ -553,6 +568,7 @@ def _publish_quota_result(
             goal_id=decision_identity[0],
             agent_id=decision_identity[1],
             surface=quota_context_surface(captured_payload),
+            include_vision_detail="vision" in detail_sections,
             include_goal_acceptance_detail="goal_acceptance" in detail_sections,
             include_agent_todos_detail="agent-todos" in detail_sections,
         )
@@ -563,6 +579,7 @@ def _publish_quota_result(
         and args.quota_command == "should-run"
         and activation["progressive_enabled"]
         and not native_context
+        and captured_file_host is None
         and delivery_request is None
     ):
         payload = progressive_context_or_current(
@@ -579,7 +596,7 @@ def _publish_quota_result(
         and args.format == "json"
         and succeeded
         and capture_directory
-        and native_context
+        and (native_context or captured_file_host is not None)
     ):
         assert captured_digest is not None  # Native publication requires the captured original.
         try:
@@ -591,6 +608,7 @@ def _publish_quota_result(
                 decision_identity=decision_identity,
                 progressive_enabled=activation["progressive_enabled"],
                 reader_argv=reader_argv,
+                captured_file_host=captured_file_host,
             )
         except (OSError, ValueError) as exc:
             raise QuotaDecisionTransportError(
