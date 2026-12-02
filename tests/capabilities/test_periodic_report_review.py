@@ -269,3 +269,174 @@ def test_real_http_material_reader_is_same_origin_and_keeps_canonical_state(revi
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def _freeze_report_for_review(tmp_path, monkeypatch, *, pre_upgrade: bool):
+    from tests.capabilities.test_periodic_report_private_generation import _prepared_report
+    from loopx.capabilities.periodic_report import adapters
+    from loopx.capabilities.periodic_report.private_generation import (
+        attempt_directory,
+        freeze_private_report,
+    )
+    from loopx.presentation.renderers import periodic_report_html as html_renderer
+    from loopx.presentation.renderers import periodic_report_markdown as markdown_renderer
+
+    root, window, response = _prepared_report(tmp_path)
+    link = " [核验记录](https://example.org/reports/42)"
+    primary_item = response["sections"][0]["items"][0]
+    primary_item["title"] += link
+    primary_item["summary"] += link
+    if pre_upgrade:
+        with monkeypatch.context() as baseline:
+            baseline.setattr(adapters, "periodic_report_visible_text", str)
+            baseline.setattr(
+                markdown_renderer,
+                "_safe_inline_markdown",
+                lambda value, *, maximum, **_: markdown_renderer._safe(value, maximum=maximum),
+            )
+            baseline.setattr(
+                html_renderer,
+                "_safe_inline_html",
+                lambda value, *, maximum, **_: html_renderer._safe_text(value, maximum=maximum),
+            )
+            receipt = freeze_private_report(root=root, window=window, response=response)
+    else:
+        receipt = freeze_private_report(root=root, window=window, response=response)
+    folder = attempt_directory(root, window)
+    return folder, receipt
+
+
+def _rehash_bundle(bundle):
+    import hashlib
+
+    document = deepcopy(bundle["document"])
+    document_bytes = json.dumps(
+        document, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    document_digest = "sha256:" + hashlib.sha256(document_bytes).hexdigest()
+    artifacts = deepcopy(bundle["artifacts"])
+    for artifact in artifacts:
+        artifact["document_digest"] = document_digest
+        artifact["content_digest"] = (
+            "sha256:" + hashlib.sha256(artifact["content"].encode("utf-8")).hexdigest()
+        )
+    return build_periodic_report_generation_bundle(document=document, artifacts=artifacts)
+
+
+def test_pre_inline_link_frozen_bundle_validates_and_requests_first_review(
+    review_goal, tmp_path, monkeypatch, capsys
+):
+    from loopx.capabilities.periodic_report.private_generation import validate_private_generation
+    from loopx.entrypoint import main
+
+    folder, receipt = _freeze_report_for_review(tmp_path / "frozen-baseline", monkeypatch, pre_upgrade=True)
+    original = {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+    assert validate_private_generation(folder) == receipt
+    assert {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()} == original
+
+    bundle_path = folder / "generation-bundle.json"
+    frozen_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    # Confirm the bundle genuinely carries pre-upgrade raw-link summary and plain-escaped HTML.
+    assert "[核验记录](https://example.org/reports/42)" in frozen_bundle["document"]["editorial"]["summary"]
+    frozen_html = next(a["content"] for a in frozen_bundle["artifacts"] if a["renderer_kind"] == "html")
+    assert '<a href="https://example.org/reports/42"' not in frozen_html
+
+    args = [
+        "--format", "json",
+        "--registry", str(review_goal["registry_path"]),
+        "--runtime-root", str(review_goal["runtime_root"]),
+        "periodic-report", "request-review",
+        "--goal-id", "research",
+        "--agent-id", "researcher",
+        "--bundle-json", str(bundle_path),
+        "--execute",
+    ]
+    assert main(args) == 0
+    created = json.loads(capsys.readouterr().out)
+    assert created["ok"] is True and created["dry_run"] is False
+    assert created["generation_id"] == receipt["generation_id"]
+
+    inventory = report_review_inventory(**review_goal)
+    assert len(inventory) == 1
+    assert inventory[0]["todo_id"] == created["todo_id"]
+    assert inventory[0]["status"] == "open"
+
+    readback = read_report_review(**review_goal, todo_id=created["todo_id"])
+    assert readback["generation_id"] == receipt["generation_id"]
+    assert readback["document"] == frozen_bundle["document"]
+    assert readback["artifacts"] == frozen_bundle["artifacts"]
+
+    # Idempotent replay keeps the same review Todo without duplicating.
+    assert main(args) == 0
+    replayed = json.loads(capsys.readouterr().out)
+    assert replayed["todo_id"] == created["todo_id"]
+    assert len(report_review_inventory(**review_goal)) == 1
+
+
+@pytest.mark.parametrize("pre_upgrade", [True, False])
+def test_first_review_rejects_tampered_summary_body_and_non_builtin_html(
+    review_goal, tmp_path, monkeypatch, pre_upgrade
+):
+    from loopx.entrypoint import main
+
+    folder, _receipt = _freeze_report_for_review(
+        tmp_path / f"neg-{'legacy' if pre_upgrade else 'current'}",
+        monkeypatch,
+        pre_upgrade=pre_upgrade,
+    )
+    valid_bundle = json.loads((folder / "generation-bundle.json").read_text(encoding="utf-8"))
+
+    tampered_summary = deepcopy(valid_bundle)
+    tampered_summary["document"]["editorial"]["summary"] += "未获证实。"
+    tampered_summary = _rehash_bundle(tampered_summary)
+
+    tampered_markdown = deepcopy(valid_bundle)
+    markdown_artifact = next(a for a in tampered_markdown["artifacts"] if a["renderer_kind"] == "markdown")
+    markdown_artifact["content"] += "\n未经核验的补充结论。\n"
+    tampered_markdown = _rehash_bundle(tampered_markdown)
+
+    arbitrary_html = deepcopy(valid_bundle)
+    html_artifact = next(a for a in arbitrary_html["artifacts"] if a["renderer_kind"] == "html")
+    html_artifact["content"] = '<script>fetch("https://example.org/leak")</script>'
+    arbitrary_html = _rehash_bundle(arbitrary_html)
+
+    non_builtin_html = deepcopy(valid_bundle)
+    non_builtin_artifact = next(a for a in non_builtin_html["artifacts"] if a["renderer_kind"] == "html")
+    non_builtin_artifact["content"] = non_builtin_artifact["content"].replace(
+        "</body>", "<p>injected</p></body>", 1
+    )
+    non_builtin_html = _rehash_bundle(non_builtin_html)
+
+    bad_bundles = [
+        tampered_summary,
+        tampered_markdown,
+        arbitrary_html,
+        non_builtin_html,
+    ]
+    if pre_upgrade:
+        # Legacy raw-link summary cannot be mixed with upgraded clickable-link HTML.
+        mixed_mode = deepcopy(valid_bundle)
+        mixed_html = next(a for a in mixed_mode["artifacts"] if a["renderer_kind"] == "html")
+        mixed_html["content"] = mixed_html["content"].replace(
+            "[核验记录](https://example.org/reports/42)",
+            '<a href="https://example.org/reports/42" target="_blank" rel="noopener noreferrer">核验记录</a>',
+        )
+        bad_bundles.append(_rehash_bundle(mixed_mode))
+
+    for index, bad_bundle in enumerate(bad_bundles):
+        with pytest.raises(ValueError):
+            request_report_review(**review_goal, agent_id="researcher", bundle=bad_bundle, execute=True)
+        bad_path = tmp_path / f"bad-{pre_upgrade}-{index}.json"
+        bad_path.write_text(json.dumps(bad_bundle, ensure_ascii=False), encoding="utf-8")
+        assert main([
+            "--format", "json",
+            "--registry", str(review_goal["registry_path"]),
+            "--runtime-root", str(review_goal["runtime_root"]),
+            "periodic-report", "request-review",
+            "--goal-id", "research",
+            "--agent-id", "researcher",
+            "--bundle-json", str(bad_path),
+            "--execute",
+        ]) != 0
+
+    assert report_review_inventory(**review_goal) == []

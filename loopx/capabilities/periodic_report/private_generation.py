@@ -354,30 +354,51 @@ def freeze_private_report(*, root: Path, window: dict[str, Any], response: dict[
         return receipt
 
 
-def _matches_frozen_presentation(
+def matches_frozen_presentation(
     document: dict[str, Any], bundle: dict[str, Any], *, legacy_inline_links: bool,
 ) -> bool:
+    """Match one frozen bundle against the bounded shipped built-in renderers."""
     from .bindings import build_periodic_report_generation_bundle
     from ...presentation.renderers.periodic_report_markdown import render_periodic_report_markdown
     from ...presentation.renderers.periodic_report_html import render_periodic_report_html
 
-    layouts = (
-        ({}, {}),
-        ({}, {"_legacy_highlight_wrap": True}),
-        ({}, {"_legacy_masthead": True}),
-        ({"_legacy_layout": True}, {"_legacy_layout": True}),
-        ({"_legacy_source_links": True}, {"_legacy_source_links": True}),
+    layouts: tuple[tuple[dict[str, bool], dict[str, bool]], ...] = (
+        ({"_legacy_inline_links": True}, {"_legacy_inline_links": True}),
+        ({"_legacy_inline_links": True}, {"_legacy_inline_links": True, "_legacy_highlight_wrap": True}),
+        ({"_legacy_inline_links": True}, {"_legacy_inline_links": True, "_legacy_masthead": True}),
+        ({"_legacy_inline_links": True, "_legacy_layout": True}, {"_legacy_inline_links": True, "_legacy_layout": True}),
+        ({"_legacy_inline_links": True, "_legacy_source_links": True}, {"_legacy_inline_links": True, "_legacy_source_links": True}),
     ) if legacy_inline_links else (({}, {}),)
     for markdown_options, html_options in layouts:
-        markdown = render_periodic_report_markdown(
-            document, _legacy_inline_links=legacy_inline_links, **markdown_options,
-        )
-        html = render_periodic_report_html(
-            document, _legacy_inline_links=legacy_inline_links, **html_options,
-        )
+        markdown = render_periodic_report_markdown(document, **markdown_options)
+        html = render_periodic_report_html(document, **html_options)
         if build_periodic_report_generation_bundle(document=document, artifacts=[markdown, html]) == bundle:
             return True
     return False
+
+
+def validate_shipped_report_bundle(bundle: dict[str, Any]) -> None:
+    """Require a report bundle to match one bounded shipped editorial+renderer pair."""
+    from .adapters import validate_periodic_report_editorial
+
+    document = bundle["document"]
+    editorial_matched = False
+    editorial_error: ValueError | None = None
+    for legacy_inline_links in (False, True):
+        try:
+            validate_periodic_report_editorial(
+                document, _legacy_inline_links=legacy_inline_links,
+            )
+        except ValueError as exc:
+            if editorial_error is None:
+                editorial_error = exc
+            continue
+        editorial_matched = True
+        if matches_frozen_presentation(document, bundle, legacy_inline_links=legacy_inline_links):
+            return
+    if not editorial_matched and editorial_error is not None:
+        raise editorial_error
+    raise ValueError("Review requires matching built-in Markdown and HTML artifacts")
 
 
 def validate_private_generation(folder: Path) -> dict[str, Any]:
@@ -413,7 +434,7 @@ def validate_private_generation(folder: Path) -> dict[str, Any]:
         )
         if document != bundle["document"]:
             continue
-        if _matches_frozen_presentation(document, bundle, legacy_inline_links=legacy_inline_links):
+        if matches_frozen_presentation(document, bundle, legacy_inline_links=legacy_inline_links):
             break
     else:
         raise ValueError("frozen generation or full report body changed")
