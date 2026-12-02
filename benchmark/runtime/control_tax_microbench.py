@@ -166,6 +166,32 @@ def _resolve_stage_timeout(
     return max_seconds, False
 
 
+def _resolve_three_way_timeout(
+    *,
+    stage_max_seconds: float,
+    arm_deadline: float | None,
+    suite_deadline: float | None,
+    clock: Callable[[], float],
+) -> tuple[float, str]:
+    """Return `(effective_timeout, binding_owner)` across `('stage', 'arm', 'suite')`."""
+    now = clock()
+    suite_rem = (suite_deadline - now) if suite_deadline is not None else None
+    if suite_rem is not None and suite_rem <= 0.0:
+        raise _SuiteDeadlineExceeded()
+    arm_rem = (arm_deadline - now) if arm_deadline is not None else None
+    if arm_rem is not None and arm_rem <= 0.0:
+        return 0.0, "arm"
+    eff = stage_max_seconds
+    owner = "stage"
+    if arm_rem is not None and arm_rem <= eff:
+        eff = arm_rem
+        owner = "arm"
+    if suite_rem is not None and suite_rem <= eff:
+        eff = suite_rem
+        owner = "suite"
+    return eff, owner
+
+
 def _check_deadline_budget(
     *,
     max_seconds: float,
@@ -440,24 +466,18 @@ def _verify_ark_os_write_sandbox(
     inside_probe = trial_root.resolve() / "ark-sandbox-selfcheck.ok"
 
     def _run_sandbox_probe(probe_cmd: str) -> subprocess.CompletedProcess[str]:
-        suite_eff, suite_binding = _resolve_stage_timeout(
-            max_seconds=5.0, suite_deadline=suite_deadline, clock=clock
+        probe_timeout, binding_owner = _resolve_three_way_timeout(
+            stage_max_seconds=5.0,
+            arm_deadline=deadline,
+            suite_deadline=suite_deadline,
+            clock=clock,
         )
-        if deadline is not None:
-            arm_rem = deadline - clock()
-            if arm_rem <= 0.0:
-                if suite_deadline is not None and (suite_binding or clock() >= suite_deadline):
-                    raise _SuiteDeadlineExceeded()
-                raise _StageTimeoutError(
-                    stage="ark_arm_init",
-                    error_code="ark_timeout",
-                    detail="Ark trial arm budget exhausted before sandbox self-check",
-                )
-            arm_binding = arm_rem <= 5.0
-            probe_timeout = min(suite_eff, arm_rem)
-        else:
-            arm_binding = False
-            probe_timeout = suite_eff
+        if probe_timeout <= 0.0:
+            raise _StageTimeoutError(
+                stage="ark_arm_init",
+                error_code="ark_timeout",
+                detail="Ark trial arm budget exhausted before sandbox self-check",
+            )
         try:
             return subprocess.run(
                 [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", probe_cmd],
@@ -469,9 +489,9 @@ def _verify_ark_os_write_sandbox(
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            if suite_deadline is not None and (suite_binding or clock() >= suite_deadline):
+            if suite_deadline is not None and (binding_owner == "suite" or clock() >= suite_deadline):
                 raise _SuiteDeadlineExceeded() from exc
-            if deadline is not None and (arm_binding or clock() >= deadline):
+            if binding_owner == "arm" or (deadline is not None and clock() >= deadline):
                 raise _StageTimeoutError(
                     stage="ark_arm_init",
                     error_code="ark_timeout",
@@ -778,13 +798,13 @@ class CodexTrialRunner:
         effective_prompt = prompt_text
         writable_roots = [str(trial_root.resolve())]
         if official_stop_hook_checklist:
-            suite_hook_eff, suite_hook_binding = _resolve_stage_timeout(
-                max_seconds=10.0, suite_deadline=suite_deadline, clock=clock
+            hook_eff, hook_owner = _resolve_three_way_timeout(
+                stage_max_seconds=10.0,
+                arm_deadline=deadline,
+                suite_deadline=suite_deadline,
+                clock=clock,
             )
-            rem_pre_hook = deadline - clock()
-            if rem_pre_hook <= 0.0:
-                if suite_deadline is not None and (suite_hook_binding or clock() >= suite_deadline):
-                    raise _SuiteDeadlineExceeded()
+            if hook_eff <= 0.0:
                 empty_tel = summarize_trial_telemetry(
                     logs_dir,
                     extra_control_seconds=host_prep_seconds + home_prep_s,
@@ -806,14 +826,19 @@ class CodexTrialRunner:
                 native_hook_args = prepare_official_stop_hook(
                     env,
                     codex_home,
-                    deadline=time.monotonic() + min(suite_hook_eff, rem_pre_hook),
+                    deadline=time.monotonic() + hook_eff,
                     mode="todo_checklist",
                 )
-            except subprocess.TimeoutExpired as exc:
+            except Exception as exc:
+                is_hook_timeout = isinstance(exc, subprocess.TimeoutExpired) or str(exc).startswith(
+                    "app_server_response_timeout:"
+                )
+                if not is_hook_timeout:
+                    raise
                 hook_s = max(0.0, clock() - hook_t0)
-                if suite_deadline is not None and (suite_hook_binding or clock() >= suite_deadline):
+                if suite_deadline is not None and (hook_owner == "suite" or clock() >= suite_deadline):
                     raise _SuiteDeadlineExceeded() from exc
-                if rem_pre_hook <= 10.0 or clock() >= deadline:
+                if hook_owner == "arm" or clock() >= deadline:
                     empty_tel = summarize_trial_telemetry(
                         logs_dir,
                         extra_control_seconds=host_prep_seconds + home_prep_s + hook_s,
@@ -860,6 +885,8 @@ class CodexTrialRunner:
 
         remaining = deadline - clock()
         if remaining <= 0.0:
+            if suite_deadline is not None and clock() >= suite_deadline:
+                raise _SuiteDeadlineExceeded()
             empty_tel = summarize_trial_telemetry(
                 logs_dir,
                 extra_control_seconds=host_prep_seconds + home_prep_s + hook_s,

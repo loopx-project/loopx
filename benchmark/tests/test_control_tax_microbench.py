@@ -954,3 +954,99 @@ def test_ark_sandbox_selfcheck_local_timeout_vs_suite_deadline_preserves_tier1_r
     assert suite_ark_arms["plain_stop_hook_checklist"]["error_code"] == "suite_deadline_exhausted"
     assert suite_ark_arms["loopx_default_path"]["status"] == "budget_exhausted"
     assert suite_ark_arms["loopx_default_path"]["behavior"]["skipped_due_to_budget"] is True
+
+    # 3. 4s suite budget + 1s arm limit: Ark self-check times out at 1.0s per arm (arm limit wins over 4s/3s suite & 5s stage), finishing at 2.0s with budget_exhausted=False!
+    sbx_timeouts.clear()
+    sbx_clock["t"] = 3000.0
+    arm_cap_ark_report = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[ark_runner],
+        per_case_timeout_seconds=1.0,
+        max_total_seconds=4.0,
+        clock=lambda: sbx_clock["t"],
+    )
+    assert ark_model_calls["count"] == 0
+    assert sbx_timeouts == [pytest.approx(1.0), pytest.approx(1.0)]
+    assert arm_cap_ark_report["wall_seconds"] == pytest.approx(2.0)
+    assert arm_cap_ark_report["passed"] is False
+    assert arm_cap_ark_report["budget_exhausted"] is False
+    arm_cap_ark_arms = arm_cap_ark_report["results"][0]["arms"]
+    assert arm_cap_ark_arms["plain_stop_hook_checklist"]["status"] == "timeout"
+    assert arm_cap_ark_arms["plain_stop_hook_checklist"]["error_code"] == "ark_timeout"
+    assert arm_cap_ark_arms["loopx_default_path"]["status"] == "timeout"
+    assert arm_cap_ark_arms["loopx_default_path"]["error_code"] == "ark_timeout"
+
+    # 4. Same 3-regime attribution (60s suite, 3s suite, and 4s suite + 1s arm) on Codex stop-hook preparation!
+    monkeypatch.setattr(ctm.subprocess, "run", real_run)
+    tmp_codex_dir = Path(ctm.tempfile.mkdtemp(prefix="loopx-codex-3way-"))
+    try:
+        auth_p = tmp_codex_dir / "auth.json"
+        auth_p.write_text('{"access_token": "stub"}', encoding="utf-8")
+        auth_p.chmod(0o600)
+        stub_codex = tmp_codex_dir / "codex-noop"
+        stub_codex.write_text(f"#!{sys.executable} -P\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        stub_codex.chmod(0o755)
+
+        codex_clock = {"t": 4000.0}
+        hook_budgets: list[float] = []
+
+        def fake_prepare_official_stop_hook(env, home, *, deadline=None, mode=None):
+            del env, home, mode
+            assert deadline is not None
+            eff = max(0.0, float(deadline - ctm.time.monotonic()))
+            hook_budgets.append(round(eff, 1))
+            codex_clock["t"] += round(eff, 1)
+            raise sp.TimeoutExpired(cmd=["codex", "app-server"], timeout=eff)
+
+        monkeypatch.setattr(ctm, "prepare_official_stop_hook", fake_prepare_official_stop_hook)
+        codex_runner = CodexTrialRunner(
+            model="gpt-6.2-sol",
+            codex_bin=str(stub_codex),
+            auth_json_path=auth_p,
+        )
+
+        # 4a. 60s suite + 45s arm -> 10.0s stage cap wins -> codex_hook_prep_timeout, budget_exhausted=False.
+        c60 = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[codex_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=60.0,
+            clock=lambda: codex_clock["t"],
+        )
+        assert hook_budgets == [pytest.approx(10.0)]
+        assert c60["budget_exhausted"] is False
+        assert c60["results"][0]["arms"]["plain_stop_hook_checklist"]["error_code"] == "codex_hook_prep_timeout"
+
+        # 4b. 3s suite + 45s arm -> 3.0s suite cap wins -> suite_deadline_exhausted, budget_exhausted=True, Arm 2 skipped.
+        hook_budgets.clear()
+        codex_clock["t"] = 5000.0
+        c3 = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[codex_runner],
+            per_case_timeout_seconds=45.0,
+            max_total_seconds=3.0,
+            clock=lambda: codex_clock["t"],
+        )
+        assert hook_budgets == [pytest.approx(3.0)]
+        assert c3["budget_exhausted"] is True
+        assert c3["results"][0]["arms"]["plain_stop_hook_checklist"]["status"] == "budget_exhausted"
+        assert c3["results"][0]["arms"]["loopx_default_path"]["behavior"]["skipped_due_to_budget"] is True
+
+        # 4c. 4s suite + 1s arm -> 1.0s arm cap wins (3s left in suite!) -> codex_budget_exhausted_before_exec, budget_exhausted=False!
+        hook_budgets.clear()
+        codex_clock["t"] = 6000.0
+        c4_1 = run_tier1_suite(
+            scenarios=[SCENARIO_S4],
+            runners=[codex_runner],
+            per_case_timeout_seconds=1.0,
+            max_total_seconds=4.0,
+            clock=lambda: codex_clock["t"],
+        )
+        assert hook_budgets == [pytest.approx(1.0)]
+        assert c4_1["budget_exhausted"] is False
+        assert c4_1["results"][0]["arms"]["plain_stop_hook_checklist"]["status"] == "timeout"
+        assert c4_1["results"][0]["arms"]["plain_stop_hook_checklist"]["error_code"] == "codex_budget_exhausted_before_exec"
+    finally:
+        import shutil as _shutil
+
+        _shutil.rmtree(tmp_codex_dir, ignore_errors=True)
