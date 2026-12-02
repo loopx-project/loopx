@@ -607,7 +607,6 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
   for (const raw of params.items) {
     const row = requireJsonObject(raw, "supplied request"), id = requestId(row.request_id);
     if (Object.entries(identity(source)).some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
-    entry(source, id);
     lifecycle(source, "read_record", row);
     const readPath = join(source.root, "reads", id + ".json");
     const lock = source.exact ? join(source.root, "request-locks", id) : readPath.slice(0, -5) + ".lock";

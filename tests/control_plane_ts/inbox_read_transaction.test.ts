@@ -7,6 +7,7 @@ import {tmpdir} from "node:os";
 import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
+import {updatePeerReceiver, withPeerMailbox} from "../../loopx/control_plane/collaboration/inbox_sqlite_reader.ts";
 
 const ref = {goal_id: "research", goal_instance_id: "ginst_" + "a".repeat(32)};
 // Addresses captured from the shipped Python storage codec, including its spaces.
@@ -105,6 +106,38 @@ test("named reads never fall back to another page or record unrelated requests",
   await assert.rejects(f.call("receiver_read", {request_id: other.request_id, cursor: "invalid"}), /cannot use inbox cursors/);
   await assert.rejects(f.call("receiver_read", {request_id: "f".repeat(64)}), /not found/);
   assert.deepEqual(readdirSync(join(f.base, "reads")).filter(name => name.endsWith(".json")), [original.request_id + ".json"]);
+});
+
+test("ordinary SQLite Inbox receipts defer writer setup and validate the current request once", async t => {
+  const f = fixture(t), request = f.row(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const observer = new DatabaseSync(join(mailbox, "messages.sqlite3"));
+  t.after(() => observer.close());
+  observer.exec(`CREATE TABLE requests (request_id TEXT, receiver_scope TEXT,
+    body TEXT, receiver_override TEXT, delivered_at TEXT)`);
+  observer.prepare("INSERT INTO requests VALUES (?, ?, ?, NULL, ?)").run(
+    request.request_id, targets.exact, JSON.stringify(request), "2026-10-19T00:00:00Z");
+  const setup = t.mock.method(DatabaseSync.prototype, "exec");
+  const prepared = t.mock.method(DatabaseSync.prototype, "prepare");
+  const synchronous = () => setup.mock.calls.filter(call => call.arguments[0] === "PRAGMA synchronous=FULL");
+
+  assert.deepEqual((await f.call("record_read", {items: [request], deliveries: []})).read_receipts, [null]);
+  assert.equal(synchronous().length, 0);
+  const pointReads = prepared.mock.calls.filter(call => call.arguments[0].includes("COALESCE(receiver_override, body)"));
+  assert.equal(pointReads.length, 1);
+  assert.equal(JSON.parse(readFileSync(join(f.base, "reads", request.request_id + ".json"), "utf8")).request_id,
+    request.request_id);
+  assert.equal(observer.prepare("SELECT receiver_override FROM requests").get()?.receiver_override, null);
+
+  const path = join(f.folder, request.request_id + ".json");
+  const revised = {...request, message: "Revised receiver view"};
+  await withPeerMailbox(f.base, true, async () => {
+    updatePeerReceiver(path, request);
+    updatePeerReceiver(path, revised);
+  });
+  assert.equal(synchronous().length, 1);
+  assert.equal(observer.prepare("SELECT receiver_override FROM requests").get()?.receiver_override, JSON.stringify(revised));
 });
 
 test("SQLite contention in the supplementary agenda preserves the recorded Inbox page", async t => {

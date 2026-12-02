@@ -9,7 +9,7 @@ import {EffectRuntimeRequestError, EffectRuntimeTransientIOError} from "../effec
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
-const readers = new AsyncLocalStorage<{db: DatabaseSync; version: number} | null>();
+const readers = new AsyncLocalStorage<{db: DatabaseSync; version: number; writerConfigured: boolean} | null>();
 const SQLITE_BUSY = 5;
 
 export function isPeerMailboxBusy(error: unknown): boolean {
@@ -31,9 +31,8 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
       // DatabaseSync waits on the shared Effect event loop. Surface contention
       // to the caller so this mailbox cannot stall unrelated work.
       db.exec("PRAGMA busy_timeout=0");
-      if (writable) db.exec("PRAGMA synchronous=FULL");
       const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-      return await readers.run({db, version}, read);
+      return await readers.run({db, version, writerConfigured: false}, read);
     }
     finally { db.close(); }
   } catch (error) {
@@ -130,9 +129,16 @@ export function peerMessage(path: string): JsonObject | null {
 }
 
 export function updatePeerReceiver(path: string, entry: JsonObject): void {
-  const reader = readers.getStore()?.db;
+  const reader = readers.getStore();
   if (!reader) return;
+  const {db} = reader;
+  if (!reader.writerConfigured) {
+    // Most read receipts are separate files. Set durability on this
+    // connection only when publishing a SQLite receiver update.
+    db.exec("PRAGMA synchronous=FULL");
+    reader.writerConfigured = true;
+  }
   const folder = dirname(path), receiver = basename(folder), id = basename(path, ".json");
-  reader.prepare(queries.updateReceiver)
+  db.prepare(queries.updateReceiver)
     .run(JSON.stringify(entry), receiver, id);
 }
