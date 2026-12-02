@@ -689,13 +689,7 @@ def project_settled_unpublished_replan_todo_fields(
 ) -> dict[str, Any]:
     """Read-only projection opening settled-but-unpublished staged replan successors in memory."""
     rows = canonical.get("todo_contract_rows") if "todo_contract_rows" in canonical else canonical.get("todos")
-    if registry_path is None or not any(
-        isinstance(r, Mapping)
-        and r.get("role") == "agent"
-        and r.get("status") == "deferred"
-        and r.get("archive_state") != "archive"
-        for r in (rows or [])
-    ):
+    if registry_path is None or not any(_is_staged_deferred_candidate(row) for row in (rows or [])):
         return dict(canonical["_todo_fields"])
     active, effective_runtime = _active_goal_runtime(
         registry_path=registry_path,

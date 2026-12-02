@@ -326,7 +326,7 @@ def read_canonical_todos_if_promoted(
 
     The historical import name no longer permits pre-cutover Markdown reads.
     Explicit migration captures use the dedicated source inspection owner.
-    Status may request diagnostic facts in place of complete records.
+    Status may request compact diagnostic and replan recovery facts.
     A lease selection validates the same provider snapshot and returns only
     matching leases. It cannot supply a Todo summary or confirm a writeback.
     """
@@ -341,7 +341,8 @@ def read_canonical_todos_if_promoted(
             raise ValueError("compact Todo contract rows require a read-only canonical summary")
         from ..todos.authoring_scope import TODO_CONTRACT_DIAGNOSTIC_FIELDS
 
-        contract_fields = TODO_CONTRACT_DIAGNOSTIC_FIELDS
+        # Status can identify staged replan successors from the compact read.
+        contract_fields = (*TODO_CONTRACT_DIAGNOSTIC_FIELDS, "resume_when", "replan_obligation_id")
     projected = None
     if include_summary:
         from ..todos.goal_todo_projection import project_todo_read
