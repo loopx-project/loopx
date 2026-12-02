@@ -472,6 +472,7 @@ def finalize_steward_execution_response(
     result: dict[str, object],
     reports: ExecutionReportServiceProtocol | None,
     report_owner_key: str | None,
+    runtime_root: Path,
     local_session: bool,
     steward_advancement: bool,
     steward_actions_state: Mapping[str, object],
@@ -487,7 +488,7 @@ def finalize_steward_execution_response(
         subscription, window = reports.current_window(report_owner_key)
         if not subscription or not window or window.get("window_id") != request.get("report_window_id"):
             raise ValueError("report publication was cancelled after native settlement")
-        folder = attempt_directory(host.controller.coordination_runtime_root, window)
+        folder = attempt_directory(runtime_root, window)
         generation = as_mapping(validate_private_generation(folder))
         delivered = reports.publish(session_id, window) if local_session else False
         if local_session and not delivered:

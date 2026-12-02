@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_native_steward_private import steward as steward_fixture, finish
-from test_native_steward_turn_host import managed_fixture, cli
+from test_native_steward_turn_host import cli, linked_goal_registry, managed_fixture
 from loopx.capabilities.native_chat.steward_monitor import pump_steward_monitors
 from loopx.capabilities.native_chat.session_calendar_tasks import SessionCalendarTasks
 from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
@@ -548,17 +548,54 @@ def test_original_user_work_and_withdrawn_authority_win_without_model(steward, t
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_completed_task_and_original_body_reconcile_after_runtime_restart(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("linked", [False, True])
+def test_completed_task_and_original_body_reconcile_after_runtime_restart(
+    steward, tmp_path, monkeypatch, provider, linked, request,
+):
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
     from loopx.chat_runtime import ChatRuntimeController
     from loopx.chat_store import ChatSessionStore
     import loopx.capabilities.native_chat.session_calendar_tasks as module
-    session, actor, _, capture, _, config = setup_task(steward, tmp_path, monkeypatch, provider)
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
+
+    session, actor, _, capture, workspace, config = setup_task(steward, tmp_path, monkeypatch, provider)
+    sid, goal_id = session["session_id"], actor["goal_id"]
     fixed_clock(monkeypatch)
     store, runtime, bot, *_ = steward
-    with settings_server(steward) as request:
-        apply_configuration(request, actor["goal_id"], config)
+    source_registry, source_root = runtime.registry_path, runtime.coordination_runtime_root
+    registry_path = linked_goal_registry(runtime, tmp_path) if linked else source_registry
+    with settings_server(steward) as call:
+        apply_configuration(call, goal_id, config)
+    calls, spend = capture.read_bytes(), _spend_run_count(source_root, goal_id=goal_id)
+    (workspace / "total.json").unlink()
+    if linked:
+        runtime = ChatRuntimeController(store=store, codex_bin=runtime.codex_bin,
+            project_contexts=runtime.project_contexts, registry_path=registry_path)
+        request.addfinalizer(runtime.close)
+        service = ManagedSessionTurn(runtime)
+        parked_registry = source_registry.with_suffix(".parked")
+        source_registry.rename(parked_registry)
+        try:
+            assert service.inspect(sid)["available"] is False
+            assert not pump_steward_monitors(runtime)
+            assert capture.read_bytes() == calls
+            assert _spend_run_count(source_root, goal_id=goal_id) == spend
+            assert read_cadence_journal(runtime_root=source_root, goal_id=goal_id) is None
+            assert not (registry_path.parent / "goals" / goal_id).exists()
+        finally:
+            parked_registry.rename(source_registry)
+        inspector = service.inspect(sid, include_calendar_task_sources=True)
+        assert inspector["scheduled_task"]["configured"]
+        assert {row["source_todo_id"] for row in inspector["calendar_task_sources"]["sources"]} == {
+            config["task"]["source_todo_id"]
+        }
+        runtime._steward_monitor_next_check.clear()
     completed = finish(runtime, pump_steward_monitors(runtime)[0])
     assert completed["response"]["native_loopx"]["status"] == "committed"
+    assert json.loads((workspace / "total.json").read_text()) == {"total": 42}
+    requests = capture.read_bytes()[len(calls):].splitlines()
+    assert sum(json.loads(line)["method"] == "turn/start" for line in requests) == 1
+    assert _spend_run_count(source_root, goal_id=goal_id) == spend + 1
     original = module.record_cadence_task_completion
     def lost_response(**kwargs):
         original(**kwargs)
@@ -568,13 +605,23 @@ def test_completed_task_and_original_body_reconcile_after_runtime_restart(stewar
     assert not pump_steward_monitors(runtime)
     monkeypatch.setattr(module, "record_cadence_task_completion", original)
     runtime.close()
-    before = capture.read_bytes(), store.messages(session["session_id"]), list(bot.writes)
+    before = capture.read_bytes(), store.messages(sid), list(bot.writes)
     recovered = ChatRuntimeController(store=ChatSessionStore(store.root.parent), codex_bin=runtime.codex_bin,
         project_contexts=runtime.project_contexts, registry_path=runtime.registry_path)
     try:
-        assert SessionCalendarTasks(recovered).frontier(session["session_id"]) == (None, False)
-        assert SessionCalendarTasks(recovered).health(session["session_id"])["completion_verified"]
-        assert (capture.read_bytes(), recovered.store.messages(session["session_id"]), list(bot.writes)) == before
+        assert SessionCalendarTasks(recovered).frontier(sid) == (None, False)
+        health = SessionCalendarTasks(recovered).health(sid)
+        assert health["completion_verified"]
+        journal = read_cadence_journal(runtime_root=source_root, goal_id=goal_id)
+        assert journal["task_completion"] == health["completion"]
+        assert [row["message_id"] for row in recovered.store.messages(sid)
+            if row.get("turn_id") == completed["turn_id"] and row["role"] == "agent"] == [
+            health["completion"]["message_id"]
+        ]
+        assert (capture.read_bytes(), recovered.store.messages(sid), list(bot.writes)) == before
+        assert _spend_run_count(source_root, goal_id=goal_id) == spend + 1
+        if linked:
+            assert not (registry_path.parent / "goals" / goal_id).exists()
     finally:
         recovered.close()
 

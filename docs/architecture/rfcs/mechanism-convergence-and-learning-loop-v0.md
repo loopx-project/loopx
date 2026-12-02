@@ -257,6 +257,15 @@ runtime. Todo selection, lease preparation, declared validation and settlement
 use that source. Replay returns the original Turn and a missing source refuses
 a new Turn before reservation. [Managed App regression](../../../tests/test_native_steward_turn_host.py)
 
+The same Goal source holds the managed Session's calendar and result receipts.
+With File and SQLite, an unavailable source prevents a calendar Task from
+starting. Restoring the source admits the original schedule. After a lost
+completion acknowledgement and a restart, App reads back the same Task result
+with one Host execution and one debit. A scheduled Session report also reuses
+its original message and publication cursor after restart.
+[Calendar Task regression](../../../tests/test_managed_session_calendar_tasks.py) ·
+[Session report regression](../../../tests/test_native_steward_reports.py)
+
 For an existing Todo-bound Turn, `turn plan` and `turn run-once` read the original heartbeat receipt through the same selection owner as `quota should-run`. A pending dependency keeps the original Todo's closeout command and blocks Host dispatch. An admitted attached heartbeat without a Host journal retains its original quota recovery command. An explicit replacement Todo produces `heartbeat_receipt_identity_conflict`. After closeout, the original Turn stays closed and a fresh Turn can select the successor. [File and SQLite regression](../../../tests/test_quota_bound_wait_recovery.py)
 
 App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.

@@ -681,6 +681,7 @@ def execute_steward_turn(
         result=result,
         reports=reports,
         report_owner_key=report_owner_key,
+        runtime_root=runtime_root,
         local_session=local_session,
         steward_advancement=steward_advancement,
         steward_actions_state=steward_actions_state,

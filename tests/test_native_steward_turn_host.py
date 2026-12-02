@@ -501,16 +501,7 @@ def test_local_managed_session_reuses_native_turn_and_declared_validation(
         service.submit(sid, agent_id=actor["agent_id"], operation_id="local-native-1", todo_id="todo_other")
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("explicit_selection", [False, True])
-def test_linked_managed_session_uses_original_goal_source(steward, tmp_path, monkeypatch, provider, explicit_selection):
-    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
-    from loopx.chat_runtime import ChatRuntimeController
-    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
-
-    _, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
-    store, source_controller, *_ = steward
-    goal_id, agent_id = actor["goal_id"], actor["agent_id"]
+def linked_goal_registry(source_controller, tmp_path):
     source_root, source_registry = source_controller.coordination_runtime_root, source_controller.registry_path
     source = json.loads(source_registry.read_text())
     source["common_runtime_root"] = str(source_root)
@@ -521,6 +512,23 @@ def test_linked_managed_session_uses_original_goal_source(steward, tmp_path, mon
     linked = {**source, "registry_role": "global-local", "common_runtime_root": str(shared),
               "goals": [{**row, "source_registry": str(source_registry)} for row in source["goals"]]}
     registry.write_text(json.dumps(linked))
+    return registry
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explicit_selection", [False, True])
+def test_linked_managed_session_uses_original_goal_source(steward, tmp_path, monkeypatch, provider, explicit_selection):
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from loopx.chat_runtime import ChatRuntimeController
+    from tests.control_plane.test_quota_settlement_cli import _spend_run_count
+
+    _, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, source_controller, *_ = steward
+    goal_id, agent_id = actor["goal_id"], actor["agent_id"]
+    source_root = source_controller.coordination_runtime_root
+    registry = linked_goal_registry(source_controller, tmp_path)
+    shared = registry.parent
+    linked = json.loads(registry.read_text())
     controller = ChatRuntimeController(store=store, codex_bin=source_controller.codex_bin,
         registry_path=registry, project_contexts=source_controller.project_contexts)
     service = ManagedSessionTurn(controller)
