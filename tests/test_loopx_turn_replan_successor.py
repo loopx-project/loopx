@@ -335,6 +335,123 @@ def test_host_result_contract_failure_retries_with_remediation_prompt(tmp_path: 
     assert "replan_successor_json" in seen_prompts[1]
 
 
+def test_retry_remediation_surfaces_host_result_contract_for_todo_bound_turn() -> None:
+    from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
+
+    journal = {
+        "schema_version": "loopx_turn_journal_v0",
+        "plan": {
+            "action": "execute_selected_todo",
+            "turn_envelope": {
+                "effective_action": "execute_selected_todo",
+                "selected_todo_id": "todo_fixture0001",
+            },
+        },
+        "outcome": {
+            "status": "failed",
+            "validation_stage": "host_result_contract",
+        },
+        "status": "failed",
+        "validation_stage": "host_result_contract",
+        "result_kind": "validation_failed",
+        "reason": (
+            "host_result_contract failed: "
+            "host_result.work_evidence[0] contains disallowed path "
+            "/tmp/loopx-benchmark-research/out.txt"
+        ),
+        "steps": {
+            "host_execute": {"status": "completed"},
+            "host_result_contract": {
+                "status": "failed",
+                "errors": [
+                    "host_result.work_evidence[0] contains disallowed path "
+                    "/tmp/loopx-benchmark-research/out.txt"
+                ],
+            },
+        },
+    }
+    remediation = host_result_contract_retry_remediation(journal)
+    assert remediation is not None
+    assert "work_evidence[0]" in remediation
+    assert "/tmp/loopx-benchmark-research/out.txt" not in remediation
+
+    legacy_prompt = render_prompt({
+        "primary_action": "Execute todo_fixture0001",
+        "write_scope": ["docs/**"],
+        "workspace_guard": {"allowed": True},
+        "retry_remediation": remediation,
+    })
+    assert "work_evidence[0]" in legacy_prompt
+    assert "/tmp/loopx-benchmark-research/out.txt" not in legacy_prompt
+
+
+def test_todo_bound_turn_failed_host_result_contract_reinvokes_host_with_remediation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="file")
+    host_project = project / "isolated-host-workspace"
+    host_project.mkdir()
+
+    seen_prompts: list[str] = []
+    seen_remediation: list[str] = []
+    calls = {"host": 0}
+
+    def responder(request: Mapping[str, Any], prompt: str, _schema: dict[str, Any]) -> dict[str, Any]:
+        calls["host"] += 1
+        seen_prompts.append(prompt)
+        seen_remediation.append(str(request.get("retry_remediation") or ""))
+        (host_project / "done.txt").write_text("ok", encoding="utf-8")
+        if calls["host"] == 1:
+            work_evidence = ["/tmp/loopx-benchmark-research/private.log"]
+        else:
+            work_evidence = ["artifact:done.txt"]
+        return {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": request["turn_key"],
+            "result_kind": "validated_completion",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "fixture_done",
+            "recommended_action": "Next",
+            "next_action": "Next",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "Done.",
+            "path_delta_mode": "unchanged",
+            "agent_vision_json": "",
+            "progress_observation_json": "",
+            "replan_successor_json": "",
+            "summary": "Completed fixture todo.",
+            "work_evidence": work_evidence,
+            "validation_evidence": ["check:done.txt"],
+        }
+
+    _patch_codex_cli_host(monkeypatch, responder)
+    val_script = (
+        "import json, pathlib, sys; json.load(sys.stdin); "
+        "raise SystemExit(0 if pathlib.Path('done.txt').exists() else 1)"
+    )
+    base_args = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+        "--agent-id", "codex-fixture", "--project", str(host_project),
+        "--validation-command-json", json.dumps([sys.executable, "-c", val_script]),
+        "--no-global-sync", "--execute",
+    ]
+    rc1, out1 = _cli_json(base_args)
+    assert rc1 != 0, out1
+    assert out1["validation_stage"] == "host_result_contract", out1
+
+    rc2, out2 = _cli_json([*base_args, "--retry-failed-turn"])
+    assert rc2 == 0, out2
+    assert out2["status"] == "committed", out2
+    assert calls["host"] == 2
+    assert seen_remediation[0] == ""
+    assert "work_evidence[0]" in seen_remediation[1]
+    assert "work_evidence[0]" in seen_prompts[1]
+    assert "/tmp/loopx-benchmark-research/private.log" not in seen_remediation[1]
+    assert "/tmp/loopx-benchmark-research/private.log" not in seen_prompts[1]
+
+
 def _cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):

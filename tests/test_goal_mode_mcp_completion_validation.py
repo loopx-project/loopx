@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -215,7 +217,6 @@ def test_mcp_claim_reference_completes_once_with_managed_execution(tmp_path, mon
 
 
 def test_mcp_completion_schema_exposes_task_reference_not_lease_protocol(monkeypatch):
-    import asyncio
     from mcp.server.fastmcp.exceptions import ToolError
     from loopx.goal_mode_mcp import create_fastmcp_server
 
@@ -237,3 +238,55 @@ def test_mcp_completion_schema_exposes_task_reference_not_lease_protocol(monkeyp
     asyncio.run(server.call_tool("complete_task", {
         "todo_id": "todo", "agent_id": AGENT, "evidence": "evidence", "claim_operation_id": "accepted-claim"}))
     assert len(writes) == 1 and writes[0]["claim_operation_id"] == "accepted-claim"
+
+
+@pytest.mark.parametrize(
+    ("host", "spend_state", "bounded"),
+    [
+        ("claude_code", "appended", True),
+        ("claude_code", "idempotent_replay", True),
+        ("claude_code", None, False),
+        ("kunluncode", "appended", False),
+    ],
+)
+def test_native_completion_bounds_only_verified_claude_results(tmp_path, monkeypatch, host, spend_state, bounded):
+    from loopx.goal_mode_mcp import create_fastmcp_server
+
+    registry, _ = _write_fixture(tmp_path)
+    server, control = create_fastmcp_server(
+        GoalModeMCPConfig("loopx-test", host, host),
+        lambda: {"goal_id": GOAL_ID, "agent_id": AGENT, "registry": str(registry)},
+    )
+    monkeypatch.setattr(control, "command_prefix", lambda: [sys.executable, "-m", "loopx.cli"])
+    identity = {"goal_id": GOAL_ID, "agent_id": AGENT, "todo_id": "todo_fixture",
+                "turn_instance_id": "original-turn"}
+    spend = {"ok": spend_state is not None, "settlement_identity": identity}
+    if spend_state is not None:
+        spend[spend_state] = True
+    full = {
+        "schema_version": "host_adapter_todo_settlement_v0",
+        "ok": spend_state is not None, "status": "done", "completed": True,
+        "goal_id": GOAL_ID, "todo_id": "todo_fixture", "settlement_identity": identity,
+        "completion": {"note": "完整回执" * 7000},
+        "settlement": {"ok": spend["ok"], "quota_spend": spend},
+    }
+    raw = json.dumps(full, ensure_ascii=False)
+    monkeypatch.setattr(control, "complete_task", lambda *args, **kwargs: raw)
+    _, result = asyncio.run(server.call_tool("complete_task", {
+        "todo_id": "todo_fixture", "agent_id": AGENT, "evidence": "verified",
+    }))
+    output = result["result"]
+    if not bounded:
+        assert output == raw
+        assert not (tmp_path / "runtime/context-delivery").exists()
+        return
+    view = json.loads(output)
+    assert len(output.encode("utf-8")) < 8000
+    assert view["settlement_identity"] == identity and view["completed"]
+    assert view["settlement"]["ok"] and view["settlement"]["quota_spend"][spend_state]
+    command = shlex.split(view["result_details"]["command"])
+    command.extend(["--select", "/settlement", "--select", "/settlement_identity"])
+    page = json.loads(subprocess.check_output(command, text=True))
+    assert page["ok"] and page["eof"]
+    selected = {row["pointer"]: row["value"] for row in json.loads(page["content"])["selections"]}
+    assert selected == {"/settlement": full["settlement"], "/settlement_identity": identity}

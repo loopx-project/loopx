@@ -1454,6 +1454,8 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 			args = parse_cli_args(_build_selected_parser(command), raw_argv)
 		except _SelectedParseRejected:
 			return _run_full_cli(raw_argv)
+		if command == "capability" and args.capability_command == "inspect" and _standalone_core():
+			return _dispatch_selected(args, raw_argv)
 		if command == "history" and args.history_action is not None and not _standalone_core():
 			# Select ordinary reads; maintenance keeps its complete original route.
 			return _run_full_cli(raw_argv)

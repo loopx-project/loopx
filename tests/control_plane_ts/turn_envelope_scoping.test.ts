@@ -927,6 +927,7 @@ test("compactRoutineSettlementPlan trims non-explore graph boilerplate on unsett
   assert.equal(compactedGraph.optional_question_evolution_example, undefined);
   assert.equal(compactedGraph.result_writeback_guidance_summary_only, true);
   assert.match(String(compactedGraph.result_writeback_guidance_cold_read_command), /explore turn-context/);
+  assert.doesNotMatch(String(compactedGraph.result_writeback_guidance_cold_read_command), /--todo-id/);
 
   // Explicit explore requirement preserves full graph boilerplate on recovery too.
   const requiredExplore = structuredClone(unsettled);
@@ -938,4 +939,37 @@ test("compactRoutineSettlementPlan trims non-explore graph boilerplate on unsett
   replan.effective_action = "autonomous_replan_required";
   (replan as JsonObject).replan_action_packet = {schema_version: "replan_action_packet_v0"};
   assert.equal(compactRoutineSettlementPlan(replan, {captureReferenceFile: "/tmp/ref.json", cliArgv: ["loopx"]}), replan);
+});
+
+test("compactRoutineSettlementPlan keeps explore graph cold_read_command scoped to content.todo_id", () => {
+  const captureOpts = {captureReferenceFile: "state/captures/decision.reader.json", cliArgv: ["loopx"]};
+
+  // Unscoped explore_turn_context (no content.todo_id) must not leak selected_todo.todo_id into the graph cold-read.
+  const unscoped = baseNormalPayload(4);
+  const unscopedOut = compactRoutineSettlementPlan(unscoped, captureOpts);
+  const unscopedGraph = (((((unscopedOut.interaction_contract as JsonObject).agent_channel as JsonObject)
+    .work_context as JsonObject).sources as JsonObject[])[0].content as JsonObject).graph as JsonObject;
+  const unscopedAtt = (((((unscopedOut.interaction_contract as JsonObject).cli_channel as JsonObject)
+    .settlement_plan as JsonObject).ordered_steps as JsonObject[])[1].optional_attachments as JsonObject[])[0];
+  assert.equal(
+    unscopedGraph.result_writeback_guidance_cold_read_command,
+    "loopx --format json explore turn-context --goal-id g1 --agent-id a1",
+  );
+  assert.equal(
+    unscopedAtt.cold_read_command,
+    "loopx --format json explore turn-context --goal-id g1 --agent-id a1 --todo-id todo-current",
+  );
+
+  // Todo-scoped explore_turn_context preserves its own content.todo_id in the graph cold-read.
+  const scoped = baseNormalPayload(4);
+  const scopedContent = (((((scoped.interaction_contract as JsonObject).agent_channel as JsonObject)
+    .work_context as JsonObject).sources as JsonObject[])[0].content as JsonObject);
+  scopedContent.todo_id = "todo-current";
+  const scopedOut = compactRoutineSettlementPlan(scoped, captureOpts);
+  const scopedGraph = (((((scopedOut.interaction_contract as JsonObject).agent_channel as JsonObject)
+    .work_context as JsonObject).sources as JsonObject[])[0].content as JsonObject).graph as JsonObject;
+  assert.equal(
+    scopedGraph.result_writeback_guidance_cold_read_command,
+    "loopx --format json explore turn-context --goal-id g1 --agent-id a1 --todo-id todo-current",
+  );
 });

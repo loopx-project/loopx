@@ -152,12 +152,9 @@ function requireCanonicalSuccessorRoute(value: JsonObject, expected: JsonObject,
   );
 }
 
-function validateSuccessorReceipts(
-  receipts: readonly JsonObject[],
-  nextTodos: readonly JsonObject[],
-  plan: MonitorProviderPlan,
-  todoId: string,
-): void {
+function validatedSuccessors(providerReceipt: JsonObject, plan: MonitorProviderPlan, todoId: string) {
+  const receipts = objectArray(providerReceipt.successor_receipts, "provider_receipt.successor_receipts");
+  const nextTodos = objectArray(providerReceipt.next_todos, "provider_receipt.next_todos");
   const expectedCount = plan.material_change ? Number(Boolean(plan.next_agent_todo)) + Number(Boolean(plan.next_user_todo)) : 0;
   if (receipts.length !== expectedCount) {
     throw new EffectRuntimeRequestError("provider_receipt.successor_receipts must match the requested successor routes");
@@ -167,9 +164,16 @@ function validateSuccessorReceipts(
   }
   let offset = 0;
   if (plan.material_change && plan.next_agent_todo) {
-    const canonicalRoute = monitorSuccessorRoute(monitorSuccessorIntent(plan), todoId, plan.result_hash);
     const receipt = receipts[offset];
     const nextTodo = nextTodos[offset++];
+    const intent = monitorSuccessorIntent(plan);
+    const scopedEffectId = plan.material_change_scope == null ? null : plan.monitor_effect_id;
+    let canonicalRoute = monitorSuccessorRoute(intent, todoId, plan.result_hash, scopedEffectId);
+    // Only exact readback can carry a scope-free default from the earlier writer.
+    if (providerReceipt.provider_replayed === true && scopedEffectId !== null &&
+        intent.next_target_key === null && receipt.target_key !== canonicalRoute.target_key) {
+      canonicalRoute = monitorSuccessorRoute(intent, todoId, plan.result_hash);
+    }
     requirePairMatch(receipt, nextTodo, "role", "agent", "agent");
     requirePairMatch(receipt, nextTodo, "task_class", "advancement_task", "agent");
     requirePairMatch(receipt, nextTodo, "action_kind", canonicalRoute.action_kind, "agent");
@@ -199,6 +203,7 @@ function validateSuccessorReceipts(
       requireProviderMatch(receipt.unblocks_todo_id, todoId, "user successor unblocks_todo_id");
     }
   }
+  return {nextTodos, successors: receipts};
 }
 
 export function validatedProviderReceipt(value: unknown, plan: MonitorProviderPlan): JsonObject {
@@ -229,9 +234,7 @@ export function validatedProviderReceipt(value: unknown, plan: MonitorProviderPl
   requireProviderMatch(lastCheckedAt, plan.generated_at, "provider_receipt.last_checked_at");
   const nextDueAt = matchedOptional(receipt, plan, "next_due_at");
   const cadence = matchedOptional(receipt, plan, "cadence");
-  const nextTodos = objectArray(receipt.next_todos, "provider_receipt.next_todos");
-  const successors = objectArray(receipt.successor_receipts, "provider_receipt.successor_receipts");
-  validateSuccessorReceipts(successors, nextTodos, plan, todoId);
+  const {nextTodos, successors} = validatedSuccessors(receipt, plan, todoId);
   const proof = decodeTaskLeaseProof(receipt.lease_proof);
   requireProviderMatch(proof?.idempotency_key ?? null, plan.lease_proof?.idempotency_key ?? null, "provider_receipt.lease_proof.idempotency_key");
   requireProviderMatch(proof?.expected_version ?? null, plan.lease_proof?.expected_version ?? null, "provider_receipt.lease_proof.expected_version");
