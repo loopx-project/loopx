@@ -501,6 +501,32 @@ reader；这个分阶段边界保留普通 quota writer 和 thin-heartbeat 的�
 decoder 前证明 export、旧版本 readback 与降级行为；满足受支持保留/升级边界前保留旧
 reader。本文不单独授权破坏性迁移。
 
+#### C1 切片：Host 请求装配归一个模块
+
+**提案。** 让现有 Turn Host 请求构造器统一负责新派发和绑定原 capture 的恢复请求。
+Core 和 Host 要能独立演进，改一次请求形状就应只改一处。这个切片的收益是减少版本或
+来源绑定发生偏差的位置。延迟、token 和任务成果收益尚无依据。
+
+| `225eb7a244` 的现状 | 拟定职责 |
+| --- | --- |
+| [执行器](../../../../loopx/control_plane/turn_driver/executor.py#L202) 装配请求字段，另有一条为派发预检准备输入的路径。 | 现有构造器在预检前从选定 plan 和绑定来源准备请求，派发校验这份请求。此后若发生涉及校验范围的字段变动，须沿用现有校验再次检查。 |
+| [Capture 发布](../../../../loopx/control_plane/turn_driver/decision_capture.py#L134) 发布原始来源，同时合并请求字段，按版本移除或恢复字段。 | Capture 负责暂存、核对和发布原记录，再返回绑定后的 plan。删除发布环节的请求装配，由构造器通过现有按版本读取的入口处理历史请求。 |
+| [Generic stdio 序列化](../../../../loopx/control_plane/turn_driver/host_process_transport.py#L560) 看到 `work_contract` 后再次调用请求形状转换。 | 序列化已准备好的请求，删除 stdio 的形状选择，保留现有传输限制和内部审计字段过滤。 |
+
+复用现有 TypeScript 来源、身份和权限校验、Python 请求构造器及历史版本 reader。
+保留各处校验的权威依据与时机，包括保留执行名额前和会话恢复时。请求和结果的版本、
+字段、CLI 选项、journal 格式、默认行为及 effect/结算权威沿用当前实现。无需引入协商、
+新协议族或新的实现层。回退只需还原重构，无数据迁移。
+
+验收要求 capture 发布和 stdio 两处分别删掉请求装配与形状推断，Host adapter 无需补写
+同类分支。按基线与候选对比内置 Codex 和 generic stdio，覆盖新 v1、可恢复的历史 v0/v1、
+无效或缺失原始来源、不兼容的 adapter 版本。核对版本、Turn 身份、来源摘要、材料引用和
+任务原文，包括原标量值。保留各类拒绝发生在相应的准入、capture 发布或派发之前的行为。
+已保存结果的恢复无需再次调用 Host，已结算 Turn 重放读回原回执且只写回、扣额一次。
+优先复用现有 Host 切换、decision capture 和 journal 重放用例
+（`test_complete_host_request_cutover.py`、`test_turn_host_decision_capture.py` 和既有
+journal replay 覆盖）。如果无法在保全上述行为的前提下删除两处分支，则撤回该切片。
+
 #### Turn 消费方准备与指令保真
 
 独立 Turn 提案让普通 quota producer 保持已记录契约；更广的 quota／heartbeat 切换
