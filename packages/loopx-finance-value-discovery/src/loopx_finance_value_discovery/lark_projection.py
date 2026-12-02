@@ -12,14 +12,11 @@ from pathlib import Path
 import re
 from typing import Any
 
-from loopx.extensions.lark.presentation.message_card import (
-    build_lark_markdown_reply_card,
-)
-
 from .presentation_view import validate_decision_research_view
 
 
 _LARK_MARKDOWN_CONTROL_RE = re.compile(r"([\\`*_{}\[\]!|>~])")
+_SOURCE_PERIOD_CARD_MAX_CHARS = 3600
 
 
 def _lark_plain_text(value: object) -> str:
@@ -122,11 +119,11 @@ def build_source_period_metrics_lark_card(
 ) -> dict[str, Any]:
     """Build a send-ready card without performing an external message write."""
 
-    return build_lark_markdown_reply_card(
+    return _lark_card(
         render_source_period_metrics_markdown(view),
         title="Finance source-period evidence",
-        template="yellow",
         footer="LoopX finance projection · evidence only · never auto-ready",
+        max_markdown_chars=_SOURCE_PERIOD_CARD_MAX_CHARS,
     )
 
 
@@ -258,10 +255,26 @@ def _research_card(markdown: str) -> dict[str, Any]:
 
     if len(markdown.encode("utf-8")) > 18_000:
         raise ValueError("Research exceeds card capacity; review the complete published result in App. No research was truncated or sent.")
-    return build_lark_markdown_reply_card(
+    return _lark_card(
         markdown,
         title="Finance research review",
-        template="yellow",
         footer="Research aid only · no trading authority · method adoption is separate",
-        max_markdown_chars=len(markdown),
     )
+
+
+def _lark_card(
+    markdown: str, *, title: str, footer: str, max_markdown_chars: int | None = None,
+) -> dict[str, Any]:
+    content = markdown.replace("\r", "").replace("\\r\\n", "\n").replace("\\n", "\n").strip()
+    if max_markdown_chars is not None and len(content) > max_markdown_chars:
+        suffix = "\n\n...truncated."
+        content = content[:max_markdown_chars - len(suffix)].rstrip() + suffix
+    return {
+        "config": {"wide_screen_mode": True, "enable_forward": True},
+        "header": {"template": "yellow", "title": {"tag": "plain_text", "content": title}},
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": content}},
+            {"tag": "hr"},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": footer}]},
+        ],
+    }

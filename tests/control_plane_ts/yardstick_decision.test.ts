@@ -6,11 +6,58 @@ import {validateWorkYardstickContinuation} from "../../loopx/control_plane/work_
 import {normalizeExploreResultAttachment} from "../../loopx/control_plane/capabilities/explore_result_writeback.ts";
 import {projectExploreTurnContext} from "../../loopx/control_plane/capabilities/explore_turn_context.ts";
 import * as yardstick from "../../loopx/control_plane/work_items/yardstick_decision.ts";
-import {projectExploreMeasurementFeedback} from "../../loopx/control_plane/capabilities/explore_measurements.ts";
+import {executedCandidateMeasurements, projectExploreMeasurementFeedback} from "../../loopx/control_plane/capabilities/explore_measurements.ts";
+import {matchesQuestionYardstick, passesMetaGoalVerification, settledMetaGoalVerification}
+  from "../../loopx/control_plane/work_items/meta_goal_measurements.ts";
 
 const authoritative = {metric: "quality", unit: "points", higher_is_better: true,
   comparison_scope: "validation:fixed", input_revision: "inputs-v1", evaluation_ref: "evaluator:outcome-v1"};
 const proxy = {...authoritative, metric: "screening", evaluation_ref: "evaluator:local-v1"};
+const questionBasis = {authoritative, acceptance_ref: "acceptance:task", verification: {evaluation_ref: "evaluator:holdout", threshold: 90}};
+
+test("a reversal follows its opening question or shared criterion and every original comparison dimension", () => {
+  const question = {question_ref: "first", decision_ref: "continuation", meta_goal: {measurement_basis: questionBasis}};
+  const cue = {acceptance_ref: "first", authoritative};
+  assert.equal(matchesQuestionYardstick(question, cue), true);
+  assert.equal(matchesQuestionYardstick(question, {...cue, acceptance_ref: "acceptance:task"}), true);
+  for (const ref of ["continuation", "previous-question", undefined]) {
+    assert.equal(matchesQuestionYardstick(question, {...cue, acceptance_ref: ref}), false);
+  }
+  for (const [key, value] of Object.entries(authoritative)) {
+    const different = typeof value === "boolean" ? !value : value + "-other";
+    assert.equal(matchesQuestionYardstick(question, {...cue, authoritative: {...authoritative, [key]: different}}), false, key);
+  }
+  assert.equal(matchesQuestionYardstick({meta_goal: {}}, cue), false);
+});
+
+test("a measured pass uses the declared direction and a result bound to the executed candidate and evaluator", () => {
+  const digest = "a".repeat(64);
+  const execution = {schema_version: "explore_execution_observation_v0", candidate_sha256: digest,
+    input_revision: authoritative.input_revision, planned_method_id: "method:check", executed_method_id: "method:check",
+    change_reason: null, elapsed_seconds: null, limit_seconds: null, search_iterations: 1, stop_reason: "complete",
+    evidence_refs: ["result:check"], result_ref: "result:check", result_candidate_sha256: digest, exit_code: 0};
+  const measured = {...authoritative, evaluation_ref: "evaluator:holdout", candidate_ref: `sha256:${digest}`,
+    evidence_ref: "result:check", value: 90};
+  const attachment = {schema_version: "explore_result_attachment_v0", status: "confirmed", evidence_refs: ["first", "result:check"],
+    execution_observation: execution, measurements: [measured]};
+  const result = settledMetaGoalVerification({explore_result: attachment}, "first", questionBasis, executedCandidateMeasurements);
+  assert.ok(result);
+  for (const higher of [true, false]) {
+    const basis = {...questionBasis, authoritative: {...authoritative, higher_is_better: higher}};
+    assert.equal(passesMetaGoalVerification(result, basis), true);
+    assert.equal(passesMetaGoalVerification({...result, value: higher ? 89 : 91}, basis), false);
+    assert.equal(passesMetaGoalVerification({...result, exit_code: 2}, basis), false);
+    assert.equal(passesMetaGoalVerification({...result, value: null}, basis), false);
+  }
+  for (const changed of [{status: "provisional"}, {evidence_refs: ["result:check"]},
+    {execution_observation: {...execution, result_candidate_sha256: "b".repeat(64)}},
+    {measurements: [{...measured, candidate_ref: "candidate:other"}]},
+    {measurements: [{...measured, comparison_scope: "other"}]}, {measurements: [{...measured, evaluation_ref: "evaluator:proxy"}]},
+    {measurements: [{...measured, evidence_ref: "result:other"}]}]) {
+    assert.equal(settledMetaGoalVerification({explore_result: {...attachment, ...changed}}, "first", questionBasis, executedCandidateMeasurements), undefined);
+  }
+});
+
 const decision = {schema_version: "work_yardstick_decision_v0", target: {
   summary: "Improve the best accepted outcome", scope: "Same task and resource allowance", acceptance_ref: "acceptance:task-v1"},
   authoritative, proxy, counterevidence_refs: ["result:reversal"], prior_finding_id: null,

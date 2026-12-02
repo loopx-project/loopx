@@ -1,0 +1,1262 @@
+"""Read-only host thread observation and turn-bound Inbox recovery for Antigravity.
+
+Bound ``agy`` and ``antigravity-app`` lanes store conversation transcripts under
+``~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl``
+and, while Antigravity is running locally, expose run-state metadata through
+``ConversationService/GetConversation`` (with ``GetAllCascadeTrajectories`` fallback).
+This module reads those records without mutating host state, starting turns or
+projecting private prompt/message text.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import plistlib
+import sys
+from typing import Any, Literal, cast
+import urllib.error
+import urllib.request
+
+from ...control_plane.agents.host_thread_activity import (
+    HostDeliveryExpectation,
+    HostDeliveryScope,
+    HostThreadActivity,
+    HostThreadObserver,
+    HostThreadState,
+    HostThreadUnknownReason,
+)
+from ...hosts.codex_rollout_file import open_rollout
+from ...thread_agent_binding import (
+    ANTIGRAVITY_THREAD_HOST_SURFACES,
+    normalize_thread_id,
+)
+
+ANTIGRAVITY_BRAIN_ROOT_ENV = "LOOPX_ANTIGRAVITY_BRAIN_ROOT"
+ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV = "LOOPX_ANTIGRAVITY_LAUNCH_AGENTS_DIR"
+
+_TRANSCRIPT_TAIL_BYTES = 512 * 1024
+_EVIDENCE_TAIL_BYTES = 2 * 1024 * 1024
+_LS_PROBE_TIMEOUT_SECONDS = 1.5
+_HEARTBEAT_BOOTSTRAP_MARKER = "LoopX managed heartbeat bootstrap"
+_AGY_TURN_RECOVERY_FILENAME = "agy-inbox-turn.json"
+
+
+def _real_passwd_home() -> Path | None:
+    if os.name == "nt":
+        return None
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).expanduser().resolve()
+    except (ImportError, KeyError, OSError):
+        return None
+
+
+def _allow_live_ls_probe(
+    *,
+    brain_root: Path | None,
+    env: Mapping[str, str],
+    user_home: Path,
+    discover_ls_fn: Callable[[], Mapping[str, Any] | None] | None,
+) -> bool:
+    if discover_ls_fn is not None:
+        return True
+    if brain_root is not None or env.get(ANTIGRAVITY_BRAIN_ROOT_ENV):
+        return False
+    passwd_home = _real_passwd_home()
+    if passwd_home is not None:
+        try:
+            if user_home.expanduser().resolve() != passwd_home:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def antigravity_brain_root(
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+) -> Path:
+    """Resolve the local Antigravity brain directory without creating it."""
+    effective_env = os.environ if env is None else env
+    explicit = effective_env.get(ANTIGRAVITY_BRAIN_ROOT_ENV, "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    base_home = Path.home() if user_home is None else user_home
+    return base_home.expanduser() / ".gemini" / "antigravity" / "brain"
+
+
+def antigravity_launch_agents_dir(
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+) -> Path | None:
+    """Resolve the LaunchAgents directory carrying ``com.loopx.agy-watchdog.*`` plists."""
+    effective_env = os.environ if env is None else env
+    explicit = effective_env.get(ANTIGRAVITY_LAUNCH_AGENTS_DIR_ENV, "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    if sys.platform != "darwin":
+        return None
+    base_home = Path.home() if user_home is None else user_home
+    return base_home.expanduser() / "Library" / "LaunchAgents"
+
+
+def _normalize_iso_timestamp(raw: object) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _max_iso_timestamp(first: str | None, second: str | None) -> str | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    first_dt = datetime.fromisoformat(first.replace("Z", "+00:00"))
+    second_dt = datetime.fromisoformat(second.replace("Z", "+00:00"))
+    return first if first_dt >= second_dt else second
+
+
+def _safe_conversation_dir(brain_root: Path, thread_id: str) -> Path | None:
+    try:
+        normalized = normalize_thread_id(thread_id)
+    except ValueError:
+        return None
+    if not normalized or normalized in {".", ".."} or ".." in normalized:
+        return None
+    try:
+        resolved_root = Path(os.path.realpath(brain_root))
+    except OSError:
+        return None
+    candidate = brain_root / normalized
+    if candidate.is_symlink():
+        return None
+    try:
+        resolved_candidate = Path(os.path.realpath(candidate))
+    except OSError:
+        return None
+    if not resolved_candidate.is_relative_to(resolved_root) or resolved_candidate == resolved_root:
+        return None
+    return resolved_candidate
+
+
+def _read_tail_lines(path: Path, *, root: Path, max_bytes: int) -> tuple[str, list[str]]:
+    """Read bounded JSONL tail lines safely without following symlinks."""
+    if path.is_symlink():
+        return "unrecognized", []
+    try:
+        resolved_root = Path(os.path.realpath(root))
+        resolved_path = Path(os.path.realpath(path))
+        if not resolved_path.is_relative_to(resolved_root):
+            return "unrecognized", []
+        if not path.exists():
+            return "missing", []
+        with open_rollout(path) as handle:
+            stat_before = os.fstat(handle.fileno())
+            if stat_before.st_size == 0:
+                return "empty", []
+            offset = max(0, stat_before.st_size - max_bytes)
+            os.lseek(handle.fileno(), offset, os.SEEK_SET)
+            chunks: list[bytes] = []
+            remaining = max_bytes
+            while remaining > 0:
+                block = os.read(handle.fileno(), min(65536, remaining))
+                if not block:
+                    break
+                chunks.append(block)
+                remaining -= len(block)
+            stat_after = os.fstat(handle.fileno())
+            if stat_after.st_size < stat_before.st_size:
+                return "unavailable", []
+    except OSError:
+        return "unavailable", []
+
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+    return "ok", [line for line in lines if line.strip()]
+
+
+def _inspect_transcript_tail(
+    conv_dir: Path, *, brain_root: Path
+) -> tuple[HostThreadActivity, str | None, str | None]:
+    """Derive ``(activity, latest_model, current_turn_model)`` from ``transcript.jsonl`` tail."""
+    transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+    status, lines = _read_tail_lines(
+        transcript, root=brain_root, max_bytes=_TRANSCRIPT_TAIL_BYTES
+    )
+    if status == "missing" or status == "empty":
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.NO_TURN_MARKER),
+            None,
+            None,
+        )
+    if status == "unavailable":
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.STORE_UNAVAILABLE),
+            None,
+            None,
+        )
+    if status != "ok" or not lines:
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED),
+            None,
+            None,
+        )
+
+    parsed_any = False
+    turn_open: bool | None = None
+    turn_started_at: str | None = None
+    last_turn_ended_at: str | None = None
+    last_event_at: str | None = None
+    latest_model: str | None = None
+    current_turn_model: str | None = None
+
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        source = record.get("source")
+        rec_type = record.get("type")
+        rec_status = record.get("status")
+        created_at = _normalize_iso_timestamp(record.get("created_at"))
+        if not isinstance(source, str) and not isinstance(rec_type, str):
+            continue
+        parsed_any = True
+        if created_at is not None:
+            last_event_at = _max_iso_timestamp(last_event_at, created_at)
+
+        if source in {"USER_EXPLICIT", "USER"} or rec_type == "USER_INPUT":
+            turn_open = True
+            turn_started_at = created_at
+            current_turn_model = None
+        elif source == "SYSTEM":
+            if turn_open is not True:
+                turn_open = True
+                turn_started_at = created_at
+                current_turn_model = None
+        elif source == "MODEL":
+            raw_model = record.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                latest_model = raw_model.strip()
+                current_turn_model = latest_model
+            if rec_type == "PLANNER_RESPONSE":
+                tool_calls = record.get("tool_calls")
+                has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+                if rec_status == "DONE" and not has_tools:
+                    turn_open = False
+                    last_turn_ended_at = created_at or last_event_at
+                    turn_started_at = None
+                    current_turn_model = None
+                else:
+                    if turn_open is not True:
+                        turn_started_at = created_at
+                    turn_open = True
+            elif rec_status == "RUNNING":
+                if turn_open is not True:
+                    turn_started_at = created_at
+                turn_open = True
+        elif rec_status == "RUNNING":
+            if turn_open is not True:
+                turn_started_at = created_at
+            turn_open = True
+
+    if not parsed_any:
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.RECORD_UNRECOGNIZED),
+            None,
+            None,
+        )
+    if turn_open is None:
+        return (
+            HostThreadActivity.unknown(HostThreadUnknownReason.NO_TURN_MARKER),
+            latest_model,
+            None,
+        )
+    if turn_open:
+        return (
+            HostThreadActivity(
+                state=HostThreadState.TURN_OPEN,
+                turn_started_at=turn_started_at,
+                last_turn_ended_at=last_turn_ended_at,
+                last_event_at=last_event_at,
+            ),
+            latest_model,
+            current_turn_model,
+        )
+    return (
+        HostThreadActivity(
+            state=HostThreadState.IDLE,
+            last_turn_ended_at=last_turn_ended_at,
+            last_event_at=last_event_at,
+        ),
+        latest_model,
+        None,
+    )
+
+
+def _probe_ls_conversation(
+    url: str, csrf_token: str, conversation_id: str
+) -> dict[str, Any] | None:
+    """Query ``ConversationService/GetConversation`` for live runState and archive flag."""
+    from ...capabilities.native_chat.antigravity_discovery import (
+        _NO_PROXY_OPENER,
+        _local_url,
+    )
+
+    endpoint = f"{_local_url(url)}/product.v1.ConversationService/GetConversation"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"conversationId": conversation_id}).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf_token,
+        },
+        method="POST",
+    )
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=_LS_PROBE_TIMEOUT_SECONDS) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        payload = json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {"status": "not_found"}
+        return None
+    except (OSError, ValueError, urllib.error.URLError, TimeoutError):
+        return None
+
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("code") == "not_found":
+        return {"status": "not_found"}
+    resp_id = payload.get("id")
+    if resp_id is not None and resp_id != conversation_id:
+        return None
+    annotations = payload.get("annotations")
+    archived = isinstance(annotations, dict) and annotations.get("archived") is True
+    state_obj = payload.get("state")
+    run_state = state_obj.get("runState") if isinstance(state_obj, dict) else None
+    update_time = (
+        _normalize_iso_timestamp(state_obj.get("updateTime"))
+        if isinstance(state_obj, dict)
+        else None
+    )
+    if archived:
+        return {"status": "archived", "update_time": update_time}
+    if run_state in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}:
+        return {"status": "turn_open", "update_time": update_time}
+    if run_state == "RUN_STATE_IDLE":
+        return {"status": "idle", "update_time": update_time}
+    return None
+
+
+def _discover_ls(
+    discover_ls_fn: Callable[[], Mapping[str, Any] | None] | None,
+) -> tuple[str, str] | None:
+    if discover_ls_fn is not None:
+        discovered = discover_ls_fn()
+    else:
+        from ...capabilities.native_chat.antigravity_adapter import (
+            discover_antigravity_language_server,
+        )
+
+        discovered = discover_antigravity_language_server()
+    if not isinstance(discovered, Mapping):
+        return None
+    url = discovered.get("url")
+    token = discovered.get("csrf_token")
+    if isinstance(url, str) and url and isinstance(token, str) and token:
+        return url, token
+    return None
+
+
+def observe_antigravity_threads(
+    thread_ids: Iterable[str],
+    *,
+    brain_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    discover_ls_fn: Callable[[], Mapping[str, Any] | None] | None = None,
+) -> dict[str, HostThreadActivity]:
+    """Observe bound ``agy`` / ``antigravity-app`` conversations read-only."""
+    wanted = sorted({str(item) for item in thread_ids if str(item)})
+    if not wanted:
+        return {}
+    effective_env = os.environ if env is None else env
+    effective_home = Path.home() if user_home is None else user_home
+    resolved_brain = (
+        antigravity_brain_root(env=effective_env, user_home=effective_home)
+        if brain_root is None
+        else brain_root
+    )
+    brain_exists = resolved_brain.is_dir() and not resolved_brain.is_symlink()
+
+    ls_endpoint: tuple[str, str] | None = None
+    if _allow_live_ls_probe(
+        brain_root=brain_root,
+        env=effective_env,
+        user_home=effective_home,
+        discover_ls_fn=discover_ls_fn,
+    ):
+        try:
+            ls_endpoint = _discover_ls(discover_ls_fn)
+        except Exception:  # noqa: BLE001 - optional live LS probe never aborts observation.
+            ls_endpoint = None
+
+    results: dict[str, HostThreadActivity] = {}
+    for thread_id in wanted:
+        conv_dir = _safe_conversation_dir(resolved_brain, thread_id) if brain_exists else None
+        if brain_exists and conv_dir is None:
+            results[thread_id] = HostThreadActivity.unknown(
+                HostThreadUnknownReason.RECORD_UNRECOGNIZED
+            )
+            continue
+
+        transcript_activity: HostThreadActivity | None = None
+        if conv_dir is not None and conv_dir.is_dir():
+            transcript_activity, _, _ = _inspect_transcript_tail(
+                conv_dir, brain_root=resolved_brain
+            )
+
+        ls_fact = (
+            _probe_ls_conversation(ls_endpoint[0], ls_endpoint[1], thread_id)
+            if ls_endpoint is not None
+            else None
+        )
+
+        if ls_fact is not None:
+            ls_status = ls_fact["status"]
+            ls_updated = ls_fact.get("update_time")
+            t_started = (
+                transcript_activity.turn_started_at
+                if transcript_activity is not None
+                else None
+            )
+            t_ended = (
+                transcript_activity.last_turn_ended_at
+                if transcript_activity is not None
+                else None
+            )
+            t_last = (
+                transcript_activity.last_event_at
+                if transcript_activity is not None
+                else None
+            )
+            merged_last = _max_iso_timestamp(ls_updated, t_last)
+            if ls_status == "archived":
+                results[thread_id] = HostThreadActivity(
+                    state=HostThreadState.ARCHIVED,
+                    last_turn_ended_at=t_ended,
+                    last_event_at=merged_last,
+                )
+                continue
+            if ls_status == "turn_open":
+                results[thread_id] = HostThreadActivity(
+                    state=HostThreadState.TURN_OPEN,
+                    turn_started_at=t_started or ls_updated,
+                    last_turn_ended_at=t_ended,
+                    last_event_at=merged_last,
+                )
+                continue
+            if ls_status == "idle":
+                results[thread_id] = HostThreadActivity(
+                    state=HostThreadState.IDLE,
+                    last_turn_ended_at=t_ended or ls_updated,
+                    last_event_at=merged_last,
+                )
+                continue
+            if ls_status == "not_found" and transcript_activity is None:
+                results[thread_id] = HostThreadActivity.unknown(
+                    HostThreadUnknownReason.THREAD_NOT_FOUND
+                )
+                continue
+
+        if transcript_activity is not None:
+            results[thread_id] = transcript_activity
+        elif brain_exists or ls_endpoint is not None:
+            results[thread_id] = HostThreadActivity.unknown(
+                HostThreadUnknownReason.THREAD_NOT_FOUND
+            )
+        else:
+            results[thread_id] = HostThreadActivity.unknown(
+                HostThreadUnknownReason.STORE_UNAVAILABLE
+            )
+    return results
+
+
+def observe_antigravity_thread_execution_identity(
+    thread_id: str,
+    *,
+    brain_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    activity: HostThreadActivity | None = None,
+) -> dict[str, Any]:
+    """Read the latest recorded model identity for a bound Antigravity conversation."""
+    normalized = str(thread_id or "").strip()
+    if not normalized:
+        return {"status": "unavailable", "reason": "session_not_bound"}
+    effective_env = os.environ if env is None else env
+    effective_home = Path.home() if user_home is None else user_home
+    resolved_brain = (
+        antigravity_brain_root(env=effective_env, user_home=effective_home)
+        if brain_root is None
+        else brain_root
+    )
+    if not resolved_brain.is_dir() or resolved_brain.is_symlink():
+        return {"status": "unavailable", "reason": "host_store_unavailable"}
+    conv_dir = _safe_conversation_dir(resolved_brain, normalized)
+    if conv_dir is None or not conv_dir.is_dir():
+        return {"status": "unavailable", "reason": "session_not_found"}
+    transcript_activity, latest_model, current_turn_model = _inspect_transcript_tail(
+        conv_dir, brain_root=resolved_brain
+    )
+    effective_activity = activity if activity is not None else transcript_activity
+    if effective_activity.state is HostThreadState.ARCHIVED:
+        return {"status": "unavailable", "reason": "session_record_unavailable"}
+    selected_model = (
+        current_turn_model
+        if effective_activity.state is HostThreadState.TURN_OPEN
+        and current_turn_model is not None
+        else latest_model
+    )
+    if not selected_model:
+        return {"status": "unavailable", "reason": "session_record_unavailable"}
+    active_verified = (
+        effective_activity.state is HostThreadState.TURN_OPEN
+        and transcript_activity.state is HostThreadState.TURN_OPEN
+        and current_turn_model is not None
+    )
+    observation_id = hashlib.sha256(
+        json.dumps(
+            [
+                "antigravity",
+                normalized,
+                selected_model,
+                active_verified,
+                effective_activity.last_event_at,
+                effective_activity.state.value,
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return {
+        "status": "runtime_reported",
+        "model": selected_model,
+        "provider": "Google",
+        "observation_id": observation_id,
+        "active_turn_verified": active_verified,
+    }
+
+
+def antigravity_thread_observers(
+    *,
+    brain_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    discover_ls_fn: Callable[[], Mapping[str, Any] | None] | None = None,
+) -> dict[str, HostThreadObserver]:
+    def observe(thread_ids: Iterable[str]) -> dict[str, HostThreadActivity]:
+        return observe_antigravity_threads(
+            thread_ids,
+            brain_root=brain_root,
+            env=env,
+            user_home=user_home,
+            discover_ls_fn=discover_ls_fn,
+        )
+
+    return {surface: observe for surface in sorted(ANTIGRAVITY_THREAD_HOST_SURFACES)}
+
+
+def default_host_thread_observers(
+    *,
+    codex_homes: list[Path] | None = None,
+    codex_cache_root: Path | None = None,
+    brain_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+    discover_ls_fn: Callable[[], Mapping[str, Any] | None] | None = None,
+) -> dict[str, HostThreadObserver]:
+    """Return combined read-only observers across Codex and Antigravity surfaces."""
+    from ...codex_app_thread_activity import codex_thread_observers
+
+    return {
+        **codex_thread_observers(codex_homes, cache_root=codex_cache_root),
+        **antigravity_thread_observers(
+            brain_root=brain_root,
+            env=env,
+            user_home=user_home,
+            discover_ls_fn=discover_ls_fn,
+        ),
+    }
+
+
+def _extract_flag(tokens: list[str], name: str) -> str | None:
+    prefix = f"{name}="
+    for index, token in enumerate(tokens):
+        if token == name and index + 1 < len(tokens):
+            value = tokens[index + 1].strip()
+            return value or None
+        if token.startswith(prefix):
+            value = token[len(prefix) :].strip()
+            return value or None
+    return None
+
+
+def _parse_positive_int(raw: object) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str) and raw.strip().isdigit():
+        parsed = int(raw.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def installed_antigravity_watchdogs(
+    *,
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """Read installed ``com.loopx.agy-watchdog.*.plist`` cadences by ``(goal_id, agent_id, thread_id)``."""
+    directory = (
+        antigravity_launch_agents_dir(env=env, user_home=user_home)
+        if launch_agents_dir is None
+        else launch_agents_dir
+    )
+    if directory is None or not directory.is_dir() or directory.is_symlink():
+        return {}
+
+    effective_home = Path.home() if user_home is None else user_home
+    default_state_dir = str((effective_home.expanduser() / ".loopx/host-state/antigravity").resolve())
+
+    placements: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for plist_path in sorted(directory.glob("com.loopx.agy-watchdog.*.plist")):
+        if plist_path.is_symlink() or not plist_path.is_file():
+            continue
+        try:
+            if plist_path.stat().st_size > 256 * 1024:
+                continue
+            payload = plistlib.loads(plist_path.read_bytes())
+        except Exception:  # noqa: BLE001 - unreadable plist never fails status/doctor.
+            continue
+        if not isinstance(payload, dict):
+            continue
+        program_args = payload.get("ProgramArguments")
+        if not isinstance(program_args, list) or not all(
+            isinstance(item, str) for item in program_args
+        ):
+            continue
+        tokens = [str(item) for item in program_args]
+        if "heartbeat-tick" not in tokens:
+            continue
+        goal_id = _extract_flag(tokens, "--goal-id")
+        agent_id = _extract_flag(tokens, "--agent-id")
+        conv_id = _extract_flag(tokens, "--conversation-id")
+        if not goal_id or not agent_id or not conv_id:
+            continue
+        raw_state_dir = _extract_flag(tokens, "--state-dir")
+        resolved_state_dir = (
+            str(Path(raw_state_dir).expanduser().resolve())
+            if raw_state_dir
+            else default_state_dir
+        )
+        start_interval = _parse_positive_int(payload.get("StartInterval")) or 300
+        long_idle = _parse_positive_int(_extract_flag(tokens, "--long-idle-seconds")) or 2400
+        cadence_seconds = max(start_interval, long_idle)
+        expected_minutes = max(1, math.ceil(cadence_seconds / 60))
+        placements[(goal_id, agent_id, conv_id)] = {
+            "expected_interval_minutes": expected_minutes,
+            "label": str(payload.get("Label") or plist_path.stem),
+            "state_dir": resolved_state_dir,
+        }
+    return placements
+
+
+def antigravity_delivery_expectations(
+    scopes: Iterable[HostDeliveryScope],
+    *,
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+) -> dict[HostDeliveryScope, HostDeliveryExpectation]:
+    """Resolve bound Antigravity watchdog cadences from installed LaunchAgents."""
+    wanted = [
+        scope
+        for scope in scopes
+        if scope.host_surface in ANTIGRAVITY_THREAD_HOST_SURFACES and scope.thread_id
+    ]
+    if not wanted:
+        return {}
+    watchdogs = installed_antigravity_watchdogs(
+        launch_agents_dir=launch_agents_dir, env=env, user_home=user_home
+    )
+    expectations: dict[HostDeliveryScope, HostDeliveryExpectation] = {}
+    for scope in wanted:
+        entry = watchdogs.get((scope.goal_id, scope.agent_id, scope.thread_id or ""))
+        if entry is None:
+            continue
+        expectations[scope] = HostDeliveryExpectation(
+            expected_interval_minutes=int(entry["expected_interval_minutes"]),
+            source="antigravity_launchd_watchdog",
+        )
+    return expectations
+
+
+def _iso_to_epoch(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _read_watchdog_confirmed_deliveries(
+    state_dir: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+    conversation_id: str,
+) -> list[tuple[float, str]]:
+    """Read host-recorded watchdog sends bound to ``(goal_id, agent_id, conversation_id)``."""
+    if not state_dir.is_dir() or state_dir.is_symlink():
+        return []
+    key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()
+    state_file = state_dir / f"{key}.json"
+    status, lines = _read_tail_lines(
+        state_file, root=state_dir, max_bytes=256 * 1024
+    )
+    if status != "ok" or not lines:
+        return []
+    try:
+        payload = json.loads("\n".join(lines))
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+
+    raw_items: list[Any] = []
+    if isinstance(payload.get("confirmed_deliveries"), list):
+        raw_items.extend(payload["confirmed_deliveries"])
+    if isinstance(payload.get("last_confirmed_delivery"), dict):
+        raw_items.append(payload["last_confirmed_delivery"])
+
+    deliveries: list[tuple[float, str]] = []
+    seen: set[tuple[float, str]] = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        if (
+            item.get("goal_id") != goal_id
+            or item.get("agent_id") != agent_id
+            or item.get("conversation_id") != conversation_id
+        ):
+            continue
+        sent_epoch = item.get("sent_at_epoch")
+        digest = item.get("prompt_sha256")
+        if (
+            isinstance(sent_epoch, (int, float))
+            and not isinstance(sent_epoch, bool)
+            and isinstance(digest, str)
+            and len(digest) == 64
+        ):
+            pair = (float(sent_epoch), digest)
+            if pair not in seen:
+                seen.add(pair)
+                deliveries.append(pair)
+    return deliveries
+
+
+def find_transcript_prompt_receipt(
+    *,
+    conv_dir: Path,
+    brain_root: Path,
+    prompt_sha256: str,
+    min_epoch: float,
+    max_epoch: float | None = None,
+) -> str | None:
+    """Return the latest transcript timestamp matching ``prompt_sha256`` within the send window."""
+    if not prompt_sha256 or not conv_dir.is_dir():
+        return None
+    transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+    status, lines = _read_tail_lines(
+        transcript, root=brain_root, max_bytes=_EVIDENCE_TAIL_BYTES
+    )
+    if status != "ok":
+        return None
+
+    matched_ts: str | None = None
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("source") not in {"USER_EXPLICIT", "USER", "SYSTEM"}:
+            continue
+        content = record.get("content")
+        if not isinstance(content, str) or not content.startswith(_HEARTBEAT_BOOTSTRAP_MARKER):
+            continue
+        if hashlib.sha256(content.encode("utf-8")).hexdigest() != prompt_sha256:
+            continue
+        ts = _normalize_iso_timestamp(record.get("created_at"))
+        ts_epoch = _iso_to_epoch(ts)
+        if ts is None or ts_epoch is None:
+            continue
+        if ts_epoch < min_epoch:
+            continue
+        if max_epoch is not None and ts_epoch > max_epoch:
+            continue
+        matched_ts = _max_iso_timestamp(matched_ts, ts)
+    return matched_ts
+
+
+def antigravity_delivery_evidence(
+    scopes: Iterable[HostDeliveryScope],
+    *,
+    brain_root: Path | None = None,
+    launch_agents_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    user_home: Path | None = None,
+) -> dict[HostDeliveryScope, str | None]:
+    """Resolve when each watchdog-backed Antigravity lane last received a confirmed watchdog wake.
+
+    Text matching alone in ``transcript.jsonl`` is only an unverified hint (an
+    ordinary user question quoting the bootstrap header must never count as a
+    watchdog delivery). A delivery is confirmed only when the installed
+    watchdog's host state record for ``(goal_id, agent_id, conversation_id)``
+    records a send whose exact prompt digest and send window match the
+    conversation transcript.
+    """
+    wanted = [
+        scope
+        for scope in scopes
+        if scope.host_surface in ANTIGRAVITY_THREAD_HOST_SURFACES and scope.thread_id
+    ]
+    if not wanted:
+        return {}
+    watchdogs = installed_antigravity_watchdogs(
+        launch_agents_dir=launch_agents_dir, env=env, user_home=user_home
+    )
+    effective_env = os.environ if env is None else env
+    effective_home = Path.home() if user_home is None else user_home
+    resolved_brain = (
+        antigravity_brain_root(env=effective_env, user_home=effective_home)
+        if brain_root is None
+        else brain_root
+    )
+    if not resolved_brain.is_dir() or resolved_brain.is_symlink():
+        return {}
+
+    evidence: dict[HostDeliveryScope, str | None] = {}
+    for scope in wanted:
+        thread_id = scope.thread_id or ""
+        entry = watchdogs.get((scope.goal_id, scope.agent_id, thread_id))
+        if entry is None:
+            continue
+        conv_dir = _safe_conversation_dir(resolved_brain, thread_id)
+        if conv_dir is None or not conv_dir.is_dir():
+            continue
+        deliveries = _read_watchdog_confirmed_deliveries(
+            Path(str(entry["state_dir"])),
+            goal_id=scope.goal_id,
+            agent_id=scope.agent_id,
+            conversation_id=thread_id,
+        )
+        if not deliveries:
+            evidence[scope] = None
+            continue
+        latest_wake: str | None = None
+        for sent_epoch, prompt_sha256 in deliveries:
+            matched = find_transcript_prompt_receipt(
+                conv_dir=conv_dir,
+                brain_root=resolved_brain,
+                prompt_sha256=prompt_sha256,
+                min_epoch=sent_epoch - 5.0,
+                max_epoch=sent_epoch + 300.0,
+            )
+            if matched is not None:
+                latest_wake = _max_iso_timestamp(latest_wake, matched)
+        evidence[scope] = latest_wake
+    return evidence
+
+
+def record_antigravity_turn_capture(
+    payload: Mapping[str, Any],
+    *,
+    capture_path: str | Path,
+    capture_sha256: str,
+    runtime_root: Path,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Persist the live Antigravity session's capture pointer for turn-bound Inbox reads."""
+    from ...control_plane.turn_driver.codex_context import (
+        captured_file_context_directory,
+    )
+    from ...control_plane.turn_driver.native_context_profile import (
+        private_capture_supported,
+    )
+    from ...control_plane.turn_driver.codex_execution_preparation import (
+        native_preparation_workspace,
+    )
+    from ...control_plane.turn_driver.decision_capture import write_decision_capture
+    from . import ANTIGRAVITY_APP_INSTALL_SURFACE, ANTIGRAVITY_CONVERSATION_ID_ENV
+
+    effective_env = os.environ if env is None else env
+    if (
+        effective_env.get("LOOPX_CONTEXT_DELIVERY") == "off"
+        or not private_capture_supported()
+        or payload.get("ok") is not True
+        or payload.get("normal_delivery_allowed") is not True
+    ):
+        return
+    raw_session = effective_env.get(ANTIGRAVITY_CONVERSATION_ID_ENV)
+    try:
+        session = normalize_thread_id(raw_session)
+    except ValueError:
+        return
+    if not session:
+        return
+
+    goal_id = payload.get("goal_id")
+    ic = payload.get("interaction_contract")
+    ac = ic.get("agent_channel") if isinstance(ic, Mapping) else None
+    prep = (
+        ac.get("execution_preparation")
+        if isinstance(ac, Mapping)
+        else payload.get("execution_preparation")
+    )
+    if not isinstance(prep, Mapping):
+        prep = payload.get("execution_preparation")
+    agent_id = prep.get("agent_id") if isinstance(prep, Mapping) else None
+    receipt = payload.get("heartbeat_receipt")
+    if (
+        not isinstance(goal_id, str)
+        or not goal_id
+        or not isinstance(agent_id, str)
+        or not agent_id
+        or not isinstance(receipt, Mapping)
+        or not isinstance(receipt.get("turn_instance_id"), str)
+    ):
+        return
+
+    try:
+        context_root = runtime_root.expanduser().resolve() / "context-delivery"
+        context_root.mkdir(mode=0o700, exist_ok=True)
+        directory = Path(
+            captured_file_context_directory(
+                context_root,
+                host=ANTIGRAVITY_APP_INSTALL_SURFACE,
+                session=session,
+                goal_id=goal_id,
+                agent_id=agent_id,
+            )
+        )
+        write_decision_capture(
+            directory / _AGY_TURN_RECOVERY_FILENAME,
+            {
+                "session_id": session,
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "inbox_workspace": native_preparation_workspace(Path.cwd()),
+                "recovery": {
+                    "path": str(Path(capture_path).resolve()),
+                    "sha256": capture_sha256,
+                    "goal_id": goal_id,
+                    "agent_id": agent_id,
+                },
+            },
+            publish=os.replace,
+        )
+    except (OSError, ValueError):
+        return
+
+
+def antigravity_inbox_read_turn(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    requested_turn_id: str | None,
+    context_root: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve the live Antigravity work Turn for an ordinary ``manager-inbox read``."""
+    from ...control_plane.quota.execution_preparation import (
+        active_task_lease_matches_prepared_receipt,
+    )
+    from ...control_plane.quota.settlement import read_heartbeat_settlement
+    from ...control_plane.turn_driver.codex_context import (
+        _private_root,
+        _read,
+    )
+    from ...control_plane.turn_driver.native_context_profile import (
+        private_capture_supported,
+    )
+    from ...control_plane.turn_driver.codex_execution_preparation import (
+        native_preparation_workspace,
+    )
+    from ...control_plane.turn_driver.decision_capture import read_context_capture_file
+    from ...thread_agent_binding import resolve_registry_thread_agent_binding
+    from . import ANTIGRAVITY_APP_INSTALL_SURFACE, ANTIGRAVITY_CONVERSATION_ID_ENV
+
+    effective_env = os.environ if env is None else env
+    if effective_env.get("LOOPX_CONTEXT_DELIVERY") == "off" or not private_capture_supported():
+        return None
+    try:
+        session = normalize_thread_id(effective_env.get(ANTIGRAVITY_CONVERSATION_ID_ENV))
+    except ValueError:
+        return None
+    if not session:
+        return None
+
+    resolved_context_root = (
+        Path(context_root)
+        if context_root is not None
+        else runtime_root.expanduser().resolve() / "context-delivery"
+    )
+    try:
+        root_dir = _private_root(str(resolved_context_root))
+        key = json.dumps(
+            [ANTIGRAVITY_APP_INSTALL_SURFACE, session, goal_id, agent_id],
+            separators=(",", ":"),
+        )
+        lane_dir = _private_root(
+            str(root_dir / hashlib.sha256(key.encode("utf-8")).hexdigest())
+        )
+        state = _read(lane_dir / _AGY_TURN_RECOVERY_FILENAME)
+        recovery = state.get("recovery")
+        if (
+            state.get("session_id") != session
+            or state.get("goal_id") != goal_id
+            or state.get("agent_id") != agent_id
+            or state.get("inbox_workspace") != native_preparation_workspace(Path.cwd())
+            or not isinstance(recovery, dict)
+            or recovery.get("goal_id") != goal_id
+            or recovery.get("agent_id") != agent_id
+        ):
+            return None
+        _, _, guard = read_context_capture_file(
+            recovery["path"], recovery["sha256"], private=True
+        )
+        receipt = guard.get("heartbeat_receipt")
+        ic = guard.get("interaction_contract")
+        ac = ic.get("agent_channel") if isinstance(ic, dict) else None
+        preparation = (
+            guard.get("execution_preparation")
+            if isinstance(guard.get("execution_preparation"), dict)
+            else (ac.get("execution_preparation") if isinstance(ac, dict) else None)
+        )
+        resolved_registry_str = str(registry_path.expanduser().resolve())
+        resolved_runtime_str = str(runtime_root.expanduser().resolve())
+        guard_registry = str(Path(str(guard.get("registry") or "")).expanduser().resolve())
+        guard_runtime = str(Path(str(guard.get("runtime_root") or "")).expanduser().resolve())
+        if (
+            guard_registry != resolved_registry_str
+            or guard_runtime != resolved_runtime_str
+            or guard.get("goal_id") != goal_id
+            or guard.get("normal_delivery_allowed") is not True
+            or not isinstance(receipt, dict)
+            or not isinstance(preparation, dict)
+            or preparation.get("agent_id") != agent_id
+            or preparation.get("state") != "ready"
+        ):
+            return None
+        turn_id = receipt.get("turn_instance_id")
+        todo_id = preparation.get("todo_id")
+        if (
+            not isinstance(turn_id, str)
+            or not turn_id
+            or not isinstance(todo_id, str)
+            or not todo_id
+        ):
+            return None
+        if requested_turn_id is not None and requested_turn_id != turn_id:
+            return None
+        binding = resolve_registry_thread_agent_binding(
+            registry_path=registry_path,
+            host_surface=ANTIGRAVITY_APP_INSTALL_SURFACE,
+            thread_id=session,
+        )
+        if (binding.get("status"), binding.get("goal_id"), binding.get("agent_id")) != (
+            "bound",
+            goal_id,
+            agent_id,
+        ):
+            return None
+        readback = read_heartbeat_settlement(
+            runtime_root,
+            registry_path=registry_path,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            todo_id=todo_id,
+            turn_instance_id=turn_id,
+            include_record_bodies=False,
+        )
+        if (
+            readback is None
+            or (readback.progress or {}).get("state") != "writeback_required"
+            or (readback.heartbeat_receipt or {}).get("event_id") != receipt.get("event_id")
+        ):
+            return None
+        if (
+            readback.prepared_lease_required or readback.prepared_lease is not None
+        ) and not active_task_lease_matches_prepared_receipt(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            agent_id=agent_id,
+            prepared_lease=readback.prepared_lease,
+        ):
+            return None
+        return turn_id
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+@dataclass(frozen=True)
+class PendingInboxAttentionProbe:
+    """Typed read-only inbox attention result distinguishing empty vs unavailable."""
+
+    status: Literal["pending", "empty", "unavailable"]
+    digest: str | None = None
+
+
+def probe_pending_inbox_attention(
+    *,
+    runtime_root: Path,
+    registry_path: Path,
+    goal_id: str,
+    agent_id: str,
+) -> PendingInboxAttentionProbe:
+    """Inspect unassessed delegations/returns without conflating read errors with empty state."""
+    from ...control_plane.collaboration.goal_instance_scope import (
+        collaboration_goal_scope,
+    )
+    from ...control_plane.collaboration.inbox import (
+        _pending_result,
+        read_inbox_transaction,
+    )
+
+    try:
+        with collaboration_goal_scope(
+            registry_path, goal_id=goal_id, agents=(agent_id,)
+        ) as goal_scope:
+            observed = read_inbox_transaction(
+                runtime_root,
+                {
+                    "operation": "turn_start",
+                    "attention_only": True,
+                    "goal_id": goal_id,
+                    "agent_id": agent_id,
+                    "read_command": "loopx manager-inbox read --attention-only",
+                },
+                scope=goal_scope,
+            )
+            observed.update(goal_id=goal_id, agent_id=agent_id)
+            inbox = cast(Callable[..., dict[str, Any]], _pending_result)(
+                runtime_root, observed, goal_scope, None
+            )
+    except Exception:  # noqa: BLE001 - unreadable inbox is unavailable, never empty.
+        return PendingInboxAttentionProbe(status="unavailable", digest=None)
+
+    signals: list[str] = []
+    for item in inbox.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        follow = item.get("receiver_followthrough")
+        needs_assessment = (
+            follow.get("assessment_required") is True
+            if isinstance(follow, dict)
+            else item.get("recorded_decision") is None
+            and not item.get("receiver_decision_recorded")
+        )
+        if needs_assessment and isinstance(item.get("request_id"), str):
+            rev = item.get("request_revision", 1)
+            digest = item.get("request_revision_digest") or ""
+            signals.append(f"in:{item['request_id']}:{rev}:{digest}")
+
+    context_obj = observed.get("context")
+    agenda = (
+        context_obj.get("unfinished_delegations")
+        if isinstance(context_obj, dict)
+        else None
+    )
+    if isinstance(agenda, dict):
+        for row in agenda.get("items", []):
+            if (
+                isinstance(row, dict)
+                and row.get("direction") == "incoming"
+                and row.get("step") == "assess_request"
+                and isinstance(row.get("request_id"), str)
+            ):
+                rev = row.get("request_revision", 1)
+                digest = row.get("request_digest") or ""
+                signals.append(f"in:{row['request_id']}:{rev}:{digest}")
+
+    for ret in inbox.get("peer_returns", {}).get("items", []):
+        if isinstance(ret, dict) and isinstance(ret.get("request_id"), str):
+            signals.append(
+                f"ret:{ret['request_id']}:{ret.get('result_key', 'conclusion')}:{ret.get('request_revision', 1)}"
+            )
+
+    for child in inbox.get("native_child_results", {}).get("items", []):
+        if isinstance(child, dict) and isinstance(child.get("turn_instance_id"), str):
+            signals.append(f"child:{child['turn_instance_id']}")
+
+    for op in inbox.get("operation_handoffs", []):
+        if isinstance(op, dict) and isinstance(op.get("operation_id"), str):
+            signals.append(f"op:{op['operation_id']}")
+
+    if not signals:
+        return PendingInboxAttentionProbe(status="empty", digest=None)
+    digest_hex = hashlib.sha256(
+        json.dumps(sorted(set(signals)), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return PendingInboxAttentionProbe(status="pending", digest=digest_hex)
+
+
+def pending_inbox_attention_digest(
+    *,
+    runtime_root: Path,
+    registry_path: Path,
+    goal_id: str,
+    agent_id: str,
+) -> str | None:
+    """Return a deterministic digest of unassessed delegations or unconsumed returns, or ``None``."""
+    probe = probe_pending_inbox_attention(
+        runtime_root=runtime_root,
+        registry_path=registry_path,
+        goal_id=goal_id,
+        agent_id=agent_id,
+    )
+    return probe.digest if probe.status == "pending" else None

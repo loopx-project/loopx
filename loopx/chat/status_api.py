@@ -17,6 +17,10 @@ from ..codex_app_thread_activity import (
     codex_delivery_expectations,
     codex_thread_observers,
 )
+from ..hosts.agy.thread_activity import (
+    antigravity_delivery_expectations,
+    antigravity_thread_observers,
+)
 from ..control_plane.agents.host_thread_activity import (
     attach_host_delivery_windows,
     attach_host_thread_activity,
@@ -294,14 +298,28 @@ class ChatStatusRequestMixin(ExtensionPresentationRequestMixin):
                     "presentation_detail_url": DEFAULT_EXTENSION_PROJECTION_PATH,
                 }
                 if linked is None:
+                    from collections.abc import Mapping
+
+                    codex_obs = codex_thread_observers(
+                        cache_root=self.server.runtime_root
+                        / "observation-cache"
+                        / "codex-activity",
+                    )
+                    combined_observers = (
+                        {**antigravity_thread_observers(), **dict(codex_obs)}
+                        if isinstance(codex_obs, Mapping)
+                        else codex_obs
+                    )
                     attach_host_thread_activity(
-                        projection, observers=codex_thread_observers(
-                            cache_root=self.server.runtime_root / "observation-cache" / "codex-activity",
-                        )
+                        projection,
+                        observers=combined_observers,
                     )
                     attach_host_delivery_windows(
                         projection,
-                        expectations=codex_delivery_expectations,
+                        expectations=lambda scopes: {
+                            **antigravity_delivery_expectations(scopes),
+                            **codex_delivery_expectations(scopes),
+                        },
                     )
             if delivery_review:
                 if projection.get("ok") is not True:
