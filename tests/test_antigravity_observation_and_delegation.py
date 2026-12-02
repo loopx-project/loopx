@@ -785,8 +785,16 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
 
 @pytest.mark.skipif(os.name != "posix", reason="native context delivery requires POSIX")
 @pytest.mark.parametrize("backend", ["file", "sqlite"])
+@pytest.mark.parametrize("scheduler, binds_inbox", [
+    (["--antigravity_app"], True),
+    (["--runtime-profile", "antigravity_app"], True),
+    (["--host-surface", "antigravity_app", "--scheduler-owner", "host_automation",
+      "--execution-mode", "hosted_automation"], True),
+    (["--runtime-profile", "trae_app"], False),
+], ids=["alias", "profile", "explicit", "other-host"])
 def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+    scheduler: list[str], binds_inbox: bool,
 ) -> None:
     """End-to-end File + SQLite CLI verification of Antigravity peer route, inbox wake digest, and turn-bound peer-return consumption."""
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -1033,7 +1041,7 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
     )
     assert "acknowledge_command" not in preview_before["peer_returns"]["items"][0]
 
-    # Claim Todo and admit Turn on AGENT_ID with --antigravity_app --context-delivery auto.
+    # All scheduler declarations use the same registered conversation and workspace.
     claim = run_cli(
         "todo",
         "claim",
@@ -1056,7 +1064,7 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         TODO_ID,
         "--agent-id",
         AGENT_ID,
-        "--antigravity_app",
+        *scheduler,
         "--turn-instance-id",
         TURN_ID,
         "--context-delivery",
@@ -1079,6 +1087,9 @@ def test_real_cli_antigravity_delegation_request_and_turn_bound_inbox_consume(
         for r in bound_read["peer_returns"]["items"]
         if r["request_id"] == out_req["request_id"]
     )
+    if not binds_inbox:
+        assert "acknowledge_command" not in ret_item
+        return
     assert "acknowledge_command" in ret_item
 
     # Negative cases: wrong cwd, wrong --turn-instance-id, or foreign ANTIGRAVITY_CONVERSATION_ID refuse binding!

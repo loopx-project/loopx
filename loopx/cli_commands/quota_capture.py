@@ -17,6 +17,9 @@ from ..control_plane.quota.error_codes import QuotaCommandValidationError, Quota
 from ..control_plane.quota.turn_envelope import (
     COMPLETE_TURN_DECISION_VERSION, TURN_ENVELOPE_SCHEMA_VERSION,
 )
+from ..control_plane.scheduler.execution_context import (
+    SchedulerRuntimeProfile, scheduler_runtime_profile_for_execution_context,
+)
 from ..control_plane.turn_driver.decision_capture import (
     context_index_fields as _context_index_fields,
     write_initial_context_read_reference,
@@ -454,6 +457,7 @@ def _progressive_context_capture_view_with_initial_reference(
     not admit work, mint a Turn or stand in for observed model consumption.
     """
     from .context_machine import _private_transport_root
+    from .quota_context import scheduler_execution_context_from_args
     from .quota_request import quota_detail_sections_from_args
     from ..control_plane.turn_driver.decision_capture import capture_progressive_context
 
@@ -486,15 +490,10 @@ def _progressive_context_capture_view_with_initial_reference(
         include_agent_todos_detail="agent-todos" in detail_sections)
     if (
         getattr(args, "quota_command", None) == "should-run"
-        and (
-            bool(getattr(args, "antigravity_app", False))
-            or getattr(args, "runtime_profile", None) == "antigravity_app"
-            or getattr(args, "host_surface", None) in {"agy", "antigravity-app"}
-        )
-        and (
-            getattr(args, "turn_instance_id", None)
-            or bool(getattr(args, "begin_turn", False))
-        )
+        and (getattr(args, "turn_instance_id", None) or getattr(args, "begin_turn", False))
+        and scheduler_runtime_profile_for_execution_context(
+            scheduler_execution_context_from_args(args)
+        ) is SchedulerRuntimeProfile.ANTIGRAVITY_APP
         and isinstance(reference, dict)
         and isinstance(reference.get("path"), str)
         and isinstance(reference.get("sha256"), str)
