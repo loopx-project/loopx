@@ -29,6 +29,7 @@ const DELIVERY_ERRORS: ReadonlySet<string> = new Set(deliveryContract.delivery_e
 const RESULT_KEY = /^(?:decision|conclusion)(?:-[0-9]{8})?$/;
 const TURN_INSTANCE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const INBOX_PAGE_SIZE = 20;
+const INBOX_SCAN_SLICE_MS = 2;
 const ATTENTION_GUIDANCE = " Reconcile open_request_summaries together with items on every page, including pages with no full briefs. " +
   "For an incoming summary, use the unfiltered read command with --request-id for the full current brief before working on or returning it. " +
   "Use the existing scoped request status for sent requests and follow next_cursor to reach their summaries. " +
@@ -278,9 +279,14 @@ async function pendingPage(source: InboxSource, params: JsonObject): Promise<Jso
   const entries: {item: JsonObject; summary: boolean}[] = [];
   const files = fileNames(folder).map(name => name.slice(0, -5))
     .filter(id => id > after && BARE_SHA256_PATTERN.test(id)).sort();
-  let scanned = 0;
+  // Legacy receipt I/O varies by entry. Give other requests a chance to
+  // complete receipt writes even during a long scan of settled history.
+  let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
   for (const id of peerInboxCandidates(folder, after, files)) {
-    if (scanned++ % 128 === 127) await yieldToRuntime();
+    if (performance.now() >= nextYield) {
+      await yieldToRuntime();
+      nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+    }
     if (!BARE_SHA256_PATTERN.test(id)) continue;
     const row = pendingEntry(source, join(folder, id + ".json")), state = receiptState(source.root, row);
     if (state.kind === "settled" && !(source.recipient && params.include_settled === true)
