@@ -328,6 +328,18 @@ def _validate_descriptor_fields(
 
 
 @dataclass(frozen=True)
+class NativeSessionFile:
+    """Built-in adapter choice of filename and profile-bound host."""
+
+    suffix: str
+    profile_host: str | None = None
+
+    def require_host(self, host: str) -> None:
+        if self.profile_host is not None and self.profile_host != host:
+            raise ValueError("native session file does not match the selected host")
+
+
+@dataclass(frozen=True)
 class HostHarnessCapabilities:
     """Canonical capability descriptor for a LoopX host harness adapter."""
 
@@ -667,6 +679,14 @@ def get_host_capabilities(
     descriptor = target.get(host_id)
     alias = _RUNTIME_HOST_ALIASES.get(host_id)
     return target.get(alias) if descriptor is None and alias is not None else descriptor
+
+
+def get_builtin_host_capabilities(host_id: str) -> HostHarnessCapabilities | None:
+    """Read an exact built-in adapter's descriptor, independent of registry overrides."""
+    module = BUILTIN_HOST_ADAPTER_MODULES.get(host_id)
+    if module is None:
+        return None
+    return _resolve_loaded_builtin_descriptor(host_id, importlib.import_module(module))
 
 
 def host_supports_capability(

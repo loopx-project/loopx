@@ -170,22 +170,24 @@ retry stays available. See the adapter README for the home and
 classification precedence, plus the hermetic verification smoke
 (`examples/loopx-turn-dsh-builtin-host-e2e-smoke.py`).
 
-With the bundled `0.2.2rc2` SDK and runtime, an ordinary built-in `resume`
-Turn records the confirmed native session in the existing Host Session store.
+When the installed SDK and bundled runtime versions match and the SDK exposes
+session restore, an ordinary built-in `resume` Turn records the confirmed native
+session in the existing Host Session store.
 Later processes restore that session when the Goal, Agent, Todo, and launch
 profile match. The profile binds the provider, endpoint, model, effort, output
 limit, physical workspace, Harness home, SDK/runtime versions and explicit
 Cordis patch. The binding stores a digest and the opaque session ID. A changed
 profile or unavailable native history refuses input. `fresh` opens a separate
 Turn-scoped session. Ordinary and operation-tool sessions keep separate
-bindings in the same Goal's Host Session store. The published optional
-dependency still selects `0.1.5rc1`.
+bindings in the same Goal's Host Session store. Existing bindings are reusable
+with the same SDK and runtime. The optional dependency still selects
+`0.1.5rc1`, which does not expose SDK session restore.
 
-内置宿主使用同版 `0.2.2rc2` SDK 和打包 runtime 时，普通 `resume` Turn 将已确认的原生会话
-登记到现有 Host Session 记录。后续进程按原 Goal、Agent、Todo 和启动配置恢复会话。记录保存
-会话 ID 和配置摘要。配置变化或原生历史不可用时拒绝提交输入。`fresh` 使用独立的 Turn 会话。
-同一 Goal 的普通会话和 operation-tool 会话在 Host Session 存储中分别绑定。当前可选安装仍固定
-`0.1.5rc1`。
+SDK 与打包 runtime 版本一致且 SDK 支持会话恢复时，普通 `resume` Turn 将已确认的原生会话登记
+到现有 Host Session 记录。后续进程按原 Goal、Agent、Todo 和启动配置恢复会话。记录保存会话
+ID 和配置摘要。配置变化或原生历史不可用时拒绝提交输入。`fresh` 使用独立的 Turn 会话。同一
+Goal 的普通会话和 operation-tool 会话在 Host Session 存储中分别绑定。同版 SDK 和 runtime
+仍能恢复现有绑定。当前可选安装的 `0.1.5rc1` 未提供 SDK 会话恢复。
 
 For an ordinary built-in Turn, opt in with `--dsh-context-pages`. The prompt
 includes line-sized native `read` ranges for the original observation. When

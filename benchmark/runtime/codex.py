@@ -16,6 +16,8 @@ from typing import Any
 DEFAULT_REPLAN_AFTER_TURNS = 6
 LOOPX_BENCHMARK_CLAIM_TTL_ENV = "LOOPX_BENCHMARK_CLAIM_TTL_SECONDS"
 LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV = "LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_JSON"
+LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV = "LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE"
+CONTEXT_STRATEGY_MODES = ("off", "auto")
 _MAX_CLAIM_TTL_SECONDS = 86400
 
 
@@ -173,8 +175,13 @@ class Execution:
     official_stop_hook: bool = False
     official_stop_hook_mode: str | None = None
     semantic_unit_fold_json: str | None = None
+    context_strategy_mode: str = "off"
 
     def __post_init__(self) -> None:
+        if type(self.context_strategy_mode) is not str or self.context_strategy_mode not in CONTEXT_STRATEGY_MODES:
+            raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")
+        if self.context_strategy_mode != "off" and self.mode != "turn":
+            raise ValueError("context_strategy_mode=auto requires mode=turn")
         if self.native_child_limit is not None and (
             type(self.native_child_limit) is not int or self.native_child_limit < 1
         ):
@@ -495,6 +502,7 @@ def process_environment(
     *,
     base: Mapping[str, str] | None = None,
     semantic_unit_fold_json: str | None = None,
+    context_strategy_mode: str | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     env["CODEX_HOME"] = str(home)
@@ -503,5 +511,9 @@ def process_environment(
         env[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV] = normalized_fold
     else:
         env.pop(LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV, None)
+    if context_strategy_mode is not None:
+        if type(context_strategy_mode) is not str or context_strategy_mode not in CONTEXT_STRATEGY_MODES:
+            raise ValueError(f"context_strategy_mode supports only {CONTEXT_STRATEGY_MODES}")
+        env[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] = context_strategy_mode
     _prepend_existing_runtime_dirs(env)
     return env
