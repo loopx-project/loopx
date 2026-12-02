@@ -605,7 +605,6 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
 def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
     from loopx.chat_agent import CodexChatAgentError
 
     _isolate_env(tmp_path, monkeypatch)
@@ -641,7 +640,7 @@ def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
         host_runtime, "_probe_pending_inbox_attention", lambda _args: probe_holder[0]
     )
     # A complete trajectory can still omit a send which has reached the host.
-    monkeypatch.setattr(provider, "_rpc_post", lambda *_a, **_kw: {
+    monkeypatch.setattr(host_runtime, "_rpc_post", lambda *_a, **_kw: {
         "numTotalSteps": 0, "trajectory": {"cascadeId": "conv-agy-1"},
     })
 

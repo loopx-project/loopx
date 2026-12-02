@@ -22,10 +22,18 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
+from ...capabilities.native_chat.antigravity_discovery import (
+    _NO_PROXY_OPENER,
+    _local_url,
+    _read_trajectory_steps,
+    _rpc_post,
+    discover_antigravity_language_server,
+)
 from ...command_invocation import loopx_cli_argv
 from ...control_plane.runtime.document_io import fsync_state_directory
 from ...entrypoint import pin_utf8_stdio
 from ...file_lock import exclusive_file_lock
+from ..errors import CodexChatAgentError
 from . import AGY_HOST_CAPABILITIES as AGY_HOST_CAPABILITIES
 from .launchd_watchdog import (
     DEFAULT_LAUNCHD_INTERVAL_SECONDS,
@@ -202,14 +210,6 @@ def _reserve_retry(state: dict[str, Any], input_key: str) -> bool:
 
 def _native_input(args: argparse.Namespace, text: str) -> tuple[str, str, int] | None:
     """Freeze the native input identity, including repeated identical messages."""
-    from ...chat_agent import CodexChatAgentError
-    from ...capabilities.native_chat.antigravity_adapter import (
-        _local_url,
-        _read_trajectory_steps,
-        _rpc_post,
-        discover_antigravity_language_server,
-    )
-
     address = os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_LS_URL")
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
     if not address and not token:
@@ -367,10 +367,6 @@ def _process_start_epoch(pid: int) -> float | None:
 
 
 def _discover_endpoint() -> tuple[str, str, int | None] | None:
-    from ...capabilities.native_chat.antigravity_adapter import (
-        discover_antigravity_language_server,
-    )
-
     endpoint = discover_antigravity_language_server()
     if endpoint is None:
         return None
@@ -392,11 +388,6 @@ def _probe_conversation_service(
     trajectory summaries or steps, or ``None`` so callers can fall back to
     ``GetAllCascadeTrajectories`` on older Language Server builds.
     """
-    from ...capabilities.native_chat.antigravity_discovery import (
-        _NO_PROXY_OPENER,
-        _local_url,
-    )
-
     try:
         endpoint = f"{_local_url(url)}/product.v1.ConversationService/GetConversation"
         req = urllib.request.Request(
@@ -448,9 +439,6 @@ def _probe_cascade_summary(
     if fast is not None:
         return fast
 
-    from ...capabilities.native_chat.antigravity_adapter import _local_url, _rpc_post
-    from ...chat_agent import CodexChatAgentError
-
     try:
         resp = _rpc_post(
             _local_url(url),
@@ -476,8 +464,6 @@ def _probe_cascade_summary(
 def _send_wake_message(
     url: str, csrf_token: str, conversation_id: str, prompt: str
 ) -> None:
-    from ...capabilities.native_chat.antigravity_adapter import _local_url, _rpc_post
-
     _rpc_post(
         _local_url(url),
         csrf_token,
@@ -568,13 +554,6 @@ def _read_wake_receipt(
                 return matched_iso
 
     try:
-        from ...capabilities.native_chat.antigravity_adapter import (
-            _local_url,
-            _read_trajectory_steps,
-            _rpc_post,
-        )
-        from ...chat_agent import CodexChatAgentError
-
         local = _local_url(url)
         payload = {"cascadeId": args.conversation_id}
         resp = _rpc_post(
@@ -750,8 +729,6 @@ def _wake_reason(
 
 def heartbeat_tick(args: argparse.Namespace) -> dict[str, object]:
     """Wake an idle Antigravity conversation on LS restart, new Inbox attention, or stall."""
-    from ...chat_agent import CodexChatAgentError
-
     endpoint = _discover_endpoint()
     if endpoint is None:
         return {"ok": True, "action": "skipped", "reason": "language_server_unavailable"}

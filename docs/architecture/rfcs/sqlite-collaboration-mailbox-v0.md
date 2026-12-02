@@ -46,6 +46,8 @@ Keep network calls outside transactions. A short write transaction claims due wo
 
 ## Failure acceptance
 
+The standalone Core distribution ships the Antigravity Language Server RPC, trajectory paging and host error contract used by the watchdog. Workspace uses the same transport and keeps the existing error import available.
+
 Where a bound Antigravity watchdog is active, it checks the addressed Agent's mailbox when the conversation is idle and asks Core for scheduler admission. With pending mail, a Language Server restart and an inbox wake use the same durable reservation. One wake may be in flight per conversation. A successful send response or an exact Host receipt resolves it against the original Goal and Agent. A lost or malformed response, an empty trajectory, and changes to pending mail leave the attempt open for verification. A connection refused before the request reaches the Host releases the reservation for a later admitted attempt. The ordinary Inbox remains readable on reconnect. [Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
 
 | Injection | Required observation after restart |

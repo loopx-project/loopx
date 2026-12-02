@@ -127,7 +127,6 @@ def test_native_input_change_or_missing_evidence_cannot_continue(tmp_path, monke
 def test_native_input_anchor_survives_retry_steps_and_distinguishes_identical_inputs(
     tmp_path, monkeypatch
 ):
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
@@ -150,7 +149,7 @@ def test_native_input_anchor_survives_retry_steps_and_distinguishes_identical_in
             "numTotalSteps": len(steps),
         }
 
-    monkeypatch.setattr(provider, "_rpc_post", read)
+    monkeypatch.setattr(runtime, "_rpc_post", read)
     first = runtime._native_input(bound(tmp_path), text)
     assert first is not None
     steps.append(
@@ -369,7 +368,6 @@ def test_hooks_migrate_only_an_unchanged_owned_legacy_entry(tmp_path):
 
 
 def test_native_input_paginates_with_step_offset_from_tail(tmp_path, monkeypatch):
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
@@ -409,14 +407,13 @@ def test_native_input_paginates_with_step_offset_from_tail(tmp_path, monkeypatch
             "numTotalSteps": len(steps),
         }
 
-    monkeypatch.setattr(provider, "_rpc_post", read)
+    monkeypatch.setattr(runtime, "_rpc_post", read)
     result = runtime._native_input(bound(tmp_path), text)
     assert result is not None and result[1:] == ("CASCADE_RUN_STATUS_IDLE", 140)
     assert step_offsets == [12, 72, 132]
 
 
 def test_native_input_uses_extended_timeout_for_large_trajectories(tmp_path, monkeypatch):
-    from loopx.capabilities.native_chat import antigravity_adapter as provider
 
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1234")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "synthetic-token")
@@ -441,7 +438,7 @@ def test_native_input_uses_extended_timeout_for_large_trajectories(tmp_path, mon
             "numTotalSteps": len(steps),
         }
 
-    monkeypatch.setattr(provider, "_rpc_post", read)
+    monkeypatch.setattr(runtime, "_rpc_post", read)
     result = runtime._native_input(bound(tmp_path), text)
     assert result is not None
     assert [m for m, _ in timeouts] == [

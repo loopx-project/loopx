@@ -46,6 +46,8 @@ A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox �
 
 ## 故障验收
 
+独立 Core 安装包提供 Antigravity watchdog 所用的 Language Server RPC、轨迹分页和宿主错误类型。Workspace 共用这一套传输，并保留既有错误类型的导入路径。
+
 已绑定并启用 Antigravity watchdog 的会话在空闲时检查目标 Agent 的 mailbox，唤醒前向 Core 请求调度准入。有待处理邮件时，Language Server 重启与收件唤醒使用同一份持久化保留记录。同一会话同时只保留一次在途尝试。发送成功或 Host 提供精确回执时，将结果记在原 Goal 和 Agent 名下。响应丢失或损坏、Host 轨迹为空、待处理集合变化时，原尝试保持待核验。连接在请求抵达 Host 前被拒绝时，释放保留记录，后续可重新申请准入。重连后仍可通过普通 Inbox 读取邮件。[Antigravity watchdog](../../../loopx/hosts/agy/host_runtime.py)
 
 | 注入点 | 重启后必须观察到 |
