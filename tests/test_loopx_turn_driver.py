@@ -5244,6 +5244,69 @@ def test_claim_ack_loss_before_journal_resumes_the_original_cadence_reservation(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("handoff_mode", ["soft_claim", "hard_lease"])
+def test_first_bound_receipt_freezes_due_timer_after_identityless_discovery(
+    tmp_path, monkeypatch, provider, handoff_mode,
+):
+    from tests.test_loopx_turn_codex_cli import _fake_codex
+    from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    due = "resume_at:2000-01-01T00:00:00Z"
+    project, runtime, registry = _write_live_fixture(
+        tmp_path, provider=provider, handoff_mode=handoff_mode, todo_metadata_extra=f"resume_when={due}",
+        extra_agent_todo_lines=(
+            "- [ ] [P0] Advance another public fixture.",
+            "  <!-- loopx:todo todo_id=todo_fixture0002 status=open "
+            "task_class=advancement_task action_kind=fixture claimed_by=codex-fixture priority=P0 -->",
+        ),
+    )
+    binary, host_log = _fake_codex(tmp_path)
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("CODEX_THREAD_ID", "multi-candidate-fixture")
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(host_log))
+    monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(Path(__file__).resolve().parents[1]))
+    location = {"registry_path": registry, "runtime_root": runtime, "cwd": project}
+    goal, agent, todo = "loopx-turn-fixture", "codex-fixture", "todo_fixture0001"
+    scope = ("--goal-id", goal, "--agent-id", agent)
+    turn = "after-multi-candidate-discovery"
+    log = rollout_event_log_path(runtime, goal)
+
+    code, discovered = run_json_cli_result(
+        "quota", "should-run", "--codex-app", "--context-delivery", "off",
+        *scope, "--turn-instance-id", turn, **location,
+    )
+    assert code == 0 and discovered["should_run"] is True, discovered
+    before = [row for row in load_rollout_events(log) if row.get("run_id") == turn]
+    assert len(before) == 1 and before[0]["event_kind"] == "quota_should_run"
+    assert not before[0]["details"].get("todo_id") and not before[0]["details"].get("settlement_effect_id")
+    assert not host_log.exists()
+
+    execute = ("turn", "run-once", *scope, "--host", "codex-cli", "--project", str(project),
+               "--codex-bin", str(binary), "--codex-model", "fixture-model", "--codex-reasoning-effort", "high",
+               "--codex-sandbox", "read-only", "--no-global-sync", "--execute",
+               "--validation-command-json", json.dumps([sys.executable, "-c", "import sys; sys.stdin.read()"]))
+    code, completed = run_json_cli_result(
+        *execute, "--todo-id", todo, "--turn-instance-id", turn, **location,
+    )
+    assert code == 0 and completed["status"] == "committed", completed
+    code, replayed = run_json_cli_result(*execute, "--resume-turn-key", completed["resume_turn_key"], **location)
+    assert code == 0 and replayed["replayed"] is True, replayed
+    assert all(value is False for value in replayed["effects"].values()), replayed
+    assert len(host_log.read_text().splitlines()) == 1
+    rows = load_rollout_events(log)
+    bound = next(
+        row["details"] for row in rows if row["event_kind"] == "quota_should_run"
+        and row.get("run_id") == turn and row["details"].get("todo_id") == todo
+    )
+    assert bound["admission_resume_when"] == due and bound["admission_resume_ready"] is True
+    assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("guard_entry", ["loopx.entrypoint", "loopx.cli"])
 def test_concurrent_guard_cannot_reserve_the_other_todos_start(
     tmp_path, monkeypatch, provider, guard_entry,

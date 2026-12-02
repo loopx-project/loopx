@@ -432,8 +432,8 @@ def ensure_turn_heartbeat_settlement_receipt(
             "stall_observation": "not_applicable",
             "source": "loopx_turn_run_once",
         }
-        if effective is None:
-            # Keep the first admission facts through later lease or journal binding.
+        if observed is None:
+            # Freeze the first Todo-bound admission, including after identityless discovery.
             details.update(heartbeat_admission_resume_details(
                 todo_id=identity.todo_id, selected_todo=selected_todo_at_admission,
             ))
