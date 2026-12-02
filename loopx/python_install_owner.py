@@ -10,26 +10,45 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from collections.abc import Callable
-from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution
+from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution, distributions
 from importlib.util import find_spec
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shlex
 from typing import Any
 
 
 def installed_loopx_distribution(lookup: Callable[[str], Distribution]) -> Distribution:
-    """Select the existing distribution, or the standalone core when absent.
+    """Select the runtime distribution recorded by the installation.
 
-    Callers still verify that its RECORD owns their actual imported file.
-    Missing metadata, redirected records and content checks keep their original
-    failure behavior.
+    A dependency-only loopx wheel delegates ownership to its exact Core
+    release. Callers still verify that the selected RECORD owns their files.
     """
     try:
-        return lookup("loopx")
+        installed = lookup("loopx")
     except PackageNotFoundError:
         return lookup("loopx-core")
+
+    requirements = getattr(installed, "requires", None)
+    if not requirements or f"loopx-core=={installed.version}" not in requirements:
+        return installed
+
+    records = distribution_recorded_files(installed)
+    if not records:
+        return installed
+    metadata_dir = PurePosixPath(f"loopx-{installed.version}.dist-info")
+    for name, _ in records:
+        path = PurePosixPath(name)
+        if not path.is_relative_to(metadata_dir) or path == metadata_dir or ".." in path.parts:
+            return installed
+
+    try:
+        core = lookup("loopx-core")
+    except PackageNotFoundError:
+        return installed
+    return core if core.version == installed.version else installed
 
 
 def distribution_record_path(item: PackagePath) -> Path:
@@ -250,6 +269,42 @@ def builtin_capability_installed(
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
+
+_CORE_DEPENDENCY_CONSTRAINT = re.compile(
+    r"^\s*loopx[-_.]+core\s*(?:\[[^\]]+\]\s*)?\(?\s*(?:==|!=|<=?|>=?|~=|@)",
+    re.IGNORECASE,
+)
+
+
+def core_upgrade_requires_matched_release() -> bool:
+    """Preserve installed Core constraints that can apply to this environment."""
+    return any(
+        _CORE_DEPENDENCY_CONSTRAINT.match(requirement) and _core_constraint_applies(requirement, installed)
+        for installed in distributions()
+        for requirement in installed.requires or ()
+    )
+
+
+def _core_constraint_applies(requirement: str, installed: Distribution) -> bool:
+    if ";" not in requirement:
+        return True
+    try:
+        from packaging.requirements import Requirement
+
+        marker = Requirement(requirement).marker
+        if marker is None:
+            return True
+        provided_extras = installed.metadata.get_all("Provides-Extra")
+        if not provided_extras:
+            # Legacy metadata can reference an extra without declaring it.
+            return marker.evaluate(context="requirement")
+        # Installed metadata records possible extras, not the selected ones.
+        return any(marker.evaluate(environment={"extra": extra}) for extra in ("", *provided_extras))
+    except (KeyError, ModuleNotFoundError, ValueError):
+        # An unreadable condition cannot justify a standalone Core upgrade.
+        return True
+
+
 @dataclass(frozen=True)
 class PythonInstallOwner:
     manager: str
@@ -321,10 +376,10 @@ def python_distribution_upgrade_command(
     python_executable: str,
     doctor_command: str,
     distribution_name: str = "loopx",
+    standalone_core_qualified: bool = False,
 ) -> str | None:
-    if distribution_name == "loopx-core":
-        # Core may share its version with installed peers that pin it exactly.
-        # An unqualified package upgrade can break that composition.
+    if distribution_name == "loopx-core" and not standalone_core_qualified:
+        # Doctor qualifies its installed Core and checks for companion constraints.
         return None
     if owner.manager == "pipx":
         package_command = f"pipx upgrade {shlex.quote(owner.environment or distribution_name)}"
