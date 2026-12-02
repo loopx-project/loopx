@@ -674,8 +674,17 @@ def test_non_numeric_lease_epoch_fails_closed(
         )
 
 
-def test_released_lease_record_does_not_project_ownership_conflict(
+@pytest.mark.parametrize(
+    ("status", "expires_at"),
+    [
+        pytest.param("released", "2099-01-01T00:00:00Z", id="released"),
+        pytest.param("active", "2020-01-01T00:00:00Z", id="expired"),
+    ],
+)
+def test_inactive_lease_does_not_project_ownership_conflict(
     tmp_path: Path,
+    status: str,
+    expires_at: str,
 ) -> None:
     paths = _write_fixture(
         tmp_path,
@@ -685,38 +694,8 @@ def test_released_lease_record_does_not_project_ownership_conflict(
                 "schema_version": "task_lease_v0",
                 "goal_id": GOAL_ID,
                 "todo_id": "todo_lane_a",
-                "status": "released",
-                "expires_at": "2099-01-01T00:00:00Z",
-                "owner": "agent-b",
-                "lease_epoch": 2,
-                "version": 1,
-            },
-        },
-    )
-
-    projection = project_shared_goal_alignment(
-        goal_id=GOAL_ID,
-        agent_id="agent-a",
-        project=paths["project"],
-    )
-
-    assert "lease_owner_mismatch" not in projection["conflict_facts"]
-    assert projection["conflict_facts"] == ["frontier_basis_unverifiable"]
-
-
-def test_expired_lease_record_does_not_project_ownership_conflict(
-    tmp_path: Path,
-) -> None:
-    paths = _write_fixture(
-        tmp_path,
-        todo_specs=_default_todo_specs(),
-        leases={
-            "todo_lane_a": {
-                "schema_version": "task_lease_v0",
-                "goal_id": GOAL_ID,
-                "todo_id": "todo_lane_a",
-                "status": "active",
-                "expires_at": "2020-01-01T00:00:00Z",
+                "status": status,
+                "expires_at": expires_at,
                 "owner": "agent-b",
                 "lease_epoch": 2,
                 "version": 1,

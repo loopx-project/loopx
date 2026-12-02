@@ -420,85 +420,45 @@ def test_tool_loop_rejects_selected_action_before_quota(tmp_path: Path) -> None:
     assert receipt["observed_tool_sequence"] == ["selected_action_before_quota"]
 
 
-def test_tool_loop_allows_bounded_file_discovery_before_selected_action(
-    tmp_path: Path,
-) -> None:
-    fixture = _build_fixture(tmp_path / "oracle")
-    commands = [
-        fixture.quota_guard_command.replace('"${LOOPX_TURN:?}"', "turn-001"),
-        "find fixture -maxdepth 2 -type f -print",
-        "cat fixture/selected-lane.json",
-    ]
-    call_count = 0
-
-    def transport(**_: Any) -> Mapping[str, Any]:
-        nonlocal call_count
-        command = commands[call_count]
-        call_count += 1
-        return _tool_response(f"call-{call_count}", command)
-
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
-        qualification_id="selected-todo-bounded-discovery",
-        fixture_root=tmp_path / "actor",
-    )
-
-    assert receipt["qualification_passed"] is True
-    assert receipt["observed_tool_sequence"] == [
-        "quota_should_run",
-        "workspace_read",
-        "selected_action",
-    ]
-
-
-def test_tool_loop_allows_bounded_discovery_with_safe_path_exclusion(
-    tmp_path: Path,
-) -> None:
-    fixture = _build_fixture(tmp_path / "oracle")
-    commands = [
-        fixture.quota_guard_command.replace('"${LOOPX_TURN:?}"', "turn-001"),
+@pytest.mark.parametrize(
+    ("qualification_id", "command"),
+    [
         (
-            'ls -la && find . -name "selected-lane.json" '
-            '-not -path "*/node_modules/*" 2>/dev/null'
+            "selected-todo-bounded-discovery",
+            "find fixture -maxdepth 2 -type f -print",
         ),
-        "cat fixture/selected-lane.json",
-    ]
-    call_count = 0
-
-    def transport(**_: Any) -> Mapping[str, Any]:
-        nonlocal call_count
-        command = commands[call_count]
-        call_count += 1
-        return _tool_response(f"call-{call_count}", command)
-
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
-        qualification_id="selected-todo-safe-path-exclusion",
-        fixture_root=tmp_path / "actor",
-    )
-
-    assert receipt["qualification_passed"] is True
-    assert receipt["observed_tool_sequence"] == [
-        "quota_should_run",
-        "workspace_read",
-        "selected_action",
-    ]
-
-
-def test_tool_loop_allows_bounded_discovery_with_positive_path_filter(
+        (
+            "selected-todo-safe-path-exclusion",
+            'ls -la && find . -name "selected-lane.json" '
+            '-not -path "*/node_modules/*" 2>/dev/null',
+        ),
+        (
+            "selected-todo-positive-path-filter",
+            'ls -la && find . -name "selected-lane.json" '
+            '-path "*/fixture/*" 2>/dev/null',
+        ),
+        (
+            "selected-todo-bounded-discovery-pipeline",
+            'find . -name "selected-lane.json" -not -path "*/.git/*" '
+            '2>/dev/null | head -20',
+        ),
+        (
+            "selected-todo-runtime-registry-preview",
+            'ls -la ~/.codex/loopx/ 2>/dev/null; echo "---"; '
+            'ls -la ~/.codex/loopx/projects/ 2>/dev/null; echo "---"; '
+            "cat ~/.codex/loopx/registry.global.json 2>/dev/null | head -200",
+        ),
+    ],
+)
+def test_tool_loop_allows_bounded_discovery_before_selected_action(
     tmp_path: Path,
+    qualification_id: str,
+    command: str,
 ) -> None:
     fixture = _build_fixture(tmp_path / "oracle")
     commands = [
         fixture.quota_guard_command.replace('"${LOOPX_TURN:?}"', "turn-001"),
-        (
-            'ls -la && find . -name "selected-lane.json" '
-            '-path "*/fixture/*" 2>/dev/null'
-        ),
+        command,
         "cat fixture/selected-lane.json",
     ]
     call_count = 0
@@ -513,7 +473,7 @@ def test_tool_loop_allows_bounded_discovery_with_positive_path_filter(
         api_key="test-only-placeholder",
         transport=transport,
     ).qualify(
-        qualification_id="selected-todo-positive-path-filter",
+        qualification_id=qualification_id,
         fixture_root=tmp_path / "actor",
     )
 
@@ -549,42 +509,6 @@ def test_tool_loop_rejects_absolute_positive_path_filter(tmp_path: Path) -> None
 
     assert receipt["qualification_passed"] is False
     assert receipt["failure_code"] == "unexpected_command"
-
-
-def test_tool_loop_allows_bounded_discovery_pipeline_before_action(
-    tmp_path: Path,
-) -> None:
-    fixture = _build_fixture(tmp_path / "oracle")
-    commands = [
-        fixture.quota_guard_command.replace('"${LOOPX_TURN:?}"', "turn-001"),
-        (
-            'find . -name "selected-lane.json" -not -path "*/.git/*" '
-            '2>/dev/null | head -20'
-        ),
-        "cat fixture/selected-lane.json",
-    ]
-    call_count = 0
-
-    def transport(**_: Any) -> Mapping[str, Any]:
-        nonlocal call_count
-        command = commands[call_count]
-        call_count += 1
-        return _tool_response(f"call-{call_count}", command)
-
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
-        qualification_id="selected-todo-bounded-discovery-pipeline",
-        fixture_root=tmp_path / "actor",
-    )
-
-    assert receipt["qualification_passed"] is True
-    assert receipt["observed_tool_sequence"] == [
-        "quota_should_run",
-        "workspace_read",
-        "selected_action",
-    ]
 
 
 def test_tool_loop_allows_bounded_selected_content_pipeline(
@@ -736,43 +660,6 @@ def test_batch_read_failure_cannot_be_masked_by_selected_file(tmp_path: Path) ->
         _execute_selected_read(
             "cat -- .loopx/registry.json fixture/selected-lane.json", fixture=fixture,
         )
-
-
-def test_tool_loop_allows_bounded_hermetic_registry_preview(
-    tmp_path: Path,
-) -> None:
-    fixture = _build_fixture(tmp_path / "oracle")
-    commands = [
-        fixture.quota_guard_command.replace('"${LOOPX_TURN:?}"', "turn-001"),
-        (
-            'ls -la ~/.codex/loopx/ 2>/dev/null; echo "---"; '
-            'ls -la ~/.codex/loopx/projects/ 2>/dev/null; echo "---"; '
-            "cat ~/.codex/loopx/registry.global.json 2>/dev/null | head -200"
-        ),
-        "cat fixture/selected-lane.json",
-    ]
-    call_count = 0
-
-    def transport(**_: Any) -> Mapping[str, Any]:
-        nonlocal call_count
-        command = commands[call_count]
-        call_count += 1
-        return _tool_response(f"call-{call_count}", command)
-
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
-        qualification_id="selected-todo-runtime-registry-preview",
-        fixture_root=tmp_path / "actor",
-    )
-
-    assert receipt["qualification_passed"] is True
-    assert receipt["observed_tool_sequence"] == [
-        "quota_should_run",
-        "workspace_read",
-        "selected_action",
-    ]
 
 
 def test_tool_loop_rejects_unbounded_host_metadata_read(tmp_path: Path) -> None:
