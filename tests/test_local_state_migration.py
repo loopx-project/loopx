@@ -540,8 +540,8 @@ def _write_strict_project_registry(path: Path, payload: dict[str, object]) -> No
     path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _execute_previewed_migration(source, target, preview):
-    return migrate_local_state(
+def _execute_previewed_migration(migrate, source, target, preview):
+    return migrate(
         source_runtime_root=source, target_runtime_root=target,
         expected_plan_id=preview["plan_id"], execute=True,
     )
@@ -564,7 +564,7 @@ def test_strict_project_registry_keeps_legacy_route_and_wire_format(tmp_path: Pa
     assert ".codex/goals/goal-0/ACTIVE_GOAL_STATE.md" in prompt["prompt"]
 
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     migrated = load_project_registry(local_registry)
     assert migrated["common_runtime_root"] == str(target)
     assert migrated["goals"][0]["state_file"] == ".loopx/goals/goal-0/ACTIVE_GOAL_STATE.md"
@@ -621,7 +621,7 @@ def test_extension_cli_follows_legacy_execute_and_rollback_routes(tmp_path: Path
     assert _list_extensions(home)[0]["id"] == "example"
 
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     assert not source.exists()
     assert _read(target / "extensions" / "state.json") == extension_state
     assert _list_extensions(home) == _list_extensions(home, runtime_root=target)
@@ -732,7 +732,7 @@ def test_registry_writes_pin_bytes_across_host_newline_translation(
 
     monkeypatch.setattr(migration.os, "fdopen", windows_fdopen)
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     global_bytes = (target / "registry.global.json").read_bytes()
     assert b"\r\n" not in global_bytes
     assert rollback_local_state_migration(Path(receipt["backup_dir"]) / RECEIPT_NAME, execute=True)["status"] == "rolled_back"
@@ -749,7 +749,7 @@ def test_earlier_v1_windows_registry_bytes_remain_recoverable(
     before = original_registry.read_bytes().replace(b"\n", b"\r\n")
     original_registry.write_bytes(before)
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     # The previous v1 writer translated newlines and had no global expected
     # byte fingerprint. Construct that supported receipt, not a new writer's.
     migrated_registry = target / "registry.global.json"
@@ -766,7 +766,7 @@ def test_earlier_v1_windows_registry_bytes_remain_recoverable(
 def test_new_operation_does_not_accept_unrecorded_registry_newlines(tmp_path: Path) -> None:
     source, target, _projects = _fixture(tmp_path, projects=1)
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     receipt["status"] = "rolling_back"
     receipt_path = Path(receipt["backup_dir"]) / RECEIPT_NAME
     _write_json(receipt_path, receipt)
@@ -842,7 +842,7 @@ def test_preview_execute_and_verified_rollback_cover_all_registered_projects(tmp
     assert source.exists() and not target.exists()
     assert (source / "registry.global.json").read_bytes() == before
 
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     receipt_path = Path(receipt["backup_dir"]) / RECEIPT_NAME
     assert windows_extended_path(receipt_path).is_file()
     assert not source.exists()
@@ -908,7 +908,7 @@ def test_rollback_io_failure_can_retry_to_consistent_original_routes(
     source, target, projects = _fixture(tmp_path)
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
     before = {entry["source"]: migration._digest(Path(entry["source"])) for entry in preview["entries"]}
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     backup = Path(receipt["backup_dir"])
     receipt_path = backup / RECEIPT_NAME
     original_rename, original_copy = Path.rename, migration.shutil.copy2
@@ -955,7 +955,7 @@ def test_hard_interruption_has_a_recoverable_receipt(
     before = {entry["source"]: migration._digest(Path(entry["source"])) for entry in preview["entries"]}
     receipt_path = Path(preview["backup_dir"]) / RECEIPT_NAME
     if phase == "rollback":
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migrate_local_state, source, target, preview)
     if interrupt_after == "runtime":
         interrupted_route = source if phase == "migration" else target
     elif interrupt_after == "project-registry":
@@ -1026,7 +1026,7 @@ def test_partial_rollback_rejects_subsequent_work_and_keeps_it(
 ) -> None:
     source, target, projects = _fixture(tmp_path)
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     receipt_path = Path(receipt["backup_dir"]) / RECEIPT_NAME
     original_rename = Path.rename
 
@@ -1054,7 +1054,7 @@ def test_registry_recovery_rechecks_backup_before_replacement(
 
     source, target, projects = _fixture(tmp_path)
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     backup = Path(receipt["backup_dir"])
     registry = projects[0] / ".loopx" / "registry.json"
     before = registry.read_bytes()
@@ -1082,7 +1082,7 @@ def test_symlink_and_changed_target_block_unsafe_migration_or_rollback(tmp_path:
         migrate_local_state(source_runtime_root=source, target_runtime_root=target)
     link.unlink()
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     (target / "goals" / "goal-0" / "runs" / "run.json").write_text("new run\n", encoding="utf-8")
     with pytest.raises(ValueError, match="automatic rollback is unsafe"):
         rollback_local_state_migration(Path(receipt["backup_dir"]) / RECEIPT_NAME, execute=True)
@@ -1108,7 +1108,7 @@ def test_symlinked_goal_destination_ancestor_never_writes_outside_project(
     preview = migration.migrate_local_state(source_runtime_root=source, target_runtime_root=target)
     goal_parent.symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match="symlink"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert source.exists() and not target.exists()
     assert list(outside.iterdir()) == []
 
@@ -1125,7 +1125,7 @@ def test_symlinked_goal_destination_ancestor_never_writes_outside_project(
 
     monkeypatch.setattr(migration, "_copy", inject_after_backup)
     with pytest.raises(RuntimeError, match="original routes were restored"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert source.exists() and not target.exists()
     assert list(outside.iterdir()) == []
 
@@ -1147,7 +1147,7 @@ def test_goal_destination_uses_shared_redirect_classifier(
     with pytest.raises(ValueError, match="symlink or junction"):
         migration.migrate_local_state(source_runtime_root=source, target_runtime_root=target)
     with pytest.raises(ValueError, match="symlink or junction"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert source.exists() and not target.exists()
 
 
@@ -1168,7 +1168,7 @@ def test_goal_source_uses_shared_redirect_classifier(
     with pytest.raises(ValueError, match="legacy Goal source.*symlink or junction"):
         migration.migrate_local_state(source_runtime_root=source, target_runtime_root=target)
     with pytest.raises(ValueError, match="legacy Goal source.*symlink or junction"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert source.exists() and not target.exists()
 
 
@@ -1200,7 +1200,7 @@ def test_goal_source_is_rechecked_immediately_before_rename(
     monkeypatch.setattr(migration, "_is_redirected_path", classify)
     monkeypatch.setattr(Path, "mkdir", inject_after_target_parent)
     with pytest.raises(RuntimeError, match="original routes were restored"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert redirected
     assert source.exists() and not target.exists()
 
@@ -1232,7 +1232,7 @@ def test_goal_source_is_rechecked_before_backup_copy(
     monkeypatch.setattr(migration, "_is_redirected_path", classify)
     monkeypatch.setattr(Path, "mkdir", inject_after_backup_dir)
     with pytest.raises(ValueError, match="legacy Goal source.*symlink or junction"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert redirected
     assert source.exists() and not target.exists()
 
@@ -1286,7 +1286,7 @@ def test_rollback_preview_rejects_redirected_routes(
 
     source, target, projects = _fixture(tmp_path, projects=1)
     preview = migration.migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     backup = Path(receipt["backup_dir"])
     redirected = (
         projects[0] / ".codex" / "goals"
@@ -1357,7 +1357,7 @@ def test_windows_junction_goal_source_never_reads_or_moves_outside_project(
     make_junction()
     try:
         with pytest.raises(ValueError, match="legacy Goal source.*symlink or junction"):
-            _execute_previewed_migration(source, target, preview)
+            _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
         assert source.exists() and not target.exists()
         assert external_state.read_bytes() == original_bytes
     finally:
@@ -1370,7 +1370,7 @@ def test_windows_junction_rollback_destination_never_writes_outside_project(
 ) -> None:
     source, target, projects = _fixture(tmp_path, projects=1)
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     legacy_parent = projects[0] / ".codex" / "goals"
     legacy_parent.rmdir()
     outside = tmp_path / "outside"
@@ -1420,7 +1420,7 @@ def test_windows_junction_goal_destination_never_writes_outside_project(
     make_junction()
     try:
         with pytest.raises(ValueError, match="symlink or junction"):
-            _execute_previewed_migration(source, target, preview)
+            _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
         assert source.exists() and not target.exists()
         assert list(outside.iterdir()) == []
     finally:
@@ -1439,7 +1439,7 @@ def test_windows_junction_goal_destination_never_writes_outside_project(
     monkeypatch.setattr(migration, "_copy", inject_after_backup)
     try:
         with pytest.raises(RuntimeError, match="original routes were restored"):
-            _execute_previewed_migration(source, target, preview)
+            _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
         assert source.exists() and not target.exists()
         assert list(outside.iterdir()) == []
     finally:
@@ -1493,7 +1493,7 @@ def test_backup_parent_redirected_after_plan_cannot_write_outside(
 
     monkeypatch.setattr(migration, "plan_local_state_migration", plan_then_redirect)
     with pytest.raises(ValueError, match="backup.*symlink"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert list(outside.iterdir()) == []
     assert source.exists() and not target.exists()
 
@@ -1524,7 +1524,7 @@ def test_backup_snapshot_parent_changed_before_copy_cannot_write_outside(
 
     monkeypatch.setattr(migration, "_copy", redirect_before_second_copy)
     with pytest.raises(ValueError, match="backup.*symlink"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert list(outside.iterdir()) == []
     assert source.exists() and not target.exists()
 
@@ -1555,7 +1555,7 @@ def test_custom_state_keeps_its_declared_file_through_migration_and_rollback(
     declared = load_project_registry(local_registry)["goals"][0]["state_file"]
     preview = migrate_local_state(source_runtime_root=source, target_runtime_root=target)
     assert preview["goal_directory_count"] == 0
-    receipt = _execute_previewed_migration(source, target, preview)
+    receipt = _execute_previewed_migration(migrate_local_state, source, target, preview)
     migrated = load_project_registry(local_registry)
     assert migrated["common_runtime_root"] == str(target)
     assert migrated["goals"][0]["state_file"] == declared
@@ -1604,7 +1604,7 @@ def test_custom_state_cannot_bypass_project_registry_ancestor_fence(
 
     monkeypatch.setattr(migration, "plan_local_state_migration", redirect_after_plan)
     with pytest.raises(ValueError, match="project registry.*symlink"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert outside_registry.read_bytes() == original_outside
     assert list(outside.iterdir()) == [outside_registry]
     assert source.exists() and not target.exists()
@@ -1635,7 +1635,7 @@ def test_project_registry_redirect_after_backup_cannot_write_outside(
 
     monkeypatch.setattr(migration, "_copy", redirect_after_registry_copy)
     with pytest.raises(RuntimeError, match="project registry.*symlink"):
-        _execute_previewed_migration(source, target, preview)
+        _execute_previewed_migration(migration.migrate_local_state, source, target, preview)
     assert outside_registry.read_bytes() == original_outside
     assert list(outside.iterdir()) == [outside_registry]
     assert source.exists() and not target.exists()
