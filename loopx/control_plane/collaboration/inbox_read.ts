@@ -550,27 +550,36 @@ async function outgoingSummaryPage(source: InboxSource, scope: string, after: st
   return {items, unavailable_count: unavailableCount, next_cursor: null};
 }
 
-async function turnContext(source: InboxSource, params: JsonObject): Promise<JsonObject> {
-  let complete = true, unavailable = 0;
+async function turnContext(source: InboxSource, params: JsonObject, allowBusyPartial = false): Promise<JsonObject> {
+  let complete = true, unavailable = 0, contended = false;
   const batches: JsonObject[] = [], observations: JsonObject[] = [];
   const flush = () => { if (observations.length) batches.push(projectDelegationTurnItems({observations: observations.splice(0)})); };
-  for (const direction of ["incoming", "outgoing"] as const) {
-    const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
-    const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
-    complete &&= paths.length <= 2000;
-    for (const [index, name] of paths.slice(0, 2000).entries()) {
-      if (index > 0 && index % 128 === 0) await yieldToRuntime();
-      let row: JsonObject | null;
-      try { row = agendaEntry(source, direction, join(folder, name)); }
-      catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
-      if (!row) continue;
-      observations.push(observeDelegation(source, direction, row));
-      if (observations.length === 128) flush();
+  try {
+    for (const direction of ["incoming", "outgoing"] as const) {
+      const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
+      const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
+      complete &&= paths.length <= 2000;
+      let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+      for (const [index, name] of paths.slice(0, 2000).entries()) {
+        if (index > 0 && (index % 128 === 0 || performance.now() >= nextYield)) {
+          await yieldToRuntime();
+          nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+        }
+        let row: JsonObject | null;
+        try { row = agendaEntry(source, direction, join(folder, name)); }
+        catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
+        if (!row) continue;
+        observations.push(observeDelegation(source, direction, row));
+        if (observations.length === 128) flush();
+      }
     }
+  } catch (error) {
+    if (!allowBusyPartial || !isPeerMailboxBusy(error)) throw error;
+    contended = true;
   }
   flush();
-  return projectDelegationTurnContext({batches, scan_complete: complete, unavailable_count: unavailable,
-    observed_at: params.observed_at, read_command: params.read_command});
+  return projectDelegationTurnContext({batches, scan_complete: complete && !contended, unavailable_count: unavailable,
+    observed_at: params.observed_at, read_command: params.read_command}, contended);
 }
 async function recordReads(source: InboxSource, params: JsonObject): Promise<JsonObject> {
   const nativeResultIds = params.native_child_result_ids ?? [];
@@ -669,7 +678,7 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
   }
   return {read_receipts: receipts, followthrough,
     ...(Object.keys(peerReadTokens).length ? {peer_read_tokens: peerReadTokens} : {}),
-    ...(params.include_context === true ? {context: await turnContext(source, params)} : {})};
+    ...(params.include_context === true ? {context: await turnContext(source, params, true)} : {})};
 }
 
 function receiverWork(source: InboxSource, items: JsonObject[]): {observations: JsonObject[]; needsProvider: boolean} {

@@ -4,6 +4,7 @@ import test from "node:test";
 import {mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
+import {DatabaseSync} from "node:sqlite";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {readCollaborationInbox} from "../../loopx/control_plane/collaboration/inbox_read.ts";
 
@@ -104,6 +105,48 @@ test("named reads never fall back to another page or record unrelated requests",
   await assert.rejects(f.call("receiver_read", {request_id: other.request_id, cursor: "invalid"}), /cannot use inbox cursors/);
   await assert.rejects(f.call("receiver_read", {request_id: "f".repeat(64)}), /not found/);
   assert.deepEqual(readdirSync(join(f.base, "reads")).filter(name => name.endsWith(".json")), [original.request_id + ".json"]);
+});
+
+test("SQLite contention in the supplementary agenda preserves the recorded Inbox page", async t => {
+  const f = fixture(t), request = f.publish(1);
+  const mailbox = join(f.base, "peer-mailbox-v1");
+  mkdirSync(mailbox);
+  const writer = new DatabaseSync(join(mailbox, "messages.sqlite3"));
+  t.after(() => writer.close());
+  writer.exec(`CREATE TABLE requests (request_id TEXT, receiver_scope TEXT, sender_scope TEXT, operation TEXT,
+    body TEXT, receiver_override TEXT, delivered_at TEXT);
+    CREATE TABLE results (request_id TEXT, result_key TEXT, body TEXT, consumed TEXT)`);
+  const receiptPath = join(f.base, "reads", request.request_id + ".json");
+  const prepare = DatabaseSync.prototype.prepare;
+  let receipt: Buffer | undefined;
+  let blocked = false;
+  t.mock.method(DatabaseSync.prototype, "prepare", function(this: DatabaseSync, sql: string) {
+    if (!blocked && sql.startsWith("SELECT operation AS id FROM requests")) {
+      receipt = readFileSync(receiptPath);
+      writer.exec("BEGIN EXCLUSIVE");
+      blocked = true;
+    }
+    return prepare.call(this, sql);
+  });
+  const params = {items: [request], deliveries: [], include_context: true};
+  const response = await f.call("record_read", params);
+  assert.ok(blocked);
+  assert.deepEqual(response.read_receipts, [null]);
+  const context = (response.context as JsonObject).unfinished_delegations as JsonObject;
+  assert.equal(context.scan_complete, false);
+  assert.equal(context.incoming_count, 1);
+  assert.equal((context.items as JsonObject[])[0].request_id, request.request_id);
+  assert.equal(context.unavailable_count, 0);
+  assert.match(String(context.instruction), /SQLite was busy/);
+  await assert.rejects(f.call("record_read", params), /SQLITE_BUSY/);
+  await assert.rejects(f.call("turn_context"), /SQLITE_BUSY/);
+
+  writer.exec("ROLLBACK");
+  const repeated = await f.call("record_read", params);
+  const recovered = (repeated.context as JsonObject).unfinished_delegations as JsonObject;
+  assert.equal(recovered.scan_complete, true);
+  assert.deepEqual(recovered.items, context.items);
+  assert.deepEqual(readFileSync(receiptPath), receipt);
 });
 
 test("a stale Goal instance cannot acknowledge an old request", async t => {

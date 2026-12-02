@@ -52,6 +52,8 @@ The target collaboration contract follows the request across transports. Adoptio
 
 Before expanding the deployment model, run the two-round review through an installed Host. Let the reviewer disconnect after adoption and resume or transfer the authorized lease. On takeover, verify that the replacement uses the original artifacts and the superseded lease cannot commit canonical work completion. The original request still permits its addressed receiver to report the handoff. Verify that the requester receives and consumes the result in the bound conversation without resending the request. Measure operator interventions and the full cycle time alongside mailbox timings.
 
+The next local scaling step is to bound Turn agenda discovery by unresolved work and receipts that need recovery. Qualify that projection against the exact request history, including an outstanding revision, an unconsumed result, and a damaged receipt. Keep a paged path to inspect a specific request and its durable history. Measure shared-store latency and oldest pending age again before qualifying workspace isolation as a default.
+
 ## Proposed transaction boundaries
 
 Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, FULL synchronization and the existing directory permissions. The TypeScript collaboration owner and Python peer adapters share message identities, queries and transaction invariants. Reuse the planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority.
@@ -109,6 +111,8 @@ If SQLite returns `BUSY` while preparing or writing the local peer request, publ
 The ordinary CLI and MCP paths for returning a local peer conclusion and acknowledging it use the same bounded retry for SQLite contention. Every attempt keeps the original request, result and Turn inputs, rechecks the Goal lifetime and caller registration, and releases its Goal and request fences before backoff. The requester still needs the original read token when one was issued. Exhausted retries return the SQLite diagnostic. Other storage errors and external delivery attempts follow their existing recovery rules.
 
 The shared Effect worker reports mailbox contention immediately as `io_busy`. Normal CLI and bound MCP Inbox reads retry that typed failure outside the Goal guard within the same bounded retry policy. Retrying receipt recording uses the already selected page and its original Turn inputs. Response loss or an unknown outcome still follows the existing reconciliation path.
+
+Once the selected Inbox page and its read receipts have completed, SQLite contention in the supplementary Turn agenda does not fail that page. The agenda reports incomplete coverage and keeps the observations already verified; the caller can reread it after the writer releases the database. A busy error in page selection, receipt recording or a standalone agenda read still surfaces through that operation's contention path. The agenda scan periodically yields to other Effect calls based on elapsed work.
 
 With a real 160 ms exclusive SQLite lock, the previous installed Core returned busy for both Inbox read calls. The candidate succeeded on both first calls and kept the same read token when the requester reread and consumed the result.
 
