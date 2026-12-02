@@ -54,6 +54,10 @@ Before expanding the deployment model, run the two-round review through an insta
 
 The next local scaling step is to bound Turn agenda discovery by unresolved work and receipts that need recovery. Qualify that projection against the exact request history, including an outstanding revision, an unconsumed result, and a damaged receipt. Keep a paged path to inspect a specific request and its durable history. Measure shared-store latency and oldest pending age again before qualifying workspace isolation as a default.
 
+For a local peer request bound to an exact Goal instance, the agenda can omit history once SQLite records receiver settlement and a valid terminal requester acknowledgement for each result. A confirmed terminal acknowledgement proves the requester received that result. An original-conversation handoff, an older unverified store, a controlled request or a request with linked evidence still uses receipt observation. Changes to the request, result or acknowledgement invalidate the SQLite projection. A new link invalidates it before the linked evidence is written. Exact reads retain their original receipt checks.
+
+New databases create the agenda indexes with the mailbox. Readers use the existing scan on older layouts. The cold converter can rebuild the indexes on a fresh destination after checking the retained receiver and result chain, and leaves the original store available for rollback. Upgrade the processes that publish mail, consume results and link evidence together before putting the converted copy into service. Compatibility filenames remain part of discovery. SQLite keysets avoid decoding verified closed messages and their receipt bodies.
+
 ## Proposed transaction boundaries
 
 Keep a dedicated database in each local runtime's private manager-context directory, with foreign keys, FULL synchronization and the existing directory permissions. The TypeScript collaboration owner and Python peer adapters share message identities, queries and transaction invariants. Reuse the planners, public states, cursor formats and command contracts. File, SQLite and PostgreSQL Goal backends supply the existing scope and authority.

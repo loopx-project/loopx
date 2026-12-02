@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import sqlite3
 import tempfile
@@ -76,20 +75,6 @@ def _require_result_identity(value: dict, request: dict, key: str) -> None:
         raise ValueError("peer result identity conflict")
 
 
-def _require_consumption_identity(receipt: dict, request: dict, result_key: str) -> None:
-    if (receipt.get("request_id") != request["request_id"]
-            or receipt.get("agent_id") != request["source_agent_id"]
-            or receipt.get("goal_id") != request["goal_id"]
-            or receipt.get("goal_ref") != request.get("goal_ref")
-            or receipt.get("result_key", "conclusion") != result_key):
-        raise ValueError("peer consumption identity conflict")
-    if "turn_instance_id" in receipt or "disposition" in receipt:
-        turn = receipt.get("turn_instance_id")
-        if (not isinstance(turn, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", turn)
-                or receipt.get("disposition") not in {"accepted", "rejected"}):
-            raise ValueError("invalid terminal consumption receipt")
-
-
 def _import(owner: Path) -> tuple[int, int]:
     from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
 
@@ -120,7 +105,7 @@ def _import(owner: Path) -> tuple[int, int]:
             consumed = result_path.with_name(result_path.stem + ".consumed.json")
             if consumed.exists():
                 receipt = _record(consumed)
-                _require_consumption_identity(receipt, row, result_path.stem)
+                peer_mailbox.validate_consumption_identity(receipt, row, result_path.stem)
                 peer_mailbox.consume(consumed, receipt)
                 if peer_mailbox.consumption(consumed) != receipt:
                     raise ValueError("consumption receipt import readback failed")
@@ -176,7 +161,7 @@ def _export(owner: Path) -> tuple[int, int]:
                 if receipt is None and consumed.exists():
                     receipt = _record(consumed)
                 if receipt is not None:
-                    _require_consumption_identity(receipt, row, result_key)
+                    peer_mailbox.validate_consumption_identity(receipt, row, result_key)
                     _store(consumed, receipt)
                 results += 1
             decision_path = owner / "decisions" / (rid + ".json")
@@ -245,6 +230,7 @@ def convert(source: Path, output: Path, backend: str) -> tuple[int, int]:
             counts = _import(stage)
             database = peer_mailbox._database(stage)
             if database is not None:
+                peer_mailbox.prepare_agenda_history(stage)
                 _index_receiver_history(stage, database)
                 with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
                     _validate_database(db)

@@ -10,6 +10,7 @@ from ...control_plane.todos.list_readback import list_goal_todos
 from ..runtime.public_safety import public_safe_compact_text
 from ..todos.contract import TODO_ID_PATTERN
 from ..content_digest import ENVELOPED_SHA256_PATTERN
+from . import peer_mailbox
 from .inbox import _entry, _now, _receipt, _request_lock, _root, _write
 from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle
 
@@ -173,5 +174,7 @@ def link(
         }
         value.update(todo_ids=tids, evidence_ids=refs)
         if any(old.get(k) != v for k, v in value.items()):
+            if scope.exact and row.get("source_kind") == "peer":
+                peer_mailbox.reopen_agenda_for_link(_root(root), request_id)
             _write(path, value | {"updated_at": _now()})
     return {"ok": True, **value}

@@ -9,7 +9,7 @@ import {EffectRuntimeRequestError, EffectRuntimeTransientIOError} from "../effec
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
-const readers = new AsyncLocalStorage<{db: DatabaseSync; indexed: boolean} | null>();
+const readers = new AsyncLocalStorage<{db: DatabaseSync; version: number} | null>();
 const SQLITE_BUSY = 5;
 
 export function isPeerMailboxBusy(error: unknown): boolean {
@@ -32,8 +32,8 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
       // to the caller so this mailbox cannot stall unrelated work.
       db.exec("PRAGMA busy_timeout=0");
       if (writable) db.exec("PRAGMA synchronous=FULL");
-      const indexed = Number(db.prepare("PRAGMA user_version").get()?.user_version) >= 1;
-      return await readers.run({db, indexed}, read);
+      const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
+      return await readers.run({db, version}, read);
     }
     finally { db.close(); }
   } catch (error) {
@@ -56,25 +56,30 @@ export function peerMessageNames(folder: string, resultsAfter?: string): string[
   return sql ? db.prepare(sql).all(basename(folder)).map(row => String(row.id) + ".json") : [];
 }
 
-/** Merge the old file view with a keyset scan of current receiver candidates. */
-export function* peerInboxCandidates(folder: string, after: string, fileIds: string[]): Generator<string> {
+/** Merge unverified File addresses with a SQLite keyset scan of the requested view. */
+export function* peerRequestCandidates(folder: string, after: string, fileIds: string[],
+    view: "inbox" | "agenda"): Generator<string> {
   const reader = readers.getStore();
   if (!reader) { yield* fileIds; return; }
-  const {db, indexed} = reader;
-  const scope = basename(folder);
+  const {db, version} = reader;
+  const scope = basename(folder), outgoing = basename(dirname(folder)) === "peer-operations";
+  const key = outgoing ? "operation" : "request_id";
+  const address = outgoing ? "sender_scope" : "receiver_scope";
+  const settled = view === "agenda" ? (version >= 2 ? "agenda_settled" : null)
+    : version >= 1 ? "receiver_settled" : null;
   const batchSize = 128;
-  const pending = db.prepare(`SELECT request_id FROM requests WHERE receiver_scope=? AND request_id>?
-    ${indexed ? "AND receiver_settled=0" : ""} ORDER BY request_id LIMIT ?`);
-  // Probe each supplied legacy id. Scanning the receiver's history first
-  // repeats the entire history for every batch of filenames.
-  const hidden = indexed ? db.prepare(`SELECT request_id FROM json_each(?) CROSS JOIN requests
-    ON request_id=json_each.value WHERE receiver_scope=? AND receiver_settled=1`) : null;
+  const pending = db.prepare(`SELECT ${key} AS id FROM requests WHERE ${address}=? AND ${key}>?
+    ${settled ? `AND ${settled}=0` : ""} ORDER BY ${key} LIMIT ?`);
+  // Probe legacy filenames by their addresses. Repeatedly scanning the whole
+  // receiver/sender history here would defeat the pending index.
+  const hidden = settled ? db.prepare(`SELECT ${key} AS id FROM json_each(?) CROSS JOIN requests
+    ON ${key}=json_each.value WHERE ${address}=? AND ${settled}=1`) : null;
 
   function* legacy(): Generator<string> {
     for (let offset = 0; offset < fileIds.length; offset += batchSize) {
       const batch = fileIds.slice(offset, offset + batchSize);
-      const settled = new Set(hidden?.all(JSON.stringify(batch), scope).map(row => row.request_id));
-      for (const id of batch) if (!settled.has(id)) yield id;
+      const archived = new Set(hidden?.all(JSON.stringify(batch), scope).map(row => row.id));
+      for (const id of batch) if (!archived.has(id)) yield id;
     }
   }
 
@@ -85,7 +90,7 @@ export function* peerInboxCandidates(folder: string, after: string, fileIds: str
     const batch = pending.all(scope, cursor, batchSize);
     if (!batch.length) break;
     for (const row of batch) {
-      const id = String(row.request_id);
+      const id = String(row.id);
       while (!file.done && file.value < id) { yield file.value; file = files.next(); }
       if (!file.done && file.value === id) file = files.next();
       yield id;
@@ -98,10 +103,10 @@ export function* peerInboxCandidates(folder: string, after: string, fileIds: str
 export function peerMessage(path: string): JsonObject | null {
   const reader = readers.getStore();
   if (!reader) return null;
-  const {db, indexed} = reader;
+  const {db, version} = reader;
   const folder = dirname(path), lane = basename(dirname(folder)), key = basename(path, ".json");
   const consumed = lane === "replies" && /^conclusion(?:-[0-9]{8})?\.consumed$/.test(key);
-  const decision = indexed && basename(folder) === "decisions" && BARE_SHA256_PATTERN.test(key);
+  const decision = version >= 1 && basename(folder) === "decisions" && BARE_SHA256_PATTERN.test(key);
   const sql = decision ? queries.receiverDecision : lane === "entries" ? queries.receiver
     : consumed ? queries.consumption
     : lane === "peer-operations" ? queries.operation

@@ -87,6 +87,26 @@ _RECEIVER_INDEX_SCHEMA = (
 )
 
 
+_AGENDA_INDEX_SCHEMA = (
+    "ALTER TABLE requests ADD COLUMN agenda_settled INTEGER NOT NULL DEFAULT 0 CHECK (agenda_settled IN (0, 1))",
+    "CREATE INDEX receiver_agenda ON requests(receiver_scope, request_id) WHERE agenda_settled=0",
+    "CREATE INDEX sender_agenda ON requests(sender_scope, operation) WHERE agenda_settled=0",
+    """CREATE TRIGGER peer_request_reopens_agenda
+       AFTER UPDATE OF request_id, body, receiver_override, receiver_decision, receiver_settled,
+           sender_scope, receiver_scope, operation ON requests
+       WHEN OLD.agenda_settled=1 AND NEW.agenda_settled=1 AND (
+           OLD.request_id IS NOT NEW.request_id OR OLD.body IS NOT NEW.body
+           OR OLD.receiver_override IS NOT NEW.receiver_override OR OLD.receiver_decision IS NOT NEW.receiver_decision
+           OR OLD.sender_scope IS NOT NEW.sender_scope OR OLD.receiver_scope IS NOT NEW.receiver_scope
+           OR OLD.operation IS NOT NEW.operation OR NEW.receiver_settled=0)
+       BEGIN UPDATE requests SET agenda_settled=0 WHERE request_id=NEW.request_id; END""",
+    """CREATE TRIGGER peer_result_reopens_agenda AFTER UPDATE ON results
+       BEGIN UPDATE requests SET agenda_settled=0
+           WHERE agenda_settled=1 AND request_id IN (OLD.request_id, NEW.request_id); END""",
+    "PRAGMA user_version=2",
+)
+
+
 def _receiver_index_ready(db: sqlite3.Connection) -> bool:
     return db.execute("PRAGMA user_version").fetchone()[0] >= 1
 
@@ -94,6 +114,17 @@ def _receiver_index_ready(db: sqlite3.Connection) -> bool:
 def _ensure_receiver_index(db: sqlite3.Connection) -> None:
     if not _receiver_index_ready(db):
         for statement in _RECEIVER_INDEX_SCHEMA:
+            db.execute(statement)
+
+
+def _agenda_index_ready(db: sqlite3.Connection) -> bool:
+    return db.execute("PRAGMA user_version").fetchone()[0] >= 2
+
+
+def _ensure_agenda_index(db: sqlite3.Connection) -> None:
+    _ensure_receiver_index(db)
+    if not _agenda_index_ready(db):
+        for statement in _AGENDA_INDEX_SCHEMA:
             db.execute(statement)
 
 
@@ -115,7 +146,7 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
         with _connection(database, create=True) as db:
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
-            _ensure_receiver_index(db)
+            _ensure_agenda_index(db)
         fsync_state_directory(database)
         try:
             staging.rename(path.parent)
@@ -298,6 +329,85 @@ def _record_receiver_settlement(db: sqlite3.Connection, request_id: str, decisio
     )
 
 
+def validate_consumption_identity(receipt: dict, request: dict, result_key: str) -> None:
+    if (receipt.get("request_id") != request["request_id"]
+            or receipt.get("agent_id") != request["source_agent_id"]
+            or receipt.get("goal_id") != request["goal_id"]
+            or receipt.get("goal_ref") != request.get("goal_ref")
+            or receipt.get("result_key", "conclusion") != result_key):
+        raise ValueError("peer consumption identity conflict")
+    if "turn_instance_id" in receipt or "disposition" in receipt:
+        turn = receipt.get("turn_instance_id")
+        if (not isinstance(turn, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", turn)
+                or receipt.get("disposition") not in ("accepted", "rejected")):
+            raise ValueError("invalid terminal consumption receipt")
+
+
+def _verified_agenda_record(body: str) -> dict:
+    record = _decode(body)
+    _body(record)
+    return record
+
+
+def _record_agenda_settlement(db: sqlite3.Connection, root: Path, request_id: str) -> None:
+    # Runtime callers hold the exact request fence. Links remain file-backed,
+    # so an existing link (including damaged evidence) stays in observation.
+    try:
+        if (root / "links" / (request_id + ".json")).exists():
+            return
+    except OSError:
+        return
+    saved = db.execute("""
+        SELECT COALESCE(receiver_override, body) FROM requests WHERE request_id=? AND receiver_settled=1
+            AND NOT EXISTS (SELECT 1 FROM results WHERE request_id=requests.request_id AND consumed IS NULL)
+    """, (request_id,)).fetchone()
+    if saved is None:
+        return
+    try:
+        request = _verified_agenda_record(saved[0])
+        if (request.get("source_kind") != "peer" or request.get("request_id") != request_id
+                or not request.get("goal_ref") or "request_control" in request or "recipient" in request):
+            return
+        results = db.execute("SELECT result_key, body, consumed FROM results WHERE request_id=?", (request_id,))
+        seen = False
+        for key, body, consumed in results:
+            reply, receipt = _verified_agenda_record(body), _verified_agenda_record(consumed)
+            if "result_key" in reply and receipt.get("result_key") != key:
+                return
+            validate_consumption_identity(receipt, request, key)
+            seen = True
+        if not seen:
+            return
+    except (KeyError, TypeError, ValueError):
+        # The current acknowledgement can still succeed. The agenda must read
+        # and report any damage it finds on the earlier result or receipt.
+        return
+    db.execute("UPDATE requests SET agenda_settled=1 WHERE request_id=?", (request_id,))
+
+
+def reopen_agenda_for_link(root: Path, request_id: str) -> None:
+    database = _database(root)
+    if database is None:
+        return
+    with _connection(database, write=True) as db:
+        if not _agenda_index_ready(db):
+            return
+        settled = db.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (request_id,)).fetchone()
+        if settled == (1,):
+            db.execute("UPDATE requests SET agenda_settled=0 WHERE request_id=?", (request_id,))
+
+
+def prepare_agenda_history(root: Path) -> None:
+    """Rebuild closure from verified receipts on a staging copy."""
+    database = _database(root)
+    if database is None:
+        raise ValueError("agenda history requires SQLite mailbox")
+    with _connection(database, write=True) as db:
+        db.execute("BEGIN IMMEDIATE")
+        _ensure_agenda_index(db)
+        db.execute("UPDATE requests SET agenda_settled=0 WHERE agenda_settled=1")
+
+
 def index_verified_receiver_history(root: Path, decisions: list[tuple[str, dict]]) -> None:
     """Promote settled receipts already verified on an isolated cold snapshot."""
     if not decisions:
@@ -307,9 +417,10 @@ def index_verified_receiver_history(root: Path, decisions: list[tuple[str, dict]
         raise ValueError("receiver history requires SQLite mailbox")
     with _connection(database, write=True) as db:
         db.execute("BEGIN IMMEDIATE")
-        _ensure_receiver_index(db)
+        _ensure_agenda_index(db)
         for request_id, decision in decisions:
             _record_receiver_settlement(db, request_id, decision, settled=True)
+            _record_agenda_settlement(db, root, request_id)
 
 
 def consumption(path: Path) -> dict | None:
@@ -331,3 +442,5 @@ def consume(path: Path, value: dict) -> None:
         if not updated.rowcount and db.execute(
                 "SELECT 1 FROM results WHERE request_id=? AND result_key=?", (path.parent.name, key)).fetchone():
             raise ValueError("peer consumption receipt already committed; retry the original disposition")
+        if updated.rowcount and _agenda_index_ready(db):
+            _record_agenda_settlement(db, root=path.parents[2], request_id=path.parent.name)

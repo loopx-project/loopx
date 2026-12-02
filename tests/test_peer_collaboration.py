@@ -1768,3 +1768,114 @@ def test_peer_inbox_indexes_only_verified_completions_and_reopens_on_update(scen
     second = cli(root, registry, "reviewer", "read", "--cursor", first["next_cursor"])
     assert [item["request_id"] for item in first["items"] + second["items"]] == sorted([rid, *pending_ids])
     assert not second["has_more"]
+
+
+@pytest.mark.parametrize("damage", ["result", "consumption", "linked_evidence"])
+def test_turn_agenda_uses_terminal_sqlite_receipts_and_reopens_for_recovery(scenario, damage):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.links import link
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    rid = request(root, registry, "delivery", "builder", "reviewer", "agenda-settlement", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Review request", registry=registry)
+
+    def item(agent):
+        forced = turn_start_hook(root, registry, "delivery", agent)
+        assert forced.producer()["status"] != "unavailable"
+        agenda = forced.context_reader()["unfinished_delegations"]
+        assert agenda["scan_complete"]
+        return next((row for row in agenda["items"] if row["request_id"] == rid), None)
+
+    def publish(text, **kwargs):
+        return report(root, "delivery", "reviewer", rid, "conclusion", text, registry=registry, **kwargs)
+
+    def read_token(key, turn):
+        page = read_turn_peer_returns(root, registry, "delivery", "builder", turn_instance_id=turn,
+                                      caller_goal_ref=None, cursor=None)
+        offer, = [row for row in page["items"] if row.get("result_key", "conclusion") == key]
+        assert offer["request_id"] == rid
+        return offer["read_token"]
+
+    def consume(key, turn, disposition="accepted", *, token=None):
+        consume_return(root, "delivery", "builder", rid, registry=registry, result_key=key,
+                       turn_instance_id=turn, disposition=disposition, read_token=token or read_token(key, turn))
+
+    publish("Verified review")
+    assert item("builder")["step"] == "consume_peer_result"
+    turn = "sha256:" + "b" * 64
+    consume("conclusion", turn, "deferred")
+    assert item("builder")["step"] == "consume_peer_result"
+    consume("conclusion", turn)
+    assert item("builder") is None and item("reviewer") is None
+    assert cli(root, registry, "reviewer", "read", "--request-id", rid)["items"][0]["inbox_state"] == "settled"
+
+    update = publish("Another artifact must be checked", update_id="review-update",
+                     remaining_work={"summary": "Check the revised artifact", "resume_when": "Artifact arrives"})
+    row = item("reviewer")
+    assert row["remaining_work"]["summary"] == "Check the revised artifact"
+    consume(update["result_key"], "sha256:" + "c" * 64)
+    assert item("reviewer")["step"] == "review_request_work"
+    final = publish("Checked the revised artifact", update_id="final-update")
+    assert item("builder")["step"] == "consume_peer_result"
+    consume(final["result_key"], "sha256:" + "d" * 64)
+    assert item("builder") is None and item("reviewer") is None
+    with closing(sqlite3.connect(_root(root) / peer_mailbox.DATABASE)) as db:
+        assert db.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (1,)
+        if damage == "linked_evidence":
+            from shutil import copytree
+
+            from scripts.convert_peer_mailbox import convert
+
+            # Exercise the cold upgrade from the receiver-only SQLite schema.
+            older = root / "receiver-index-only"
+            copytree(_root(root), older)
+            older_db = older / peer_mailbox.DATABASE
+            with closing(sqlite3.connect(older_db)) as old, old:
+                old.executescript("""
+                    DROP TRIGGER peer_request_reopens_agenda;
+                    DROP TRIGGER peer_result_reopens_agenda;
+                    DROP INDEX receiver_agenda;
+                    DROP INDEX sender_agenda;
+                    ALTER TABLE requests DROP COLUMN agenda_settled;
+                    PRAGMA user_version=1;
+                """)
+            upgraded = root / "with-agenda-index"
+            assert convert(older, upgraded, "sqlite") == (0, 0)
+            with closing(sqlite3.connect(older_db)) as old:
+                assert old.execute("PRAGMA user_version").fetchone() == (1,)
+            with closing(sqlite3.connect(upgraded / peer_mailbox.DATABASE)) as new:
+                assert new.execute("PRAGMA user_version").fetchone() == (2,)
+                assert new.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (1,)
+
+            link(root, registry, "delivery", "reviewer", rid, [], ["sha256:" + "e" * 64])
+            (_root(root) / "links" / (rid + ".json")).write_text("{broken", encoding="utf-8")
+        elif damage == "result":
+            with db:
+                db.execute("UPDATE results SET body='invalid' WHERE request_id=? AND result_key='conclusion'", (rid,))
+        else:
+            newer_key = publish("Another checked update", update_id="after-damage")["result_key"]
+            newer_turn = "sha256:" + "f" * 64
+            token = read_token(newer_key, newer_turn)
+            payload, = db.execute(
+                "SELECT consumed FROM results WHERE request_id=? AND result_key='conclusion'", (rid,),
+            ).fetchone()
+            invalid = json.loads(payload) | {"consumed_at": float("inf")}
+            with db:
+                db.execute("UPDATE results SET consumed=? WHERE request_id=? AND result_key='conclusion'",
+                           (json.dumps(invalid), rid))
+        assert db.execute("SELECT agenda_settled FROM requests WHERE request_id=?", (rid,)).fetchone() == (0,)
+    if damage == "consumption":
+        consume(newer_key, newer_turn, token=token)
+    assert item("builder")["step"] == "recover_evidence"
+    assert item("reviewer")["step"] == "recover_evidence"

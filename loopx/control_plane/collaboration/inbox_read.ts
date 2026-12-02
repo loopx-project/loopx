@@ -1,4 +1,4 @@
-import {isPeerMailboxBusy, peerInboxCandidates, peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {isPeerMailboxBusy, peerRequestCandidates, peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -283,7 +283,7 @@ async function pendingPage(source: InboxSource, params: JsonObject): Promise<Jso
   // Legacy receipt I/O varies by entry. Give other requests a chance to
   // complete receipt writes even during a long scan of settled history.
   let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
-  for (const id of peerInboxCandidates(folder, after, files)) {
+  for (const id of peerRequestCandidates(folder, after, files, "inbox")) {
     if (performance.now() >= nextYield) {
       await yieldToRuntime();
       nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
@@ -529,15 +529,24 @@ function observeDelegation(source: InboxSource, direction: "incoming" | "outgoin
   return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
 }
 
+function agendaCandidates(folder: string, after = ""): Generator<string> {
+  const files = fileNames(folder).map(name => name.slice(0, -5))
+    .filter(id => id > after && BARE_SHA256_PATTERN.test(id)).sort();
+  return peerRequestCandidates(folder, after, files, "agenda");
+}
+
 async function outgoingSummaryPage(source: InboxSource, scope: string, after: string, limit: number) {
   const folder = join(source.root, "peer-operations", digest(target(source))), items: JsonObject[] = [];
   let unavailableCount = 0, cursorAfter = after;
-  for (const [index, name] of names(folder).entries()) {
-    if (index > 0 && index % 128 === 0) await yieldToRuntime();
-    const key = name.slice(0, -5);
-    if (!name.endsWith(".json") || !BARE_SHA256_PATTERN.test(key) || key <= after) continue;
+  let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+  for (const key of agendaCandidates(folder, after)) {
+    if (performance.now() >= nextYield) {
+      await yieldToRuntime();
+      nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+    }
+    if (!BARE_SHA256_PATTERN.test(key)) continue;
     let row: JsonObject | null;
-    try { row = agendaEntry(source, "outgoing", join(folder, name)); }
+    try { row = agendaEntry(source, "outgoing", join(folder, key + ".json")); }
     catch (error) { if (!recordFailure(error)) throw error; unavailableCount++; continue; }
     const item = row ? projectDelegationTurnItem(observeDelegation(source, "outgoing", row)) : null;
     if (!item) continue;
@@ -557,16 +566,17 @@ async function turnContext(source: InboxSource, params: JsonObject, allowBusyPar
   try {
     for (const direction of ["incoming", "outgoing"] as const) {
       const folder = join(source.root, direction === "incoming" ? "entries" : "peer-operations", digest(target(source)));
-      const paths = names(folder).filter(name => name.endsWith(".json") && BARE_SHA256_PATTERN.test(name.slice(0, -5)));
-      complete &&= paths.length <= 2000;
-      let nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
-      for (const [index, name] of paths.slice(0, 2000).entries()) {
-        if (index > 0 && (index % 128 === 0 || performance.now() >= nextYield)) {
+      let scanned = 0, nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
+      for (const key of agendaCandidates(folder)) {
+        if (!BARE_SHA256_PATTERN.test(key)) continue;
+        if (scanned === 2000) { complete = false; break; }
+        if (scanned > 0 && (scanned % 128 === 0 || performance.now() >= nextYield)) {
           await yieldToRuntime();
           nextYield = performance.now() + INBOX_SCAN_SLICE_MS;
         }
         let row: JsonObject | null;
-        try { row = agendaEntry(source, direction, join(folder, name)); }
+        scanned++;
+        try { row = agendaEntry(source, direction, join(folder, key + ".json")); }
         catch (error) { if (!recordFailure(error)) throw error; unavailable++; continue; }
         if (!row) continue;
         observations.push(observeDelegation(source, direction, row));
