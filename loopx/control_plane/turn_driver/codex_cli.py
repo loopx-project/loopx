@@ -53,6 +53,7 @@ from .host_process_transport import (
     HostRequestFinalizer,
     run_host_process,
 )
+from .native_context_profile import NATIVE_CONTEXT_STDIO_CONFIG_KEY, private_capture_supported
 from .transaction import (
     LOOPX_TURN_RESULT_SCHEMA_VERSION,
     STOP_RESULT_KINDS as STOP_HOST_RESULT_KINDS,
@@ -471,6 +472,7 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         from ..todos.write_hint import worker_owner_blocker_instruction
         from .host_candidate import (
             TURN_EXECUTION_BOUNDARY_RULE,
+            captured_context_read_instruction,
             goal_acceptance_prompt_instruction,
             ordinary_work_segment_instruction,
         )
@@ -485,13 +487,17 @@ def _render_prompt(request: Mapping[str, Any], *, checked: Mapping[str, Any] | N
         )
         if work_segment:
             instructions.insert(2, work_segment)
+        detail_read = captured_context_read_instruction(detail) or (
+            "Use detail_ref.full_decision only for original context missing after compaction. "
+        )
         instructions.insert(2,
             "Read the supplied task_context before dependent work. "
             "The host has validated the complete original observation and derived this task view. "
             "detail_ref.captured_decision preserves its Goal/Agent/Turn and source hash provenance; "
             "it is not a prerequisite filesystem read when that observation is present here. "
-            "The private capture may be unreadable from sandboxed tools. Use detail_ref.full_decision "
-            "only for original context missing after compaction; never rerun admission to recover it. "
+            "The private capture may be unreadable from sandboxed tools. "
+            + detail_read
+            + "Never rerun admission to recover the original context. "
             "Other required reads remain mandatory. "
             "Missing or invalid original evidence still holds dependent work and closure; "
             "inline delivery grants no new permissions.")
@@ -911,6 +917,7 @@ def _codex_command(
     mcp_server: Mapping[str, Any] | None,
     mcp_turn_environment: Mapping[str, str],
     write_directory: Path | None = None,
+    captured_decision: Mapping[str, Any] | None = None,
 ) -> list[str]:
     if write_directory is not None:
         # Entry names can merge with ambient config. Use this invocation's own
@@ -964,6 +971,14 @@ def _codex_command(
     command.extend(_codex_mcp_config_arguments(
         mcp_server, turn_environment=mcp_turn_environment,
     ))
+    if (
+        captured_decision is not None
+        and isinstance(captured_decision.get("sha256"), str)
+        and private_capture_supported()
+        and (sandbox != "danger-full-access" or write_directory is not None)
+    ):
+        # Keep reader, pagination, and error recovery in the same networkless shell.
+        command.extend(["-c", f'{NATIVE_CONTEXT_STDIO_CONFIG_KEY}="stdio"'])
     if session_id:
         command.append(session_id)
     command.append("-")
@@ -1140,6 +1155,7 @@ def run_codex_cli_host(
         input_text: str | Callable[[], str] = (
             prepare_input() if finalize_request is None else prepare_input
         )
+        capture = _mapping(_mapping(request.get("detail_ref")).get("captured_decision"))
         command = _codex_command(
             codex_bin=str(resolved),
             project=project,
@@ -1151,6 +1167,7 @@ def run_codex_cli_host(
             session_id=session_id,
             mcp_server=mcp_server,
             write_directory=write_directory,
+            captured_decision=capture,
             mcp_turn_environment=collaboration_mcp_turn_environment(
                 mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
             ),
