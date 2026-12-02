@@ -346,7 +346,7 @@ def test_plan_uses_one_complete_source_check_without_weakening_refusal(monkeypat
     assert (envelope, contract) == original
 
 
-@pytest.mark.parametrize("transfer", ["host_request", "published_capture"])
+@pytest.mark.parametrize("transfer", ["host_request", "staged_capture"])
 @pytest.mark.parametrize("case", ["historical", "complete", "null", "false", "zero",
     "list", "text", "empty_object", "invalid_hash"])
 def test_host_transports_preserve_complete_contract_presence(tmp_path, transfer, case):
@@ -379,16 +379,18 @@ def test_host_transports_preserve_complete_contract_presence(tmp_path, transfer,
         "text": "unreadable-contract", "empty_object": {},
         "invalid_hash": {**contract, "reason": "different original facts"}}
     original = copy.deepcopy(plan)
-    if transfer == "published_capture":
-        # The real publication seam may receive a mutable staged plan. It must
-        # transport a supplied bad value to the same reader, not reinterpret it
-        # as an old journal; the immutable original capture remains unchanged.
-        request = build_loopx_turn_host_request(plan)
+    if transfer == "staged_capture":
         staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "turn" / "journal.json",
             decision=observation, existing_journal=False)
         if case in malformed:
             staged.plan["work_contract"] = malformed[case]
-        _, request = staged.publish_for_host(request)
+            with pytest.raises(RuntimeError, match="complete Turn decision"):
+                build_loopx_turn_host_request(staged.plan)
+            assert not staged.path.exists()
+            assert plan == original
+            return
+        request = build_loopx_turn_host_request(staged.plan)
+        staged.publish()
         assert json.loads(staged.path.read_text()) == observation
     else:
         request = build_loopx_turn_host_request(plan)

@@ -559,11 +559,7 @@ def _bridge_record_scope(
 
 def serialize_generic_cli_host_input(request: Mapping[str, Any]) -> str:
     """Serialize the exact JSON payload delivered on stdin to a generic-cli host."""
-    from ..quota.turn_envelope import captured_turn_host_input
-
-    host_input: Mapping[str, Any] = (
-        captured_turn_host_input(request) if "work_contract" in request else request
-    )
+    host_input = request
     if isinstance(host_input.get("epoch_prefetch"), Mapping):
         from .epoch_prefetch import strip_internal_epoch_prefetch_audit_fields
 

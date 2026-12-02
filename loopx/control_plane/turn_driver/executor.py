@@ -1762,6 +1762,22 @@ def run_loopx_turn_once(
             journal["plan"] if journal is not None else plan, journal_path=journal_path,
             decision=decision_capture_payload, existing_journal=journal is not None,
         ) if require_decision_capture and needs_host else None
+        if capture is not None:
+            # Recovery can rebind the Host session and provide retry guidance.
+            # The capture owns the work source, not those per-attempt fields.
+            staged_plan = {**capture.plan, "session": request["session"]}
+            bound_request = _build_staged_dispatch_request(staged_plan)
+            if "retry_remediation" in request:
+                bound_request["retry_remediation"] = request["retry_remediation"]
+            if (argv is not None and bound_request["schema_version"] != request["schema_version"]
+                    and (reason := host_request_schema_mismatch(
+                        bound_request["schema_version"], host_adapter_request_schema,
+                    )) is not None):
+                return execution_payload(
+                    plan, {"status": "unavailable", "host": host_projection, "reason": reason},
+                    execute=True, replayed=False, effects=empty_effects,
+                )
+            request = bound_request
         if needs_host:
             from ..quota.turn_envelope import complete_turn_host_source
 
@@ -1770,7 +1786,7 @@ def run_loopx_turn_once(
             # must not put otherwise eligible work into an interval wait.
             # Saved typed results retain their original finalization path.
             complete_turn_host_source(
-                _build_staged_dispatch_request(capture.plan) if capture is not None else request,
+                request,
                 operation="host_dispatch_context",
             )
         admission = None
@@ -1797,7 +1813,7 @@ def run_loopx_turn_once(
                     plan, waiting, execute=True, replayed=False, effects=empty_effects
                 )
         if capture is not None:
-            plan, request = capture.publish_for_host(request)
+            plan = capture.publish()
         original_request = request
         epoch_metadata, request = prepare_turn_execution_epoch_context(
             plan=plan, request=request, journal_path=journal_path, goal_id=goal_id, turn_key=turn_key,

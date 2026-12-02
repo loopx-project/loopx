@@ -74,7 +74,8 @@ def test_complete_plan_capture_and_journal_keep_one_original_source(
     path = turn_journal_path(runtime, goal_id=contract["goal_id"], turn_key=key)
     staged = stage_turn_decision_capture(plan, journal_path=path,
         decision=contract, existing_journal=False)
-    published, wire = staged.publish_for_host(build_loopx_turn_host_request(plan))
+    wire = build_loopx_turn_host_request(staged.plan)
+    published = staged.publish()
     assert published["schema_version"] == "loopx_turn_plan_v1"
     assert "turn_envelope" not in published and "turn_envelope" not in wire
     assert published["work_contract"] == wire["work_contract"] == contract
@@ -155,17 +156,14 @@ def test_original_capture_publication_keeps_the_complete_request_version(
 ):
     _legacy, contract = complete_host_request
     plan = _plan(contract)
-    # Explicit conversion keeps the input to this boundary identical on both
-    # old/new products, independently of the producer assertion above.
-    incoming = complete_host_input(build_loopx_turn_host_request(plan))
-    original = deepcopy(incoming)
     staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "journal.json",
         decision=contract, existing_journal=False)
-    published, request = staged.publish_for_host(incoming)
+    request = build_loopx_turn_host_request(staged.plan)
+    published = staged.publish()
     assert request["schema_version"] == "loopx_turn_host_request_v1"
     assert "turn_envelope" not in request
     assert request == complete_host_input(build_loopx_turn_host_request(published))
-    assert request["work_contract"] == contract and incoming == original
+    assert request["work_contract"] == contract
     detail = request["detail_ref"]["captured_decision"]
     assert detail["turn_key"] == request["turn_key"]
     assert detail["source_hash_ref"] == "$.source_decision_hash"
@@ -184,7 +182,8 @@ def test_original_historical_capture_restores_its_version_without_a_current_sour
     assert incoming["turn_key"] == plan["transaction"]["turn_key"]
     staged = stage_turn_decision_capture(plan, journal_path=tmp_path / "journal.json",
         decision=historical, existing_journal=False)
-    _published, restored = staged.publish_for_host(incoming)
+    restored = build_loopx_turn_host_request(staged.plan)
+    staged.publish()
     assert restored["schema_version"] == "loopx_turn_host_request_v0"
     assert "work_contract" not in restored and "source_decision_hash" not in restored
     assert "detail_ref" not in restored

@@ -131,39 +131,6 @@ class StagedTurnDecisionCapture:
             write_decision_capture(self.path, self.observation)
         return self.plan
 
-    def publish_for_host(
-        self, request: Mapping[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Install the published original input without changing recovery bindings."""
-        plan = self.publish()
-        from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION, turn_plan_host_source
-
-        if plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION:
-            bound_request = {**request, **turn_plan_host_source(plan)}
-            bound_request.pop("turn_envelope", None)
-            return plan, bound_request
-        bound_request = {**request, "turn_envelope": plan["turn_envelope"]}
-        if "work_contract" in plan:
-            contract = plan["work_contract"]
-            bound_request["work_contract"] = dict(contract) if isinstance(contract, Mapping) else contract
-        else:
-            # Only an original historical absence can clear the current input.
-            bound_request.pop("work_contract", None)
-        from ..quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA, captured_turn_host_input
-
-        if request.get("schema_version") == COMPLETE_TURN_HOST_REQUEST_SCHEMA:
-            if "work_contract" in plan:
-                bound_request = captured_turn_host_input(bound_request)
-            else:
-                # The immutable original observation, not a bad current source,
-                # owns restoration of a historical request version.
-                from ..quota.turn_envelope import LOOPX_TURN_HOST_REQUEST_SCHEMA
-
-                bound_request["schema_version"] = LOOPX_TURN_HOST_REQUEST_SCHEMA
-                bound_request.pop("source_decision_hash", None)
-                bound_request.pop("detail_ref", None)
-        return plan, bound_request
-
 
 def stage_turn_decision_capture(
     plan: Mapping[str, Any], *, journal_path: Path,
