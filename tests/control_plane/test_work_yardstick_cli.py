@@ -9,6 +9,7 @@ from itertools import groupby
 import json
 from pathlib import Path
 import shlex
+import subprocess
 
 import pytest
 
@@ -769,6 +770,20 @@ def test_receipt_reentry_keeps_the_selected_work_outside_the_global_context_wind
             graph = dict(expected["graph"])
             assert graph.pop("result_writeback_guidance") == shared
             expected = {**expected, "graph": {**graph, "result_writeback_guidance_ref": reference}}
+        elif view["graph"].get("result_writeback_guidance_summary_only") is True:
+            # The compact receipt can defer authoring examples. Its generated read
+            # must recover every omitted field without replacing any work facts.
+            graph = dict(view["graph"])
+            del graph["result_writeback_guidance_summary_only"]
+            command = shlex.split(graph.pop("result_writeback_guidance_cold_read_command"))
+            cold = json.loads(subprocess.run(command, cwd=project, capture_output=True, text=True, check=True).stdout)
+            assert (cold["goal_id"], cold["agent_id"], cold["todo_id"]) == (GOAL_ID, AGENT_ID, target)
+            for key in expected["graph"].keys() - graph.keys():
+                assert key in {"result_writeback_guidance", "result_attachment_template", "path_delta_attachment_template",
+                    "linked_question_attachment_template", "optional_question_evolution_example",
+                    "optional_measurement_example", "optional_execution_observation_example"}
+                graph[key] = cold["graph"][key]
+            view = {**view, "graph": graph}
         assert view == expected
     opening = starting_page(project, runtime, path, turn, saved, monkeypatch)["content"]
     assert ("/content/graph/work_measurements/0" in opening) is enabled
