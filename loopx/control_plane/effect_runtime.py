@@ -1837,11 +1837,13 @@ def effect_runtime_request(
             fingerprint, request_id=request_id, method=method, params=params,
             timeout=timeout, large_local_snapshot=large_local_snapshot,
         )
-    info_path = _runtime_info_path(fingerprint)
+    info_path: Path | None = None
     last_error: OSError | RuntimeError | None = None
     for attempt in range(2 if retry_safe else 1):
         info: _RuntimeInfo | None = None
         try:
+            if info_path is None:
+                info_path = _runtime_info_path(fingerprint)
             try:
                 info = _runtime_info_for_request(info_path, fingerprint=fingerprint)
                 if info is None:
@@ -1857,8 +1859,7 @@ def effect_runtime_request(
             EffectRuntimeHostPermissionError, EffectRuntimeNodeProbeError,
         ):
             raise
-        except EffectRuntimeStartupError as exc:
-            last_error = exc
+        except EffectRuntimeStartupError:
             if attempt == 0 and retry_safe:
                 continue
             raise
@@ -1871,7 +1872,7 @@ def effect_runtime_request(
             ) from exc
         except (OSError, RuntimeError) as exc:
             last_error = exc
-            if attempt == 0 and retry_safe:
+            if attempt == 0 and retry_safe and info_path is not None:
                 # Only pre-send connection failures reach this branch. Re-read
                 # the locator on retry: reap our own exited child first so a
                 # zombie is rejected by _read_info, while a live server may
@@ -1883,10 +1884,10 @@ def effect_runtime_request(
                 )
                 continue
             break
-    raise EffectRuntimeStartupError(
-        f"TypeScript Effect runtime request failed for {method}",
-        diagnostic_code="runtime_request_failed",
-    ) from last_error
+    reason = f"TypeScript Effect runtime request failed for {method}"
+    if info_path is None:
+        reason = "TypeScript Effect runtime temporary directory is unavailable. Check write access and free space."
+    raise EffectRuntimeStartupError(reason, diagnostic_code="runtime_request_failed") from last_error
 
 
 def effect_runtime_result(

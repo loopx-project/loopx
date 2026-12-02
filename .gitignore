@@ -48,3 +48,6 @@ logs/
 # Frontend delivery artifacts are built and qualified from source.
 /loopx/web/chat/
 /loopx/web/.chat-build-*/
+
+# pytest-split measured split baseline (CI cache, never committed)
+.test_durations

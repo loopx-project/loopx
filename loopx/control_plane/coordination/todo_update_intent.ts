@@ -1,3 +1,4 @@
+import {isAbsolute} from "node:path";
 import {claimExecutionReference} from "./claim_execution.ts";
 /** Canonical edit decoding and materialization shared by ordinary updates and
  * User completion. Admission, validation effects and commits stay with callers. */
@@ -31,6 +32,7 @@ export interface CoordinationTodoUpdateInput {
   readonly operation_id: string;
   readonly expected_provider_revision?: string;
   readonly expected_registry_sha256?: string;
+  readonly active_goal_registry_path?: string;
   readonly lifecycle_grants?: readonly JsonObject[];
   readonly authority_reason?: string | null;
   readonly patch: JsonObject;
@@ -66,6 +68,10 @@ export function normalizeTodoUpdateEnvelope(
   }
   if (raw.expected_registry_sha256 !== undefined && !BARE_SHA256_PATTERN.test(raw.expected_registry_sha256)) {
     throw new AuthorityStoreProtocolError("expected_registry_sha256 must be a SHA-256 digest");
+  }
+  if (raw.active_goal_registry_path !== undefined &&
+      (typeof raw.active_goal_registry_path !== "string" || !isAbsolute(raw.active_goal_registry_path))) {
+    throw new AuthorityStoreProtocolError("active_goal_registry_path must be an absolute path");
   }
   if (raw.authority_reason != null && typeof raw.authority_reason !== "string") {
     throw new AuthorityStoreProtocolError("authority_reason must be a string");

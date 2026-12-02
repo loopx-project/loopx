@@ -206,6 +206,16 @@ def register_turn_commands(
         ),
     )
     run_once.add_argument(
+        "--validation-command-scope",
+        choices=["all", "selected_todo"],
+        default="all",
+        help=(
+            "When --validation-command-json applies: all (default, including "
+            "Todo-less governance replans) or selected_todo (skip Todo-less "
+            "governance replans without reflection)."
+        ),
+    )
+    run_once.add_argument(
         "--validation-timeout-seconds",
         type=float,
         default=30.0,
@@ -318,6 +328,12 @@ def register_turn_commands(
         help="cordis.yml used by the built-in dsh host runtime.",
     )
     run_once.add_argument("--dsh-runtime-bin")
+    run_once.add_argument(
+        "--dsh-context-pages",
+        action="store_true",
+        help="Use the built-in DSH read tool for line-sized pages of the original Turn context. "
+        "Available on the ordinary DSH SDK route. Omit to use the existing reader.",
+    )
     run_once.add_argument(
         "--dsh-operation-module",
         help="Opt in to the owned DSH operation transport with this absolute compiled native-operation module. Requires the real SDK, not --dsh-runner; installation grants no execution permission.",
