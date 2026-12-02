@@ -269,7 +269,7 @@ def _store_codex_cli_session(
             runtime_root, lineage=lineage, session_scope=session_scope, session_file=session_file,
         )
         if expected_document is not _UNCHECKED_SESSION_DOCUMENT and current != expected_document:
-            raise ValueError("managed session binding changed during native initialization")
+            raise ValueError("session binding changed during native execution")
         # Provenance survives ordinary observations of this exact conversation,
         # but cannot migrate to a replacement session, profile or Goal lifetime.
         prior = _session_document_value(current, lineage=lineage, session_scope=session_scope, host=host)
@@ -521,9 +521,14 @@ def _discard_codex_cli_session(
     *,
     lineage: Mapping[str, str],
     session_scope: str = "todo",
+    expected_document: object = _UNCHECKED_SESSION_DOCUMENT,
 ) -> None:
     path = _session_path(runtime_root, lineage, session_scope)
     with exclusive_file_lock(path):
+        if expected_document is not _UNCHECKED_SESSION_DOCUMENT:
+            current = _read_codex_cli_session_document(runtime_root, lineage=lineage, session_scope=session_scope)
+            if current != expected_document:
+                return
         path.unlink(missing_ok=True)
 
 
