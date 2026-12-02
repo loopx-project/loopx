@@ -224,10 +224,23 @@ the upgrade:
 - `turn inspect-journal`: matching `journal_status`, `completed_phases`,
   `recorded_effects` (`host_invoked`, `state_written`, `quota_spent`,
   `scheduler_acknowledged`), `journal_consistent`, and `turn_key_matches`;
-- `quota receipt --include-settlement`: matching `heartbeat_receipt.event_id`,
-  `heartbeat_receipt.settlement_identity.effect_id`, `settlement_verified`,
-  `completion_receipt.completion_receipt_id`, `completion_receipt.sha256`, and
-  `completion_receipt.source_ref.sha256`;
+- `quota receipt --include-settlement`: on a normal active rollout log, verify
+  continuity through the original Turn and verified completion-receipt fields:
+  matching `heartbeat_receipt.event_id`,
+  `heartbeat_receipt.settlement_identity.effect_id`,
+  `settlement_verified: true` (`settlement_conflict_reason: null`),
+  `completion_receipt.todo_id`,
+  `completion_receipt.completion_receipt_id`, and `completion_receipt.sha256`
+  (the canonical digest of the completion event itself). If both pre-switch and
+  post-switch captures lack `completion_receipt` (`null`) or report
+  `settlement_verified: false`, continuity is **not** established — preserve any
+  prior failure records and `settlement_conflict_reason` rather than treating
+  matching failure payloads as continuity. Treat
+  `completion_receipt.source_ref.sha256` equality strictly as a diagnostic
+  check for a frozen/quiescent rollout log: it hashes the entire current
+  rollout log file (`source_ref.path`), so unrelated observations or later
+  Turns appended between the two captures change `source_ref.sha256` even when
+  the original Turn and its verified completion receipt are unchanged;
 - `todo receipt`: matching `status`, `operation_id`, `provider_revision`,
   `cursor`, `source_authority`, and `receipts`.
 
