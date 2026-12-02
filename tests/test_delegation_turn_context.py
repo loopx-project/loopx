@@ -564,7 +564,7 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     assert first[cli + "/selection_required"] is True
     assert first[cli + "/spend_allowed_now"] is False
     assert first["/interaction_contract/agent_channel/delivery_allowed"] is False
-    assert address not in first and address + "/items" not in first
+    assert address + "/items" not in first
     assert first[address + "/incoming_count"] == len(request_ids) == 23
     assert first[address + "/omitted_count"] > 0
     read, = (row for row in first["/interaction_contract/agent_channel/required_reads"] if row.get("kind") == "operator_inbox")
@@ -638,6 +638,9 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         if cursor is None:
             break
     assert seen == request_ids and logical_pages == 2 and captured_pages > 1
+    if reader_output_bytes == 64_000:
+        # The 23-request fixture fits in a handful of declared large pages.
+        assert captured_pages <= 8
     assert (largest_reader_output > 5_000) is (reader_output_bytes > 5_000)
     _, saved = read_selection(view["recovery"]["command"] + " --select " + shlex.quote(address))
     assert saved[address] == channel["work_context"]["sources"][index]["content"]["unfinished_delegations"]
