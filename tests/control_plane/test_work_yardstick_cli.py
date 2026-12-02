@@ -9,7 +9,6 @@ from itertools import groupby
 import json
 from pathlib import Path
 import shlex
-import subprocess
 
 import pytest
 
@@ -757,33 +756,53 @@ def test_receipt_reentry_keeps_the_selected_work_outside_the_global_context_wind
     if enabled:
         assert view["todo_id"] == target
         assert [card["todo_id"] for card in view["graph"]["work_measurements"]] == [target]
+        if view["graph"].get("result_writeback_guidance_summary_only") is True:
+            cold_read_args = shlex.split(view["graph"]["result_writeback_guidance_cold_read_command"])
+            assert "--todo-id" in cold_read_args
+            assert cold_read_args[cold_read_args.index("--todo-id") + 1] == target
     else:
         assert "todo_id" not in view and "work_measurements" not in view["graph"]
         # The public CLI wraps the same view with invocation-routing metadata.
         expected = {key: value for key, value in global_view.items() if key != "source_runtime_route"}
-        reference = view["graph"].get("result_writeback_guidance_ref")
-        if reference is not None:
-            # An existing native profile shares the unchanged guidance through
-            # this same capture. Verify the target before comparing its view.
-            assert reference == "$.interaction_contract.cli_channel.settlement_plan.ordered_steps[1].optional_attachments[0].guidance"
-            shared = reentered["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]["optional_attachments"][0]["guidance"]
+        if view["graph"].get("result_writeback_guidance_summary_only") is True:
+            # Captured routine non-explore turns compact identical static writeback
+            # boilerplate while preserving the full attachment in deferred_settlement_details
+            # and keeping the graph cold-read unscoped when yardstick is disabled.
+            deferred = reentered["deferred_settlement_details"]["optional_attachments"][0]
             graph = dict(expected["graph"])
-            assert graph.pop("result_writeback_guidance") == shared
-            expected = {**expected, "graph": {**graph, "result_writeback_guidance_ref": reference}}
-        elif view["graph"].get("result_writeback_guidance_summary_only") is True:
-            # The compact receipt can defer authoring examples. Its generated read
-            # must recover every omitted field without replacing any work facts.
-            graph = dict(view["graph"])
-            del graph["result_writeback_guidance_summary_only"]
-            command = shlex.split(graph.pop("result_writeback_guidance_cold_read_command"))
-            cold = json.loads(subprocess.run(command, cwd=project, capture_output=True, text=True, check=True).stdout)
-            assert (cold["goal_id"], cold["agent_id"], cold["todo_id"]) == (GOAL_ID, AGENT_ID, target)
-            for key in expected["graph"].keys() - graph.keys():
-                assert key in {"result_writeback_guidance", "result_attachment_template", "path_delta_attachment_template",
-                    "linked_question_attachment_template", "optional_question_evolution_example",
-                    "optional_measurement_example", "optional_execution_observation_example"}
-                graph[key] = cold["graph"][key]
-            view = {**view, "graph": graph}
+            for graph_key, attachment_key in (
+                ("result_writeback_guidance", "guidance"),
+                ("result_attachment_template", "attachment_template"),
+                ("path_delta_attachment_template", "path_delta_attachment_template"),
+                ("linked_question_attachment_template", "linked_question_attachment_template"),
+                ("optional_question_evolution_example", "optional_question_evolution_example"),
+                ("optional_measurement_example", "optional_measurement_example"),
+                ("optional_execution_observation_example", "optional_execution_observation_example"),
+            ):
+                if graph_key in graph and attachment_key in deferred:
+                    assert graph.pop(graph_key) == deferred[attachment_key]
+            cold_read = view["graph"]["result_writeback_guidance_cold_read_command"]
+            cold_read_args = shlex.split(cold_read)
+            assert "--todo-id" not in cold_read_args and target not in cold_read_args
+            assert run(project, runtime, path, *cold_read_args[cold_read_args.index("explore"):]) == global_view
+            expected = {
+                **expected,
+                "graph": {
+                    **graph,
+                    "result_writeback_guidance_summary_only": True,
+                    "result_writeback_guidance_cold_read_command": cold_read,
+                },
+            }
+        else:
+            reference = view["graph"].get("result_writeback_guidance_ref")
+            if reference is not None:
+                # An existing native profile shares the unchanged guidance through
+                # this same capture. Verify the target before comparing its view.
+                assert reference == "$.interaction_contract.cli_channel.settlement_plan.ordered_steps[1].optional_attachments[0].guidance"
+                shared = reentered["interaction_contract"]["cli_channel"]["settlement_plan"]["ordered_steps"][1]["optional_attachments"][0]["guidance"]
+                graph = dict(expected["graph"])
+                assert graph.pop("result_writeback_guidance") == shared
+                expected = {**expected, "graph": {**graph, "result_writeback_guidance_ref": reference}}
         assert view == expected
     opening = starting_page(project, runtime, path, turn, saved, monkeypatch)["content"]
     assert ("/content/graph/work_measurements/0" in opening) is enabled
