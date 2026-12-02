@@ -571,7 +571,7 @@ test("explicit pending recovery requires admitted work or verified partial settl
   });
 });
 
-test("pending closeout recovers positively admitted replan work without creating a preflight obligation", async () => {
+test("pending replan recovery requires prior closeout after dispatch is recorded", async () => {
   const root = await fixture();
   try {
     const log = join(root, "goals", goalId, "rollout-event-log.jsonl");
@@ -603,6 +603,18 @@ test("pending closeout recovers positively admitted replan work without creating
       ...input, schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
     });
     assert.equal(preflight.reason, "no_prior_turn_requires_closeout");
+
+    await writeGuard({...admitted, host_dispatch_turn_key: `sha256:${"a".repeat(64)}`});
+    const dispatched = await preflightPriorHostTurnCloseout({
+      ...input, schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+    });
+    assert.equal(dispatched.status, "candidate");
+    assert.deepEqual(dispatched.candidate, {
+      prior_turn_instance_id: turnId, event_id: events[0].event_id,
+      binding_kind: "autonomous_replan", binding_id: obligation,
+      settlement_effect_id: bound.effect_id, admitted_replan: true,
+    });
+    assert.deepEqual(dispatched.missing_receipts, ["durable_writeback_receipt", "quota_spend_receipt"]);
 
     for (const patch of [{should_run: false}, {must_attempt_work: undefined}, {quiet_noop_allowed: true},
       {interaction_mode: "control_plane_self_repair"}, {semantic_replan_obligation_id: "replan-0000000000000002"},

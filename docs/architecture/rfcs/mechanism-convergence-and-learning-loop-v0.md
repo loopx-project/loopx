@@ -176,6 +176,18 @@ Reshape internal APIs for this target and migrate real callers together rather t
 
 **C9 lease lifecycle requests.** The [Python lifecycle adapter](../../../loopx/control_plane/work_items/task_lease_acquire_adapter.py) sends renew, transfer and release. A promoted Goal continues to select its canonical provider even during provider loss. The [TypeScript lifecycle owner](../../../loopx/control_plane/work_items/task_lease_lifecycle.ts) still replays the original source-backed receipt, releases the exact retained lease and closes a verified historical fence. Those operations preserve the original operation identity and lease generation.
 
+An isolated Goal using the Core 2.4.1 wheel completed File → SQLite → File
+through `task-lease` and `authority-archive`. Transfer, renewal and release
+replayed their original receipts and lease generations on both providers. An
+isolated archive restore passed the history and receipt-index audit. An active
+lease and an incorrect plan digest blocked migration. A stale version or a
+missing selected SQLite store blocked the lease command. Restoring SQLite made
+the original release receipt readable again. A new lease acquired and released
+on SQLite kept its release receipt after returning to File. Historical receipt
+replay, expired lease release and verified fence close passed their existing checks.
+[Tested source](https://github.com/loopx-project/loopx/tree/66ab11110755cc3c5901b6a79025840232d1c956) ·
+[Reviewed provider cutover](../../reference/file-authority-state-log.md#reviewed-filesqlite-cutover)
+
 **Subtraction Gate compliance.** Mechanism convergence obeys the normative [Subtraction Gate & Anti-Context-Gravity Rules](controller-executor-unified-contract-v0.md#subtraction-gate) (and its [small-kernel companion](monorepo-distribution-split-v0.md#subtraction-gate)): convergence is incomplete while a unified facade coexists with unretired normal producers, `raw_quota_turn_view`-style `v0` compatibility adapters, or permanent off-mode switches (`--context-delivery off`), or while verification inflates through combinatorial old × new mode matrix tests and multi-thousand-line append-only ledgers (as measured on `main@f15ebdd16b` and PR `#8266`). Every transitional adapter or `legacy_fallback` path must name its active consumer and deletion milestone, and every refactoring slice must preserve LoopX's kernel invariants (exclusive leases/fencing, default-deny authority/ACL isolation, once-only idempotent settlement receipts, and same-origin counterfactual checkpoints) and failure-counterexample test corpus while deleting superseded producers and Python/TS wrappers.
 
 ### 5.6 Complete example: budget changes should change the method
@@ -238,6 +250,8 @@ Qualify real cross-owner behavior while retaining individual specifications. Fir
 | Research wheel removal during C1 work | In the [shared installed regression](../../../tests/test_core_research_distribution.py), record evidence on an enabled Goal with matching Core and Research wheels. After removal, execute both the saved Turn’s original read command and the newly emitted command against the same Goal. Check scoped evidence, revision paging, read-only behavior and rejection of companion-only commands. Reinstall the matching wheel and verify the original read and normal Research workflow. This evidence applies to C1 context continuity and small-kernel installation and rollback. |
 | Off, failure, older Hosts and recovery | Preserve lawful work and obligations without new mandatory fields/evaluation calls. Replay neither rewrites old forecasts nor double-writes/spends; old context-applied retains unknown method adoption. |
 | Utility and procedural publication | Report forecast calibration, experience adoption and matched-budget policy benefit separately. Success is not automatically helpful; Skill qualification/publication/installation/activation each has readback. |
+
+For an existing Todo-bound Turn, `turn plan` and `turn run-once` read the original heartbeat receipt through the same selection owner as `quota should-run`. A pending dependency keeps the original Todo's closeout command and blocks Host dispatch. An admitted attached heartbeat without a Host journal retains its original quota recovery command. An explicit replacement Todo produces `heartbeat_receipt_identity_conflict`. After closeout, the original Turn stays closed and a fresh Turn can select the successor. [File and SQLite regression](../../../tests/test_quota_bound_wait_recovery.py)
 
 App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.
 
@@ -339,6 +353,23 @@ experiment design effort remain unmeasured. These tasks provide no evidence
 of an outcome or measured cost advantage from selective planning.
 [Recompute settlement, independent checks, forecast order and timing error for each Turn](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898).
 
+**Request usage in the saved sessions.** The request records reconciled with
+the native cumulative counters in all 24 sessions from the three comparisons
+below. The counts deduplicate model responses. The saved sessions contained
+no compaction requests, so the ordinary and all-request counter bases coincide.
+
+| Registered comparison | Sessions checked | Current-method requests | Planning requests |
+| --- | ---: | ---: | ---: |
+| Six from-start pairs | 12/12 | 50 | 54 |
+| Two held-out pairs | 4/4 | 17 | 21 |
+| Four selective-planning pairs | 8/8 | 27 | 30 |
+
+The counts retain the from-start Turn that did not commit and both arms that
+failed the held-out task. Planning used more recorded requests in each
+comparison. Billing and study effort remain open.
+[Per-session reconciliation receipt](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001) and
+[request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
+
 **Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
 the same synthetic task and accepted incumbent on isolated SQLite. Each Host
 had a 180-second cap. The fixture varied only the remaining evaluator credits.
@@ -380,6 +411,267 @@ design effort remain unmeasured. The observed difference in original acceptance
 covers one tight-budget pair. Matched policy benefit and forecast calibration
 remain open. [Read back observed handoff, original validation and replay for each Turn](https://github.com/loopx-project/loopx/pull/9688#issuecomment-7296065904).
 [LoopX source revision](https://github.com/loopx-project/loopx/tree/21c6ddf4782617b2eec4f733010bf8c79ed7e3d2)
+
+### C1 cold full-context comparison on the native Host
+
+On 2026-12-01, the original quota packet and current Complete Turn ran the same
+final Todo and immutable proof on isolated File storage. Both used Codex CLI
+0.172.0, GPT-5.6-Sol at medium effort, and one cold attempt capped at 180 seconds.
+The original-quota arm ran first. Tool calls ran in a network-restricted workspace
+and explicitly selected the executable from the pinned checkout. The original
+source used a local port of the shipped stdio Effect transport. The stock TCP
+source and the stdio port produced the same settlement-plan digest. In the
+existing scripted 12,000- and 64,000-byte terminal fixtures, they emitted the
+same request byte counts and reached the same debit and closeout states.
+Earlier native attempts failed before admission under the workspace's TCP
+restriction or when the shell picked a different installed LoopX.
+[Original source](https://github.com/loopx-project/loopx/tree/513b6f168a405d5c071c79ae23fb18d2b4f5ae5d)
+[Shipped stdio transport](https://github.com/loopx-project/loopx/pull/9140)
+[Current source](https://github.com/loopx-project/loopx/tree/1bdf851e9447bc7c22ab29d10948a674bf4687c4)
+
+| Contract | Guard output bytes | Host tool calls | Uncached input tokens | Cached input tokens | Output tokens | Setup through receipt check |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original quota packet | 55,307 | 11 | 47,345 | 499,072 | 4,332 | 119.957 s |
+| Complete Turn | 48,610 | 12 | 53,753 | 573,312 | 4,828 | 134.535 s |
+
+Both Hosts read the original proof. Each original Turn admitted once, debited
+once, and returned a terminal receipt that a separate read verified. Complete
+Turn performed runtime-owned spend and made an additional capture read that
+returned 52,018 bytes. The observed time and model token counts increased in this
+pair. Billing and study design effort remain unmeasured.
+
+A scripted CLI replay used the same Complete Turn source and fixture proof.
+With `--context-delivery off`, the inline JSON and original capture decoded to
+the same object, including the settlement plan. Both arms verified the proof,
+admitted and debited once, and independently verified the original terminal
+receipt. The added full reread returned 53,445 bytes and took the tool-call count
+from five to six. To attribute the extra read in a native follow-up, observe
+whether the tool output was truncated and what context the model retained.
+
+[C1 adoption](controller-executor-unified-contract-v0.md#default-adoption-and-retirement-qualification)
+uses the recovery and warm-continuation observations below within their stated scope.
+
+[Recompute both native Turns and reconstruct the historical transport tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474).
+
+### C1 recovery after native interruption
+
+On 2026-12-01, a separate File pair used the same proof and full projection
+through the Codex native App server 0.172.0 with GPT-5.6-Sol at medium effort.
+Complete Turn ran first. Each arm had one attempt, with 45 seconds for admission
+and 180 seconds for recovery. App server interrupted the native Turn immediately
+after the original guard returned. A second native Turn in the same session
+read the original capture and continued its LoopX Turn. The original capture
+stayed byte-for-byte unchanged. Each arm admitted once, entered interruption
+with zero debits, and reached an independently verified original closeout with
+one debit. Each recovered from one rejected detail read during continuation.
+
+| Contract | Recovery capture read attempts | Uncached input tokens | Cached input tokens | Output tokens | Setup through receipt check |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Complete Turn | 3 | 72,308 | 552,576 | 4,649 | 125.920 s |
+| Original quota packet | 6 | 81,232 | 767,488 | 5,495 | 148.501 s |
+
+Complete Turn used less measured time and fewer model tokens in this recovery
+pair. The cold pair above measured higher time and token use. These are
+fixed-order observations. Interruption after writeback remains a separate case.
+[Recompute both interrupted runs, original receipts and usage](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121).
+
+### C1 same-session warm continuation
+
+Four File arms used the native Codex App server 0.172.0 with GPT-5.6-Sol at
+medium effort. Each attempt admitted two original wakes in one session. The
+per-wake cap was 150 seconds, and each wake used the same synthetic input
+across arms. The fixture initialized lifecycle state by calling the production
+handler with the actual App session ID.
+Independent checks required the second proof to use the first proof's label
+and verified each original receipt and debit. Capture read bytes count returned
+UTF-8 output from successful reader calls.
+
+| Arm | Wake 2 delivery | Wakes with reader digest and EOF | Accepted and settled original wakes | Wake 2 capture read bytes | Wake 2 native time |
+| --- | --- | --- | ---: | ---: | ---: |
+| Original quota packet | Inline | N/A | 2/2 | 0 | 57.439 s |
+| Complete Turn, baseline retained | Delta | Wake 2 | 2/2 | 41,745 | 80.718 s |
+| Complete Turn, delta off | Full | Neither | 2/2 | 25,836 | 69.875 s |
+| Complete Turn, baseline removed (retry) | Full | Wake 2 | 2/2 | 31,693 | 83.894 s |
+
+In the missing-baseline arm, the fixture removed the verified rendered baseline
+after wake 1 settled. The first attempt emitted a full reference on wake 2
+before the runner disconnected. It stopped with only the first proof and debit.
+A separate retry observed the full reader's digest and EOF on wake 2 and
+verified both original outcomes. All completed arms preserved the original
+captures and previously accepted proof, with one admission and debit per
+original wake.
+
+The three Complete Turn arms each lacked the assigned digest and EOF on at
+least one wake, so the preregistered strict wire comparison had no eligible
+pair. This fixed-order sample records the observed reads, usage and outcomes.
+[Source-bound counts and retry readback](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733).
+
+### C1 same-session constraint change
+
+A separate fixed-order pair ran Complete Turn first, followed by the original
+quota control using the qualified historical stdio port. Both arms used File,
+Codex App server 0.172.0 and GPT-5.6-Sol at medium effort, with two wakes capped
+at 140 seconds each. After the first settlement, the canonical Todo update
+changed a required output value. Neither the next prompt nor the input file
+contained that value. In both arms the second proof used the new value and kept
+the first proof intact. Each original wake admitted and settled once.
+[Complete Turn source](https://github.com/loopx-project/loopx/tree/8af533a8dca3b04ac5678d0cda18198ebf6ce6f8)
+· [Pinned control tree](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474)
+· [Receipt for this paired run](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750427603).
+
+The Complete Turn arm made two capture reads on the first wake to obtain the
+required value. On the second, its five reads supplied the updated value and
+reconstructed the assigned 19,707-byte Delta from results at the App tool
+boundary, with contiguous byte offsets and matching SHA-256. The first wake
+qualifies the facts needed for that proof.
+
+| Arm | Uncached input tokens | Cached input tokens | Output tokens | Capture reads | Setup through receipt checks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original quota packet | 72,420 | 1,055,104 | 5,250 | 0 | 159.555 s |
+| Complete Turn | 53,715 | 820,736 | 6,523 | 7 | 190.770 s |
+
+The App's last and cumulative usage figures reconciled across 24 observed
+updates in the control and 22 in Complete Turn. In this pair Complete Turn used
+less input and more output, with longer elapsed time. Provider-side request
+coverage, billing and study effort remain unmeasured. The single pair does not
+qualify default adoption or complete-cost benefit.
+
+### C1 staged replan on the native App
+
+The earlier File attempt used an explicit capture directory with Progressive
+on and Delta off. It exercised stateless full presentation. A CLI diagnostic
+reproduced three first-read pages on that route. The native attempt reached
+its 180-second limit before durable writeback, with no debit.
+[Original timeout observation](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7300798469).
+
+The staged fixture initialized the production lifecycle handler with the
+actual App session ID. Delta was enabled and the session had no predecessor,
+so the guard emitted a full reference. File and SQLite CLI checks followed
+one initial page, the pinned review, and the writeback view. Both rejected
+an incorrect capture digest, settled the original once through the combined
+command, and returned the same settlement on replay.
+
+One native File attempt used Codex App server 0.172.0 with GPT-5.6-Sol at
+medium effort. The model read the staged review and writer and executed the
+combined command. After observing durable writeback and one debit, the
+experiment runner requested interruption through App server. The first native
+phase took 119.958 seconds. In the same session, a second native Turn
+read the original settlement through a fixture wrapper for the typed readback
+owner, completing in 13.427 seconds. The original capture and Vision stayed
+unchanged. The next guard kept the future monitor quiet. This observation
+covers the direct replan path in File. Paired costs and DeepSeek qualification
+remain open. [Staged route and readback evidence](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7301065257).
+
+### C1 read-only DeepSeek observation
+
+The M1 trial reports one read-only pair at source `affb2967c1` using
+`deepseek-v4-1-flash-260910` through Ark. With scoped delivery off and on,
+both arms passed 12/12 checks. Input tokens fell from 41,679 to 20,223
+(uncached input from 20,943 to 6,783). Output tokens rose from 279 to 705,
+model requests from two to three, and runner time from 2.859 to 6.030 seconds.
+[Reported results](https://github.com/loopx-project/loopx/pull/9508).
+
+The runner gives the model a packet prepared by the CLI and names the runnable
+and blocked Todo IDs in the prompt. The grader combines separate deterministic
+CLI checks with a read-only model verdict and can pass without a model call to
+the capture reader. The original-quota and Complete Turn comparison still needs
+ordinary admission, changed constraints in the same session, interrupted
+recovery, once-only settlement, and complete costs on the declared profile.
+[M1 prompt and evaluator](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179).
+
+### C1 DSH session restoration across processes
+
+A SQLite check ran the same ordinary Todo in two independent `loopx turn
+run-once --host dsh` processes. The canonical Todo update changed the required
+artifact value after the first settlement. With the released SDK and runtime
+`0.1.5rc1`, the second `resume` Turn reused the native session ID and the
+runtime refused it as already existing, before a model request or debit. The
+`fresh` control used separate session IDs and settled both Turns once.
+[LoopX source](https://github.com/loopx-project/loopx/tree/2d47ab9efad0654dc37dbb4994663bb08637b3df).
+
+The pre-fix adapter also failed on `0.2.2rc2`. When the test called the SDK's
+public `resume_session` before sending the second prompt, the fixed local
+provider received both the original response and the revised requirement.
+Both Turns settled once. The original capture, journal and artifact remained
+byte-identical, and replay added no Host call or debit. Removing the native
+session history caused explicit restoration to refuse before another model
+request, replacement session or debit. The older run used Chat Completions and
+the newer run used Messages.
+[Released SDK documentation](https://pypi.org/project/deepseek-harness-sdk/0.2.2rc2/).
+
+Restoring a `0.1.5rc1` session with the bundled `0.2.2rc2` runtime failed when
+the native persistence worker could not load. The original v3 history survived
+without additional model calls or debits. The same SDK explicitly restored
+`0.1.5rc1` sessions when tested with the official npm `0.2.2-rc.2` runtime via
+`--dsh-runtime-bin` and Node 26.0.0 on macOS arm64. Both File and SQLite kept the
+original v3 archive byte-identical, published v4 for the same session, and
+delivered the previous response and revised requirement in the second request.
+Each original Turn settled once, and replay added no Host call or debit.
+Removing the v3 archive in the SQLite negative case blocked the second request,
+v4 publication and the second debit.
+[DSH runtime release](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.2).
+
+[The built-in restoration path](https://github.com/loopx-project/loopx/pull/9730)
+is on `main`. With the matching `0.2.2rc2` SDK and bundled runtime, it checks
+the original Goal, Agent, Todo and launch profile through the existing Host
+Session contract. On File and SQLite, separate CLI processes continued the
+same native session with the prior response and the revised requirement. The
+ordinary and operation-tool bindings remained independently selectable. On an
+already bound session, a pre-input transport failure retried on the original
+Turn. Committed replay added zero model requests or quota debits. These runs
+used fixed local model responses.
+
+On the merged source, a separate check terminated the native process after it
+acknowledged an initial session ID and before it received its first prompt.
+No history or managed binding had been written. On File and SQLite, explicit
+retry on the original Turn kept its capture and native ID, initialized the
+session, and settled once. A later Turn resumed that session with the revised
+requirement. Replaying either settled Turn added no model request or quota
+debit.
+
+A new built-in DSH dispatch for a Todo or autonomous replan checks prior work
+inside the execution lane. Before sending input, it binds its journal to the
+existing settlement receipt. On File and SQLite, interrupting the installed
+CLI after the native response and before the typed result preserved the original
+Turn and blocked a new Turn with zero additional model requests or debits. If the
+result, validation and writeback intent were durable, recovery settled the original
+Turn once. The blocked Turn exposes the prior settlement for readback. A stale
+plan refused inside the execution lane returns the original instance for
+`--resume-turn-instance-id` and reports zero Host and quota effects for the
+refused invocation. A typed iteration stop with no settlement effects permits
+a new decision. The installed checks used fixed local model responses. Older
+direct dispatch receipts without the journal binding keep their existing admission.
+
+An SDK-only check of the published macOS arm64 wheel reproduced the v3 worker
+load failure. The v3 file remained byte-identical, with zero model requests and
+no v4 publication. The same wheel reopened persisted v4 in a new process
+without a model request. [The upstream fix](https://github.com/deepseek-ai/deepseek-harness/commit/bebb3fb7d3c7241aa635e50257ad1dd707e28ed9)
+makes the migration worker's path usable by the embedded filesystem and adds a
+v3 restore and packaged restart regression. The published `0.2.2rc2` wheels
+predate that fix. LoopX still pins `0.1.5rc1`.
+
+An installed Core 2.4.1 wheel built from `main` ran the first Turn with
+`0.1.5rc1` on File and SQLite. It left native v3 history and no ordinary
+profile binding. After installing `0.2.2rc2`, the
+ordinary second Turn tried the existing native ID and was refused as a
+duplicate. Explicit SDK restoration reached the separate worker load
+failure. Both paths kept the v3 history and original journal byte-identical,
+issued zero additional model requests and debits, and allowed replay of the
+settled first Turn without launching the Host. The same-version `0.2.2rc2`
+control continued one native session and settled both Turns once on each
+backend. These checks used fixed model responses on a local endpoint.
+[Tested LoopX source](https://github.com/loopx-project/loopx/tree/250932eee1eafd0c926cd2d498f5a11870c78432).
+
+Default adoption needs a released matching SDK and runtime pair, proof that
+the installed runtime migrates v3, and an authority-checked way to bind a
+legacy session to its Goal, Agent, Todo and launch profile before resuming
+it. Verify preservation of the original journal and once-only settlement
+through the installed CLI across processes.
+Ordinary DeepSeek admission, recovery, matched accepted outcomes and complete
+costs remain open on the real model profile.
+
+The [published Runtime round trip](controller-executor-unified-contract-v0.md#runtime-release-roundtrip)
+qualifies cross-version CLI readback and local activation on File and SQLite.
 
 ## 10. Success criteria
 
@@ -448,8 +740,41 @@ route and reject terminal closeout without the original completion validation.
 Readers preserve the original settlement identity and perform no debit. The
 unchanged runtime at the pinned base and author/composition sources supports
 this path; the obsolete test consumer failed before its reader migration.
-This is scripted local execution and caller qualification. Actual model
-adoption, calibration, matched-budget and cross-task benefit remain unproven.
+This scripted exercise qualifies the local caller path.
+
+**Author readback of native feedback on one installed Todo (2026-11-30).** Two native Codex CLI
+0.172.0 Turns with GPT-6.2-Sol ran on SQLite at the [recorded source revision](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b).
+After the first independent six-case check, a confirmed Explore finding was
+released. The second Host received the finding inline, cited it in its saved
+decision and kept the original classifier before using it on seven new records.
+The program bytes match those written by the first Host. Both original Turns
+committed with one debit each. Five model requests per Turn reconcile to the
+native counters.
+
+Offline checks with the original validator reject an unrelated reference and
+modified output. The validator also accepts a contradictory plan carrying the
+genuine reference. The ordered native tool record establishes the observed
+method use, and the validator establishes the artifact result.
+[Run observations and validator replay](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
+
+**Author observation of captured feedback in the native Codex App route.** The route-comparison fixture
+started from one settled result in isolated SQLite with a hard lease. Two native
+Turns used Codex App server 0.172.0 and GPT-5.6-Sol at medium effort, with 180
+seconds per Turn. The first Host followed the selected Turn's captured review,
+Explore and writeback commands. It saved a decision naming the original finding
+and revision before settling the review with one debit. The next Host read the
+new Turn capture and ran the recorded comparison on the same Todo. The original
+captures and released result were preserved. Independent enumeration checked all
+three allowed routes and accepted cost one. It also verified that the proposed
+route matched the executed candidate.
+
+The two native Turns took 153.904 and 50.350 seconds. The fixture stopped at
+independent artifact acceptance for the second Turn, before its terminal
+writeback. The single example establishes captured-reader use and subsequent
+work on this route. Comparable complete costs, matched benefit, forecast
+calibration and transfer remain open.
+[LoopX source revision](https://github.com/loopx-project/loopx/commit/27ff8373a06a6ecc07c25a5070025d2df7528205) ·
+[Ordered capture and acceptance observations](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
 
 Direct `run-once` recovery now carries that committed replay through both the
 ordinary writeback callback and its resolver. A verified original receipt repair

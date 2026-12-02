@@ -406,3 +406,30 @@ test('a forward read pages a conversation from its beginning, eight turns at a t
     assert.equal(newest.hasNewer, undefined);
   } finally { f.close(); }
 });
+
+test('partitionHistory matches cancelled timeline: trailing text stays in summary while earlier notes stay in work', async () => {
+  const { partitionHistory } = await import('../src/history.js');
+  const ev = (seq: number, type: string, data: Record<string, unknown>, turnId: string) =>
+    ({ threadId: 'thread', seq, turnId, type, ts: `2026-11-30T07:00:${String(seq).padStart(2, '0')}.000Z`, data });
+
+  // Turn A: intermediate note before a tool, then cancelled with no trailing text -> note stays inside work block.
+  const noTrailing = partitionHistory([
+    ev(1, 'turn.started', { text: 'a' }, 'A'),
+    ev(2, 'message.delta', { text: 'earlier note' }, 'A'),
+    ev(3, 'history.tool.start', { id: 'c1', kind: 'execute' }, 'A'),
+    ev(4, 'turn.done', { stopReason: 'cancelled' }, 'A'),
+  ]);
+  assert.ok(!noTrailing.summary.some(e => e.type === 'message.delta'), 'earlier note must not be promoted out of a cancelled work block');
+  assert.ok(noTrailing.blocks.get(3)!.some(e => e.type === 'message.delta' && e.data.text === 'earlier note'));
+
+  // Turn B: trailing text emitted after a tool, then cancelled -> trailing text stays in summary, not work block.
+  const withTrailing = partitionHistory([
+    ev(10, 'turn.started', { text: 'b' }, 'B'),
+    ev(11, 'history.tool.start', { id: 'c2', kind: 'other' }, 'B'),
+    ev(12, 'message.delta', { text: 'trailing report' }, 'B'),
+    ev(13, 'history.tool.end', { id: 'c2', status: 'completed' }, 'B'),
+    ev(14, 'turn.done', { stopReason: 'cancelled' }, 'B'),
+  ]);
+  assert.ok(withTrailing.summary.some(e => e.type === 'message.delta' && e.data.text === 'trailing report'));
+  assert.ok(!withTrailing.blocks.get(11)!.some(e => e.type === 'message.delta'));
+});

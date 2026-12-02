@@ -818,12 +818,13 @@ export interface SignalMaterialRead {
   material: SignalMaterial;
   content: string | null;
 }
-/** A signal the channel kept on a matter, and where it went. */
+export interface SignalReviewCursor { at: string; key: string }
+/** A signal the channel archived, and where it went. */
 export interface MatterSignal {
   key: string;
   at: string;
   summary: string | null;
-  disposition: { outcome: 'filtered' | 'delivered' | 'router'; reason?: string; pending?: boolean };
+  disposition: { outcome: 'filtered' | 'delivered' | 'router' | 'unconfirmed' | 'withdrawn'; reason?: string; pending?: boolean };
   source?: SignalSource | null;
   meeting?: SignalMeeting | null;
   material?: SignalMaterial | null;
@@ -1653,6 +1654,17 @@ export class Api {
   larkStatus(): Promise<LarkChannelStatus> { return this.request('GET', '/api/personal/channels/lark/status'); }
   runLark(): Promise<LarkChannelStatus> { return this.request('POST', '/api/personal/channels/lark/run'); }
   searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]> { return this.request('GET', `/api/personal/channels/lark/search?kind=${kind}&q=${encodeURIComponent(q)}`); }
+  signalReviewCount(): Promise<{ count: number }> {
+    return this.request('GET', '/api/personal/signals?outcome=unconfirmed&view=count');
+  }
+  signalReviewPage(after?: SignalReviewCursor): Promise<{ signals: MatterSignal[]; nextCursor: SignalReviewCursor | null }> {
+    const query = new URLSearchParams({ outcome: 'unconfirmed' });
+    if (after) { query.set('afterAt', after.at); query.set('afterKey', after.key); }
+    return this.request('GET', '/api/personal/signals?' + query);
+  }
+  reconcileSignal(key: string): Promise<{ key: string; disposition: MatterSignal['disposition'] }> {
+    return this.request('POST', `/api/personal/signals/${encodeURIComponent(key)}/reconcile`, {});
+  }
   matterSignals(matterId: string): Promise<{ signals: MatterSignal[] }> { return this.request('GET', `/api/personal/signals?matterId=${encodeURIComponent(matterId)}`); }
   readSignalMaterial(key: string): Promise<SignalMaterialRead> { return this.request('GET', `/api/personal/signals/${encodeURIComponent(key)}/material`); }
   todoNote(id: string): Promise<TodoNote> { return this.request('GET', `/api/todos/${id}/note`); }
@@ -2166,18 +2178,24 @@ export class Api {
       worktree?: boolean;
       agent?: string;
       model?: string | null;
+      effort?: string | null;
+      speed?: string | null;
       grouped?: boolean;
       lightweight?: boolean;
       continueFromSource?: boolean;
       forkKind?: 'fork' | 'handoff' | 'ask' | null;
       forkTag?: string | null;
       firstMessage?: string;
+      images?: OutgoingImage[];
+      references?: string[];
     } = {},
   ): Promise<Thread> {
     const body = {
       ...(opts.turnId ? { turnId: opts.turnId } : {}),
       ...(opts.agent ? { agent: opts.agent } : {}),
       ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
+      ...(opts.speed !== undefined ? { speed: opts.speed } : {}),
       ...(opts.worktree ? { worktree: true } : {}),
       ...(opts.grouped ? { grouped: true } : {}),
       ...(opts.lightweight ? { lightweight: true } : {}),
@@ -2185,6 +2203,8 @@ export class Api {
       ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
+      ...(opts.images?.length ? { images: opts.images } : {}),
+      ...(opts.references?.length ? { references: opts.references } : {}),
     };
     return this.request('POST', `/api/threads/${threadId}/fork`, Object.keys(body).length ? body : undefined);
   }

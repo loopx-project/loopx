@@ -1,0 +1,179 @@
+"""Temporary, line-addressed reads of an admitted Turn's original context."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
+from itertools import islice
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from ...control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
+from ...control_plane.runtime.document_io import atomic_write_state_text
+from ...control_plane.turn_driver.decision_capture import (
+    context_selection_view,
+    decision_capture_sha256,
+    private_capture_uid,
+    read_context_capture_file,
+)
+from ...control_plane.turn_driver.journal_store import TURN_KEY_RE
+from ...file_lock import _open_lock_descriptor, _try_acquire_kernel_lock, try_exclusive_file_lock
+
+
+# The native SDK clips long individual lines. A 768-byte window leaves room
+# for JSON escaping (including backslashes in the source) and line numbers.
+_SOURCE_BYTES_PER_LINE = 768
+_LINES_PER_READ = 4
+_MAX_REAP_ENTRIES = 48
+
+DSH_CAPTURE_READ_INSTRUCTION = (
+    "For required additional detail, use DSH read with detail_ref.dsh_read.file_path. "
+    "Start at initial.offset for the shared first-read selection. Use original.offset "
+    "for facts outside that selection. Offsets in these two ranges are 1-based lines. "
+    "Read up to max_lines_per_read lines at a time within the chosen range, and join "
+    "each JSON line's decoded content in byte-offset order. Finish the needed range "
+    "before depending on it. These pages come from the original observation identified "
+    "by detail_ref.captured_decision and are available during this attempt. If a read "
+    "is missing or clipped, recover using detail_ref.full_decision for this same "
+    "capture when available. Verify Goal/Agent/Turn and source_decision_hash. "
+)
+
+
+def _page_lines(raw: bytes) -> list[str]:
+    lines = []
+    offset = 0
+    while offset < len(raw):
+        end = min(offset + _SOURCE_BYTES_PER_LINE, len(raw))
+        while end < len(raw) and raw[end] & 0xC0 == 0x80:
+            end -= 1
+        page = {"offset": offset, "content": raw[offset:end].decode("utf-8")}
+        lines.append(json.dumps(page, ensure_ascii=False, separators=(",", ":")))
+        offset = end
+    return lines
+
+
+def _write_pages(
+    directory: Path, raw: bytes, digest: str, document: dict[str, Any],
+) -> dict[str, Any]:
+    _, initial, initial_digest = context_selection_view(
+        document, select=None, initial_read=True, list_fields=False, list_depth=None,
+        expected_sha256=None, present_goal_narrative=False,
+    )
+    if not initial or initial_digest is None:
+        raise ValueError("original Turn has no initial context selection")
+    first = _page_lines(initial)
+    full = _page_lines(raw)
+    body = '{"initial":[\n' + ",\n".join(first) + '\n],"original":[\n' + ",\n".join(full) + "\n]}\n"
+    path = directory / "decision.json"
+    atomic_write_state_text(path, body, create_only=True, private=True)
+    read_context_capture_file(str(path), hashlib.sha256(body.encode("utf-8")).hexdigest(), private=True)
+    return {
+        "file_path": str(path),
+        "max_lines_per_read": _LINES_PER_READ,
+        "initial": {"offset": 2, "line_count": len(first), "sha256": initial_digest},
+        "original": {"offset": len(first) + 3, "line_count": len(full), "sha256": digest},
+    }
+
+
+def _remove_attempt(directory: Path, lock: Path) -> None:
+    try:
+        shutil.rmtree(directory)
+    except FileNotFoundError:
+        if directory.exists():
+            return  # A child disappeared, but the attempt still needs cleanup.
+    except OSError:
+        return  # Keep the lock marker so a later attempt can retry cleanup.
+    with suppress(OSError):
+        lock.unlink(missing_ok=True)
+
+
+def _reap_abandoned_attempts(root: Path) -> None:
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != private_capture_uid() or info.st_mode & 0o077:
+        raise ValueError("DSH pages require a private staging directory")
+    with os.scandir(root) as entries:
+        for entry in islice(entries, _MAX_REAP_ENTRIES):
+            name, suffix = os.path.splitext(entry.name)
+            if (suffix != ".lock" or len(name) != 32
+                    or any(character not in "0123456789abcdef" for character in name)):
+                continue
+            with suppress(OSError):
+                lock = root / entry.name
+                descriptor = _open_lock_descriptor(lock, flags=os.O_RDWR)
+                with os.fdopen(descriptor, "r+", encoding="utf-8") as owner:
+                    if _try_acquire_kernel_lock(owner):
+                        _remove_attempt(root / name, lock)
+
+
+def reclaim_abandoned_context_pages(capture_dir: Path) -> None:
+    """Reap unlocked page copies without creating a staging directory."""
+    with suppress(OSError, RuntimeError, ValueError):
+        _reap_abandoned_attempts(capture_dir / ".dsh-context")
+
+
+@contextmanager
+def _attempt_directory(capture_dir: Path) -> Iterator[Path]:
+    root = capture_dir / ".dsh-context"
+    root.mkdir(mode=0o700, exist_ok=True)
+    _reap_abandoned_attempts(root)
+    directory = root / uuid4().hex
+    # Acquire the sibling lock before publishing the directory. Only this
+    # projection depends on the attempt lifetime; the source stays separate.
+    with try_exclusive_file_lock(directory, preserve_holder=True) as lock:
+        if lock is None:
+            raise RuntimeError("DSH context staging is busy")
+        directory.mkdir(mode=0o700)
+        try:
+            yield directory
+        finally:
+            _remove_attempt(directory, lock)
+
+
+@contextmanager
+def dsh_context_pages(
+    request: Mapping[str, Any], *, capture_dir: Path,
+) -> Iterator[dict[str, Any] | None]:
+    """Expose native reads only while this checked, in-process attempt runs."""
+    with ExitStack() as cleanup:
+        try:
+            native_read = _prepare_pages(request, capture_dir, cleanup)
+        except (OSError, RuntimeError, ValueError):
+            # Delivery is optional. Retain the checked inline task and the
+            # original recovery reference if this projection cannot be built.
+            native_read = None
+        yield native_read
+
+
+def _prepare_pages(
+    request: Mapping[str, Any], capture_dir: Path, cleanup: ExitStack,
+) -> dict[str, Any] | None:
+    if request.get("schema_version") != COMPLETE_TURN_HOST_REQUEST_SCHEMA:
+        return None
+    observation = request["work_contract"]
+    detail = request.get("detail_ref")
+    capture = detail.get("captured_decision") if isinstance(detail, Mapping) else None
+    key = request.get("turn_key")
+    match = TURN_KEY_RE.fullmatch(key) if isinstance(key, str) else None
+    if match is None or not isinstance(capture, Mapping):
+        return None
+    path = capture_dir / f"{match.group('digest')}.json"
+    turn_instance_id = capture.get("turn_instance_id")
+    if (
+        capture.get("path") != str(path)
+        or capture.get("turn_key") != key
+        or not isinstance(turn_instance_id, str)
+        or not turn_instance_id
+        or request.get("turn_instance_id", turn_instance_id) != turn_instance_id
+        or capture.get("goal_id") != observation.get("goal_id")
+        or capture.get("agent_id") != observation["agent_identity"]["agent_id"]
+    ):
+        return None
+    digest = decision_capture_sha256(observation)
+    path, raw, document = read_context_capture_file(str(path), digest, private=True)
+    directory = cleanup.enter_context(_attempt_directory(path.parent))
+    return _write_pages(directory, raw, digest, document)

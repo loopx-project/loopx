@@ -1,7 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { applyManagerEvent, parseManagerHistory, parseSseFrame, proxyPathOfCorePath, type ManagerTurn } from '../src/loopx/manager.js';
+import { applyManagerEvent, parseManagerHistory, parseSseFrame, proxyPathOfCorePath, streamManagerEvents, type ManagerTurn } from '../src/loopx/manager.js';
+
+test('the Steward requests terminal recovery only when resuming and stops at the first terminal', async t => {
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  t.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const queries: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: URL) => {
+    queries.push(input.search);
+    const after = input.searchParams.get('after');
+    const end = { payload: { response: { message: 'original' } }, ...(after ? { replay_after: after } : {}) };
+    const stale = after ? 'id: 15\nevent: turn.completed\ndata: {"replay_after":"7","payload":{}}\n\n' : '';
+    return new Response(stale + `id: 8\nevent: turn.completed\ndata: ${JSON.stringify(end)}\n\nid: 10\nevent: agent.phase\ndata: {}\n\n`);
+  });
+  for (const after of [undefined, '9']) {
+    const ids: string[] = [];
+    let state = { ...idle, answer: 'partial' };
+    await streamManagerEvents(undefined, '/api/loopx/api/chat/sessions/s/turns/t/events', {
+      signal: new AbortController().signal, after, onEvent: event => { ids.push(event.id); state = applyManagerEvent(state, event); },
+    });
+    assert.deepEqual(ids, ['8']);
+    assert.equal(state.answer, 'original');
+    assert.equal(state.state, 'idle');
+  }
+  assert.deepEqual(queries, ['', '?after=9&recover=terminal']);
+});
 
 test('the manager history keeps user and agent text and drops blank rows', () => {
   const messages = parseManagerHistory([

@@ -80,6 +80,12 @@ def dispatch_quota_turn_start_hooks(
     )
 
     dispatch: dict[str, object] = {}
+    reconciled_ids: list[str] = []
+    should_reconcile = (
+        not preview
+        and not getattr(args, "scheduler_observation", False)
+        and bool(getattr(args, "goal_id", None))
+    )
     with capability_hook_request_scope():
         if not preview and lark_turn_start_hook_dispatcher is not None:
             dispatch = lark_turn_start_hook_dispatcher(
@@ -88,14 +94,7 @@ def dispatch_quota_turn_start_hooks(
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
             )
-        if args.agent_id:
-            from ..capabilities.decision_context.turn_start_hook import (
-                extend_turn_start_dispatch as extend_decision_context,
-            )
-            from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
-            from ..capabilities.semantic_preference.agent_preferences import (
-                extend_turn_start_dispatch as extend_preferences,
-            )
+        if args.agent_id or should_reconcile:
             from ..history import load_registry
             from ..paths import resolve_runtime_root
 
@@ -104,6 +103,27 @@ def dispatch_quota_turn_start_hooks(
                 runtime_root_arg,
                 registry_path=registry_path,
             )
+            if should_reconcile:
+                from ..control_plane.turn_driver.replan_successor_publication import (
+                    reconcile_settled_replan_successors,
+                )
+
+                reconciled_ids = reconcile_settled_replan_successors(
+                    registry_path=registry_path,
+                    runtime_root=root,
+                    runtime_root_arg=runtime_root_arg,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                )
+        if args.agent_id:
+            from ..capabilities.decision_context.turn_start_hook import (
+                extend_turn_start_dispatch as extend_decision_context,
+            )
+            from ..control_plane.collaboration.inbox_turn_start import turn_start_hook
+            from ..capabilities.semantic_preference.agent_preferences import (
+                extend_turn_start_dispatch as extend_preferences,
+            )
+
             if not preview:
                 from ..capabilities.turn_start import (
                     extend_turn_start_dispatch as extend_registered_capabilities,
@@ -120,6 +140,18 @@ def dispatch_quota_turn_start_hooks(
             # A preview still needs the current local Inbox and preferences. These
             # hooks observe existing context without recording reads or delivery.
             model_read = not getattr(args, "scheduler_observation", False)
+            native_location: tuple[str, str] | None = None
+            context_dir: str | None = getattr(args, "codex_context_dir", None)
+            context_root: str | None = getattr(args, "codex_context_root", None)
+            if context_dir:
+                native_location = ("--codex-context-dir", context_dir)
+            elif context_root and context_root != str(root / "context-delivery"):
+                native_location = ("--codex-context-root", context_root)
+            if (
+                native_location is not None
+                and (preview or not model_read or context_delivery_for_arguments(args)["scenario"] != "codex_app_heartbeat")
+            ):
+                native_location = None
             context_dispatch = dispatch_turn_start_hooks(
                 (
                     turn_start_hook(
@@ -128,6 +160,7 @@ def dispatch_quota_turn_start_hooks(
                         args.goal_id,
                         args.agent_id,
                         model_read=model_read,
+                        native_location=native_location,
                     ),
                 )
             )
@@ -168,7 +201,7 @@ def dispatch_quota_turn_start_hooks(
                     goal_id=args.goal_id,
                     agent_id=args.agent_id,
                 )
-    local_private_state_mutated = bool(dispatch.get("uncertain_local_effects")) or any(
+    local_private_state_mutated = bool(reconciled_ids) or bool(dispatch.get("uncertain_local_effects")) or any(
         isinstance(result, Mapping)
         and result.get("local_private_state_mutated") is not False
         for result in (dispatch.get("results") or [])
@@ -530,7 +563,18 @@ def execute_quota_should_run(
         decision_kwargs["reuse_fresh_canonical_snapshot"] = True
     try:
         payload = decision_builder(status_payload, **decision_kwargs)
-    except StaleCanonicalQuotaSourceError:
+    except (ValueError, EffectRuntimeRejected) as exc:
+        if not isinstance(exc, StaleCanonicalQuotaSourceError):
+            if not mutable_should_run or not is_malformed_settlement_state_error(exc):
+                raise
+            # Another guard can repair the receipt before this guard takes the lock.
+            repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
+                runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                goal_ref=goal_ref,
+            )
+        # A repair changes the canonical source. Check that source once with the same Turn.
         status_payload = export("collect_status")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
@@ -543,21 +587,6 @@ def execute_quota_should_run(
         execution.status_payload = status_payload
         decision_kwargs.pop("reuse_fresh_canonical_snapshot", None)
         payload = decision_builder(status_payload, **decision_kwargs)
-    except (ValueError, EffectRuntimeRejected) as exc:
-        if (
-            mutable_should_run
-            and is_malformed_settlement_state_error(exc)
-            and repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
-                runtime_root,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                goal_ref=goal_ref,
-            )
-            > 0
-        ):
-            payload = decision_builder(status_payload, **decision_kwargs)
-        else:
-            raise
     execution.payload = payload
     action_selection_preflight = export("reconcile_requested_quota_action_selection")(
         payload,

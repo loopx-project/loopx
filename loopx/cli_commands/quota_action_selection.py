@@ -91,7 +91,29 @@ def load_requested_quota_action_selection(
     goal_ref: Mapping[str, object] | None = None,
     retained_todo_id: str | None = None,
 ) -> RequestedQuotaActionSelection:
-    requested_todo_id = _requested_quota_action_todo_id(args)
+    return read_quota_action_selection(
+        runtime_root=runtime_root,
+        goal_id=args.goal_id,
+        agent_id=args.agent_id,
+        turn_instance_id=turn_instance_id,
+        goal_ref=goal_ref,
+        requested_todo_id=_requested_quota_action_todo_id(args),
+        retained_todo_id=retained_todo_id,
+    )
+
+
+def read_quota_action_selection(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str | None,
+    turn_instance_id: str | None,
+    goal_ref: Mapping[str, object] | None = None,
+    requested_todo_id: str | None = None,
+    retained_todo_id: str | None = None,
+) -> RequestedQuotaActionSelection:
+    """Read the original selection without changing admission or its receipt."""
+
     if not turn_instance_id:
         return RequestedQuotaActionSelection(
             requested_todo_id=requested_todo_id,
@@ -103,8 +125,8 @@ def load_requested_quota_action_selection(
         )
     existing = find_heartbeat_receipt(
         runtime_root,
-        goal_id=args.goal_id,
-        agent_id=args.agent_id,
+        goal_id=goal_id,
+        agent_id=agent_id,
         turn_instance_id=turn_instance_id,
         goal_ref=goal_ref,
     )
@@ -149,6 +171,18 @@ def load_requested_quota_action_selection(
     )
 
 
+def require_matching_receipt_todo(
+    requested_todo_id: str | None, receipt_bound_todo_id: str,
+    *,
+    conflict_message: str = (
+        "heartbeat receipt settlement identity conflicts with the "
+        "current selected Todo: explicitly requested Todo differs"
+    ),
+) -> None:
+    if requested_todo_id and requested_todo_id != receipt_bound_todo_id:
+        raise HeartbeatReceiptIdentityConflictError(conflict_message)
+
+
 def _requested_quota_action_selection_preflight(
     payload: dict[str, object],
     *,
@@ -161,11 +195,7 @@ def _requested_quota_action_selection_preflight(
     if not requested_todo_id:
         return None
     if receipt_bound_todo_id:
-        if requested_todo_id != receipt_bound_todo_id:
-            raise HeartbeatReceiptIdentityConflictError(
-                "heartbeat receipt settlement identity conflicts with the "
-                "current selected Todo: explicitly requested Todo differs"
-            )
+        require_matching_receipt_todo(requested_todo_id, receipt_bound_todo_id)
         return None
     if payload.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value:
         # Recovery preempts the choice. Keep the exact recovery actions in the
