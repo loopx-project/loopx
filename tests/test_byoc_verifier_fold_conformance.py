@@ -56,9 +56,11 @@ cli run loopx-byoc-operator-example --input-json -
 def public_source() -> Iterator[Path]:
     if not os.environ.get("LOOPX_BYOC_TEST_IMAGE"):
         pytest.skip("set LOOPX_BYOC_TEST_IMAGE to run offline Docker conformance")
-    # A directory under the checkout is also reachable by a local Docker VM.
-    # Export committed public sources without exposing unrelated workspace files.
-    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+    # Keep the export Docker-readable and outside Git's untracked-file scan.
+    # Only the individual temporary directory is mounted in the container.
+    export_root = ROOT / ".local" / "byoc-qualification"
+    export_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=export_root) as directory:
         archive = subprocess.check_output(
             ["git", "archive", "HEAD", "loopx", "examples/byoc-domain-operator-template"], cwd=ROOT,
         )
