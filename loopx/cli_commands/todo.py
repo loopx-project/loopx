@@ -40,6 +40,7 @@ from ..control_plane.goals.task_planning import (
     build_task_planning_packet,
     render_task_planning_packet,
 )
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.todos.completion_result import read_completion_result
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.markdown import render_todo_markdown
@@ -189,8 +190,6 @@ def handle_todo_command(
         renderer = render_planning_batch_markdown
     elif args.todo_command == "receipt":
         renderer = _render_todo_receipt
-    elif args.todo_command == "result-read":
-        renderer = itemgetter("text")
     goal_ref: dict[str, str] | None = None
     settlement_identity: SettlementIdentity | None = None
     try:
@@ -261,6 +260,9 @@ def handle_todo_command(
                 )
         elif args.todo_command == "receipt":
             validate_todo_receipt_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             runtime_root = resolve_runtime_root(
                 load_registry(registry_path), runtime_root_arg
             )
@@ -289,6 +291,9 @@ def handle_todo_command(
             }
         elif args.todo_command == "result-read":
             validate_todo_result_read_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             registry = load_registry(registry_path)
             payload = read_completion_result(
                 registry_path=registry_path,
@@ -296,6 +301,7 @@ def handle_todo_command(
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
             )
+            renderer = itemgetter("text")
         elif args.todo_command == "project-markdown":
             validate_todo_project_markdown_options(args)
             registry = load_registry(registry_path)

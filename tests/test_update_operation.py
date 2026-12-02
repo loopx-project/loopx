@@ -194,8 +194,11 @@ def test_worker_result_write_failure_cannot_advertise_completion(worker_operatio
 
 
 def test_real_detached_worker_finishes_after_its_observer_exits(tmp_path):
+    own_root = Path(operations.__file__).resolve().parents[2]
     env = dict(os.environ, LOOPX_UPDATE_STATE_DIR=str(tmp_path / "state"),
-        LOOPX_BIN_DIR=str(tmp_path / "bin"), LOOPX_USAGE_PING="0")
+        LOOPX_BIN_DIR=str(tmp_path / "bin"), LOOPX_USAGE_PING="0",
+        PATH=str(own_root / "scripts") + os.pathsep + os.environ.get("PATH", ""))
+    env.pop("LOOPX_RELEASE_ROOT", None)
     # An unsupported source checkout is a real negative update journey: the
     # owning CLI resolves it and records failure, without running an installer.
     command = [sys.executable, "-m", "loopx.cli", "--registry", str(tmp_path / "registry.json"),
@@ -213,6 +216,7 @@ def test_real_detached_worker_finishes_after_its_observer_exits(tmp_path):
     assert payload["status"] == "failed", payload
     assert payload["result"]["changes_applied"] is False
     assert payload["result"]["plan"]["apply_supported"] is False
+    assert not (tmp_path / "bin" / "loopx").exists()
 
 
 @pytest.mark.parametrize("command", ["update", "upgrade"])
