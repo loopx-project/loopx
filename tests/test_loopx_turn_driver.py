@@ -4944,7 +4944,27 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         fake_ingest,
     )
     host_args = ["--host", host_kind]
-    if host_kind == "dsh":
+    sdk_replay = host_kind == "dsh" and memory_path == "owned_lost_reply"
+    submissions = []
+    if sdk_replay:
+        monkeypatch.chdir(project)
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-test-credential")
+        monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:1")
+
+        class FixtureHarness(contextlib.nullcontext):
+            def __enter__(self):
+                return self
+
+            def run(self, prompt, **_kwargs):
+                submissions.append(prompt)
+                return json.dumps(fake_codex_host({"turn_key": "unused"}))
+
+        monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(
+            __spec__=ModuleSpec("deepseek_harness", loader=None),
+            DeepSeekHarness=FixtureHarness, DeepSeekHarnessConfig=dict,
+        ))
+        host_args += ["--iteration-context", "fresh"]
+    elif host_kind == "dsh":
         runner = tmp_path / "reflection_runner.py"
         candidate = fake_codex_host({"turn_key": "unused"})
         runner.write_text(
@@ -4988,9 +5008,10 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         "--no-global-sync",
         "--execute",
     ]
+    start_args = [*args, "--turn-instance-id", "reflection-receipt"] if sdk_replay else args
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        exit_code = cli_main(args)
+        exit_code = cli_main(start_args)
 
     payload = json.loads(output.getvalue())
     assert exit_code == 0, payload
@@ -5033,13 +5054,15 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         payload["resume_turn_key"].removeprefix("sha256:") + ".json"
     )
     terminal_journal = journal_path.read_bytes()
-    for _ in range(2):
+    resume_args = [*args, "--resume-turn-key", payload["resume_turn_key"]]
+    for replay_args in (start_args if sdk_replay else resume_args, resume_args):
         replay_output = io.StringIO()
         with contextlib.redirect_stdout(replay_output):
-            replay_code = cli_main([*args, "--resume-turn-key", payload["resume_turn_key"]])
+            replay_code = cli_main(replay_args)
         replay = json.loads(replay_output.getvalue())
         assert replay_code == 0, replay
         assert replay["replayed"] is True
+        assert replay["receipt"] == payload["receipt"]
         assert not any(replay["effects"].values())
         assert journal_path.read_bytes() == terminal_journal
         assert replay["post_settlement"] == payload["post_settlement"]
@@ -5052,6 +5075,8 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         else:
             assert "post_settlement_recovery" not in replay
         assert memory_provider.sync_calls == memory_provider.retrieve_calls == (0 if memory_path in {"callback", "ordinary_validator"} else 1)
+    if sdk_replay:
+        assert len(submissions) == 1
     assert len(observed) == (3 if memory_path == "owned_lost_reply" else 1)
 
 

@@ -8,11 +8,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ..capabilities.context_strategy import resolve_context_strategy_config
+from ..capabilities.turn_context import configured_post_settlement
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.quota.error_codes import HeartbeatReceiptIdentityConflictError
 from ..control_plane.quota.heartbeat_receipt import heartbeat_receipt_view
 from ..control_plane.turn_driver.execution_readback import execution_payload
 from ..control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+from ..control_plane.turn_driver.post_settlement import needs_post_settlement_recovery, recover_post_settlement
 from ..control_plane.turn_driver.recovery import assess_existing_turn_recovery, build_turn_recovery_audit
 from ..file_lock import exclusive_file_lock
 
@@ -78,7 +81,18 @@ def read_dispatched_cli_result(
             payload["recovery"] = build_turn_recovery_audit(
                 assessment.decision, journal, status="finished", host_invoked=False,
             )
-            return payload
+        if needs_post_settlement_recovery(journal):
+            strategy = resolve_context_strategy_config(
+                cli_mode=args.context_strategy_mode, cli_json=args.context_strategy_json,
+                registry_path=registry_path, goal_id=args.goal_id, decision=plan.get("work_contract"),
+            )
+            callback = configured_post_settlement(
+                plan, registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
+                runtime_root=runtime_root, project=Path(args.project).expanduser().resolve(),
+                context_strategy_config=strategy,
+            )
+            payload.update(recover_post_settlement(plan=plan, post_settlement=callback, journal=journal))
+        return payload
 
 
 def receipt_log_revision(runtime_root: Path, goal_id: str) -> tuple[int, ...] | None:
