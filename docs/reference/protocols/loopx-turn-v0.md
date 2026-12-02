@@ -1311,6 +1311,17 @@ if the source moved—and failed-candidate rollback restores the backed-up
 binding under the native session lock only if the persisted binding is still
 that candidate.
 
+Context-strategy telemetry reports the last cumulative provider token snapshot
+from the same complete rollout capture used to measure source size. A matching
+native session header and a unique source file establish the binding. Duplicate
+requests or repeated equal snapshots do not add usage. Missing or inconsistent
+counters remain unknown. A changed, ambiguous or unreadable source invalidates
+a staged handoff when the native source is checked before dispatch.
+
+上下文策略从同一份完整的原生 rollout 读取体积和最后一条累计 token 快照。文件需唯一，
+且会话头与已绑定的原生会话一致。重复的请求记录和同值快照不会重复计入用量。用量缺失
+或计数不一致时保留未知。投递前发现原生来源已变更、不唯一或不可读时，暂存交接失效。
+
 中文：显式启用 `--context-strategy-mode auto`（默认 `off`，且 CLI 或 benchmark worker
 显式传入的 `off` 优先于 Goal 级配置）时，接续／结算回合会在既有宿主返回结构上顺带承载可选的
 `context_strategy_proposal_json`，不增加独立模型调用；只读规划预览（`turn plan

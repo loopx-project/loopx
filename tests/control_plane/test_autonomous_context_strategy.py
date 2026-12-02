@@ -506,6 +506,8 @@ else:
 
 rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
 prior_rollout = rollout_path.read_text(encoding="utf-8") if (is_resume and rollout_path.exists()) else ""
+if not prior_rollout:
+    prior_rollout = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
 
 # Extract turn_key from prompt JSON payload
 turn_key = ""
@@ -741,10 +743,12 @@ def test_turn_plan_detail_does_not_initialize_legacy_prefetch_sqlite_table(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("source_change", ["append", "ambiguous"])
 def test_stale_rollout_rejects_staged_epoch_reset_and_omits_handoff(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    source_change: str,
 ) -> None:
     """Out-of-band native rollout changes must retain `resume` and omit rejected handoffs."""
     import contextlib
@@ -782,6 +786,8 @@ out_path = Path(args[args.index("--output-last-message") + 1])
 
 rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
 prior = rollout_path.read_text(encoding="utf-8") if rollout_path.exists() else ""
+if not prior:
+    prior = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
 blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx == 1 else "done"
 rollout_path.write_text(prior + json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
 
@@ -889,10 +895,12 @@ print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=T
     )
     assert staged_state["pending_handoff"]["status"] == "staged_for_next_turn"
 
-    # Mutate native rollout out-of-band before Turn 2 dispatches!
     rollout_1 = codex_home / "sessions" / "rollout-sess-native-1.jsonl"
-    with rollout_1.open("a", encoding="utf-8") as fh:
-        fh.write('{"type":"event_msg","payload":{"text":"out-of-band manual turn"}}\n')
+    if source_change == "append":
+        with rollout_1.open("a", encoding="utf-8") as fh:
+            fh.write('{"type":"event_msg","payload":{"text":"out-of-band manual turn"}}\n')
+    else:
+        rollout_1.with_name("rollout-copy-sess-native-1.jsonl").write_bytes(rollout_1.read_bytes())
 
     # Both `turn plan` and `turn run-once` must reject the invalidated EpochReset, keep `resume`, and omit handoff.
     plan_buf = io.StringIO()
@@ -977,7 +985,9 @@ out_path = Path(args[args.index("--output-last-message") + 1])
 
 rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
 blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx == 1 else "candidate"
-rollout_path.write_text(json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
+header = {{"type": "session_meta", "payload": {{"id": session_id}}}}
+line = {{"type": "event_msg", "payload": {{"text": blob}}}}
+rollout_path.write_text(json.dumps(header) + "\\n" + json.dumps(line) + "\\n", encoding="utf-8")
 
 turn_key = ""
 for line in prompt.splitlines():
@@ -1197,6 +1207,8 @@ out_path = Path(args[args.index("--output-last-message") + 1])
 
 rollout_path = codex_home / "sessions" / f"rollout-{{session_id}}.jsonl"
 prior = rollout_path.read_text(encoding="utf-8") if rollout_path.exists() else ""
+if not prior:
+    prior = json.dumps({{"type": "session_meta", "payload": {{"id": session_id}}}}) + "\\n"
 blob = ("probe_trace: dense exploration line for epoch reset gate. " * 260) if turn_idx in (1, 2) else "done"
 rollout_path.write_text(prior + json.dumps({{"type": "event_msg", "payload": {{"text": blob}}}}) + "\\n", encoding="utf-8")
 

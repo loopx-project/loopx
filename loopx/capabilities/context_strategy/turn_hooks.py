@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from datetime import datetime, timezone
+from glob import escape as escape_glob
 import hashlib
 import json
 import os
@@ -20,6 +21,10 @@ from typing import Any
 
 from ...control_plane.capability_hooks import TurnContextHookRegistration
 from ...control_plane.projects.registry_codec import load_project_registry
+from ...control_plane.quota.codex_session_usage import (
+    CodexSessionUsageError,
+    read_captured_codex_session_usage,
+)
 from ...control_plane.quota.turn_envelope import (
     adjudicate_context_strategy_adoption,
     parse_context_strategy_proposal,
@@ -27,6 +32,7 @@ from ...control_plane.quota.turn_envelope import (
 )
 from ...control_plane.runtime.document_io import atomic_write_private_json
 from ...paths import validate_goal_id_path_segment
+from ...control_plane.turn_driver.codex_input_trace import read_native_trace_file
 from ...control_plane.turn_driver.codex_sessions import (
     DEFAULT_NATIVE_SESSION_FILE,
     _read_codex_cli_session_document,
@@ -289,50 +295,40 @@ def _save_context_strategy_state(
     _write_sqlite_state(sqlite_path, scope_key, payload)
 
 
-def _find_codex_rollout_metrics(session_id: str | None) -> dict[str, Any] | None:
-    """Inspect native Codex rollout JSONL for actual UTF-8 size, tokens, and cache counters."""
+def _find_codex_rollout_metrics(
+    session_id: str | None, *, estimate_tokens: bool = True,
+) -> dict[str, Any] | None:
+    """Read one bounded rollout owned by the selected native session."""
     if not session_id:
         return None
     codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
-    sessions_dir = codex_home / "sessions"
+    sessions_dir = (codex_home / "sessions").resolve()
     if not sessions_dir.is_dir():
         return None
-    matches = sorted(sessions_dir.rglob(f"*{session_id}*.jsonl"))
-    if not matches:
+    suffix = f"-{session_id}.jsonl"
+    matches = (
+        path for path in sessions_dir.rglob(f"rollout-*{escape_glob(session_id)}.jsonl")
+        if path.name.endswith(suffix)
+    )
+    rollout_path = next(matches, None)
+    if rollout_path is None:
         return None
-    rollout_path = matches[-1]
-    try:
-        if rollout_path.stat().st_size > _MAX_ROLLOUT_INSPECT_BYTES:
-            return None
-        raw_bytes = rollout_path.read_bytes()
-    except OSError:
-        return None
-    text = raw_bytes.decode("utf-8", errors="replace")
-    counted = count_verifiable_tokens(text, encoding_name=DEFAULT_TOKENIZER_ENCODING)
-    input_tokens_total = 0
-    cached_tokens_total = 0
-    saw_usage = False
-    for line in text.splitlines():
-        if "token_count" not in line and "usage" not in line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        payload = _as_dict(row.get("payload"))
-        info = _as_dict(payload.get("info"))
-        last_usage = _as_dict(info.get("last_token_usage") or payload.get("usage") or row.get("usage"))
-        if isinstance(last_usage.get("input_tokens"), int):
-            input_tokens_total += int(last_usage["input_tokens"])
-            cached_tokens_total += int(last_usage.get("cached_input_tokens") or 0)
-            saw_usage = True
+    if next(matches, None) is not None or not rollout_path.resolve(strict=True).is_relative_to(sessions_dir):
+        raise CodexSessionUsageError("Native rollout source is ambiguous or outside its session store")
+    raw_bytes = read_native_trace_file(rollout_path)
+    usage = read_captured_codex_session_usage(
+        rollout_path, raw_bytes, expected_session_id=session_id,
+    ) or {}
+    counted = count_verifiable_tokens(
+        raw_bytes.decode("utf-8"), encoding_name=DEFAULT_TOKENIZER_ENCODING,
+    ) if estimate_tokens else None
     return {
         "rollout_path": str(rollout_path),
         "rollout_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "rollout_bytes": len(raw_bytes),
         "rollout_tokens": counted[0] if counted is not None else None,
-        "provider_input_tokens": input_tokens_total if saw_usage else None,
-        "provider_cached_input_tokens": cached_tokens_total if saw_usage else None,
+        "provider_input_tokens": usage.get("input_tokens"),
+        "provider_cached_input_tokens": usage.get("cache_tokens"),
     }
 
 
@@ -446,7 +442,10 @@ def verify_staged_handoff_provenance(
             if current_session_id != prov.get("native_session_id"):
                 return False, "native_session_binding_changed"
         if host_id == "codex-cli" and current_session_id is not None:
-            live_rollout = _find_codex_rollout_metrics(current_session_id)
+            try:
+                live_rollout = _find_codex_rollout_metrics(current_session_id, estimate_tokens=False)
+            except (OSError, ValueError, RuntimeError):
+                return False, "native_rollout_changed"
             if prov.get("native_rollout_present") is False and live_rollout is not None:
                 return False, "unexpected_native_rollout_appeared"
             if prov.get("native_rollout_present") is True:
@@ -925,7 +924,11 @@ def _append_epoch_ledger_and_measure_baseline(
     )
     ledger_tokens = counted_ledger[0] if counted_ledger is not None else None
 
-    rollout_meta = _find_codex_rollout_metrics(active_session_id)
+    try:
+        rollout_meta = _find_codex_rollout_metrics(active_session_id)
+    except (OSError, ValueError, RuntimeError):
+        # The ledger remains a bound source when the optional native one fails.
+        rollout_meta = None
     baseline_tokens = ledger_tokens
     if rollout_meta is not None and isinstance(rollout_meta.get("rollout_tokens"), int):
         # Prefer the larger verified native rollout token count when Codex CLI rollout is present.
