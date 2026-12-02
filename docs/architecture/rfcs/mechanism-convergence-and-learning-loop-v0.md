@@ -271,6 +271,11 @@ successor creation keeps the original obligation and requires a still-open
 replan. [Todo receipt regression](../../../tests/control_plane/test_quota_settlement_cli.py) ·
 [Replan successor regression](../../../tests/control_plane/test_replan_successor_guard_reentry.py)
 
+The linked `todo receipt` and `todo result-read` entries also resolve that
+source. Once it is reachable again, the commands return the original operation
+receipt and accepted result bytes through their read-only contracts. Explicit
+runtime selection takes precedence. [File and SQLite readback](../../../tests/control_plane/test_todo_completion_result_projection.py)
+
 App and Lark use the existing Core receipt validator before returning a native report or scheduled result. The material receipt must match the original Goal, Agent, Todo and Turn settlement identity, including the existing saved-candidate recovery for the same frozen report. When a no-host recovery completes the remaining effects, the original journal supplies the durable writeback and spend evidence. The first App calendar reply stays reserved until its verified Core receipt and single original result event support publication. A temporary receipt-read failure leaves the calendar configuration readable. Restored proof finalizes the reserved reply on the original Turn using the existing Host result. Lark can read the original committed event after the Chat response is lost. The existing body and original-audience checks govern publication.
 
 Qualify implementation through isolated File/SQLite real entrypoints, retaining original required qualification for other affected backends. Product readback covers current basis, prior expectations, negative feedback, next work and unknowns through App/CLI and affected Lark. Semantic tests do not establish benefit.

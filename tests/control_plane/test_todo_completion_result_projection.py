@@ -22,6 +22,8 @@ from loopx.control_plane.todos.provider_projection import (
     project_current_canonical_todos,
 )
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
+from loopx.global_registry import sync_project_registry_to_global
+from loopx.rollout_event_log import rollout_event_log_path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -43,7 +45,7 @@ Narrative before the projection stays owner-authored.
 """
 
 
-def _cli(project_root: Path, registry: Path, runtime: Path, provider: str, *arguments: str):
+def _cli(project_root: Path, registry: Path, runtime: Path | None, provider: str, *arguments: str):
     env = dict(os.environ)
     env.setdefault("LOOPX_USAGE_PING", "0")
     if provider == "sqlite":
@@ -55,8 +57,7 @@ def _cli(project_root: Path, registry: Path, runtime: Path, provider: str, *argu
             "loopx.cli",
             "--registry",
             str(registry),
-            "--runtime-root",
-            str(runtime),
+            *(("--runtime-root", str(runtime)) if runtime is not None else ()),
             "--format",
             "json",
             *arguments,
@@ -156,11 +157,12 @@ def test_completion_result_stays_canonical_and_projection_recovers(
         "--result-file", str(result_file),
     )
     assert code == 0 and completed["changed"] is True, json.dumps(completed, indent=2)
+    operation_id = "create-independent-work"
     code, added_next = _cli(
         REPO_ROOT, registry, runtime, provider,
         "todo", "add", "--goal-id", "goal-a", "--role", "agent",
         "--text", "[P1] Next independent work", "--claimed-by", "agent-a",
-        "--execute",
+        "--operation-id", operation_id, "--execute",
     )
     assert code == 0, added_next
 
@@ -203,15 +205,57 @@ def test_completion_result_stays_canonical_and_projection_recovers(
     assert result_body not in displayed
     assert binding["sha256"] not in displayed
 
-    code, completion_read = _cli(
-        REPO_ROOT, registry, runtime, provider,
-        "todo", "result-read", "--goal-id", "goal-a",
-        "--todo-id", "todo_result",
-    )
+    source_events = rollout_event_log_path(runtime, "goal-a")
+    before_events = source_events.read_bytes()
+    result_args = ("todo", "result-read", "--goal-id", "goal-a", "--todo-id", "todo_result")
+    code, completion_read = _cli(REPO_ROOT, registry, runtime, provider, *result_args)
     assert code == 0, completion_read
     assert completion_read["text"] == result_body
     assert completion_read["result"]["sha256"] == binding["sha256"]
+
+    receipt_args = ("todo", "receipt", "--goal-id", "goal-a", "--operation-id", operation_id)
+    code, receipt = _cli(REPO_ROOT, registry, runtime, provider, *receipt_args)
+    assert code == 0 and receipt["status"] == "found", receipt
+    assert any(entry["todo_id"] == added_next["todo_id"] for entry in receipt["receipts"])
+
+    projection_root = tmp_path / "machine"
+    linked = sync_project_registry_to_global(
+        registry_path=registry, runtime_root_override=str(projection_root), goal_id="goal-a"
+    )
+    assert linked["ok"], linked
+    linked_registry = Path(linked["global_registry"])
+    commands = (receipt_args, result_args)
+    direct_reads = [(0, receipt), (0, completion_read)]
+    linked_reads = [
+        _cli(REPO_ROOT, linked_registry, None, provider, *args)
+        for args in commands
+    ]
+    assert [code for code, _ in linked_reads] == [0, 0], [
+        payload.get("error") for _, payload in linked_reads
+    ]
+    assert linked_reads == direct_reads
+
+    for args in commands:
+        # Explicit runtime selection retains precedence over the linked source.
+        code, declined = _cli(REPO_ROOT, linked_registry, projection_root, provider, *args)
+        assert code == 1 and declined["ok"] is False, declined
+
+    hidden = registry.with_suffix(".unavailable")
+    registry.rename(hidden)
+    try:
+        for args in commands:
+            code, declined = _cli(REPO_ROOT, linked_registry, None, provider, *args)
+            assert code == 1 and declined["ok"] is False, declined
+            assert "source_registry is unavailable" in declined["error"], declined
+    finally:
+        hidden.rename(registry)
+    assert [
+        _cli(REPO_ROOT, linked_registry, None, provider, *args)
+        for args in commands
+    ] == direct_reads
+    assert source_events.read_bytes() == before_events
+    assert not rollout_event_log_path(projection_root, "goal-a").exists()
+    assert state.read_text(encoding="utf-8") == displayed
     assert (
-        read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")["todos"]
-        == readback["todos"]
+        read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a") == readback
     )

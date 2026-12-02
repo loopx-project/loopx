@@ -40,6 +40,7 @@ from ..control_plane.goals.task_planning import (
     build_task_planning_packet,
     render_task_planning_packet,
 )
+from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
 from ..control_plane.todos.completion_result import read_completion_result
 from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.markdown import render_todo_markdown
@@ -261,6 +262,9 @@ def handle_todo_command(
                 )
         elif args.todo_command == "receipt":
             validate_todo_receipt_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             runtime_root = resolve_runtime_root(
                 load_registry(registry_path), runtime_root_arg
             )
@@ -289,6 +293,9 @@ def handle_todo_command(
             }
         elif args.todo_command == "result-read":
             validate_todo_result_read_options(args)
+            registry_path, runtime_root_arg = resolve_goal_command_source(
+                registry_path, runtime_root_arg, args.goal_id,
+            )
             registry = load_registry(registry_path)
             payload = read_completion_result(
                 registry_path=registry_path,
