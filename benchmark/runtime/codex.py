@@ -158,6 +158,289 @@ def aggregate_control_telemetry(
     }
 
 
+def _nonneg_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def wake_directories(wakes_dir: Path) -> set[Path]:
+    """Return resolved non-symlink wake subdirectories under a physical wakes root."""
+    wakes_path = Path(wakes_dir)
+    if wakes_path.is_symlink() or not wakes_path.is_dir():
+        return set()
+    try:
+        entries = list(wakes_path.iterdir())
+    except OSError:
+        return set()
+    return {
+        entry.resolve()
+        for entry in entries
+        if not entry.is_symlink() and entry.is_dir()
+    }
+
+
+def read_wake_receipts(
+    wakes_dir: Path,
+    *,
+    exclude: Iterable[Path] = (),
+) -> tuple[list[dict[str, Any]], int]:
+    """Collect wake receipt dicts alongside missing/corrupt wake count."""
+    wake_dirs = sorted(wake_directories(wakes_dir))
+    if not wake_dirs:
+        return ([], 0)
+    seen = {Path(path).resolve() for path in exclude}
+    receipts: list[dict[str, Any]] = []
+    missing_count = 0
+    for wake_dir in wake_dirs:
+        if wake_dir in seen:
+            continue
+        path = wake_dir / "receipt.json"
+        if path.is_symlink() or not path.is_file():
+            missing_count += 1
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            missing_count += 1
+            continue
+        if not isinstance(payload, dict):
+            missing_count += 1
+            continue
+        receipts.append(payload)
+    return receipts, missing_count
+
+
+def _discover_rollout_files(session_roots: Iterable[Path]) -> list[Path]:
+    discovered: set[Path] = set()
+    for raw_root in session_roots:
+        root = Path(raw_root)
+        if root.is_symlink():
+            continue
+        if root.is_file():
+            if root.suffix == ".jsonl":
+                discovered.add(root.resolve())
+            continue
+        if not root.is_dir():
+            continue
+        sessions_child = root / "sessions"
+        if sessions_child.is_symlink():
+            continue
+        if sessions_child.is_dir():
+            scan_root = sessions_child
+            skip_wakes = False
+        else:
+            scan_root = root
+            skip_wakes = root.name != "sessions"
+        for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if not (base / name).is_symlink()
+                and not (skip_wakes and base == root and name == "wakes")
+            )
+            for filename in filenames:
+                if not filename.endswith(".jsonl"):
+                    continue
+                candidate = base / filename
+                if not candidate.is_symlink() and candidate.is_file():
+                    discovered.add(candidate.resolve())
+    return sorted(discovered)
+
+
+def _unverified_rollout_usage(session_count: int) -> dict[str, Any]:
+    return {
+        "session_count": session_count,
+        "cli_round_trips": None,
+        "prompt_tokens": None,
+        "cached_tokens": None,
+        "uncached_prompt_tokens": None,
+        "completion_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "usage_verified": False,
+        "usage_status": "unverified_rollout",
+    }
+
+
+def summarize_rollout_token_usage(session_roots: Iterable[Path]) -> dict[str, Any]:
+    """Summarize verified Codex session rollout token and cache counters across roots."""
+    from loopx.control_plane.quota.codex_session_usage import (
+        CodexSessionUsageError,
+        _rollout_records,
+        read_codex_session_usage,
+    )
+
+    rollout_files = _discover_rollout_files(session_roots)
+    if not rollout_files:
+        return {
+            "session_count": 0,
+            "cli_round_trips": 0,
+            "prompt_tokens": None,
+            "cached_tokens": None,
+            "uncached_prompt_tokens": None,
+            "completion_tokens": None,
+            "reasoning_tokens": None,
+            "total_tokens": None,
+            "usage_verified": False,
+            "usage_status": "missing_rollout",
+        }
+
+    prompt_sum = 0
+    cached_sum = 0
+    completion_sum = 0
+    reasoning_sum = 0
+    all_have_reasoning = True
+    total_sum = 0
+    round_trips_sum = 0
+
+    for rollout_path in rollout_files:
+        try:
+            observation = read_codex_session_usage(rollout_path)
+        except CodexSessionUsageError:
+            return _unverified_rollout_usage(len(rollout_files))
+
+        inp = _nonneg_int(observation.get("input_tokens"))
+        raw_cached = (
+            observation.get("cache_tokens")
+            if "cache_tokens" in observation
+            else observation.get("cached_input_tokens")
+        )
+        cached = _nonneg_int(raw_cached)
+        out = _nonneg_int(observation.get("output_tokens"))
+        if inp is None or cached is None or out is None or cached > inp:
+            return _unverified_rollout_usage(len(rollout_files))
+
+        prev_counters: tuple[int, int, int] | None = None
+        last_totals: Mapping[str, Any] | None = None
+        rollout_round_trips = 0
+        try:
+            for item in _rollout_records(rollout_path):
+                if str(item.get("type") or "") != "event_msg":
+                    continue
+                payload = item.get("payload")
+                if not isinstance(payload, Mapping) or str(payload.get("type") or "") != "token_count":
+                    continue
+                info = payload.get("info")
+                if info is None:
+                    continue
+                if not isinstance(info, Mapping):
+                    return _unverified_rollout_usage(len(rollout_files))
+                totals = info.get("total_token_usage")
+                if not isinstance(totals, Mapping):
+                    return _unverified_rollout_usage(len(rollout_files))
+                t_in = _nonneg_int(totals.get("input_tokens"))
+                t_cached = _nonneg_int(totals.get("cached_input_tokens"))
+                t_out = _nonneg_int(totals.get("output_tokens"))
+                if t_in is None or t_cached is None or t_out is None or t_cached > t_in:
+                    return _unverified_rollout_usage(len(rollout_files))
+                current = (t_in, t_cached, t_out)
+                if prev_counters is None:
+                    if current != (0, 0, 0):
+                        rollout_round_trips += 1
+                    prev_counters = current
+                else:
+                    if (
+                        current[0] < prev_counters[0]
+                        or current[1] < prev_counters[1]
+                        or current[2] < prev_counters[2]
+                    ):
+                        return _unverified_rollout_usage(len(rollout_files))
+                    if current != prev_counters:
+                        rollout_round_trips += 1
+                        prev_counters = current
+                last_totals = totals
+        except CodexSessionUsageError:
+            return _unverified_rollout_usage(len(rollout_files))
+
+        if prev_counters == (0, 0, 0) and rollout_round_trips == 0:
+            rollout_round_trips = 1
+
+        explicit_rounds = _nonneg_int(observation.get("request_count"))
+        if explicit_rounds is None:
+            explicit_rounds = _nonneg_int(observation.get("turn_count"))
+        effective_rounds = (
+            explicit_rounds
+            if explicit_rounds is not None and explicit_rounds > 0
+            else rollout_round_trips
+        )
+        if effective_rounds <= 0:
+            return _unverified_rollout_usage(len(rollout_files))
+
+        raw_reasoning = (
+            last_totals.get("reasoning_output_tokens")
+            if last_totals is not None and "reasoning_output_tokens" in last_totals
+            else observation.get("reasoning_output_tokens")
+        )
+        if raw_reasoning is None:
+            all_have_reasoning = False
+        else:
+            r_tok = _nonneg_int(raw_reasoning)
+            if r_tok is None or r_tok > out:
+                return _unverified_rollout_usage(len(rollout_files))
+            reasoning_sum += r_tok
+
+        raw_total = (
+            last_totals.get("total_tokens")
+            if last_totals is not None and "total_tokens" in last_totals
+            else observation.get("total_tokens")
+        )
+        if raw_total is None:
+            t_tot = inp + out
+        else:
+            t_tot = _nonneg_int(raw_total)
+            if t_tot is None or t_tot < inp + out:
+                return _unverified_rollout_usage(len(rollout_files))
+
+        prompt_sum += inp
+        cached_sum += cached
+        completion_sum += out
+        total_sum += t_tot
+        round_trips_sum += effective_rounds
+
+    return {
+        "session_count": len(rollout_files),
+        "cli_round_trips": round_trips_sum,
+        "prompt_tokens": prompt_sum,
+        "cached_tokens": cached_sum,
+        "uncached_prompt_tokens": prompt_sum - cached_sum,
+        "completion_tokens": completion_sum,
+        "reasoning_tokens": reasoning_sum if all_have_reasoning else None,
+        "total_tokens": total_sum,
+        "usage_verified": True,
+        "usage_status": "verified",
+    }
+
+
+def summarize_trial_telemetry(
+    logs_dir: Path,
+    *,
+    extra_control_seconds: float = 0.0,
+    exclude_wake_dirs: Iterable[Path] = (),
+    session_roots: Iterable[Path] | None = None,
+) -> dict[str, Any]:
+    """Merge single-trial wake control telemetry and rollout token/cache usage."""
+    logs_path = Path(logs_dir)
+    receipts, missing_count = read_wake_receipts(
+        logs_path / "wakes",
+        exclude=exclude_wake_dirs,
+    )
+    control_summary = aggregate_control_telemetry(
+        receipts,
+        extra_control_seconds=extra_control_seconds,
+        missing_receipts=missing_count,
+    )
+    roots = [logs_path] if session_roots is None else session_roots
+    usage_summary = summarize_rollout_token_usage(roots)
+    return {
+        "wake_count": len(receipts) + missing_count,
+        "missing_wake_receipts": missing_count,
+        **control_summary,
+        **usage_summary,
+    }
+
+
 @dataclass(frozen=True)
 class Execution:
     mode: str = "heartbeat"

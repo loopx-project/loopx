@@ -16,7 +16,10 @@ from benchmark.runtime.codex import (
     Execution,
     aggregate_control_telemetry,
     prepare_codex_home,
+    read_wake_receipts,
     summarize_control_telemetry,
+    summarize_rollout_token_usage,
+    summarize_trial_telemetry,
 )
 from benchmark.runtime.native_hooks import (
     OFFICIAL_STOP_HOOK_REASON,
@@ -1236,3 +1239,322 @@ def test_harbor_adapter_executes_mode_isolation_and_telemetry_with_stub_if_unins
     finally:
         sys.modules.pop("benchmark.runtime.harbor", None)
         sys.modules.pop("benchmark.runtime.codex_offline", None)
+
+
+def _write_synthetic_rollout(
+    path: Path,
+    *,
+    session_id: str = "019f0000-0000-7000-8000-000000000001",
+    model: str = "gpt-fixture",
+    snapshots: list[dict[str, Any]],
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(
+            {
+                "timestamp": "2026-12-01T00:00:00.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "session_id": session_id,
+                    "timestamp": "2026-12-01T00:00:00.000Z",
+                    "cwd": "/workspace",
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "timestamp": "2026-12-01T00:00:01.000Z",
+                "type": "turn_context",
+                "payload": {"turn_id": "turn-1", "model": model},
+            }
+        ),
+    ]
+    for idx, totals in enumerate(snapshots, start=1):
+        lines.append(
+            json.dumps(
+                {
+                    "timestamp": f"2026-12-01T00:00:0{idx + 1}.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": totals,
+                            "last_token_usage": totals,
+                        },
+                    },
+                }
+            )
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_read_wake_receipts_handles_exclusions_symlinks_and_corrupt_entries(tmp_path):
+    assert read_wake_receipts(tmp_path / "nonexistent") == ([], 0)
+
+    real_wakes = tmp_path / "wakes"
+    real_wakes.mkdir()
+    symlink_wakes = tmp_path / "symlink-wakes"
+    symlink_wakes.symlink_to(real_wakes, target_is_directory=True)
+    assert read_wake_receipts(symlink_wakes) == ([], 0)
+
+    excluded_dir = real_wakes / "00-excluded"
+    excluded_dir.mkdir()
+    (excluded_dir / "receipt.json").write_text(
+        json.dumps({"hook_prepare_seconds": 9.0, "control_overhead_seconds": 9.0, "work_wall_seconds": 1.0}),
+        encoding="utf-8",
+    )
+
+    valid_dir = real_wakes / "01-valid"
+    valid_dir.mkdir()
+    (valid_dir / "receipt.json").write_text(
+        json.dumps({"hook_prepare_seconds": 0.25, "control_overhead_seconds": 0.75, "work_wall_seconds": 3.25}),
+        encoding="utf-8",
+    )
+
+    missing_dir = real_wakes / "02-missing"
+    missing_dir.mkdir()
+
+    corrupt_dir = real_wakes / "03-corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "receipt.json").write_text("{bad-json", encoding="utf-8")
+
+    list_dir = real_wakes / "04-non-dict"
+    list_dir.mkdir()
+    (list_dir / "receipt.json").write_text("[1, 2]", encoding="utf-8")
+
+    sym_receipt_dir = real_wakes / "05-symlink-receipt"
+    sym_receipt_dir.mkdir()
+    target_receipt = tmp_path / "outside-receipt.json"
+    target_receipt.write_text(json.dumps({"ok": True}), encoding="utf-8")
+    (sym_receipt_dir / "receipt.json").symlink_to(target_receipt)
+
+    sym_wake_subdir = real_wakes / "06-symlink-wake-dir"
+    outside_wake = tmp_path / "outside-wake"
+    outside_wake.mkdir()
+    (outside_wake / "receipt.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+    sym_wake_subdir.symlink_to(outside_wake, target_is_directory=True)
+
+    receipts, missing_count = read_wake_receipts(real_wakes, exclude=[excluded_dir])
+    assert receipts == [
+        {"hook_prepare_seconds": 0.25, "control_overhead_seconds": 0.75, "work_wall_seconds": 3.25}
+    ]
+    assert missing_count == 4
+
+
+def test_summarize_rollout_token_usage_verified_missing_and_unverified(tmp_path):
+    # 1. Missing rollout (including ignoring wakes/*/stdout.jsonl under a trial logs dir).
+    empty_logs = tmp_path / "empty-logs"
+    (empty_logs / "wakes" / "wake-1").mkdir(parents=True)
+    (empty_logs / "wakes" / "wake-1" / "stdout.jsonl").write_text('{"type":"turn.completed"}\n', encoding="utf-8")
+    assert summarize_rollout_token_usage([empty_logs]) == {
+        "session_count": 0,
+        "cli_round_trips": 0,
+        "prompt_tokens": None,
+        "cached_tokens": None,
+        "uncached_prompt_tokens": None,
+        "completion_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "usage_verified": False,
+        "usage_status": "missing_rollout",
+    }
+
+    # 2. Verified multi-session rollouts with duplicate trailing token_count snapshot & reasoning tokens.
+    logs_dir = tmp_path / "verified-logs"
+    _write_synthetic_rollout(
+        logs_dir / "sessions" / "2026" / "rollout-a.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000010",
+        snapshots=[
+            {
+                "input_tokens": 1000,
+                "cached_input_tokens": 200,
+                "output_tokens": 120,
+                "reasoning_output_tokens": 40,
+                "total_tokens": 1120,
+            },
+            {
+                "input_tokens": 2400,
+                "cached_input_tokens": 1100,
+                "output_tokens": 260,
+                "reasoning_output_tokens": 90,
+                "total_tokens": 2660,
+            },
+            # Duplicate snapshot at turn close must not inflate cli_round_trips.
+            {
+                "input_tokens": 2400,
+                "cached_input_tokens": 1100,
+                "output_tokens": 260,
+                "reasoning_output_tokens": 90,
+                "total_tokens": 2660,
+            },
+        ],
+    )
+    _write_synthetic_rollout(
+        logs_dir / "sessions" / "2026" / "rollout-b.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000011",
+        snapshots=[
+            {
+                "input_tokens": 600,
+                "cached_input_tokens": 100,
+                "output_tokens": 50,
+                "reasoning_output_tokens": 10,
+                "total_tokens": 650,
+            }
+        ],
+    )
+    verified = summarize_rollout_token_usage([logs_dir])
+    assert verified == {
+        "session_count": 2,
+        "cli_round_trips": 3,
+        "prompt_tokens": 3000,
+        "cached_tokens": 1200,
+        "uncached_prompt_tokens": 1800,
+        "completion_tokens": 310,
+        "reasoning_tokens": 100,
+        "total_tokens": 3310,
+        "usage_verified": True,
+        "usage_status": "verified",
+    }
+
+    # Optional reasoning_output_tokens omitted on one rollout -> reasoning_tokens is None.
+    no_reasoning_file = _write_synthetic_rollout(
+        tmp_path / "direct-rollout.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000012",
+        snapshots=[
+            {
+                "input_tokens": 500,
+                "cached_input_tokens": 150,
+                "output_tokens": 80,
+            }
+        ],
+    )
+    mixed_reasoning = summarize_rollout_token_usage([logs_dir / "sessions", no_reasoning_file])
+    assert mixed_reasoning["usage_verified"] is True
+    assert mixed_reasoning["usage_status"] == "verified"
+    assert mixed_reasoning["session_count"] == 3
+    assert mixed_reasoning["cli_round_trips"] == 4
+    assert mixed_reasoning["prompt_tokens"] == 3500
+    assert mixed_reasoning["cached_tokens"] == 1350
+    assert mixed_reasoning["uncached_prompt_tokens"] == 2150
+    assert mixed_reasoning["completion_tokens"] == 390
+    assert mixed_reasoning["reasoning_tokens"] is None
+    assert mixed_reasoning["total_tokens"] == 3890
+
+    # 3. Unverified rollouts (corrupt JSON / missing session_meta, and cached_input_tokens > input_tokens).
+    corrupt_rollout = tmp_path / "corrupt" / "sessions" / "bad.jsonl"
+    corrupt_rollout.parent.mkdir(parents=True)
+    corrupt_rollout.write_text('{"type":"event_msg"}\n', encoding="utf-8")
+    corrupt_summary = summarize_rollout_token_usage([tmp_path / "corrupt"])
+    assert corrupt_summary == {
+        "session_count": 1,
+        "cli_round_trips": None,
+        "prompt_tokens": None,
+        "cached_tokens": None,
+        "uncached_prompt_tokens": None,
+        "completion_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "usage_verified": False,
+        "usage_status": "unverified_rollout",
+    }
+
+    invalid_cache_rollout = _write_synthetic_rollout(
+        tmp_path / "bad-cache" / "sessions" / "overflow.jsonl",
+        session_id="019f0000-0000-7000-8000-000000000013",
+        snapshots=[
+            {
+                "input_tokens": 100,
+                "cached_input_tokens": 250,
+                "output_tokens": 20,
+                "total_tokens": 120,
+            }
+        ],
+    )
+    assert summarize_rollout_token_usage([invalid_cache_rollout])["usage_status"] == "unverified_rollout"
+    assert summarize_rollout_token_usage([invalid_cache_rollout])["usage_verified"] is False
+    assert summarize_rollout_token_usage([invalid_cache_rollout])["prompt_tokens"] is None
+
+
+def test_summarize_trial_telemetry_merges_verified_missing_and_untimed_states(tmp_path):
+    # 1. Verified wake receipts + verified rollout usage.
+    verified_logs = tmp_path / "trial-verified"
+    prior_wake = verified_logs / "wakes" / "wake-0"
+    prior_wake.mkdir(parents=True)
+    (prior_wake / "receipt.json").write_text(
+        json.dumps({"hook_prepare_seconds": 50.0, "control_overhead_seconds": 50.0, "work_wall_seconds": 1.0}),
+        encoding="utf-8",
+    )
+    cur_wake = verified_logs / "wakes" / "wake-1"
+    cur_wake.mkdir(parents=True)
+    (cur_wake / "receipt.json").write_text(
+        json.dumps({"hook_prepare_seconds": 0.5, "control_overhead_seconds": 1.5, "work_wall_seconds": 8.0}),
+        encoding="utf-8",
+    )
+    _write_synthetic_rollout(
+        verified_logs / "sessions" / "rollout.jsonl",
+        snapshots=[
+            {
+                "input_tokens": 1500,
+                "cached_input_tokens": 500,
+                "output_tokens": 200,
+                "reasoning_output_tokens": 50,
+                "total_tokens": 1700,
+            }
+        ],
+    )
+    merged = summarize_trial_telemetry(
+        verified_logs,
+        extra_control_seconds=0.5,
+        exclude_wake_dirs=[prior_wake],
+    )
+    assert merged == {
+        "wake_count": 1,
+        "missing_wake_receipts": 0,
+        "hook_prepare_seconds": 0.5,
+        "control_overhead_seconds": 2.0,
+        "work_wall_seconds": 8.0,
+        "control_tax_ratio": 0.2,
+        "control_telemetry_verified": True,
+        "control_telemetry_status": "verified",
+        "session_count": 1,
+        "cli_round_trips": 1,
+        "prompt_tokens": 1500,
+        "cached_tokens": 500,
+        "uncached_prompt_tokens": 1000,
+        "completion_tokens": 200,
+        "reasoning_tokens": 50,
+        "total_tokens": 1700,
+        "usage_verified": True,
+        "usage_status": "verified",
+    }
+
+    # 2. Missing wake receipt + missing rollout.
+    missing_logs = tmp_path / "trial-missing"
+    (missing_logs / "wakes" / "wake-broken").mkdir(parents=True)
+    missing_merged = summarize_trial_telemetry(missing_logs, extra_control_seconds=0.25)
+    assert missing_merged["wake_count"] == 1
+    assert missing_merged["missing_wake_receipts"] == 1
+    assert missing_merged["control_telemetry_verified"] is False
+    assert missing_merged["control_telemetry_status"] == "missing_receipt"
+    assert missing_merged["control_overhead_seconds"] == 0.25
+    assert missing_merged["work_wall_seconds"] is None
+    assert missing_merged["control_tax_ratio"] is None
+    assert missing_merged["usage_verified"] is False
+    assert missing_merged["usage_status"] == "missing_rollout"
+    assert missing_merged["prompt_tokens"] is None
+
+    # 3. Untimed wake receipt.
+    untimed_logs = tmp_path / "trial-untimed"
+    (untimed_logs / "wakes" / "wake-legacy").mkdir(parents=True)
+    (untimed_logs / "wakes" / "wake-legacy" / "receipt.json").write_text(
+        json.dumps({"ok": True}),
+        encoding="utf-8",
+    )
+    untimed_merged = summarize_trial_telemetry(untimed_logs)
+    assert untimed_merged["wake_count"] == 1
+    assert untimed_merged["missing_wake_receipts"] == 0
+    assert untimed_merged["control_telemetry_verified"] is False
+    assert untimed_merged["control_telemetry_status"] == "untimed_receipt"
+    assert untimed_merged["work_wall_seconds"] is None
+    assert untimed_merged["control_tax_ratio"] is None

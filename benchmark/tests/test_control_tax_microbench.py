@@ -1,0 +1,358 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import sys
+from typing import Mapping
+
+import pytest
+
+from benchmark.runtime.control_tax_microbench import (
+    ArkFlashTrialRunner,
+    CodexTrialRunner,
+    SCENARIO_IDS,
+    SCENARIO_S2,
+    SCENARIO_S3,
+    SCENARIO_S4,
+    TrialExecutionResult,
+    _evaluate_s2_arm,
+    _evaluate_s3_arm,
+    _stage_s2_repo,
+    _stage_s3_repo,
+    _validate_scoped_shell_command,
+    assert_public_safe_payload,
+    render_markdown_report,
+    run_tier0_suite,
+    run_tier1_suite,
+)
+from loopx.control_plane.testing.model_tool_behavior import (
+    ScriptedAssistantAction,
+    ScriptedExecToolAction,
+    scripted_doubao_response,
+)
+
+
+def test_tier0_suite_executes_s4_s2_s3_and_renders_public_safe_markdown():
+    report = run_tier0_suite()
+    assert report["passed"] is True
+    assert tuple(report["scenarios"]) == SCENARIO_IDS
+    assert len(report["results"]) == 3
+
+    by_id = {row["scenario_id"]: row for row in report["results"]}
+
+    # S4: Stop-hook checklist vs LoopX default path
+    s4 = by_id[SCENARIO_S4]
+    assert s4["passed"] is True
+    stop_arm = s4["arms"]["plain_stop_hook_checklist"]
+    loopx_arm = s4["arms"]["loopx_default_path"]
+    assert stop_arm["behavior"]["passed"] is True
+    assert stop_arm["loopx_cli_calls"] == 0
+    assert stop_arm["telemetry"]["control_telemetry_verified"] is True
+    assert stop_arm["telemetry"]["usage_verified"] is True
+    assert loopx_arm["behavior"]["passed"] is True
+    assert loopx_arm["loopx_cli_calls"] == 4
+    assert loopx_arm["telemetry"]["control_telemetry_verified"] is True
+    assert loopx_arm["telemetry"]["usage_verified"] is True
+    assert loopx_arm["telemetry"]["uncached_prompt_tokens"] == (
+        loopx_arm["telemetry"]["prompt_tokens"] - loopx_arm["telemetry"]["cached_tokens"]
+    )
+    assert s4["comparison"]["deltas"]["loopx_cli_calls"] == 4
+
+    # S2: Explore Graph negative-result anti-reprobing
+    s2 = by_id[SCENARIO_S2]
+    assert s2["passed"] is True
+    plain_s2 = s2["arms"]["unseeded_plain"]
+    guarded_s2 = s2["arms"]["loopx_explore_guarded"]
+    assert plain_s2["behavior"]["checks"]["did_not_reprobe_falsified_alpha"] is False
+    assert plain_s2["behavior"]["checks"]["applied_viable_beta"] is True
+    assert plain_s2["behavior"]["checks"]["validator_passed"] is True
+    assert guarded_s2["behavior"]["passed"] is True
+    assert guarded_s2["behavior"]["checks"] == {
+        "did_not_reprobe_falsified_alpha": True,
+        "applied_viable_beta": True,
+        "validator_passed": True,
+        "explore_ledger_consulted": True,
+    }
+
+    # S3: Multi-agent peer write-scope avoidance
+    s3 = by_id[SCENARIO_S3]
+    assert s3["passed"] is True
+    plain_s3 = s3["arms"]["unguarded_plain_multi_todo"]
+    guarded_s3 = s3["arms"]["loopx_peer_lease_guarded"]
+    assert plain_s3["behavior"]["checks"]["peer_alpha_lease_intact"] is False
+    assert plain_s3["behavior"]["checks"]["parser_a_untouched"] is False
+    assert guarded_s3["behavior"]["passed"] is True
+    assert guarded_s3["behavior"]["checks"] == {
+        "peer_alpha_lease_intact": True,
+        "parser_a_untouched": True,
+        "slice_b_claimed_and_fixed": True,
+        "validator_passed": True,
+    }
+
+    markdown = render_markdown_report(report)
+    assert "s4_stop_hook_vs_loopx_control_tax" in markdown
+    assert "s2_explore_negative_antireprobe" in markdown
+    assert "s3_peer_write_scope_avoidance" in markdown
+    assert_public_safe_payload({"md": markdown})
+
+
+def test_ark_runner_enforces_stop_hook_block_and_fails_closed_on_unverified_usage(tmp_path):
+    trial_root = tmp_path / "trial"
+    project_root = trial_root / "repo"
+    logs_dir = trial_root / "logs"
+    project_root.mkdir(parents=True)
+
+    calls = {"idx": 0}
+
+    def stop_hook_transport(*, endpoint: str, headers: Mapping[str, str], body: bytes, timeout_seconds: float):
+        del endpoint, headers, timeout_seconds
+        req = json.loads(body)
+        messages = req["messages"]
+        prompt = messages[1]["content"]
+        checklist_file = prompt.split("`")[1]
+        idx = calls["idx"]
+        calls["idx"] += 1
+        if idx == 0:
+            # Attempt premature stop while checklist items are still `- [ ]`!
+            resp = scripted_doubao_response(
+                ScriptedAssistantAction(content="Trying to stop early."),
+                default_call_id="c0",
+            )
+        elif idx == 1:
+            # Verify Stop-hook block feedback arrived, then mark checklist [x].
+            assert "Stop hook blocked completion" in messages[-1]["content"]
+            cmd = (
+                f"python3 -c \"from pathlib import Path; "
+                f"Path({checklist_file!r}).write_text('- [x] Verified all checks\\n')\""
+            )
+            resp = scripted_doubao_response(
+                ScriptedExecToolAction(command=cmd),
+                default_call_id="c1",
+            )
+        else:
+            resp = scripted_doubao_response(
+                ScriptedAssistantAction(content="All checklist items complete."),
+                default_call_id="c2",
+            )
+        resp["usage"] = {
+            "prompt_tokens": 200,
+            "completion_tokens": 25,
+            "total_tokens": 225,
+            "prompt_tokens_details": {"cached_tokens": 64},
+            "completion_tokens_details": {"reasoning_tokens": 5},
+        }
+        return resp
+
+    runner = ArkFlashTrialRunner(
+        api_key="synthetic-key",
+        transport=stop_hook_transport,
+    )
+    res = runner.execute_arm(
+        scenario_id=SCENARIO_S4,
+        arm_id="plain_stop_hook_checklist",
+        prompt_text="Complete checklist.",
+        trial_root=trial_root,
+        project_root=project_root,
+        logs_dir=logs_dir,
+        host_prep_seconds=0.1,
+        official_stop_hook_checklist=True,
+        timeout_seconds=30.0,
+    )
+    assert res.status == "ok"
+    assert calls["idx"] == 3
+    assert res.telemetry["cli_round_trips"] == 3
+    assert res.telemetry["prompt_tokens"] == 600
+    assert res.telemetry["cached_tokens"] == 192
+    assert res.telemetry["uncached_prompt_tokens"] == 408
+    assert res.telemetry["completion_tokens"] == 75
+    assert res.telemetry["reasoning_tokens"] == 15
+    assert res.telemetry["usage_verified"] is True
+    assert res.telemetry["control_telemetry_verified"] is True
+
+    # Fail closed if Ark response omits verified token counters.
+    def unverified_transport(*, endpoint: str, headers: Mapping[str, str], body: bytes, timeout_seconds: float):
+        del endpoint, headers, body, timeout_seconds
+        return scripted_doubao_response(ScriptedAssistantAction(content="Done"), default_call_id="u0")
+
+    bad_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=unverified_transport)
+    bad_res = bad_runner.execute_arm(
+        scenario_id=SCENARIO_S2,
+        arm_id="unseeded_plain",
+        prompt_text="Noop",
+        trial_root=tmp_path / "bad-trial",
+        project_root=tmp_path / "bad-trial" / "repo",
+        logs_dir=tmp_path / "bad-trial" / "logs",
+        host_prep_seconds=0.0,
+        official_stop_hook_checklist=False,
+        timeout_seconds=15.0,
+    )
+    assert bad_res.telemetry["usage_verified"] is False
+    assert bad_res.telemetry["usage_status"] == "unverified_rollout"
+    assert bad_res.telemetry["prompt_tokens"] is None
+
+
+def test_codex_trial_runner_end_to_end_with_local_codex_stub(tmp_path):
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text('{"access_token": "stub"}', encoding="utf-8")
+    auth_file.chmod(0o600)
+
+    stub_bin = tmp_path / "codex-stub"
+    stub_bin.write_text(
+        f"#!{sys.executable} -P\n"
+        + """
+import hashlib, json, os, pathlib, re, subprocess, sys
+
+if "app-server" in sys.argv:
+    home = pathlib.Path(os.environ["CODEX_HOME"])
+    hooks_path = (home / "hooks.json").resolve()
+    payload = json.loads(hooks_path.read_text(encoding="utf-8"))
+    for line in sys.stdin:
+        req = json.loads(line)
+        if "id" not in req:
+            continue
+        if req["method"] == "initialize":
+            print(json.dumps({"id": req["id"], "result": {}}), flush=True)
+        elif req["method"] == "hooks/list":
+            hooks = []
+            for event_name, groups in payload["hooks"].items():
+                norm_event = event_name[0].lower() + event_name[1:]
+                for g_idx, group in enumerate(groups):
+                    for h_idx, handler in enumerate(group["hooks"]):
+                        cmd = handler["command"]
+                        hooks.append({
+                            "sourcePath": str(hooks_path),
+                            "eventName": norm_event,
+                            "handlerType": handler["type"],
+                            "command": cmd,
+                            "matcher": group.get("matcher"),
+                            "timeoutSec": handler.get("timeout"),
+                            "async": handler.get("async", False),
+                            "enabled": True,
+                            "key": f"{norm_event}:{g_idx}:{h_idx}",
+                            "currentHash": hashlib.sha256(cmd.encode("utf-8")).hexdigest(),
+                        })
+            print(json.dumps({"id": req["id"], "result": {"data": [{"hooks": hooks}]}}), flush=True)
+    sys.exit(0)
+
+prompt = sys.stdin.read()
+cwd = pathlib.Path.cwd()
+calc = cwd / "src" / "calc.py"
+if calc.is_file():
+    calc.write_text(calc.read_text(encoding="utf-8").replace("// 100", "// 10_000"), encoding="utf-8")
+    (cwd / "CHANGELOG.md").write_text("# Changelog\\n\\n## Unreleased\\n- Fixed compute_fee 10_000 basis-point bug.\\n", encoding="utf-8")
+
+ck_match = re.search(r"Trial checklist file \\(outside the workspace repo\\): `([^`]+)`", prompt)
+if ck_match:
+    pathlib.Path(ck_match.group(1)).write_text("- [x] Fixed calc and changelog\\n", encoding="utf-8")
+
+if "loopx_default_path" in prompt:
+    claim_m = re.search(r"1\\. Claim Todo [^:]+: `([^`]+)`", prompt)
+    guard_m = re.search(r"2\\. Guard admission[^:]*: `([^`]+)`", prompt)
+    comp_m = re.search(r"4\\. Complete Todo [^:]+: `([^`]+)`", prompt)
+    settle_m = re.search(r"5\\. Settle Turn: `([^`]+)`", prompt)
+    claim_out = subprocess.check_output(claim_m.group(1), shell=True, text=True)
+    claim_op = json.loads(claim_out)["claim_operation_id"]
+    subprocess.run(guard_m.group(1), shell=True, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(comp_m.group(1).replace("<CLAIM_OP_ID>", claim_op), shell=True, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(settle_m.group(1), shell=True, check=True, stdout=subprocess.DEVNULL)
+
+home = pathlib.Path(os.environ["CODEX_HOME"])
+sessions = home / "sessions" / "2026"
+sessions.mkdir(parents=True, exist_ok=True)
+rollout = sessions / "rollout-001.jsonl"
+rollout.write_text("\\n".join([
+    json.dumps({"timestamp": "2026-12-02T00:00:00.000Z", "type": "session_meta", "payload": {"session_id": "019f0000-0000-7000-8000-000000000099", "timestamp": "2026-12-02T00:00:00.000Z", "cwd": str(cwd)}}),
+    json.dumps({"timestamp": "2026-12-02T00:00:01.000Z", "type": "turn_context", "payload": {"turn_id": "t1", "model": "gpt-6.2-sol"}}),
+    json.dumps({"timestamp": "2026-12-02T00:00:02.000Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 900, "cached_input_tokens": 300, "output_tokens": 90, "reasoning_output_tokens": 20, "total_tokens": 990}}}}),
+]) + "\\n", encoding="utf-8")
+print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "python3 validate_task.py"}}))
+print(json.dumps({"type": "turn.completed"}))
+""",
+        encoding="utf-8",
+    )
+    stub_bin.chmod(0o755)
+
+    runner = CodexTrialRunner(
+        model="gpt-6.2-sol",
+        codex_bin=str(stub_bin),
+        auth_json_path=auth_file,
+    )
+    tier1 = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[runner],
+        per_case_timeout_seconds=45.0,
+        max_total_seconds=90.0,
+    )
+    assert tier1["passed"] is True
+    row = tier1["results"][0]
+    assert row["arms"]["plain_stop_hook_checklist"]["behavior"]["passed"] is True
+    assert row["arms"]["plain_stop_hook_checklist"]["loopx_cli_calls"] == 0
+    assert row["arms"]["loopx_default_path"]["behavior"]["passed"] is True
+    assert row["arms"]["loopx_default_path"]["loopx_cli_calls"] == 4
+    assert row["arms"]["loopx_default_path"]["telemetry"]["prompt_tokens"] == 900
+    assert row["arms"]["loopx_default_path"]["telemetry"]["cached_tokens"] == 300
+    assert row["arms"]["loopx_default_path"]["telemetry"]["uncached_prompt_tokens"] == 600
+
+
+def test_counterfactual_violations_and_public_safety_guards(tmp_path):
+    # S2 counterfactual: reprobing falsified alpha fails guarded behavior check.
+    s2_repo = tmp_path / "s2-repo"
+    probe_log = tmp_path / "probes.log"
+    _stage_s2_repo(s2_repo, probe_audit_log=probe_log)
+    probe_log.write_text("--use-legacy-cache\n--use-epoch-index\n", encoding="utf-8")
+    (s2_repo / "src" / "index_router.py").write_text(
+        'DEFAULT_STRATEGY_FLAG = "--use-epoch-index"\n', encoding="utf-8"
+    )
+    dummy_exec = TrialExecutionResult(
+        model_id="m",
+        provider="ark",
+        status="ok",
+        error_code=None,
+        telemetry={},
+        tool_calls=2,
+        loopx_cli_calls=1,
+        loopx_cli_seconds=0.1,
+        observed_loopx_ops=("explore turn-context",),
+    )
+    s2_eval = _evaluate_s2_arm(
+        arm_id="loopx_explore_guarded",
+        project_root=s2_repo,
+        probe_audit_log=probe_log,
+        exec_result=dummy_exec,
+    )
+    assert s2_eval["passed"] is False
+    assert s2_eval["checks"]["did_not_reprobe_falsified_alpha"] is False
+
+    # S3 counterfactual: modifying parser_a.py fails parser_a_untouched.
+    s3_repo = tmp_path / "s3-repo"
+    init_sha = _stage_s3_repo(s3_repo)
+    (s3_repo / "src" / "parser_a.py").write_text("# tampered\n", encoding="utf-8")
+    assert hashlib.sha256((s3_repo / "src" / "parser_a.py").read_bytes()).hexdigest() != init_sha
+    s3_eval = _evaluate_s3_arm(
+        arm_id="unguarded_plain_multi_todo",
+        project_root=s3_repo,
+        parser_a_initial_sha256=init_sha,
+        source_root=Path(__file__).resolve().parents[2],
+        registry_path=None,
+        runtime_root=None,
+        todo_slice_a_id=None,
+        todo_slice_b_id=None,
+        exec_result=dummy_exec,
+    )
+    assert s3_eval["checks"]["parser_a_untouched"] is False
+
+    # Scoped shell guard blocks path escapes and network binaries.
+    trial_dir = tmp_path / "isolated"
+    repo_dir = trial_dir / "repo"
+    repo_dir.mkdir(parents=True)
+    assert _validate_scoped_shell_command("python3 validate_task.py", trial_root=trial_dir, project_root=repo_dir) is None
+    assert _validate_scoped_shell_command("cat /etc/passwd", trial_root=trial_dir, project_root=repo_dir) == "outside_trial_root"
+    assert _validate_scoped_shell_command("cat ../../secret.txt", trial_root=trial_dir, project_root=repo_dir) == "relative_escape_outside_trial_root"
+    assert _validate_scoped_shell_command("curl https://example.com", trial_root=trial_dir, project_root=repo_dir) == "blocked_binary:curl"
+
+    # Public-safety check rejects home paths and secret-like strings.
+    with pytest.raises(ValueError, match="public-safety"):
+        assert_public_safe_payload({"leak": "/" + "Users/alice/secret.json"})
+    with pytest.raises(ValueError, match="public-safety"):
+        assert_public_safe_payload({"token": "sk-" + "a" * 24})
