@@ -335,6 +335,15 @@ def test_duplicate_skill_routes_fail_closed(tmp_path: Path) -> None:
     assert freshness["externally_managed_skills"] is False
 
 
+def _installed_distribution(*, installer):
+    return {
+        "available": True,
+        "kind": "python_distribution",
+        "version": "0.4.8",
+        "installer": installer,
+    }
+
+
 def test_python_distribution_uses_pip_native_upgrade_path(tmp_path: Path) -> None:
     freshness = build_install_freshness(
         command_path=tmp_path / "loopx",
@@ -346,12 +355,7 @@ def test_python_distribution_uses_pip_native_upgrade_path(tmp_path: Path) -> Non
                 "required_phrases": True,
             }
         },
-        python_distribution={
-            "available": True,
-            "kind": "python_distribution",
-            "version": "0.4.8",
-            "installer": "pip",
-        },
+        python_distribution=_installed_distribution(installer="pip"),
     )
 
     assert freshness["status"] == "python_distribution"
@@ -433,12 +437,7 @@ def test_unknown_distribution_installer_has_no_guessed_upgrade_command(tmp_path:
         release_root=None,
         repo_root=tmp_path,
         skills={"loopx-project": {"exists": True, "required_phrases": True}},
-        python_distribution={
-            "available": True,
-            "kind": "python_distribution",
-            "version": "0.4.8",
-            "installer": "custom-manager",
-        },
+        python_distribution=_installed_distribution(installer="custom-manager"),
     )
 
     assert freshness["python_distribution_installer"] == "custom-manager"
@@ -488,12 +487,7 @@ def test_python_distribution_ignores_archive_manifest_version(tmp_path: Path) ->
             "git_commit": "b" * 40,
             "revision_relation": "installed_behind",
         },
-        python_distribution={
-            "available": True,
-            "kind": "python_distribution",
-            "version": "0.4.8",
-            "installer": "pip",
-        },
+        python_distribution=_installed_distribution(installer="pip"),
         now=datetime(2026, 7, 13, 4, tzinfo=timezone.utc),
     )
 
@@ -527,12 +521,7 @@ def test_python_distribution_missing_skills_recommends_repair(tmp_path: Path) ->
                 "required_phrases": False,
             }
         },
-        python_distribution={
-            "available": True,
-            "kind": "python_distribution",
-            "version": "0.4.8",
-            "installer": "pip",
-        },
+        python_distribution=_installed_distribution(installer="pip"),
     )
 
     assert freshness["status"] == "repair_recommended"

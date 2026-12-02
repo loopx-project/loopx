@@ -398,9 +398,9 @@ def test_explicit_fresh_replaces_corrupt_shared_binding(tmp_path, monkeypatch):
 @pytest.mark.skipif(
     not os.environ.get("LOOPX_TEST_CODEX_BIN"), reason="native Codex binary required"
 )
-@pytest.mark.parametrize("context", [None, "resume"])
-def test_native_codex_resume_keeps_planning_history(tmp_path, monkeypatch, context):
-    """Exercise installed Codex against a disposable local Responses endpoint."""
+@pytest.mark.parametrize("context", [None, "resume", "fresh"])
+def test_native_codex_request_history_follows_session_action(tmp_path, monkeypatch, context):
+    """Read actual native model input through a disposable local Responses endpoint."""
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -472,17 +472,24 @@ def test_native_codex_resume_keeps_planning_history(tmp_path, monkeypatch, conte
         if context is None:
             env.pop("LOOPX_ITERATION_CONTEXT")
         first = run_once(plan_stage(env, monkeypatch))
+        next_input = "Current Todo input. Verified fixture receipt for the preceding work."
+        monkeypatch.setattr("benchmark.runtime.worker.heartbeat_body", lambda *a, **kw: next_input)
+        if context == "fresh":
+            env["LOOPX_ITERATION_CONTEXT"] = "fresh"
         second = run_once(env)
         assert first["ok"] and second["ok"]
-        assert first["session"]["session_id"] == second["session"]["session_id"]
+        resumed = context != "fresh"
+        assert second["session"]["action"] == ("resume" if resumed else "start_new")
+        assert (first["session"]["session_id"] == second["session"]["session_id"]) is resumed
         assert len(requests) == 2
         history = json.dumps(requests[1]["input"])
-        assert "planning-input" in history and "planning-ack" in history
+        assert ("planning-input" in history) is resumed
+        assert ("planning-ack" in history) is resumed
         assert "Host execution window" not in history
         assert "Existing execution reserve" not in history
         assert env["LOOPX_PHASE_DEADLINE_EPOCH"] not in history
-        assert "Current Todo input." in history
-        assert len(list((tmp_path / "logs/sessions").rglob("*.jsonl"))) == 1
+        assert next_input in history
+        assert len(list((tmp_path / "logs/sessions").rglob("*.jsonl"))) == (1 if resumed else 2)
     finally:
         server.shutdown()
         server.server_close()

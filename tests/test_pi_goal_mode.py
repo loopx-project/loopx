@@ -213,15 +213,9 @@ def test_pi_goal_loop_runtime_contract() -> None:
     subprocess.run([node, "--test", str(test_file)], check=True)
 
 
-def test_pi_goal_adapter_authority_contract() -> None:
+@pytest.mark.parametrize("suite", ["pi_goal_adapter_authority.test.mjs", "pi_goal_adapter_input.test.mjs"])
+def test_pi_goal_adapter_contract(suite: str) -> None:
     node = shutil.which("node")
     assert node, "Node.js >=22.22.3 is required for the shipped Pi adapter"
-    test_file = Path(__file__).with_name("pi_goal_adapter_authority.test.mjs")
-    subprocess.run([node, "--test", str(test_file)], check=True)
-
-
-def test_pi_goal_adapter_input_contract() -> None:
-    node = shutil.which("node")
-    assert node, "Node.js >=22.22.3 is required for the shipped Pi adapter"
-    test_file = Path(__file__).with_name("pi_goal_adapter_input.test.mjs")
+    test_file = Path(__file__).with_name(suite)
     subprocess.run([node, "--test", str(test_file)], check=True)

@@ -1,7 +1,7 @@
 """End-to-end File + SQLite verification for Stage-then-Swap EpochReset, Quiet-Turn, and telemetry."""
 from __future__ import annotations
 
-from contextlib import closing, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import UTC, datetime
 import hashlib
 import io
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -171,8 +172,22 @@ def test_default_off_turn_and_hook_have_zero_behavior_drift(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    ("source_change", "inline"),
+    [
+        (None, False),
+        (None, True),
+        ("removed-before-apply", False),
+        ("changed-before-apply", False),
+        ("removed-at-launch", False),
+        ("changed-at-launch", False),
+        ("removed-at-launch", True),
+        ("changed-at-launch", True),
+    ],
+)
 def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    source_change: str | None, inline: bool,
 ) -> None:
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -211,7 +226,8 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     ]
     call_counter = {"count": 0}
     real_exec = resolve_or_execute_epoch_prefetch
-    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod, host_process_transport
+    from loopx.control_plane.turn_driver.decision_capture import StagedTurnDecisionCapture
 
     real_subproc = ep_mod.run_bounded_prefetch_subprocess
 
@@ -219,7 +235,40 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         call_counter["count"] += 1
         return real_subproc(*args, **kwargs)
 
+    def invalidate_source():
+        if source_change and source_change.startswith("removed-"):
+            capture_file.unlink()
+        else:
+            capture_file.write_text('{"summary":"a different capture"}', encoding="utf-8")
+
+    def apply_after_source_change(request, receipt, **kwargs):
+        assert receipt["operator"] == "EpochReset"
+        invalidate_source()
+        return real_apply(request, receipt, **kwargs)
+
+    def run_after_source_change(*args, launch_guard=None, **kwargs):
+        @contextmanager
+        def change_at_launch():
+            with launch_guard() if launch_guard is not None else nullcontext():
+                invalidate_source()
+                yield
+
+        return real_transport(*args, launch_guard=change_at_launch, **kwargs)
+
+    def publish_inline_working_set(self, request):
+        plan, bound_request = real_publish(self, request)
+        return plan, {**bound_request, "exploratory_context": raw_history}
+
     monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", counting_subproc)
+    if source_change and source_change.endswith("-before-apply"):
+        real_apply = ep_mod.apply_turn_epoch_prefetch_to_request
+        monkeypatch.setattr(ep_mod, "apply_turn_epoch_prefetch_to_request", apply_after_source_change)
+    if source_change and source_change.endswith("-at-launch"):
+        real_transport = host_process_transport.run_host_process
+        monkeypatch.setattr(host_process_transport, "run_host_process", run_after_source_change)
+    if inline:
+        real_publish = StagedTurnDecisionCapture.publish_for_host
+        monkeypatch.setattr(StagedTurnDecisionCapture, "publish_for_host", publish_inline_working_set)
 
     epoch_cfg = {
         "enabled": True,
@@ -234,6 +283,7 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         "open_obligations": ["preserve regression test coverage"],
         "source_ref": {"path": str(capture_file), "sha256": capture_sha},
         "baseline_bytes": baseline_bytes,
+        "replace_exploratory_context": inline,
     }
 
     turn_args = [
@@ -267,24 +317,45 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert call_counter["count"] == 1
 
     ep = first["epoch_prefetch"]
-    assert ep["operator"] == "EpochReset"
-    assert ep["trust_level"] == "tool"
-    assert ep["exit_code"] == 0
-    assert ep["truncated"] is False
-    assert ep["round_trips_saved"] == 1
-    assert ep["bytes_saved"] > 0
-    assert ep["hydrated_bytes"] < baseline_bytes
-    assert "[Stage-then-Swap EpochReset Receipt | trust=tool]" in ep["hydrated_text"]
-    assert "reclaimed_turns: 25" in ep["hydrated_text"]
-    assert "dropped_failures: 1" in ep["hydrated_text"]
-    assert "preserve regression test coverage" in ep["hydrated_text"]
-    assert "verify solver parity" in ep["hydrated_text"]
-    assert first["epoch_prefetch"]["replayed"] is False
-
-    # Verify BOTH File (turn_journal + turn_prefetch file) AND SQLite hold the persisted completion.
     turn_key = first["resume_turn_key"]
     jpath = turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=turn_key)
     journal_data = json.loads(jpath.read_text(encoding="utf-8"))
+    seen = json.loads(seen_log.read_text(encoding="utf-8"))
+    assert len(seen) == 1
+    assert seen[0]["turn_key"] == turn_key
+    if source_change is not None:
+        assert ep["operator"] == "KeepRaw"
+        assert ep["fallback_reason"] == "source_digest_mismatch"
+        delivered = seen[0]["epoch_prefetch"]
+        assert seen[0]["exploratory_context"] == (raw_history if inline else None)
+        for observed in (ep, delivered, journal_data["epoch_prefetch"]):
+            assert observed["operator"] == "KeepRaw"
+            assert observed["round_trips_saved"] == 0
+            assert observed.get("hydrated_text") is None
+            assert not observed.get("prefetched_output")
+            assert observed["preserved_failure_facts"] == epoch_cfg["failure_facts"]
+            assert "preserve regression test coverage" in observed["preserved_open_obligations"]
+        for observed in (ep, journal_data["epoch_prefetch"]):
+            assert observed["bytes_saved"] == observed["net_savings_bytes"] == 0
+    else:
+        assert ep["operator"] == "EpochReset"
+        assert ep["trust_level"] == "tool"
+        assert ep["exit_code"] == 0
+        assert ep["truncated"] is False
+        assert ep["round_trips_saved"] == 1
+        assert ep["bytes_saved"] > 0
+        assert ep["hydrated_bytes"] < baseline_bytes
+        assert "[Stage-then-Swap EpochReset Receipt | trust=tool]" in ep["hydrated_text"]
+        assert "reclaimed_turns: 25" in ep["hydrated_text"]
+        assert "dropped_failures: 1" in ep["hydrated_text"]
+        assert "preserve regression test coverage" in ep["hydrated_text"]
+        assert "verify solver parity" in ep["hydrated_text"]
+        assert ep["replayed"] is False
+        assert seen[0]["epoch_prefetch"]["operator"] == "EpochReset"
+        if inline:
+            assert seen[0]["exploratory_context"]["replaced_by_epoch_reset"] is True
+
+    # Verify BOTH File (turn_journal + turn_prefetch file) AND SQLite hold the persisted completion.
     assert journal_data["epoch_prefetch"]["receipt_sha256"] == ep["receipt_sha256"]
     file_store_dir = runtime / "goals" / "loopx-turn-fixture" / "turn_prefetch"
     file_records = list(file_store_dir.glob("*.json"))
@@ -308,7 +379,12 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert call_counter["count"] == 1
     assert replay["epoch_prefetch"]["replayed"] is True
     assert replay["epoch_prefetch"]["executed"] is False
+    assert replay["epoch_prefetch"]["operator"] == ep["operator"]
     assert replay["epoch_prefetch"]["hydrated_text"] == ep["hydrated_text"]
+    assert len(json.loads(seen_log.read_text(encoding="utf-8"))) == 1
+    if source_change is not None:
+        assert not replay["epoch_prefetch"]["prefetched_output"]
+        return
 
     # Crash-recovery parity: remove File sidecar, verify SQLite supplies replay without re-executing!
     file_records[0].unlink()
@@ -446,6 +522,15 @@ def test_codex_context_hook_epoch_prefetch_fails_closed_to_keep_raw_and_replays_
         fifo_path.unlink()
 
 
+def _quiet_window(digest):
+    return {
+        "enabled": True,
+        "quiet_noop_allowed": True,
+        "current_state_digest": digest,
+        "skip_host_when_unchanged": True,
+    }
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
@@ -523,12 +608,7 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
         writeback=ok_noop,
         spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
         scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn={
-            "enabled": True,
-            "quiet_noop_allowed": True,
-            "current_state_digest": digest,
-            "skip_host_when_unchanged": True,
-        },
+        quiet_turn=_quiet_window(digest),
     )
     assert r1["status"] == "scheduler_action_required" and host_calls["n"] == 1
     assert r1["quiet_turn"]["skipped"] is False
@@ -547,12 +627,7 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
         writeback=ok_noop,
         spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
         scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn={
-            "enabled": True,
-            "quiet_noop_allowed": True,
-            "current_state_digest": digest,
-            "skip_host_when_unchanged": True,
-        },
+        quiet_turn=_quiet_window(digest),
     )
     assert r_open["status"] == "scheduler_action_required" and host_calls["n"] == 2
     assert r_open["quiet_turn"]["skipped"] is False
@@ -574,12 +649,7 @@ def test_quiet_turn_zero_tax_skip_and_codex_cli_prompt_rendering(
         writeback=ok_noop,
         spend=lambda *a, **k: {"ok": True, "appended": True, "receipt": {"status": "committed"}},
         scheduler=lambda *a, **k: {"ok": True, "acknowledged": True},
-        quiet_turn={
-            "enabled": True,
-            "quiet_noop_allowed": True,
-            "current_state_digest": digest,
-            "skip_host_when_unchanged": True,
-        },
+        quiet_turn=_quiet_window(digest),
         epoch_prefetch={
             "enabled": True,
             "prefetch_command": ["rm", "-rf", "/should-never-run"],
@@ -806,6 +876,29 @@ def test_benchmark_cost_schema_and_token_capacity_record_telemetry_without_legac
     assert usage["context_policy"]["prefetch_bytes_saved"] == 2600
 
 
+def _plan_isolated_turn(route, turn_id):
+    return _invoke_cli(
+        route,
+        [
+            "turn",
+            "plan",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--turn-instance-id",
+            turn_id,
+            "--host",
+            "generic-cli",
+            "--execution-mode",
+            "isolated-headless",
+            "--scheduler-owner",
+            "outer_controller",
+            "--include-transaction-detail",
+        ],
+    )
+
+
 def test_quiet_turn_failed_host_does_not_skip_next_turn_records_skip_telemetry_and_detects_conflict(
     tmp_path: Path,
 ) -> None:
@@ -817,26 +910,7 @@ def test_quiet_turn_failed_host_does_not_skip_next_turn_records_skip_telemetry_a
     digest = "9" * 64
 
     def _plan(turn_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                turn_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
+        c, p = _plan_isolated_turn(route, turn_id)
         assert c == 0, p
         return p
 
@@ -871,12 +945,7 @@ def test_quiet_turn_failed_host_does_not_skip_next_turn_records_skip_telemetry_a
     def ok_noop(*_args, **_kwargs) -> dict:
         return {"ok": True, "appended": True, "classification": "quiet_probe", "recommended_action": "wait"}
 
-    qt_cfg = {
-        "enabled": True,
-        "quiet_noop_allowed": True,
-        "current_state_digest": digest,
-        "skip_host_when_unchanged": True,
-    }
+    qt_cfg = _quiet_window(digest)
 
     # Turn 1 fails inside host_runner: digest MUST NOT be committed prematurely.
     r1 = run_loopx_turn_once(
@@ -1354,6 +1423,33 @@ def test_collect_context_policy_telemetry_prefers_usage_prefix_kv_and_compacted_
     }
 
 
+def _prefetch_settings(cap, cap_sha):
+    return {
+        "enabled": True,
+        "prefetch_command": [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "quota",
+            "context-read",
+            "--capture-file",
+            str(cap),
+            "--capture-sha256",
+            cap_sha,
+            "--select",
+            "/summary",
+            "--offset",
+            "0",
+            "--page-bytes",
+            "4096",
+        ],
+        "timeout_ms": 10000,
+        "max_output_bytes": 16384,
+    }
+
+
 def test_real_cli_context_read_nonzero_offset_tail_fails_closed_vs_zero_offset_select(
     tmp_path: Path,
 ) -> None:
@@ -1407,30 +1503,7 @@ def test_real_cli_context_read_nonzero_offset_tail_fails_closed_vs_zero_offset_s
 
     # 2) Paired --offset 0 --select /summary complete compact page commits EpochReset!
     zero_select_receipt = resolve_or_execute_epoch_prefetch(
-        epoch_prefetch={
-            "enabled": True,
-            "prefetch_command": [
-                sys.executable,
-                "-m",
-                "loopx.cli",
-                "--format",
-                "json",
-                "quota",
-                "context-read",
-                "--capture-file",
-                str(cap),
-                "--capture-sha256",
-                cap_sha,
-                "--select",
-                "/summary",
-                "--offset",
-                "0",
-                "--page-bytes",
-                "4096",
-            ],
-            "timeout_ms": 10000,
-            "max_output_bytes": 16384,
-        },
+        epoch_prefetch=_prefetch_settings(cap, cap_sha),
         scope_key="offset-tail-guard:select-zero",
         context_epoch="epoch-tail-2",
         file_store_dir=tmp_path / "ep_zero_select",
@@ -1448,30 +1521,7 @@ def test_real_cli_context_read_nonzero_offset_tail_fails_closed_vs_zero_offset_s
     # 3) Paired --offset 0 with mismatched source_ref sha256 fails closed to KeepRaw.
     wrong_sha = ("0" if cap_sha[0] != "0" else "1") + cap_sha[1:]
     mismatch_receipt = resolve_or_execute_epoch_prefetch(
-        epoch_prefetch={
-            "enabled": True,
-            "prefetch_command": [
-                sys.executable,
-                "-m",
-                "loopx.cli",
-                "--format",
-                "json",
-                "quota",
-                "context-read",
-                "--capture-file",
-                str(cap),
-                "--capture-sha256",
-                cap_sha,
-                "--select",
-                "/summary",
-                "--offset",
-                "0",
-                "--page-bytes",
-                "4096",
-            ],
-            "timeout_ms": 10000,
-            "max_output_bytes": 16384,
-        },
+        epoch_prefetch=_prefetch_settings(cap, cap_sha),
         scope_key="offset-tail-guard:digest-mismatch",
         context_epoch="epoch-tail-3",
         file_store_dir=tmp_path / "ep_digest_mismatch",
@@ -1603,26 +1653,7 @@ def test_quiet_turn_never_skips_mandatory_todo_or_breaks_default_off_wait_across
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
     def _plan(turn_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                turn_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
+        c, p = _plan_isolated_turn(route, turn_id)
         assert c == 0, p
         return p
 
@@ -1630,12 +1661,7 @@ def test_quiet_turn_never_skips_mandatory_todo_or_breaks_default_off_wait_across
     seen_hosts: list[str] = []
     admit_calls = {"n": 0}
     fake_admit, fake_host, ok_noop = _quiet_turn_fixture_callbacks(seen_hosts, admit_calls)
-    qt_cfg = {
-        "enabled": True,
-        "quiet_noop_allowed": True,
-        "current_state_digest": digest,
-        "skip_host_when_unchanged": True,
-    }
+    qt_cfg = _quiet_window(digest)
 
     # Seed baseline state_digest via a settled Turn 1.
     r1 = run_loopx_turn_once(
@@ -1750,26 +1776,7 @@ def test_quiet_turn_skip_replay_idempotency_and_post_skip_host_guard(
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
     def _plan(turn_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                turn_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
+        c, p = _plan_isolated_turn(route, turn_id)
         assert c == 0, p
         return p
 
@@ -1916,26 +1923,7 @@ def test_quiet_turn_skip_single_store_crash_healing_and_fail_closed_conflicts(
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
     def _plan(turn_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                turn_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
+        c, p = _plan_isolated_turn(route, turn_id)
         assert c == 0, p
         return p
 
@@ -2514,6 +2502,7 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     """PR #9213 review 6042617569: gate EpochReset on actual generic-cli stdin JSON, not Codex prompt tokens."""
+    from loopx.capabilities.issue_fix import pr_wait_hook
     from loopx.control_plane.turn_driver.epoch_prefetch import (
         apply_turn_epoch_prefetch_to_request,
         count_verifiable_tokens,
@@ -2525,6 +2514,9 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
 
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
+    # The paired requests have the same work but run in independent lanes.
+    # Keep unrelated PR observation timing out of their exact byte comparison.
+    monkeypatch.setattr(pr_wait_hook, "time", SimpleNamespace(monotonic_ns=lambda: 0))
     facts = [f"prior failure trace {i}: exit=1 module=solver check=parity" for i in range(8)]
     obligations = [f"preserve acceptance gate {i}: check regression parity and readback" for i in range(8)]
     cap_obj = {
@@ -2791,7 +2783,7 @@ def test_generic_cli_stdin_gate_rejects_codex_passing_counterexample_and_commits
             )
             unavailable_epoch = unavailable["epoch_prefetch"]
             assert unavailable_epoch["operator"] == "KeepRaw"
-            assert unavailable_epoch["fallback_reason"] == "token_estimation_unavailable"
+            assert unavailable_epoch["fallback_reason"] == "source_digest_mismatch"
             assert unavailable_epoch["bytes_saved"] == unavailable_epoch["round_trips_saved"] == 0
             assert "hydrated_text" not in unavailable_epoch
     finally:

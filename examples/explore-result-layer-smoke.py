@@ -253,6 +253,16 @@ def lark_value_list_fixture(
     }
 
 
+def _sync_fixture_results(config, projection, config_path, fake_runner):
+    return explore_results.sync_explore_results_to_lark(
+        config,
+        projection=projection,
+        config_path=config_path,
+        execute=True,
+        runner=fake_runner,
+    )
+
+
 def check_lark_sync_contract() -> None:
     goal_id = "explore-smoke-goal"
     events = build_sample_events(goal_id)
@@ -348,13 +358,7 @@ def check_lark_sync_contract() -> None:
                 }
             raise AssertionError(args)
 
-        interrupted = explore_results.sync_explore_results_to_lark(
-            config,
-            projection=projection,
-            config_path=config_path,
-            execute=True,
-            runner=fake_runner,
-        )
+        interrupted = _sync_fixture_results(config, projection, config_path, fake_runner)
         assert interrupted["ok"] is False, interrupted
         assert len(upsert_calls) == 2, upsert_calls
         stored = json.loads(config_path.read_text(encoding="utf-8"))
@@ -363,13 +367,7 @@ def check_lark_sync_contract() -> None:
         # Resume skips the delivered row and fills only the missing records.
         upsert_calls.clear()
         fail_on_upsert_attempt = -1
-        first = explore_results.sync_explore_results_to_lark(
-            config,
-            projection=projection,
-            config_path=config_path,
-            execute=True,
-            runner=fake_runner,
-        )
+        first = _sync_fixture_results(config, projection, config_path, fake_runner)
         assert first["ok"] is True, first
         assert first["readback"]["verified"] is True, first
         assert first["readback"]["source"] == "post_write_scan", first
@@ -385,13 +383,7 @@ def check_lark_sync_contract() -> None:
         # Second executed sync discovers all pages and performs no unchanged writes.
         stored_before_second = config_path.read_text(encoding="utf-8")
         upsert_calls.clear()
-        second = explore_results.sync_explore_results_to_lark(
-            config,
-            projection=projection,
-            config_path=config_path,
-            execute=True,
-            runner=fake_runner,
-        )
+        second = _sync_fixture_results(config, projection, config_path, fake_runner)
         assert second["ok"] is True, second
         assert second["readback"]["verified"] is True, second
         assert second["readback"]["source"] == "initial_scan", second
@@ -405,13 +397,7 @@ def check_lark_sync_contract() -> None:
 
         # A remote single-row drift is repaired without rewriting the full graph.
         remote_records["tblN"]["rec_new_1"]["Title"] = "manually drifted title"
-        third = explore_results.sync_explore_results_to_lark(
-            config,
-            projection=projection,
-            config_path=config_path,
-            execute=True,
-            runner=fake_runner,
-        )
+        third = _sync_fixture_results(config, projection, config_path, fake_runner)
         assert third["ok"] is True, third
         assert len(upsert_calls) == 1, upsert_calls
         assert "--record-id" in upsert_calls[0], upsert_calls

@@ -208,18 +208,22 @@ def test_projection_publication_dry_run_does_not_invoke_or_write(
     assert not default_extension_projection_root(state_file).exists()
 
 
-def test_projection_publication_binds_revision_hash_and_exact_readback(
-    tmp_path: Path,
-) -> None:
-    state_file, installed = _installed_projection_extension(tmp_path)
-
-    receipt = publish_extension_projection(
+def _publish_research_projection(state_file):
+    return publish_extension_projection(
         "test-research-extension",
         "investment-research",
         state_file=state_file,
         request={"schema_version": "synthetic_request_v0"},
         execute=True,
     )
+
+
+def test_projection_publication_binds_revision_hash_and_exact_readback(
+    tmp_path: Path,
+) -> None:
+    state_file, installed = _installed_projection_extension(tmp_path)
+
+    receipt = _publish_research_projection(state_file)
 
     projection_file = (
         default_extension_projection_root(state_file)
@@ -246,13 +250,7 @@ def test_failed_projection_publication_preserves_previous_file(
     tmp_path: Path,
 ) -> None:
     state_file, _ = _installed_projection_extension(tmp_path)
-    first = publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    first = _publish_research_projection(state_file)
     projection_file = (
         default_extension_projection_root(state_file)
         / "test-research-extension"
@@ -272,13 +270,7 @@ def test_failed_projection_publication_preserves_previous_file(
     )
 
     with pytest.raises(ValueError, match="forbidden key"):
-        publish_extension_projection(
-            "test-research-extension",
-            "investment-research",
-            state_file=state_file,
-            request={"schema_version": "synthetic_request_v0"},
-            execute=True,
-        )
+        _publish_research_projection(state_file)
 
     assert projection_file.read_bytes() == previous_bytes
     assert json.loads(previous_bytes)["payload_sha256"] == first["payload_sha256"]
@@ -298,13 +290,7 @@ def test_projection_publication_rejects_canonical_root_escape(
     )
 
     with pytest.raises(ValueError, match="canonical projection root"):
-        publish_extension_projection(
-            "test-research-extension",
-            "investment-research",
-            state_file=state_file,
-            request={"schema_version": "synthetic_request_v0"},
-            execute=True,
-        )
+        _publish_research_projection(state_file)
 
     assert not (escaped_root / "investment-research.json").exists()
 
@@ -364,13 +350,7 @@ def test_projection_publication_fails_when_validator_unavailable_on_execute(
     _verify_installed_extension(state_file)
 
     with pytest.raises(ValueError, match="view_validator .* is unavailable"):
-        publish_extension_projection(
-            "test-research-extension",
-            "investment-research",
-            state_file=state_file,
-            request={"schema_version": "synthetic_request_v0"},
-            execute=True,
-        )
+        _publish_research_projection(state_file)
 
     assert not marker.exists()
 
@@ -389,13 +369,7 @@ def test_projection_publication_requires_fresh_doctor_after_declaration_change(
     # names a different implementation, so the old doctor proof cannot be reused
     # and nothing may execute against the unverified declaration.
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        publish_extension_projection(
-            "test-research-extension",
-            "investment-research",
-            state_file=state_file,
-            request={"schema_version": "synthetic_request_v0"},
-            execute=True,
-        )
+        _publish_research_projection(state_file)
 
     assert not marker.exists()
 
@@ -456,13 +430,7 @@ def test_projection_publication_loads_validator_from_isolated_runtime(
     monkeypatch.setenv("PYTHONPATH", str(ambient))
     assert str(Path(purelib)) not in sys.path
 
-    receipt = publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    receipt = _publish_research_projection(state_file)
 
     assert receipt["status"] == "published"
     envelope = read_extension_projection(
@@ -490,13 +458,7 @@ def test_active_presentation_surfaces_project_empty_ready_and_review_due(
     assert "view" not in empty["items"][0]
     assert "detail_ref" not in empty["items"][0]
 
-    publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    _publish_research_projection(state_file)
     projection_file = (
         default_extension_projection_root(state_file)
         / "test-research-extension"
@@ -535,13 +497,7 @@ def test_active_presentation_surfaces_hide_disabled_or_stale_extension(
     tmp_path: Path,
 ) -> None:
     state_file, _ = _installed_projection_extension(tmp_path)
-    publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    _publish_research_projection(state_file)
 
     disable_extension(
         "test-research-extension",
@@ -576,13 +532,7 @@ def test_active_presentation_surfaces_fail_closed_on_current_file_corruption(
     tmp_path: Path,
 ) -> None:
     state_file, _ = _installed_projection_extension(tmp_path)
-    publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    _publish_research_projection(state_file)
     projection_file = (
         default_extension_projection_root(state_file)
         / "test-research-extension"
@@ -607,13 +557,7 @@ def test_active_presentation_surfaces_do_not_reuse_old_revision_projection(
     tmp_path: Path,
 ) -> None:
     state_file, installed = _installed_projection_extension(tmp_path)
-    publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    _publish_research_projection(state_file)
     manifest_v2 = _projection_manifest(
         tmp_path / "extension-v2.toml",
         entrypoint=tmp_path / "provider",
@@ -675,13 +619,7 @@ def _publish_for_read(
     tmp_path: Path,
 ) -> tuple[Path, dict[str, object], dict[str, object]]:
     state_file, installed = _installed_projection_extension(tmp_path)
-    receipt = publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    receipt = _publish_research_projection(state_file)
     return state_file, installed, receipt
 
 
@@ -725,13 +663,7 @@ def test_read_extension_projection_rejects_owner_only_surface(
         tmp_path,
         visibility="owner-only",
     )
-    receipt = publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    receipt = _publish_research_projection(state_file)
 
     with pytest.raises(
         ValueError,
@@ -879,13 +811,7 @@ def test_projection_publication_rejects_local_path_without_rewriting(
     tmp_path: Path,
 ) -> None:
     state_file, _ = _installed_projection_extension(tmp_path)
-    first = publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    first = _publish_research_projection(state_file)
     projection_file = (
         default_extension_projection_root(state_file)
         / "test-research-extension"
@@ -907,13 +833,7 @@ def test_projection_publication_rejects_local_path_without_rewriting(
     )
 
     with pytest.raises(ValueError, match="must not contain a local path"):
-        publish_extension_projection(
-            "test-research-extension",
-            "investment-research",
-            state_file=state_file,
-            request={"schema_version": "synthetic_request_v0"},
-            execute=True,
-        )
+        _publish_research_projection(state_file)
 
     assert projection_file.read_bytes() == previous_bytes
     assert json.loads(previous_bytes)["payload_sha256"] == first["payload_sha256"]
@@ -926,13 +846,7 @@ def test_projection_publication_rejects_directory_roots_without_rewriting(
     value: str,
 ) -> None:
     state_file, _ = _installed_projection_extension(tmp_path)
-    first = publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    first = _publish_research_projection(state_file)
     projection_file = (
         default_extension_projection_root(state_file)
         / "test-research-extension"
@@ -954,13 +868,7 @@ def test_projection_publication_rejects_directory_roots_without_rewriting(
     )
 
     with pytest.raises(ValueError, match="must not contain a local path"):
-        publish_extension_projection(
-            "test-research-extension",
-            "investment-research",
-            state_file=state_file,
-            request={"schema_version": "synthetic_request_v0"},
-            execute=True,
-        )
+        _publish_research_projection(state_file)
 
     assert projection_file.read_bytes() == previous_bytes
     assert json.loads(previous_bytes)["payload_sha256"] == first["payload_sha256"]
@@ -986,13 +894,7 @@ def test_projection_publication_accepts_http_link_and_reads_it_back(
         execute=True,
     )
 
-    receipt = publish_extension_projection(
-        "test-research-extension",
-        "investment-research",
-        state_file=state_file,
-        request={"schema_version": "synthetic_request_v0"},
-        execute=True,
-    )
+    receipt = _publish_research_projection(state_file)
     assert receipt["status"] == "published"
     assert receipt["readback_verified"] is True
 

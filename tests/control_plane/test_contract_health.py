@@ -415,6 +415,25 @@ def test_known_multi_goal_error_blocks_only_affected_goals() -> None:
     )
 
 
+def _open_todo_summary():
+    return {
+        "schema_version": "todo_summary_v0",
+        "total_count": 1,
+        "open_count": 1,
+        "done_count": 0,
+        "first_open_items": [
+            {
+                "todo_id": "todo_goal_a",
+                "index": 1,
+                "text": "[P1] Advance goal A.",
+                "role": "agent",
+                "status": "open",
+                "task_class": "advancement_task",
+            }
+        ],
+    }
+
+
 def test_quota_uses_selected_goal_health_in_an_all_goal_status() -> None:
     views = contract_error_views(
         [
@@ -434,22 +453,7 @@ def test_quota_uses_selected_goal_health_in_an_all_goal_status() -> None:
         "state": "eligible",
         "reason": "eligible fixture",
     }
-    agent_todos = {
-        "schema_version": "todo_summary_v0",
-        "total_count": 1,
-        "open_count": 1,
-        "done_count": 0,
-        "first_open_items": [
-            {
-                "todo_id": "todo_goal_a",
-                "index": 1,
-                "text": "[P1] Advance goal A.",
-                "role": "agent",
-                "status": "open",
-                "task_class": "advancement_task",
-            }
-        ],
-    }
+    agent_todos = _open_todo_summary()
     status = {
         "ok": False,
         "contract": {
@@ -531,22 +535,7 @@ def test_quota_does_not_authorize_a_goal_whose_declared_state_is_missing() -> No
         "state": "eligible",
         "reason": "eligible fixture",
     }
-    agent_todos = {
-        "schema_version": "todo_summary_v0",
-        "total_count": 1,
-        "open_count": 1,
-        "done_count": 0,
-        "first_open_items": [
-            {
-                "todo_id": "todo_goal_a",
-                "index": 1,
-                "text": "[P1] Advance goal A.",
-                "role": "agent",
-                "status": "open",
-                "task_class": "advancement_task",
-            }
-        ],
-    }
+    agent_todos = _open_todo_summary()
     status = {
         "ok": True,
         "contract": {

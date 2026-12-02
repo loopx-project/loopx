@@ -100,7 +100,7 @@ def _original_operation_turn(
     if not plan["launch_new_turn"]:
         return {**result, "state": "existing_turn"}
     try:
-        subprocess.Popen([*_pinned_module_command("loopx.cli"),
+        subprocess.Popen([*_pinned_module_command("loopx.entrypoint"),
             "--registry", configuration["registry_path"], "--runtime-root", str(runtime_root),
             "--format", "json", *arguments], cwd=workspace,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

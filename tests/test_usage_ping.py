@@ -108,6 +108,24 @@ def test_machine_usage_state_keeps_legacy_choice_and_rejects_ambiguous_route(
     assert usage_ping.state_path(tmp_path / "explicit") == tmp_path / "explicit" / "usage-ping.json"
 
 
+def test_settings_commands_report_an_ambiguous_default_route(tmp_path, monkeypatch, capsys):
+    current = tmp_path / ".loopx"
+    legacy = tmp_path / ".codex" / "loopx"
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", current)
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", legacy)
+    for root in (current, legacy):
+        root.mkdir(parents=True)
+        (root / "registry.global.json").write_text('{"goals": []}', encoding="utf-8")
+    for action in ("status", "disable"):
+        assert main(["usage-ping", action, "--format", "json"]) == 1
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        assert payload["error"] == "usage_statistics_unavailable"
+        assert "runtime route" in payload["message"] and str(tmp_path) not in captured.out
+        assert "Traceback" not in captured.err
+    assert not (current / "usage-ping.json").exists() and not (legacy / "usage-ping.json").exists()
+
+
 def test_settings_commands_and_corrupt_state_repair(isolated, capsys):
     assert main(['usage-ping', 'status', '--format', 'json']) == 0
     assert json.loads(capsys.readouterr().out)['blocked_by'] == 'notice_required'

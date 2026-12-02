@@ -950,6 +950,35 @@ test("Todo commit rejects injected defaults in the material successor route", as
   }
 });
 
+test("scoped successor settlement only accepts the historical default on provider replay", async (t) => {
+  const runtimeRoot = await tempRuntime(t);
+  const todoId = "todo_public_monitor";
+  const effectId = "quota-monitor-poll:scoped-successor-binding";
+  const resultHash = "approved-default";
+  const scope = "case-a/run-1";
+  const todoText = "[P1] Advance the approved release.";
+  const params = request({phase: "preflight", runtime_root: runtimeRoot, execute: true, effect_id: effectId,
+    observation: observation({todo_id: todoId, result_hash: resultHash, material_change: true,
+      material_change_scope: scope, next_agent_todo: todoText, next_action_kind: "advance_release"})});
+  assert.equal((await evaluateQuotaMonitorPollCommit(params)).status, "provider_required");
+  const historicalTarget = `monitor-successor:${todoId}:${createHash("sha256").update(resultHash).digest("hex").slice(0, 16)}`;
+  const settle = (target_key: string, provider_replayed: boolean) => {
+    const successor = {todo_id: "todo_successor002", priority: "P1", role: "agent", task_class: "advancement_task",
+      action_kind: "advance_release", continuation_policy: "independent_handoff", unblocks_todo_id: todoId, target_key};
+    return evaluateQuotaMonitorPollCommit({...params, phase: "commit", provider_receipt: {
+      schema_version: "monitor_poll_todo_writeback_v0", monitor_effect_id: effectId, dry_run: false,
+      goal_id: goalId, todo_id: todoId, target_key: null, result_hash: resultHash, material_change: true,
+      material_change_scope: scope, material_change_generation: 1, consecutive_no_change: 0,
+      last_checked_at: "2026-08-27T12:00:00+08:00", next_due_at: null, cadence: null, todo_update: {},
+      next_todos: [{...successor, todo: todoText}], successor_receipts: [successor], provider_replayed,
+    }});
+  };
+  await assert.rejects(() => settle(historicalTarget, false), /agent successor target_key must match provider plan/);
+  await assert.rejects(() => settle("unrelated-target", true), /agent successor target_key must match provider plan/);
+  const written = await settle(historicalTarget, true);
+  assert.equal(written.status, "written");
+});
+
 test("native commit serializes same-effect replay and distinct-effect CAS", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const same = request({
