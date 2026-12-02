@@ -1,0 +1,850 @@
+/**
+ * Unified persistent LoopX Goal Loop Worker backed by `OarSessionHub`.
+ *
+ * Drives any OAR runtime (`opencode` v1/v2, `pi`, `pi-durable`, `codex`,
+ * `claude`, `dsh`, `kimi`, `qwen`, `devin`, `antigravity`, `codebuddy`,
+ * `qoder`, `factory`, `cursor`, `grok`, `bottega`, or test-only `scripted`)
+ * through one quota-gated, backoff-aware, lease-fenced persistent loop instead
+ * of duplicating host-specific state machines per CLI.
+ */
+import { execFile as execFileCallback } from "node:child_process";
+import { promises as fs, realpathSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+import { OarSessionHub, type OpenOarSessionParams } from "./session_hub.ts";
+import { resolveOarRuntimeId } from "./runtime_loader.ts";
+import type { LoopxPermissionMode } from "./session_policy.ts";
+
+const execFile = promisify(execFileCallback);
+
+export const OAR_GOAL_WORKER_STATE_SCHEMA = "loopx_oar_goal_worker_v0";
+export const TERMINAL_STATE_SCHEMA_VERSION = "goal_terminal_state_v0";
+export const SOURCE_COMPLETENESS_SCHEMA_VERSION = "goal_terminal_source_completeness_v0";
+export const DEFAULT_RETRY_MINUTES = 3;
+export const MAX_RETRY_MINUTES = 30;
+export const DEFAULT_TURN_TIMEOUT_MS = 120 * 60 * 1000;
+export const DEFAULT_MAX_TURNS = 10_000;
+export const DEFAULT_MAX_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
+export const LEASE_STALE_MS = 5 * 60 * 1000;
+
+export interface GoalQuotaDecision {
+  readonly ok?: boolean;
+  readonly should_run?: boolean;
+  readonly effective_action?: string;
+  readonly reason?: string;
+  readonly scheduler_hint?: {
+    readonly action?: string;
+    readonly reset_policy?: { readonly reset_token?: string };
+    readonly unchanged_poll?: {
+      readonly local_scheduler?: string | Record<string, unknown>;
+      readonly limits?: { readonly local_scheduler?: number };
+      readonly after_limits?: { readonly local_scheduler?: string };
+    };
+    readonly cold_path_detail?: {
+      readonly local_scheduler?: {
+        readonly unchanged_poll_limit?: number;
+        readonly recommended_interval_minutes?: number;
+        readonly example_progression_minutes?: readonly number[];
+      };
+    };
+  };
+  readonly goal_frontier_projection?: {
+    readonly terminal_state?: {
+      readonly schema_version?: string;
+      readonly kind?: string;
+      readonly derived?: boolean;
+      readonly source?: string;
+    };
+    readonly source_completeness?: {
+      readonly schema_version?: string;
+      readonly user_todos?: string;
+      readonly agent_todos?: string;
+    };
+  };
+}
+
+export interface GoalWorkerState {
+  schemaVersion: string;
+  goalId: string;
+  runtimeId: string;
+  directory: string;
+  agentId: string | null;
+  registryPath: string | null;
+  availableCapabilities: string[];
+  nativeSessionId: string | null;
+  startedAt: number;
+  turns: number;
+  initialTaskDelivered: boolean;
+  pendingTaskBody: string | null;
+  schedulerToken: string;
+  unchangedPolls: number;
+  probeRetryCount: number;
+  paused: boolean;
+  pausedReason: string | null;
+  updatedAt: number;
+}
+
+export interface GoalWorkerLock {
+  readonly pid: number;
+  readonly acquiredAt: number;
+  readonly heartbeatAt: number;
+}
+
+export interface GoalWaitPlan {
+  readonly stop: boolean;
+  readonly minutes?: number;
+  readonly schedulerToken?: string;
+  readonly unchangedPolls?: number;
+}
+
+export interface GoalWorkerStateStore {
+  read(goalId: string): Promise<GoalWorkerState | null>;
+  write(goalId: string, state: GoalWorkerState): Promise<void>;
+  acquireLease(goalId: string): Promise<{ acquired: boolean; existing?: GoalWorkerLock }>;
+  refreshLease(goalId: string): Promise<void>;
+  releaseLease(goalId: string): Promise<void>;
+}
+
+export type GoalQuotaProbe = (
+  state: GoalWorkerState,
+  options: { readonly directory: string },
+) => Promise<GoalQuotaDecision>;
+
+export interface RunOarGoalWorkerOptions {
+  readonly goalId: string;
+  readonly directory: string;
+  readonly runtimeId?: string;
+  readonly agentId?: string | null;
+  readonly registryPath?: string | null;
+  readonly availableCapabilities?: readonly string[];
+  readonly sessionId?: string | null;
+  readonly taskBody?: string | null;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly provider?: string | null;
+  readonly permissionMode?: LoopxPermissionMode;
+  readonly maxTurns?: number;
+  readonly maxDurationMs?: number;
+  readonly turnTimeoutMs?: number;
+  readonly maxCycles?: number;
+  readonly forceResume?: boolean;
+  readonly stateDir?: string;
+  readonly hub?: OarSessionHub;
+  readonly stateStore?: GoalWorkerStateStore;
+  readonly quotaProbe?: GoalQuotaProbe;
+  readonly sleepImpl?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+  readonly onNotice?: (notice: { readonly kind: string; readonly message: string }) => void;
+  readonly scriptedTurns?: OpenOarSessionParams["scriptedTurns"];
+}
+
+export interface RunOarGoalWorkerResult {
+  readonly kind:
+    | "completed"
+    | "paused"
+    | "lease_held"
+    | "budget_exhausted"
+    | "cycle_limit"
+    | "error";
+  readonly runtimeId: string;
+  readonly goalId: string;
+  readonly sessionId: string | null;
+  readonly turns: number;
+  readonly reason: string | null;
+  readonly lastText: string | null;
+}
+
+export function continuationPrompt(directory?: string): string {
+  const anchor = directory
+    ? `\nWorking directory: ${directory}\nStay inside this project; do not touch other goals or repositories, and never run loopx install/update/rollback/slash-commands operations or modify the host loopx installation.`
+    : "";
+  return [
+    "LoopX quota granted the next automatic turn.",
+    "Continue the goal work and report progress.",
+    "Do not self-declare completion; LoopX validates closure.",
+    anchor,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+export function sanitizedStateName(value: string): string {
+  const text = String(value || "").replace(/[^A-Za-z0-9_-]/g, "_");
+  if (!text) throw new Error("goal id is required");
+  return text.slice(0, 160);
+}
+
+export function defaultGoalWorkerStateRoot(): string {
+  if (process.env.LOOPX_OAR_GOAL_WORKER_STATE_DIR) {
+    return path.resolve(process.env.LOOPX_OAR_GOAL_WORKER_STATE_DIR);
+  }
+  const xdgState = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
+  return path.join(xdgState, "loopx", "oar-goal-worker");
+}
+
+export function pidIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+export function leaseIsLive(
+  lock: GoalWorkerLock | null | undefined,
+  options: { readonly staleMs?: number; readonly now?: () => number } = {},
+): boolean {
+  if (!lock || !Number.isInteger(lock.pid)) return false;
+  const staleMs = options.staleMs ?? LEASE_STALE_MS;
+  const now = options.now ?? (() => Date.now());
+  const heartbeat = Number(lock.heartbeatAt || lock.acquiredAt || 0);
+  if (!Number.isFinite(heartbeat) || now() - heartbeat > staleMs) return false;
+  return pidIsAlive(lock.pid);
+}
+
+export function isGoalTerminalNoFollowup(decision: GoalQuotaDecision | null | undefined): boolean {
+  const frontier = decision?.goal_frontier_projection;
+  const terminal = frontier?.terminal_state;
+  const completeness = frontier?.source_completeness;
+  return Boolean(
+    decision?.should_run === false &&
+      decision?.effective_action === "terminal_no_followup" &&
+      terminal?.schema_version === TERMINAL_STATE_SCHEMA_VERSION &&
+      terminal?.kind === "no_followup" &&
+      terminal?.derived === true &&
+      terminal?.source === "validated_goal_closure" &&
+      completeness?.schema_version === SOURCE_COMPLETENESS_SCHEMA_VERSION &&
+      completeness?.user_todos === "valid" &&
+      completeness?.agent_todos === "valid",
+  );
+}
+
+export function shouldGoalRunNow(decision: GoalQuotaDecision | null | undefined): boolean {
+  return (
+    decision?.ok !== false &&
+    decision?.should_run === true &&
+    decision?.scheduler_hint?.action === "run_now"
+  );
+}
+
+export function computeGoalWaitPlan(
+  decision: GoalQuotaDecision | null | undefined,
+  state: Pick<GoalWorkerState, "schedulerToken" | "unchangedPolls">,
+): GoalWaitPlan {
+  const hint = decision?.scheduler_hint ?? {};
+  const unchanged = hint.unchanged_poll ?? {};
+  const legacyLocal =
+    typeof unchanged.local_scheduler === "object" && unchanged.local_scheduler !== null
+      ? (unchanged.local_scheduler as {
+          readonly unchanged_poll_limit?: number;
+          readonly recommended_interval_minutes?: number;
+          readonly example_progression_minutes?: readonly number[];
+        })
+      : null;
+  const local = hint.cold_path_detail?.local_scheduler ?? legacyLocal;
+  if (
+    !local ||
+    unchanged.local_scheduler === "stop" ||
+    unchanged.local_scheduler === "stop_until_context_repaired"
+  ) {
+    return { stop: true };
+  }
+  const token = hint.reset_policy?.reset_token ?? "";
+  const sameIdentity = Boolean(token) && token === state.schedulerToken;
+  const unchangedPolls = sameIdentity ? Number(state.unchangedPolls || 0) : 0;
+  if (Number.isInteger(unchanged.limits?.local_scheduler)) {
+    const limit = Number(unchanged.limits?.local_scheduler);
+    const afterLimit = String(unchanged.after_limits?.local_scheduler ?? "");
+    if (unchangedPolls + 1 >= limit && afterLimit === "stop_tick_loop") {
+      return { stop: true };
+    }
+  } else if (Number.isInteger(local.unchanged_poll_limit)) {
+    if (unchangedPolls >= Number(local.unchanged_poll_limit)) {
+      return { stop: true };
+    }
+  }
+  const progression = Array.isArray(local.example_progression_minutes)
+    ? local.example_progression_minutes.filter((value) => Number(value) > 0)
+    : [];
+  const fallback = Number(local.recommended_interval_minutes ?? DEFAULT_RETRY_MINUTES);
+  const minutes = progression.length
+    ? Number(progression[Math.min(unchangedPolls, progression.length - 1)])
+    : fallback;
+  return {
+    stop: false,
+    minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_RETRY_MINUTES,
+    schedulerToken: token,
+    unchangedPolls: unchangedPolls + 1,
+  };
+}
+
+export function computeGoalRetryPlan(
+  state: Pick<GoalWorkerState, "probeRetryCount">,
+): { readonly minutes: number; readonly probeRetryCount: number } {
+  const count = Number(state.probeRetryCount || 0);
+  const minutes = Math.min(DEFAULT_RETRY_MINUTES * 2 ** Math.min(count, 4), MAX_RETRY_MINUTES);
+  return { minutes, probeRetryCount: count + 1 };
+}
+
+export function buildGoalQuotaArgs(
+  state: Pick<GoalWorkerState, "goalId" | "agentId" | "registryPath" | "availableCapabilities">,
+): string[] {
+  const args: string[] = [];
+  if (state.registryPath) args.push("--registry", state.registryPath);
+  args.push(
+    "--format",
+    "json",
+    "quota",
+    "should-run",
+    "--goal-id",
+    state.goalId,
+    "--runtime-profile",
+    "generic_cli",
+    "--include-detail",
+    "scheduler",
+    "--record-host-poll",
+  );
+  if (state.agentId) args.push("--agent-id", state.agentId);
+  for (const capability of state.availableCapabilities) {
+    args.push("--available-capability", capability);
+  }
+  return args;
+}
+
+async function writeAtomicPrivateJson(target: string, payload: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+  const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(temp, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  await fs.rename(temp, target);
+  if (process.platform !== "win32") {
+    await fs.chmod(target, 0o600).catch(() => {});
+  }
+}
+
+export function createGoalWorkerStateStore(options: {
+  readonly root?: string;
+  readonly now?: () => number;
+  readonly staleMs?: number;
+} = {}): GoalWorkerStateStore {
+  const root = options.root ?? defaultGoalWorkerStateRoot();
+  const now = options.now ?? (() => Date.now());
+  const staleMs = options.staleMs ?? LEASE_STALE_MS;
+  const statePath = (goalId: string) => path.join(root, `${sanitizedStateName(goalId)}.json`);
+  const lockPath = (goalId: string) => path.join(root, `${sanitizedStateName(goalId)}.lock.json`);
+
+  return {
+    async read(goalId: string): Promise<GoalWorkerState | null> {
+      try {
+        const raw = await fs.readFile(statePath(goalId), "utf8");
+        const parsed = JSON.parse(raw) as GoalWorkerState;
+        return parsed && typeof parsed === "object" ? parsed : null;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+        throw error;
+      }
+    },
+    async write(goalId: string, state: GoalWorkerState): Promise<void> {
+      await writeAtomicPrivateJson(statePath(goalId), { ...state, updatedAt: now() });
+    },
+    async acquireLease(goalId: string): Promise<{ acquired: boolean; existing?: GoalWorkerLock }> {
+      const target = lockPath(goalId);
+      try {
+        const raw = await fs.readFile(target, "utf8");
+        const existing = JSON.parse(raw) as GoalWorkerLock;
+        if (existing.pid !== process.pid && leaseIsLive(existing, { staleMs, now })) {
+          return { acquired: false, existing };
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          // Malformed or unreadable lock is treated as stale and reclaimed.
+        }
+      }
+      const ts = now();
+      await writeAtomicPrivateJson(target, { pid: process.pid, acquiredAt: ts, heartbeatAt: ts });
+      return { acquired: true };
+    },
+    async refreshLease(goalId: string): Promise<void> {
+      const target = lockPath(goalId);
+      const ts = now();
+      await writeAtomicPrivateJson(target, { pid: process.pid, acquiredAt: ts, heartbeatAt: ts });
+    },
+    async releaseLease(goalId: string): Promise<void> {
+      try {
+        await fs.unlink(lockPath(goalId));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+      }
+    },
+  };
+}
+
+export function createGoalQuotaProbe(options: {
+  readonly bin?: string;
+} = {}): GoalQuotaProbe {
+  const bin = options.bin ?? process.env.LOOPX_BIN ?? "loopx";
+  return async (state, { directory }) => {
+    let stdout = "";
+    try {
+      const res = await execFile(bin, buildGoalQuotaArgs(state), {
+        cwd: state.directory || directory,
+        timeout: 30_000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      stdout = res.stdout;
+    } catch (error) {
+      const errOut = (error as { readonly stdout?: unknown })?.stdout;
+      if (typeof errOut === "string" && errOut.trim()) {
+        stdout = errOut;
+      } else {
+        throw error;
+      }
+    }
+    const decision = JSON.parse(stdout || "{}") as GoalQuotaDecision;
+    if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
+      throw new Error("loopx quota should-run returned a non-object payload");
+    }
+    return decision;
+  };
+}
+
+export async function runOarGoalWorker(
+  options: RunOarGoalWorkerOptions,
+): Promise<RunOarGoalWorkerResult> {
+  const now = options.now ?? (() => Date.now());
+  const sleepImpl = options.sleepImpl ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  const rawRuntime = options.runtimeId ?? "opencode";
+  const isScripted = rawRuntime === "scripted";
+  const resolvedRuntime = isScripted ? "scripted" : resolveOarRuntimeId(rawRuntime);
+  if (!resolvedRuntime) {
+    throw new Error(`Unsupported OAR runtime '${rawRuntime}' for goal worker`);
+  }
+  const store =
+    options.stateStore ??
+    createGoalWorkerStateStore({ root: options.stateDir, now });
+  const quotaProbe = options.quotaProbe ?? createGoalQuotaProbe();
+  const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS;
+  const maxDurationMs = options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
+  const turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+  const ownsHub = !options.hub;
+  const hub = options.hub ?? new OarSessionHub();
+
+  const lease = await store.acquireLease(options.goalId);
+  if (!lease.acquired) {
+    return {
+      kind: "lease_held",
+      runtimeId: resolvedRuntime,
+      goalId: options.goalId,
+      sessionId: null,
+      turns: 0,
+      reason: `active worker lease held by pid ${lease.existing?.pid ?? "unknown"}`,
+      lastText: null,
+    };
+  }
+
+  let openSessionKey: string | null = null;
+  let lastText: string | null = null;
+  try {
+    const existing = await store.read(options.goalId);
+    const state: GoalWorkerState = existing
+      ? {
+          ...existing,
+          runtimeId: resolvedRuntime,
+          directory: path.resolve(options.directory || existing.directory),
+          agentId: options.agentId ?? existing.agentId,
+          registryPath: options.registryPath ?? existing.registryPath,
+          availableCapabilities:
+            options.availableCapabilities && options.availableCapabilities.length > 0
+              ? [...options.availableCapabilities]
+              : existing.availableCapabilities,
+          nativeSessionId: options.sessionId ?? existing.nativeSessionId,
+          pendingTaskBody: existing.initialTaskDelivered
+            ? null
+            : (existing.pendingTaskBody ?? options.taskBody ?? null),
+          paused: options.forceResume ? false : existing.paused,
+          pausedReason: options.forceResume ? null : existing.pausedReason,
+        }
+      : {
+          schemaVersion: OAR_GOAL_WORKER_STATE_SCHEMA,
+          goalId: options.goalId,
+          runtimeId: resolvedRuntime,
+          directory: path.resolve(options.directory),
+          agentId: options.agentId ?? null,
+          registryPath: options.registryPath ?? null,
+          availableCapabilities: [...(options.availableCapabilities ?? [])],
+          nativeSessionId: options.sessionId ?? null,
+          startedAt: now(),
+          turns: 0,
+          initialTaskDelivered: false,
+          pendingTaskBody: options.taskBody ?? null,
+          schedulerToken: "",
+          unchangedPolls: 0,
+          probeRetryCount: 0,
+          paused: false,
+          pausedReason: null,
+          updatedAt: now(),
+        };
+
+    if (state.paused) {
+      return {
+        kind: "paused",
+        runtimeId: resolvedRuntime,
+        goalId: state.goalId,
+        sessionId: state.nativeSessionId,
+        turns: state.turns,
+        reason: state.pausedReason ?? "paused_state",
+        lastText: null,
+      };
+    }
+
+    await store.write(state.goalId, state);
+
+    let cycles = 0;
+    while (true) {
+      if (options.maxCycles !== undefined && cycles >= options.maxCycles) {
+        return {
+          kind: "cycle_limit",
+          runtimeId: resolvedRuntime,
+          goalId: state.goalId,
+          sessionId: state.nativeSessionId,
+          turns: state.turns,
+          reason: "cycle_limit_reached",
+          lastText,
+        };
+      }
+      cycles += 1;
+      await store.refreshLease(state.goalId);
+
+      if (state.turns >= maxTurns) {
+        state.paused = true;
+        state.pausedReason = "turn_budget_exhausted";
+        await store.write(state.goalId, state);
+        options.onNotice?.({
+          kind: "budget_exhausted",
+          message: "LoopX stopped this goal after the turn budget was exhausted.",
+        });
+        return {
+          kind: "budget_exhausted",
+          runtimeId: resolvedRuntime,
+          goalId: state.goalId,
+          sessionId: state.nativeSessionId,
+          turns: state.turns,
+          reason: state.pausedReason,
+          lastText,
+        };
+      }
+
+      if (now() - state.startedAt >= maxDurationMs) {
+        state.paused = true;
+        state.pausedReason = "duration_budget_exhausted";
+        await store.write(state.goalId, state);
+        options.onNotice?.({
+          kind: "budget_exhausted",
+          message: "LoopX stopped this goal after the duration budget was exhausted.",
+        });
+        return {
+          kind: "budget_exhausted",
+          runtimeId: resolvedRuntime,
+          goalId: state.goalId,
+          sessionId: state.nativeSessionId,
+          turns: state.turns,
+          reason: state.pausedReason,
+          lastText,
+        };
+      }
+
+      let decision: GoalQuotaDecision;
+      try {
+        decision = await quotaProbe(state, { directory: state.directory });
+        state.probeRetryCount = 0;
+      } catch {
+        const retry = computeGoalRetryPlan(state);
+        state.probeRetryCount = retry.probeRetryCount;
+        await store.write(state.goalId, state);
+        await sleepImpl(retry.minutes * 60_000);
+        continue;
+      }
+
+      if (isGoalTerminalNoFollowup(decision)) {
+        state.paused = true;
+        state.pausedReason = "validated_terminal_no_followup";
+        await store.write(state.goalId, state);
+        options.onNotice?.({
+          kind: "completed",
+          message: "LoopX validated goal completion with no follow-up work.",
+        });
+        return {
+          kind: "completed",
+          runtimeId: resolvedRuntime,
+          goalId: state.goalId,
+          sessionId: state.nativeSessionId,
+          turns: state.turns,
+          reason: state.pausedReason,
+          lastText,
+        };
+      }
+
+      if (shouldGoalRunNow(decision)) {
+        if (openSessionKey === null) {
+          const opened = await hub.openSession({
+            runtimeId: resolvedRuntime,
+            cwd: state.directory,
+            permissionMode: options.permissionMode ?? "workspace_write",
+            ...(options.provider ? { provider: options.provider } : {}),
+            ...(options.model ? { model: options.model } : {}),
+            ...(options.effort ? { effort: options.effort } : {}),
+            ...(state.nativeSessionId ? { resume: state.nativeSessionId } : {}),
+            ...(options.scriptedTurns ? { scriptedTurns: options.scriptedTurns } : {}),
+          });
+          openSessionKey = String(opened.session_key);
+          state.nativeSessionId = String(opened.native_session_id ?? state.nativeSessionId ?? "");
+        }
+
+        const promptText =
+          !state.initialTaskDelivered && state.pendingTaskBody
+            ? state.pendingTaskBody
+            : continuationPrompt(state.directory);
+
+        const runResult = await hub.sendPrompt({
+          sessionKey: openSessionKey,
+          input: promptText,
+          timeoutMs: turnTimeoutMs,
+        });
+        lastText = typeof runResult.text === "string" ? runResult.text : lastText;
+        state.turns += 1;
+        state.initialTaskDelivered = true;
+        state.pendingTaskBody = null;
+        state.unchangedPolls = 0;
+        state.schedulerToken = "";
+        await store.write(state.goalId, state);
+        continue;
+      }
+
+      const wait = computeGoalWaitPlan(decision, state);
+      if (wait.stop) {
+        state.paused = true;
+        state.pausedReason = String(decision.effective_action || decision.reason || "quota_stop");
+        await store.write(state.goalId, state);
+        options.onNotice?.({
+          kind: "paused",
+          message: `LoopX stopped this goal (${state.pausedReason}).`,
+        });
+        return {
+          kind: "paused",
+          runtimeId: resolvedRuntime,
+          goalId: state.goalId,
+          sessionId: state.nativeSessionId,
+          turns: state.turns,
+          reason: state.pausedReason,
+          lastText,
+        };
+      }
+
+      state.schedulerToken = wait.schedulerToken ?? "";
+      state.unchangedPolls = wait.unchangedPolls ?? state.unchangedPolls + 1;
+      await store.write(state.goalId, state);
+      await sleepImpl((wait.minutes ?? DEFAULT_RETRY_MINUTES) * 60_000);
+    }
+  } finally {
+    if (openSessionKey !== null) {
+      await hub.closeSession(openSessionKey).catch(() => {});
+    }
+    if (ownsHub) {
+      await hub.disposeAll().catch(() => {});
+    }
+    await store.releaseLease(options.goalId).catch(() => {});
+  }
+}
+
+export function parseOarGoalWorkerArgs(argv: readonly string[]): {
+  readonly goalId?: string;
+  readonly directory?: string;
+  readonly runtimeId: string;
+  readonly agentId?: string;
+  readonly registryPath?: string;
+  readonly sessionId?: string;
+  readonly taskBody?: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly provider?: string;
+  readonly availableCapabilities: string[];
+  readonly maxTurns?: number;
+  readonly maxDurationMs?: number;
+  readonly forceResume: boolean;
+  readonly stateDir?: string;
+  readonly operation: string;
+  readonly help: boolean;
+} {
+  const availableCapabilities: string[] = [];
+  let goalId: string | undefined;
+  let directory: string | undefined;
+  let runtimeId = "opencode";
+  let agentId: string | undefined;
+  let registryPath: string | undefined;
+  let sessionId: string | undefined;
+  let taskBody: string | undefined;
+  let model: string | undefined;
+  let effort: string | undefined;
+  let provider: string | undefined;
+  let maxTurns: number | undefined;
+  let maxDurationMs: number | undefined;
+  let forceResume = false;
+  let stateDir: string | undefined;
+  let operation = "opencode2_goal_worker";
+  let help = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    const next = (): string => {
+      const value = argv[i + 1];
+      if (value === undefined || value === "") {
+        throw new Error(`${token} requires a value`);
+      }
+      i += 1;
+      return value;
+    };
+    switch (token) {
+      case "--goal-id":
+        goalId = next();
+        break;
+      case "--directory":
+        directory = next();
+        break;
+      case "--runtime":
+        runtimeId = next();
+        break;
+      case "--agent-id":
+        agentId = next();
+        break;
+      case "--registry":
+        registryPath = next();
+        break;
+      case "--session-id":
+        sessionId = next();
+        break;
+      case "--task-body":
+        taskBody = next();
+        break;
+      case "--model":
+        model = next();
+        break;
+      case "--reasoning-effort":
+        effort = next();
+        break;
+      case "--provider":
+        provider = next();
+        break;
+      case "--capability":
+        availableCapabilities.push(next());
+        break;
+      case "--max-turns": {
+        const parsed = Number(next());
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new Error("--max-turns must be a positive integer");
+        }
+        maxTurns = parsed;
+        break;
+      }
+      case "--max-duration-minutes": {
+        const parsed = Number(next());
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          throw new Error("--max-duration-minutes must be a positive number");
+        }
+        maxDurationMs = Math.round(parsed * 60 * 1000);
+        break;
+      }
+      case "--force-resume":
+        forceResume = true;
+        break;
+      case "--state-dir":
+        stateDir = next();
+        break;
+      case "--operation":
+        operation = next();
+        break;
+      case "--help":
+        help = true;
+        break;
+      default:
+        throw new Error(`unknown argument: ${token}`);
+    }
+  }
+
+  return {
+    goalId,
+    directory,
+    runtimeId,
+    agentId,
+    registryPath,
+    sessionId,
+    taskBody,
+    model,
+    effort,
+    provider,
+    availableCapabilities,
+    maxTurns,
+    maxDurationMs,
+    forceResume,
+    stateDir,
+    operation,
+    help,
+  };
+}
+
+function isMainModule(): boolean {
+  if (!process.argv[1]) return false;
+  const argvPath = path.resolve(process.argv[1]);
+  const modulePath = fileURLToPath(import.meta.url);
+  try {
+    return realpathSync(argvPath) === realpathSync(modulePath);
+  } catch {
+    return argvPath === modulePath;
+  }
+}
+
+async function main(): Promise<void> {
+  const args = parseOarGoalWorkerArgs(process.argv.slice(2));
+  if (args.help || !args.goalId || !args.directory) {
+    process.stdout.write(
+      "usage: goal_worker.ts --goal-id <id> --directory <dir> [--runtime opencode|pi|codex|dsh|claude|...]\n",
+    );
+    return;
+  }
+  const result = await runOarGoalWorker({
+    goalId: args.goalId,
+    directory: args.directory,
+    runtimeId: args.runtimeId,
+    agentId: args.agentId,
+    registryPath: args.registryPath,
+    sessionId: args.sessionId,
+    taskBody: args.taskBody,
+    model: args.model,
+    effort: args.effort,
+    provider: args.provider,
+    availableCapabilities: args.availableCapabilities,
+    maxTurns: args.maxTurns,
+    maxDurationMs: args.maxDurationMs,
+    forceResume: args.forceResume,
+    stateDir: args.stateDir,
+  });
+  process.stdout.write(
+    `${JSON.stringify({ version: 1, operation: args.operation, ok: result.kind !== "error", result }, null, 2)}\n`,
+  );
+}
+
+if (isMainModule()) {
+  main().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stdout.write(
+      `${JSON.stringify({ version: 1, operation: "opencode2_goal_worker", ok: false, error: message }, null, 2)}\n`,
+    );
+    process.exitCode = 1;
+  });
+}

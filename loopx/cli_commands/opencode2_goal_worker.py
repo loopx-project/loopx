@@ -80,21 +80,63 @@ def register_opencode2_goal_worker_command(
         "--state-dir",
         help="Override the worker state directory.",
     )
+    parser.add_argument(
+        "--engine",
+        choices=("api", "oar"),
+        default="api",
+        help="Execution engine: 'api' (default OpenCode 2 HTTP API attach) or 'oar' (unified OAR Goal Worker).",
+    )
+    parser.add_argument(
+        "--runtime",
+        default="opencode",
+        help="OAR runtime id when --engine oar is selected (default: opencode).",
+    )
+    parser.add_argument("--model", help="Optional model override when --engine oar is selected.")
+    parser.add_argument(
+        "--reasoning-effort",
+        help="Optional reasoning effort override when --engine oar is selected.",
+    )
     return parser
+
+
+def _oar_goal_worker_script() -> Path:
+    return Path(__file__).resolve().parents[1] / "control_plane" / "oar" / "goal_worker.ts"
 
 
 def handle_opencode2_goal_worker_command(
     args: argparse.Namespace, print_payload: PrintPayload
 ) -> int:
-    worker_path = _materialized_worker_path()
-    node_args = [
-        "node",
-        str(worker_path),
-        "--goal-id",
-        args.goal_id,
-        "--directory",
-        args.directory,
-    ]
+    engine = str(getattr(args, "engine", "api") or "api").strip().lower()
+    if engine == "oar":
+        node_args = [
+            "node",
+            "--no-warnings",
+            "--experimental-sqlite",
+            "--experimental-strip-types",
+            str(_oar_goal_worker_script()),
+            "--goal-id",
+            args.goal_id,
+            "--directory",
+            args.directory,
+            "--runtime",
+            str(getattr(args, "runtime", "opencode") or "opencode"),
+        ]
+        model = getattr(args, "model", None)
+        if model:
+            node_args += ["--model", str(model)]
+        reasoning_effort = getattr(args, "reasoning_effort", None)
+        if reasoning_effort:
+            node_args += ["--reasoning-effort", str(reasoning_effort)]
+    else:
+        worker_path = _materialized_worker_path()
+        node_args = [
+            "node",
+            str(worker_path),
+            "--goal-id",
+            args.goal_id,
+            "--directory",
+            args.directory,
+        ]
     if args.agent_id:
         node_args += ["--agent-id", args.agent_id]
     if args.registry:
