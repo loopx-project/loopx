@@ -11,8 +11,6 @@ import re
 import stat
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from random import uniform
-from time import sleep
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -42,6 +40,7 @@ from .goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
     goal_accepts_collaboration,
+    retry_mailbox_operation,
 )
 from ...agent_registry import registered_agent_ids_for_goal
 from ...thread_agent_binding import resolve_thread_agent_binding
@@ -240,12 +239,7 @@ def request(
             )
 
     # The attempt releases every fence before backoff and rechecks authority on entry.
-    for delay in (0.02, 0.06, 0.12, 0.20):
-        try:
-            return attempt()
-        except peer_mailbox.PeerMailboxBusyError:
-            sleep(uniform(delay / 2, delay))
-    return attempt()
+    return peer_mailbox.retry_busy(attempt)
 
 
 def _publish_peer_request(
@@ -531,12 +525,7 @@ def consume_return(
 
     turn_instance_id = normalize_turn_instance_id(turn_instance_id)
     if scope is None and registry is not None:
-        with collaboration_goal_scope(
-            registry,
-            goal_id=goal_id,
-            agents=(agent_id,),
-            caller_goal_ref=caller_goal_ref,
-        ) as goal_scope:
+        def consume_in_scope(goal_scope):
             return consume_return(
                 root,
                 goal_id,
@@ -548,6 +537,10 @@ def consume_return(
                 disposition=disposition,
                 read_token=read_token,
             )
+        return retry_mailbox_operation(
+            consume_in_scope, registry, goal_id=goal_id, agents=(agent_id,),
+            caller_goal_ref=caller_goal_ref,
+        )
     if not turn_instance_id:
         raise ValueError("peer result acknowledgement requires the current Turn identity")
     if disposition not in {"accepted", "deferred", "rejected"}:

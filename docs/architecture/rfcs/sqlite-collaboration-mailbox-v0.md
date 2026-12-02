@@ -106,6 +106,8 @@ Under writer contention, Python mailbox connections wait at most 250 ms for each
 
 If SQLite returns `BUSY` while preparing or writing the local peer request, publication retries up to four times with the original operation key. Each attempt releases its Goal, source policy and request fences before waiting to retry. The next attempt rechecks current authority and keeps its original Goal instance. Stop or a change of instance prevents publication. The writer verifies the addressed request inside the transaction and confirms it after commit. If the retry budget expires, the caller receives the SQLite diagnostic and can repeat the original key.
 
+The ordinary CLI and MCP paths for returning a local peer conclusion and acknowledging it use the same bounded retry for SQLite contention. Every attempt keeps the original request, result and Turn inputs, rechecks the Goal lifetime and caller registration, and releases its Goal and request fences before backoff. The requester still needs the original read token when one was issued. Exhausted retries return the SQLite diagnostic. Other storage errors and external delivery attempts follow their existing recovery rules.
+
 An isolated local comparison used installed Core and eight bound MCP writers from independent Goals sharing one SQLite database. Three alternating trials per revision sent 384 requests each with FULL synchronization and a rollback journal. Every request committed once and receiver readback and integrity checks passed. Timing covered the actual SQL calls. The write window ran from the start of `INSERT` through `COMMIT`, including any lock wait inside `INSERT`.
 
 | Timing, p99 in ms | Median across trials, before → after | All 1,152 requests per revision, before → after |

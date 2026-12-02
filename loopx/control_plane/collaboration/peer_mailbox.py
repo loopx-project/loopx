@@ -9,8 +9,12 @@ import json
 import re
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
+from random import uniform
+from time import sleep
+from typing import TypeVar
 
 from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.document_io import fsync_state_directory
@@ -48,6 +52,19 @@ CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHE
 
 class PeerMailboxBusyError(OSError):
     """The local SQLite mailbox could not acquire a database lock."""
+
+
+_Result = TypeVar("_Result")
+
+
+def retry_busy(attempt: Callable[[], _Result]) -> _Result:
+    """Retry a complete attempt after its caller has released all fences."""
+    for delay in (0.02, 0.06, 0.12, 0.20):
+        try:
+            return attempt()
+        except PeerMailboxBusyError:
+            sleep(uniform(delay / 2, delay))
+    return attempt()
 
 
 _RECEIVER_INDEX_SCHEMA = (

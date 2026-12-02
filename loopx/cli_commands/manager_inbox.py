@@ -542,6 +542,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 remaining_work={"summary": remainder, "resume_when": resume} if remainder is not None else None,
                 workspace=Path.cwd(),
                 registry=registry_path,
+                require_registered_agent=True,
             )
         elif args.manager_inbox_action == "link":
             from ..control_plane.collaboration.links import link

@@ -464,7 +464,9 @@ def record_read(root: Path, items: list[dict], *, scope: CollaborationGoalScope 
             row["request_read_receipt"] = receipt
 
 
-def _receipt(root: Path, lane: str, row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+def _receipt(
+    root: Path, lane: str, row: dict[str, Any], *, propagate_mailbox_busy: bool = False,
+) -> tuple[dict[str, Any], str | None]:
     path = _root(root) / lane / (row["request_id"] + ".json")
     try:
         value = _read(path)
@@ -504,7 +506,9 @@ def _receipt(root: Path, lane: str, row: dict[str, Any]) -> tuple[dict[str, Any]
         return value, None
     except FileNotFoundError:
         return {}, None
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError) as exc:
+        if propagate_mailbox_busy and isinstance(exc, peer_mailbox.PeerMailboxBusyError):
+            raise
         return {}, lane + "_unreadable_or_conflicting"
 
 
@@ -551,7 +555,8 @@ def record_result(
     folder = _root(root) / "replies" / request_id
     with _request_lock(root, request_id, scope, folder / "report.lock", force_exact="recipient" in row):
         row = _entry(root, row.get("goal_id"), row.get("agent_id"), request_id, scope=scope, recipient=row.get("recipient"))
-        decision, error = _receipt(root, "decisions", row)
+        local_peer = phase == "conclusion" and row.get("source_kind") == "peer"
+        decision, error = _receipt(root, "decisions", row, propagate_mailbox_busy=local_peer)
         if "request_control" not in row and (error or not decision):
             raise ValueError("record the receiver decision before returning a reply")
         observations = [_result_observation(path.stem, _read(path)) for path in result_paths(folder)]
@@ -569,7 +574,6 @@ def record_result(
         path = folder / (plan["result_key"] + ".json")
         if not plan["replay"]:
             value = plan["value"] | {"created_at": _now()}
-            local_peer = phase == "conclusion" and row.get("source_kind") == "peer"
             # Controlled and mixed-file histories still need per-receipt observation.
             canonical_decision = decision if (local_peer and "request_control" not in row
                 and not error and not result_paths(folder, include_peer=False)) else None

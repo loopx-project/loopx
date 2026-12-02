@@ -1327,7 +1327,7 @@ def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, 
     import sqlite3
     from contextlib import closing
 
-    from loopx.control_plane.collaboration import peer_mailbox, peers
+    from loopx.control_plane.collaboration import peer_mailbox
     from loopx.control_plane.goals.activation import build_goal_activation
     from loopx.control_plane.goals.source_session_registry_state import guard_path
     from loopx.file_lock import exclusive_cross_runtime_file_lock
@@ -1357,7 +1357,7 @@ def test_peer_publication_rechecks_goal_after_releasing_fence_on_busy(scenario, 
                 if during_backoff != "keep_busy":
                     blocker.rollback()
 
-        monkeypatch.setattr(peers, "sleep", release_before_retry)
+        monkeypatch.setattr(peer_mailbox, "sleep", release_before_retry)
         monkeypatch.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
         payload = (root, registry, "delivery", "builder", "reviewer", "retry-publish", brief)
         if during_backoff == "stop":
@@ -1398,12 +1398,100 @@ def test_peer_publish_confirms_commit_without_reopening_busy_database(scenario, 
         with monkeypatch.context() as busy:
             busy.setattr(peers, "_write_file", lock_after_projection)
             busy.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
-            busy.setattr(peers, "sleep", lambda delay: pytest.fail("repeated a committed publication"))
+            busy.setattr(peer_mailbox, "sleep", lambda delay: pytest.fail("repeated a committed publication"))
             sent = request(*send)
             assert sent["ok"] and not sent["replayed"]
         blocker.rollback()
         assert request(*send) == {**sent, "replayed": True}
         assert blocker.execute("SELECT count(*) FROM requests").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("action", ["report", "acknowledge-return"])
+@pytest.mark.parametrize("during_backoff", ["release", "read_busy", "rebind", "revoke_agent", "keep_busy"])
+def test_peer_result_cli_releases_fences_and_preserves_identity_on_busy(
+    scenario, monkeypatch, capsys, action, during_backoff,
+):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration import peer_mailbox
+    from loopx.control_plane.collaboration.peers import read_turn_peer_returns
+    from loopx.control_plane.goals.source_session_registry_state import guard_path
+    from loopx.entrypoint import main
+    from loopx.file_lock import exclusive_cross_runtime_file_lock
+
+    root, registry, brief, *_ = scenario
+    document = json.loads(registry.read_text())
+    document.update(schema_version="0.1", profile_id="source_session_v1", session_bindings=[],
+                    session_receipts=[], lifetime_receipts=[])
+    document["goals"][0]["goal_instance_id"] = "ginst_" + "a" * 32
+    registry.write_text(json.dumps(document), encoding="utf-8")
+    request_id = request(root, registry, "delivery", "builder", "reviewer", "retry-return", brief)["request_id"]
+    acknowledge(root, "delivery", "reviewer", request_id, "adopt", "Review the input", registry=registry)
+    if action == "report":
+        agent = "reviewer"
+        options = ["--reply-text", "Independent review complete"]
+    else:
+        agent = "builder"
+        report(root, "delivery", "reviewer", request_id, "conclusion", "Independent review complete",
+               registry=registry)
+        turn = "sha256:" + "a" * 64
+        page = read_turn_peer_returns(root, registry, "delivery", agent, turn_instance_id=turn,
+                                      caller_goal_ref=None, cursor=None)
+        token = page["items"][0]["read_token"]
+        options = ["--turn-instance-id", turn, "--disposition", "accepted", "--read-token", token]
+
+    command = ["--runtime-root", str(root), "--registry", str(registry), "manager-inbox",
+               action, "--goal-id", "delivery", "--agent-id", agent, "--request-id", request_id, *options]
+    database = _root(root) / peer_mailbox.DATABASE
+    request_guard = _root(root) / "request-locks" / request_id
+    delays = []
+    failure = during_backoff in {"rebind", "revoke_agent", "keep_busy"}
+    with closing(sqlite3.connect(database)) as blocker:
+        blocker.execute("BEGIN EXCLUSIVE" if during_backoff == "read_busy" else "BEGIN IMMEDIATE")
+
+        def release_between_attempts(delay):
+            delays.append(delay)
+            with exclusive_cross_runtime_file_lock(guard_path(registry, "delivery"), timeout_seconds=0), \
+                    exclusive_cross_runtime_file_lock(request_guard, timeout_seconds=0):
+                if during_backoff == "rebind":
+                    document["goals"][0]["goal_instance_id"] = "ginst_" + "b" * 32
+                if during_backoff == "revoke_agent":
+                    document["goals"][0]["coordination"]["registered_agents"].remove(agent)
+                if during_backoff in {"rebind", "revoke_agent"}:
+                    registry.write_text(json.dumps(document), encoding="utf-8")
+                if during_backoff != "keep_busy":
+                    blocker.rollback()
+
+        monkeypatch.setattr(peer_mailbox, "sleep", release_between_attempts)
+        monkeypatch.setattr(peer_mailbox, "_LOCK_WAIT_SECONDS", 0)
+        assert main(command) == int(failure)
+        outcome = json.loads(capsys.readouterr().out)
+        assert outcome["ok"] is not failure
+        if during_backoff == "rebind":
+            assert "Goal changed" in outcome["error"]
+        if during_backoff == "revoke_agent":
+            assert "requires registered Agents" in outcome["error"]
+        if during_backoff == "keep_busy":
+            assert "SQLITE_BUSY" in outcome["error"]
+            blocker.rollback()
+        assert len(delays) == (4 if during_backoff == "keep_busy" else 1)
+        if not failure:
+            assert main(command) == 0
+            repeated = json.loads(capsys.readouterr().out)
+            if action == "report":
+                assert repeated == outcome and repeated["request_id"] == request_id
+            else:
+                assert repeated["replay"] is True
+        result_keys = blocker.execute(
+            "SELECT result_key, consumed IS NOT NULL FROM results WHERE request_id=?", (request_id,),
+        ).fetchall()
+        if action == "report":
+            assert result_keys == ([] if failure else [("conclusion", False)])
+        else:
+            assert result_keys == [("conclusion", not failure)]
 
 
 def test_peer_publish_rolls_back_inconsistent_readback(scenario):
