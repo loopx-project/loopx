@@ -1,11 +1,13 @@
-"""File/SQLite -> real CLI quota -> external worker, with only Host work faked."""
+"""File/SQLite quota CLI and external Worker with controlled Host observations."""
 from contextlib import contextmanager
 from copy import deepcopy
+from hashlib import sha256
 from http.client import HTTPConnection
 import json
 from pathlib import Path
 import shlex
 import sys
+import tempfile
 from threading import Thread
 
 import pytest
@@ -13,6 +15,7 @@ import pytest
 from test_replan_successor_guard_reentry import AGENT, GOAL, TURN, _add, _fixture, _guard
 from test_external_scheduler_worker import _args, _guarded_host, worker
 from loopx.cli_commands.quota_presentation import project_scheduler_observation
+from loopx.control_plane import effect_runtime
 from loopx.extensions.process_runtime import CappedProcessResult
 from loopx.history import collect_history
 
@@ -198,6 +201,120 @@ def _worker_http_readback(args, *, registry_path=None):
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("receipt_case", [
+    "current-attempt", "foreign-attempt", "current-handoff", "missing-handoff", "wrong-handoff",
+    "unavailable-observer", "internal-observer", "rejected-observer", "invalid-observer",
+])
+def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, capsys, provider, receipt_case):
+    _, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
+    error_kind = {"internal-observer": "internal_failure", "rejected-observer": "request_rejected"}.get(receipt_case)
+    observer_unavailable = receipt_case.endswith("-observer")
+    echo_handoff = receipt_case == "current-handoff" or observer_unavailable
+    calls = tmp_path / "wake-calls"
+    wake = tmp_path / "host.py"
+    wake.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        f"with Path({str(calls)!r}).open('a') as calls:\n"
+        "    calls.write('wake\\n')\n"
+        "attempt = os.environ['LOOPX_HOST_ATTEMPT_ID']\n"
+        f"if {receipt_case == 'foreign-attempt'!r}:\n"
+        "    attempt = ('0' if attempt[0] != '0' else '1') + attempt[1:]\n"
+        "result = {'ok': True, 'host_attempt_id': attempt, "
+        "'session': {'binding_scope': 'agent', 'session_id': 'replan-session'}}\n"
+        f"if {echo_handoff!r}:\n"
+        "    result['recovery_handoff_sha256'] = os.environ['LOOPX_RECOVERY_HANDOFF_SHA256']\n"
+        f"if {receipt_case == 'wrong-handoff'!r}:\n"
+        "    result['recovery_handoff_sha256'] = '0' * 64\n"
+        "print(json.dumps(result))\n"
+    )
+    args = _args(
+        fake_cli=Path(sys.executable).parent / "loopx", state_file=tmp_path / "worker-state.json",
+        wake_cmd=shlex.join([sys.executable, str(wake)]), quota_timeout_seconds=90,
+        wake_timeout_seconds=5,
+    )
+    args.registry, args.runtime_root = str(tmp_path / "registry.json"), str(runtime)
+    args.goal_id, args.agent_id, args.wake_host_failure = GOAL, AGENT, True
+    handoff_requested = receipt_case.endswith("-handoff") or observer_unavailable
+    if handoff_requested:
+        handoff = tmp_path / "recovery.json"
+        handoff.write_text('{"ok":true,"handoff_text":"Read the retained report."}')
+        Path(args.state_file).write_text(json.dumps({
+            "recovery_handoff": {"path": str(handoff), "sha256": sha256(handoff.read_bytes()).hexdigest()},
+        }))
+    if observer_unavailable:
+        observe = worker._host_result
+
+        def unavailable_tempdir():
+            raise FileNotFoundError("isolated observation namespace")
+
+        def observer_response(_info, encoded, *, method, timeout):
+            assert method == "host_failure.observe"
+            response = {
+                "schema_version": effect_runtime.EFFECT_RUNTIME_RESPONSE_SCHEMA_VERSION,
+                "request_id": json.loads(encoded)["request_id"],
+            }
+            if error_kind is None:
+                response.update(ok=True, result={})
+            else:
+                response.update(ok=False, error={
+                    "kind": error_kind, "code": "fixture_observation_failure", "message": "observation failed",
+                })
+            return json.dumps(response).encode()
+
+        def observe_with_outage(*args, **kwargs):
+            with monkeypatch.context() as fault:
+                if receipt_case == "unavailable-observer":
+                    fault.setattr(tempfile, "gettempdir", unavailable_tempdir)
+                else:
+                    fault.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+                    fault.setattr(effect_runtime, "_tcp_response_frame", observer_response)
+                return observe(*args, **kwargs)
+
+        monkeypatch.setattr(worker, "_host_result", observe_with_outage)
+    before = index.read_bytes()
+
+    confirmed = receipt_case in {"current-attempt", "current-handoff"}
+    expected_rc = 0 if confirmed else 2
+    assert worker.run_worker(args) == expected_rc
+    state = json.loads(Path(args.state_file).read_text())
+    assert len(state["replan_attempts"]) == 1
+    original = state["replan_attempts"][0]
+    assert original["wake_rc"] == 0
+    assert original["status"] == ("returned" if confirmed else "unknown")
+    if handoff_requested:
+        assert state.get("recovery_handoff_delivered", False) is confirmed
+    if confirmed:
+        assert "host_attempt" not in state
+    else:
+        if observer_unavailable:
+            assert state["host_attempt"]["status"] == "started"
+            assert "reason=host_observation_unavailable" in capsys.readouterr().out
+        else:
+            assert state["host_attempt"]["host_failure"]["kind"] == "unknown"
+        assert state["host_attempt"]["replan_obligation_id"] == original["obligation_id"]
+        assert worker._host_pending(Path(args.state_file)) is True
+
+    before_restart = None if confirmed else _worker_readback(args)
+    with _worker_http_readback(args) as read:
+        if not confirmed:
+            assert before_restart is not None
+            assert read() == before_restart
+        assert worker.run_worker(args) == expected_rc
+        observed = _worker_readback(args)
+        assert read() == observed
+    if not confirmed:
+        assert observed == before_restart
+    assert observed["read_status"] == "read"
+    assert len(observed["rows"]) == 1
+    row = observed["rows"][0]
+    assert row["status"] == ("replan_paused" if confirmed else "replan_outcome_unknown")
+    assert row["obligation_id"] == original["obligation_id"] and row["agent_id"] == AGENT
+    assert calls.read_text().splitlines() == ["wake"]
+    assert index.read_bytes() == before
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
