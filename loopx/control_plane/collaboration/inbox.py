@@ -23,6 +23,7 @@ from ...file_lock import (
 )
 from ..runtime.file_paths import windows_extended_path
 from ..content_digest import BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN
+from ..effect_runtime import effect_runtime_request_scope
 from ..todos.contract import TODO_ID_PATTERN
 
 if TYPE_CHECKING:
@@ -211,6 +212,7 @@ def plan_request_publication(request, *, entry, operation=None):
 
 
 
+@effect_runtime_request_scope()
 def pending(
     runtime_root: Path, goal_id: str, agent_id: str, *, cursor: str | None = None,
     operation_cursor: str | None = None, request_id: str | None = None,
@@ -261,6 +263,7 @@ def controlled_request_readback(root: Path, row: dict[str, Any]) -> dict[str, An
     return _pending_receipt_states(root, [row])[0]
 
 
+@effect_runtime_request_scope()
 def acknowledge(
     runtime_root: Path,
     goal_id: str,
@@ -456,7 +459,7 @@ def return_witness_directory(root: Path) -> str:
         raise ValueError("return witness directory must be outside the runtime backup")
     return str(resolved)
 
-
+@effect_runtime_request_scope()
 def record_result(
     root,
     row,

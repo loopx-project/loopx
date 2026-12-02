@@ -1,11 +1,13 @@
-"""File/SQLite -> real CLI quota -> external worker, with only Host work faked."""
+"""File/SQLite quota CLI and external Worker with controlled Host observations."""
 from contextlib import contextmanager
 from copy import deepcopy
+from hashlib import sha256
 from http.client import HTTPConnection
 import json
 from pathlib import Path
 import shlex
 import sys
+import tempfile
 from threading import Thread
 
 import pytest
@@ -13,6 +15,7 @@ import pytest
 from test_replan_successor_guard_reentry import AGENT, GOAL, TURN, _add, _fixture, _guard
 from test_external_scheduler_worker import _args, _guarded_host, worker
 from loopx.cli_commands.quota_presentation import project_scheduler_observation
+from loopx.control_plane import effect_runtime
 from loopx.extensions.process_runtime import CappedProcessResult
 from loopx.history import collect_history
 
@@ -109,7 +112,10 @@ def test_real_unresolved_replan_dispatches_once_across_return_and_restart(tmp_pa
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_replan(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("linked_after_ack", [False, True])
+def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_replan(
+    tmp_path, monkeypatch, provider, linked_after_ack,
+):
     call, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
     args = _args(fake_cli=Path(sys.executable).parent / "loopx", state_file=tmp_path / "worker-state.json",
                  wake_cmd="controlled-original-turn", quota_timeout_seconds=90)
@@ -145,6 +151,13 @@ def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_rep
     assert readback["read_status"] == "read"
     assert readback["rows"][0]["status"] == "replan_outcome_unknown"
     assert readback["rows"][0]["turn_instance_id"] == TURN
+    if linked_after_ack:
+        from loopx.global_registry import sync_project_registry_to_global
+
+        projection = sync_project_registry_to_global(registry_path=Path(args.registry),
+            runtime_root_override=str(tmp_path / "shared-runtime"), goal_id=GOAL)
+        assert projection["ok"], projection
+        args.registry, args.runtime_root = projection["global_registry"], None
     current_turn[0] = "current-work-after-lost-ack"
     # A changed current Turn / frontier cannot resolve the original debt.
     assert worker.run_worker(args) != 0
@@ -164,6 +177,7 @@ def test_real_original_receipt_recovery_unblocks_next_work_without_repeating_rep
     assert state["replan_attempts"][0]["settlement_identity"] == recovery["identity"]
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert sum(row.get("classification") == "quota_slot_spent" for row in rows) == 1
+    args.runtime_root = str(runtime)
     assert _worker_readback(args) is None
 
 
@@ -198,6 +212,127 @@ def _worker_http_readback(args, *, registry_path=None):
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("receipt_case", [
+    "current-attempt", "foreign-attempt", "current-handoff", "missing-handoff", "wrong-handoff",
+    "unavailable-observer", "internal-observer", "rejected-observer", "invalid-observer",
+    "partial-success-observer", "foreign-session-observer", "partial-failure-observer",
+])
+def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, capsys, provider, receipt_case):
+    _, runtime, index = _fixture(tmp_path, monkeypatch, provider, future_monitor=False)
+    error_kind = {"internal-observer": "internal_failure", "rejected-observer": "request_rejected"}.get(receipt_case)
+    observer_unavailable = receipt_case.endswith("-observer")
+    echo_handoff = receipt_case == "current-handoff" or observer_unavailable
+    calls = tmp_path / "wake-calls"
+    wake = tmp_path / "host.py"
+    wake.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        f"with Path({str(calls)!r}).open('a') as calls:\n"
+        "    calls.write('wake\\n')\n"
+        "attempt = os.environ['LOOPX_HOST_ATTEMPT_ID']\n"
+        f"if {receipt_case == 'foreign-attempt'!r}:\n"
+        "    attempt = ('0' if attempt[0] != '0' else '1') + attempt[1:]\n"
+        "result = {'ok': True, 'host_attempt_id': attempt, "
+        "'session': {'binding_scope': 'agent', 'session_id': 'replan-session'}}\n"
+        f"if {echo_handoff!r}:\n"
+        "    result['recovery_handoff_sha256'] = os.environ['LOOPX_RECOVERY_HANDOFF_SHA256']\n"
+        f"if {receipt_case == 'wrong-handoff'!r}:\n"
+        "    result['recovery_handoff_sha256'] = '0' * 64\n"
+        "print(json.dumps(result))\n"
+    )
+    args = _args(
+        fake_cli=Path(sys.executable).parent / "loopx", state_file=tmp_path / "worker-state.json",
+        wake_cmd=shlex.join([sys.executable, str(wake)]), quota_timeout_seconds=90,
+        wake_timeout_seconds=5,
+    )
+    args.registry, args.runtime_root = str(tmp_path / "registry.json"), str(runtime)
+    args.goal_id, args.agent_id, args.wake_host_failure = GOAL, AGENT, True
+    handoff_requested = receipt_case.endswith("-handoff") or observer_unavailable
+    if handoff_requested:
+        handoff = tmp_path / "recovery.json"
+        handoff.write_text('{"ok":true,"handoff_text":"Read the retained report."}')
+        Path(args.state_file).write_text(json.dumps({
+            "recovery_handoff": {"path": str(handoff), "sha256": sha256(handoff.read_bytes()).hexdigest()},
+        }))
+    if observer_unavailable:
+        observe = worker._host_result
+
+        def unavailable_tempdir():
+            raise FileNotFoundError("isolated observation namespace")
+
+        def observer_response(_info, encoded, *, method, timeout):
+            assert method == "host_failure.observe"
+            response = {
+                "schema_version": effect_runtime.EFFECT_RUNTIME_RESPONSE_SCHEMA_VERSION,
+                "request_id": json.loads(encoded)["request_id"],
+            }
+            if error_kind is None:
+                result = {
+                    "invalid-observer": {},
+                    "partial-success-observer": {"failure": None},
+                    "foreign-session-observer": {"failure": None, "session_id": "other-session"},
+                    "partial-failure-observer": {"failure": {"attempt": 1}, "session_id": "replan-session"},
+                }[receipt_case]
+                response.update(ok=True, result=result)
+            else:
+                response.update(ok=False, error={
+                    "kind": error_kind, "code": "fixture_observation_failure", "message": "observation failed",
+                })
+            return json.dumps(response).encode()
+
+        def observe_with_outage(*args, **kwargs):
+            with monkeypatch.context() as fault:
+                if receipt_case == "unavailable-observer":
+                    fault.setattr(tempfile, "gettempdir", unavailable_tempdir)
+                else:
+                    fault.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+                    fault.setattr(effect_runtime, "_tcp_response_frame", observer_response)
+                return observe(*args, **kwargs)
+
+        monkeypatch.setattr(worker, "_host_result", observe_with_outage)
+    before = index.read_bytes()
+
+    confirmed = receipt_case in {"current-attempt", "current-handoff"}
+    expected_rc = 0 if confirmed else 2
+    assert worker.run_worker(args) == expected_rc
+    state = json.loads(Path(args.state_file).read_text())
+    assert len(state["replan_attempts"]) == 1
+    original = state["replan_attempts"][0]
+    assert original["wake_rc"] == 0
+    assert original["status"] == ("returned" if confirmed else "unknown")
+    if handoff_requested:
+        assert state.get("recovery_handoff_delivered", False) is confirmed
+    if confirmed:
+        assert "host_attempt" not in state
+    else:
+        if observer_unavailable:
+            assert state["host_attempt"]["status"] == "started"
+            assert "reason=host_observation_unavailable" in capsys.readouterr().out
+        else:
+            assert state["host_attempt"]["host_failure"]["kind"] == "unknown"
+        assert state["host_attempt"]["replan_obligation_id"] == original["obligation_id"]
+        assert worker._host_pending(Path(args.state_file)) is True
+
+    before_restart = None if confirmed else _worker_readback(args)
+    with _worker_http_readback(args) as read:
+        if not confirmed:
+            assert before_restart is not None
+            assert read() == before_restart
+        assert worker.run_worker(args) == expected_rc
+        observed = _worker_readback(args)
+        assert read() == observed
+    if not confirmed:
+        assert observed == before_restart
+    assert observed["read_status"] == "read"
+    assert len(observed["rows"]) == 1
+    row = observed["rows"][0]
+    assert row["status"] == ("replan_paused" if confirmed else "replan_outcome_unknown")
+    assert row["obligation_id"] == original["obligation_id"] and row["agent_id"] == AGENT
+    assert calls.read_text().splitlines() == ["wake"]
+    assert index.read_bytes() == before
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -353,6 +488,7 @@ def test_settled_replan_host_failure_allows_only_verified_next_work(tmp_path, mo
     args.registry, args.runtime_root = str(tmp_path / "registry.json"), str(runtime)
     args.goal_id, args.agent_id, args.quota_timeout_seconds, args.once = GOAL, AGENT, 90, True
     real_quota = worker.run_quota_should_run
+    real_wake = worker._run_wake
     turn, decisions, requests, original = [TURN], [], [], {}
 
     def quota(command, **kwargs):
@@ -360,10 +496,8 @@ def test_settled_replan_host_failure_allows_only_verified_next_work(tmp_path, mo
         decisions.append(packet)
         return packet
 
-    session = {"binding_scope": "agent", "session_id": "session-a"}
-
     def host(*command, **kwargs):
-        requests.append(kwargs.get("environment", {}).get("LOOPX_HOST_RETRY_SESSION_ID"))
+        requests.append(kwargs["environment"]["LOOPX_HOST_RETRY_SESSION_ID"])
         if len(requests) == 1:
             identity = decisions[-1]["heartbeat_receipt"]["settlement_identity"]
             successor = _add(call, identity["replan_obligation_id"])
@@ -373,13 +507,10 @@ def test_settled_replan_host_failure_allows_only_verified_next_work(tmp_path, mo
             spent = call(*shlex.split(actions[1])[1:])
             assert spent["appended"] is True and spent["settlement_progress"]["state"] == "settled"
             original.update(identity=identity, successor=successor["todo_id"], spend=actions[1])
-            receipt = {"ok": False, "session": session, "host_failure": {
-                "schema_version": "loopx_turn_host_failure_v0", "kind": "provider_capacity",
-                "attempt": 1, "retryable": True, "retry": {
-                    "strategy": "same_configuration", "max_attempts": 3, "backoff_seconds": 30}}}
-            return CappedProcessResult(returncode=1, stdout=json.dumps(receipt).encode())
-        assert decisions[-1]["selected_todo"]["todo_id"] == original["successor"]
-        return CappedProcessResult(returncode=0, stdout=json.dumps({"ok": True, "session": session}).encode())
+        else:
+            assert decisions[-1]["selected_todo"]["todo_id"] == original["successor"]
+        # Exercise the guarded Host process that echoes the dispatched attempt ID.
+        return real_wake(*command, **kwargs)
 
     monkeypatch.setattr(worker, "run_quota_should_run", quota)
     monkeypatch.setattr(worker, "_run_wake", host)

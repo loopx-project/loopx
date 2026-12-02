@@ -250,6 +250,18 @@ def test_unresolved_decision_scope_is_not_a_local_claim_gate(tmp_path: Path) -> 
     assert item["claimed_by"] == AUTHOR_AGENT
 
 
+def _complete_with_bom(registry, *, todo_id, evidence):
+    return complete_goal_todo(
+        registry_path=registry,
+        goal_id=GOAL_ID,
+        todo_id=todo_id,
+        agent_id=AUTHOR_AGENT,
+        self_merged=True,
+        evidence=evidence,
+        no_followup=True,
+    )
+
+
 def test_completion_policy_unicode_parity_through_public_facade(
     tmp_path: Path,
 ) -> None:
@@ -276,30 +288,14 @@ def test_completion_policy_unicode_parity_through_public_facade(
     )
     before = state.read_text(encoding="utf-8")
     with pytest.raises(ValueError, match="--self-merged requires --evidence"):
-        complete_goal_todo(
-            registry_path=registry,
-            goal_id=GOAL_ID,
-            todo_id=blank_evidence["todo_id"],
-            agent_id=AUTHOR_AGENT,
-            self_merged=True,
-            evidence="\u0085",
-            no_followup=True,
-        )
+        _complete_with_bom(registry, todo_id=blank_evidence["todo_id"], evidence="\u0085")
     assert state.read_text(encoding="utf-8") == before
 
     bom_evidence = _add_agent_todo(
         registry,
         text="Accept evidence retained by Python strip.",
     )
-    accepted = complete_goal_todo(
-        registry_path=registry,
-        goal_id=GOAL_ID,
-        todo_id=bom_evidence["todo_id"],
-        agent_id=AUTHOR_AGENT,
-        self_merged=True,
-        evidence="\ufeff",
-        no_followup=True,
-    )
+    accepted = _complete_with_bom(registry, todo_id=bom_evidence["todo_id"], evidence="\ufeff")
     assert accepted["completion_policy"]["self_merged"] is True
 
 
@@ -315,15 +311,7 @@ def test_completion_policy_errors_do_not_preempt_actor_or_lease_fences(
     before = state.read_text(encoding="utf-8")
 
     with pytest.raises(LocalCoordinationAuthorityRejection) as denied:
-        complete_goal_todo(
-            registry_path=registry,
-            goal_id=GOAL_ID,
-            todo_id=claimed_by_other["todo_id"],
-            agent_id=AUTHOR_AGENT,
-            self_merged=True,
-            evidence="\u0085",
-            no_followup=True,
-        )
+        _complete_with_bom(registry, todo_id=claimed_by_other["todo_id"], evidence="\u0085")
     assert denied.value.code == "claim_owner_mismatch"
     assert state.read_text(encoding="utf-8") == before
 
@@ -334,15 +322,7 @@ def test_completion_policy_errors_do_not_preempt_actor_or_lease_fences(
     )
     before = state.read_text(encoding="utf-8")
     with pytest.raises(LocalCoordinationAuthorityRejection) as missing_lease:
-        complete_goal_todo(
-            registry_path=registry,
-            goal_id=GOAL_ID,
-            todo_id=leased["todo_id"],
-            agent_id=AUTHOR_AGENT,
-            self_merged=True,
-            evidence="\u0085",
-            no_followup=True,
-        )
+        _complete_with_bom(registry, todo_id=leased["todo_id"], evidence="\u0085")
     assert missing_lease.value.code == "handoff_mode_requires_lease"
     assert state.read_text(encoding="utf-8") == before
 

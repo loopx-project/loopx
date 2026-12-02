@@ -575,7 +575,7 @@ class ManagerInspection:
 
     def _portfolio(self, ids, goal_id, include_stopped, offset, limit):
         from ...control_plane.goals.activation import goal_activation_state
-        from ...chat_manager_context import manager_turn_context
+        from ...chat.manager_context import manager_turn_context
         try:
             inventory_bytes = self.registry_path.read_bytes()
             inventory = self._registered_goals()

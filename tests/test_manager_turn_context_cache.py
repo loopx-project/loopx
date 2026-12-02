@@ -10,7 +10,7 @@ import sqlite3
 
 import pytest
 
-import loopx.chat_manager_context as manager_ctx
+import loopx.chat.manager_context as manager_ctx
 from loopx.capabilities.manager_context import POLICY_SCHEMA, _root, _write
 from loopx.capabilities.manager_context.turn_context_cache import (
     DEFAULT_MAX_AGE_SECONDS,
@@ -147,6 +147,16 @@ def _stub_fast_portfolio(monkeypatch) -> list[dict]:
     return calls
 
 
+def _collect_alpha_context(registry_path, session, runtime_root):
+    return manager_ctx.collect_manager_turn_context(
+        registry_path,
+        session,
+        runtime_root,
+        scope_resolver=lambda _s: ["alpha"],
+        include_details=False,
+    )
+
+
 def test_bound_steward_cache_hits_across_sync_timestamp_churn_and_isolates_caller_mutations(
     tmp_path: Path, monkeypatch,
 ) -> None:
@@ -154,13 +164,7 @@ def test_bound_steward_cache_hits_across_sync_timestamp_churn_and_isolates_calle
     calls = _stub_fast_portfolio(monkeypatch)
     session = _bound_steward_session(tmp_path)
 
-    first = manager_ctx.collect_manager_turn_context(
-        registry_path,
-        session,
-        runtime_root,
-        scope_resolver=lambda _s: ["alpha"],
-        include_details=False,
-    )
+    first = _collect_alpha_context(registry_path, session, runtime_root)
     assert len(calls) == 1
     original_snapshot_id = first["snapshot_id"]
 
@@ -175,13 +179,7 @@ def test_bound_steward_cache_hits_across_sync_timestamp_churn_and_isolates_calle
     reg_payload["goals"][0]["synced_at"] = "2026-11-23T10:05:00Z"
     registry_path.write_text(json.dumps(reg_payload), encoding="utf-8")
 
-    second = manager_ctx.collect_manager_turn_context(
-        registry_path,
-        session,
-        runtime_root,
-        scope_resolver=lambda _s: ["alpha"],
-        include_details=False,
-    )
+    second = _collect_alpha_context(registry_path, session, runtime_root)
     assert len(calls) == 1  # Hit hot cache despite sync timestamp churn!
     assert second["snapshot_id"] == original_snapshot_id
     assert "executions" not in second["bound_steward"]
@@ -315,14 +313,8 @@ def test_cache_bypasses_stopped_status_off_ssh_grants_env_off_and_incomplete_res
     # 3. LOOPX_MANAGER_CONTEXT_CACHE=off bypasses cache.
     with monkeypatch.context() as env:
         env.setenv("LOOPX_MANAGER_CONTEXT_CACHE", "off")
-        manager_ctx.collect_manager_turn_context(
-            registry_path, session, runtime_root, scope_resolver=lambda _s: ["alpha"],
-            include_details=False,
-        )
-        manager_ctx.collect_manager_turn_context(
-            registry_path, session, runtime_root, scope_resolver=lambda _s: ["alpha"],
-            include_details=False,
-        )
+        _collect_alpha_context(registry_path, session, runtime_root)
+        _collect_alpha_context(registry_path, session, runtime_root)
     assert len(calls) == 6
 
     # 4. Non-empty SSH grants on channel bypasses cache.
@@ -337,14 +329,8 @@ def test_cache_bypasses_stopped_status_off_ssh_grants_env_off_and_incomplete_res
             },
         },
     )
-    manager_ctx.collect_manager_turn_context(
-        registry_path, session, runtime_root, scope_resolver=lambda _s: ["alpha"],
-        include_details=False,
-    )
-    manager_ctx.collect_manager_turn_context(
-        registry_path, session, runtime_root, scope_resolver=lambda _s: ["alpha"],
-        include_details=False,
-    )
+    _collect_alpha_context(registry_path, session, runtime_root)
+    _collect_alpha_context(registry_path, session, runtime_root)
     assert len(calls) == 8
 
     # 5. Incomplete/unreadable coverage or non-empty warnings are never stored,
@@ -457,24 +443,15 @@ def test_wal_sqlite_shm_reader_churn_does_not_prevent_cache_population(
     monkeypatch.setattr(manager_ctx, "build_goal_portfolio", fake_portfolio_reading_wal)
     session = _bound_steward_session(tmp_path)
 
-    first = manager_ctx.collect_manager_turn_context(
-        registry_path, session, runtime_root, scope_resolver=lambda _s: ["alpha"],
-        include_details=False,
-    )
-    second = manager_ctx.collect_manager_turn_context(
-        registry_path, session, runtime_root, scope_resolver=lambda _s: ["alpha"],
-        include_details=False,
-    )
+    first = _collect_alpha_context(registry_path, session, runtime_root)
+    second = _collect_alpha_context(registry_path, session, runtime_root)
     assert len(calls) == 1
     assert second["snapshot_id"] == first["snapshot_id"]
 
     # Real committed WAL write must still immediately invalidate the cache.
     writer.execute("INSERT INTO items (val) VALUES ('v2')")
     writer.commit()
-    third = manager_ctx.collect_manager_turn_context(
-        registry_path, session, runtime_root, scope_resolver=lambda _s: ["alpha"],
-        include_details=False,
-    )
+    third = _collect_alpha_context(registry_path, session, runtime_root)
     assert len(calls) == 2
     assert third["snapshot_id"] != first["snapshot_id"]
     writer.close()

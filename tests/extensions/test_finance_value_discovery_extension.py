@@ -354,6 +354,19 @@ def _research_dashboard_input() -> dict[str, object]:
     }
 
 
+def _write_provider_manifest(provider, tmp_path):
+    provider.chmod(0o755)
+    manifest = tmp_path / "extension.toml"
+    manifest.write_text(
+        MANIFEST.read_text(encoding="utf-8").replace(
+            'entrypoint = "loopx-finance-value-discovery"',
+            f"entrypoint = {json.dumps(str(provider))}",
+        ),
+        encoding="utf-8",
+    )
+    return manifest
+
+
 def _installed_manifest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -381,15 +394,7 @@ def _installed_manifest(
         "raise SystemExit(main())\n",
         encoding="utf-8",
     )
-    provider.chmod(0o755)
-    manifest = tmp_path / "extension.toml"
-    manifest.write_text(
-        MANIFEST.read_text(encoding="utf-8").replace(
-            'entrypoint = "loopx-finance-value-discovery"',
-            f"entrypoint = {json.dumps(str(provider))}",
-        ),
-        encoding="utf-8",
-    )
+    manifest = _write_provider_manifest(provider, tmp_path)
     existing = os.environ.get("PYTHONPATH")
     monkeypatch.setenv(
         "PYTHONPATH",
@@ -917,15 +922,7 @@ json.dump({invalid_packet!r}, sys.stdout)
 """,
         encoding="utf-8",
     )
-    provider.chmod(0o755)
-    manifest = tmp_path / "extension.toml"
-    manifest.write_text(
-        MANIFEST.read_text(encoding="utf-8").replace(
-            'entrypoint = "loopx-finance-value-discovery"',
-            f"entrypoint = {json.dumps(str(provider))}",
-        ),
-        encoding="utf-8",
-    )
+    manifest = _write_provider_manifest(provider, tmp_path)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.syspath_prepend(str(EXTENSION_SRC))
     sys.modules.pop("loopx_finance_value_discovery.presentation_view", None)
@@ -989,15 +986,7 @@ json.dump({packet!r}, sys.stdout)
 """,
         encoding="utf-8",
     )
-    provider.chmod(0o755)
-    manifest = tmp_path / "extension.toml"
-    manifest.write_text(
-        MANIFEST.read_text(encoding="utf-8").replace(
-            'entrypoint = "loopx-finance-value-discovery"',
-            f"entrypoint = {json.dumps(str(provider))}",
-        ),
-        encoding="utf-8",
-    )
+    manifest = _write_provider_manifest(provider, tmp_path)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     state_file = default_extension_state_file(tmp_path / "runtime")
     install_extension(manifest, state_file=state_file, execute=True)

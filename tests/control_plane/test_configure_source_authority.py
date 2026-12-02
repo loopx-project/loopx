@@ -21,6 +21,28 @@ from loopx.control_plane.goals.configure_goal_service import (
 from loopx.global_registry import sync_project_registry_to_global
 
 
+def _example_registry(runtime, tmp_path):
+    return {
+        "schema_version": 1,
+        "common_runtime_root": str(runtime),
+        "goals": [
+            {
+                "id": "example",
+                "repo": str(tmp_path / "project"),
+                "status": "active",
+                "coordination": {
+                    "registered_agents": ["agent-a"],
+                },
+                "spawn_policy": {
+                    "mode": "default",
+                    "allowed": False,
+                    "max_children": 3,
+                },
+            }
+        ],
+    }
+
+
 @pytest.fixture
 def mirrored_goal(tmp_path):
     source = tmp_path / "project" / ".loopx" / "registry.json"
@@ -29,25 +51,7 @@ def mirrored_goal(tmp_path):
     runtime.mkdir()
     source.write_text(
         json.dumps(
-            {
-                "schema_version": 1,
-                "common_runtime_root": str(runtime),
-                "goals": [
-                    {
-                        "id": "example",
-                        "repo": str(tmp_path / "project"),
-                        "status": "active",
-                        "coordination": {
-                            "registered_agents": ["agent-a"],
-                        },
-                        "spawn_policy": {
-                            "mode": "default",
-                            "allowed": False,
-                            "max_children": 3,
-                        },
-                    }
-                ],
-            }
+            _example_registry(runtime, tmp_path)
         )
     )
     sync_project_registry_to_global(
@@ -702,23 +706,7 @@ def single_runtime_goal(tmp_path, monkeypatch):
     registry = runtime / "registry.global.json"
     registry.write_text(
         json.dumps(
-            {
-                "schema_version": 1,
-                "common_runtime_root": str(runtime),
-                "goals": [
-                    {
-                        "id": "example",
-                        "repo": str(tmp_path / "project"),
-                        "status": "active",
-                        "coordination": {"registered_agents": ["agent-a"]},
-                        "spawn_policy": {
-                            "mode": "default",
-                            "allowed": False,
-                            "max_children": 3,
-                        },
-                    }
-                ],
-            }
+            _example_registry(runtime, tmp_path)
         )
     )
     return registry, runtime

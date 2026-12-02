@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.goals.configure_goal_service import (
     configure_goal_with_global_sync,
 )
@@ -1083,6 +1084,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
             "reason": reason,
         }
 
+    @effect_runtime_request_scope()
     def do_GET(self) -> None:
         parsed_url = urlparse(self.path)
         path = parsed_url.path
@@ -1188,6 +1190,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
 
         self._send_json(payload)
 
+    @effect_runtime_request_scope()
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path == self.server.reward_dry_run_path:

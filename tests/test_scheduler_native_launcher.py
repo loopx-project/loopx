@@ -24,21 +24,7 @@ from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="the POSIX source launcher runs only on POSIX hosts",
-)
-def test_unix_launcher_process_replaces_python_for_exact_native_followup(
-    tmp_path: Path,
-) -> None:
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_node = fake_bin / "node"
-    fake_node.write_text(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
-        encoding="utf-8",
-    )
-    fake_node.chmod(0o755)
+def _native_launcher_command(fake_bin, tmp_path):
     env = {
         **os.environ,
         "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
@@ -61,6 +47,25 @@ def test_unix_launcher_process_replaces_python_for_exact_native_followup(
         "turn-native-launcher",
         "--execute",
     ]
+    return env, args
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="the POSIX source launcher runs only on POSIX hosts",
+)
+def test_unix_launcher_process_replaces_python_for_exact_native_followup(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_node = fake_bin / "node"
+    fake_node.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_node.chmod(0o755)
+    env, args = _native_launcher_command(fake_bin, tmp_path)
 
     completed = subprocess.run(
         [str(REPO_ROOT / "scripts" / "loopx"), *args],
@@ -117,28 +122,7 @@ def test_unix_launcher_native_followup_passes_linux_x86_wasm_flags(
         encoding="utf-8",
     )
     (fake_bin / "uname").chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
-        "LOOPX_PYTHON": str(tmp_path / "python-must-not-run"),
-    }
-    args = [
-        "--format",
-        "json",
-        "--runtime-root",
-        str(tmp_path / "runtime"),
-        "quota",
-        "scheduler-ack-current",
-        "--goal-id",
-        "goal-native-launcher",
-        "--agent-id",
-        "agent-native-launcher",
-        "--scheduler-host-facts-chunk",
-        "facts",
-        "--turn-instance-id",
-        "turn-native-launcher",
-        "--execute",
-    ]
+    env, args = _native_launcher_command(fake_bin, tmp_path)
     completed = subprocess.run(
         [str(REPO_ROOT / "scripts" / "loopx"), *args],
         check=False,

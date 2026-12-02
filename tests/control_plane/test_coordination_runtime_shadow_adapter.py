@@ -43,6 +43,19 @@ def _canonical_todo(
     }
 
 
+def _file_shadow_goal():
+    return {
+        "id": "goal-a",
+        "coordination": {
+            "runtime_shadow": {
+                "enabled": True,
+                "schema_version": RUNTIME_SHADOW_CONFIG_SCHEMA_VERSION,
+                "provider": "file_v0",
+            }
+        },
+    }
+
+
 def test_runtime_shadow_todo_read_candidate_is_default_off_and_typed(
     tmp_path: Path,
 ) -> None:
@@ -60,16 +73,7 @@ def test_runtime_shadow_todo_read_candidate_is_default_off_and_typed(
     assert disabled["decision_read_from_shadow"] is False
     assert calls == []
 
-    goal = {
-        "id": "goal-a",
-        "coordination": {
-            "runtime_shadow": {
-                "enabled": True,
-                "schema_version": RUNTIME_SHADOW_CONFIG_SCHEMA_VERSION,
-                "provider": "file_v0",
-            }
-        },
-    }
+    goal = _file_shadow_goal()
 
     def invoke(method: str, params: dict[str, object]) -> dict[str, object]:
         calls.append((method, params))
@@ -118,16 +122,7 @@ def test_runtime_shadow_bootstrap_is_explicit_default_off_and_typed(
     assert disabled["decision_read_from_shadow"] is False
     assert calls == []
 
-    goal = {
-        "id": "goal-a",
-        "coordination": {
-            "runtime_shadow": {
-                "enabled": True,
-                "schema_version": RUNTIME_SHADOW_CONFIG_SCHEMA_VERSION,
-                "provider": "file_v0",
-            }
-        },
-    }
+    goal = _file_shadow_goal()
 
     def invoke(method: str, params: dict[str, object]) -> dict[str, object]:
         calls.append((method, params))
@@ -170,16 +165,7 @@ def test_runtime_shadow_rollback_is_explicit_default_off_and_revision_fenced(
     assert disabled["status"] == "disabled"
     assert calls == []
 
-    goal = {
-        "id": "goal-a",
-        "coordination": {
-            "runtime_shadow": {
-                "enabled": True,
-                "schema_version": RUNTIME_SHADOW_CONFIG_SCHEMA_VERSION,
-                "provider": "file_v0",
-            }
-        },
-    }
+    goal = _file_shadow_goal()
 
     def invoke(method: str, params: dict[str, object]) -> dict[str, object]:
         calls.append((method, params))
@@ -249,16 +235,7 @@ def test_runtime_shadow_inspection_is_default_off_and_forwards_compact_projectio
     assert disabled["decision_read_from_shadow"] is False
     assert calls == []
 
-    goal = {
-        "id": "goal-a",
-        "coordination": {
-            "runtime_shadow": {
-                "enabled": True,
-                "schema_version": RUNTIME_SHADOW_CONFIG_SCHEMA_VERSION,
-                "provider": "file_v0",
-            }
-        },
-    }
+    goal = _file_shadow_goal()
     captured: dict[str, object] = {}
 
     def inspect(method: str, params: dict[str, object]) -> dict[str, object]:
@@ -308,16 +285,7 @@ def test_runtime_shadow_qualification_is_default_off_and_forwards_policy(
     assert disabled["qualified"] is False
     assert calls == []
 
-    goal = {
-        "id": "goal-a",
-        "coordination": {
-            "runtime_shadow": {
-                "enabled": True,
-                "schema_version": RUNTIME_SHADOW_CONFIG_SCHEMA_VERSION,
-                "provider": "file_v0",
-            }
-        },
-    }
+    goal = _file_shadow_goal()
     captured: dict[str, object] = {}
 
     def qualify(method: str, params: dict[str, object]) -> dict[str, object]:
