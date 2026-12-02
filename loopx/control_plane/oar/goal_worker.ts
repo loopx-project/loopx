@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { OarSessionHub, type OpenOarSessionParams } from "./session_hub.ts";
 import { resolveOarRuntimeId } from "./runtime_loader.ts";
 import type { LoopxPermissionMode } from "./session_policy.ts";
@@ -213,7 +214,7 @@ export function isGoalTerminalNoFollowup(decision: GoalQuotaDecision | null | un
   const completeness = frontier?.source_completeness;
   return Boolean(
     decision?.should_run === false &&
-      decision?.effective_action === "terminal_no_followup" &&
+      decision?.effective_action === EffectiveAction.TERMINAL_NO_FOLLOWUP &&
       terminal?.schema_version === TERMINAL_STATE_SCHEMA_VERSION &&
       terminal?.kind === "no_followup" &&
       terminal?.derived === true &&
