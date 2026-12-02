@@ -1572,6 +1572,19 @@ def test_operation_delivery_never_uses_an_unbound_registered_target(
     assert calls == []
 
 
+def _handle_operation_callback(event, runtime, store, runner, executor):
+    return handle_goal_channel_operation_callback(
+        event,
+        runtime_root=runtime,
+        action_store_root=store.root,
+        profile_app_id=APP_ID,
+        cli_bin="lark-cli",
+        profile="operation-bot",
+        runner=runner,
+        executor=executor,
+    )
+
+
 def test_delivery_callback_simulation_and_replay_share_one_claim(
     tmp_path: Path,
 ) -> None:
@@ -1619,26 +1632,8 @@ def test_delivery_callback_simulation_and_replay_share_one_claim(
             "observed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    first = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
-    replay = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
+    first = _handle_operation_callback(event, runtime, store, runner, executor)
+    replay = _handle_operation_callback(event, runtime, store, runner, executor)
 
     assert first["outcome"] == replay["outcome"] == "simulated_filled"
     assert first["card_update_verified"] is True
@@ -1698,16 +1693,7 @@ def test_microsecond_callback_completes_simulation_and_result_delivery(
             "observed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    receipt = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
+    receipt = _handle_operation_callback(event, runtime, store, runner, executor)
 
     assert receipt["outcome"] == "simulated_filled"
     assert receipt["card_update_verified"] is True
@@ -1787,26 +1773,8 @@ def test_card_v2_normalized_readback_and_callback_fallback_complete_simulation(
             "observed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    receipt = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
-    replay = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
+    receipt = _handle_operation_callback(event, runtime, store, runner, executor)
+    replay = _handle_operation_callback(event, runtime, store, runner, executor)
 
     assert receipt["outcome"] == "simulated_filled"
     assert replay["outcome"] == "simulated_filled"
@@ -1883,26 +1851,8 @@ def test_provider_normalized_card_v2_callback_and_replay_complete_simulation(
             "observed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    first = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
-    replay = handle_goal_channel_operation_callback(
-        event,
-        runtime_root=runtime,
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-        executor=executor,
-    )
+    first = _handle_operation_callback(event, runtime, store, runner, executor)
+    replay = _handle_operation_callback(event, runtime, store, runner, executor)
 
     assert first["outcome"] == replay["outcome"] == "simulated_filled"
     assert first["card_update_verified"] is True
@@ -2007,16 +1957,7 @@ def test_concurrent_callback_replay_dispatches_the_claim_once(tmp_path: Path) ->
     def invoke() -> None:
         try:
             receipts.append(
-                handle_goal_channel_operation_callback(
-                    event,
-                    runtime_root=runtime,
-                    action_store_root=store.root,
-                    profile_app_id=APP_ID,
-                    cli_bin="lark-cli",
-                    profile="operation-bot",
-                    runner=runner,
-                    executor=executor,
-                )
+                _handle_operation_callback(event, runtime, store, runner, executor)
             )
         except BaseException as exc:  # pragma: no cover - asserted below
             failures.append(exc)

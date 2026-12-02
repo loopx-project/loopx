@@ -760,6 +760,29 @@ def test_promoted_validator_revision_rejects_noncanonical_transport_before_commi
     ) == private_before
 
 
+def _write_coordination_registry(registry_path, runtime_root, project):
+    return registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": "goal-a",
+                        "status": "active",
+                        "repo": str(project),
+                        "state_file": ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md",
+                        "coordination": {
+                            "registered_agents": ["agent-a", "agent-b"]
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def test_promoted_native_create_recovers_markdown_after_delivery_crash(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -780,26 +803,7 @@ Continue.
 """
     state_file.write_text(source, encoding="utf-8")
     registry_path = tmp_path / "registry.json"
-    registry_path.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "common_runtime_root": str(runtime_root),
-                "goals": [
-                    {
-                        "id": "goal-a",
-                        "status": "active",
-                        "repo": str(project),
-                        "state_file": ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md",
-                        "coordination": {
-                            "registered_agents": ["agent-a", "agent-b"]
-                        },
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_coordination_registry(registry_path, runtime_root, project)
     projection = build_todo_runtime_shadow_projection(
         goal_id="goal-a", todos=[], handoff_mode="soft_claim"
     )
@@ -1097,24 +1101,7 @@ def test_todo_list_uses_provider_after_cutover_even_when_markdown_disagrees(
     )
     runtime_root = tmp_path / "runtime"
     registry_path = tmp_path / "registry.json"
-    registry_path.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "common_runtime_root": str(runtime_root),
-                "goals": [
-                    {
-                        "id": "goal-a",
-                        "status": "active",
-                        "repo": str(project),
-                        "state_file": ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md",
-                        "coordination": {"registered_agents": ["agent-a", "agent-b"]},
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_coordination_registry(registry_path, runtime_root, project)
     projection = build_todo_runtime_shadow_projection(goal_id="goal-a", todos=[{
         "schema_version": "todo_item_v0", "todo_id": "todo_provider", "index": 1,
         "role": "agent", "status": "open", "done": False, "text": "provider Todo",
@@ -2063,24 +2050,7 @@ def test_real_canonical_provider_preserves_complete_complex_todo_semantics(
     state_file.parent.mkdir(parents=True)
     state_file.write_text("# Goal\n", encoding="utf-8")
     registry_path = tmp_path / "registry.json"
-    registry_path.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "common_runtime_root": str(runtime_root),
-                "goals": [
-                    {
-                        "id": "goal-a",
-                        "status": "active",
-                        "repo": str(project),
-                        "state_file": ".codex/goals/goal-a/ACTIVE_GOAL_STATE.md",
-                        "coordination": {"registered_agents": ["agent-a", "agent-b"]},
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    _write_coordination_registry(registry_path, runtime_root, project)
     complex_todo = {
         "schema_version": "todo_item_v0",
         "index": 7,

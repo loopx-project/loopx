@@ -132,16 +132,7 @@ def _run_two_client_turn_creators(
 
 def _create_chat_session(tmp_path: Path) -> tuple[ChatSessionStore, str]:
     store = ChatSessionStore(tmp_path)
-    session = store.create_session(
-        goal_id="goal-one",
-        agent_id="codex",
-        executor_endpoint_id="codex",
-        adapter_kind="codex_app_server",
-        upstream_thread_id="thread-one",
-        upstream_mode="chat",
-    )
-    session_id = str(session["session_id"])
-    return store, session_id
+    return store, _bound_session_id(store)
 
 
 def test_concurrent_managed_turn_creation_claims_active_once(
@@ -196,10 +187,8 @@ def test_chat_idempotency_keys_reject_different_requests(tmp_path: Path) -> None
         )
 
 
-@pytest.mark.parametrize("damage", ['{"schema_version": ', "[]", '{"schema_version": "other"}'])
-def test_unreadable_ingress_receipt_is_not_recreated_as_absent(tmp_path: Path, damage: str) -> None:
-    store = ChatSessionStore(tmp_path)
-    session_id = str(
+def _bound_session_id(store):
+    return str(
         store.create_session(
             goal_id="goal-one",
             agent_id="codex",
@@ -209,6 +198,12 @@ def test_unreadable_ingress_receipt_is_not_recreated_as_absent(tmp_path: Path, d
             upstream_mode="chat",
         )["session_id"]
     )
+
+
+@pytest.mark.parametrize("damage", ['{"schema_version": ', "[]", '{"schema_version": "other"}'])
+def test_unreadable_ingress_receipt_is_not_recreated_as_absent(tmp_path: Path, damage: str) -> None:
+    store = ChatSessionStore(tmp_path)
+    session_id = _bound_session_id(store)
     request = {"client_ingress_id": "ingress-key", "mode": "live_steering", "message": "first"}
     store.create_ingress_receipt(session_id, **request)
     store.update_ingress_receipt(session_id, "ingress-key", status="delivered", active_turn_id="turn-one")
@@ -226,16 +221,7 @@ def test_generated_message_id_skips_transcript_deduplication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     expected = store.append_message(
         session_id,
         role="agent",
@@ -337,16 +323,7 @@ def test_legacy_turn_without_original_message_still_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
 
     def interrupted_append(*args, **kwargs):
         raise OSError("interrupted transcript write")
@@ -393,16 +370,7 @@ def test_managed_acceptance_repairs_every_durable_prefix(
     interrupt_before_retry: bool,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     failed = False
 
     if boundary in {"prepare_turn", "activate_session", "settle_turn"}:
@@ -562,16 +530,7 @@ def test_managed_acceptance_repairs_an_incomplete_jsonl_tail(
     interrupted_log: str,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     original_append = chat_store._append_jsonl_rows
     failed = False
 
@@ -637,16 +596,7 @@ def test_jsonl_append_preserves_a_valid_final_record_without_newline(
     tmp_path: Path,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     store.append_message(session_id, role="user", text="first")
     path = store._session_dir(session_id) / "messages.jsonl"
     path.write_bytes(path.read_bytes().removesuffix(b"\n"))
@@ -664,16 +614,7 @@ def test_same_process_queued_replays_register_one_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     runtime.adapters[session_id] = _HealthyChatAdapter()  # type: ignore[assignment]
     started = threading.Event()
@@ -726,16 +667,7 @@ def test_concurrent_managed_retries_dispatch_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     accepted, created = store.create_turn(
         session_id,
         client_turn_id="response-lost",
@@ -798,16 +730,7 @@ def test_adapter_start_failure_keeps_accepted_turn_retryable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _BlockingChatAdapter()
     attempts = 0
@@ -859,16 +782,7 @@ def test_resume_repairs_and_dispatches_a_prepared_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     original_append_message = store.append_message
 
     def interrupted_append(*args, **kwargs):
@@ -912,16 +826,7 @@ def test_replay_after_process_loss_fails_an_unowned_started_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     turn, _created = store.create_turn(
         session_id,
         client_turn_id="lost-running-worker",
@@ -2051,16 +1956,7 @@ def test_managed_close_clears_terminal_active_turn_left_by_crash(
 
 def test_dangling_ingress_receipt_link_is_not_recreated_as_absent(tmp_path: Path) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     request = {"client_ingress_id": "ingress-key", "mode": "live_steering", "message": "first"}
     store.create_ingress_receipt(session_id, **request)
     path = store._ingress_path(session_id, "ingress-key")
@@ -2077,16 +1973,7 @@ def test_dangling_ingress_receipt_link_is_not_recreated_as_absent(tmp_path: Path
 
 def test_padded_ingress_id_replays_against_the_normalized_receipt(tmp_path: Path) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     request = {"client_ingress_id": " ingress-key ", "mode": "live_steering", "message": "first"}
 
     first, created = store.create_ingress_receipt(session_id, **request)
@@ -2101,16 +1988,7 @@ def test_thread_start_failure_drops_done_event_before_notifying_concurrent_retry
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = ChatSessionStore(tmp_path)
-    session_id = str(
-        store.create_session(
-            goal_id="goal-one",
-            agent_id="codex",
-            executor_endpoint_id="codex",
-            adapter_kind="codex_app_server",
-            upstream_thread_id="thread-one",
-            upstream_mode="chat",
-        )["session_id"]
-    )
+    session_id = _bound_session_id(store)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
 
     class _CountingTransportAdapter:

@@ -287,16 +287,20 @@ def test_runtime_writeback_rejects_unpromoted_legacy_monitor(
     assert state.read_bytes() == before
 
 
-def test_material_poll_reloads_status_and_projects_declared_successor(
-    tmp_path: Path,
-) -> None:
-    registry, runtime, state = _write_fixture(tmp_path)
-    monitor = _add_monitor(
+def _add_public_release_monitor(registry):
+    return _add_monitor(
         registry,
         text="Poll a public release target.",
         target_key="public-release:42",
         next_due_at="2000-01-01T00:00:00+00:00",
     )
+
+
+def test_material_poll_reloads_status_and_projects_declared_successor(
+    tmp_path: Path,
+) -> None:
+    registry, runtime, state = _write_fixture(tmp_path)
+    monitor = _add_public_release_monitor(registry)
 
     result = run_json_cli(
         "quota",
@@ -363,12 +367,7 @@ def test_unchanged_due_poll_reloads_status_before_followthrough_decision(
     tmp_path: Path,
 ) -> None:
     registry, runtime, _state = _write_fixture(tmp_path)
-    monitor = _add_monitor(
-        registry,
-        text="Poll a public release target.",
-        target_key="public-release:42",
-        next_due_at="2000-01-01T00:00:00+00:00",
-    )
+    monitor = _add_public_release_monitor(registry)
     status_payload = collect_status(
         registry_path=registry,
         runtime_root_override=str(runtime),
@@ -980,12 +979,7 @@ def test_completing_bound_monitor_keeps_receipt_identity_without_work_projection
 
 def test_turn_scoped_monitor_poll_requires_committed_receipt(tmp_path: Path) -> None:
     registry, runtime, _state = _write_fixture(tmp_path)
-    monitor = _add_monitor(
-        registry,
-        text="Poll a public release target.",
-        target_key="public-release:42",
-        next_due_at="2000-01-01T00:00:00+00:00",
-    )
+    monitor = _add_public_release_monitor(registry)
 
     returncode, result = run_json_cli_result(
         "quota",
@@ -1016,12 +1010,7 @@ def test_material_poll_user_action_does_not_block_existing_advancement(
     tmp_path: Path,
 ) -> None:
     registry, runtime, _state = _write_fixture(tmp_path)
-    monitor = _add_monitor(
-        registry,
-        text="Poll a public release target.",
-        target_key="public-release:42",
-        next_due_at="2000-01-01T00:00:00+00:00",
-    )
+    monitor = _add_public_release_monitor(registry)
     advancement = add_goal_todo(
         registry_path=registry,
         goal_id=GOAL_ID,
@@ -1179,12 +1168,7 @@ def test_monitor_poll_user_task_class_requires_user_followup(
     tmp_path: Path,
 ) -> None:
     registry, runtime, _state = _write_fixture(tmp_path)
-    monitor = _add_monitor(
-        registry,
-        text="Poll a public release target.",
-        target_key="public-release:42",
-        next_due_at="2000-01-01T00:00:00+00:00",
-    )
+    monitor = _add_public_release_monitor(registry)
 
     returncode, result = run_json_cli_result(
         "quota",
@@ -1216,12 +1200,7 @@ def test_material_poll_reload_failure_reports_persisted_writeback(
     tmp_path: Path,
 ) -> None:
     registry, runtime, state = _write_fixture(tmp_path)
-    monitor = _add_monitor(
-        registry,
-        text="Poll a public release target.",
-        target_key="public-release:42",
-        next_due_at="2000-01-01T00:00:00+00:00",
-    )
+    monitor = _add_public_release_monitor(registry)
     status_payload = collect_status(
         registry_path=registry,
         runtime_root_override=str(runtime),

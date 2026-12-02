@@ -111,19 +111,23 @@ def _orphaned_global_registry(
     return source_registry, global_registry
 
 
-def _preview_delete_action(
-    *,
-    global_registry: Path,
-    action_store: Path,
-    idempotency_key: str,
-) -> tuple[ChatActionService, dict[str, object]]:
-    set_goal_activation_state(
+def _stop_goal(global_registry):
+    return set_goal_activation_state(
         registry_path=global_registry,
         goal_id="goal-one",
         state="stopped",
         actor_kind="owner",
         execute=True,
     )
+
+
+def _preview_delete_action(
+    *,
+    global_registry: Path,
+    action_store: Path,
+    idempotency_key: str,
+) -> tuple[ChatActionService, dict[str, object]]:
+    _stop_goal(global_registry)
     service = ChatActionService(
         store=ChatActionStore(action_store),
         registry_path=global_registry,
@@ -149,13 +153,7 @@ def _interrupt_goal_deletion(
     monkeypatch: pytest.MonkeyPatch,
     interrupt_after_write: int,
 ) -> dict[str, object]:
-    assert set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )["ok"] is True
+    assert _stop_goal(global_registry)["ok"] is True
     preview = delete_stopped_goal(
         registry_path=global_registry,
         goal_id="goal-one",
@@ -507,13 +505,7 @@ def test_activation_and_agent_registration_share_source_to_global_lock_order(
         )
 
     def stop_goal() -> dict[str, object]:
-        return set_goal_activation_state(
-            registry_path=global_registry,
-            goal_id="goal-one",
-            state="stopped",
-            actor_kind="owner",
-            execute=True,
-        )
+        return _stop_goal(global_registry)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         registration_future = executor.submit(register_agent)
@@ -609,13 +601,7 @@ def test_idempotent_execute_reconciles_drifted_global_projection(
     )
     _write_json(source_registry, source_payload)
 
-    result = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    result = _stop_goal(global_registry)
 
     assert result["ok"] is True
     assert result["changed"] is False
@@ -643,13 +629,7 @@ def test_upgrade_retires_stored_activation_alias_before_stop(
     assert source_registry.read_bytes() == before
     upgrade_goal_activation_registries([source_registry, global_registry], execute=True)
 
-    stopped = set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    stopped = _stop_goal(global_registry)
 
     assert stopped["ok"] is True
     source_goal = _goal(source_registry)
@@ -1114,13 +1094,7 @@ def test_delete_stopped_goal_removes_source_and_global(
     connected_registries: tuple[Path, Path],
 ) -> None:
     source_registry, global_registry = connected_registries
-    set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    _stop_goal(global_registry)
 
     preview = delete_stopped_goal(
         registry_path=global_registry,
@@ -1299,13 +1273,7 @@ def test_owner_confirmed_typed_action_deletes_stopped_goal(
     connected_registries: tuple[Path, Path], tmp_path: Path,
 ) -> None:
     source_registry, global_registry = connected_registries
-    set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    _stop_goal(global_registry)
     service = ChatActionService(
         store=ChatActionStore(tmp_path / "actions"),
         registry_path=global_registry,
@@ -1514,13 +1482,7 @@ def test_owner_confirmed_typed_action_rejects_stale_delete_without_writing(
     connected_registries: tuple[Path, Path], tmp_path: Path,
 ) -> None:
     source_registry, global_registry = connected_registries
-    set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    _stop_goal(global_registry)
     service = ChatActionService(
         store=ChatActionStore(tmp_path / "actions"),
         registry_path=global_registry,
@@ -1825,13 +1787,7 @@ def test_delete_stopped_goal_rechecks_source_inside_write_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source_registry, global_registry = connected_registries
-    set_goal_activation_state(
-        registry_path=global_registry,
-        goal_id="goal-one",
-        state="stopped",
-        actor_kind="owner",
-        execute=True,
-    )
+    _stop_goal(global_registry)
     preview = delete_stopped_goal(
         registry_path=global_registry,
         goal_id="goal-one",

@@ -1395,6 +1395,20 @@ def test_native_controller_cli_guard_preserves_reads_and_other_goals(
     assert retirement["operation"] == "retire-global-goal"
 
 
+def _run_goal_pro(tmp_path, control, factory):
+    return run_native_goal(
+        tmp_path,
+        _native_context(tmp_path),
+        mode="goal-pro",
+        permission_mode="auto",
+        max_duration_secs=60,
+        controller_timeout_secs=120,
+        kunluncode_bin="/usr/bin/kunluncode",
+        control_plane=control,
+        client_factory=factory,
+    )
+
+
 def test_native_goal_pro_commits_only_after_verified_terminal_state(
     tmp_path: Path,
 ) -> None:
@@ -1406,17 +1420,7 @@ def test_native_goal_pro_commits_only_after_verified_terminal_state(
         clients.append(client)
         return client
 
-    result = run_native_goal(
-        tmp_path,
-        _native_context(tmp_path),
-        mode="goal-pro",
-        permission_mode="auto",
-        max_duration_secs=60,
-        controller_timeout_secs=120,
-        kunluncode_bin="/usr/bin/kunluncode",
-        control_plane=control,
-        client_factory=factory,
-    )
+    result = _run_goal_pro(tmp_path, control, factory)
 
     assert result["status"] == "committed"
     assert control.calls == [
@@ -1474,17 +1478,7 @@ def test_native_goal_prepares_released_execution_before_model_launch(
         clients.append(client)
         return client
 
-    result = run_native_goal(
-        tmp_path,
-        _native_context(tmp_path),
-        mode="goal-pro",
-        permission_mode="auto",
-        max_duration_secs=60,
-        controller_timeout_secs=120,
-        kunluncode_bin="/usr/bin/kunluncode",
-        control_plane=control,
-        client_factory=factory,
-    )
+    result = _run_goal_pro(tmp_path, control, factory)
 
     assert result["status"] == "committed"
     assert control.calls[:3] == [
@@ -1709,17 +1703,7 @@ def test_native_goal_resumes_the_same_thread_and_goal_after_interruption(
         clients.append(client)
         return client
 
-    result = run_native_goal(
-        tmp_path,
-        _native_context(tmp_path),
-        mode="goal-pro",
-        permission_mode="auto",
-        max_duration_secs=60,
-        controller_timeout_secs=120,
-        kunluncode_bin="/usr/bin/kunluncode",
-        control_plane=control,
-        client_factory=factory,
-    )
+    result = _run_goal_pro(tmp_path, control, factory)
 
     assert result["status"] == "committed"
     assert result["recovered"] is True
@@ -1751,17 +1735,7 @@ def test_native_goal_does_not_duplicate_work_when_recorded_thread_cannot_resume(
         return client
 
     with pytest.raises(KunlunAppServerError, match="recorded thread is unavailable"):
-        run_native_goal(
-            tmp_path,
-            _native_context(tmp_path),
-            mode="goal-pro",
-            permission_mode="auto",
-            max_duration_secs=60,
-            controller_timeout_secs=120,
-            kunluncode_bin="/usr/bin/kunluncode",
-            control_plane=control,
-            client_factory=factory,
-        )
+        _run_goal_pro(tmp_path, control, factory)
 
     assert clients[0].calls == ["initialize", "resume:thread-existing"]
     assert not any(call.startswith("record:") for call in control.calls)
@@ -1792,17 +1766,7 @@ def test_native_goal_pro_rejects_complete_without_verifier_pass(
         return client
 
     with pytest.raises(KunlunNativeGoalRuntimeError, match="accepted terminal"):
-        run_native_goal(
-            tmp_path,
-            _native_context(tmp_path),
-            mode="goal-pro",
-            permission_mode="auto",
-            max_duration_secs=60,
-            controller_timeout_secs=120,
-            kunluncode_bin="/usr/bin/kunluncode",
-            control_plane=control,
-            client_factory=factory,
-        )
+        _run_goal_pro(tmp_path, control, factory)
 
     assert "record:goal-pro" not in control.calls
     assert "complete:todo-native-1" not in control.calls

@@ -769,6 +769,17 @@ def test_lifecycle_is_quiet_when_not_configured(tmp_path: Path) -> None:
     assert runner.calls == []
 
 
+def _reply_to_fixture_message(project, config, runner):
+    return reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id="om_reaction_fixture",
+        text="处理完成",
+        execute=True,
+        runner=runner,
+    )
+
+
 def test_verified_reply_removes_processing_reaction(tmp_path: Path) -> None:
     config, inbox, project = _fixture(tmp_path)
     record_lark_inbox_reaction(
@@ -780,14 +791,7 @@ def test_verified_reply_removes_processing_reaction(tmp_path: Path) -> None:
     )
     runner = ReplyRunner()
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="处理完成",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_fixture_message(project, config, runner)
 
     assert result["ok"] is True
     assert result["status"] == "sent_verified"
@@ -858,14 +862,7 @@ def test_source_context_reply_stays_in_existing_topic(tmp_path: Path) -> None:
     event_path.write_text(json.dumps(event), encoding="utf-8")
     runner = ReplyRunner()
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="处理完成",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_fixture_message(project, config, runner)
 
     assert result["ok"] is True
     assert result["placement"] == "source_thread"
@@ -908,14 +905,7 @@ def test_reply_retries_transient_bot_identity_verification(tmp_path: Path) -> No
     config, _, project = _fixture(tmp_path, lifecycle=False)
     runner = ReplyRunner(auth_failures=1)
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="处理完成",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_fixture_message(project, config, runner)
 
     assert result["ok"] is True
     assert result["status"] == "sent_verified"
@@ -931,14 +921,7 @@ def test_reply_fails_closed_after_bounded_bot_identity_retries(
     config, _, project = _fixture(tmp_path, lifecycle=False)
     runner = ReplyRunner(auth_failures=3)
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="处理完成",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_fixture_message(project, config, runner)
 
     assert result["ok"] is False
     assert result["status"] == "gate_required"
@@ -1649,14 +1632,7 @@ def test_unverified_reply_preserves_processing_reaction(tmp_path: Path) -> None:
     )
     runner = ReplyRunner(matching_readback=False)
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="处理完成",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_fixture_message(project, config, runner)
 
     assert result["ok"] is False
     assert result["status"] == "sent_unverified"
@@ -1682,14 +1658,7 @@ def test_verified_reply_reports_retryable_cleanup_failure(
     )
     runner = ReplyRunner(fail_reaction_delete=True)
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="处理完成",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_fixture_message(project, config, runner)
 
     assert result["ok"] is False
     assert result["status"] == "sent_verified_cleanup_pending"

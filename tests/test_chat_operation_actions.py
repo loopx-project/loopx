@@ -561,6 +561,16 @@ def test_agent_executor_invalid_binding_is_a_bounded_validation_error(
     assert (store.path.read_bytes() if store.path.exists() else None) == before
 
 
+def _consume_operation(runtime, service, args):
+    return agent_operation_action(
+        runtime,
+        service.registry_path,
+        action="consume",
+        consumption_id="attempt-1",
+        **args,
+    )
+
+
 def test_agent_handoff_requires_confirmation_and_original_session(
     tmp_path: Path,
 ) -> None:
@@ -583,13 +593,7 @@ def test_agent_handoff_requires_confirmation_and_original_session(
             **{**args, "actor": {**EXECUTION_ACTOR, "thread_id": "thread-other"}},
         )
     with pytest.raises(ActionConflictError, match="authenticated confirmation"):
-        agent_operation_action(
-            runtime,
-            service.registry_path,
-            action="consume",
-            consumption_id="attempt-1",
-            **args,
-        )
+        _consume_operation(runtime, service, args)
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
@@ -827,13 +831,7 @@ def test_agent_result_is_bound_to_one_consumed_operation(
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    consumed = agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    consumed = _consume_operation(runtime, service, args)
     outcome = {**_agent_result(proposal, consumed["consumption_id"]), field: value}
     before = store.path.read_bytes()
     with pytest.raises(ActionConflictError):
@@ -850,13 +848,7 @@ def test_unknown_result_never_grants_resubmission_and_late_evidence_does_not_req
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    _consume_operation(runtime, service, args)
     registry = json.loads(service.registry_path.read_text())
     registry["goals"][0]["activation"] = build_goal_activation(
         state="stopped",
@@ -899,25 +891,13 @@ def test_unknown_result_stays_in_original_inbox_past_expiry_until_bound_reconcil
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    _consume_operation(runtime, service, args)
     unknown = _agent_result(proposal, "attempt-1", result="submission_unknown")
     report = agent_operation_action(
         runtime, service.registry_path, action="report", outcome=unknown, **args
     )
     assert report["status"] == "submission_unknown" and report["needs_reconciliation"]
-    assert agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )["needs_reconciliation"]
+    assert _consume_operation(runtime, service, args)["needs_reconciliation"]
     for _ in range(2):
         assert (
             pending(runtime, GOAL_ID, EXECUTION_ACTOR["agent_id"])[
@@ -998,13 +978,7 @@ def test_replacement_session_reconciles_under_its_current_binding_without_recons
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    _consume_operation(runtime, service, args)
     unknown = _agent_result(proposal, "attempt-1", result="submission_unknown")
     agent_operation_action(
         runtime, service.registry_path, action="report", outcome=unknown, **args
@@ -1123,13 +1097,7 @@ def test_recovery_binding_revocation_cannot_split_report_validation_from_commit(
     proposal = _claim_agent_operation(service, store)
     runtime = store.root.parent.parent
     args = dict(proposal_id=proposal["proposal_id"], actor=EXECUTION_ACTOR)
-    agent_operation_action(
-        runtime,
-        service.registry_path,
-        action="consume",
-        consumption_id="attempt-1",
-        **args,
-    )
+    _consume_operation(runtime, service, args)
     unknown = _agent_result(proposal, "attempt-1", result="submission_unknown")
     if stage == "reconciled":
         agent_operation_action(

@@ -67,6 +67,16 @@ def _set_signal_source_policy(runtime, session: dict, binding: dict, *, goal_id:
     })
 
 
+def _mark_watch_due(runtime, actor, created_todo_id):
+    return edit_local_watch(
+        runtime,
+        actor,
+        created_todo_id,
+        "--next-due-at",
+        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+    )
+
+
 def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     steward, tmp_path, monkeypatch,
 ) -> None:
@@ -131,13 +141,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     assert monitor_row["watch_only"] == "true"
 
     # Make custom monitor due immediately.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
 
     pr_state = {
         "status": "ok",
@@ -292,13 +296,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     assert len([row for row in user_todos_after if str(row.get("title") or "").startswith("[pr-9050-external-review]")]) == 1
 
     # 4. Unchanged poll #2 advances next_due_at cleanly with material_change=False and zero model calls.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     calls_before_poll2 = capture.read_bytes()
     poll2 = pump_steward_monitors(runtime)
     assert len(poll2) == 1
@@ -316,13 +314,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
 
     # 5. Unavailable external probe fails closed without corrupting result_hash or waking model.
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {"status": "unavailable", "repository": repo})
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     calls_before_poll3 = capture.read_bytes()
     poll3 = pump_steward_monitors(runtime)
     assert len(poll3) == 1
@@ -403,13 +395,7 @@ def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos
     persisted_scope = json.loads(scope_file.read_text(encoding="utf-8"))
     assert persisted_scope == preview["normalized_parameters"]["signal_scope"]
 
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
 
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
     from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
@@ -639,13 +625,7 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
     })
     assert preview["status"] == "preview_ready"
     created_todo_id = actions.apply(preview["proposal_id"])["proposal"]["receipt"]["resource_ids"]["todo_id"]
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
 
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
     from loopx.capabilities.native_chat.steward_monitor import (
@@ -1106,13 +1086,7 @@ def route(params):
         runtime.adapters.pop(sid).close_session()
 
     # Turn 1: settle first advancement so periodic_review_due threshold=1 is reached.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
         "status": "ok", "repository": repo, "items": [_pr_item(9101)],
     })
@@ -1122,13 +1096,7 @@ def route(params):
     assert first_adv_done["response"]["native_loopx"]["status"] == "committed"
 
     # Turn 2: new material change creates a second advancement Todo while periodic_review_due is active.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
         "status": "ok", "repository": repo, "items": [_pr_item(9102)],
     })
@@ -1442,13 +1410,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
         }
 
     # Turn 1: settle first advancement so periodic_review_due threshold=1 is reached.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
         "status": "ok", "repository": repo, "items": [_pr_item(9101)],
     })
@@ -1458,13 +1420,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
     assert first_adv["response"]["native_loopx"]["status"] == "committed"
 
     # Turn 2: inline .replan + resumed primary advancement on AntigravityAdapter must keep sole native_result.
-    edit_local_watch(
-        runtime,
-        actor,
-        created_todo_id,
-        "--next-due-at",
-        (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
+    _mark_watch_due(runtime, actor, created_todo_id)
     monkeypatch.setattr(monitor_mod, "_observe_github_repository_prs", lambda repo: {
         "status": "ok", "repository": repo, "items": [_pr_item(9102)],
     })

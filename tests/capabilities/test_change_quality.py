@@ -261,6 +261,18 @@ def test_result_rejects_legacy_lens_table(tmp_path: Path) -> None:
         )
 
 
+def _record_app_change_receipt(registry, runtime_root, repo, result_path):
+    return record_change_quality_receipt(
+        registry_path=registry,
+        runtime_root=runtime_root,
+        goal_id=GOAL_ID,
+        repo_path=repo,
+        result_path=result_path,
+        base_ref="HEAD",
+        execute=True,
+    )
+
+
 def test_sparse_result_derives_inactive_guardrails_without_agent_rows(
     tmp_path: Path,
 ) -> None:
@@ -271,15 +283,7 @@ def test_sparse_result_derives_inactive_guardrails_without_agent_rows(
         tmp_path / "sparse.json",
         prepared["scope"]["scope_fingerprint"],
     )
-    recorded = record_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        result_path=result_path,
-        base_ref="HEAD",
-        execute=True,
-    )
+    recorded = _record_app_change_receipt(registry, runtime_root, repo, result_path)
 
     assert recorded["decision"] == "pass"
     guardrails = recorded["receipt"]["guardrails"]
@@ -463,15 +467,7 @@ def test_verification_revalidates_stored_result_semantics(tmp_path: Path) -> Non
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
     )
-    recorded = record_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        result_path=result_path,
-        base_ref="HEAD",
-        execute=True,
-    )
+    recorded = _record_app_change_receipt(registry, runtime_root, repo, result_path)
     receipt_path = Path(recorded["receipt_path"])
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     del receipt["result"]["reuse"]
@@ -496,15 +492,7 @@ def test_verification_rejects_v1_receipt(tmp_path: Path) -> None:
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
     )
-    recorded = record_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        result_path=result_path,
-        base_ref="HEAD",
-        execute=True,
-    )
+    recorded = _record_app_change_receipt(registry, runtime_root, repo, result_path)
     legacy_receipt = dict(recorded["receipt"])
     legacy_receipt["schema_version"] = "change_quality_receipt_v1"
     legacy_receipt["result"]["schema_version"] = "change_quality_agent_result_v1"
@@ -536,15 +524,7 @@ def test_exact_scope_receipt_becomes_stale_after_any_diff_change(
         prepared["scope"]["scope_fingerprint"],
     )
 
-    recorded = record_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        result_path=result_path,
-        base_ref="HEAD",
-        execute=True,
-    )
+    recorded = _record_app_change_receipt(registry, runtime_root, repo, result_path)
     verified = verify_change_quality_receipt(
         registry_path=registry,
         runtime_root=runtime_root,
@@ -658,15 +638,7 @@ def test_receipt_identity_is_stable_from_repository_subdirectories(
         tmp_path / "result.json",
         prepared["scope"]["scope_fingerprint"],
     )
-    record_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        result_path=result_path,
-        base_ref="HEAD",
-        execute=True,
-    )
+    _record_app_change_receipt(registry, runtime_root, repo, result_path)
 
     verified = verify_change_quality_receipt(
         registry_path=registry,
@@ -731,15 +703,7 @@ def test_unresolved_blocker_cannot_produce_passing_receipt(
         ],
     )
 
-    recorded = record_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        result_path=result_path,
-        base_ref="HEAD",
-        execute=True,
-    )
+    recorded = _record_app_change_receipt(registry, runtime_root, repo, result_path)
     assert recorded["ok"] is False
     assert recorded["decision"] == "fail"
     assert recorded["unresolved_blockers"] == ["required-validation-failed"]

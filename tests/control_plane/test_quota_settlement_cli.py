@@ -4940,16 +4940,8 @@ def test_todo_guard_defers_replan_obligation_created_after_admission(
     assert refresh["turn_instance_id"] == identity["turn_instance_id"]
 
 
-def test_legacy_todo_guard_keeps_current_replan_gate_strict(
-    tmp_path: Path,
-) -> None:
-    project, runtime, registry_path = _write_fixture(tmp_path)
-    _configure_selected_todo_replan_fixture(project, registry_path)
-    _initialize_git_checkout(project)
-    turn_instance_id = "turn-legacy-replan-guard"
-
-    _initialize_fixture_authority(project, runtime)
-    guard_rc, guard = _run_cli(
+def _check_codex_quota(registry_path, runtime, turn_instance_id):
+    return _run_cli(
         registry_path,
         runtime,
         "quota",
@@ -4962,6 +4954,18 @@ def test_legacy_todo_guard_keeps_current_replan_gate_strict(
         "--turn-instance-id",
         turn_instance_id,
     )
+
+
+def test_legacy_todo_guard_keeps_current_replan_gate_strict(
+    tmp_path: Path,
+) -> None:
+    project, runtime, registry_path = _write_fixture(tmp_path)
+    _configure_selected_todo_replan_fixture(project, registry_path)
+    _initialize_git_checkout(project)
+    turn_instance_id = "turn-legacy-replan-guard"
+
+    _initialize_fixture_authority(project, runtime)
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
 
@@ -7119,19 +7123,7 @@ def test_todoless_autonomous_replan_settles_quota_refresh_spend_chain(
     _initialize_fixture_authority(project, runtime)
     turn_instance_id = "turn-autonomous-replan-settlement-1"
 
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
 
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
@@ -7253,19 +7245,7 @@ def test_todoless_autonomous_replan_settles_quota_refresh_spend_chain(
     assert replay["appended"] is False
     assert _spend_run_count(runtime) == 1
 
-    settled_rc, settled = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    settled_rc, settled = _check_codex_quota(registry_path, runtime, turn_instance_id)
 
     assert settled_rc == 0, settled
     assert settled["decision"] == "skip", settled
@@ -7451,19 +7431,7 @@ def test_todoless_blocked_replan_settles_read_only_external_evidence_without_wor
     turn_instance_id = "turn-autonomous-replan-blocked-external-evidence"
 
     _initialize_fixture_authority(project, runtime)
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
 
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
@@ -7705,19 +7673,7 @@ def test_autonomous_replan_semantic_delta_keeps_accountable_receipt_chain(
     turn_instance_id = "turn-autonomous-replan-semantic-1"
 
     _initialize_fixture_authority(project, runtime, provider=provider)
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
     assert guard["selected_todo"]["todo_id"] == SELECTED_REPLAN_TODO_ID
@@ -7904,19 +7860,7 @@ def test_open_replan_rejects_missing_semantic_delta_before_durable_write(
     turn_instance_id = "turn-autonomous-replan-noop-1"
 
     _initialize_fixture_authority(project, runtime)
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        turn_instance_id,
-    )
+    guard_rc, guard = _check_codex_quota(registry_path, runtime, turn_instance_id)
     assert guard_rc == 0, guard
     assert guard["decision"] == "autonomous_replan_required", guard
     assert guard["selected_todo"]["todo_id"] == SELECTED_REPLAN_TODO_ID

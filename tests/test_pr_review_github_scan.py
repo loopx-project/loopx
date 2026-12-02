@@ -1561,6 +1561,17 @@ def test_community_feedback_and_aged_backlog_precede_remaining_queue(
     ]
 
 
+def _review_open_pr(row):
+    return pr_review_module.build_pr_review_packet(
+        pull_requests=[row],
+        repository="owner/repo",
+        limit=10,
+        source="fixture",
+        state_filter="open",
+        reviewer_login="maintainer",
+    )
+
+
 def test_request_changes_after_current_head_is_not_community_feedback(
     monkeypatch,
 ) -> None:
@@ -1582,14 +1593,7 @@ def test_request_changes_after_current_head_is_not_community_feedback(
         ],
     )
 
-    item = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    item = _review_open_pr(row)["pull_requests"][0]
 
     assert item["community_feedback_ready"] is False
     assert item["scheduling_lane"] == "composite_remaining"
@@ -1616,14 +1620,7 @@ def test_review_conclusion_requires_format_exact_head_and_formal_state(
         }
     ]
 
-    invalid = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    invalid = _review_open_pr(row)["pull_requests"][0]
     assert invalid["review_conclusion"]["status"] == "invalid"
     assert (
         invalid["review_conclusion"]["schema_version"]
@@ -1636,39 +1633,18 @@ def test_review_conclusion_requires_format_exact_head_and_formal_state(
     assert invalid["review_action_kind"] == "review_pull_request_exact_head"
 
     row["reviews"][0]["state"] = "APPROVED"
-    valid = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    valid = _review_open_pr(row)["pull_requests"][0]
     assert valid["review_conclusion"]["status"] == "valid"
     assert valid["review_action_kind"] == "qualify_pull_request_merge_readiness"
 
     row["reviews"][0]["body"] = "<!--\n" + _full_review_body(head) + "\n-->"
-    hidden = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    hidden = _review_open_pr(row)["pull_requests"][0]
     assert hidden["review_conclusion"]["status"] == "invalid"
     assert hidden["review_action_kind"] == "review_pull_request_exact_head"
 
     row["reviews"][0]["body"] = _full_review_body(head)
     row["reviews"][0]["author"] = {"login": "peer-reviewer"}
-    peer_valid = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    peer_valid = _review_open_pr(row)["pull_requests"][0]
     assert peer_valid["review_conclusion"]["status"] == "valid"
     assert peer_valid["review_conclusion"]["reviewer"] == "peer-reviewer"
 
@@ -1699,25 +1675,11 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
         },
     ]
 
-    latest_invalid = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    latest_invalid = _review_open_pr(row)["pull_requests"][0]
     assert latest_invalid["review_conclusion"]["status"] == "invalid"
 
     row["reviews"] = row["reviews"][:1]
-    valid_fallback = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    valid_fallback = _review_open_pr(row)["pull_requests"][0]
     assert valid_fallback["review_conclusion"]["status"] == "valid"
     # Merge readiness follows the typed verdict, not GitHub's review state: an
     # author-owned approval is COMMENTED because the platform blocks
@@ -1740,14 +1702,7 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
             "submittedAt": "2026-08-18T10:30:00Z",
         }
     ]
-    blocking_fallback = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    blocking_fallback = _review_open_pr(row)["pull_requests"][0]
     assert blocking_fallback["review_conclusion"]["status"] == "valid"
     assert blocking_fallback["review_conclusion"]["state"] == "COMMENTED"
     assert blocking_fallback["review_action_kind"] is None
@@ -1757,14 +1712,7 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
         verdict="REQUEST_CHANGES",
         author_fallback=False,
     )
-    untitled_blocking_fallback = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    untitled_blocking_fallback = _review_open_pr(row)["pull_requests"][0]
     assert untitled_blocking_fallback["review_conclusion"]["status"] == "invalid"
     assert (
         "author_owned_review_missing_titled_commented_fallback"
@@ -1780,14 +1728,7 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
             "submittedAt": "2026-08-18T10:45:00Z",
         }
     ]
-    mismatched_peer_verdict = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    mismatched_peer_verdict = _review_open_pr(row)["pull_requests"][0]
     assert mismatched_peer_verdict["review_conclusion"]["status"] == "invalid"
     assert (
         "review_state_verdict_mismatch"
@@ -1812,14 +1753,7 @@ def test_latest_review_and_author_owned_fallback_are_enforced(monkeypatch) -> No
             "submittedAt": "2026-08-18T11:00:00Z",
         }
     )
-    ordinary_comment = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    ordinary_comment = _review_open_pr(row)["pull_requests"][0]
     assert ordinary_comment["review_conclusion"]["status"] == "valid"
     # The later COMMENTED note is not a conclusion, so the earlier valid
     # author-owned approval still binds the current head and still owes the
@@ -2069,14 +2003,7 @@ def test_community_author_self_review_does_not_satisfy_maintainer_queue(
         }
     ]
 
-    self_review_only = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    self_review_only = _review_open_pr(row)["pull_requests"][0]
 
     assert self_review_only["review_conclusion"]["status"] == "invalid"
     assert (
@@ -2094,14 +2021,7 @@ def test_community_author_self_review_does_not_satisfy_maintainer_queue(
             "submittedAt": "2026-08-18T10:00:00Z",
         }
     )
-    independently_reviewed = pr_review_module.build_pr_review_packet(
-        pull_requests=[row],
-        repository="owner/repo",
-        limit=10,
-        source="fixture",
-        state_filter="open",
-        reviewer_login="maintainer",
-    )["pull_requests"][0]
+    independently_reviewed = _review_open_pr(row)["pull_requests"][0]
 
     assert independently_reviewed["review_conclusion"]["status"] == "valid"
     assert independently_reviewed["review_conclusion"]["reviewer"] == "maintainer"

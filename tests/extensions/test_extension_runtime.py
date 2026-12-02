@@ -859,6 +859,16 @@ def test_runtime_entrypoint_identity_binds_selected_python_artifact(
     assert changed.identity != verified.identity
 
 
+def _resolve_preference_binding(state_file):
+    return resolve_extension_binding(
+        "test-semantic-extension",
+        state_file=state_file,
+        capability_id="semantic-preference",
+        protocol="semantic_preference_provider_v0",
+        permission="semantic_preference.read",
+    )
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shebang lifecycle fixture")
 def test_catalog_invalidates_doctor_when_selected_python_artifact_changes(
     tmp_path: Path,
@@ -892,13 +902,7 @@ def test_catalog_invalidates_doctor_when_selected_python_artifact_changes(
     stale = extension_catalog_entries(state_file=state_file)
     assert stale[0]["provider"]["ready"] is False
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
 
 
 def test_runtime_identity_binds_declared_view_validator_reference(
@@ -1409,13 +1413,7 @@ def test_install_disable_upgrade_and_rollback_preserve_verified_binding(
             state_file=state_file,
             required_permissions=["semantic_preference.write"],
         )
-    binding = resolve_extension_binding(
-        "test-semantic-extension",
-        state_file=state_file,
-        capability_id="semantic-preference",
-        protocol="semantic_preference_provider_v0",
-        permission="semantic_preference.read",
-    )
+    binding = _resolve_preference_binding(state_file)
     assert binding["argv"] == [str(provider)]
     assert binding["timeout_seconds"] == 5
 
@@ -1431,13 +1429,7 @@ def test_install_disable_upgrade_and_rollback_preserve_verified_binding(
             state_file=state_file,
         )
     with pytest.raises(ValueError, match="is disabled"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
 
     enabled = enable_extension(
         "test-semantic-extension",
@@ -1446,13 +1438,7 @@ def test_install_disable_upgrade_and_rollback_preserve_verified_binding(
     )
     assert enabled["changed"] is True
     assert enabled["doctor"]["verified"] is True
-    assert resolve_extension_binding(
-        "test-semantic-extension",
-        state_file=state_file,
-        capability_id="semantic-preference",
-        protocol="semantic_preference_provider_v0",
-        permission="semantic_preference.read",
-    )["argv"] == [str(provider)]
+    assert _resolve_preference_binding(state_file)["argv"] == [str(provider)]
     already_enabled = enable_extension(
         "test-semantic-extension",
         state_file=state_file,
@@ -1574,13 +1560,7 @@ def test_installed_snapshot_fails_closed_when_the_runtime_api_moves(
     with pytest.raises(ValueError, match="requires LoopX extension API `>=1,<2`, but this runtime provides `2`"):
         resolve_extension_activation("test-semantic-extension", state_file=state_file)
     with pytest.raises(ValueError, match="requires LoopX extension API"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
     optional = resolve_optional_capability_binding(
         state_file=state_file,
         capability_id="semantic-preference",
@@ -1938,13 +1918,7 @@ def test_failed_executed_doctor_rejects_current_artifact(
     assert extension_status(state_file=state_file)["extensions"][0]["doctor_verified"] is False
     assert "doctor_verified_entrypoint_identity" not in entry
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
 
 
 def test_enabled_extension_doctor_batch_migrates_stale_identity(
@@ -2033,26 +2007,14 @@ def test_executed_doctor_rebinds_revision_only_legacy_proof(tmp_path: Path) -> N
     state_file.write_text(json.dumps(state), encoding="utf-8")
 
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
     repaired = doctor_installed_extension(
         "test-semantic-extension",
         state_file=state_file,
         execute=True,
     )
     assert repaired["verified"] is True
-    assert resolve_extension_binding(
-        "test-semantic-extension",
-        state_file=state_file,
-        capability_id="semantic-preference",
-        protocol="semantic_preference_provider_v0",
-        permission="semantic_preference.read",
-    )["argv"] == [str(provider)]
+    assert _resolve_preference_binding(state_file)["argv"] == [str(provider)]
 
 
 @pytest.mark.parametrize("replacement", ["missing", "changed"])
@@ -2090,13 +2052,7 @@ def test_binding_rejects_missing_or_replaced_entrypoint(
             state_file=state_file,
         )
     with pytest.raises(ValueError, match="doctor readiness is stale"):
-        resolve_extension_binding(
-            "test-semantic-extension",
-            state_file=state_file,
-            capability_id="semantic-preference",
-            protocol="semantic_preference_provider_v0",
-            permission="semantic_preference.read",
-        )
+        _resolve_preference_binding(state_file)
 
 
 def test_runtime_permission_must_be_declared_by_manifest(tmp_path: Path) -> None:

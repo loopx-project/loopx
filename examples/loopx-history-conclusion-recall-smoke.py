@@ -444,12 +444,8 @@ def _case_export_write_failure_preserves_prior_owned_corpus(
     _assert_corpus_unchanged(goal_out, manifest_path, prior_manifest, prior_documents)
 
 
-def _case_export_publish_failure_rolls_back_prior_owned_corpus(
-    tmp_path: Path, monkeypatch
-) -> None:
-    out = tmp_path / "out"
-    goal = "rollback"
-    first = _export_runs(
+def _export_prior_conclusion(tmp_path, monkeypatch, goal):
+    return _export_runs(
         tmp_path,
         monkeypatch,
         goal_id=goal,
@@ -461,6 +457,14 @@ def _case_export_publish_failure_rolls_back_prior_owned_corpus(
             }
         ],
     )
+
+
+def _case_export_publish_failure_rolls_back_prior_owned_corpus(
+    tmp_path: Path, monkeypatch
+) -> None:
+    out = tmp_path / "out"
+    goal = "rollback"
+    first = _export_prior_conclusion(tmp_path, monkeypatch, goal)
     goal_out, manifest_path, prior_manifest, prior_documents = _corpus_snapshot(first)
 
     monkeypatch.setattr(
@@ -511,18 +515,7 @@ def _case_export_recovers_backup_only_interrupted_publication(
     tmp_path: Path, monkeypatch
 ) -> None:
     goal = "recover-backup"
-    first = _export_runs(
-        tmp_path,
-        monkeypatch,
-        goal_id=goal,
-        runs=[
-            {
-                "classification": "prior",
-                "generated_at": "2026-08-04T01:02:03Z",
-                "recommended_action": "published prior conclusion",
-            }
-        ],
-    )
+    first = _export_prior_conclusion(tmp_path, monkeypatch, goal)
     corpus_out = Path(first["local_receipt"]["out_dir"])
     goal_root = corpus_out.parent
     foreign = goal_root / "foreign.md"
@@ -555,18 +548,7 @@ def _case_export_cleans_backup_when_live_is_valid(
     tmp_path: Path, monkeypatch
 ) -> None:
     goal = "recover-live-backup"
-    result = _export_runs(
-        tmp_path,
-        monkeypatch,
-        goal_id=goal,
-        runs=[
-            {
-                "classification": "prior",
-                "generated_at": "2026-08-04T01:02:03Z",
-                "recommended_action": "published prior conclusion",
-            }
-        ],
-    )
+    result = _export_prior_conclusion(tmp_path, monkeypatch, goal)
     corpus_out = Path(result["local_receipt"]["out_dir"])
     backup = corpus_out.parent / f".{corpus_out.name}.loopx-backup"
     history_export.shutil.copytree(corpus_out, str(backup))
@@ -591,18 +573,7 @@ def _case_export_defers_until_verified_backup_cleanup(
     tmp_path: Path, monkeypatch
 ) -> None:
     goal = "recover-live-cleanup-retry"
-    result = _export_runs(
-        tmp_path,
-        monkeypatch,
-        goal_id=goal,
-        runs=[
-            {
-                "classification": "prior",
-                "generated_at": "2026-08-04T01:02:03Z",
-                "recommended_action": "published prior conclusion",
-            }
-        ],
-    )
+    result = _export_prior_conclusion(tmp_path, monkeypatch, goal)
     corpus_out, manifest_path, prior_manifest, prior_documents = _corpus_snapshot(
         result
     )
@@ -660,18 +631,7 @@ def _case_export_reports_post_publish_backup_cleanup_failure(
     tmp_path: Path, monkeypatch
 ) -> None:
     goal = "post-publish-cleanup-retry"
-    _export_runs(
-        tmp_path,
-        monkeypatch,
-        goal_id=goal,
-        runs=[
-            {
-                "classification": "prior",
-                "generated_at": "2026-08-04T01:02:03Z",
-                "recommended_action": "published prior conclusion",
-            }
-        ],
-    )
+    _export_prior_conclusion(tmp_path, monkeypatch, goal)
     corpus_out = tmp_path / "out" / goal / "history-conclusions"
     backup = corpus_out.parent / f".{corpus_out.name}.loopx-backup"
     original_rmtree = history_export.shutil.rmtree
@@ -710,18 +670,7 @@ def _case_export_refuses_unowned_backup_when_live_is_valid(
     tmp_path: Path, monkeypatch
 ) -> None:
     goal = "recover-live-unowned-backup"
-    result = _export_runs(
-        tmp_path,
-        monkeypatch,
-        goal_id=goal,
-        runs=[
-            {
-                "classification": "prior",
-                "generated_at": "2026-08-04T01:02:03Z",
-                "recommended_action": "published prior conclusion",
-            }
-        ],
-    )
+    result = _export_prior_conclusion(tmp_path, monkeypatch, goal)
     corpus_out = Path(result["local_receipt"]["out_dir"])
     backup = corpus_out.parent / f".{corpus_out.name}.loopx-backup"
     foreign = backup / "foreign.md"
@@ -754,18 +703,7 @@ def _case_export_recovers_valid_backup_and_preserves_unverified_live(
     tmp_path: Path, monkeypatch
 ) -> None:
     goal = "recover-invalid-live"
-    result = _export_runs(
-        tmp_path,
-        monkeypatch,
-        goal_id=goal,
-        runs=[
-            {
-                "classification": "prior",
-                "generated_at": "2026-08-04T01:02:03Z",
-                "recommended_action": "published prior conclusion",
-            }
-        ],
-    )
+    result = _export_prior_conclusion(tmp_path, monkeypatch, goal)
     corpus_out = Path(result["local_receipt"]["out_dir"])
     backup = corpus_out.parent / f".{corpus_out.name}.loopx-backup"
     unverified_live = corpus_out.parent / f".{corpus_out.name}.loopx-unverified-live"
@@ -798,18 +736,7 @@ def _case_export_fails_closed_when_neither_live_nor_backup_is_valid(
     tmp_path: Path, monkeypatch
 ) -> None:
     goal = "recover-neither-valid"
-    result = _export_runs(
-        tmp_path,
-        monkeypatch,
-        goal_id=goal,
-        runs=[
-            {
-                "classification": "prior",
-                "generated_at": "2026-08-04T01:02:03Z",
-                "recommended_action": "published prior conclusion",
-            }
-        ],
-    )
+    result = _export_prior_conclusion(tmp_path, monkeypatch, goal)
     corpus_out = Path(result["local_receipt"]["out_dir"])
     backup = corpus_out.parent / f".{corpus_out.name}.loopx-backup"
     manifest = corpus_out / ".loopx-history-conclusion-export.json"

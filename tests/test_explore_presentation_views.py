@@ -1176,6 +1176,24 @@ def test_stage_svg_visual_publish_preserves_lane_source_and_remote_marker(
     assert synced["readback"]["observed_marker"] == published_marker
 
 
+def _publish_executive_view(config, projection, tmp_path, bundle, runner):
+    return sync_explore_visual_to_lark(
+        config,
+        projection=projection,
+        visual_sink={
+            "whiteboard_token": "wb_executive_fixture",
+            "view_role": "executive",
+            "renderer": "mermaid",
+        },
+        config_path=tmp_path / "lark-explore.json",
+        semantic_digest=bundle["source_digest"],
+        display_projection=bundle["executive"],
+        view_key="executive",
+        execute=True,
+        runner=runner,
+    )
+
+
 def test_mermaid_visual_publish_reads_back_remote_delivery_marker(tmp_path) -> None:
     projection = _complex_projection()
     config = LarkExploreConfig(base_token="PUBLIC_FIXTURE_BASE")
@@ -1216,21 +1234,7 @@ def test_mermaid_visual_publish_reads_back_remote_delivery_marker(tmp_path) -> N
             "stderr": "",
         }
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert len(calls) == 3
     assert synced["ok"] is True
@@ -1309,21 +1313,7 @@ def test_visual_publish_timeout_blocks_update_without_repeating_host_wait(
         observed_timeouts.append(timeout)
         raise subprocess.TimeoutExpired(args, timeout)
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert observed_timeouts == [10.0]
     assert synced["ok"] is False
@@ -1378,21 +1368,7 @@ def test_mermaid_visual_publish_retries_idempotency_replay_error(tmp_path) -> No
             "stderr": "",
         }
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert synced["ok"] is True
     assert synced["publish_attempt_count"] == 2
@@ -1448,21 +1424,7 @@ def test_mermaid_visual_readback_retries_lark_doc_applying(
             "stderr": "" if payload.get("ok") else json.dumps(payload),
         }
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert synced["ok"] is True
     assert synced["published"] is True
@@ -1521,21 +1483,7 @@ def test_mermaid_visual_readback_retries_until_remote_marker_is_visible(
             "stderr": "",
         }
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert synced["ok"] is True
     assert synced["published"] is True
@@ -1572,21 +1520,7 @@ def test_mermaid_visual_publish_fails_closed_when_remote_marker_is_missing(
             "stderr": "",
         }
 
-    synced = sync_explore_visual_to_lark(
-        config,
-        projection=projection,
-        visual_sink={
-            "whiteboard_token": "wb_executive_fixture",
-            "view_role": "executive",
-            "renderer": "mermaid",
-        },
-        config_path=tmp_path / "lark-explore.json",
-        semantic_digest=bundle["source_digest"],
-        display_projection=bundle["executive"],
-        view_key="executive",
-        execute=True,
-        runner=runner,
-    )
+    synced = _publish_executive_view(config, projection, tmp_path, bundle, runner)
 
     assert synced["ok"] is False
     assert synced["status"] == "publish_unverified"

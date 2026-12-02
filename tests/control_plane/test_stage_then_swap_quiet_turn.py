@@ -806,6 +806,29 @@ def test_benchmark_cost_schema_and_token_capacity_record_telemetry_without_legac
     assert usage["context_policy"]["prefetch_bytes_saved"] == 2600
 
 
+def _plan_isolated_turn(route, turn_id):
+    return _invoke_cli(
+        route,
+        [
+            "turn",
+            "plan",
+            "--goal-id",
+            "loopx-turn-fixture",
+            "--agent-id",
+            "codex-fixture",
+            "--turn-instance-id",
+            turn_id,
+            "--host",
+            "generic-cli",
+            "--execution-mode",
+            "isolated-headless",
+            "--scheduler-owner",
+            "outer_controller",
+            "--include-transaction-detail",
+        ],
+    )
+
+
 def test_quiet_turn_failed_host_does_not_skip_next_turn_records_skip_telemetry_and_detects_conflict(
     tmp_path: Path,
 ) -> None:
@@ -817,26 +840,7 @@ def test_quiet_turn_failed_host_does_not_skip_next_turn_records_skip_telemetry_a
     digest = "9" * 64
 
     def _plan(turn_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                turn_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
+        c, p = _plan_isolated_turn(route, turn_id)
         assert c == 0, p
         return p
 
@@ -1603,26 +1607,7 @@ def test_quiet_turn_never_skips_mandatory_todo_or_breaks_default_off_wait_across
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
     def _plan(turn_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                turn_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
+        c, p = _plan_isolated_turn(route, turn_id)
         assert c == 0, p
         return p
 
@@ -1750,26 +1735,7 @@ def test_quiet_turn_skip_replay_idempotency_and_post_skip_host_guard(
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
     def _plan(turn_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                turn_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
+        c, p = _plan_isolated_turn(route, turn_id)
         assert c == 0, p
         return p
 
@@ -1916,26 +1882,7 @@ def test_quiet_turn_skip_single_store_crash_healing_and_fail_closed_conflicts(
     from loopx.control_plane.turn_driver.executor import run_loopx_turn_once
 
     def _plan(turn_id: str) -> dict:
-        c, p = _invoke_cli(
-            route,
-            [
-                "turn",
-                "plan",
-                "--goal-id",
-                "loopx-turn-fixture",
-                "--agent-id",
-                "codex-fixture",
-                "--turn-instance-id",
-                turn_id,
-                "--host",
-                "generic-cli",
-                "--execution-mode",
-                "isolated-headless",
-                "--scheduler-owner",
-                "outer_controller",
-                "--include-transaction-detail",
-            ],
-        )
+        c, p = _plan_isolated_turn(route, turn_id)
         assert c == 0, p
         return p
 
