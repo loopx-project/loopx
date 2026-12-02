@@ -72,13 +72,13 @@ These are implementation roles, not a new capability catalog or seven services t
 
 [`machine_defaults.py`](../../../loopx/capabilities/todo_replan_cadence/machine_defaults.py) gives Goals without an explicit cadence override review every **6 effective work Turns** and `evidence_conditioned_v1` Stride when machine configuration has not overridden them. Explicit off, machine settings and legacy configuration retain their meanings; the underlying schema's off is not the complete product default. Yardstick independently defaults to false; Explore is off without explicit/machine configuration. Progress-review, Reward Memory, Decision Context and Material Lifecycle retain their activation boundaries.
 
-| In-flight work / inspected head | Reusable direction | Not a fact about this main revision |
-| --- | --- | --- |
-| [C1 #8266](https://github.com/loopx-project/loopx/pull/8266) · `c3cb8b2fe7bf` | Unified work source, capture/reader and recovery. | Complete ordinary writer/consumer cutover. |
-| [Turn #8484](https://github.com/loopx-project/loopx/pull/8484) · `b7e4e01cc423` | Single/dual roles and a unified runtime entry. | Shipped `loopx turn run`, dual-session benefit or default promotion. |
-| [Method operators #8516](https://github.com/loopx-project/loopx/pull/8516) · `5afb98cf8ea8` | Five stages organize six advisory methods over shared measurements/summaries. | Merged operators or Turn execution authority for methodology stages. |
+The replacement inventory was verified against [`6b12a4906eccdc9151de117e13abff69564fdf99`](https://github.com/loopx-project/loopx/commit/6b12a4906eccdc9151de117e13abff69564fdf99).
 
-All three were OPEN when checked. Their reported tests are not this RFC's validation.
+| Original proposal / final head | Replacements at this checkpoint | Remaining qualification |
+| --- | --- | --- |
+| [C1 #8266, closed](https://github.com/loopx-project/loopx/pull/8266#issuecomment-7077914025) · `eb21cab8e2f2` | [Default C1 work contract](https://github.com/loopx-project/loopx/pull/8956), [Complete Turn default and legacy selector retirement](https://github.com/loopx-project/loopx/pull/9176) and [selected-scope native replay across epochs](https://github.com/loopx-project/loopx/pull/8942). | Finish ordinary caller migration and retire replaced writers with named history readers. |
+| [Turn #8484, closed](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928) · `b7e4e01cc423` | [Batch planning](https://github.com/loopx-project/loopx/pull/9090) and [managed Codex Worker writeback isolation](https://github.com/loopx-project/loopx/pull/9129) support the single-Worker path. | Qualify the opt-in Controller/Worker session lifecycle through its actual callers and compare same-budget outcomes before promotion. |
+| [Method operators #8516, closed](https://github.com/loopx-project/loopx/pull/8516#issuecomment-7077915849) · `92c3d38d7adc` | [Todo meta-goal specification](https://github.com/loopx-project/loopx/pull/9209) and [persistence](https://github.com/loopx-project/loopx/pull/9214), the [verifier hook contract](https://github.com/loopx-project/loopx/pull/9262) and [opt-in staged prefetch](https://github.com/loopx-project/loopx/pull/9213) landed under their respective owners. | Qualify adoption and outcomes through each real caller. The Turn lifecycle keeps execution authority. |
 
 ### 4.4 Composition this design adds
 
@@ -170,7 +170,7 @@ Old context-applied receipts still describe context artifacts only. Missing orig
 | Cross-task knowledge and calibration | Reward Memory's `experience_quality.py`, `turn_hooks.py`, `application.py` and `memory_utility.py`; forecast evaluation remains with research experiments and Target/Stride ownership. | Experience references, forecast calibration and policy benefit have separate consumers/evidence. Add needed relations without making recall, the utility reducer or Core another policy scheduler. |
 | Product readback | Existing Goal workspace, work details, research history and CLI. | Original records explain then-visible basis, expectations, feedback, next actual work and unknowns; changed journeys qualify App/CLI and supported Lark. |
 
-Reshape internal APIs for this target and migrate real callers together rather than indefinitely adding adapters to preserve old code. Independently evolving rules keep separate owners. Temporary coexistence must name callers, exit conditions and recovery purposes; a common rule has one owner at completion. Respect #8516's review/merge boundary for its in-flight primitives rather than copying an implementation or prebuilding a mechanism-composer.
+Reshape internal APIs for this target and migrate real callers together rather than indefinitely adding adapters to preserve old code. Independently evolving rules keep separate owners. Temporary coexistence must name callers, exit conditions and recovery purposes; a common rule has one owner at completion. Reuse the scope and owners of the focused replacements for #8516 in §4.3.
 
 **Route A and C1 context readback.** [Route A](monorepo-distribution-split-v0.md#product-and-benchmark-execution) ships Explore orchestration, branch planning and replay in the matching Research wheel. The small kernel owns the existing `explore turn-context` read, including the bounded evidence projection, source Goal and Agent checks, and revision-bound paging. Both new [C1](controller-executor-unified-contract-v0.md#9-validation-and-acceptance) Turns and saved Turn commands use this reader across installation, removal and reinstallation. Without a ready Research wheel, the reader returns existing scoped evidence and its read commands. Optional planning, full summaries and direct Explore recording remain gated on the matching wheel. Page continuations still check the result revision and restart at the first page when the projection changes. The original capture, admission, authorized settlement and evidence ledger retain their existing owners.
 
@@ -787,6 +787,8 @@ Readers preserve the original settlement identity and perform no debit. The
 unchanged runtime at the pinned base and author/composition sources supports
 this path; the obsolete test consumer failed before its reader migration.
 This scripted exercise qualifies the local caller path.
+
+**C1 settlement readback for DSH context folding (author source check).** [The DSH fold](https://github.com/loopx-project/loopx/pull/9503) reads the original Turn with `quota receipt --include-settlement`. On File and SQLite, ordinary CLI calls through a registered global link returned the same verified completion as direct source calls. The read rejected an unavailable source and returned the original receipt after restoration. The same checks exercised a different Turn ID, the default read without settlement detail and unchanged source log bytes.
 
 **Author readback of native feedback on one installed Todo (2026-11-30).** Two native Codex CLI
 0.172.0 Turns with GPT-6.2-Sol ran on SQLite at the [recorded source revision](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b).
