@@ -219,6 +219,9 @@ jobs:
           uv run --extra test python packages/loopx-core/prepare.py \
             --distribution loopx --output "$RUNNER_TEMP/meta-source"
           uv build --wheel "$RUNNER_TEMP/meta-source" --out-dir "$RUNNER_TEMP/meta-dist"
+          uv run --extra test python packages/loopx-core/prepare.py \
+            --distribution loopx-cli-compat --output "$RUNNER_TEMP/cli-compat-source"
+          uv build --wheel "$RUNNER_TEMP/cli-compat-source" --out-dir "$RUNNER_TEMP/meta-dist"
           version_tag=$(python -I -S scripts/release_artifacts.py expected-tag)
           version=${version_tag#v}
           install_root="$RUNNER_TEMP/split-meta-env"
@@ -230,18 +233,20 @@ jobs:
           "$install_root/bin/python" -m pip check
           (
             cd "$RUNNER_TEMP"
-            "$install_root/bin/loopx" --format json doctor --installation-only --deep
-          ) | tee "$RUNNER_TEMP/split-meta-doctor.json"
-          "$install_root/bin/python" -I - "$version" "$RUNNER_TEMP/split-meta-doctor.json" <<'PY'
+            "$install_root/bin/loopx" --format json doctor --installation-only --deep | tee "$RUNNER_TEMP/split-meta-doctor.json"
+            "$install_root/bin/loopx" --format json preset list > "$RUNNER_TEMP/split-meta-presets.json"
+          )
+          "$install_root/bin/python" -I - "$version" "$RUNNER_TEMP/split-meta-doctor.json" "$RUNNER_TEMP/split-meta-presets.json" <<'PY'
           import json
           import sys
           from pathlib import Path
 
-          version, receipt_path = sys.argv[1:]
+          version, receipt_path, preset_path = sys.argv[1:]
           receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
           assert receipt["ok"] and receipt["service_runtime_identity"]["package_version"] == version, receipt
           companions = receipt["companion_distributions"]
           assert {companion["distribution"] for companion in companions} == {
+              "loopx-cli-compat",
               "loopx-workspace",
               "loopx-capability-agent-turn-recall",
               "loopx-capability-benchmark-toolkit",
@@ -253,6 +258,9 @@ jobs:
               companion["installed"] and companion["ready"] and companion["version"] == version
               for companion in companions
           ), companions
+          presets = json.loads(Path(preset_path).read_text(encoding="utf-8"))
+          assert presets["ok"] is True and presets["schema_version"] == "loopx_beginner_preset_picker_v0", presets
+          assert presets["presets"], presets
           PY
 
   codex-provider-routing:
