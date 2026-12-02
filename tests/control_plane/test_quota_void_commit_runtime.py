@@ -269,6 +269,18 @@ def _typed_result(params: dict[str, Any], runtime_root: Path) -> dict[str, Any]:
     }
 
 
+def _void_heartbeat_slot(preview, status):
+    return record_quota_slot_void_from_preview(
+        preview,
+        status,
+        goal_id=GOAL_ID,
+        render_markdown=render_quota_slot_preview_markdown,
+        execute=True,
+        source="heartbeat",
+        reason_summary=REASON,
+    )
+
+
 def test_real_runtime_preserves_public_payloads_and_three_artifact_write(
     tmp_path: Path,
 ) -> None:
@@ -296,15 +308,7 @@ def test_real_runtime_preserves_public_payloads_and_three_artifact_write(
     for key, expected in legacy_record.items():
         assert record[key] == expected, key
 
-    written = record_quota_slot_void_from_preview(
-        preview,
-        status,
-        goal_id=GOAL_ID,
-        render_markdown=render_quota_slot_preview_markdown,
-        execute=True,
-        source="heartbeat",
-        reason_summary=REASON,
-    )
+    written = _void_heartbeat_slot(preview, status)
     assert written["ok"] is True
     assert written["appended"] is True
     assert written["dry_run"] is False
@@ -549,15 +553,7 @@ def test_independent_invocations_against_one_target_append_twice(
             voided_run_generated_at=TARGET_AT,
             before=_decision(2),
         )
-        return record_quota_slot_void_from_preview(
-            preview,
-            status,
-            goal_id=GOAL_ID,
-            render_markdown=render_quota_slot_preview_markdown,
-            execute=True,
-            source="heartbeat",
-            reason_summary=REASON,
-        )
+        return _void_heartbeat_slot(preview, status)
 
     first = append_once()
     second = append_once()
@@ -602,15 +598,7 @@ def test_stale_preview_rejects_an_intervening_index_write(
         ValueError,
         match="compare-and-swap precondition failed",
     ):
-        record_quota_slot_void_from_preview(
-            preview,
-            status,
-            goal_id=GOAL_ID,
-            render_markdown=render_quota_slot_preview_markdown,
-            execute=True,
-            source="heartbeat",
-            reason_summary=REASON,
-        )
+        _void_heartbeat_slot(preview, status)
 
     rows = [
         json.loads(line)
@@ -738,15 +726,7 @@ def test_each_python_facade_uses_one_typed_runtime_request(
     )
     assert len(requests) == 2
 
-    record_quota_slot_void_from_preview(
-        preview,
-        status,
-        goal_id=GOAL_ID,
-        render_markdown=render_quota_slot_preview_markdown,
-        execute=True,
-        source="heartbeat",
-        reason_summary=REASON,
-    )
+    _void_heartbeat_slot(preview, status)
     assert len(requests) == 3
 
     commit_quota_slot_void(

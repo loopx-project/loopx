@@ -204,14 +204,18 @@ def _registry(*, calls: list[str]) -> PeriodicReportAdapterRegistry:
     return registry
 
 
-def _maintenance_report() -> dict[str, Any]:
-    source = build_periodic_report_source_result(
+def _completed_release_notes():
+    return build_periodic_report_source_result(
         source_id="release_notes",
         source_kind="release_activity",
         status="complete",
         observed_at="2026-07-20T00:40:00Z",
         sections=[],
     )
+
+
+def _maintenance_report() -> dict[str, Any]:
+    source = _completed_release_notes()
     return build_periodic_report_document(
         title="Weekly maintenance",
         generated_at="2026-07-20T01:00:00Z",
@@ -566,13 +570,7 @@ def test_registry_rejects_renderer_artifact_for_another_document() -> None:
 
 
 def test_registry_snapshots_document_before_custom_renderer_mutation() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
+    source = _completed_release_notes()
     document = build_periodic_report_document(
         title="Original report",
         generated_at="2026-07-20T01:00:00Z",
@@ -1050,13 +1048,7 @@ def test_adapter_identities_are_canonicalized_for_registration_and_lookup() -> N
     adapter = PeriodicReportSourceAdapter(
         source_id="Release_Notes",
         source_kind="Release_Activity",
-        collect=lambda _: build_periodic_report_source_result(
-            source_id="release_notes",
-            source_kind="release_activity",
-            status="complete",
-            observed_at="2026-07-20T00:40:00Z",
-            sections=[],
-        ),
+        collect=lambda _: _completed_release_notes(),
     )
     registry.register_source(adapter)
 
@@ -1127,13 +1119,7 @@ def test_document_window_uses_chronological_timestamp_order() -> None:
 
 
 def test_archive_bundle_rejects_artifact_for_another_document() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
+    source = _completed_release_notes()
     document = build_periodic_report_document(
         title="Current report",
         generated_at="2026-07-20T01:00:00Z",
@@ -1157,13 +1143,7 @@ def test_archive_bundle_rejects_artifact_for_another_document() -> None:
 
 
 def test_document_rejects_trigger_receipt_for_another_profile() -> None:
-    source = build_periodic_report_source_result(
-        source_id="release_notes",
-        source_kind="release_activity",
-        status="complete",
-        observed_at="2026-07-20T00:40:00Z",
-        sections=[],
-    )
+    source = _completed_release_notes()
     trigger = build_periodic_report_trigger_decision(
         {
             "schema_version": "periodic_report_trigger_request_v0",

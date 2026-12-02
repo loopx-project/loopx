@@ -240,6 +240,13 @@ def test_outbound_feedback_retains_an_unknown_provider_write_without_retry(tmp_p
     assert not (inbox / f"{target}.json").exists()
 
 
+def _message_reactions(inbox):
+    return lark_inbox_reaction_receipts(
+        inbox=inbox,
+        message_id="om_reaction_fixture",
+    )
+
+
 def test_received_reaction_boundary_acknowledges_pending_message_once(
     tmp_path: Path,
 ) -> None:
@@ -273,10 +280,7 @@ def test_received_reaction_boundary_acknowledges_pending_message_once(
     assert duplicate["status"] == "already_received"
     assert created == [("om_reaction_fixture", "Get")]
     assert (
-        lark_inbox_reaction_receipts(
-            inbox=inbox,
-            message_id="om_reaction_fixture",
-        )["received"]["reaction_id"]
+        _message_reactions(inbox)["received"]["reaction_id"]
         == "reaction_Get"
     )
 
@@ -596,24 +600,32 @@ class ReplyRunner:
         raise AssertionError(call)
 
 
-def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
-    config, inbox, project = _fixture(tmp_path)
-    record_lark_inbox_reaction(
+def _record_received_reaction(inbox, *, phase, reaction_id, emoji_type):
+    return record_lark_inbox_reaction(
         inbox=inbox,
         message_id="om_reaction_fixture",
-        phase="received",
-        reaction_id="reaction_Get",
-        emoji_type="Get",
+        phase=phase,
+        reaction_id=reaction_id,
+        emoji_type=emoji_type,
     )
-    runner = ReactionRunner()
 
-    result = mark_lark_event_inbox_processing(
+
+def _mark_message_processing(project, config, *, runner):
+    return mark_lark_event_inbox_processing(
         project=project,
         config_path=config,
         message_id="om_reaction_fixture",
         execute=True,
         runner=runner,
     )
+
+
+def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
+    config, inbox, project = _fixture(tmp_path)
+    _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
+    runner = ReactionRunner()
+
+    result = _mark_message_processing(project, config, runner=runner)
 
     assert result["ok"] is True
     assert result["status"] == "processing"
@@ -623,10 +635,7 @@ def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
     assert runner.calls[1][runner.calls[1].index("--reaction-id") + 1] == (
         "reaction_Get"
     )
-    assert lark_inbox_reaction_receipts(
-        inbox=inbox,
-        message_id="om_reaction_fixture",
-    ) == {
+    assert _message_reactions(inbox) == {
         "processing": {
             "reaction_id": "reaction_OnIt",
             "emoji_type": "OnIt",
@@ -636,41 +645,20 @@ def test_processing_replaces_received_reaction(tmp_path: Path) -> None:
 
 def test_processing_delete_failure_is_retryable(tmp_path: Path) -> None:
     config, inbox, project = _fixture(tmp_path)
-    record_lark_inbox_reaction(
-        inbox=inbox,
-        message_id="om_reaction_fixture",
-        phase="received",
-        reaction_id="reaction_Get",
-        emoji_type="Get",
-    )
+    _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
     failed_runner = ReactionRunner(fail_delete=True)
 
-    failed = mark_lark_event_inbox_processing(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        execute=True,
-        runner=failed_runner,
-    )
+    failed = _mark_message_processing(project, config, runner=failed_runner)
 
     assert failed["ok"] is False
     assert failed["status"] == "cleanup_pending"
     assert failed["blocker"] == "lark_inbox_received_reaction_delete_failed"
     assert set(
-        lark_inbox_reaction_receipts(
-            inbox=inbox,
-            message_id="om_reaction_fixture",
-        )
+        _message_reactions(inbox)
     ) == {"received", "processing"}
 
     retry_runner = ReactionRunner()
-    retried = mark_lark_event_inbox_processing(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        execute=True,
-        runner=retry_runner,
-    )
+    retried = _mark_message_processing(project, config, runner=retry_runner)
 
     assert retried["ok"] is True
     assert retried["created_count"] == 0
@@ -680,34 +668,19 @@ def test_processing_delete_failure_is_retryable(tmp_path: Path) -> None:
 
 def test_delete_retry_accepts_already_absent_reaction(tmp_path: Path) -> None:
     config, inbox, project = _fixture(tmp_path)
-    record_lark_inbox_reaction(
-        inbox=inbox,
-        message_id="om_reaction_fixture",
-        phase="received",
-        reaction_id="reaction_Get",
-        emoji_type="Get",
-    )
+    _record_received_reaction(inbox, phase="received", reaction_id="reaction_Get", emoji_type="Get")
     runner = ReactionRunner(
         fail_delete=True,
         reaction_still_present=False,
     )
 
-    result = mark_lark_event_inbox_processing(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        execute=True,
-        runner=runner,
-    )
+    result = _mark_message_processing(project, config, runner=runner)
 
     assert result["ok"] is True
     assert result["status"] == "processing"
     assert any("list" in call for call in runner.calls)
     assert set(
-        lark_inbox_reaction_receipts(
-            inbox=inbox,
-            message_id="om_reaction_fixture",
-        )
+        _message_reactions(inbox)
     ) == {"processing"}
 
 
@@ -717,13 +690,7 @@ def test_completion_removes_only_recorded_bot_reactions(tmp_path: Path) -> None:
         ("received", "reaction_Get", "Get"),
         ("processing", "reaction_OnIt", "OnIt"),
     ):
-        record_lark_inbox_reaction(
-            inbox=inbox,
-            message_id="om_reaction_fixture",
-            phase=phase,
-            reaction_id=reaction_id,
-            emoji_type=emoji_type,
-        )
+        _record_received_reaction(inbox, phase=phase, reaction_id=reaction_id, emoji_type=emoji_type)
     runner = ReactionRunner()
 
     result = complete_lark_event_inbox_reactions(
@@ -743,10 +710,7 @@ def test_completion_removes_only_recorded_bot_reactions(tmp_path: Path) -> None:
         "reaction_OnIt",
     }
     assert (
-        lark_inbox_reaction_receipts(
-            inbox=inbox,
-            message_id="om_reaction_fixture",
-        )
+        _message_reactions(inbox)
         == {}
     )
 
@@ -755,13 +719,7 @@ def test_lifecycle_is_quiet_when_not_configured(tmp_path: Path) -> None:
     config, _, project = _fixture(tmp_path, lifecycle=False)
     runner = ReactionRunner()
 
-    result = mark_lark_event_inbox_processing(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        execute=True,
-        runner=runner,
-    )
+    result = _mark_message_processing(project, config, runner=runner)
 
     assert result["ok"] is True
     assert result["status"] == "not_configured"
@@ -769,26 +727,24 @@ def test_lifecycle_is_quiet_when_not_configured(tmp_path: Path) -> None:
     assert runner.calls == []
 
 
-def _reply_to_fixture_message(project, config, runner):
+def _reply_to_received_message(project, config, *, text, execute, runner):
     return reply_lark_event_inbox(
         project=project,
         config_path=config,
         message_id="om_reaction_fixture",
-        text="处理完成",
-        execute=True,
+        text=text,
+        execute=execute,
         runner=runner,
     )
 
 
+def _reply_to_fixture_message(project, config, runner):
+    return _reply_to_received_message(project, config, text="处理完成", execute=True, runner=runner)
+
+
 def test_verified_reply_removes_processing_reaction(tmp_path: Path) -> None:
     config, inbox, project = _fixture(tmp_path)
-    record_lark_inbox_reaction(
-        inbox=inbox,
-        message_id="om_reaction_fixture",
-        phase="processing",
-        reaction_id="reaction_OnIt",
-        emoji_type="OnIt",
-    )
+    _record_received_reaction(inbox, phase="processing", reaction_id="reaction_OnIt", emoji_type="OnIt")
     runner = ReplyRunner()
 
     result = _reply_to_fixture_message(project, config, runner)
@@ -801,10 +757,7 @@ def test_verified_reply_removes_processing_reaction(tmp_path: Path) -> None:
     delete_call = next(call for call in runner.calls if "delete" in call)
     assert delete_call[delete_call.index("--reaction-id") + 1] == ("reaction_OnIt")
     assert (
-        lark_inbox_reaction_receipts(
-            inbox=inbox,
-            message_id="om_reaction_fixture",
-        )
+        _message_reactions(inbox)
         == {}
     )
 
@@ -823,14 +776,7 @@ def test_source_context_reply_uses_chat_root_for_top_level_message(
     config.write_text(json.dumps(payload), encoding="utf-8")
     runner = ReplyRunner(readback_text="进展：\n- 第一项\n- 第二项")
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="进展：\n- 第一项\n- 第二项",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_received_message(project, config, text="进展：\n- 第一项\n- 第二项", execute=True, runner=runner)
 
     assert result["ok"] is True
     assert result["format_preflight_passed"] is True
@@ -949,14 +895,7 @@ def test_reply_does_not_retry_permanent_bot_identity_mismatch(
             result["stdout"] = json.dumps(payload)
         return result
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="处理完成",
-        execute=True,
-        runner=mismatched_name,
-    )
+    result = _reply_to_received_message(project, config, text="处理完成", execute=True, runner=mismatched_name)
 
     assert result["ok"] is False
     assert result["blocker"] == "lark_inbox_reply_sender_identity_mismatch"
@@ -971,14 +910,7 @@ def test_reply_rejects_literal_backslash_n_before_provider(tmp_path: Path) -> No
     runner = ReplyRunner()
 
     try:
-        reply_lark_event_inbox(
-            project=project,
-            config_path=config,
-            message_id="om_reaction_fixture",
-            text=r"status:\n- first\n- second",
-            execute=False,
-            runner=runner,
-        )
+        _reply_to_received_message(project, config, text=r"status:\n- first\n- second", execute=False, runner=runner)
     except ValueError as exc:
         assert "literal backslash-n" in str(exc)
     else:
@@ -993,14 +925,7 @@ def test_reply_rejects_literal_notification_mention_before_provider(
     runner = ReplyRunner()
 
     try:
-        reply_lark_event_inbox(
-            project=project,
-            config_path=config,
-            message_id="om_reaction_fixture",
-            text="@PublicReviewer please review",
-            execute=False,
-            runner=runner,
-        )
+        _reply_to_received_message(project, config, text="@PublicReviewer please review", execute=False, runner=runner)
     except ValueError as exc:
         assert "structured <at ...> node" in str(exc)
     else:
@@ -1014,14 +939,7 @@ def test_multiline_readback_must_preserve_line_structure(tmp_path: Path) -> None
     config, _, project = _fixture(tmp_path, lifecycle=False)
     runner = ReplyRunner(readback_text="line one line two")
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="line one\nline two",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_received_message(project, config, text="line one\nline two", execute=True, runner=runner)
 
     assert result["ok"] is False
     assert result["status"] == "sent_unverified"
@@ -1192,13 +1110,10 @@ def test_verified_reply_accepts_provider_token_or_rendered_mention_name(
             ],
         )
 
-        result = reply_lark_event_inbox(
-            project=project,
-            config_path=config,
-            message_id="om_reaction_fixture",
-            text=(
-                '<at open_id="ou_public_reviewer">Public Reviewer</at> please review'
-            ),
+        result = _reply_to_received_message(
+            project,
+            config,
+            text='<at open_id="ou_public_reviewer">Public Reviewer</at> please review',
             execute=True,
             runner=runner,
         )
@@ -1223,11 +1138,10 @@ def test_rendered_mention_name_does_not_override_identity_mismatch(
         ],
     )
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text=('<at open_id="ou_public_reviewer">Public Reviewer</at> please review'),
+    result = _reply_to_received_message(
+        project,
+        config,
+        text='<at open_id="ou_public_reviewer">Public Reviewer</at> please review',
         execute=True,
         runner=runner,
     )
@@ -1243,10 +1157,9 @@ def test_structured_mention_requires_exact_chat_member_before_send(
     config, _, project = _fixture(tmp_path, lifecycle=False)
     runner = ReplyRunner(include_mentioned_member=False)
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
+    result = _reply_to_received_message(
+        project,
+        config,
         text='<at open_id="ou_public_reviewer">Public Reviewer</at> please review',
         execute=True,
         runner=runner,
@@ -1471,14 +1384,7 @@ def test_plain_reply_rejects_unexpected_provider_mention(tmp_path: Path) -> None
         ],
     )
 
-    result = reply_lark_event_inbox(
-        project=project,
-        config_path=config,
-        message_id="om_reaction_fixture",
-        text="please review",
-        execute=True,
-        runner=runner,
-    )
+    result = _reply_to_received_message(project, config, text="please review", execute=True, runner=runner)
 
     assert result["ok"] is False
     assert result["status"] == "sent_unverified"
@@ -1623,13 +1529,7 @@ def test_an_answer_delivery_is_bounded_by_the_provider_not_by_the_notice_length(
 
 def test_unverified_reply_preserves_processing_reaction(tmp_path: Path) -> None:
     config, inbox, project = _fixture(tmp_path)
-    record_lark_inbox_reaction(
-        inbox=inbox,
-        message_id="om_reaction_fixture",
-        phase="processing",
-        reaction_id="reaction_OnIt",
-        emoji_type="OnIt",
-    )
+    _record_received_reaction(inbox, phase="processing", reaction_id="reaction_OnIt", emoji_type="OnIt")
     runner = ReplyRunner(matching_readback=False)
 
     result = _reply_to_fixture_message(project, config, runner)
@@ -1639,23 +1539,14 @@ def test_unverified_reply_preserves_processing_reaction(tmp_path: Path) -> None:
     assert result["reply_verified"] is False
     assert result["reaction_cleanup_verified"] is False
     assert not any("delete" in call for call in runner.calls)
-    assert "processing" in lark_inbox_reaction_receipts(
-        inbox=inbox,
-        message_id="om_reaction_fixture",
-    )
+    assert "processing" in _message_reactions(inbox)
 
 
 def test_verified_reply_reports_retryable_cleanup_failure(
     tmp_path: Path,
 ) -> None:
     config, inbox, project = _fixture(tmp_path)
-    record_lark_inbox_reaction(
-        inbox=inbox,
-        message_id="om_reaction_fixture",
-        phase="processing",
-        reaction_id="reaction_OnIt",
-        emoji_type="OnIt",
-    )
+    _record_received_reaction(inbox, phase="processing", reaction_id="reaction_OnIt", emoji_type="OnIt")
     runner = ReplyRunner(fail_reaction_delete=True)
 
     result = _reply_to_fixture_message(project, config, runner)
@@ -1665,10 +1556,7 @@ def test_verified_reply_reports_retryable_cleanup_failure(
     assert result["reply_verified"] is True
     assert result["reaction_cleanup_verified"] is False
     assert result["blocker"] == "lark_inbox_reply_reaction_cleanup_pending"
-    assert "processing" in lark_inbox_reaction_receipts(
-        inbox=inbox,
-        message_id="om_reaction_fixture",
-    )
+    assert "processing" in _message_reactions(inbox)
 
 
 def test_processing_config_requires_distinct_received_reaction(

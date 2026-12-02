@@ -323,6 +323,16 @@ def assert_public_boundary(payload: dict[str, Any]) -> None:
         assert forbidden not in text, (forbidden, text)
 
 
+def _project_audited_delivery(feasibility, *, delivery_evidence_input):
+    return build_issue_fix_outcome_projection(
+        goal_id="public-issue-fix-goal",
+        feasibility_packet=feasibility,
+        delivery_evidence_input=delivery_evidence_input,
+        agent_id="public-issue-fix-agent",
+        generated_at=OBSERVED_AT,
+    )
+
+
 def main() -> int:
     feasibility, delivery, outcome = outcome_packet()
     provider = WritebackContractProvider()
@@ -428,13 +438,7 @@ def main() -> int:
 
     audit_delivery = dict(delivery)
     audit_delivery.pop("reusable_knowledge")
-    audit_outcome = build_issue_fix_outcome_projection(
-        goal_id="public-issue-fix-goal",
-        feasibility_packet=feasibility,
-        delivery_evidence_input=audit_delivery,
-        agent_id="public-issue-fix-agent",
-        generated_at=OBSERVED_AT,
-    )
+    audit_outcome = _project_audited_delivery(feasibility, delivery_evidence_input=audit_delivery)
     audit_provider = WritebackContractProvider()
     audit = write_issue_fix_validated_outcome_memory(
         config=provider_config(),
@@ -460,13 +464,7 @@ def main() -> int:
         "current_checkout_verification_required",
     ):
         legacy_knowledge.pop(key)
-    legacy_outcome = build_issue_fix_outcome_projection(
-        goal_id="public-issue-fix-goal",
-        feasibility_packet=feasibility,
-        delivery_evidence_input=legacy_delivery,
-        agent_id="public-issue-fix-agent",
-        generated_at=OBSERVED_AT,
-    )
+    legacy_outcome = _project_audited_delivery(feasibility, delivery_evidence_input=legacy_delivery)
     legacy_provider = WritebackContractProvider()
     legacy = write_issue_fix_validated_outcome_memory(
         config=provider_config(),
@@ -547,25 +545,13 @@ def main() -> int:
         "root_cause": "",
     }
     try:
-        build_issue_fix_outcome_projection(
-            goal_id="public-issue-fix-goal",
-            feasibility_packet=feasibility,
-            delivery_evidence_input=incomplete_delivery,
-            agent_id="public-issue-fix-agent",
-            generated_at=OBSERVED_AT,
-        )
+        _project_audited_delivery(feasibility, delivery_evidence_input=incomplete_delivery)
     except ValueError as exc:
         assert "root_cause" in str(exc), exc
     else:
         raise AssertionError("incomplete reusable knowledge must be rejected")
 
-    non_terminal = build_issue_fix_outcome_projection(
-        goal_id="public-issue-fix-goal",
-        feasibility_packet=feasibility,
-        delivery_evidence_input=delivery,
-        agent_id="public-issue-fix-agent",
-        generated_at=OBSERVED_AT,
-    )
+    non_terminal = _project_audited_delivery(feasibility, delivery_evidence_input=delivery)
     try:
         write_issue_fix_validated_outcome_memory(
             config=provider_config(),
@@ -585,13 +571,7 @@ def main() -> int:
     missing_reference_delivery["reusable_knowledge"]["verification_references"] = [
         "src/not-in-this-revision.py"
     ]
-    missing_reference_outcome = build_issue_fix_outcome_projection(
-        goal_id="public-issue-fix-goal",
-        feasibility_packet=feasibility,
-        delivery_evidence_input=missing_reference_delivery,
-        agent_id="public-issue-fix-agent",
-        generated_at=OBSERVED_AT,
-    )
+    missing_reference_outcome = _project_audited_delivery(feasibility, delivery_evidence_input=missing_reference_delivery)
     missing_reference = write_issue_fix_validated_outcome_memory(
         config=provider_config(),
         outcome_packet=missing_reference_outcome,

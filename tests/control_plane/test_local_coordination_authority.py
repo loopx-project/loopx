@@ -142,6 +142,13 @@ def test_absent_fence_refuses_without_reconstructing_legacy_authority(tmp_path: 
     assert not legacy_coordination_writer_fence_path(runtime_root=tmp_path, goal_id="goal-a").exists()
 
 
+def _read_goal_todos(*, runtime_root):
+    return read_canonical_todos_if_promoted(
+        runtime_root=runtime_root,
+        goal_id="goal-a",
+    )
+
+
 def test_engaged_fence_reads_typescript_provider_result(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -168,10 +175,7 @@ def test_engaged_fence_reads_typescript_provider_result(
         "loopx.control_plane.coordination.local_authority.effect_runtime_result",
         _read,
     )
-    result = read_canonical_todos_if_promoted(
-        runtime_root=tmp_path,
-        goal_id="goal-a",
-    )
+    result = _read_goal_todos(runtime_root=tmp_path)
     assert result is not None
     assert result["todos"][0]["todo_id"] == "todo_a"
     assert calls == [("coordination.local_authority.todo_snapshot", 15.0)]
@@ -548,10 +552,7 @@ def test_validated_create_recovers_sidecar_after_commit_before_publish_crash(
     with pytest.raises(OSError, match="publication crash"):
         add_goal_todo(**create_kwargs)
 
-    canonical = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-    )
+    canonical = _read_goal_todos(runtime_root=runtime_root)
     assert canonical is not None and len(canonical["todos"]) == 1
     todo_id = str(canonical["todos"][0]["todo_id"])
     assert read_completion_validation_declaration(
@@ -574,10 +575,7 @@ def test_validated_create_recovers_sidecar_after_commit_before_publish_crash(
     assert completion_validation_declaration_sha256(stored) == (
         canonical["todos"][0]["completion_validation_sha256"]
     )
-    canonical_after = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-    )
+    canonical_after = _read_goal_todos(runtime_root=runtime_root)
     assert canonical_after is not None and len(canonical_after["todos"]) == 1
 
 
@@ -835,10 +833,7 @@ Continue.
 
     assert applied["status"] == "applied"
     assert applied["projection_delivery"] == "pending"
-    canonical = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-    )
+    canonical = _read_goal_todos(runtime_root=runtime_root)
     assert canonical is not None
     assert canonical["todos"][0]["schema_version"] == "todo_domain_record_v0"
     assert canonical["todos"][0]["completion_validation_required"] is True
@@ -957,6 +952,19 @@ def _seed_promoted_store(
     initialize_canonical_authority(runtime_root, "goal-a", projection, state_path=state_path)
 
 
+def _claim_fixture_todo(tmp_path):
+    return claim_canonical_todo_if_promoted(
+        registry_path=_claim_registry(tmp_path),
+        runtime_root=tmp_path,
+        goal_id="goal-a",
+        todo_id="todo_a",
+        role="agent",
+        claimed_by="agent-a",
+        actor_agent_id="agent-a",
+        dry_run=False,
+    )
+
+
 def test_promoted_claim_rejection_preserves_legacy_valueerror_contract(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -980,16 +988,7 @@ def test_promoted_claim_rejection_preserves_legacy_valueerror_contract(
         },
     )
     with pytest.raises(ValueError) as exc_info:
-        claim_canonical_todo_if_promoted(
-            registry_path=_claim_registry(tmp_path),
-            runtime_root=tmp_path,
-            goal_id="goal-a",
-            todo_id="todo_a",
-            role="agent",
-            claimed_by="agent-a",
-            actor_agent_id="agent-a",
-            dry_run=False,
-        )
+        _claim_fixture_todo(tmp_path)
     rejection = exc_info.value
     assert isinstance(rejection, LocalCoordinationAuthorityRejection)
     # Callers that already migrated to the authority-unavailable handling of
@@ -1017,16 +1016,7 @@ def test_promoted_claim_protocol_failure_stays_infrastructure_outage(
         },
     )
     with pytest.raises(LocalCoordinationAuthorityUnavailable) as exc_info:
-        claim_canonical_todo_if_promoted(
-            registry_path=_claim_registry(tmp_path),
-            runtime_root=tmp_path,
-            goal_id="goal-a",
-            todo_id="todo_a",
-            role="agent",
-            claimed_by="agent-a",
-            actor_agent_id="agent-a",
-            dry_run=False,
-        )
+        _claim_fixture_todo(tmp_path)
     assert exc_info.value.code == "invalid_local_coordination_todo_claim_request"
     assert not isinstance(exc_info.value, ValueError)
     assert not isinstance(exc_info.value, LocalCoordinationAuthorityRejection)
@@ -1497,10 +1487,7 @@ Continue provider-first delivery.
         "coordination.local_authority.todo_snapshot",
     ]
 
-    canonical = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-    )
+    canonical = _read_goal_todos(runtime_root=runtime_root)
     assert canonical is not None
     by_id = {todo["todo_id"]: todo for todo in canonical["todos"]}
     assert by_id["todo_complete_native"]["status"] == "done"
@@ -1528,10 +1515,7 @@ Continue provider-first delivery.
         "coordination.local_authority.todo_snapshot",
         "coordination.local_authority.todo_archive_ack",
     ]
-    canonical_after_archive = read_canonical_todos_if_promoted(
-        runtime_root=runtime_root,
-        goal_id="goal-a",
-    )
+    canonical_after_archive = _read_goal_todos(runtime_root=runtime_root)
     assert canonical_after_archive is not None
     archived_ids = {
         todo["todo_id"]
@@ -1560,10 +1544,7 @@ Continue provider-first delivery.
             "coordination.local_authority.todo_snapshot",
             "coordination.local_authority.todo_snapshot",
         ]
-        unchanged = read_canonical_todos_if_promoted(
-            runtime_root=runtime_root,
-            goal_id="goal-a",
-        )
+        unchanged = _read_goal_todos(runtime_root=runtime_root)
         assert unchanged is not None
         assert unchanged["provider_revision"] == archive_revision
     assert archive_operation_ids[-2] == archive_operation_ids[-1]
@@ -1692,10 +1673,7 @@ def test_public_terminal_optional_prose_matches_canonical_providers(
                 )
                 assert result["completed"] is True
 
-        projection = read_canonical_todos_if_promoted(
-            runtime_root=runtime_root,
-            goal_id="goal-a",
-        )
+        projection = _read_goal_todos(runtime_root=runtime_root)
         assert projection is not None
         todos = projection["todos"]
         by_id = {todo["todo_id"]: todo for todo in todos}
@@ -2528,16 +2506,7 @@ def test_protocol_failure_kind_absent_means_unavailable(
         _legacy_failure,
     )
     with pytest.raises(LocalCoordinationAuthorityUnavailable) as exc_info:
-        claim_canonical_todo_if_promoted(
-            registry_path=_claim_registry(tmp_path),
-            runtime_root=tmp_path,
-            goal_id="goal-a",
-            todo_id="todo_a",
-            role="agent",
-            claimed_by="agent-a",
-            actor_agent_id="agent-a",
-            dry_run=False,
-        )
+        _claim_fixture_todo(tmp_path)
     assert not isinstance(exc_info.value, ValueError)
 
 

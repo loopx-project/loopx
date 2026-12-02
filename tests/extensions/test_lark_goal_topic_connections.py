@@ -1041,11 +1041,8 @@ def test_connection_health_reports_ambiguous_topic_context(tmp_path: Path) -> No
     assert rows[0]["health_error_code"] == "topic_context_ambiguous"
 
 
-def test_connection_health_reports_safe_topic_route_mismatch(tmp_path: Path) -> None:
-    state: dict[str, Any] = {}
-    target_path = tmp_path / "goal-channel-targets.json"
-    binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
+def _connect_product_group(tmp_path, target_path, binding_path, state):
+    return _connect_registered_agent(
         registry=_registry(tmp_path),
         goal_id="goal-alpha",
         target_path=target_path,
@@ -1057,6 +1054,13 @@ def test_connection_health_reports_safe_topic_route_mismatch(tmp_path: Path) -> 
         runner=_runner(state),
         cli_bin="fake-lark",
     )
+
+
+def test_connection_health_reports_safe_topic_route_mismatch(tmp_path: Path) -> None:
+    state: dict[str, Any] = {}
+    target_path = tmp_path / "goal-channel-targets.json"
+    binding_path = tmp_path / "goal-channel.json"
+    connected = _connect_product_group(tmp_path, target_path, binding_path, state)
     assert connected["ok"] is True
 
     rows = list_lark_connections(
@@ -1086,18 +1090,7 @@ def test_connection_health_drops_unknown_route_reason(tmp_path: Path) -> None:
     state: dict[str, Any] = {}
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    connected = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    connected = _connect_product_group(tmp_path, target_path, binding_path, state)
     assert connected["ok"] is True
 
     rows = list_lark_connections(
@@ -1121,6 +1114,21 @@ def test_connection_health_drops_unknown_route_reason(tmp_path: Path) -> None:
     assert rows[0]["last_event_reason"] is None
 
 
+def _connect_default_product_group(tmp_path, runner):
+    return _connect_registered_agent(
+        registry=_registry(tmp_path),
+        goal_id="goal-alpha",
+        target_path=tmp_path / "goal-channel-targets.json",
+        binding_path=tmp_path / "goal-channel.json",
+        app_ref="mew",
+        chat_id=CHAT_ID,
+        chat_name="Product group",
+        incoming_mode="mentions",
+        runner=runner,
+        cli_bin="fake-lark",
+    )
+
+
 def test_connect_uses_bot_chat_access_when_member_listing_is_unavailable(
     tmp_path: Path,
 ) -> None:
@@ -1137,18 +1145,7 @@ def test_connect_uses_bot_chat_access_when_member_listing_is_unavailable(
             }
         return base_runner(args, cwd, timeout)
 
-    result = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=tmp_path / "goal-channel-targets.json",
-        binding_path=tmp_path / "goal-channel.json",
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    result = _connect_default_product_group(tmp_path, runner)
 
     assert result["ok"] is True
     assert any("+chat-members-list" in call for call in state["calls"])
@@ -1178,18 +1175,7 @@ def test_existing_member_readback_failure_does_not_claim_external_write(
                 }
         return base_runner(args, cwd, timeout)
 
-    result = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=tmp_path / "goal-channel-targets.json",
-        binding_path=tmp_path / "goal-channel.json",
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    result = _connect_default_product_group(tmp_path, runner)
 
     assert result["ok"] is False
     assert result["blocker"] == "channel_membership_unverified"
@@ -1272,18 +1258,7 @@ def test_connect_stops_before_topic_write_when_bot_add_fails(tmp_path: Path) -> 
             return {"returncode": 1, "stdout": "", "stderr": "denied"}
         return base_runner(args, cwd, timeout)
 
-    result = _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=tmp_path / "goal-channel-targets.json",
-        binding_path=tmp_path / "goal-channel.json",
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=runner,
-        cli_bin="fake-lark",
-    )
+    result = _connect_default_product_group(tmp_path, runner)
 
     assert result["ok"] is False
     assert result["blocker"] == "provider_api_failed"
@@ -1631,18 +1606,7 @@ def test_topic_route_decision_reports_safe_reason_codes(tmp_path: Path) -> None:
     state: dict[str, Any] = {}
     target_path = tmp_path / "goal-channel-targets.json"
     binding_path = tmp_path / "goal-channel.json"
-    _connect_registered_agent(
-        registry=_registry(tmp_path),
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        incoming_mode="mentions",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    _connect_product_group(tmp_path, target_path, binding_path, state)
     targets = read_goal_channel_targets(target_path)
     bindings = {"goal-alpha": read_goal_channel_binding(binding_path)}
 
@@ -2193,6 +2157,21 @@ def test_connection_readback_and_event_route_share_persisted_mode_rules(
     assert binding_path.read_bytes() == before
 
 
+def _connect_alpha_agent(registry, target_path, binding_path, state):
+    return _connect_registered_agent(
+        registry=registry,
+        goal_id="goal-alpha",
+        target_path=target_path,
+        binding_path=binding_path,
+        app_ref="mew",
+        chat_id=CHAT_ID,
+        chat_name="Product group",
+        agent_id="agent-alpha",
+        runner=_runner(state),
+        cli_bin="fake-lark",
+    )
+
+
 def test_reconnect_after_upgrade_reuses_legacy_topic_root_without_resend(
     tmp_path: Path,
 ) -> None:
@@ -2206,18 +2185,7 @@ def test_reconnect_after_upgrade_reuses_legacy_topic_root_without_resend(
     state: dict[str, Any] = {
         "sent": {"om_legacy_root": "Old title\nGoal ID: goal-alpha"}
     }
-    result = _connect_registered_agent(
-        registry=registry,
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        agent_id="agent-alpha",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    result = _connect_alpha_agent(registry, target_path, binding_path, state)
     assert result["ok"] is True
     sends = [call for call in state["calls"] if "+messages-send" in call]
     assert sends == []
@@ -2247,18 +2215,7 @@ def test_reconnect_with_mismatched_target_ref_sends_new_topic(
         ),
     )
     state: dict[str, Any] = {}
-    result = _connect_registered_agent(
-        registry=registry,
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        agent_id="agent-alpha",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    result = _connect_alpha_agent(registry, target_path, binding_path, state)
     assert result["ok"] is True
     sends = [call for call in state["calls"] if "+messages-send" in call]
     assert len(sends) == 1
@@ -2404,18 +2361,7 @@ def test_reconnect_isolates_other_agent_target(tmp_path: Path) -> None:
         },
     )
     state: dict[str, Any] = {"sent": {"om_existing": "Old title\nGoal ID: goal-alpha"}}
-    result = _connect_registered_agent(
-        registry=registry,
-        goal_id="goal-alpha",
-        target_path=target_path,
-        binding_path=binding_path,
-        app_ref="mew",
-        chat_id=CHAT_ID,
-        chat_name="Product group",
-        agent_id="agent-alpha",
-        runner=_runner(state),
-        cli_bin="fake-lark",
-    )
+    result = _connect_alpha_agent(registry, target_path, binding_path, state)
     assert result["ok"] is True
     assert result["external_write_performed"] is False
     assert result["readback_verified"] is True

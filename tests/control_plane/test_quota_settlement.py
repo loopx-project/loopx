@@ -349,6 +349,16 @@ def _append_run_index_record(runtime_root: Path, record: dict) -> None:
         handle.write(json.dumps(record) + "\n")
 
 
+def _read_turn_settlement(runtime_root):
+    return read_heartbeat_settlement(
+        runtime_root,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=TODO_ID,
+        turn_instance_id=TURN_ID,
+    )
+
+
 def test_turn_guard_upgrades_matching_legacy_receipt_to_explicit_empty_scope(
     tmp_path: Path,
 ) -> None:
@@ -388,13 +398,7 @@ def test_turn_guard_upgrades_matching_legacy_receipt_to_explicit_empty_scope(
         "source_event_id": events[0]["event_id"],
     }
 
-    readback = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(runtime_root)
     assert readback is not None
     assert readback.semantic_replan_guard == {
         "schema_version": "semantic_replan_guard_v0",
@@ -537,13 +541,7 @@ def test_quota_settlement_readback_returns_the_complete_typed_chain(
         "effect_runtime_result",
         wraps=quota_settlement.effect_runtime_result,
     ) as runtime_result:
-        readback = read_heartbeat_settlement(
-            runtime_root,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            todo_id=TODO_ID,
-            turn_instance_id=TURN_ID,
-        )
+        readback = _read_turn_settlement(runtime_root)
 
     assert readback is not None
     assert runtime_result.call_count == 1
@@ -564,13 +562,7 @@ def test_only_terminal_closeout_requires_the_complete_settlement_chain(
     identity = SettlementIdentity(GOAL_ID, AGENT_ID, TODO_ID, TURN_ID)
     _append_guard_receipt(runtime_root, effect_id=identity.effect_id)
 
-    incomplete = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    incomplete = _read_turn_settlement(runtime_root)
     assert incomplete is not None
     error = _completion_settlement_error(
         incomplete,
@@ -642,13 +634,7 @@ def test_python_settlement_readback_fails_closed_for_invalid_or_missing_guard(
             },
         )
 
-    readback = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(runtime_root)
 
     assert readback is not None
     assert readback.identity.failure is not None
@@ -683,13 +669,7 @@ def test_terminal_closeout_receipt_rejects_ordinary_completion_event(
         encoding="utf-8",
     )
 
-    readback = read_heartbeat_settlement(
-        runtime_root,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(runtime_root)
 
     assert readback is not None
     result = readback.terminal_closeout
@@ -1425,13 +1405,7 @@ def test_interaction_contract_cli_actions_keep_runtime_root() -> None:
 def test_guard_receipt_resolves_stable_settlement_identity(tmp_path: Path) -> None:
     _append_guard_receipt(tmp_path)
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
 
     assert readback is not None
     result = readback.identity
@@ -1462,13 +1436,7 @@ def test_guard_receipt_rejects_different_todo(tmp_path: Path) -> None:
 def test_guard_receipt_rejects_different_effect_identity(tmp_path: Path) -> None:
     _append_guard_receipt(tmp_path, effect_id="different-effect")
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
 
     assert readback is not None
     result = readback.identity
@@ -1484,13 +1452,7 @@ def test_guard_receipt_rejects_corrupted_dual_binding(tmp_path: Path) -> None:
         effect_id=f"{GOAL_ID}:{AGENT_ID}:{TODO_ID}:{TURN_ID}",
     )
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
 
     assert readback is not None
     result = readback.identity
@@ -1504,13 +1466,7 @@ def test_guard_receipt_returns_typed_failure_for_effect_without_todo(
 ) -> None:
     _append_guard_receipt(tmp_path, todo_id="", effect_id="effect-without-todo")
 
-    readback = read_heartbeat_settlement(
-        tmp_path,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        todo_id=TODO_ID,
-        turn_instance_id=TURN_ID,
-    )
+    readback = _read_turn_settlement(tmp_path)
 
     assert readback is not None
     result = readback.identity

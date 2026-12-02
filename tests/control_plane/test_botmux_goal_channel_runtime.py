@@ -335,6 +335,13 @@ def test_setup_rejects_explicitly_offline_bot(
     assert not binding_path.exists()
 
 
+def _read_goal_binding(binding_path):
+    return botmux_binding_for_goal(
+        read_botmux_runtime_binding(binding_path),
+        GOAL_ID,
+    )
+
+
 def test_disable_is_goal_scoped_and_previewable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -345,19 +352,13 @@ def test_disable_is_goal_scoped_and_previewable(
         goal_id=GOAL_ID,
         binding_path=binding_path,
     )
-    before = botmux_binding_for_goal(
-        read_botmux_runtime_binding(binding_path),
-        GOAL_ID,
-    )
+    before = _read_goal_binding(binding_path)
     disabled = disable_botmux_runtime(
         goal_id=GOAL_ID,
         binding_path=binding_path,
         execute=True,
     )
-    after = botmux_binding_for_goal(
-        read_botmux_runtime_binding(binding_path),
-        GOAL_ID,
-    )
+    after = _read_goal_binding(binding_path)
 
     assert preview["status"] == "preview_ready"
     assert before is not None and before["enabled"] is True
@@ -517,12 +518,8 @@ def test_relative_state_file_changes_default_dispatch_key(
     assert first["idempotency_key"] != second["idempotency_key"]
 
 
-def test_rebinding_to_another_chat_drops_prior_session(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
-    trigger_botmux_runtime(
+def _trigger_goal_binding(registry, registry_path, binding_path, tmp_path):
+    return trigger_botmux_runtime(
         registry=registry,
         registry_path=registry_path,
         goal_id=GOAL_ID,
@@ -530,6 +527,14 @@ def test_rebinding_to_another_chat_drops_prior_session(
         execute=True,
         requester=_requester([], tmp_path),
     )
+
+
+def test_rebinding_to_another_chat_drops_prior_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
+    _trigger_goal_binding(registry, registry_path, binding_path, tmp_path)
 
     new_chat = "oc_second_public_fixture"
     setup_botmux_runtime(
@@ -545,10 +550,7 @@ def test_rebinding_to_another_chat_drops_prior_session(
         requester=_requester([], tmp_path),
     )
 
-    binding = botmux_binding_for_goal(
-        read_botmux_runtime_binding(binding_path),
-        GOAL_ID,
-    )
+    binding = _read_goal_binding(binding_path)
     assert binding is not None
     assert binding["chat_id"] == new_chat
     assert binding["session"] == {}
@@ -560,14 +562,7 @@ def test_status_reads_typed_lifecycle_and_updates_local_receipt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
-    trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    _trigger_goal_binding(registry, registry_path, binding_path, tmp_path)
 
     result = status_botmux_runtime(
         goal_id=GOAL_ID,
@@ -592,14 +587,7 @@ def test_status_transport_failure_does_not_regress_terminal_receipt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
-    trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    _trigger_goal_binding(registry, registry_path, binding_path, tmp_path)
     status_botmux_runtime(
         goal_id=GOAL_ID,
         binding_path=binding_path,
@@ -616,10 +604,7 @@ def test_status_transport_failure_does_not_regress_terminal_receipt(
         execute=True,
         requester=unavailable,
     )
-    binding = botmux_binding_for_goal(
-        read_botmux_runtime_binding(binding_path),
-        GOAL_ID,
-    )
+    binding = _read_goal_binding(binding_path)
     assert binding is not None
     dispatch_key = binding["session"]["active_dispatch_key"]
 
@@ -642,14 +627,7 @@ def test_status_ignores_provider_regression_after_local_terminal_state(
     provider_state: str | None,
 ) -> None:
     registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
-    trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    _trigger_goal_binding(registry, registry_path, binding_path, tmp_path)
 
     def terminal(**kwargs: Any) -> dict[str, Any]:
         return {"ok": True, "state": local_state, "triggerId": "trigger-public-fixture"}
@@ -670,10 +648,7 @@ def test_status_ignores_provider_regression_after_local_terminal_state(
         execute=True,
         requester=stale,
     )
-    binding = botmux_binding_for_goal(
-        read_botmux_runtime_binding(binding_path),
-        GOAL_ID,
-    )
+    binding = _read_goal_binding(binding_path)
     assert binding is not None
     dispatch_key = binding["session"]["active_dispatch_key"]
 
@@ -704,14 +679,7 @@ def test_status_maps_confirmed_unknown_session_to_not_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
-    trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    _trigger_goal_binding(registry, registry_path, binding_path, tmp_path)
 
     def missing(**kwargs: Any) -> dict[str, Any]:
         raise BotmuxApiError(404, {"error": "unknown_session"})
@@ -731,14 +699,7 @@ def test_terminal_failure_requires_new_turn_key_before_redispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry, registry_path, binding_path = _setup_bound_bot(tmp_path, monkeypatch)
-    trigger_botmux_runtime(
-        registry=registry,
-        registry_path=registry_path,
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        execute=True,
-        requester=_requester([], tmp_path),
-    )
+    _trigger_goal_binding(registry, registry_path, binding_path, tmp_path)
 
     def failed(**kwargs: Any) -> dict[str, Any]:
         return {"ok": True, "state": "failed"}
@@ -794,10 +755,7 @@ def test_unknown_dispatch_is_persisted_and_status_never_reports_idle(
         execute=True,
         requester=uncertain_provider,
     )
-    binding = botmux_binding_for_goal(
-        read_botmux_runtime_binding(binding_path),
-        GOAL_ID,
-    )
+    binding = _read_goal_binding(binding_path)
     assert binding is not None
     active_key = str(binding["session"]["active_dispatch_key"])
     receipt = binding["receipts"][active_key]
@@ -854,10 +812,7 @@ def test_status_promotes_unresolved_attempt_to_unknown(
         binding_path=binding_path,
         execute=True,
     )
-    persisted = botmux_binding_for_goal(
-        read_botmux_runtime_binding(binding_path),
-        GOAL_ID,
-    )
+    persisted = _read_goal_binding(binding_path)
 
     assert status["status"] == "unknown"
     assert status["details"]["local_receipt_updated"] is True

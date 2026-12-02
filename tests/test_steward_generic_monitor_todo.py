@@ -77,6 +77,34 @@ def _mark_watch_due(runtime, actor, created_todo_id):
     )
 
 
+def _defer_default_watch(runtime, actor, default_watch):
+    return edit_local_watch(
+        runtime,
+        actor,
+        default_watch["todo_id"],
+        "--next-due-at",
+        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+    )
+
+
+def _prepare_session_binding(managed, binding, sid, plan):
+    return managed.prepare(
+        binding["binding_id"],
+        session_id=sid,
+        expected_plan_id=plan["plan_id"],
+        execute=True,
+    )
+
+
+def _enable_monitor(monitor, binding, enable_plan):
+    return monitor.configure(
+        binding["binding_id"],
+        operation="enable",
+        execute=True,
+        expected_plan_id=enable_plan["plan_id"],
+    )
+
+
 def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     steward, tmp_path, monkeypatch,
 ) -> None:
@@ -86,12 +114,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     session = store.load_session(sid)
     _set_signal_source_policy(runtime, session, binding, goal_id="peer-project", agent_id="peer-builder")
 
@@ -99,20 +122,9 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     # then enroll a generic natural-language signal monitor via ChatActionService.monitor.create.
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     actions = transport.core.actions
     preview = actions.preview({
@@ -332,30 +344,14 @@ def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     store.load_session(sid)
 
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     actions = transport.core.actions
     scope_spec = {
@@ -570,30 +566,14 @@ def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retr
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     store.load_session(sid)
 
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     actions = transport.core.actions
     preview = actions.preview({
@@ -890,12 +870,7 @@ def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_foll
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     store.load_session(sid)
 
     from loopx.configure_goal import configure_goal
@@ -908,20 +883,9 @@ def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_foll
 
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     actions = transport.core.actions
     preview = actions.preview({
@@ -1143,12 +1107,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     session = store.load_session(sid)
 
     assert configure_goal(
@@ -1211,20 +1170,9 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable")["plan"]
-    monitor.configure(
-        binding["binding_id"],
-        operation="enable",
-        execute=True,
-        expected_plan_id=enable_plan["plan_id"],
-    )
+    _enable_monitor(monitor, binding, enable_plan)
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
     actions = transport.core.actions
     preview = actions.preview({
         "action_kind": "monitor.create",
@@ -1470,12 +1418,7 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     sid, managed = original(steward)
     storage(runtime, "sqlite")
     plan = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
-    actor = managed.prepare(
-        binding["binding_id"],
-        session_id=sid,
-        expected_plan_id=plan["plan_id"],
-        execute=True,
-    )["actor"]
+    actor = _prepare_session_binding(managed, binding, sid, plan)["actor"]
     monitor = StewardMonitor(runtime)
     enable_plan = monitor.configure(binding["binding_id"], operation="enable", cadence_minutes=30)["plan"]
     monitor.configure(
@@ -1486,13 +1429,7 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
         execute=True,
     )
     default_watch = monitor.current(actor)
-    edit_local_watch(
-        runtime,
-        actor,
-        default_watch["todo_id"],
-        "--next-due-at",
-        (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
-    )
+    _defer_default_watch(runtime, actor, default_watch)
 
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
     from loopx.capabilities.native_chat.steward_monitor import (

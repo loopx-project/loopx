@@ -344,10 +344,8 @@ def test_fastmcp_complete_task_forwards_complete_task_lease_fence(
         assert not any("task-lease" in part for part in complete_command)
 
 
-def test_mcp_spends_only_after_typed_completed_state(
-    mock_goal_cli,
-) -> None:
-    control = GoalModeMCPControlPlane(
+def _claude_control_plane():
+    return GoalModeMCPControlPlane(
         GoalModeMCPConfig(
             server_name="loopx-test",
             runtime_profile="claude_code",
@@ -359,6 +357,12 @@ def test_mcp_spends_only_after_typed_completed_state(
             "agent_id": "claude",
         },
     )
+
+
+def test_mcp_spends_only_after_typed_completed_state(
+    mock_goal_cli,
+) -> None:
+    control = _claude_control_plane()
     commands: list[list[str]] = []
     control.command_prefix = lambda: ["loopx"]
 
@@ -389,18 +393,7 @@ def test_mcp_spends_only_after_typed_completed_state(
 def test_complete_task_spends_bound_to_selected_todo_and_refreshes_state(
     mock_goal_cli,
 ) -> None:
-    control = GoalModeMCPControlPlane(
-        GoalModeMCPConfig(
-            server_name="loopx-test",
-            runtime_profile="claude_code",
-            legacy_host_surface="claude_code",
-        ),
-        lambda: {
-            "goal_id": "shared-goal",
-            "registry": "/project/.loopx/registry.json",
-            "agent_id": "claude",
-        },
-    )
+    control = _claude_control_plane()
     commands: list[list[str]] = []
     control.command_prefix = lambda: ["loopx"]
 
@@ -511,18 +504,7 @@ def test_complete_task_spends_bound_to_selected_todo_and_refreshes_state(
 def test_complete_task_classifies_terminal_no_selection_and_fails_closed(
     mock_goal_cli,
 ) -> None:
-    control = GoalModeMCPControlPlane(
-        GoalModeMCPConfig(
-            server_name="loopx-test",
-            runtime_profile="claude_code",
-            legacy_host_surface="claude_code",
-        ),
-        lambda: {
-            "goal_id": "shared-goal",
-            "registry": "/project/.loopx/registry.json",
-            "agent_id": "claude",
-        },
-    )
+    control = _claude_control_plane()
     commands: list[list[str]] = []
     control.command_prefix = lambda: ["loopx"]
 
@@ -553,18 +535,7 @@ def test_complete_task_classifies_terminal_no_selection_and_fails_closed(
 def test_complete_task_fails_closed_on_unparseable_snapshot(
     mock_goal_cli,
 ) -> None:
-    control = GoalModeMCPControlPlane(
-        GoalModeMCPConfig(
-            server_name="loopx-test",
-            runtime_profile="claude_code",
-            legacy_host_surface="claude_code",
-        ),
-        lambda: {
-            "goal_id": "shared-goal",
-            "registry": "/project/.loopx/registry.json",
-            "agent_id": "claude",
-        },
-    )
+    control = _claude_control_plane()
     commands: list[list[str]] = []
     control.command_prefix = lambda: ["loopx"]
 

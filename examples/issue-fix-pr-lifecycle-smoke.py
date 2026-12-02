@@ -106,6 +106,19 @@ def assert_packet_shape(packet: dict[str, Any]) -> None:
     assert_public_safe(packet)
 
 
+def _execute_merged_gate_review(review_base_args, gate_merged_metadata_path, registry_path, runtime_root):
+    return run_cli(
+        [
+            *review_base_args,
+            "--metadata-json",
+            str(gate_merged_metadata_path),
+            "--execute",
+        ],
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+    )
+
+
 def check_lifecycle(provider: str) -> None:
     merged = build_issue_fix_pr_lifecycle_monitor_packet(
         url="https://github.com/huangruiteng/loopx/pull/1715",
@@ -585,16 +598,7 @@ def check_lifecycle(provider: str) -> None:
             str(project),
         ]
         unacknowledged_review = json.loads(
-            run_cli(
-                [
-                    *review_base_args,
-                    "--metadata-json",
-                    str(gate_merged_metadata_path),
-                    "--execute",
-                ],
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-            ).stdout
+            _execute_merged_gate_review(review_base_args, gate_merged_metadata_path, registry_path, runtime_root).stdout
         )
         assert unacknowledged_review["terminal"] is False, unacknowledged_review
         assert unacknowledged_review["owner_acknowledged"] is False, (
@@ -650,16 +654,7 @@ def check_lifecycle(provider: str) -> None:
         )
 
         reconciled_review = json.loads(
-            run_cli(
-                [
-                    *review_base_args,
-                    "--metadata-json",
-                    str(gate_merged_metadata_path),
-                    "--execute",
-                ],
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-            ).stdout
+            _execute_merged_gate_review(review_base_args, gate_merged_metadata_path, registry_path, runtime_root).stdout
         )
         assert reconciled_review["reconciled"] is True, reconciled_review
         assert reconciled_review["write_performed"] is True, reconciled_review
@@ -682,16 +677,7 @@ def check_lifecycle(provider: str) -> None:
         assert_public_safe(reconciled_review)
 
         repeated_review = json.loads(
-            run_cli(
-                [
-                    *review_base_args,
-                    "--metadata-json",
-                    str(gate_merged_metadata_path),
-                    "--execute",
-                ],
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-            ).stdout
+            _execute_merged_gate_review(review_base_args, gate_merged_metadata_path, registry_path, runtime_root).stdout
         )
         assert repeated_review["already_reconciled"] is True, repeated_review
         assert repeated_review["write_performed"] is False, repeated_review

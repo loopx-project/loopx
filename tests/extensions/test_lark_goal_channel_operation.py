@@ -197,6 +197,17 @@ def test_callback_wake_uses_one_operator_granted_delegation_without_consuming(
         assert first["managed_turn_wake"]["state"] == "blocked"
 
 
+def _recover_bot_results(store, runner):
+    return recover_goal_channel_operation_results(
+        action_store_root=store.root,
+        profile_app_id=APP_ID,
+        allowed_chat_ids={CHAT_ID},
+        cli_bin="lark-cli",
+        profile="operation-bot",
+        runner=runner,
+    )
+
+
 @pytest.mark.parametrize("managed", [False, True])
 def test_authenticated_callback_hands_off_without_calling_any_executor_and_reconciles_original_result(
     tmp_path: Path,
@@ -351,14 +362,7 @@ def test_authenticated_callback_hands_off_without_calling_any_executor_and_recon
     assert pending(runtime, GOAL_ID, AGENT_ID)["operation_handoffs"][0][
         "needs_reconciliation"
     ]
-    recovered = recover_goal_channel_operation_results(
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        allowed_chat_ids={CHAT_ID},
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-    )
+    recovered = _recover_bot_results(store, runner)
     assert recovered["delivered"] == 1
     assert "不可重复提交" in normalized_card_text(next(iter(cards.values())))
     final = {
@@ -384,14 +388,7 @@ def test_authenticated_callback_hands_off_without_calling_any_executor_and_recon
     frame = goal_channel_operation._operation_review_frame(updated)
     assert frame["resultDeliveryVerified"] is False
     assert frame["resultKind"] == "not_executed"
-    recovered = recover_goal_channel_operation_results(
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        allowed_chat_ids={CHAT_ID},
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-    )
+    recovered = _recover_bot_results(store, runner)
     assert recovered["delivered"] == 1
     assert "已结束，未执行" in normalized_card_text(next(iter(cards.values())))
     assert store.load(proposal["proposal_id"])["operation"]["outcome"] == unknown
@@ -705,14 +702,7 @@ def test_internal_replacement_io_fixture_recovers_unknown_without_qualifying_hos
         store.load(proposal["proposal_id"])
     )
     assert frame["resultKind"] == "not_executed" and not frame["resultDeliveryVerified"]
-    recovered = recover_goal_channel_operation_results(
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        allowed_chat_ids={CHAT_ID},
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-    )
+    recovered = _recover_bot_results(store, runner)
     assert recovered["delivered"] == 1 and set(cards) == {message_id}
     assert "已结束，未执行" in normalized_card_text(cards[message_id])
     updated = store.load(proposal["proposal_id"])
@@ -2048,14 +2038,7 @@ def test_callback_does_not_claim_result_delivery_without_native_readback(
         "simulated_filled"
     )
 
-    recovered = recover_goal_channel_operation_results(
-        action_store_root=store.root,
-        profile_app_id=APP_ID,
-        allowed_chat_ids={CHAT_ID},
-        cli_bin="lark-cli",
-        profile="operation-bot",
-        runner=runner,
-    )
+    recovered = _recover_bot_results(store, runner)
 
     assert recovered == {"attempted": 1, "delivered": 1, "failed": 0}
     readback = ChatActionStore(store.root).load(proposal["proposal_id"])

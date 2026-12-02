@@ -547,17 +547,21 @@ def _passing_validator(
     }
 
 
+def _admit_fixture_plan(registry, plan):
+    return FirstPartyHostGoalAdmission.for_plan(
+        registry_path=registry,
+        goal_id="fixture-goal",
+        planned_goal_ref=plan["goal_ref"],
+    )
+
+
 def test_late_host_result_cannot_enter_a_recreated_goal(
     tmp_path: Path,
 ) -> None:
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     calls = {"writeback": 0, "spend": 0, "scheduler": 0}
     writeback, spend, scheduler = _callbacks(calls)
     runtime_root = tmp_path / "runtime"
@@ -595,11 +599,7 @@ def test_stale_source_plan_is_rejected_before_host_start(
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     _replace_source_goal(registry, INSTANCE_B)
     calls = {"host": 0, "writeback": 0, "spend": 0, "scheduler": 0}
     writeback, spend, scheduler = _callbacks(calls)
@@ -662,11 +662,7 @@ def test_cached_host_result_cannot_resume_after_goal_recreation(
         "completed_phases": [],
         "plan": plan,
     }
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
 
     def write_source_journal() -> None:
         with admission.source_journal_admission(
@@ -2092,6 +2088,15 @@ def test_provider_can_commit_before_its_journal_checkpoint(
     assert _journal(tmp_path / "runtime")["host_result"]["delivery_outcome"] == saved_outcome
 
 
+def _recreate_after_commit(registry, *, goal_instance_id, operation_id):
+    return RecreateGoalRequest(
+        registry_path=registry,
+        goal_id="fixture-goal",
+        goal_instance_id=goal_instance_id,
+        operation_id=operation_id,
+    )
+
+
 def test_recreation_waits_for_admitted_provider_checkpoint(
     tmp_path: Path,
 ) -> None:
@@ -2099,11 +2104,7 @@ def test_recreation_waits_for_admitted_provider_checkpoint(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     provider_committed = threading.Event()
     allow_provider_return = threading.Event()
     turn_finished = threading.Event()
@@ -2150,9 +2151,8 @@ def test_recreation_waits_for_admitted_provider_checkpoint(
     turn_thread.start()
     assert provider_committed.wait(timeout=5), turn_errors
 
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
+    request = _recreate_after_commit(
+        registry,
         goal_instance_id=INSTANCE_A,
         operation_id="recreate-after-provider-commit",
     )
@@ -2202,11 +2202,7 @@ def test_source_provider_cannot_change_admitted_effect_ref(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
 
     failed = run_loopx_turn_once(
         plan,
@@ -2232,9 +2228,8 @@ def test_source_provider_cannot_change_admitted_effect_ref(
     assert failed["settlement_result"]["failure"]["kind"] == "identity_mismatch"
 
     blocked = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
+        _recreate_after_commit(
+            registry,
             goal_instance_id=INSTANCE_A,
             operation_id="recreate-after-provider-identity-drift",
         )
@@ -2250,14 +2245,9 @@ def test_recreation_waits_for_scheduler_and_post_settlement(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
+    admission = _admit_fixture_plan(registry, plan)
+    request = _recreate_after_commit(
+        registry,
         goal_instance_id=INSTANCE_A,
         operation_id="recreate-during-settlement-tail",
     )
@@ -2318,11 +2308,7 @@ def test_recreation_cannot_publish_before_tail_hold_checkpoint(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     hold_started = threading.Event()
     allow_hold = threading.Event()
     turn_finished = threading.Event()
@@ -2378,12 +2364,7 @@ def test_recreation_cannot_publish_before_tail_hold_checkpoint(
     turn_thread = threading.Thread(target=run_turn)
     turn_thread.start()
     assert hold_started.wait(timeout=5), turn_errors
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        goal_instance_id=INSTANCE_A,
-        operation_id="recreate-before-tail-hold",
-    )
+    request = _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id="recreate-before-tail-hold")
 
     blocked = recreate_goal_instance(request)
 
@@ -2413,11 +2394,7 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
 
     def crash_before_tail_confirmation(
         _self: object,
@@ -2482,9 +2459,8 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
     assert "effect_attempts" not in journal
 
     blocked = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
+        _recreate_after_commit(
+            registry,
             goal_instance_id=INSTANCE_A,
             operation_id=f"recreate-after-{tail_step}-checkpoint",
         )
@@ -2512,9 +2488,8 @@ def test_final_provider_checkpoint_persists_tail_hold_before_confirmation(
     journal_path.write_text(json.dumps(journal), encoding="utf-8")
 
     conflicted = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
+        _recreate_after_commit(
+            registry,
             goal_instance_id=INSTANCE_A,
             operation_id=f"recreate-after-{tail_step}-checkpoint",
         )
@@ -2533,11 +2508,7 @@ def test_recreation_waits_for_tail_recovery(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     calls = {"host": 0, "writeback": 0, "spend": 0, "scheduler": 0}
 
     def host(_request: Mapping[str, object]) -> dict[str, object]:
@@ -2577,9 +2548,8 @@ def test_recreation_waits_for_tail_recovery(
         first = run_loopx_turn_once(plan, scheduler=first_scheduler, **common)
         assert first["status"] == "scheduler_action_required"
 
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
+    request = _recreate_after_commit(
+        registry,
         goal_instance_id=INSTANCE_A,
         operation_id=f"recreate-after-tail-{first_scheduler_result}",
     )
@@ -2615,11 +2585,7 @@ def test_recreation_reconciles_crashed_source_provider_without_reexecution(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     calls = {"writeback": 0, "spend": 0, "scheduler": 0}
     provider_records: dict[str, dict[str, object]] = {}
 
@@ -2667,9 +2633,8 @@ def test_recreation_reconciles_crashed_source_provider_without_reexecution(
         )
     monkeypatch.setattr(turn_executor, "_write_journal", write_journal)
 
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
+    request = _recreate_after_commit(
+        registry,
         goal_instance_id=INSTANCE_A,
         operation_id=f"recreate-after-{readback_kind}-readback",
     )
@@ -2751,11 +2716,7 @@ def test_recreation_repairs_partial_source_effect_admission(
     runtime_root = registry.parent
     _write_source_registry(registry, INSTANCE_A)
     plan = _source_plan()
-    admission = FirstPartyHostGoalAdmission.for_plan(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        planned_goal_ref=plan["goal_ref"],
-    )
+    admission = _admit_fixture_plan(registry, plan)
     calls = {"writeback": 0}
     write_journal = turn_executor._write_journal
     remove_admission = source_session_turn_effects._remove_admission
@@ -2821,12 +2782,7 @@ def test_recreation_repairs_partial_source_effect_admission(
         remove_admission,
     )
     recreated = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
-            goal_instance_id=INSTANCE_A,
-            operation_id=f"recreate-after-{failure_point}",
-        )
+        _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id=f"recreate-after-{failure_point}")
     )
 
     assert calls["writeback"] == provider_calls
@@ -2840,12 +2796,7 @@ def test_recreation_replay_repairs_gate_after_registry_publication(
 ) -> None:
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        goal_instance_id=INSTANCE_A,
-        operation_id="recreate-before-gate-reopen",
-    )
+    request = _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id="recreate-before-gate-reopen")
     write_sidecar = source_session_turn_effects.write_journal
     failed_once = False
 
@@ -2883,21 +2834,11 @@ def test_historical_recreation_replay_preserves_later_goal_gate(
 ) -> None:
     registry = tmp_path / "project" / ".loopx" / "registry.json"
     _write_source_registry(registry, INSTANCE_A)
-    first_request = RecreateGoalRequest(
-        registry_path=registry,
-        goal_id="fixture-goal",
-        goal_instance_id=INSTANCE_A,
-        operation_id="recreate-a-to-b",
-    )
+    first_request = _recreate_after_commit(registry, goal_instance_id=INSTANCE_A, operation_id="recreate-a-to-b")
     first = recreate_goal_instance(first_request)
     instance_b = str(first["goal_ref"]["goal_instance_id"])
     second = recreate_goal_instance(
-        RecreateGoalRequest(
-            registry_path=registry,
-            goal_id="fixture-goal",
-            goal_instance_id=instance_b,
-            operation_id="recreate-b-to-c",
-        )
+        _recreate_after_commit(registry, goal_instance_id=instance_b, operation_id="recreate-b-to-c")
     )
     instance_c = str(second["goal_ref"]["goal_instance_id"])
 

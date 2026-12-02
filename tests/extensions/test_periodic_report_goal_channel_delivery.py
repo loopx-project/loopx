@@ -392,6 +392,18 @@ def test_explicit_goal_channel_binding_uses_the_authorized_route(
     assert all("project-reporter" in args for args in calls)
 
 
+def _deliver_fixture_report(registry_path, tmp_path, calls):
+    return deliver_periodic_report_to_goal_channel(
+        _request(),
+        registry_path=registry_path,
+        runtime_root=tmp_path / "runtime",
+        goal_id=GOAL_ID,
+        extension_activation=_extension_activation(),
+        execute=True,
+        runner=_runner(calls),
+    )
+
+
 def test_explicit_goal_channel_binding_cannot_redirect_authorized_route(
     tmp_path: Path,
 ) -> None:
@@ -401,15 +413,7 @@ def test_explicit_goal_channel_binding_cannot_redirect_authorized_route(
     calls: list[list[str]] = []
 
     with pytest.raises(ValueError, match="does not match the authorized route"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=_runner(calls),
-        )
+        _deliver_fixture_report(registry_path, tmp_path, calls)
 
     assert calls == []
 
@@ -565,15 +569,7 @@ def test_goal_channel_delivery_uses_only_the_bound_project_bot(
         goal_id=GOAL_ID,
         extension_activation=_extension_activation(),
     )
-    sent = deliver_periodic_report_to_goal_channel(
-        _request(),
-        registry_path=registry_path,
-        runtime_root=tmp_path / "runtime",
-        goal_id=GOAL_ID,
-        extension_activation=_extension_activation(),
-        execute=True,
-        runner=_runner(calls),
-    )
+    sent = _deliver_fixture_report(registry_path, tmp_path, calls)
 
     assert preview["status"] == "pending_execution"
     assert preview["boundary"]["caller_identity_override_allowed"] is False
@@ -840,15 +836,7 @@ def test_goal_channel_delivery_rejects_canonical_stop_before_send(
     calls: list[list[str]] = []
 
     with pytest.raises(ValueError, match="subscription is disabled"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=_runner(calls),
-        )
+        _deliver_fixture_report(registry_path, tmp_path, calls)
 
     assert not any("+messages-send" in args for args in calls)
 
@@ -1031,28 +1019,12 @@ def test_goal_channel_delivery_fails_closed_before_send_on_identity_drift(
 
     _write_binding(registry_path, mode="local_user")
     with pytest.raises(ValueError, match="project_bot Goal Channel identity"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=_runner(calls),
-        )
+        _deliver_fixture_report(registry_path, tmp_path, calls)
     assert calls == []
 
     _write_binding(registry_path, app_id="cli_different_fixture")
     with pytest.raises(ValueError, match="sender identity could not be verified"):
-        deliver_periodic_report_to_goal_channel(
-            _request(),
-            registry_path=registry_path,
-            runtime_root=tmp_path / "runtime",
-            goal_id=GOAL_ID,
-            extension_activation=_extension_activation(),
-            execute=True,
-            runner=_runner(calls),
-        )
+        _deliver_fixture_report(registry_path, tmp_path, calls)
     assert not any("+messages-send" in args for args in calls)
 
 

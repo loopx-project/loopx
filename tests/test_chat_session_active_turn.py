@@ -777,6 +777,14 @@ def test_adapter_start_failure_keeps_accepted_turn_retryable(
     )["status"] == "completed"
 
 
+def _resume_sample_session(runtime, session_id, tmp_path, *, objective):
+    return runtime.resume_session(
+        session_id=session_id,
+        work_dir=tmp_path,
+        objective=objective,
+    )
+
+
 def test_resume_repairs_and_dispatches_a_prepared_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -801,11 +809,7 @@ def test_resume_repairs_and_dispatches_a_prepared_turn(
     adapter = _BlockingChatAdapter()
     monkeypatch.setattr(runtime, "_start_adapter", lambda **_kwargs: adapter)
 
-    restored = runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="sample objective",
-    )
+    restored = _resume_sample_session(runtime, session_id, tmp_path, objective="sample objective")
 
     prepared = store.turn_for_client(session_id, "resume-prepared")
     assert prepared is not None
@@ -1519,11 +1523,7 @@ def test_resume_with_healthy_adapter_restores_persisted_ready_state(
     adapter = _HealthyChatAdapter()
     runtime.adapters[session_id] = adapter  # type: ignore[assignment]
 
-    restored = runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="resume this session",
-    )
+    restored = _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
 
     assert restored["status"] == "ready"
     persisted = store.load_session(session_id)
@@ -1556,11 +1556,7 @@ def test_legacy_codex_resume_persists_chat_mode_after_one_time_migration(
 
     monkeypatch.setattr(runtime, "_start_adapter", start_adapter)
 
-    restored = runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="resume this session",
-    )
+    restored = _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
 
     assert restored["status"] == "ready"
     persisted = store.load_session(session_id)
@@ -1569,11 +1565,7 @@ def test_legacy_codex_resume_persists_chat_mode_after_one_time_migration(
     assert persisted["upstream_mode"] == "chat"
     assert start_calls[0]["resume_thread_id"] is None
 
-    runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="resume this session",
-    )
+    _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
     assert len(start_calls) == 1
 
 
@@ -1609,11 +1601,7 @@ def test_legacy_codex_resume_commits_identity_when_new_turn_wins(
 
     monkeypatch.setattr(runtime, "_start_adapter", start_adapter)
 
-    restored = runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="resume this session",
-    )
+    restored = _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
 
     assert restored["status"] == "busy"
     assert restored["active_turn_id"] == winning_turn["turn_id"]
@@ -1636,11 +1624,7 @@ def test_legacy_codex_resume_commits_identity_when_new_turn_wins(
         last_error_code=None,
     )
     runtime.adapters.pop(session_id)
-    runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="resume this session",
-    )
+    _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
 
     assert start_calls[1]["resume_thread_id"] == "thread-one"
     assert start_calls[1]["history"] is None
@@ -1659,11 +1643,7 @@ def test_resume_does_not_clear_a_healthy_active_turn(
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     runtime.adapters[session_id] = _HealthyChatAdapter()  # type: ignore[assignment]
 
-    restored = runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="resume this session",
-    )
+    restored = _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
 
     assert restored["status"] == "busy"
     assert restored["active_turn_id"] == turn["turn_id"]
@@ -1695,11 +1675,7 @@ def test_resume_with_unhealthy_adapter_fails_interrupted_turn_before_restore(
     replacement_adapter = _HealthyChatAdapter()
     monkeypatch.setattr(runtime, "_start_adapter", lambda **_kwargs: replacement_adapter)
 
-    restored = runtime.resume_session(
-        session_id=session_id,
-        work_dir=tmp_path,
-        objective="resume this session",
-    )
+    restored = _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
 
     interrupted = store.load_turn(session_id, str(turn["turn_id"]))
     assert interrupted is not None
@@ -1726,11 +1702,7 @@ def test_resume_cannot_reopen_a_session_closed_during_restore(
     monkeypatch.setattr(runtime, "_ensure_adapter_locked", close_before_restore)
 
     with pytest.raises(KeyError, match="chat session was not found"):
-        runtime.resume_session(
-            session_id=session_id,
-            work_dir=tmp_path,
-            objective="resume this session",
-        )
+        _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
 
     persisted = store.load_session(session_id)
     assert persisted is not None
@@ -1760,11 +1732,7 @@ def test_close_wins_during_adapter_start_without_reopening_session(
 
     def resume() -> None:
         try:
-            runtime.resume_session(
-                session_id=session_id,
-                work_dir=tmp_path,
-                objective="resume this session",
-            )
+            _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
         except BaseException as exc:  # pragma: no cover - assertion captures it.
             resume_error.append(exc)
 
@@ -1815,11 +1783,7 @@ def test_concurrent_resume_starts_one_managed_adapter(
 
     def resume() -> None:
         try:
-            runtime.resume_session(
-                session_id=session_id,
-                work_dir=tmp_path,
-                objective="resume this session",
-            )
+            _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
         except Exception as exc:  # pragma: no cover - surfaced by the assertion below.
             errors.append(exc)
 

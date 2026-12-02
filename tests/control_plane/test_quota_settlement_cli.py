@@ -3150,6 +3150,14 @@ def test_open_completion_todo_accepts_only_matching_in_flight_writeback(
     )
 
 
+def _check_prior_turn(registry_path, runtime, prior_turn_id):
+    return _run_cli(
+        registry_path, runtime, "quota", "should-run", "--codex-app",
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--turn-instance-id", prior_turn_id, "--todo-id", TODO_ID,
+    )
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_unterminated_prior_guard_is_not_a_recovery_precondition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
@@ -3161,11 +3169,7 @@ def test_unterminated_prior_guard_is_not_a_recovery_precondition(
         project, runtime, registry_path = _write_fixture(case_root)
         _initialize_fixture_authority(project, runtime, provider=provider)
         prior_turn_id = f"turn-{case}-prior"
-        rc, prior = _run_cli(
-            registry_path, runtime, "quota", "should-run", "--codex-app",
-            "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-            "--turn-instance-id", prior_turn_id, "--todo-id", TODO_ID,
-        )
+        rc, prior = _check_prior_turn(registry_path, runtime, prior_turn_id)
         assert rc == 0, prior
         assert prior["heartbeat_receipt"]["closeout_required"] is True
         log = runtime / "goals" / GOAL_ID / "rollout-event-log.jsonl"
@@ -3213,21 +3217,7 @@ def test_recovery_does_not_bind_current_replan_and_reenters_same_turn(
     prior_turn_id = "turn-unsettled-prior"
 
     _initialize_fixture_authority(project, runtime, provider=provider)
-    prior_rc, prior = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        prior_turn_id,
-        "--todo-id",
-        TODO_ID,
-    )
+    prior_rc, prior = _check_prior_turn(registry_path, runtime, prior_turn_id)
     assert prior_rc == 0, prior
     assert prior["heartbeat_receipt"]["closeout_required"] is True
 
@@ -3380,21 +3370,7 @@ def test_recovery_guard_accepts_the_todo_it_must_settle(
     recovery_turn_id = "turn-unsettled-bound-recovery"
 
     _initialize_fixture_authority(project, runtime)
-    prior_rc, prior = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        prior_turn_id,
-        "--todo-id",
-        TODO_ID,
-    )
+    prior_rc, prior = _check_prior_turn(registry_path, runtime, prior_turn_id)
     assert prior_rc == 0, prior
     assert prior["heartbeat_receipt"]["closeout_required"] is True
 
@@ -3426,21 +3402,7 @@ def test_prior_turn_with_several_receipts_recovers_once(tmp_path: Path) -> None:
     project, runtime, registry_path = _write_fixture(tmp_path)
     prior_turn_id = "turn-multi-receipt-prior"
     _initialize_fixture_authority(project, runtime)
-    prior_rc, prior = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        prior_turn_id,
-        "--todo-id",
-        TODO_ID,
-    )
+    prior_rc, prior = _check_prior_turn(registry_path, runtime, prior_turn_id)
     assert prior_rc == 0, prior
     assert prior["heartbeat_receipt"]["closeout_required"] is True
 
@@ -3776,6 +3738,22 @@ def test_prior_host_closeout_reads_archived_exact_todo(
     assert observed["quota"]["spent_slots"] == prior["quota"]["spent_slots"]
 
 
+def _check_turn_quota(registry_path, runtime):
+    return _run_cli(
+        registry_path,
+        runtime,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        TURN_ID,
+    )
+
+
 def test_standard_codex_app_settlement_is_receipted_and_idempotent(
     tmp_path: Path, scheduler_host_home: Path,
 ) -> None:
@@ -3928,19 +3906,7 @@ def test_standard_codex_app_settlement_is_receipted_and_idempotent(
     assert replay["appended"] is False
     assert _spend_run_count(runtime) == 1
 
-    settled_replay_rc, settled_replay = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        TURN_ID,
-    )
+    settled_replay_rc, settled_replay = _check_turn_quota(registry_path, runtime)
     assert settled_replay_rc == 0, settled_replay
     assert settled_replay["decision"] == "skip"
     assert settled_replay["effective_action"] == "heartbeat_settled_skip"
@@ -4091,19 +4057,7 @@ def _assert_material_monitor_writeback_can_add_workspace_before_spend(
     )
 
     _initialize_fixture_authority(project, runtime)
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        TURN_ID,
-    )
+    guard_rc, guard = _check_turn_quota(registry_path, runtime)
     assert guard_rc == 0, guard
     assert (
         guard["heartbeat_receipt"]["delivery_workspace_causality"]["requirement"]
@@ -8271,19 +8225,7 @@ def test_peer_refresh_rejects_implicit_canonical_workspace_before_writeback(
         "--turn-instance-id",
         TURN_ID,
     )
-    _guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        TURN_ID,
-    )
+    _guard_rc, guard = _check_turn_quota(registry_path, runtime)
     assert guard["heartbeat_receipt"]["settlement_identity"]["todo_id"] == TODO_ID
 
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
@@ -8962,19 +8904,7 @@ def test_read_only_settlement_omits_non_causal_delivery_workspace(
         TURN_ID,
     )
 
-    guard_rc, guard = _run_cli(
-        registry_path,
-        runtime,
-        "quota",
-        "should-run",
-        "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        TURN_ID,
-    )
+    guard_rc, guard = _check_turn_quota(registry_path, runtime)
     assert guard_rc == 0, guard
     assert guard["heartbeat_receipt"]["delivery_workspace_causality"] == {
         "schema_version": "delivery_workspace_causality_v0",

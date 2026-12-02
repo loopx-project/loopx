@@ -59,6 +59,14 @@ def _agent_request(service: ChatActionService) -> dict[str, object]:
     return request
 
 
+def _confirm_delivery(store, proposal, delivered):
+    return store.decide_operation(
+        proposal["proposal_id"],
+        decision="confirm",
+        confirmation=_confirmation(delivered),
+    )
+
+
 def _claim_agent_operation(
     service: ChatActionService,
     store: ChatActionStore,
@@ -72,11 +80,7 @@ def _claim_agent_operation(
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    return store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    return _confirm_delivery(store, proposal, delivered)
 
 
 def test_browser_operation_fixture_needs_no_test_framework(tmp_path: Path) -> None:
@@ -149,11 +153,7 @@ def test_owned_managed_tool_uses_canonical_approval_once_without_desktop_binding
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    claimed = store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    claimed = _confirm_delivery(store, proposal, delivered)
     consumed = handler("loopx_operation", args, native)
     assert consumed["ok"] is True and consumed["execution_allowed"] is True
     assert handler("loopx_operation", args, native)["execution_allowed"] is False
@@ -265,11 +265,7 @@ def test_managed_pending_reuses_registered_agent_and_goal_instance_scope(
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    _confirm_delivery(store, proposal, delivered)
     consumed = handler(
         "loopx_operation",
         {
@@ -342,11 +338,7 @@ def test_managed_replacement_has_evidence_only_access_and_never_inherits_executi
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    confirmed = store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    confirmed = _confirm_delivery(store, proposal, delivered)
     args = {
         "action": "consume",
         "proposal_id": proposal["proposal_id"],
@@ -506,11 +498,7 @@ def test_managed_tool_rejects_actor_injection_native_mismatch_and_revoked_profil
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    _confirm_delivery(store, proposal, delivered)
     from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
 
     _store_codex_cli_session(
@@ -597,11 +585,7 @@ def test_agent_handoff_requires_confirmation_and_original_session(
     delivered = store.record_operation_delivery(
         proposal["proposal_id"], delivery=_delivery(proposal)
     )
-    claimed = store.decide_operation(
-        proposal["proposal_id"],
-        decision="confirm",
-        confirmation=_confirmation(delivered),
-    )
+    claimed = _confirm_delivery(store, proposal, delivered)
     with pytest.raises(ActionConflictError, match="original bound session"):
         agent_operation_action(
             runtime,

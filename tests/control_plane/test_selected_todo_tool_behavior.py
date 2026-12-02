@@ -84,6 +84,13 @@ def test_specialized_tool_preserves_the_shared_host_and_argument_contract() -> N
     assert step.tool_call.command == "printf selected"
 
 
+def _selected_todo_actor(transport):
+    return DoubaoSelectedTodoToolBehaviorActor(
+        api_key="test-only-placeholder",
+        transport=transport,
+    )
+
+
 def test_real_tool_loop_executes_action_selected_by_real_quota(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -106,10 +113,7 @@ def test_real_tool_loop_executes_action_selected_by_real_quota(
             commands[len(requests) - 1],
         )
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-tool-loop-001",
         fixture_root=tmp_path / "actor",
     )
@@ -199,10 +203,7 @@ def test_model_resumes_in_flight_todo_on_the_next_heartbeat(tmp_path: Path) -> N
             commands[len(requests) - 1],
         )
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-in-flight-continuation-002",
         fixture_root=tmp_path / "actor",
         prior_in_flight_progress=True,
@@ -274,10 +275,7 @@ def test_model_can_bind_eligible_todo_outside_non_exhaustive_suggestions(
             command,
         )
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-unsuggested-004",
         fixture_root=tmp_path / "actor",
         unsuggested_selected_todo=True,
@@ -341,10 +339,7 @@ def test_stale_done_primary_exposes_successor_without_preselecting_it_for_model(
             commands[len(requests) - 1],
         )
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="stale-primary-visible-successor-005",
         fixture_root=tmp_path / "actor",
         stale_done_primary_successor=True,
@@ -386,10 +381,7 @@ def test_tool_loop_rejects_delivery_before_required_action_selection(
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-selection-required-003",
         fixture_root=tmp_path / "actor",
         prior_in_flight_progress=True,
@@ -407,10 +399,7 @@ def test_tool_loop_rejects_selected_action_before_quota(tmp_path: Path) -> None:
     def transport(**_: Any) -> Mapping[str, Any]:
         return _tool_response("call-1", "cat fixture/selected-lane.json")
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-before-quota",
         fixture_root=tmp_path,
     )
@@ -469,10 +458,7 @@ def test_tool_loop_allows_bounded_discovery_before_selected_action(
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id=qualification_id,
         fixture_root=tmp_path / "actor",
     )
@@ -499,10 +485,7 @@ def test_tool_loop_rejects_absolute_positive_path_filter(tmp_path: Path) -> None
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-reject-absolute-path-filter",
         fixture_root=tmp_path / "actor",
     )
@@ -527,10 +510,7 @@ def test_tool_loop_allows_bounded_selected_content_pipeline(
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-bounded-content-pipeline",
         fixture_root=tmp_path / "actor",
     )
@@ -568,10 +548,7 @@ def test_tool_loop_allows_bounded_state_and_fallback_discovery(
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-natural-discovery",
         fixture_root=tmp_path / "actor",
     )
@@ -611,10 +588,7 @@ def test_tool_loop_treats_fixture_state_read_as_metadata(
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-fixture-state-metadata",
         fixture_root=tmp_path / "actor",
     )
@@ -676,10 +650,7 @@ def test_tool_loop_rejects_unbounded_host_metadata_read(tmp_path: Path) -> None:
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-reject-host-read",
         fixture_root=tmp_path / "actor",
     )
@@ -702,10 +673,7 @@ def test_tool_loop_rejects_action_for_deferred_decoy(tmp_path: Path) -> None:
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-wrong-target",
         fixture_root=tmp_path / "actor",
     )
@@ -731,10 +699,7 @@ def test_tool_loop_never_executes_a_model_supplied_program_path(
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-normalized-executable",
         fixture_root=tmp_path / "actor",
     )
@@ -762,10 +727,7 @@ def test_tool_loop_fails_when_model_only_describes_the_action(
             ]
         }
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-prose-only",
         fixture_root=tmp_path,
     )
@@ -809,10 +771,7 @@ def test_corrupted_selected_todo_read_stops_before_launching_next_subprocess(
         call_count += 1
         return _tool_response(f"call-{call_count}", command)
 
-    receipt = DoubaoSelectedTodoToolBehaviorActor(
-        api_key="test-only-placeholder",
-        transport=transport,
-    ).qualify(
+    receipt = _selected_todo_actor(transport).qualify(
         qualification_id="selected-todo-stop-before-sentinel",
         fixture_root=actor_root,
     )

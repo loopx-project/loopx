@@ -251,13 +251,7 @@ def _gate_test_binding(tmp_path: Path) -> Path:
     return binding_path
 
 
-def _notify_test_gate(
-    *,
-    tmp_path: Path,
-    binding_path: Path,
-    quota_packet: dict[str, Any],
-    runner: Any,
-) -> dict[str, Any]:
+def _notify_goal_gate(tmp_path, binding_path, quota_packet, runner):
     return notify_lark_goal_channel_gate(
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
@@ -266,6 +260,16 @@ def _notify_test_gate(
         execute=True,
         runner=runner,
     )
+
+
+def _notify_test_gate(
+    *,
+    tmp_path: Path,
+    binding_path: Path,
+    quota_packet: dict[str, Any],
+    runner: Any,
+) -> dict[str, Any]:
+    return _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
 
 
 def _provider_target() -> dict[str, Any]:
@@ -635,6 +639,16 @@ def test_setup_execute_preserves_explicit_auto_notify_opt_out(tmp_path: Path) ->
     assert not goal_channel_contracts.human_gate_auto_notify_marker_enabled(marker_path)
 
 
+def _enable_human_gate_notifications(tmp_path, binding_path):
+    return configure_lark_goal_channel_automation(
+        registry=_registry(tmp_path),
+        goal_id=GOAL_ID,
+        binding_path=binding_path,
+        human_gate_auto_notify=True,
+        execute=True,
+    )
+
+
 def test_configure_auto_notify_is_preview_first_and_persists_private_opt_in(
     tmp_path: Path,
 ) -> None:
@@ -657,13 +671,7 @@ def test_configure_auto_notify_is_preview_first_and_persists_private_opt_in(
     assert preview["details"]["human_gate_auto_notify_enabled"] is True
     assert binding_path.read_bytes() == original_bytes
 
-    applied = configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        human_gate_auto_notify=True,
-        execute=True,
-    )
+    applied = _enable_human_gate_notifications(tmp_path, binding_path)
 
     assert applied["ok"] is True
     assert applied["status"] == "configured"
@@ -745,13 +753,7 @@ def test_auto_notify_gate_is_disabled_when_unconfigured_and_suppressible(
     assert disabled["status"] == "disabled"
     assert calls == []
 
-    configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        human_gate_auto_notify=True,
-        execute=True,
-    )
+    _enable_human_gate_notifications(tmp_path, binding_path)
     suppressed = auto_notify_lark_goal_channel_gate(
         registry=_registry(tmp_path),
         goal_id=GOAL_ID,
@@ -779,13 +781,7 @@ def test_auto_notify_gate_sends_only_for_quota_selected_gate(
         base_url="https://example.invalid/base/public-fixture",
     )
     _write_binding(binding_path, kanban_path)
-    configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        human_gate_auto_notify=True,
-        execute=True,
-    )
+    _enable_human_gate_notifications(tmp_path, binding_path)
     calls: list[list[str]] = []
     runner = _fake_runner(calls)
 
@@ -824,10 +820,7 @@ def _refresh_gate_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     binding_path = _gate_test_binding(tmp_path)
     registry_path = binding_path.parent / "registry.json"
     registry_path.write_text(json.dumps(_registry(tmp_path)), encoding="utf-8")
-    configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path), goal_id=GOAL_ID, binding_path=binding_path,
-        human_gate_auto_notify=True, execute=True,
-    )
+    _enable_human_gate_notifications(tmp_path, binding_path)
     monkeypatch.setattr(goal_channel_lifecycle, "resolve_extension_activation",
                         lambda *args, **kwargs: {"status": "active"})
     monkeypatch.setattr(goal_channel_lifecycle, "collect_status", lambda **kwargs: {})
@@ -1296,23 +1289,9 @@ def test_notify_gate_is_idempotent_after_verified_send(tmp_path: Path) -> None:
         },
     }
 
-    first = notify_lark_goal_channel_gate(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        quota_packet=quota_packet,
-        execute=True,
-        runner=runner,
-    )
+    first = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
     send_count = sum("+messages-send" in args for args in calls)
-    second = notify_lark_goal_channel_gate(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        quota_packet=quota_packet,
-        execute=True,
-        runner=runner,
-    )
+    second = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
 
     assert first["ok"] is True
     assert first["status"] == "sent_verified"
@@ -1786,23 +1765,9 @@ def test_notify_gate_does_not_resend_unchanged_generation_when_readback_is_stale
         "notify_user_on_gate": True,
         "gate_prompt": "Approve the bounded external write.",
     }
-    first = notify_lark_goal_channel_gate(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        quota_packet=quota_packet,
-        execute=True,
-        runner=runner,
-    )
+    first = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
     first_send_count = sum("+messages-send" in args for args in calls)
-    second = notify_lark_goal_channel_gate(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        quota_packet=quota_packet,
-        execute=True,
-        runner=runner,
-    )
+    second = _notify_goal_gate(tmp_path, binding_path, quota_packet, runner)
 
     assert first["status"] == "sent_verified"
     assert second["status"] == "already_sent"
@@ -2164,13 +2129,7 @@ def test_cli_can_disable_auto_notify_when_extension_is_unavailable(
     binding_path = tmp_path / ".loopx" / "goal-channel.json"
     kanban_path = tmp_path / ".loopx" / "lark-kanban.json"
     _write_binding(binding_path, kanban_path)
-    configure_lark_goal_channel_automation(
-        registry=_registry(tmp_path),
-        goal_id=GOAL_ID,
-        binding_path=binding_path,
-        human_gate_auto_notify=True,
-        execute=True,
-    )
+    _enable_human_gate_notifications(tmp_path, binding_path)
     captured: dict[str, Any] = {}
 
     def unavailable(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -2329,6 +2288,20 @@ def test_cli_global_registry_routes_binding_to_source_registry_from_any_cwd(
     assert not (unrelated_two / ".loopx").exists()
 
 
+def _operation_delivery_args(*, proposal_id, execute):
+    return argparse.Namespace(
+        command="goal-channel",
+        goal_channel_command="deliver-operation",
+        goal_id=GOAL_ID,
+        proposal_id=proposal_id,
+        binding_path=None,
+        target_path=None,
+        execute=execute,
+        subcommand_format="json",
+        format=None,
+    )
+
+
 def test_cli_deliver_operation_uses_source_registry_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2384,17 +2357,7 @@ def test_cli_deliver_operation_uses_source_registry_runtime(
         capture_delivery,
     )
     result = goal_channel_cli.handle_goal_channel_command(
-        argparse.Namespace(
-            command="goal-channel",
-            goal_channel_command="deliver-operation",
-            goal_id=GOAL_ID,
-            proposal_id="proposal-public-fixture",
-            binding_path=None,
-            target_path=None,
-            execute=False,
-            subcommand_format="json",
-            format=None,
-        ),
+        _operation_delivery_args(proposal_id="proposal-public-fixture", execute=False),
         registry_path=global_registry_path,
         runtime_root_arg=None,
         print_payload=lambda payload, fmt, renderer: printed.update(payload),
@@ -2574,17 +2537,7 @@ def test_cli_deliver_operation_projects_typed_stage_blockers(
     )
     printed: dict[str, Any] = {}
     result = goal_channel_cli.handle_goal_channel_command(
-        argparse.Namespace(
-            command="goal-channel",
-            goal_channel_command="deliver-operation",
-            goal_id=GOAL_ID,
-            proposal_id="proposal-typed-stage",
-            binding_path=None,
-            target_path=None,
-            execute=True,
-            subcommand_format="json",
-            format=None,
-        ),
+        _operation_delivery_args(proposal_id="proposal-typed-stage", execute=True),
         registry_path=source_registry_path,
         runtime_root_arg=None,
         print_payload=lambda payload, fmt, renderer: printed.update(payload),
@@ -2646,17 +2599,7 @@ def test_cli_deliver_operation_treats_unknown_write_as_performed(
     )
     printed: dict[str, Any] = {}
     result = goal_channel_cli.handle_goal_channel_command(
-        argparse.Namespace(
-            command="goal-channel",
-            goal_channel_command="deliver-operation",
-            goal_id=GOAL_ID,
-            proposal_id="proposal-unknown-outcome",
-            binding_path=None,
-            target_path=None,
-            execute=True,
-            subcommand_format="json",
-            format=None,
-        ),
+        _operation_delivery_args(proposal_id="proposal-unknown-outcome", execute=True),
         registry_path=source_registry_path,
         runtime_root_arg=None,
         print_payload=lambda payload, fmt, renderer: printed.update(payload),

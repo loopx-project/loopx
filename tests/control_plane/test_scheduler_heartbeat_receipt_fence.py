@@ -308,6 +308,25 @@ def test_fresh_receipt_still_reaches_the_ack_with_its_turn_fence(
     assert payload == {"ok": True}
     assert calls and calls[0]["turn_instance_id"] == "turn-1"
 
+def _check_turn_quota(goal_id, turn_id, registry, runtime_root, project):
+    return run_json_cli_result(
+        "quota",
+        "should-run",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        SCOPED_AGENT_ID,
+        "--trae_app",
+        "--app-automation-current-rrule",
+        "FREQ=MINUTELY;INTERVAL=3",
+        "--turn-instance-id",
+        turn_id,
+        registry_path=registry,
+        runtime_root=runtime_root,
+        cwd=project,
+    )
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize(
     ("command", "include_turn"),
@@ -326,22 +345,7 @@ def test_real_compatibility_cli_survives_a_damaged_audit_row(
     )
     goal_id = "needs-operator"
     turn_id = "turn-damaged-history"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        turn_id,
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, turn_id, registry, runtime_root, project)
     assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -388,22 +392,7 @@ def test_scheduler_followup_cache_preview_cannot_poison_strict_status(
     )
     goal_id = "needs-operator"
     turn_id = "turn-cache-preview"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        turn_id,
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, turn_id, registry, runtime_root, project)
     assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -529,22 +518,7 @@ def test_damaged_committed_successor_still_supersedes_the_older_turn(
     )
     goal_id = "needs-operator"
     for turn_id in ("turn-1", "turn-2"):
-        code, guard = run_json_cli_result(
-            "quota",
-            "should-run",
-            "--goal-id",
-            goal_id,
-            "--agent-id",
-            SCOPED_AGENT_ID,
-            "--trae_app",
-            "--app-automation-current-rrule",
-            "FREQ=MINUTELY;INTERVAL=3",
-            "--turn-instance-id",
-            turn_id,
-            registry_path=registry,
-            runtime_root=runtime_root,
-            cwd=project,
-        )
+        code, guard = _check_turn_quota(goal_id, turn_id, registry, runtime_root, project)
         assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -592,22 +566,7 @@ def test_duplicate_scope_identity_does_not_hide_the_committed_successor(
     )
     goal_id = "needs-operator"
     for turn_id in ("turn-1", "turn-2"):
-        code, guard = run_json_cli_result(
-            "quota",
-            "should-run",
-            "--goal-id",
-            goal_id,
-            "--agent-id",
-            SCOPED_AGENT_ID,
-            "--trae_app",
-            "--app-automation-current-rrule",
-            "FREQ=MINUTELY;INTERVAL=3",
-            "--turn-instance-id",
-            turn_id,
-            registry_path=registry,
-            runtime_root=runtime_root,
-            cwd=project,
-        )
+        code, guard = _check_turn_quota(goal_id, turn_id, registry, runtime_root, project)
         assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -703,22 +662,7 @@ def test_damaged_duplicate_agent_identity_still_supersedes_the_older_turn(
     )
     goal_id = "needs-operator"
     for turn_id in ("turn-1", "turn-2"):
-        code, guard = run_json_cli_result(
-            "quota",
-            "should-run",
-            "--goal-id",
-            goal_id,
-            "--agent-id",
-            SCOPED_AGENT_ID,
-            "--trae_app",
-            "--app-automation-current-rrule",
-            "FREQ=MINUTELY;INTERVAL=3",
-            "--turn-instance-id",
-            turn_id,
-            registry_path=registry,
-            runtime_root=runtime_root,
-            cwd=project,
-        )
+        code, guard = _check_turn_quota(goal_id, turn_id, registry, runtime_root, project)
         assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -756,22 +700,7 @@ def test_foreign_duplicate_identity_with_damaged_summary_is_tolerated(
         tmp_path / f"{provider}-{command}-foreign-duplicate", scoped_agents=True, provider=provider,
     )
     goal_id = "needs-operator"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        "turn-1",
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, "turn-1", registry, runtime_root, project)
     assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -829,22 +758,7 @@ def test_uncommitted_successor_row_does_not_retire_the_older_turn(
         scoped_agents=True, provider=provider,
     )
     goal_id = "needs-operator"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        "turn-1",
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, "turn-1", registry, runtime_root, project)
     assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -926,22 +840,7 @@ def test_real_unterminated_should_run_never_becomes_a_settlement_receipt(
         scoped_agents=True, provider=provider,
     )
     goal_id = "needs-operator"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        "turn-1",
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, "turn-1", registry, runtime_root, project)
     assert code == 0, guard
 
     # Start from the receipt the normal admission path just wrote.  Keep its
@@ -1003,22 +902,7 @@ def test_foreign_audit_row_with_damaged_event_kind_is_tolerated(
         scoped_agents=True, provider=provider,
     )
     goal_id = "needs-operator"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        "turn-1",
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, "turn-1", registry, runtime_root, project)
     assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -1065,22 +949,7 @@ def test_damaged_detail_quote_still_retires_the_older_turn(
     )
     goal_id = "needs-operator"
     for turn_id in ("turn-1", "turn-2"):
-        code, guard = run_json_cli_result(
-            "quota",
-            "should-run",
-            "--goal-id",
-            goal_id,
-            "--agent-id",
-            SCOPED_AGENT_ID,
-            "--trae_app",
-            "--app-automation-current-rrule",
-            "FREQ=MINUTELY;INTERVAL=3",
-            "--turn-instance-id",
-            turn_id,
-            registry_path=registry,
-            runtime_root=runtime_root,
-            cwd=project,
-        )
+        code, guard = _check_turn_quota(goal_id, turn_id, registry, runtime_root, project)
         assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -1109,22 +978,7 @@ def test_damaged_detail_quote_in_another_agent_row_is_tolerated(
         tmp_path / f"{provider}-{command}", scoped_agents=True, provider=provider,
     )
     goal_id = "needs-operator"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        "turn-1",
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, "turn-1", registry, runtime_root, project)
     assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -1161,22 +1015,7 @@ def test_a_duplicated_turn_outside_this_scope_does_not_retire_the_turn(
         provider=provider,
     )
     goal_id = "needs-operator"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        "turn-1",
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, "turn-1", registry, runtime_root, project)
     assert code == 0, guard
 
     agent_id = "other-agent" if row_kind == "other_agent" else SCOPED_AGENT_ID
@@ -1207,22 +1046,7 @@ def test_torn_tail_damage_does_not_manufacture_a_successor(
         tmp_path / provider, scoped_agents=True, provider=provider,
     )
     goal_id = "needs-operator"
-    code, guard = run_json_cli_result(
-        "quota",
-        "should-run",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        SCOPED_AGENT_ID,
-        "--trae_app",
-        "--app-automation-current-rrule",
-        "FREQ=MINUTELY;INTERVAL=3",
-        "--turn-instance-id",
-        "turn-1",
-        registry_path=registry,
-        runtime_root=runtime_root,
-        cwd=project,
-    )
+    code, guard = _check_turn_quota(goal_id, "turn-1", registry, runtime_root, project)
     assert code == 0, guard
 
     log_path = rollout_event_log_path(runtime_root, goal_id)

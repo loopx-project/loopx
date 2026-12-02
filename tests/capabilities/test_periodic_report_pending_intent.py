@@ -962,6 +962,27 @@ def test_consumption_queues_authorized_delivery_and_exact_replay_does_not_duplic
     assert quota["user_todo_summary"]["open_count"] == 0
 
 
+def _record_forwarded_request(registry, runtime, source_ref, *, request_ports, source_adapter_id):
+    return record_periodic_report_request(
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        source_ref=source_ref,
+        request_ports=request_ports,
+        source_adapter_id=source_adapter_id,
+        execute=True,
+    )
+
+
+def _goal_report_intents(runtime):
+    return periodic_report_request_intents(
+        runtime_root=runtime,
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+    )
+
+
 def test_agent_typed_request_is_replay_safe_and_settlement_only_retry_deduplicates(
     tmp_path: Path,
 ) -> None:
@@ -1053,35 +1074,19 @@ def test_agent_typed_request_is_replay_safe_and_settlement_only_retry_deduplicat
         }
     )
 
-    accepted = record_periodic_report_request(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        source_ref=source_ref,
+    accepted = _record_forwarded_request(
+        registry,
+        runtime,
+        source_ref,
         request_ports=ports_forward,
         source_adapter_id=owner_adapter.adapter_id,
-        execute=True,
     )
-    replay = record_periodic_report_request(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        source_ref=source_ref,
-        request_ports=ports_reverse,
-        source_adapter_id=None,
-        execute=True,
-    )
+    replay = _record_forwarded_request(registry, runtime, source_ref, request_ports=ports_reverse, source_adapter_id=None)
 
     assert accepted["status"] == "accepted"
     assert replay["status"] == "already_requested"
     assert bind_calls == [source_ref]
-    intents = periodic_report_request_intents(
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    intents = _goal_report_intents(runtime)
     assert len(intents) == 1
     assert source_ref not in json.dumps(intents[0], ensure_ascii=False)
     mismatch = settle_periodic_report_request(
@@ -1099,11 +1104,7 @@ def test_agent_typed_request_is_replay_safe_and_settlement_only_retry_deduplicat
     assert other_settlement_calls == []
     assert (
         len(
-            periodic_report_request_intents(
-                runtime_root=runtime,
-                goal_id=GOAL_ID,
-                agent_id=AGENT_ID,
-            )
+            _goal_report_intents(runtime)
         )
         == 1
     )
@@ -1144,11 +1145,7 @@ def test_agent_typed_request_is_replay_safe_and_settlement_only_retry_deduplicat
     state = (registry.parent / "ACTIVE_GOAL_STATE.md").read_text(encoding="utf-8")
     assert state.count("action_kind=deliver_periodic_report_goal_channel") == 1
     assert (
-        periodic_report_request_intents(
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-        )
+        _goal_report_intents(runtime)
         == []
     )
 
@@ -1224,15 +1221,12 @@ def test_typed_request_namespaces_equal_source_refs_by_adapter_under_concurrency
         adapter: PeriodicReportRequestAdapter,
         ports: PeriodicReportRequestPorts,
     ) -> dict[str, object]:
-        return record_periodic_report_request(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            source_ref=source_ref,
+        return _record_forwarded_request(
+            registry,
+            runtime,
+            source_ref,
             request_ports=ports,
             source_adapter_id=adapter.adapter_id,
-            execute=True,
         )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -1246,35 +1240,19 @@ def test_typed_request_namespaces_equal_source_refs_by_adapter_under_concurrency
     assert sorted(bind_calls) == [adapter_a.adapter_id, adapter_b.adapter_id]
     assert record(adapter_a, ports_reverse)["status"] == "already_requested"
     assert (
-        record_periodic_report_request(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            source_ref=source_ref,
+        _record_forwarded_request(
+            registry,
+            runtime,
+            source_ref,
             request_ports=None,
             source_adapter_id=adapter_b.adapter_id,
-            execute=True,
         )["status"]
         == "already_requested"
     )
     with pytest.raises(ValueError, match="source adapter is ambiguous"):
-        record_periodic_report_request(
-            registry_path=registry,
-            runtime_root=runtime,
-            goal_id=GOAL_ID,
-            agent_id=AGENT_ID,
-            source_ref=source_ref,
-            request_ports=ports_forward,
-            source_adapter_id=None,
-            execute=True,
-        )
+        _record_forwarded_request(registry, runtime, source_ref, request_ports=ports_forward, source_adapter_id=None)
 
-    intents = periodic_report_request_intents(
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    intents = _goal_report_intents(runtime)
     assert {intent["source_receipt_id"] for intent in intents} == {
         accepted_a["request_id"],
         accepted_b["request_id"],
@@ -1363,21 +1341,8 @@ def test_terminal_source_settlement_is_durable_and_not_retried(
         settle_source=settle_source,
     )
     ports = PeriodicReportRequestPorts(adapters={adapter.adapter_id: adapter})
-    accepted = record_periodic_report_request(
-        registry_path=registry,
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-        source_ref=source_ref,
-        request_ports=ports,
-        source_adapter_id=None,
-        execute=True,
-    )
-    intents = periodic_report_request_intents(
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    )
+    accepted = _record_forwarded_request(registry, runtime, source_ref, request_ports=ports, source_adapter_id=None)
+    intents = _goal_report_intents(runtime)
 
     settlement = settle_periodic_report_request(
         registry_path=registry,
@@ -1402,11 +1367,7 @@ def test_terminal_source_settlement_is_durable_and_not_retried(
     journal = json.loads(request_path.read_text(encoding="utf-8"))
     assert journal["status"] == "settlement_failed"
     assert journal["settlement"]["failure_code"] == "source_receipt_drift"
-    assert periodic_report_request_intents(
-        runtime_root=runtime,
-        goal_id=GOAL_ID,
-        agent_id=AGENT_ID,
-    ) == []
+    assert _goal_report_intents(runtime) == []
     assert settlement_calls == [True]
 
 

@@ -334,6 +334,14 @@ def _record_runtime_operations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return operations
 
 
+def _list_fixture_agent_todos(arguments):
+    return list_goal_todos(
+        registry_path=Path(arguments["registry_path"]),
+        goal_id="fixture-goal",
+        role="agent",
+    )
+
+
 def test_material_start_is_previewable_and_provider_idempotent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -362,11 +370,7 @@ def test_material_start_is_previewable_and_provider_idempotent(
     assert replay["invocation_id"] == started["invocation_id"]
     assert replay["transition_receipts"] == started["transition_receipts"]
     assert call_log.read_text(encoding="utf-8").splitlines() == ["start"]
-    monitors = list_goal_todos(
-        registry_path=Path(arguments["registry_path"]),
-        goal_id="fixture-goal",
-        role="agent",
-    )["todos"]
+    monitors = _list_fixture_agent_todos(arguments)["todos"]
     assert len(monitors) == 1
     assert monitors[0]["capability_binding_ref"] == "fixture:" + started["invocation_id"]
     assert monitors[0]["status"] == "open"
@@ -814,11 +818,7 @@ def test_material_start_recovers_monitor_after_pre_receipt_crash(
     assert (tmp_path / "provider-calls.txt").read_text(
         encoding="utf-8"
     ).splitlines() == ["start"]
-    monitors = list_goal_todos(
-        registry_path=Path(arguments["registry_path"]),
-        goal_id="fixture-goal",
-        role="agent",
-    )["todos"]
+    monitors = _list_fixture_agent_todos(arguments)["todos"]
     assert len(monitors) == 1
 
 
@@ -837,6 +837,15 @@ def test_material_operation_remains_unavailable_through_direct_invoke(
             provider_input=arguments["provider_input"],
             execute=True,
         )
+
+
+def _reconcile_started_invocation(arguments, started, writeback, spend):
+    return reconcile_governed_external_capability(
+        run_dir=arguments["run_dir"],
+        invocation_id=str(started["invocation_id"]),
+        writeback=writeback,
+        spend=spend,
+    )
 
 
 def test_material_reconcile_writes_receipt_before_spending_and_replays(
@@ -866,12 +875,7 @@ def test_material_reconcile_writes_receipt_before_spending_and_replays(
             "settlement_identity": context["settlement_identity"],
         }
 
-    committed = reconcile_governed_external_capability(
-        run_dir=arguments["run_dir"],
-        invocation_id=str(started["invocation_id"]),
-        writeback=writeback,
-        spend=spend,
-    )
+    committed = _reconcile_started_invocation(arguments, started, writeback, spend)
     assert runtime_operations == [
         "governed_capability.validate_result",
         "governed_capability.validate_result",
@@ -879,12 +883,7 @@ def test_material_reconcile_writes_receipt_before_spending_and_replays(
         "governed_capability.validate_settlement_callback",
     ]
     runtime_operations.clear()
-    replay = reconcile_governed_external_capability(
-        run_dir=arguments["run_dir"],
-        invocation_id=str(started["invocation_id"]),
-        writeback=writeback,
-        spend=spend,
-    )
+    replay = _reconcile_started_invocation(arguments, started, writeback, spend)
     assert runtime_operations == ["governed_capability.validate_result"]
 
     assert committed["status"] == "committed"
@@ -906,11 +905,7 @@ def test_material_reconcile_writes_receipt_before_spending_and_replays(
     assert (tmp_path / "provider-calls.txt").read_text(
         encoding="utf-8"
     ).splitlines() == ["start", "reconcile"]
-    monitors = list_goal_todos(
-        registry_path=Path(arguments["registry_path"]),
-        goal_id="fixture-goal",
-        role="agent",
-    )["todos"]
+    monitors = _list_fixture_agent_todos(arguments)["todos"]
     assert len(monitors) == 1
     assert monitors[0]["status"] == "done"
 
@@ -1123,11 +1118,7 @@ def test_material_settlement_fails_closed_without_effect_receipt_writeback(
     assert [item["kind"] for item in failed["transition_receipts"]] == [
         "continuous_monitor_upsert"
     ]
-    monitors = list_goal_todos(
-        registry_path=Path(arguments["registry_path"]),
-        goal_id="fixture-goal",
-        role="agent",
-    )["todos"]
+    monitors = _list_fixture_agent_todos(arguments)["todos"]
     assert len(monitors) == 1
     assert monitors[0]["status"] == "open"
 
@@ -1152,11 +1143,7 @@ def test_material_settlement_fails_closed_without_effect_receipt_writeback(
     assert (tmp_path / "provider-calls.txt").read_text(
         encoding="utf-8"
     ).splitlines() == ["start", "reconcile"]
-    monitors = list_goal_todos(
-        registry_path=Path(arguments["registry_path"]),
-        goal_id="fixture-goal",
-        role="agent",
-    )["todos"]
+    monitors = _list_fixture_agent_todos(arguments)["todos"]
     assert monitors[0]["status"] == "done"
 
 
@@ -1208,23 +1195,9 @@ def test_material_reconcile_resumes_at_spend_without_repeating_writeback(
             "reason": "synthetic first-attempt failure",
         }
 
-    first = reconcile_governed_external_capability(
-        run_dir=arguments["run_dir"],
-        invocation_id=str(started["invocation_id"]),
-        writeback=writeback,
-        spend=spend,
-    )
-    monitors_after_failure = list_goal_todos(
-        registry_path=Path(arguments["registry_path"]),
-        goal_id="fixture-goal",
-        role="agent",
-    )["todos"]
-    second = reconcile_governed_external_capability(
-        run_dir=arguments["run_dir"],
-        invocation_id=str(started["invocation_id"]),
-        writeback=writeback,
-        spend=spend,
-    )
+    first = _reconcile_started_invocation(arguments, started, writeback, spend)
+    monitors_after_failure = _list_fixture_agent_todos(arguments)["todos"]
+    second = _reconcile_started_invocation(arguments, started, writeback, spend)
 
     assert first["status"] == "settlement_failed"
     assert monitors_after_failure[0]["status"] == "open"
@@ -1284,24 +1257,14 @@ def test_material_reconcile_recovers_completion_after_pre_receipt_crash(
         crash_before_completion_receipt,
     )
     with pytest.raises(RuntimeError, match="synthetic completion checkpoint crash"):
-        reconcile_governed_external_capability(
-            run_dir=arguments["run_dir"],
-            invocation_id=str(started["invocation_id"]),
-            writeback=writeback,
-            spend=spend,
-        )
+        _reconcile_started_invocation(arguments, started, writeback, spend)
 
     monkeypatch.setattr(
         governed_execution,
         "_write_journal",
         original_write_journal,
     )
-    replay = reconcile_governed_external_capability(
-        run_dir=arguments["run_dir"],
-        invocation_id=str(started["invocation_id"]),
-        writeback=writeback,
-        spend=spend,
-    )
+    replay = _reconcile_started_invocation(arguments, started, writeback, spend)
 
     assert replay["status"] == "committed"
     assert calls == ["writeback", "spend"]
@@ -1309,11 +1272,7 @@ def test_material_reconcile_recovers_completion_after_pre_receipt_crash(
     assert (tmp_path / "provider-calls.txt").read_text(
         encoding="utf-8"
     ).splitlines() == ["start", "reconcile"]
-    monitors = list_goal_todos(
-        registry_path=Path(arguments["registry_path"]),
-        goal_id="fixture-goal",
-        role="agent",
-    )["todos"]
+    monitors = _list_fixture_agent_todos(arguments)["todos"]
     assert len(monitors) == 1
     assert monitors[0]["status"] == "done"
 

@@ -239,6 +239,18 @@ def test_prepare_projects_repository_context_and_required_review_lenses(
     }
 
 
+def _preview_head_receipt(registry, runtime_root, repo, result_path):
+    return record_change_quality_receipt(
+        registry_path=registry,
+        runtime_root=runtime_root,
+        goal_id=GOAL_ID,
+        repo_path=repo,
+        result_path=result_path,
+        base_ref="HEAD",
+        execute=False,
+    )
+
+
 def test_result_rejects_legacy_lens_table(tmp_path: Path) -> None:
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
@@ -250,15 +262,7 @@ def test_result_rejects_legacy_lens_table(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ValueError, match="unsupported fields"):
-        record_change_quality_receipt(
-            registry_path=registry,
-            runtime_root=runtime_root,
-            goal_id=GOAL_ID,
-            repo_path=repo,
-            result_path=result_path,
-            base_ref="HEAD",
-            execute=False,
-        )
+        _preview_head_receipt(registry, runtime_root, repo, result_path)
 
 
 def _record_app_change_receipt(registry, runtime_root, repo, result_path):
@@ -319,15 +323,7 @@ def test_result_evidence_must_reference_projected_scope(tmp_path: Path) -> None:
     )
 
     with pytest.raises(ValueError, match="unknown evidence"):
-        record_change_quality_receipt(
-            registry_path=registry,
-            runtime_root=runtime_root,
-            goal_id=GOAL_ID,
-            repo_path=repo,
-            result_path=result_path,
-            base_ref="HEAD",
-            execute=False,
-        )
+        _preview_head_receipt(registry, runtime_root, repo, result_path)
 
 
 def test_five_pr_calibration_replays_substantive_simplify_receipts() -> None:
@@ -408,15 +404,7 @@ def test_failed_validation_cannot_produce_passing_receipt(tmp_path: Path) -> Non
         ],
     )
 
-    recorded = record_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        result_path=result_path,
-        base_ref="HEAD",
-        execute=False,
-    )
+    recorded = _preview_head_receipt(registry, runtime_root, repo, result_path)
     assert recorded["decision"] == "fail"
     assert recorded["unresolved_blockers"] == ["validator:pytest-focused"]
 
@@ -439,15 +427,7 @@ def test_skipped_required_validation_is_derived_as_blocking(tmp_path: Path) -> N
         ],
     )
 
-    recorded = record_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        result_path=result_path,
-        base_ref="HEAD",
-        execute=False,
-    )
+    recorded = _preview_head_receipt(registry, runtime_root, repo, result_path)
 
     assert recorded["decision"] == "fail"
     assert recorded["unresolved_blockers"] == ["validator:required-typecheck"]
@@ -457,6 +437,16 @@ def test_skipped_required_validation_is_derived_as_blocking(tmp_path: Path) -> N
         if item["guardrail_id"] == "test_validation"
     )
     assert validation_guardrail["status"] == "blocked"
+
+
+def _verify_head_receipt(registry, runtime_root, *, repo_path, base_ref):
+    return verify_change_quality_receipt(
+        registry_path=registry,
+        runtime_root=runtime_root,
+        goal_id=GOAL_ID,
+        repo_path=repo_path,
+        base_ref=base_ref,
+    )
 
 
 def test_verification_revalidates_stored_result_semantics(tmp_path: Path) -> None:
@@ -473,13 +463,7 @@ def test_verification_revalidates_stored_result_semantics(tmp_path: Path) -> Non
     del receipt["result"]["reuse"]
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
 
-    verified = verify_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    verified = _verify_head_receipt(registry, runtime_root, repo_path=repo, base_ref="HEAD")
     assert verified["status"] == "invalid_receipt"
     assert verified["ok"] is False
 
@@ -501,13 +485,7 @@ def test_verification_rejects_v1_receipt(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    verified = verify_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    verified = _verify_head_receipt(registry, runtime_root, repo_path=repo, base_ref="HEAD")
 
     assert verified["status"] == "invalid_receipt"
     assert verified["ok"] is False
@@ -525,13 +503,7 @@ def test_exact_scope_receipt_becomes_stale_after_any_diff_change(
     )
 
     recorded = _record_app_change_receipt(registry, runtime_root, repo, result_path)
-    verified = verify_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    verified = _verify_head_receipt(registry, runtime_root, repo_path=repo, base_ref="HEAD")
     assert recorded["decision"] == "pass"
     assert verified["status"] == "valid"
     assert verified["ok"] is True
@@ -540,13 +512,7 @@ def test_exact_scope_receipt_becomes_stale_after_any_diff_change(
     assert verified["pr_evidence"]["requalification_required"] is False
 
     (repo / "app.py").write_text("value = 3\n", encoding="utf-8")
-    stale = verify_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    stale = _verify_head_receipt(registry, runtime_root, repo_path=repo, base_ref="HEAD")
     assert stale["status"] == "stale_receipt"
     assert stale["ok"] is False
     assert stale["pr_evidence"] == {
@@ -609,13 +575,7 @@ def test_base_advance_projects_visible_requalification_prompt(tmp_path: Path) ->
         "advance base",
     )
     _git(repo, "update-ref", f"refs/heads/{base_branch}", new_base)
-    stale = verify_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref=base_branch,
-    )
+    stale = _verify_head_receipt(registry, runtime_root, repo_path=repo, base_ref=base_branch)
 
     assert stale["status"] == "stale_receipt"
     assert stale["ok"] is False
@@ -640,13 +600,7 @@ def test_receipt_identity_is_stable_from_repository_subdirectories(
     )
     _record_app_change_receipt(registry, runtime_root, repo, result_path)
 
-    verified = verify_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=nested,
-        base_ref="HEAD",
-    )
+    verified = _verify_head_receipt(registry, runtime_root, repo_path=nested, base_ref="HEAD")
     assert verified["status"] == "valid"
     assert verified["ok"] is True
 
@@ -669,15 +623,7 @@ def test_safe_fix_result_is_rejected_when_policy_forbids_mutation(
     )
 
     with pytest.raises(ValueError, match="policy forbids safe fixes"):
-        record_change_quality_receipt(
-            registry_path=registry,
-            runtime_root=runtime_root,
-            goal_id=GOAL_ID,
-            repo_path=repo,
-            result_path=result_path,
-            base_ref="HEAD",
-            execute=False,
-        )
+        _preview_head_receipt(registry, runtime_root, repo, result_path)
 
 
 def test_unresolved_blocker_cannot_produce_passing_receipt(
@@ -715,13 +661,7 @@ def test_strict_verification_failure_overrides_premerge_gate(
     repo, registry, runtime_root = _fixture(tmp_path)
     _enable(registry)
     (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
-    verification = verify_change_quality_receipt(
-        registry_path=registry,
-        runtime_root=runtime_root,
-        goal_id=GOAL_ID,
-        repo_path=repo,
-        base_ref="HEAD",
-    )
+    verification = _verify_head_receipt(registry, runtime_root, repo_path=repo, base_ref="HEAD")
     gate = build_premerge_validation_gate(
         catalog_path=Path(__file__).resolve().parents[2] / "docs/concepts/interaction-pattern-catalog.md",
         changed_files=["app.py"],

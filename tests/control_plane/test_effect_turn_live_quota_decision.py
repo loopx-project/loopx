@@ -724,6 +724,26 @@ def test_settled_turn_defers_prior_turn_recovery_to_a_fresh_turn(
     assert packet.get("unsettled_host_turn_recovery") is None
 
 
+def _live_shell_decision(status, agent_id, registry_path, runtime_root):
+    return build_live_quota_should_run_decision(
+        status,
+        goal_id=GOAL_ID,
+        agent_id=agent_id,
+        available_capabilities=["shell"],
+        include_scheduler_detail=False,
+        codex_app_current_rrule=None,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        route_source="loopx_turn_plan",
+        turn_instance_id="managed-current-turn",
+        scheduler_execution_context={
+            "host_surface": "generic_cli",
+            "scheduler_owner": "agent_cli_loop",
+            "execution_mode": "interactive",
+        },
+    )
+
+
 def test_managed_turn_accepts_exact_material_monitor_poll_closeout(
     tmp_path: Path,
 ) -> None:
@@ -825,23 +845,7 @@ def test_managed_turn_accepts_exact_material_monitor_poll_closeout(
         claim_scope_agent_id=agent_id,
     )
     initialize_canonical_source_fixture(runtime_root, GOAL_ID, state_path=state_path, provider="sqlite")
-    packet = build_live_quota_should_run_decision(
-        status,
-        goal_id=GOAL_ID,
-        agent_id=agent_id,
-        available_capabilities=["shell"],
-        include_scheduler_detail=False,
-        codex_app_current_rrule=None,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        route_source="loopx_turn_plan",
-        turn_instance_id="managed-current-turn",
-        scheduler_execution_context={
-            "host_surface": "generic_cli",
-            "scheduler_owner": "agent_cli_loop",
-            "execution_mode": "interactive",
-        },
-    )
+    packet = _live_shell_decision(status, agent_id, registry_path, runtime_root)
 
     assert packet["effective_action"] != "unsettled_host_turn_recovery"
     assert packet["selected_todo"]["todo_id"] == "todo_visible"
@@ -922,23 +926,7 @@ def test_recovery_reads_lifecycle_when_status_summary_omits_bound_todo(
         claim_scope_agent_id=agent_id,
     )
     initialize_canonical_source_fixture(runtime_root, GOAL_ID, state_path=state_path, provider="sqlite")
-    packet = build_live_quota_should_run_decision(
-        status,
-        goal_id=GOAL_ID,
-        agent_id=agent_id,
-        available_capabilities=["shell"],
-        include_scheduler_detail=False,
-        codex_app_current_rrule=None,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        route_source="loopx_turn_plan",
-        turn_instance_id="managed-current-turn",
-        scheduler_execution_context={
-            "host_surface": "generic_cli",
-            "scheduler_owner": "agent_cli_loop",
-            "execution_mode": "interactive",
-        },
-    )
+    packet = _live_shell_decision(status, agent_id, registry_path, runtime_root)
 
     assert packet["effective_action"] != "unsettled_host_turn_recovery"
     assert packet["selected_todo"]["todo_id"] == "todo_visible"
@@ -1357,23 +1345,7 @@ def test_prior_closeout_identity_conflict_fails_closed(
     )
     initialize_canonical_source_fixture(runtime_root, GOAL_ID, state_path=state_path, provider="sqlite")
     with pytest.raises(HeartbeatReceiptIdentityConflictError):
-        build_live_quota_should_run_decision(
-            status,
-            goal_id=GOAL_ID,
-            agent_id=agent_id,
-            available_capabilities=["shell"],
-            include_scheduler_detail=False,
-            codex_app_current_rrule=None,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            route_source="loopx_turn_plan",
-            turn_instance_id="managed-current-turn",
-            scheduler_execution_context={
-                "host_surface": "generic_cli",
-                "scheduler_owner": "agent_cli_loop",
-                "execution_mode": "interactive",
-            },
-        )
+        _live_shell_decision(status, agent_id, registry_path, runtime_root)
 
 
 @pytest.mark.parametrize("quota_state", ["eligible", "paused", "operator_gate", "exhausted"])

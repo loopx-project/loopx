@@ -318,6 +318,14 @@ def test_deepseek_harness_native_is_distinct_same_session_host() -> None:
     assert skill_delivery["entry_host_surface"] == "deepseek-harness-native"
 
 
+def _thin_heartbeat_prompt(*, goal_id, runtime_profile):
+    return build_heartbeat_prompt(
+        goal_id=goal_id,
+        thin=True,
+        runtime_profile=runtime_profile,
+    )
+
+
 @pytest.mark.parametrize(
     "runtime_profile",
     ("ark_managed_agent_goal", "codex_app_ssh_goal"),
@@ -325,11 +333,7 @@ def test_deepseek_harness_native_is_distinct_same_session_host() -> None:
 def test_goal_hosts_delegate_spend_to_live_settlement_not_static_templates(
     runtime_profile: str,
 ) -> None:
-    payload = build_heartbeat_prompt(
-        goal_id="goal-spend-attribution-fixture",
-        thin=True,
-        runtime_profile=runtime_profile,
-    )
+    payload = _thin_heartbeat_prompt(goal_id="goal-spend-attribution-fixture", runtime_profile=runtime_profile)
     task_body = payload["task_body"]
     refresh_command = f"`{payload['progress_refresh_state_command']}`"
     spend_command = f"`{payload['quota_spend_command']}`"
@@ -390,11 +394,7 @@ def test_heartbeat_prompt_commands_keep_explicit_runtime_root() -> None:
 def test_goal_hosts_enter_live_contract_without_a_mandatory_skill_detour(
     runtime_profile: str,
 ) -> None:
-    payload = build_heartbeat_prompt(
-        goal_id="goal-runtime-routing-fixture",
-        thin=True,
-        runtime_profile=runtime_profile,
-    )
+    payload = _thin_heartbeat_prompt(goal_id="goal-runtime-routing-fixture", runtime_profile=runtime_profile)
     task_body = " ".join(payload["task_body"].split())
 
     assert "Use current `interaction_contract`" in task_body
@@ -452,21 +452,9 @@ def test_goal_hosts_reuse_thin_dispatch_and_stay_compact() -> None:
 
 
 def test_native_codex_goal_wait_rule_matches_blocked_resume_contract() -> None:
-    ssh_body = build_heartbeat_prompt(
-        goal_id="ssh-wait-fixture",
-        thin=True,
-        runtime_profile="codex_app_ssh_goal",
-    )["task_body"]
-    cli_body = build_heartbeat_prompt(
-        goal_id="cli-wait-fixture",
-        thin=True,
-        runtime_profile="codex_cli",
-    )["task_body"]
-    managed_body = build_heartbeat_prompt(
-        goal_id="managed-wait-fixture",
-        thin=True,
-        runtime_profile="ark_managed_agent_goal",
-    )["task_body"]
+    ssh_body = _thin_heartbeat_prompt(goal_id="ssh-wait-fixture", runtime_profile="codex_app_ssh_goal")["task_body"]
+    cli_body = _thin_heartbeat_prompt(goal_id="cli-wait-fixture", runtime_profile="codex_cli")["task_body"]
+    managed_body = _thin_heartbeat_prompt(goal_id="managed-wait-fixture", runtime_profile="ark_managed_agent_goal")["task_body"]
 
     for body in (ssh_body, cli_body):
         assert "call `update_goal` with `status=blocked`" in body
@@ -555,11 +543,7 @@ def test_trae_app_activation_uses_host_automation_and_stays_distinct_from_cli() 
         for criterion in packet["success_criteria"]
     )
 
-    prompt = build_heartbeat_prompt(
-        goal_id="trae_app-prompt-fixture",
-        thin=True,
-        runtime_profile="trae_app",
-    )
+    prompt = _thin_heartbeat_prompt(goal_id="trae_app-prompt-fixture", runtime_profile="trae_app")
     assert "--trae_app" in prompt["quota_guard_command"]
     assert "--trae_app" in prompt["task_body"]
     rendered = render_heartbeat_prompt_markdown(prompt)
@@ -729,11 +713,7 @@ def test_explicit_identity_preserves_existing_agent_continuation() -> None:
 
 
 def test_codex_app_thin_prompt_embeds_profile_only_in_quota_command() -> None:
-    prompt = build_heartbeat_prompt(
-        goal_id="fixture-goal",
-        thin=True,
-        runtime_profile="codex_app_heartbeat",
-    )
+    prompt = _thin_heartbeat_prompt(goal_id="fixture-goal", runtime_profile="codex_app_heartbeat")
 
     assert "--codex-app" in prompt["quota_guard_command"]
     assert "--codex-app" in prompt["task_body"]
@@ -1279,11 +1259,7 @@ def test_traex_activation_omits_unused_plaintext_visible_goal_command() -> None:
 
 
 def test_generic_cli_prompt_does_not_imply_traex_visible_goal() -> None:
-    payload = build_heartbeat_prompt(
-        goal_id="generic-cli-fixture",
-        thin=True,
-        runtime_profile="generic_cli",
-    )
+    payload = _thin_heartbeat_prompt(goal_id="generic-cli-fixture", runtime_profile="generic_cli")
 
     assert payload["interface_budget"]["mode"] == "thin"
     assert "--turn-instance-id" in payload["quota_guard_command"]
