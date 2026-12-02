@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { settlementIdentity } from "../../loopx/control_plane/effect_program.ts";
+import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import { requireJsonObject } from "../../loopx/control_plane/runtime_decode.ts";
 import { projectSettledReplanHistory } from "../../loopx/control_plane/work_items/replan_history_settlement.ts";
 
@@ -138,18 +139,20 @@ function makeRunRow(
 function makeRequest(
   root: string,
   runs: readonly Record<string, unknown>[],
-  {
-    operation = "all",
-    agentId = AGENT_ID,
-    periodicThreshold = 2,
-    tolerate = true,
-  }: {
+  options: {
     operation?: string;
     agentId?: string | null;
     periodicThreshold?: number;
-    tolerate?: boolean;
+    tolerate?: boolean | undefined;
   } = {},
 ) {
+  const {
+    operation = "all",
+    agentId = AGENT_ID,
+    periodicThreshold = 2,
+  } = options;
+  const hasTolerate = Object.hasOwn(options, "tolerate");
+  const tolerate = hasTolerate ? options.tolerate : true;
   return {
     schema_version: "replan_history_request_v0",
     operation,
@@ -165,10 +168,17 @@ function makeRequest(
     settlement_source: {
       runtime_root: root,
       goal_id: GOAL_ID,
-      tolerate_malformed_history: tolerate,
+      ...(tolerate === undefined ? {} : { tolerate_malformed_history: tolerate }),
     },
     runs,
   };
+}
+
+function assertMalformedSettlementState(err: unknown): boolean {
+  assert.ok(err instanceof EffectRuntimeRequestError, `expected EffectRuntimeRequestError, got ${String(err)}`);
+  assert.equal(err.code, "malformed_settlement_state");
+  assert.match(err.message, /settlement readback line \d+ is malformed/);
+  return true;
 }
 
 test("non-periodic and fired progress paths skip rollout/index IO under tolerant mode", async () => {
@@ -217,7 +227,7 @@ test("post-ACK window scoping prevents reading old pre-ACK turns under tolerant 
       projectSettledReplanHistory(
         makeRequest(root, runs, { operation: "periodic", periodicThreshold: 2, tolerate: false }),
       ),
-      /settlement readback line .* is malformed/,
+      assertMalformedSettlementState,
     );
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -247,8 +257,124 @@ test("strict mode preserves malformed rollout/peer errors and triggers exact per
           makeRunRow("t-1", 1, { progress: true }),
         ], { operation: "progress", tolerate: false }),
       ),
-      /settlement readback line .* is malformed/,
+      assertMalformedSettlementState,
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("strict mode rejects corrupted run index on all early-return branches while tolerant mode keeps fast path", async () => {
+  const root = await createSettledTurnFixture(["t-1", "t-2"], {
+    corruptRollout: false,
+    corruptIndex: true,
+  });
+  try {
+    const progressRuns = [
+      makeRunRow("t-2", 2, { progress: true }),
+      makeRunRow("t-1", 1, { progress: true }),
+    ];
+    const postAckEmptyRuns = [
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-2", 2),
+      makeRunRow("t-1", 1),
+    ];
+    const postAckUnadmittedRuns = [
+      makeRunRow("t-unadmitted", 4),
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-2", 2),
+      makeRunRow("t-1", 1),
+    ];
+
+    // Strict mode (both explicit false and omitted default) MUST reject the
+    // corrupted runs/index.jsonl on all three early-return branches:
+    // 1. operation="progress"
+    // 2. operation="all" with pre-periodic progress hit
+    // 3. operation="periodic" with empty post-ACK window (and unadmitted post-ACK window)
+    for (const tolerate of [false, undefined] as const) {
+      await assert.rejects(
+        projectSettledReplanHistory(
+          makeRequest(root, progressRuns, { operation: "progress", tolerate }),
+        ),
+        assertMalformedSettlementState,
+        `strict (tolerate=${String(tolerate)}) progress must reject malformed run index`,
+      );
+      await assert.rejects(
+        projectSettledReplanHistory(
+          makeRequest(root, progressRuns, { operation: "all", tolerate }),
+        ),
+        assertMalformedSettlementState,
+        `strict (tolerate=${String(tolerate)}) all early-exit must reject malformed run index`,
+      );
+      await assert.rejects(
+        projectSettledReplanHistory(
+          makeRequest(root, postAckEmptyRuns, { operation: "periodic", periodicThreshold: 2, tolerate }),
+        ),
+        assertMalformedSettlementState,
+        `strict (tolerate=${String(tolerate)}) post-ACK empty periodic must reject malformed run index`,
+      );
+      await assert.rejects(
+        projectSettledReplanHistory(
+          makeRequest(root, postAckUnadmittedRuns, { operation: "periodic", periodicThreshold: 2, tolerate }),
+        ),
+        assertMalformedSettlementState,
+        `strict (tolerate=${String(tolerate)}) unadmitted post-ACK periodic must reject malformed run index`,
+      );
+    }
+
+    // Tolerant mode on the exact same corrupted fixture preserves all early-return speedups.
+    const tolerantProgress = await projectSettledReplanHistory(
+      makeRequest(root, progressRuns, { operation: "progress", tolerate: true }),
+    );
+    assert.equal(requireJsonObject(tolerantProgress.trigger, "trigger").kind, "typed_progress_repeat");
+    assert.equal(requireJsonObject(tolerantProgress.trigger, "trigger").run_count, 2);
+
+    const tolerantAll = await projectSettledReplanHistory(
+      makeRequest(root, progressRuns, { operation: "all", tolerate: true }),
+    );
+    assert.equal(requireJsonObject(tolerantAll.trigger, "trigger").kind, "typed_progress_repeat");
+    assert.equal(requireJsonObject(tolerantAll.trigger, "trigger").run_count, 2);
+
+    const tolerantPostAckEmpty = await projectSettledReplanHistory(
+      makeRequest(root, postAckEmptyRuns, { operation: "periodic", periodicThreshold: 2, tolerate: true }),
+    );
+    assert.equal(tolerantPostAckEmpty.trigger, null);
+
+    const tolerantPostAckUnadmitted = await projectSettledReplanHistory(
+      makeRequest(root, postAckUnadmittedRuns, { operation: "periodic", periodicThreshold: 2, tolerate: true }),
+    );
+    assert.equal(tolerantPostAckUnadmitted.trigger, null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("strict mode succeeds with exact triggers on clean run index across all early-return branches", async () => {
+  const root = await createSettledTurnFixture(["t-1", "t-2"]);
+  try {
+    const progressRuns = [
+      makeRunRow("t-2", 2, { progress: true }),
+      makeRunRow("t-1", 1, { progress: true }),
+    ];
+    const postAckEmptyRuns = [
+      makeRunRow("t-ack", 3, { ack: true }),
+      makeRunRow("t-2", 2),
+      makeRunRow("t-1", 1),
+    ];
+
+    for (const operation of ["progress", "all"] as const) {
+      const res = await projectSettledReplanHistory(
+        makeRequest(root, progressRuns, { operation, tolerate: false }),
+      );
+      const trigger = requireJsonObject(res.trigger, "trigger");
+      assert.equal(trigger.kind, "typed_progress_repeat");
+      assert.equal(trigger.run_count, 2);
+    }
+
+    const periodicEmpty = await projectSettledReplanHistory(
+      makeRequest(root, postAckEmptyRuns, { operation: "periodic", periodicThreshold: 2, tolerate: false }),
+    );
+    assert.equal(periodicEmpty.trigger, null);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
