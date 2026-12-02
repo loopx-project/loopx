@@ -390,7 +390,9 @@ def render_prompt(
             if detail.get("context_read"):
                 detail_read_instruction = (
                     "For required additional detail, run detail_ref.context_read from this Turn. "
-                    "Append --select and a JSON pointer to retrieve only a needed field. "
+                    "Add one --select '<pointer>' per known field in the same command. "
+                    "For a rejected pointer, use recovery_command to locate the field in this capture "
+                    "and correct the selection. "
                     "Follow next_command for any remaining bytes, checking contiguous offsets and the original hash. "
                     "If the capture is missing or the digest differs, restore the original before dependent work. "
                 )

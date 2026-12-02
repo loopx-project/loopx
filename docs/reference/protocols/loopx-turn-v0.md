@@ -260,17 +260,20 @@ without launching an adapter.
 
 New generic v1 Turns on POSIX bind the original capture's byte digest in
 `detail_ref.captured_decision.sha256`. The shared model renderer exposes
-`detail_ref.context_read` for details needed during the Turn. Add `--select`
-with a JSON Pointer for a specific field. Follow `next_command` through the
-remaining pages if needed. The existing reader checks the digest on every
-read. If the capture is missing or its digest differs, restore the original
-before dependent work. The v1 adapter still receives its complete inline `work_contract`, and
+`detail_ref.context_read` for details needed during the Turn. Add one
+`--select '<pointer>'` per known field in the same command. If a pointer is
+rejected, use `recovery_command` to locate it in the same capture and correct
+the selection. Follow `next_command` through the remaining pages when needed.
+The reader checks the digest on every read. If the capture is missing or its
+digest differs, restore the original before dependent work. The v1 adapter
+still receives its complete inline `work_contract`, and
 `detail_ref.full_decision` still returns the original JSON for existing readers.
 
 POSIX 上新建的 generic v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
 绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
-细节。用 `--select` 和 JSON Pointer 读取具体字段，必要时沿 `next_command` 读取
-余页。已有读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
+细节。在同一命令中为每个已知字段加一个 `--select '<pointer>'`。路径定位失败时，
+按 `recovery_command` 在同一份捕获中查找并修正选择。必要时沿 `next_command`
+读取余页。读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
 v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
 `detail_ref.full_decision` 读取原始 JSON。
 
