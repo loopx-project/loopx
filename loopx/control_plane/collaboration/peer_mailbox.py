@@ -15,6 +15,7 @@ from pathlib import Path
 from ..runtime.document_io import fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
+_QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
 _SCHEMA = """
 CREATE TABLE requests (
     request_id TEXT PRIMARY KEY,
@@ -120,7 +121,7 @@ def read_message(path: Path) -> dict | None:
 
 
 def operation(path: Path) -> dict | None:
-    rows = _read(path.parents[2], "SELECT body FROM requests WHERE sender_scope=? AND operation=?",
+    rows = _read(path.parents[2], _QUERIES["operation"],
                  (path.parent.name, path.stem))
     return _decode(rows[0][0]) if rows else None
 
@@ -135,13 +136,12 @@ def addresses(root: Path, request_id: str | None):
 
 
 def receiver_entry(path: Path) -> dict | None:
-    rows = _read(path.parents[2], """
-        SELECT body, delivered_at, receiver_override FROM requests WHERE receiver_scope=? AND request_id=?
-    """, (path.parent.name, path.stem))
+    rows = _read(path.parents[2], _QUERIES["receiver"], (path.parent.name, path.stem))
     if not rows:
         return None
-    original, delivered_at, override = rows[0]
-    return _decode(override) if override is not None else {**_decode(original), "delivered_at": delivered_at}
+    body, delivered_at = rows[0]
+    entry = _decode(body)
+    return entry if delivered_at is None else {**entry, "delivered_at": delivered_at}
 
 
 def update_receiver(path: Path, value: dict) -> None:
@@ -150,7 +150,7 @@ def update_receiver(path: Path, value: dict) -> None:
         with _connection(database, write=True) as db:
             identity = (path.parent.name, path.stem)
             if db.execute("SELECT 1 FROM requests WHERE receiver_scope=? AND request_id=?", identity).fetchone():
-                db.execute("UPDATE requests SET receiver_override=? WHERE receiver_scope=? AND request_id=?",
+                db.execute(_QUERIES["updateReceiver"],
                            (_body(value), *identity))
 
 
@@ -171,14 +171,14 @@ def publish(path: Path, value: dict, receiver_scope: str, entry: dict) -> None:
 
 def result_keys(folder: Path) -> list[str]:
     keys = [row[0] for row in _read(folder.parents[1],
-            "SELECT result_key FROM results WHERE request_id=? ORDER BY result_key", (folder.name,))]
+            _QUERIES["resultKeys"], (folder.name,))]
     if any(not isinstance(key, str) or not re.fullmatch(r"conclusion(?:-[0-9]{8})?", key) for key in keys):
         raise ValueError("invalid peer result key")
     return keys
 
 
 def result(path: Path) -> dict | None:
-    rows = _read(path.parents[2], "SELECT body FROM results WHERE request_id=? AND result_key=?",
+    rows = _read(path.parents[2], _QUERIES["result"],
                  (path.parent.name, path.stem))
     return _decode(rows[0][0]) if rows else None
 
@@ -199,7 +199,7 @@ def publish_result(path: Path, value: dict) -> bool:
 
 def consumption(path: Path) -> dict | None:
     rows = _read(path.parents[2],
-                 "SELECT consumed FROM results WHERE request_id=? AND result_key=? AND consumed IS NOT NULL",
+                 _QUERIES["consumption"],
                  (path.parent.name, path.name.removesuffix(".consumed.json")))
     return _decode(rows[0][0]) if rows else None
 

@@ -60,7 +60,7 @@ from .control_plane.collaboration.inbox import (
 )
 from .control_plane.collaboration.peers import (
     InboxReadResponseAmbiguous, _goal, consume_return, read_inbox,
-    read_turn_peer_returns, request, require_operation_id, return_result,
+    read_turn_peer_returns, request, require_operation_id,
 )
 from .control_plane.collaboration.source_grant_observation import (
     read_delegation_source_execution, verify_delegation_source_execution,
@@ -1636,18 +1636,7 @@ class Delegations:
                     self._bound(row, require_active=True, policy_locked=source_request_id is not None)
                     delegation_results.require_dependencies(self, binding, delegation_results.operation_brief(self, row))
                 row["artifacts"] = self._accepted(binding)["artifacts"]
-                conclusion = _root(self.root) / "replies" / request_id / "conclusion.json"
-                try:
-                    _read(conclusion)
-                except FileNotFoundError:
-                    return_result(
-                        self.root, self.goal_id, binding["agent_id"], request_id,
-                        json.dumps({
-                            "todo_id": binding["todo_id"], "status": "accepted",
-                            "artifacts": [{k: v for k, v in item.items() if k != "text"} for item in row["artifacts"]],
-                        }),
-                        registry=self.registry, caller_goal_ref=self._caller_goal_ref(),
-                    )
+                delegation_results.publish_accepted_conclusion(self, binding, request_id, row["artifacts"])
                 self._observe(
                     path, row, "accepted", already_locked=True,
                     canonical_done=binding["todo_id"] is not None, request_validated=binding["todo_id"] is None,

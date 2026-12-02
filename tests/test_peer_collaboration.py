@@ -517,6 +517,8 @@ def test_operation_replay_conflicts_and_independent_requests(scenario):
     with ThreadPoolExecutor(max_workers=4) as pool:
         receipts = list(pool.map(lambda _: send(), range(4)))
     assert sum(not row["replayed"] for row in receipts) == 1
+    # Ordinary SQLite sends must not add names to the legacy return-discovery directory.
+    assert not list((_root(root) / "peer-operations").glob("*/*"))
     with pytest.raises(ValueError, match="identity conflict"):
         request(
             root, registry, "delivery", "builder", "analyst", "review-1", brief, parent
@@ -1271,7 +1273,14 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
+    operation = next((legacy / "peer-operations").glob("*/*.json"))
+    lock = operation.with_suffix(".lock.lock")
+    lock.touch()
+    other = operation.with_name("unrelated.lock.lock")
+    other.touch()
     assert convert(legacy, owner, "sqlite") == (1, 2)
+    assert lock.exists() and not (owner / lock.relative_to(legacy)).exists()
+    assert (owner / other.relative_to(legacy)).exists()
     assert (owner / DATABASE).is_file()
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
     route = legacy / "roundtrips" / (rid + ".json")

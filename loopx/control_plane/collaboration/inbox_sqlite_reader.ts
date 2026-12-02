@@ -1,4 +1,5 @@
 /** Read the same immutable peer messages that the publication adapter committed. */
+import queries from "./peer_message_queries.json" with {type: "json"};
 import {AsyncLocalStorage} from "node:async_hooks";
 import {statSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
@@ -35,7 +36,7 @@ export function peerMessageNames(folder: string, resultsAfter?: string): string[
   }
   const sql = lane === "entries" ? "SELECT request_id AS id FROM requests WHERE receiver_scope=?"
     : lane === "peer-operations" ? "SELECT operation AS id FROM requests WHERE sender_scope=?"
-    : lane === "replies" ? "SELECT result_key AS id FROM results WHERE request_id=?" : null;
+    : lane === "replies" ? queries.resultKeys : null;
   return sql ? db.prepare(sql).all(basename(folder)).map(row => String(row.id) + ".json") : [];
 }
 
@@ -44,11 +45,11 @@ export function peerMessage(path: string): JsonObject | null {
   if (!db) return null;
   const folder = dirname(path), lane = basename(dirname(folder)), key = basename(path, ".json");
   const consumed = lane === "replies" && /^conclusion(?:-[0-9]{8})?\.consumed$/.test(key);
-  const sql = lane === "entries" ? "SELECT COALESCE(receiver_override, body) AS body, CASE WHEN receiver_override IS NULL THEN delivered_at END AS delivered_at FROM requests WHERE receiver_scope=? AND request_id=?"
-    : consumed ? "SELECT consumed AS body FROM results WHERE request_id=? AND result_key=? AND consumed IS NOT NULL"
-    : lane === "peer-operations" ? "SELECT body FROM requests WHERE sender_scope=? AND operation=?"
+  const sql = lane === "entries" ? queries.receiver
+    : consumed ? queries.consumption
+    : lane === "peer-operations" ? queries.operation
     : lane === "replies" && /^conclusion(?:-[0-9]{8})?$/.test(key)
-      ? "SELECT body FROM results WHERE request_id=? AND result_key=?" : null;
+      ? queries.result : null;
   if (!sql) return null;
   const row = db.prepare(sql).get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
   if (!row) return null;
@@ -68,7 +69,6 @@ export function updatePeerReceiver(path: string, entry: JsonObject): void {
   const reader = readers.getStore();
   if (!reader) return;
   const folder = dirname(path), receiver = basename(folder), id = basename(path, ".json");
-  if (!reader.prepare("SELECT 1 FROM requests WHERE receiver_scope=? AND request_id=?").get(receiver, id)) return;
-  reader.prepare("UPDATE requests SET receiver_override=? WHERE receiver_scope=? AND request_id=?")
+  reader.prepare(queries.updateReceiver)
     .run(JSON.stringify(entry), receiver, id);
 }

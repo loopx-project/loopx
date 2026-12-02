@@ -1,4 +1,4 @@
-import {peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./peer_mailbox.ts";
+import {peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -99,7 +99,7 @@ function readRecord(path: string): JsonObject {
 }
 function names(folder: string, resultsAfter?: string): string[] {
   const messages = peerMessageNames(folder, resultsAfter);
-  try { return [...new Set([...readdirSync(toNamespacedPath(folder)), ...messages])].sort(); }
+  try { return [...new Set([...readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")), ...messages])].sort(); }
   catch (error) { if (missing(error)) return messages.sort(); throw error; }
 }
 function target(source: InboxSource, agent = source.agent): JsonObject {

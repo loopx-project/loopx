@@ -181,7 +181,8 @@ def _publication_lock(root: Path, request_id: str, scope, operation_path: Path, 
     """
     from ...file_lock import exclusive_cross_runtime_file_lock
 
-    source_lock = operation_path.with_suffix(".lock")
+    # Persistent kernel lock files must not accumulate in the legacy mail index.
+    source_lock = _root(root) / "peer-operation-locks" / operation_path.parent.name / operation_path.stem
     with _request_lock(root, request_id, scope, source_lock, force_exact=force_exact):
         if force_exact or scope is not None and scope.exact:
             with exclusive_cross_runtime_file_lock(source_lock):

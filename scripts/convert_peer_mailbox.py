@@ -111,6 +111,12 @@ def _import(owner: Path) -> tuple[int, int]:
         entry = _record(entry_path)
         if entry.get("source_kind") == "peer" and "recipient" not in entry and peer_mailbox.receiver_entry(entry_path) is None:
             raise ValueError("peer receiver entry has no matching sender operation")
+    # The staging copy has no live file descriptors. The upgraded writer acquires
+    # fresh kernel locks outside the mixed-format message index.
+    for old_lock in (owner / "peer-operations").glob("*/*.lock.lock"):
+        operation = old_lock.name.removesuffix(".lock.lock")
+        if old_lock.is_file() and all(BARE_SHA256_PATTERN.fullmatch(k) for k in (old_lock.parent.name, operation)):
+            old_lock.unlink()
     return count, results
 
 
