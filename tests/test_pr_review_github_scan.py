@@ -1306,6 +1306,63 @@ def test_merge_readiness_keeps_latest_pending_and_ambiguous_attempts() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("last_shard", "ready"),
+    [
+        pytest.param({}, True, id="complete-rerun"),
+        pytest.param(None, False, id="missing-shard"),
+        pytest.param({"status": "IN_PROGRESS", "conclusion": ""}, False, id="pending-shard"),
+        pytest.param({"conclusion": "FAILURE"}, False, id="failed-shard"),
+        pytest.param({"name": "typescript-core (2/3)"}, False, id="duplicate-shard"),
+        pytest.param({"workflowName": "Other Workflow"}, False, id="different-workflow"),
+        pytest.param({"detailsUrl": "https://github.com/owner/repo/actions/runs/103/job/1003"},
+                     False, id="different-run"),
+        pytest.param({"detailsUrl": "https://github.com/other/repo/actions/runs/102/job/1003"},
+                     False, id="different-repo"),
+        pytest.param({"startedAt": "2026-09-09T10:59:00Z"}, False, id="older-shard"),
+        pytest.param({"detailsUrl": ""}, False, id="missing-run-identity"),
+    ],
+)
+def test_merge_readiness_retires_cancelled_unexpanded_matrix_after_complete_rerun(
+    last_shard: dict[str, str] | None, ready: bool,
+) -> None:
+    pr = _merge_ready_pr()
+    cancelled = {
+        "__typename": "CheckRun",
+        "workflowName": "Python Tests",
+        "name": "typescript-core (${{ matrix.shard }}/3)",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "2026-09-09T11:00:00Z",
+        "detailsUrl": "https://github.com/owner/repo/actions/runs/101/job/1000",
+    }
+    shards = [
+        dict(cancelled, name=f"typescript-core ({shard}/3)", conclusion="SUCCESS",
+             startedAt=f"2026-09-09T11:0{shard}:00Z",
+             detailsUrl=f"https://github.com/owner/repo/actions/runs/102/job/100{shard}")
+        for shard in range(1, 4)
+    ]
+    pr["statusCheckRollup"] = [cancelled, *shards[:2]]
+    if last_shard is not None:
+        pr["statusCheckRollup"].append({**shards[2], **last_shard})
+
+    packet = merge_readiness_module.build_pr_merge_readiness_packet(
+        pull_request=pr,
+        repository="owner/repo",
+        expected_exact_head=f"4110@{HEAD_1}",
+        reviewer_login="maintainer",
+        review_threads=_complete_review_threads(),
+        source="fixture",
+    )
+
+    assert packet["ready"] is ready, packet
+    if ready:
+        assert packet["checks"]["counts"] == {"success": 3}
+        assert packet["checks"]["superseded"] == 1
+    else:
+        assert cancelled["name"] in packet["checks"]["failures"]
+
+
 def test_merge_readiness_accepts_titled_author_owned_approval_only_with_bypass() -> (
     None
 ):
