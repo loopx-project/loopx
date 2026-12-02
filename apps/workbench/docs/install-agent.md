@@ -31,7 +31,7 @@ LOOCHAT_REF="$ref" bash /tmp/loopx-workbench-install.sh
 先按 [LoopX 仓库安装说明](https://github.com/loopx-project/loopx#readme) 单独安装 Core。如果从源码运行，使用另一个完整 LoopX checkout，并在那里安装依赖。保持 Core 和 CLI 使用同一环境、注册表以及兼容版本。在 Workbench 的 `.env` 中按实际环境配置，例如：
 
 ```dotenv
-LOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:8792
+LOOCHAT_LOOPX_CORE_URL=http://127.0.0.1:8767
 LOOCHAT_LOOPX_CMD=/path/to/core/.venv/bin/python -m loopx.cli
 LOOCHAT_LOOPX_CWD=/path/to/full/loopx
 LOOCHAT_LOOPX_REGISTRY=/path/to/registry.global.json

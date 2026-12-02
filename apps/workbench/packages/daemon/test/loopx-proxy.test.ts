@@ -3,14 +3,44 @@ import { createServer, request as httpRequest } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
-import { corePath, proxyToCore } from '../src/adapters/loopx/proxy.js';
+import { CORE_URL_DEFAULT, corePath, coreUrl, isStatusOnlyPath, proxyToCore, targetUrlForCorePath } from '../src/adapters/loopx/proxy.js';
 
-test('only the core namespaces are forwarded', () => {
+test('default core port is 8767 and respects LOOCHAT_LOOPX_CORE_URL and LOOCHAT_LOOPX_STATUS_URL', () => {
+  assert.equal(CORE_URL_DEFAULT, 'http://127.0.0.1:8767');
+  assert.equal(coreUrl({}).origin, 'http://127.0.0.1:8767');
+  assert.equal(coreUrl({ LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:9999' }).origin, 'http://127.0.0.1:9999');
+  assert.equal(targetUrlForCorePath('/review-material', {}).origin, 'http://127.0.0.1:8767');
+  assert.equal(
+    targetUrlForCorePath('/review-material', { LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:8767', LOOCHAT_LOOPX_STATUS_URL: 'http://127.0.0.1:8765' }).origin,
+    'http://127.0.0.1:8765',
+  );
+  assert.equal(
+    targetUrlForCorePath('/api/actions/preview', { LOOCHAT_LOOPX_CORE_URL: 'http://127.0.0.1:8767', LOOCHAT_LOOPX_STATUS_URL: 'http://127.0.0.1:8765' }).origin,
+    'http://127.0.0.1:8767',
+  );
+  assert.equal(isStatusOnlyPath('/reward/dry-run'), true);
+  assert.equal(isStatusOnlyPath('/control-plane/configure-goal/apply'), true);
+  assert.equal(isStatusOnlyPath('/status.json'), false);
+});
+
+test('only the core namespaces and unified status routes are forwarded', () => {
   assert.equal(corePath('/api/loopx/status.json'), '/status.json');
+  assert.equal(corePath('/api/loopx/healthz'), '/healthz');
   assert.equal(corePath('/api/loopx/api/actions/preview'), '/api/actions/preview');
+  assert.equal(corePath('/api/loopx/periodic-report-workspace'), '/periodic-report-workspace');
+  assert.equal(corePath('/api/loopx/periodic-report-workspace-projection'), '/periodic-report-workspace-projection');
+  assert.equal(corePath('/api/loopx/review-material'), '/review-material');
+  assert.equal(corePath('/api/loopx/reward/dry-run'), '/reward/dry-run');
+  assert.equal(corePath('/api/loopx/reward/append'), '/reward/append');
+  assert.equal(corePath('/api/loopx/control-plane/configure-goal/dry-run'), '/control-plane/configure-goal/dry-run');
+  assert.equal(corePath('/api/loopx/control-plane/configure-goal/apply'), '/control-plane/configure-goal/apply');
+  assert.equal(corePath('/api/loopx/extension-presentation-surfaces'), '/extension-presentation-surfaces');
+  assert.equal(corePath('/api/loopx/extension-projection'), '/extension-projection');
+  assert.equal(corePath('/api/loopx/ssh-hosts'), '/ssh-hosts');
   assert.equal(corePath('/api/loopx/launch'), null);
   assert.equal(corePath('/api/threads'), null);
   assert.equal(corePath('/api/loopx/../x'), null);
+  assert.equal(corePath('/api/loopx/reward/../secret'), null);
 });
 
 test('a request is forwarded without the hub credentials, and a down core is a 502', async () => {

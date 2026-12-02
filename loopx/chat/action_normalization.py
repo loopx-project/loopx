@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 import re
 from typing import Any, Mapping
 
@@ -29,6 +30,52 @@ class ChatActionNormalizationMixin:
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    def _register_host_workspace_root(self, root: Path) -> str:
+        from ..chat_actions import goal_workspace_ref
+
+        resolved = root.expanduser().resolve()
+        ref = goal_workspace_ref(resolved)
+        roots = getattr(self, "_host_workspace_roots", None)
+        if isinstance(roots, dict):
+            roots[ref] = resolved
+        return ref
+
+    def _host_managed_agent_capability(self, agent_id: str) -> dict[str, object]:
+        from ..chat_actions import _opaque
+
+        return {
+            "agent_id": _opaque(agent_id, field="agent_id"),
+            "available": True,
+            "tool_calls": True,
+            "trust_scope": "workspace_write",
+            "source": "host_session",
+        }
+
+    def _resolve_host_workspace_target(
+        self, parameters: Mapping[str, object], workspace_ref: str
+    ) -> tuple[Path, dict[str, object]] | None:
+        from ..chat_actions import ProtectedActionGate
+
+        roots = getattr(self, "_host_workspace_roots", None)
+        if parameters.get("open_session") is not False or not isinstance(roots, dict) or workspace_ref not in roots:
+            return None
+        host_root = roots[workspace_ref]
+        if not host_root.is_dir():
+            raise ProtectedActionGate(
+                "goal.create",
+                gate={
+                    "kind": "workspace_unavailable",
+                    "summary": "The selected workspace directory is unavailable.",
+                    "next_action": "Choose an existing workspace directory and regenerate this preview.",
+                },
+            )
+        return host_root, {
+            "id": "",
+            "domain": "project-goal-control-plane",
+            "repo": str(host_root),
+            "adapter": {"kind": "generic_project_goal_v0"},
+        }
+
     def _normalize(
         self, action_kind: str, parameters: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -40,6 +87,7 @@ class ChatActionNormalizationMixin:
             _normalize_cadence,
             _opaque,
             _text,
+            goal_workspace_ref,
         )
         from .todo_source import resolve_chat_todo_source
 
@@ -400,6 +448,7 @@ class ChatActionNormalizationMixin:
                 allowed={
                     "goal_id",
                     "todo_id",
+                    "role",
                     "text",
                     "priority",
                     "clear_priority",
@@ -430,11 +479,17 @@ class ChatActionNormalizationMixin:
                 "defer",
                 "complete",
                 "successor",
+                "archive",
             }:
                 raise ValueError(
-                    "todo.update operation must be edit, reassign, block, defer, complete, or successor"
+                    "todo.update operation must be edit, reassign, block, defer, complete, successor, or archive"
                 )
             result["operation"] = operation
+            if values.get("role") is not None:
+                todo_role = str(values["role"]).strip().lower()
+                if todo_role not in {"agent", "user"}:
+                    raise ValueError("todo.update role must be agent or user")
+                result["role"] = todo_role
             if "review_basis" in values:
                 basis = values["review_basis"]
                 if (operation != "edit" or not values.get("text") or not isinstance(basis, dict)
@@ -546,6 +601,7 @@ class ChatActionNormalizationMixin:
                     "execution_boundary",
                     "agent_id",
                     "workspace_ref",
+                    "workspace_path",
                     "permission",
                     "heartbeat",
                     "stop_condition",
@@ -597,6 +653,32 @@ class ChatActionNormalizationMixin:
             for field in ("agent_id", "workspace_ref"):
                 if values.get(field):
                     result[field] = _opaque(values[field], field=field)
+            if "workspace_path" in values and values["workspace_path"] is not None:
+                if result.get("open_session") is not False:
+                    raise ValueError("workspace_path requires open_session=false")
+                raw_workspace_path = values["workspace_path"]
+                if (
+                    not isinstance(raw_workspace_path, str)
+                    or not raw_workspace_path.strip()
+                    or "\x00" in raw_workspace_path
+                ):
+                    raise ValueError("workspace_path must be an existing absolute directory")
+                candidate_path = Path(raw_workspace_path.strip()).expanduser()
+                if not candidate_path.is_absolute():
+                    raise ValueError("workspace_path must be an absolute directory")
+                try:
+                    resolved_path = candidate_path.resolve(strict=True)
+                except OSError as exc:
+                    raise ValueError("workspace_path does not exist") from exc
+                if not resolved_path.is_dir():
+                    raise ValueError("workspace_path must be an existing directory")
+                expected_ref = goal_workspace_ref(resolved_path)
+                if result.get("workspace_ref") and result["workspace_ref"] != expected_ref:
+                    raise ValueError("workspace_ref does not match workspace_path")
+                # Register the verified directory in memory under its opaque ref so raw
+                # local paths never enter the public-safe persisted action proposal.
+                self._register_host_workspace_root(resolved_path)
+                result["workspace_ref"] = expected_ref
             if result.get("completion_criteria") and not result.get("agent_id"):
                 raise ValueError("completion_criteria require the Goal's selected Agent")
             if result.get("agent_id"):

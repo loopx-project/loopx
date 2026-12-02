@@ -35,18 +35,26 @@ def test_read_or_stop_absent_does_not_create_configuration(tmp_path, action):
     code, report = cli(state, action)
     assert (code, report["state"]) == (0, "stopped")
     assert not state.exists()
+    if action == "status":
+        assert isinstance(report["core"]["url"], str)
+        assert isinstance(report["core"]["reachable"], bool)
+        assert report["core"]["managed"] is False
 
 
 def test_complete_and_selected_parsers_accept_the_same_operations(tmp_path):
     from loopx.cli import build_parser
     from loopx.cli_runtime import _build_selected_parser
-    for action, flags in (("start", ["--autostart"]), ("status", []), ("stop", ["--disable-autostart", "--force"])):
+    for action, flags in (
+        ("start", ["--autostart", "--with-core", "--core-port", "8767"]),
+        ("status", []),
+        ("stop", ["--disable-autostart", "--force"]),
+    ):
         argv = ["workbench", action, *flags, "--state-dir", str(tmp_path), "--format", "json"]
         full = build_parser().parse_args(argv)
         selected = _build_selected_parser("workbench").parse_args(argv)
         assert (full.workbench_action, full.state_dir, full.subcommand_format) == (
             selected.workbench_action, selected.state_dir, selected.subcommand_format)
-        for name in ("autostart", "disable_autostart", "force"):
+        for name in ("autostart", "with_core", "core_port", "disable_autostart", "force"):
             assert getattr(full, name, None) == getattr(selected, name, None)
 
 
@@ -200,6 +208,74 @@ def test_packaged_cli_restart_preserves_conversation_and_external_core(workbench
         cli(state, "stop", "--force", env=env)
         core.shutdown()
         core.server_close()
+
+
+@pytest.mark.skipif(not (APP / "packages/daemon/dist/workbench-lifecycle.js").exists(), reason="Build Workbench before the real CLI integration check")
+def test_workbench_with_core_manages_owned_core_and_preserves_external_core(workbench_tmp_path):
+    tmp_path = workbench_tmp_path
+    state = tmp_path / "state"
+    state.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "example-project"
+    project.mkdir()
+    wb_port = free_port()
+    managed_core_port = free_port()
+    token = "test-only-with-core-secret"
+    agents = json.dumps({"agents": [{"id": "pi", "adapter": "pi", "command": [shutil.which("node"), str(APP / "packages/daemon/test/fixtures/fake-pi.mjs")]}]})
+    (state / ".env").write_text(
+        f"LOOCHAT_HOST=127.0.0.1\nLOOCHAT_TOKEN={token}\nCALLI_AGENTS_JSON={agents}\nLOOCHAT_AUTO_JOIN=off\n"
+        f"LOOCHAT_WORKDIRS={project}\n"
+        "LOOCHAT_CLAUDE_COMMAND=false\nLOOCHAT_CODEX_BIN=/nonexistent\n"
+        "LOOCHAT_PI_BIN=/nonexistent\nLOOCHAT_AGY_BIN=/nonexistent\n"
+        "LOOCHAT_TRAEX_BIN=/nonexistent\nLOOCHAT_DSH_BIN=/nonexistent\n",
+        encoding="utf-8",
+    )
+    env = {"HOME": str(home)}
+    external_core = None
+    try:
+        # 1. --with-core launches a managed Core when nothing listens on --core-port.
+        code, started = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(managed_core_port), env=env)
+        assert code == 0, started
+        assert started["core"] == {"url": f"http://127.0.0.1:{managed_core_port}", "reachable": True, "managed": True}
+        assert (state / "core.json").is_file()
+        assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
+        code, st = cli(state, "status", env=env)
+        assert code == 0 and st["core"] == {"url": f"http://127.0.0.1:{managed_core_port}", "reachable": True, "managed": True}
+
+        # 2. stop gracefully stops both Workbench and the managed Core.
+        code, stopped = cli(state, "stop", env=env)
+        assert code == 0, stopped
+        assert not (state / "core.json").exists()
+        assert stopped["core"]["reachable"] is False and stopped["core"]["managed"] is False
+
+        # 3. When an external Core is already running, --with-core reuses it without taking ownership,
+        #    and stop never kills it.
+        class ExternalCore(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *_):
+                pass
+
+        external_core = ThreadingHTTPServer(("127.0.0.1", 0), ExternalCore)
+        threading.Thread(target=external_core.serve_forever, daemon=True).start()
+        ext_port = external_core.server_port
+
+        code, attached = cli(state, "start", "--port", str(wb_port), "--with-core", "--core-port", str(ext_port), env=env)
+        assert code == 0, attached
+        assert attached["core"] == {"url": f"http://127.0.0.1:{ext_port}", "reachable": True, "managed": False}
+        assert not (state / "core.json").exists()
+        code, stopped_ext = cli(state, "stop", env=env)
+        assert code == 0, stopped_ext
+        assert api(f"http://127.0.0.1:{ext_port}", "/healthz")[0] == 200
+    finally:
+        cli(state, "stop", "--force", env=env)
+        if external_core is not None:
+            external_core.shutdown()
+            external_core.server_close()
 
 
 def capture_workbench(access_url: str, directory: Path):

@@ -439,7 +439,8 @@ def test_first_goal_preview_refuses_an_unavailable_agent_as_a_typed_gate(tmp_pat
         assert previewed["proposal"]["action_kind"] == "goal.create"
 
         # A host that runs the Goal's conversation itself (open_session=false) does not
-        # need this core's endpoint live; the Agent must still be registered.
+        # need this core's endpoint live or pre-registered for Workbench-hosted adapters,
+        # while still enforcing safe opaque agent identifiers.
         hosted = {**create, "idempotency_key": "hosted",
                   "normalized_parameters": {**create["normalized_parameters"], "goal_id": "goal-hosted", "open_session": False}}
         catalog["rows"] = [{"agent_id": "codex", "available": False, "tool_calls": True, "trust_scope": "read_only",
@@ -447,8 +448,15 @@ def test_first_goal_preview_refuses_an_unavailable_agent_as_a_typed_gate(tmp_pat
         status, hosted_preview = request("/api/actions/preview", hosted)
         assert status == 201, hosted_preview
         catalog["rows"] = []
-        status, hosted_unregistered = request("/api/actions/preview", hosted)
-        assert status == 409 and hosted_unregistered["gate"]["registered"] is False
+        hosted_pi = {**create, "idempotency_key": "hosted-pi",
+                     "normalized_parameters": {**create["normalized_parameters"], "goal_id": "goal-hosted-pi", "agent_id": "pi", "open_session": False}}
+        status, hosted_pi_preview = request("/api/actions/preview", hosted_pi)
+        assert status == 201, hosted_pi_preview
+        assert hosted_pi_preview["proposal"]["normalized_parameters"]["agent_id"] == "pi"
+        hosted_bad = {**create, "idempotency_key": "hosted-bad",
+                      "normalized_parameters": {**create["normalized_parameters"], "goal_id": "goal-hosted-bad", "agent_id": "../escape", "open_session": False}}
+        status, hosted_bad_res = request("/api/actions/preview", hosted_bad)
+        assert status == 400, hosted_bad_res
 
         # Losing the endpoint after preview keeps the checked workspace, but
         # creates no Goal. Restoring it can finish the same confirmation.
@@ -625,6 +633,41 @@ def test_goal_create_without_a_session_returns_the_managed_agent_address(tmp_pat
         assert "goal_instance_id" in resources
         assert [goal["id"] for goal in json.loads(registry.read_text())["goals"]] == ["goal-nosession"]
         assert sessions.list_sessions() == [] if hasattr(sessions, "list_sessions") else True
+
+        # Host-mode creation also accepts a verified workspace_path outside --scan-path
+        # and a Workbench-hosted adapter (e.g. pi/traex/zcode), while rejecting non-existent
+        # or relative workspace paths and rejecting workspace_path when open_session=true.
+        extra_dir = tmp_path / "extra-project"
+        extra_dir.mkdir()
+        status, bad_mode = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Bad mode", "idempotency_key": "ws-path-open",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-ws-bad-mode", "title": "Bad", "objective": "Test",
+                                      "agent_id": "codex", "workspace_path": str(extra_dir)},
+        })
+        assert status == 400, bad_mode
+        status, missing_dir = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Missing", "idempotency_key": "ws-path-missing",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-ws-missing", "title": "Missing", "objective": "Test",
+                                      "agent_id": "traex", "open_session": False, "workspace_path": str(tmp_path / "nope")},
+        })
+        assert status == 400, missing_dir
+        status, extra_preview = request("/api/actions/preview", {
+            "action_kind": "goal.create", "summary": "Extra workspace", "idempotency_key": "ws-path-ok",
+            "context": {"kind": "manager", "goal_id": None},
+            "normalized_parameters": {"goal_id": "goal-extra", "title": "Extra", "objective": "Ship extra",
+                                      "agent_id": "traex", "open_session": False,
+                                      "workspace_ref": goal_workspace_ref(extra_dir), "workspace_path": str(extra_dir)},
+        })
+        assert status == 201, extra_preview
+        assert extra_preview["proposal"]["normalized_parameters"]["workspace_ref"] == goal_workspace_ref(extra_dir)
+        status, extra_applied = request(f"/api/actions/{extra_preview['proposal']['proposal_id']}/apply", {})
+        assert status in {200, 202}, extra_applied
+        assert extra_applied["proposal"]["receipt"]["resource_ids"]["goal_id"] == "goal-extra"
+        assert extra_applied["proposal"]["receipt"]["resource_ids"]["agent_id"] == "traex"
+        goals_after = {goal["id"]: goal for goal in json.loads(registry.read_text())["goals"]}
+        assert Path(goals_after["goal-extra"]["repo"]).resolve() == extra_dir.resolve()
     finally:
         server.shutdown()
         thread.join(timeout=5)

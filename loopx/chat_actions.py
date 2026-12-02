@@ -285,6 +285,7 @@ class ChatActionService(
         self.workspace_roots = tuple(
             Path(root).expanduser().resolve() for root in workspace_roots
         )
+        self._host_workspace_roots: dict[str, Path] = {}
 
     def _turn_store(self) -> ChatSessionStore | None:
         if self.chat_store is not None:
@@ -393,7 +394,7 @@ class ChatActionService(
         """
 
         try:
-            return self._agent_eligibility(agent_id, project=project, require_healthy=not host_session)
+            return self._agent_eligibility(agent_id, project=project, require_healthy=not host_session, allow_host_managed=host_session)
         except _AgentUnavailableError as exc:
             row = exc.capability
             gate: dict[str, object] = {
@@ -418,6 +419,7 @@ class ChatActionService(
         project: Path | None = None,
         requires_tools: bool = True,
         require_healthy: bool = True,
+        allow_host_managed: bool = False,
     ) -> dict[str, object]:
         if self.runtime_controller is None:
             return {
@@ -438,6 +440,8 @@ class ChatActionService(
             None,
         )
         if row is None:
+            if allow_host_managed:
+                return self._host_managed_agent_capability(agent_id)
             raise _AgentUnavailableError("selected Agent endpoint is not registered")
         if require_healthy and row.get("available") is not True:
             raise _AgentUnavailableError("selected Agent endpoint is not healthy", capability=row)
@@ -631,6 +635,9 @@ class ChatActionService(
                     "id": "", "domain": "project-goal-control-plane", "repo": str(selected),
                     "adapter": {"kind": "generic_project_goal_v0"},
                 }
+            host_target = self._resolve_host_workspace_target(parameters, workspace_ref)
+            if host_target is not None:
+                return host_target
             available = [root for root in self.workspace_roots if root.is_dir()]
             labels = self._workspace_labels_for(available)
             gate_candidates = [{"workspace_ref": goal_workspace_ref(root), "label": labels[root]} for root in available]
@@ -662,6 +669,7 @@ class ChatActionService(
 
     def _workspace_labels_for(self, available: Sequence[Path]) -> dict[Path, str]:
         directories = list(available)
+        directories.extend(root for root in self._host_workspace_roots.values() if root.is_dir())
         for goal in registry_goals(self._registry()):
             repo = str(goal.get("repo") or "").strip()
             if repo:
@@ -752,11 +760,8 @@ class ChatActionService(
         )
         # The workspace is already verified. Keep its identity if the Agent
         # goes offline between preview and confirmation.
-        self._agent_eligibility(
-            str(parameters.get("agent_id") or "codex"),
-            project=project,
-            require_healthy=parameters.get("open_session") is not False,
-        )
+        host_session = parameters.get("open_session") is False
+        self._agent_eligibility(str(parameters.get("agent_id") or "codex"), project=project, require_healthy=not host_session, allow_host_managed=host_session)
         runtime_root = resolve_runtime_root(
             self._registry(), self.runtime_root_override, registry_path=self.registry_path
         ).resolve()

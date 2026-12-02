@@ -1,9 +1,9 @@
-/** Optional Workbench process lifecycle. No Goal or Core lifecycle authority. */
-import { spawn } from 'node:child_process';
+/** Optional Workbench process lifecycle with opt-in managed LoopX Core support. */
+import { spawn, spawnSync } from 'node:child_process';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, openSync, closeSync, writeFileSync, lstatSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, openSync, closeSync, writeFileSync, lstatSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -12,11 +12,177 @@ import { WorkbenchAutostart, privateWrite } from './workbench_autostart.ts';
 import { isSupportedNodeVersion } from './node_version.ts';
 
 export type Options = { action: 'start' | 'status' | 'stop'; stateDir?: string; appDir?: string;
-  envFile?: string; port?: number; force?: boolean; autostart?: boolean; disableAutostart?: boolean; sourceRoot: string };
+  envFile?: string; port?: number; withCore?: boolean; corePort?: number; pythonExecutable?: string;
+  force?: boolean; autostart?: boolean; disableAutostart?: boolean; sourceRoot: string };
+type CoreSummary = { url: string; reachable: boolean; managed: boolean };
+type CoreRecord = { pid: number; url: string; port: number; started_at: string; log: string; managed: true };
 type Report = { ok: boolean; state?: string; service?: string; instance_id?: string; pid?: number;
-  parent_pid?: number; url?: string; app_dir?: string; data_dir?: string; error?: string; [key: string]: unknown };
+  parent_pid?: number; url?: string; app_dir?: string; data_dir?: string; error?: string;
+  core?: CoreSummary; [key: string]: unknown };
+const DEFAULT_CORE_PORT = 8767;
+const DEFAULT_CORE_URL = `http://127.0.0.1:${DEFAULT_CORE_PORT}`;
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const absent = (error: unknown) => ['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '');
+
+async function probeCoreHealth(baseUrl: string): Promise<boolean> {
+  try {
+    const response = await fetch(new URL('/healthz', baseUrl), { signal: AbortSignal.timeout(1500) });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+function readCoreRecord(state: string): CoreRecord | null {
+  const file = join(state, 'core.json');
+  if (!existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<CoreRecord>;
+    if (
+      raw.managed === true &&
+      typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 1 &&
+      typeof raw.url === 'string' &&
+      typeof raw.port === 'number' && Number.isInteger(raw.port) && raw.port >= 1 && raw.port <= 65535 &&
+      typeof raw.started_at === 'string' &&
+      typeof raw.log === 'string'
+    ) {
+      return raw as CoreRecord;
+    }
+  } catch {
+    // Corrupt metadata is treated as unmanaged; never guess a PID.
+  }
+  return null;
+}
+
+function isOwnedCoreProcess(record: CoreRecord): boolean {
+  try { process.kill(record.pid, 0); } catch { return false; }
+  const portToken = String(record.port);
+  const procPath = `/proc/${record.pid}/cmdline`;
+  if (existsSync(procPath)) {
+    try {
+      const args = readFileSync(procPath, 'utf8').split('\0').filter(Boolean);
+      return args.includes('loopx.cli') && args.includes('chat') && args.includes('--port') && args.includes(portToken);
+    } catch {
+      return false;
+    }
+  }
+  const ps = spawnSync('ps', ['-p', String(record.pid), '-o', 'args='], { encoding: 'utf8', timeout: 2000 });
+  if (ps.status !== 0) return false;
+  const line = ps.stdout.trim();
+  return line.includes('loopx.cli') && line.includes('chat') && line.includes('--port') && line.includes(portToken);
+}
+
+function configuredCoreUrl(state: string, options: Options): string {
+  if (options.corePort != null) return `http://127.0.0.1:${options.corePort}`;
+  const record = readCoreRecord(state);
+  if (record) return new URL(record.url).origin;
+  const savedPath = join(state, 'launch.json');
+  let envPath = options.envFile ? resolve(options.envFile) : join(state, '.env');
+  if (!options.envFile && existsSync(savedPath)) {
+    try {
+      const saved = JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options>;
+      if (saved.envFile) envPath = resolve(saved.envFile);
+    } catch { /* ignore unreadable launch.json during read-only probe */ }
+  }
+  if (existsSync(envPath)) {
+    try {
+      const cfg = parseEnv(readFileSync(envPath, 'utf8'));
+      const raw = cfg.LOOCHAT_LOOPX_CORE_URL || cfg.CALLI_LOOPX_CORE_URL;
+      if (raw) return new URL(raw).origin;
+    } catch { /* ignore */ }
+  }
+  return new URL(process.env.LOOCHAT_LOOPX_CORE_URL || DEFAULT_CORE_URL).origin;
+}
+
+async function coreSummary(state: string, options: Options, reported?: { url?: unknown; reachable?: unknown }): Promise<CoreSummary> {
+  const url = typeof reported?.url === 'string' ? new URL(reported.url).origin : configuredCoreUrl(state, options);
+  const reachable = typeof reported?.reachable === 'boolean' ? reported.reachable : await probeCoreHealth(url);
+  const record = readCoreRecord(state);
+  const managed = Boolean(record && new URL(record.url).origin === url && isOwnedCoreProcess(record));
+  return { url, reachable, managed };
+}
+
+async function ensureManagedCore(
+  state: string, app: string, workdirs: string, options: Options,
+): Promise<{ url: string; spawned?: ReturnType<typeof spawn>; createdRecord: boolean }> {
+  const corePort = options.corePort ?? DEFAULT_CORE_PORT;
+  if (!Number.isInteger(corePort) || corePort < 1 || corePort > 65535) {
+    throw new Error('Core port must be between 1 and 65535.');
+  }
+  const url = `http://127.0.0.1:${corePort}`;
+  if (await probeCoreHealth(url)) return { url, createdRecord: false };
+  const existing = readCoreRecord(state);
+  if (existing && !isOwnedCoreProcess(existing)) rmSync(join(state, 'core.json'), { force: true });
+  const scanDirs = workdirs.split(',').map(item => item.trim()).filter(Boolean)
+    .filter(item => { try { return statSync(item).isDirectory(); } catch { return false; } });
+  const scanRoots = scanDirs.length ? scanDirs : [options.sourceRoot];
+  const args = ['-m', 'loopx.cli', 'chat', '--global-registry', '--host', '127.0.0.1', '--port', String(corePort), '--no-open'];
+  for (const dir of scanRoots) args.push('--scan-path', dir);
+  const explicitAssets = process.env.LOOPX_CHAT_ASSETS;
+  if (explicitAssets) {
+    args.push('--assets-dir', explicitAssets);
+  } else if (!existsSync(join(options.sourceRoot, 'loopx/web/chat/bundle-manifest.json')) || existsSync(join(options.sourceRoot, '.git'))) {
+    args.push('--assets-dir', join(app, 'packages/web/dist'));
+  }
+  const coreLog = join(state, 'core.log');
+  const fd = openSync(coreLog, 'a', 0o600);
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(options.pythonExecutable || 'python3', args, {
+      cwd: options.sourceRoot,
+      env: { ...process.env, LOOPX_USAGE_PING: '0' },
+      detached: true,
+      stdio: ['ignore', fd, fd],
+    });
+  } finally { closeSync(fd); }
+  let failure: Error | undefined;
+  child.on('error', error => { failure = error; });
+  for (let i = 0; i < 200; i++) {
+    await delay(100);
+    if (failure || child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`LoopX Core failed to start on ${url}; inspect ${coreLog}.`);
+    }
+    if (await probeCoreHealth(url)) {
+      if (!child.pid) {
+        child.kill('SIGTERM');
+        throw new Error(`LoopX Core started without a trackable PID; inspect ${coreLog}.`);
+      }
+      const record: CoreRecord = {
+        pid: child.pid, url, port: corePort, started_at: new Date().toISOString(), log: coreLog, managed: true,
+      };
+      privateWrite(join(state, 'core.json'), JSON.stringify(record) + '\n');
+      return { url, spawned: child, createdRecord: true };
+    }
+  }
+  child.kill('SIGTERM');
+  throw new Error(`LoopX Core did not become ready on ${url}; inspect ${coreLog}.`);
+}
+
+async function stopManagedCore(state: string, force: boolean): Promise<void> {
+  const file = join(state, 'core.json');
+  const record = readCoreRecord(state);
+  if (!record) return;
+  if (!isOwnedCoreProcess(record)) {
+    rmSync(file, { force: true });
+    return;
+  }
+  try { process.kill(record.pid, 'SIGTERM'); } catch { rmSync(file, { force: true }); return; }
+  for (let i = 0; i < 50; i++) {
+    await delay(100);
+    if (!isOwnedCoreProcess(record)) {
+      rmSync(file, { force: true });
+      return;
+    }
+  }
+  if (force) {
+    try { process.kill(record.pid, 'SIGKILL'); } catch { /* already gone */ }
+    for (let i = 0; i < 20; i++) {
+      await delay(50);
+      if (!isOwnedCoreProcess(record)) break;
+    }
+  }
+  if (!isOwnedCoreProcess(record)) rmSync(file, { force: true });
+}
 
 export function localRequest(socketPath: string, path: string, method = 'GET', instance?: string): Promise<Report | null> {
   if (!existsSync(socketPath)) return Promise.resolve(null);
@@ -142,7 +308,8 @@ export async function workbench(options: Options): Promise<Report> {
     const granted = await localRequest(socket, '/access', 'POST', report.instance_id);
     if (!granted?.ok) return { ok: false, state: 'unverified', state_dir: state, log,
       error: granted?.error || 'Workbench disappeared before issuing the login link; retry status.' };
-    return withAutostart({ ...report, ...granted, state_dir: state, log });
+    const core = await coreSummary(state, options, report.core as { url?: unknown; reachable?: unknown } | undefined);
+    return withAutostart({ ...report, ...granted, core, state_dir: state, log });
   };
   const legacy = async () => {
     if (await socketAlive(join(state, 'daemon.sock')) || await socketAlive(join(state, 'data/coordination/calli.sock')))
@@ -153,7 +320,8 @@ export async function workbench(options: Options): Promise<Report> {
     return { ok: false, state: 'unverified', state_dir: state, error: 'A startup lock exists; wait for startup or inspect daemon.log before recovering a stale lock.' };
   if (options.action === 'status') {
     if (!current) await legacy();
-    const result = await withAutostart(current ? { ...current, state_dir: state, log } : stopped);
+    const core = await coreSummary(state, options, current?.core as { url?: unknown; reachable?: unknown } | undefined);
+    const result = await withAutostart(current ? { ...current, core, state_dir: state, log } : { ...stopped, core });
     const auto = result.autostart as { configured: boolean; running: boolean | null; pid?: number };
     if (current && auto.configured && (!auto.running || auto.pid !== current.parent_pid))
       return { ...result, ok: false, state: 'unverified', error: 'The registered native service does not own the running daemon.' };
@@ -178,17 +346,33 @@ export async function workbench(options: Options): Promise<Report> {
     const result = await stopCurrent(current);
     if (!result.ok) return withAutostart(result);
     if (native.registered()) await native.stop(Boolean(options.disableAutostart));
-    return withAutostart(stopped);
+    await stopManagedCore(state, Boolean(options.force));
+    const core = await coreSummary(state, options);
+    return withAutostart({ ...stopped, core });
   }
   if (options.action !== 'start') throw new Error('Unknown workbench action.');
+  if (options.corePort != null && !options.withCore) throw new Error('--core-port requires --with-core.');
   if (current) {
     const savedPath = join(state, 'launch.json');
     const saved = options.envFile && existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
+    const currentCoreUrl = typeof (current.core as { url?: unknown } | undefined)?.url === 'string'
+      ? new URL((current.core as { url: string }).url).origin : null;
     if ((options.port != null && options.port !== Number(new URL(current.url!).port || 80)) ||
         (options.appDir && realpathSync(options.appDir) !== current.app_dir) ||
-        (options.envFile && resolve(options.envFile) !== saved.envFile))
+        (options.envFile && resolve(options.envFile) !== saved.envFile) ||
+        (options.withCore && options.corePort != null && currentCoreUrl && currentCoreUrl !== `http://127.0.0.1:${options.corePort}`))
       throw new Error('Workbench already runs with its saved configuration. Stop it before changing launch options.');
-    if (!options.autostart) return access(current);
+    if (!options.autostart) {
+      if (options.withCore) {
+        const launch = await prepareLaunch(state, { ...options, appDir: current.app_dir || options.appDir }, false);
+        const targetPort = options.corePort ?? (currentCoreUrl ? Number(new URL(currentCoreUrl).port || DEFAULT_CORE_PORT) : DEFAULT_CORE_PORT);
+        const managedCore = await ensureManagedCore(state, launch.app, launch.env.LOOCHAT_WORKDIRS || options.sourceRoot, { ...options, corePort: targetPort });
+        managedCore.spawned?.unref();
+        const refreshed = await observed();
+        return access(refreshed ?? current);
+      }
+      return access(current);
+    }
   }
   if (!current) await legacy();
   const managed = options.autostart || native.registered();
@@ -197,12 +381,14 @@ export async function workbench(options: Options): Promise<Report> {
   const saved = existsSync(savedPath) ? JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options> : {};
   const app = appDirectory({ ...options, appDir: options.appDir || process.env.LOOPX_WORKBENCH_DIR || saved.appDir });
   const entry = builtEntry(app);
-  // No implicit installs, builds, extension enablement, or Core start/stop.
+  // No implicit installs, builds, or extension enablement; Core is only managed when --with-core is passed.
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const lock = join(state, 'lifecycle.lock');
   try { mkdirSync(lock, { mode: 0o700 }); }
   catch { throw new Error(`Another lifecycle start is in progress. Retry; if it crashed, inspect and remove ${lock}.`); }
   let child: ReturnType<typeof spawn> | undefined;
+  let coreChild: ReturnType<typeof spawn> | undefined;
+  let createdCoreRecord = false;
   try {
     const raced = await observed();
     if (raced && !options.autostart) return access(raced);
@@ -229,6 +415,12 @@ export async function workbench(options: Options): Promise<Report> {
       if (!lstatSync(socket).isSocket()) throw new Error('Lifecycle socket path contains a non-socket file; no action taken.');
       rmSync(socket);
     }
+    if (options.withCore) {
+      const managedCore = await ensureManagedCore(state, app, env.LOOCHAT_WORKDIRS || options.sourceRoot, options);
+      coreChild = managedCore.spawned;
+      createdCoreRecord = managedCore.createdRecord;
+      env.LOOCHAT_LOOPX_CORE_URL = managedCore.url;
+    }
     if (managed) {
       privateWrite(savedPath, JSON.stringify({ appDir: app, envFile, port }) + '\n');
       if (options.autostart) await native.install(env.LOOCHAT_HOST!);
@@ -236,7 +428,11 @@ export async function workbench(options: Options): Promise<Report> {
       for (let i = 0; i < 150; i++) {
         await delay(100);
         const ready = await observed();
-        if (ready) return access(ready);
+        if (ready) {
+          coreChild?.unref();
+          coreChild = undefined;
+          return access(ready);
+        }
       }
       return withAutostart({ ok: false, state: 'unverified', state_dir: state, log,
         error: 'The registered service has not become ready; inspect its status and daemon.log. Registration is retained for recovery.' });
@@ -257,13 +453,19 @@ export async function workbench(options: Options): Promise<Report> {
         privateWrite(savedPath, JSON.stringify({ appDir: app, envFile, port }) + '\n');
         child.unref();
         child = undefined;
+        coreChild?.unref();
+        coreChild = undefined;
         return access(ready);
       }
     }
     throw new Error(`Workbench did not become ready; inspect ${log}.`);
   } catch (error) {
-    // Only the child created by this invocation, never a PID read from disk.
+    // Only children created by this invocation, never a PID read from disk.
     child?.kill('SIGTERM');
+    if (coreChild) {
+      coreChild.kill('SIGTERM');
+      if (createdCoreRecord) rmSync(join(state, 'core.json'), { force: true });
+    }
     throw error;
   } finally { rmSync(lock, { recursive: true }); }
 }

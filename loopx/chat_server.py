@@ -118,8 +118,15 @@ from .control_plane.projects.registry_codec import load_registry
 from .registry import registry_goals, resolve_state_file
 from .thread_agent_binding import list_attached_session_bindings
 from .status_server import (
+    DEFAULT_CONFIGURE_GOAL_APPLY_PATH,
+    DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH,
     DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH,
     DEFAULT_EXTENSION_PROJECTION_PATH,
+    DEFAULT_PERIODIC_REPORT_INDEX_PATH,
+    DEFAULT_PERIODIC_REPORT_PROJECTION_PATH,
+    DEFAULT_REVIEW_MATERIAL_PATH,
+    DEFAULT_REWARD_APPEND_PATH,
+    DEFAULT_REWARD_DRY_RUN_PATH,
     DisconnectSafeHTTPServer,
     is_client_disconnect_error,
     is_loopback_host,
@@ -293,6 +300,8 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
     lark_private_conversations: LarkPrivateConversations
     ssh_config_path: Path | None
     goal_subagent_configuration_enabled: bool
+    reward_write_enabled: bool = False
+    control_plane_write_enabled: bool = False
     conversation_transports: ChatConversationTransports
     delegation_wake_service: DelegationWakeService
 
@@ -1000,16 +1009,26 @@ class ChatRequestHandler(
     def _todo(self, *, apply: bool) -> None:
         try:
             body = self._read_json()
-            allowed = {"goal_id", "text", "preview_id"} if apply else {"goal_id", "text"}
+            base_fields = {"goal_id", "text", "role", "priority", "claimed_by", "resume_when", "unblocks_todo_id"}
+            allowed = base_fields | {"preview_id"} if apply else base_fields
             if set(body) - allowed:
                 raise ValueError("unknown Todo review field")
             goal_id = _compact_text(body.get("goal_id"), limit=160)
             text = str(body.get("text") or "")
             if not goal_id:
                 raise ValueError("goal_id is required")
+            role = _compact_text(body.get("role"), limit=20) or "agent"
+            if role not in {"agent", "user"}:
+                raise ValueError("role must be agent or user")
+            priority = _compact_text(body.get("priority"), limit=20) or None
+            claimed_by = _compact_text(body.get("claimed_by"), limit=120) or None
+            resume_when = _compact_text(body.get("resume_when"), limit=240) or None
+            unblocks_todo_id = _compact_text(body.get("unblocks_todo_id"), limit=120) or None
             self._registry_and_goal(goal_id)
             payload = review_todo_create(
                 self.server, goal_id=goal_id, text=text,
+                role=role, priority=priority, claimed_by=claimed_by,
+                resume_when=resume_when, unblocks_todo_id=unblocks_todo_id,
                 preview_id=str(body.get("preview_id") or "") if apply else None,
             )
         except TodoReviewPreviewConflict as exc:
@@ -1390,6 +1409,12 @@ class ChatRequestHandler(
             return self._handle_extension_presentation_surfaces()
         if path == DEFAULT_EXTENSION_PROJECTION_PATH:
             return self._handle_extension_projection(parse_qs(urlparse(self.path).query))
+        if path == DEFAULT_PERIODIC_REPORT_INDEX_PATH:
+            return self._handle_periodic_report_index(parse_qs(urlparse(self.path).query, keep_blank_values=True))
+        if path == DEFAULT_PERIODIC_REPORT_PROJECTION_PATH:
+            return self._handle_periodic_report_projection(parse_qs(urlparse(self.path).query, keep_blank_values=True))
+        if path == DEFAULT_REVIEW_MATERIAL_PATH:
+            return self._handle_review_material(parse_qs(urlparse(self.path).query, keep_blank_values=True))
         if self._dispatch_zcode_goal(path):
             return
         if path == "/api/chat/projects":
@@ -1553,6 +1578,10 @@ class ChatRequestHandler(
             "/api/chat/goal-acceptance": self._goal_acceptance_update,
             CHAT_TODO_DRY_RUN_PATH: lambda: self._todo(apply=False),
             CHAT_TODO_APPLY_PATH: lambda: self._todo(apply=True),
+            DEFAULT_REWARD_DRY_RUN_PATH: self._handle_reward_dry_run,
+            DEFAULT_REWARD_APPEND_PATH: self._handle_reward_append,
+            DEFAULT_CONFIGURE_GOAL_DRY_RUN_PATH: self._handle_configure_goal_dry_run,
+            DEFAULT_CONFIGURE_GOAL_APPLY_PATH: self._handle_configure_goal_apply,
             CHAT_GOAL_CHANNEL_SETUP_PATH: self._goal_channel_setup,
             CHAT_GOAL_CHANNEL_CONFIGURE_PATH: self._goal_channel_configure,
             CHAT_LARK_APP_SETUPS_PATH: self._lark_setup_start,
@@ -1642,6 +1671,8 @@ def serve_chat(
     open_browser: bool = False,
     verbose: bool = False,
     enable_goal_subagent_configuration: bool = False,
+    enable_reward_write_api: bool = False,
+    enable_control_plane_write_api: bool = False,
     project_workspace_grant: str = "workspace_write",
     project_filesystem_scope: str = "host_default",
     private_reactions: bool = True,
@@ -1695,6 +1726,8 @@ def serve_chat(
     server.goal_subagent_configuration_enabled = (
         enable_goal_subagent_configuration
     )
+    server.reward_write_enabled = enable_reward_write_api
+    server.control_plane_write_enabled = enable_control_plane_write_api
     server.lark_cli_resolution = lark_cli_resolution
     lark_cli_cmd = lark_cli_resolution.command or "lark-cli"
     server.lark_runner = build_lark_command_runner(server.lark_cli_resolution)

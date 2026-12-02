@@ -9,7 +9,8 @@ from ..control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
 )
 from ..control_plane.todos.completion_validation import COMPLETION_VALIDATION_IN_PROGRESS
-from ..control_plane.todos.mutation_api import complete_goal_todo, update_goal_todo
+from ..control_plane.todos.list_readback import list_goal_todos
+from ..control_plane.todos.mutation_api import archive_completed_todos, complete_goal_todo, update_goal_todo
 from ..control_plane.todos.provider_projection import projection_delivery_requires_ack
 from ..control_plane.collaboration.action_store_common import (
     ActionConflictError,
@@ -135,6 +136,39 @@ def run_todo_update(
     successors = as_optional_str_list(parameters.get("successor_todo_ids"), field="successor_todo_ids")
     agent_id = as_optional_str(parameters.get("agent_id"))
     note = as_optional_str(parameters.get("note"))
+    if operation == "archive":
+        todo_id = str(parameters["todo_id"])
+        todo_role = as_optional_str(parameters.get("role")) or "agent"
+        listed = list_goal_todos(
+            **source.writer_scope(), goal_id=goal_id, role=todo_role, todo_id=todo_id,
+        )
+        item = listed.get("todo")
+        if item is None:
+            raise ValueError("The Task is no longer available in this Goal.")
+        if item.get("status") != "done" and item.get("done") is not True:
+            raise ValueError("Only completed tasks can be archived.")
+        if item.get("archive_state") == "archive":
+            return {
+                "ok": True,
+                "todo_id": todo_id,
+                "changed": False,
+                "status": "done",
+                "projection_delivery": "written",
+            }
+        archived = archive_completed_todos(
+            registry_path=source.registry_path,
+            runtime_root_arg=str(source.runtime_root),
+            goal_id=goal_id,
+            role=todo_role,
+            max_active_done=0,
+            dry_run=dry_run,
+        )
+        return {
+            **archived,
+            "ok": bool(archived.get("ok", True)),
+            "todo_id": todo_id,
+            "changed": bool(archived.get("moved_count", 0) > 0),
+        }
     if operation == "complete" and (
         basis is None or basis.get("schema_version") == CANONICAL_TERMINAL_BASIS_SCHEMA_VERSION
     ):
@@ -276,6 +310,8 @@ def _reviewed_edit_outcome(action_kind: str, operation: str, *, changed: bool) -
         return MONITOR_OUTCOME_BY_OPERATION[operation]
     if operation == "complete":
         return "todo_completed"
+    if operation == "archive":
+        return "todo_archived"
     return "todo_updated" if changed else "todo_unchanged"
 
 
@@ -387,6 +423,8 @@ def apply_todo_update(
             if decision
             else "todo_completed"
             if operation == "complete"
+            else "todo_archived"
+            if operation == "archive"
             else ("todo_updated" if result.get("changed") else "todo_unchanged")
         ),
         "projection_verified": True,

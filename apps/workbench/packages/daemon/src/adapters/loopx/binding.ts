@@ -103,13 +103,18 @@ export function isBinding(value: unknown): value is LoopxBinding {
 }
 
 /**
- * The LoopX agent a loochat agent stands for, by adapter kind: the endpoints in the core's chat
- * catalog. The hub runs the conversation itself (open_session=false), so the core only needs the
- * endpoint registered, not live. Anything else cannot start a Goal conversation.
+ * The LoopX agent a loochat agent stands for, by adapter kind. Built-in adapters keep their
+ * established Core aliases; other registered Workbench adapters (pi, traex, zcode, OAR adapters,
+ * etc.) use their canonical safe identifier because the hub hosts the conversation itself
+ * (`open_session=false`).
  */
 const GOAL_AGENTS: Record<string, string> = { codex: 'codex', claude: 'claude-code', agy: 'antigravity', dsh: 'dsh' };
+const SAFE_GOAL_AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 export function goalAgentFor(adapterId: string): string | null {
-  return GOAL_AGENTS[adapterId] ?? null;
+  const trimmed = adapterId.trim();
+  if (!trimmed) return null;
+  if (trimmed in GOAL_AGENTS) return GOAL_AGENTS[trimmed]!;
+  return SAFE_GOAL_AGENT_ID.test(trimmed) ? trimmed : null;
 }
 
 /** What permissionAvailable needs to know of an adapter. */

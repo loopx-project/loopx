@@ -92,12 +92,23 @@ const interrupted = (turnId: string) => ({ type: 'turn.error', turnId, data: { c
 const rejects = (p: Promise<unknown>, status: number, code?: string) =>
   assert.rejects(p, (err: any) => err.status === status && (code === undefined || err.details?.code === code));
 
-test('a directory the core granted is found by its reference alone, and the core gets its own permission words', async () => {
+test('a directory inside LOOCHAT_WORKDIRS works with or without pre-granted --scan-path, while outside or missing dirs are rejected', async () => {
   const { service } = harness();
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
   assert.equal(preview.workspace, granted);
   assert.equal(proposals.get(preview.proposalId).normalized_parameters.permission, 'workspace_write_on_confirmation');
-  await rejects(service.preview({ ...launch, cwd: other, permission: 'read_only' }), 409, 'workspace_not_granted');
+  assert.equal(proposals.get(preview.proposalId).normalized_parameters.workspace_path, undefined);
+
+  // An allowed workdir not pre-granted via --scan-path passes its verified workspace_path through.
+  const ungrantedPreview = await service.preview({ ...launch, cwd: other, permission: 'read_only' });
+  assert.equal(ungrantedPreview.workspace, other);
+  assert.equal(proposals.get(ungrantedPreview.proposalId).normalized_parameters.workspace_path, other);
+  assert.equal(proposals.get(ungrantedPreview.proposalId).normalized_parameters.workspace_ref, workspaceRef(other));
+
+  // Outside LOOCHAT_WORKDIRS or missing directories are still strictly rejected with 400.
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-outside-')));
+  await rejects(service.preview({ ...launch, cwd: outside, permission: 'read_only' }), 400);
+  await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);
 });
 
 test('a confirmation cannot raise the permission it was previewed with', async () => {
@@ -219,13 +230,15 @@ test('a restart between prompt_sent and any answer leaves the first message unce
   assert.notEqual(again.service.binding(done.threadId)!.firstMessage, undefined, 'the text is kept');
 });
 
-test('the granted directories carry where they are here, so a Goal can be pointed at one', async () => {
+test('the granted directories and allowed workdirs carry where they are here, so a Goal can be pointed at one', async () => {
   const { service } = harness();
   let status = 0, payload: any = null;
   const res = { writeHead: (s: number) => { status = s; return res; }, setHeader: () => {}, end: (b: string) => { payload = JSON.parse(b); } };
   assert.equal(await service.handle({ method: 'GET', headers: {} } as never, res as never, '/api/loopx/workspaces', new URL('http://x/api/loopx/workspaces')), true);
   assert.equal(status, 200);
-  assert.deepEqual(payload.workspaces, [{ ref: workspaceRef(granted), title: 'a', path: granted }]);
+  assert.equal(payload.workspaces[0].ref, workspaceRef(granted));
+  assert.equal(payload.workspaces[0].path, granted);
+  assert.ok(payload.workspaces.some((w: { path: string }) => w.path === root), 'allowed workdir roots are also selectable');
 });
 
 test('capabilities say whose writing a sandbox holds to the workspace, and writing is every agent’s default', async () => {

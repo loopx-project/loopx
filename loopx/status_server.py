@@ -334,7 +334,7 @@ class ExtensionPresentationRequestMixin:
             registry = load_registry(self.server.registry_path)
             runtime_root = resolve_runtime_root(
                 registry,
-                self.server.runtime_root_override,
+                getattr(self.server, "runtime_root_override", None),
                 registry_path=self.server.registry_path,
             )
             envelope = read_extension_projection(
@@ -386,7 +386,7 @@ class ExtensionPresentationRequestMixin:
             registry = load_registry(self.server.registry_path)
             runtime_root = resolve_runtime_root(
                 registry,
-                self.server.runtime_root_override,
+                getattr(self.server, "runtime_root_override", None),
                 registry_path=self.server.registry_path,
             )
             surfaces = collect_active_extension_presentation_surfaces(
@@ -404,24 +404,10 @@ class ExtensionPresentationRequestMixin:
         self._send_json({"ok": True, "presentation_surfaces": surfaces})
 
 
-class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHandler):
-    server: StatusHTTPServer
+class StatusSurfaceRequestMixin(ExtensionPresentationRequestMixin):
+    """Shared loopback status-surface handlers mounted by both serve-status and Chat."""
 
-    def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
-        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for key, value in cors_response_headers(self.headers.get("Origin")).items():
-            self.send_header(key, value)
-        send_http_response(self, body)
-
-    def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        for key, value in cors_response_headers(self.headers.get("Origin")).items():
-            self.send_header(key, value)
-        send_http_response(self)
+    server: Any
 
     def _read_json_body(self) -> dict[str, Any]:
         content_length = int(self.headers.get("Content-Length") or "0")
@@ -509,7 +495,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
         goal_id, run_generated_at, reward = self._parse_reward_body(body, append=append)
         return append_human_reward(
             registry_path=self.server.registry_path,
-            runtime_root_override=self.server.runtime_root_override,
+            runtime_root_override=getattr(self.server, "runtime_root_override", None),
             goal_id=goal_id,
             run_generated_at=run_generated_at,
             reward=reward,
@@ -541,7 +527,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
         self._send_json(self._compact_reward_response(payload, dry_run=True, appended=False, request_body=body))
 
     def _handle_reward_append(self) -> None:
-        if not self.server.reward_write_enabled:
+        if not getattr(self.server, "reward_write_enabled", False):
             self._send_json(
                 {
                     "ok": False,
@@ -590,7 +576,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
             goal_id, run_generated_at, reward = self._parse_reward_body(body, append=True)
             payload = append_human_reward(
                 registry_path=self.server.registry_path,
-                runtime_root_override=self.server.runtime_root_override,
+                runtime_root_override=getattr(self.server, "runtime_root_override", None),
                 goal_id=goal_id,
                 run_generated_at=run_generated_at,
                 reward=reward,
@@ -739,7 +725,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
         return configure_goal_with_global_sync(
             registry_path=self.server.registry_path,
             goal_id=values["goal_id"],
-            runtime_root_override=self.server.runtime_root_override,
+            runtime_root_override=getattr(self.server, "runtime_root_override", None),
             quota_compute=values["quota_compute"],
             quota_window_hours=values["quota_window_hours"],
             self_repair_enabled=values["self_repair_enabled"],
@@ -828,7 +814,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
         self._send_json(self._compact_configure_goal_response(payload))
 
     def _handle_configure_goal_apply(self) -> None:
-        if not self.server.control_plane_write_enabled:
+        if not getattr(self.server, "control_plane_write_enabled", False):
             self._send_json(
                 {
                     "ok": False,
@@ -911,7 +897,11 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
             registry = load_registry(self.server.registry_path)
             payload = read_review_material(
                 registry=registry,
-                runtime_root=resolve_runtime_root(registry, self.server.runtime_root_override),
+                runtime_root=resolve_runtime_root(
+                    registry,
+                    getattr(self.server, "runtime_root_override", None),
+                    registry_path=self.server.registry_path,
+                ),
                 goal_id=goal_id,
                 raw_path=raw_path,
             )
@@ -941,7 +931,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
             registry = load_registry(self.server.registry_path)
             runtime_root = resolve_runtime_root(
                 registry,
-                self.server.runtime_root_override,
+                getattr(self.server, "runtime_root_override", None),
                 registry_path=self.server.registry_path,
             )
             goal_id = (query.get("goal_id") or [""])[0].strip() or None
@@ -1006,7 +996,7 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
             projection = read_published_periodic_report_workspace_projection(
                 runtime_root=resolve_runtime_root(
                     registry,
-                    self.server.runtime_root_override,
+                    getattr(self.server, "runtime_root_override", None),
                     registry_path=self.server.registry_path,
                 ),
                 **values,
@@ -1015,6 +1005,26 @@ class StatusRequestHandler(ExtensionPresentationRequestMixin, BaseHTTPRequestHan
             self._send_json({"ok": False, "error": str(exc)}, status=400)
             return
         self._send_json({"ok": True, "projection": projection})
+
+
+class StatusRequestHandler(StatusSurfaceRequestMixin, BaseHTTPRequestHandler):
+    server: StatusHTTPServer
+
+    def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for key, value in cors_response_headers(self.headers.get("Origin")).items():
+            self.send_header(key, value)
+        send_http_response(self, body)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        for key, value in cors_response_headers(self.headers.get("Origin")).items():
+            self.send_header(key, value)
+        send_http_response(self)
 
     def _handle_ssh_hosts(self) -> None:
         if not is_loopback_host(str(self.server.server_address[0])):
