@@ -1986,6 +1986,12 @@ def test_before_publish_exit_projects_read_only_plan_and_reconciles_via_quota_sh
     assert plan["route"].get("effective_action") == "normal_run", plan
     assert (plan["route"].get("selected_todo") or {}).get("todo_id") == staged_id, plan
     assert plan["route"].get("would_invoke_host") is True, plan
+    status = _probe_cli_subprocess(registry, runtime, "status", "--goal-id", "loopx-turn-fixture")
+    goal = next(item for item in status["attention_queue"]["items"] if item["goal_id"] == "loopx-turn-fixture")
+    assert any(
+        todo["todo_id"] == staged_id and todo["status"] == "open"
+        for todo in goal["agent_todos"]["items"]
+    ), goal["agent_todos"]
     listed_ro = _probe_cli_subprocess(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
     assert [t for t in listed_ro["todos"] if t.get("status") == "open"] == [], listed_ro
     assert len([t for t in listed_ro["todos"] if t.get("todo_id") == staged_id and t.get("status") == "deferred"]) == 1
