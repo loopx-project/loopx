@@ -394,7 +394,7 @@ const runTurn = (text, turnId, done) => {
   }
   if (text === 'delayed') { setTimeout(done, 5000); return; }
   if (text.includes('slow')) return; // only turn/interrupt ends this
-  say(`echo:${text}`);
+  say(process.env.FAKE_CODEX_FINAL_REPLY ?? `echo:${text}`);
   if (process.env.FAKE_TELEMETRY) billedTokens += 150;
   const tokenUsage = process.env.FAKE_TELEMETRY ? { total: { totalTokens: billedTokens, inputTokens: billedTokens * .8, outputTokens: billedTokens * .2, cachedInputTokens: billedTokens * .4 }, last: { totalTokens: 150, inputTokens: 120, outputTokens: 30, cachedInputTokens: 60, reasoningOutputTokens: 10 }, modelContextWindow: 100000 } : text.includes('usage')
     ? {
