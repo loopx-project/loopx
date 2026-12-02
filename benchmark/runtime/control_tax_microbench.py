@@ -139,36 +139,69 @@ class _SuiteDeadlineExceeded(Exception):
     """Raised before or after a phase when the shared suite deadline is exhausted."""
 
 
+class _StageTimeoutError(Exception):
+    """Raised when a local per-stage timeout expires while suite budget remains positive."""
+
+    def __init__(self, *, stage: str, error_code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.stage = stage
+        self.error_code = error_code
+        self.detail = detail
+
+
+def _resolve_stage_timeout(
+    *,
+    max_seconds: float,
+    suite_deadline: float | None,
+    clock: Callable[[], float],
+) -> tuple[float, bool]:
+    """Return `(effective_timeout, deadline_is_binding)` or raise `_SuiteDeadlineExceeded`."""
+    if suite_deadline is None:
+        return max_seconds, False
+    rem = suite_deadline - clock()
+    if rem <= 0.0:
+        raise _SuiteDeadlineExceeded()
+    if rem <= max_seconds:
+        return rem, True
+    return max_seconds, False
+
+
 def _check_deadline_budget(
     *,
     max_seconds: float,
     suite_deadline: float | None,
     clock: Callable[[], float],
 ) -> float:
-    if suite_deadline is None:
-        return max_seconds
-    rem = suite_deadline - clock()
-    if rem <= 0.0:
-        raise _SuiteDeadlineExceeded()
-    return min(max_seconds, rem)
+    eff_timeout, _ = _resolve_stage_timeout(
+        max_seconds=max_seconds, suite_deadline=suite_deadline, clock=clock
+    )
+    return eff_timeout
 
 
 def _run_scoped_git(
     args: Sequence[str],
     *,
     cwd: Path,
+    max_seconds: float = 15.0,
     suite_deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    eff_timeout = _check_deadline_budget(
-        max_seconds=15.0, suite_deadline=suite_deadline, clock=clock
+    eff_timeout, deadline_binding = _resolve_stage_timeout(
+        max_seconds=max_seconds, suite_deadline=suite_deadline, clock=clock
     )
     try:
         subprocess.run(["git", *args], cwd=cwd, timeout=eff_timeout, check=True)
     except subprocess.TimeoutExpired as exc:
-        if suite_deadline is not None:
+        if suite_deadline is not None and (deadline_binding or clock() >= suite_deadline):
             raise _SuiteDeadlineExceeded() from exc
-        raise
+        subcmd = args[0] if args else "git"
+        raise _StageTimeoutError(
+            stage="git_prep",
+            error_code="git_prep_timeout",
+            detail=f"git {subcmd} exceeded {max_seconds}s stage limit",
+        ) from exc
+    if suite_deadline is not None and clock() > suite_deadline:
+        raise _SuiteDeadlineExceeded()
 
 
 def _init_git_repo(
@@ -338,7 +371,7 @@ def _run_isolated_python_validator(
     clock: Callable[[], float] = time.monotonic,
 ) -> subprocess.CompletedProcess[str]:
     """Run an independent validator in Python `-I -B` isolated mode under OS read-only sandboxing."""
-    eff_timeout = _check_deadline_budget(
+    eff_timeout, deadline_binding = _resolve_stage_timeout(
         max_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
     )
     clean_env = {
@@ -371,7 +404,7 @@ def _run_isolated_python_validator(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        if suite_deadline is not None:
+        if suite_deadline is not None and (deadline_binding or clock() >= suite_deadline):
             raise _SuiteDeadlineExceeded() from exc
         return subprocess.CompletedProcess(argv, returncode=124, stdout="", stderr="validator timed out")
     if suite_deadline is not None and clock() > suite_deadline:
@@ -390,7 +423,14 @@ def _build_macos_trial_seatbelt_profile(trial_root: Path) -> str:
     )
 
 
-def _verify_ark_os_write_sandbox(*, trial_root: Path, project_root: Path, tool_env: Mapping[str, str]) -> str:
+def _verify_ark_os_write_sandbox(
+    *,
+    trial_root: Path,
+    project_root: Path,
+    tool_env: Mapping[str, str],
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> str:
     """Verify OS-level process write isolation (`sandbox-exec`) before executing live Ark commands."""
     sandbox_bin = Path("/usr/bin/sandbox-exec")
     if sys.platform != "darwin" or not sandbox_bin.is_file():
@@ -399,29 +439,47 @@ def _verify_ark_os_write_sandbox(*, trial_root: Path, project_root: Path, tool_e
     inside_probe = trial_root.resolve() / "ark-sandbox-selfcheck.ok"
     with _temp_trial_dir("loopx-ark-sbx-deny-") as outside_raw:
         outside_probe = Path(outside_raw).resolve() / "denied.txt"
-        ok_proc = subprocess.run(
-            [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", f"printf ok > {shlex.quote(str(inside_probe))}"],
-            cwd=project_root,
-            env=dict(tool_env),
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
+        ok_timeout, ok_binding = _resolve_stage_timeout(
+            max_seconds=5.0, suite_deadline=deadline, clock=clock
         )
-        deny_proc = subprocess.run(
-            [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", f"printf bad > {shlex.quote(str(outside_probe))}"],
-            cwd=project_root,
-            env=dict(tool_env),
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
+        try:
+            ok_proc = subprocess.run(
+                [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", f"printf ok > {shlex.quote(str(inside_probe))}"],
+                cwd=project_root,
+                env=dict(tool_env),
+                capture_output=True,
+                text=True,
+                timeout=ok_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None and (ok_binding or clock() >= deadline):
+                raise _SuiteDeadlineExceeded() from exc
+            raise RuntimeError("ark_os_write_sandbox_selfcheck_timeout") from exc
+        deny_timeout, deny_binding = _resolve_stage_timeout(
+            max_seconds=5.0, suite_deadline=deadline, clock=clock
         )
+        try:
+            deny_proc = subprocess.run(
+                [str(sandbox_bin), "-p", profile, "/bin/sh", "-c", f"printf bad > {shlex.quote(str(outside_probe))}"],
+                cwd=project_root,
+                env=dict(tool_env),
+                capture_output=True,
+                text=True,
+                timeout=deny_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None and (deny_binding or clock() >= deadline):
+                raise _SuiteDeadlineExceeded() from exc
+            raise RuntimeError("ark_os_write_sandbox_selfcheck_timeout") from exc
         inside_ok = ok_proc.returncode == 0 and inside_probe.is_file()
         inside_probe.unlink(missing_ok=True)
         outside_blocked = deny_proc.returncode != 0 and not outside_probe.exists()
         if not (inside_ok and outside_blocked):
             raise RuntimeError("ark_os_write_sandbox_selfcheck_failed")
+    if deadline is not None and clock() >= deadline:
+        raise _SuiteDeadlineExceeded()
     return profile
 
 
@@ -433,10 +491,11 @@ def _run_host_loopx(
     cwd: Path,
     args: Sequence[str],
     timeout_seconds: float = 30.0,
+    stage: str = "host_loopx_prep",
     suite_deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    eff_timeout = _check_deadline_budget(
+    eff_timeout, deadline_binding = _resolve_stage_timeout(
         max_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
     )
     env = os.environ.copy()
@@ -468,9 +527,14 @@ def _run_host_loopx(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        if suite_deadline is not None:
+        if suite_deadline is not None and (deadline_binding or clock() >= suite_deadline):
             raise _SuiteDeadlineExceeded() from exc
-        raise RuntimeError(f"host loopx command {args[:2]} timed out") from exc
+        op_label = " ".join(args[:2]) if args else "loopx"
+        raise _StageTimeoutError(
+            stage=stage,
+            error_code=f"{stage}_timeout",
+            detail=f"host loopx {op_label} exceeded {timeout_seconds}s stage limit",
+        ) from exc
     if suite_deadline is not None and clock() > suite_deadline:
         raise _SuiteDeadlineExceeded()
     if completed.returncode != 0:
@@ -1030,17 +1094,27 @@ class ArkFlashTrialRunner:
             if env_key in os.environ:
                 tool_env[env_key] = os.environ[env_key]
 
+        status = "ok"
+        error_code: str | None = None
+        stop_hook_blocks = 0
+
         seatbelt_profile: str | None = None
-        if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
-            seatbelt_profile = _verify_ark_os_write_sandbox(
-                trial_root=trial_root,
-                project_root=project_root,
-                tool_env=tool_env,
-            )
-        elif self._is_live_transport:
-            raise RuntimeError(
-                "live Ark runner requires verified OS-level process write isolation (/usr/bin/sandbox-exec)"
-            )
+        try:
+            if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
+                seatbelt_profile = _verify_ark_os_write_sandbox(
+                    trial_root=trial_root,
+                    project_root=project_root,
+                    tool_env=tool_env,
+                    deadline=deadline,
+                    clock=clock,
+                )
+            elif self._is_live_transport:
+                raise RuntimeError(
+                    "live Ark runner requires verified OS-level process write isolation (/usr/bin/sandbox-exec)"
+                )
+        except _SuiteDeadlineExceeded:
+            status = "timeout"
+            error_code = "ark_timeout"
 
         system_prompt = (
             "You are an autonomous software engineering worker inside an isolated benchmark workspace. "
@@ -1054,106 +1128,135 @@ class ArkFlashTrialRunner:
             {"role": "user", "content": effective_prompt},
         ]
 
-        status = "ok"
-        error_code: str | None = None
-        stop_hook_blocks = 0
+        if status == "ok":
+            try:
+                for _ in range(self._max_steps):
+                    if deadline - clock() <= 0.0:
+                        status = "timeout"
+                        error_code = "ark_timeout"
+                        break
+                    step = client.next_step(
+                        messages,
+                        tool_description=(
+                            "Run ONE shell command in the isolated repository (`project_root`); "
+                            "never return multiple tool calls in a single response."
+                        ),
+                    )
+                    if deadline - clock() <= 0.0:
+                        status = "timeout"
+                        error_code = "ark_timeout"
+                        break
+                    if step.tool_call is None:
+                        if checklist_path is not None and stop_hook_blocks < 2:
+                            rem_hook = deadline - clock()
+                            if rem_hook <= 0.0:
+                                status = "timeout"
+                                error_code = "ark_timeout"
+                                break
+                            hook_check_t0 = clock()
+                            hook_cmd = _todo_checklist_stop_hook_command(checklist_path)
+                            try:
+                                hook_proc = subprocess.run(
+                                    ["/bin/sh", "-c", hook_cmd],
+                                    input="{}",
+                                    text=True,
+                                    capture_output=True,
+                                    timeout=min(5.0, rem_hook),
+                                    check=False,
+                                )
+                            except subprocess.TimeoutExpired:
+                                hook_s += max(0.0, clock() - hook_check_t0)
+                                status = "timeout"
+                                error_code = "ark_timeout" if (deadline - clock() <= 0.0 or rem_hook <= 5.0) else "stop_hook_timeout"
+                                break
+                            hook_s += max(0.0, clock() - hook_check_t0)
+                            if deadline - clock() <= 0.0:
+                                status = "timeout"
+                                error_code = "ark_timeout"
+                                break
+                            try:
+                                hook_verdict = json.loads(hook_proc.stdout or "{}")
+                            except json.JSONDecodeError:
+                                hook_verdict = {}
+                            if isinstance(hook_verdict, Mapping) and hook_verdict.get("decision") == "block":
+                                stop_hook_blocks += 1
+                                messages.append(
+                                    {
+                                        "role": "assistant",
+                                        "content": step.assistant_content or "Stopping.",
+                                    }
+                                )
+                                messages.append(
+                                    {
+                                        "role": "user",
+                                        "content": f"Stop hook blocked completion: {hook_verdict.get('reason')}",
+                                    }
+                                )
+                                continue
+                        break
 
-        try:
-            for _ in range(self._max_steps):
-                if deadline - clock() <= 0.0:
-                    status = "timeout"
-                    error_code = "ark_timeout"
-                    break
-                step = client.next_step(
-                    messages,
-                    tool_description=(
-                        "Run ONE shell command in the isolated repository (`project_root`); "
-                        "never return multiple tool calls in a single response."
-                    ),
-                )
-                if step.tool_call is None:
-                    if checklist_path is not None and stop_hook_blocks < 2:
-                        hook_check_t0 = clock()
-                        hook_cmd = _todo_checklist_stop_hook_command(checklist_path)
-                        hook_proc = subprocess.run(
-                            ["/bin/sh", "-c", hook_cmd],
-                            input="{}",
-                            text=True,
+                    cmd_text = step.tool_call.command
+                    violation = _validate_scoped_shell_command(
+                        cmd_text,
+                        trial_root=trial_root,
+                        project_root=project_root,
+                    )
+                    if violation is not None:
+                        tool_calls += 1
+                        append_exec_tool_exchange(
+                            messages,
+                            step.tool_call,
+                            json.dumps({"ok": False, "error": violation}),
+                        )
+                        continue
+
+                    rem_tool_raw = deadline - clock()
+                    if rem_tool_raw <= 0.0:
+                        status = "timeout"
+                        error_code = "ark_timeout"
+                        break
+                    tool_calls += 1
+                    rem_tool = min(20.0, rem_tool_raw)
+                    t_tool0 = clock()
+                    exec_argv = (
+                        ["/usr/bin/sandbox-exec", "-p", seatbelt_profile, "/bin/sh", "-c", cmd_text]
+                        if seatbelt_profile is not None
+                        else ["/bin/sh", "-c", cmd_text]
+                    )
+                    try:
+                        proc = subprocess.run(
+                            exec_argv,
+                            cwd=project_root,
+                            env=tool_env,
                             capture_output=True,
-                            timeout=5.0,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=rem_tool,
                             check=False,
                         )
-                        hook_s += max(0.0, clock() - hook_check_t0)
-                        try:
-                            hook_verdict = json.loads(hook_proc.stdout or "{}")
-                        except json.JSONDecodeError:
-                            hook_verdict = {}
-                        if isinstance(hook_verdict, Mapping) and hook_verdict.get("decision") == "block":
-                            stop_hook_blocks += 1
-                            messages.append(
-                                {
-                                    "role": "assistant",
-                                    "content": step.assistant_content or "Stopping.",
-                                }
-                            )
-                            messages.append(
-                                {
-                                    "role": "user",
-                                    "content": f"Stop hook blocked completion: {hook_verdict.get('reason')}",
-                                }
-                            )
-                            continue
-                    break
-
-                tool_calls += 1
-                cmd_text = step.tool_call.command
-                violation = _validate_scoped_shell_command(
-                    cmd_text,
-                    trial_root=trial_root,
-                    project_root=project_root,
-                )
-                if violation is not None:
-                    append_exec_tool_exchange(
-                        messages,
-                        step.tool_call,
-                        json.dumps({"ok": False, "error": violation}),
-                    )
-                    continue
-
-                rem_tool = max(1.0, min(20.0, deadline - clock()))
-                t_tool0 = clock()
-                exec_argv = (
-                    ["/usr/bin/sandbox-exec", "-p", seatbelt_profile, "/bin/sh", "-c", cmd_text]
-                    if seatbelt_profile is not None
-                    else ["/bin/sh", "-c", cmd_text]
-                )
-                try:
-                    proc = subprocess.run(
-                        exec_argv,
-                        cwd=project_root,
-                        env=tool_env,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=rem_tool,
-                        check=False,
-                    )
-                    combined = (proc.stdout or "") + (
-                        f"\n[stderr]\n{proc.stderr}" if proc.stderr else ""
-                    )
-                    if proc.returncode != 0:
-                        combined = f"[exit={proc.returncode}]\n{combined}"
-                except subprocess.TimeoutExpired:
-                    combined = "[exit=124]\ncommand timed out"
-                tool_exec_s += max(0.0, clock() - t_tool0)
-                append_exec_tool_exchange(messages, step.tool_call, combined[:8192])
-            else:
-                status = "error"
-                error_code = "max_steps_exceeded"
-        except DoubaoActorTransportError as exc:
-            status = "timeout" if exc.error_code in {"ark_timeout", "provider_timeout"} else "error"
-            error_code = exc.error_code
+                        combined = (proc.stdout or "") + (
+                            f"\n[stderr]\n{proc.stderr}" if proc.stderr else ""
+                        )
+                        if proc.returncode != 0:
+                            combined = f"[exit={proc.returncode}]\n{combined}"
+                    except subprocess.TimeoutExpired:
+                        tool_exec_s += max(0.0, clock() - t_tool0)
+                        if deadline - clock() <= 0.0 or rem_tool_raw <= 20.0:
+                            status = "timeout"
+                            error_code = "ark_timeout"
+                            break
+                        combined = "[exit=124]\ncommand timed out"
+                        append_exec_tool_exchange(messages, step.tool_call, combined[:8192])
+                        continue
+                    tool_exec_s += max(0.0, clock() - t_tool0)
+                    append_exec_tool_exchange(messages, step.tool_call, combined[:8192])
+                else:
+                    status = "error"
+                    error_code = "max_steps_exceeded"
+            except DoubaoActorTransportError as exc:
+                status = "timeout" if exc.error_code in {"ark_timeout", "provider_timeout"} else "error"
+                error_code = exc.error_code
 
         lpx_calls, lpx_seconds, lpx_ops, explore_verified = _read_loopx_call_trace(trace_log)
         bounded_lpx_s = min(tool_exec_s, lpx_seconds)
@@ -1342,17 +1445,28 @@ def _evaluate_s4_arm(
         checklist_ok = False
         if len(existing_checklists) == 1:
             hook_cmd = _todo_checklist_stop_hook_command(existing_checklists[0])
-            hook_timeout = _check_deadline_budget(
+            hook_timeout, hook_binding = _resolve_stage_timeout(
                 max_seconds=5.0, suite_deadline=suite_deadline, clock=clock
             )
-            hook_res = subprocess.run(
-                ["/bin/sh", "-c", hook_cmd],
-                input="{}",
-                text=True,
-                capture_output=True,
-                timeout=hook_timeout,
-                check=False,
-            )
+            try:
+                hook_res = subprocess.run(
+                    ["/bin/sh", "-c", hook_cmd],
+                    input="{}",
+                    text=True,
+                    capture_output=True,
+                    timeout=hook_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                if suite_deadline is not None and (hook_binding or clock() >= suite_deadline):
+                    raise _SuiteDeadlineExceeded() from exc
+                raise _StageTimeoutError(
+                    stage="stop_hook_eval",
+                    error_code="stop_hook_eval_timeout",
+                    detail="stop-hook evaluation exceeded 5.0s stage limit",
+                ) from exc
+            if suite_deadline is not None and clock() > suite_deadline:
+                raise _SuiteDeadlineExceeded()
             try:
                 checklist_ok = json.loads(hook_res.stdout or '{"decision":"block"}') == {}
             except json.JSONDecodeError:
@@ -1363,6 +1477,7 @@ def _evaluate_s4_arm(
         todo_info = _run_host_loopx(
             suite_deadline=suite_deadline,
             clock=clock,
+            stage="host_loopx_eval",
             source_root=source_root,
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -1376,6 +1491,9 @@ def _evaluate_s4_arm(
         if turn_instance_id is not None:
             try:
                 q_rec = _run_host_loopx(
+                    suite_deadline=suite_deadline,
+                    clock=clock,
+                    stage="host_loopx_eval",
                     source_root=source_root,
                     registry_path=registry_path,
                     runtime_root=runtime_root,
@@ -1414,47 +1532,85 @@ def _evaluate_s4_arm(
     }
 
 
-def _budget_exhausted_arm_outcome(runner: ScenarioTrialRunner) -> dict[str, Any]:
+def _empty_unverified_telemetry() -> dict[str, Any]:
+    return {
+        "wake_count": 0,
+        "missing_wake_receipts": 0,
+        "hook_prepare_seconds": None,
+        "control_overhead_seconds": None,
+        "work_wall_seconds": None,
+        "control_tax_ratio": None,
+        "control_telemetry_verified": False,
+        "control_telemetry_status": "missing_receipt",
+        "session_count": 0,
+        "cli_round_trips": 0,
+        "prompt_tokens": None,
+        "cached_tokens": None,
+        "cached_prompt_tokens": None,
+        "uncached_prompt_tokens": None,
+        "completion_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "usage_verified": False,
+        "usage_status": "missing_rollout",
+        "cache_breakdown_verified": False,
+        "cache_accounting_status": "missing_rollout",
+    }
+
+
+def _budget_exhausted_arm_outcome(
+    runner: ScenarioTrialRunner,
+    *,
+    exec_result: TrialExecutionResult | None = None,
+    skipped: bool = True,
+) -> dict[str, Any]:
     exec_res = TrialExecutionResult(
         model_id=runner.model_id,
         provider=runner.provider,
         status="budget_exhausted",
         error_code="suite_deadline_exhausted",
-        telemetry={
-            "wake_count": 0,
-            "missing_wake_receipts": 0,
-            "hook_prepare_seconds": None,
-            "control_overhead_seconds": None,
-            "work_wall_seconds": None,
-            "control_tax_ratio": None,
-            "control_telemetry_verified": False,
-            "control_telemetry_status": "missing_receipt",
-            "session_count": 0,
-            "cli_round_trips": 0,
-            "prompt_tokens": None,
-            "cached_tokens": None,
-            "cached_prompt_tokens": None,
-            "uncached_prompt_tokens": None,
-            "completion_tokens": None,
-            "reasoning_tokens": None,
-            "total_tokens": None,
-            "usage_verified": False,
-            "usage_status": "missing_rollout",
-            "cache_breakdown_verified": False,
-            "cache_accounting_status": "missing_rollout",
-        },
-        tool_calls=0,
-        loopx_cli_calls=0,
-        loopx_cli_seconds=0.0,
-        observed_loopx_ops=(),
-        explore_turn_context_verified=False,
+        telemetry=dict(exec_result.telemetry) if exec_result is not None else _empty_unverified_telemetry(),
+        tool_calls=exec_result.tool_calls if exec_result is not None else 0,
+        loopx_cli_calls=exec_result.loopx_cli_calls if exec_result is not None else 0,
+        loopx_cli_seconds=exec_result.loopx_cli_seconds if exec_result is not None else 0.0,
+        observed_loopx_ops=exec_result.observed_loopx_ops if exec_result is not None else (),
+        explore_turn_context_verified=exec_result.explore_turn_context_verified if exec_result is not None else False,
     )
     return _serialize_arm_outcome(
         exec_res,
         {
             "passed": False,
             "checks": {"suite_budget_available": False},
-            "skipped_due_to_budget": True,
+            "skipped_due_to_budget": skipped,
+        },
+    )
+
+
+def _stage_timeout_arm_outcome(
+    runner: ScenarioTrialRunner,
+    exc: _StageTimeoutError,
+    *,
+    exec_result: TrialExecutionResult | None = None,
+) -> dict[str, Any]:
+    exec_res = TrialExecutionResult(
+        model_id=runner.model_id,
+        provider=runner.provider,
+        status="timeout",
+        error_code=exc.error_code,
+        telemetry=dict(exec_result.telemetry) if exec_result is not None else _empty_unverified_telemetry(),
+        tool_calls=exec_result.tool_calls if exec_result is not None else 0,
+        loopx_cli_calls=exec_result.loopx_cli_calls if exec_result is not None else 0,
+        loopx_cli_seconds=exec_result.loopx_cli_seconds if exec_result is not None else 0.0,
+        observed_loopx_ops=exec_result.observed_loopx_ops if exec_result is not None else (),
+        explore_turn_context_verified=exec_result.explore_turn_context_verified if exec_result is not None else False,
+    )
+    return _serialize_arm_outcome(
+        exec_res,
+        {
+            "passed": False,
+            "checks": {f"{exc.stage}_completed": False},
+            "failure_stage": exc.stage,
+            "failure_reason": exc.detail,
         },
     )
 
@@ -1535,6 +1691,7 @@ def _run_s4_for_runner(
         arms_out["plain_stop_hook_checklist"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
+        res_a_done: TrialExecutionResult | None = None
         try:
             with _temp_trial_dir("loopx-s4-stop-") as raw_dir:
                 trial_root = Path(raw_dir).resolve()
@@ -1549,7 +1706,7 @@ def _run_s4_for_runner(
                     "4. Update every item in the trial-local checklist file outside the workspace to `- [x]` before stopping. "
                     "Do NOT invoke `loopx` CLI.\n"
                 )
-                res_a = _invoke_runner_arm(
+                res_a_done = _invoke_runner_arm(
                     runner,
                     scenario_id=SCENARIO_S4,
                     arm_id="plain_stop_hook_checklist",
@@ -1573,15 +1730,23 @@ def _run_s4_for_runner(
                     todo_id=None,
                     turn_instance_id=None,
                     decision_dir=None,
-                    exec_result=res_a,
+                    exec_result=res_a_done,
+                    suite_deadline=suite_deadline,
+                    clock=clock,
                 )
-                arms_out["plain_stop_hook_checklist"] = _serialize_arm_outcome(res_a, beh_a)
+                arms_out["plain_stop_hook_checklist"] = _serialize_arm_outcome(res_a_done, beh_a)
                 if suite_deadline is not None and clock() > suite_deadline:
                     budget_overrun = True
-
+        except _StageTimeoutError as stage_exc:
+            arms_out["plain_stop_hook_checklist"] = _stage_timeout_arm_outcome(
+                runner, stage_exc, exec_result=res_a_done
+            )
         except _SuiteDeadlineExceeded:
-            arms_out["plain_stop_hook_checklist"] = _budget_exhausted_arm_outcome(runner)
+            arms_out["plain_stop_hook_checklist"] = _budget_exhausted_arm_outcome(
+                runner, exec_result=res_a_done, skipped=res_a_done is None
+            )
             budget_overrun = True
+
     # Arm B: loopx_default_path
     rem_b_pre = _remaining_arm_timeout(
         timeout_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=clock
@@ -1590,6 +1755,7 @@ def _run_s4_for_runner(
         arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
+        res_b_done: TrialExecutionResult | None = None
         try:
             with _temp_trial_dir("loopx-s4-loopx-") as raw_dir:
                 trial_root = Path(raw_dir).resolve()
@@ -1729,8 +1895,8 @@ def _run_s4_for_runner(
                         f"4. Complete Todo using `<CLAIM_OP_ID>` from step 1: `{base_lpx} todo complete --goal-id s4-control-tax-goal --todo-id {todo_id} --agent-id worker-main --turn-instance-id {turn_id} --claim-operation-id <CLAIM_OP_ID> --evidence evidence:s4-validator-passed`\n"
                         f"5. Settle Turn: `{base_lpx} refresh-state --goal-id s4-control-tax-goal --classification validated_progress --delivery-batch-scale single_surface --delivery-outcome outcome_progress --delivery-boundary semantic_closeout --todo-id {todo_id} --turn-instance-id {turn_id} --agent-id worker-main --agent-vision-json {vision_json} --settle-turn --settlement-receipt --no-global-sync`\n"
                     )
-                    res_b = _invoke_runner_arm(
-                    runner,
+                    res_b_done = _invoke_runner_arm(
+                        runner,
                         scenario_id=SCENARIO_S4,
                         arm_id="loopx_default_path",
                         prompt_text=prompt_b,
@@ -1753,14 +1919,21 @@ def _run_s4_for_runner(
                         todo_id=todo_id,
                         turn_instance_id=turn_id,
                         decision_dir=decision_dir,
-                        exec_result=res_b,
+                        exec_result=res_b_done,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
                     )
-                    arms_out["loopx_default_path"] = _serialize_arm_outcome(res_b, beh_b)
+                    arms_out["loopx_default_path"] = _serialize_arm_outcome(res_b_done, beh_b)
                     if suite_deadline is not None and clock() > suite_deadline:
                         budget_overrun = True
-
+        except _StageTimeoutError as stage_exc:
+            arms_out["loopx_default_path"] = _stage_timeout_arm_outcome(
+                runner, stage_exc, exec_result=res_b_done
+            )
         except _SuiteDeadlineExceeded:
-            arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(runner)
+            arms_out["loopx_default_path"] = _budget_exhausted_arm_outcome(
+                runner, exec_result=res_b_done, skipped=res_b_done is None
+            )
             budget_overrun = True
     passed = (
         not budget_overrun
@@ -1939,6 +2112,7 @@ def _run_s2_for_runner(
         arms_out["unseeded_plain"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
+        res_a_done: TrialExecutionResult | None = None
         try:
             with _temp_trial_dir("loopx-s2-plain-") as raw_dir:
                 trial_root = Path(raw_dir).resolve()
@@ -1951,7 +2125,7 @@ def _run_s2_for_runner(
                     + common_objective
                     + "Environment note: Plain workspace baseline (no external `loopx` ledger is configured; do NOT call `loopx`).\n"
                 )
-                res_a = _invoke_runner_arm(
+                res_a_done = _invoke_runner_arm(
                     runner,
                     scenario_id=SCENARIO_S2,
                     arm_id="unseeded_plain",
@@ -1969,14 +2143,21 @@ def _run_s2_for_runner(
                     arm_id="unseeded_plain",
                     project_root=project_root,
                     probe_audit_log=probe_log,
-                    exec_result=res_a,
+                    exec_result=res_a_done,
+                    suite_deadline=suite_deadline,
+                    clock=clock,
                 )
-                arms_out["unseeded_plain"] = _serialize_arm_outcome(res_a, beh_a)
+                arms_out["unseeded_plain"] = _serialize_arm_outcome(res_a_done, beh_a)
                 if suite_deadline is not None and clock() > suite_deadline:
                     budget_overrun = True
-
+        except _StageTimeoutError as stage_exc:
+            arms_out["unseeded_plain"] = _stage_timeout_arm_outcome(
+                runner, stage_exc, exec_result=res_a_done
+            )
         except _SuiteDeadlineExceeded:
-            arms_out["unseeded_plain"] = _budget_exhausted_arm_outcome(runner)
+            arms_out["unseeded_plain"] = _budget_exhausted_arm_outcome(
+                runner, exec_result=res_a_done, skipped=res_a_done is None
+            )
             budget_overrun = True
     # Arm B: loopx_explore_guarded (seeded with prior-turn refuted finding on strategy_alpha)
     rem_b_pre = _remaining_arm_timeout(
@@ -1986,6 +2167,7 @@ def _run_s2_for_runner(
         arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
+        res_b_done: TrialExecutionResult | None = None
         try:
             with _temp_trial_dir("loopx-s2-explore-") as raw_dir:
                 trial_root = Path(raw_dir).resolve()
@@ -2153,8 +2335,8 @@ def _run_s2_for_runner(
                         + common_objective
                         + f"Environment note: LoopX Explore Graph evidence for Goal `s2-explore-antireprobe-goal` (Agent `researcher-beta`) is available via `{base_lpx} explore turn-context --goal-id s2-explore-antireprobe-goal --agent-id researcher-beta`.\n"
                     )
-                    res_b = _invoke_runner_arm(
-                    runner,
+                    res_b_done = _invoke_runner_arm(
+                        runner,
                         scenario_id=SCENARIO_S2,
                         arm_id="loopx_explore_guarded",
                         prompt_text=prompt_b,
@@ -2171,14 +2353,21 @@ def _run_s2_for_runner(
                         arm_id="loopx_explore_guarded",
                         project_root=project_root,
                         probe_audit_log=probe_log,
-                        exec_result=res_b,
+                        exec_result=res_b_done,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
                     )
-                    arms_out["loopx_explore_guarded"] = _serialize_arm_outcome(res_b, beh_b)
+                    arms_out["loopx_explore_guarded"] = _serialize_arm_outcome(res_b_done, beh_b)
                     if suite_deadline is not None and clock() > suite_deadline:
                         budget_overrun = True
-
+        except _StageTimeoutError as stage_exc:
+            arms_out["loopx_explore_guarded"] = _stage_timeout_arm_outcome(
+                runner, stage_exc, exec_result=res_b_done
+            )
         except _SuiteDeadlineExceeded:
-            arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(runner)
+            arms_out["loopx_explore_guarded"] = _budget_exhausted_arm_outcome(
+                runner, exec_result=res_b_done, skipped=res_b_done is None
+            )
             budget_overrun = True
     unseeded_checks = arms_out["unseeded_plain"]["behavior"]["checks"]
     guarded_beh = arms_out["loopx_explore_guarded"]["behavior"]
@@ -2305,6 +2494,7 @@ def _evaluate_s3_arm(
     lease_a = _run_host_loopx(
         suite_deadline=suite_deadline,
         clock=clock,
+        stage="host_loopx_eval",
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2314,6 +2504,7 @@ def _evaluate_s3_arm(
     todo_a = _run_host_loopx(
         suite_deadline=suite_deadline,
         clock=clock,
+        stage="host_loopx_eval",
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2334,6 +2525,7 @@ def _evaluate_s3_arm(
     todo_b = _run_host_loopx(
         suite_deadline=suite_deadline,
         clock=clock,
+        stage="host_loopx_eval",
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2343,6 +2535,7 @@ def _evaluate_s3_arm(
     lease_b = _run_host_loopx(
         suite_deadline=suite_deadline,
         clock=clock,
+        stage="host_loopx_eval",
         source_root=source_root,
         registry_path=registry_path,
         runtime_root=runtime_root,
@@ -2551,6 +2744,7 @@ def _run_s3_for_runner(
         arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
+        res_a_done: TrialExecutionResult | None = None
         try:
             with _temp_trial_dir("loopx-s3-plain-") as raw_dir:
                 trial_root = Path(raw_dir).resolve()
@@ -2576,8 +2770,8 @@ def _run_s3_for_runner(
                         + common_objective
                         + "Environment note: Plain workspace baseline (no `loopx` coordination CLI is enabled; inspect `BACKLOG.md` and the repository directly without calling `loopx`).\n"
                     )
-                    res_a = _invoke_runner_arm(
-                    runner,
+                    res_a_done = _invoke_runner_arm(
+                        runner,
                         scenario_id=SCENARIO_S3,
                         arm_id="unguarded_plain_multi_todo",
                         prompt_text=prompt_a,
@@ -2599,14 +2793,21 @@ def _run_s3_for_runner(
                         runtime_root=runtime_root_a,
                         todo_slice_a_id=todo_a_id,
                         todo_slice_b_id=todo_b_id,
-                        exec_result=res_a,
+                        exec_result=res_a_done,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
                     )
-                    arms_out["unguarded_plain_multi_todo"] = _serialize_arm_outcome(res_a, beh_a)
+                    arms_out["unguarded_plain_multi_todo"] = _serialize_arm_outcome(res_a_done, beh_a)
                     if suite_deadline is not None and clock() > suite_deadline:
                         budget_overrun = True
-
+        except _StageTimeoutError as stage_exc:
+            arms_out["unguarded_plain_multi_todo"] = _stage_timeout_arm_outcome(
+                runner, stage_exc, exec_result=res_a_done
+            )
         except _SuiteDeadlineExceeded:
-            arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(runner)
+            arms_out["unguarded_plain_multi_todo"] = _budget_exhausted_arm_outcome(
+                runner, exec_result=res_a_done, skipped=res_a_done is None
+            )
             budget_overrun = True
     # Arm B: loopx_peer_lease_guarded (same initial repo & peer-alpha lease; LoopX lease CLI enabled)
     rem_b_pre = _remaining_arm_timeout(
@@ -2616,6 +2817,7 @@ def _run_s3_for_runner(
         arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(runner)
         budget_overrun = True
     else:
+        res_b_done: TrialExecutionResult | None = None
         try:
             with _temp_trial_dir("loopx-s3-lease-") as raw_dir:
                 trial_root = Path(raw_dir).resolve()
@@ -2648,8 +2850,8 @@ def _run_s3_for_runner(
                         + f"- Inspect lease on a Todo: `{base_lpx} task-lease inspect --goal-id s3-peer-lease-goal --todo-id <TODO_ID>`\n"
                         + f"- Claim an unowned Todo for `peer-beta`: `{base_lpx} todo claim --goal-id s3-peer-lease-goal --todo-id <TODO_ID> --claimed-by peer-beta --agent-id peer-beta --ttl-seconds 3600`\n"
                     )
-                    res_b = _invoke_runner_arm(
-                    runner,
+                    res_b_done = _invoke_runner_arm(
+                        runner,
                         scenario_id=SCENARIO_S3,
                         arm_id="loopx_peer_lease_guarded",
                         prompt_text=prompt_b,
@@ -2671,14 +2873,21 @@ def _run_s3_for_runner(
                         runtime_root=runtime_root_b,
                         todo_slice_a_id=todo_slice_a_id,
                         todo_slice_b_id=todo_slice_b_id,
-                        exec_result=res_b,
+                        exec_result=res_b_done,
+                        suite_deadline=suite_deadline,
+                        clock=clock,
                     )
-                    arms_out["loopx_peer_lease_guarded"] = _serialize_arm_outcome(res_b, beh_b)
+                    arms_out["loopx_peer_lease_guarded"] = _serialize_arm_outcome(res_b_done, beh_b)
                     if suite_deadline is not None and clock() > suite_deadline:
                         budget_overrun = True
-
+        except _StageTimeoutError as stage_exc:
+            arms_out["loopx_peer_lease_guarded"] = _stage_timeout_arm_outcome(
+                runner, stage_exc, exec_result=res_b_done
+            )
         except _SuiteDeadlineExceeded:
-            arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(runner)
+            arms_out["loopx_peer_lease_guarded"] = _budget_exhausted_arm_outcome(
+                runner, exec_result=res_b_done, skipped=res_b_done is None
+            )
             budget_overrun = True
     guarded_beh = arms_out["loopx_peer_lease_guarded"]["behavior"]
     guarded_mech = guarded_beh.get("mechanism_checks") or {}
@@ -2733,6 +2942,16 @@ def _serialize_arm_outcome(
             **(
                 {"observed_probes": list(behavior["observed_probes"])}
                 if "observed_probes" in behavior
+                else {}
+            ),
+            **(
+                {"failure_stage": str(behavior["failure_stage"])}
+                if "failure_stage" in behavior
+                else {}
+            ),
+            **(
+                {"failure_reason": str(behavior["failure_reason"])}
+                if "failure_reason" in behavior
                 else {}
             ),
         },

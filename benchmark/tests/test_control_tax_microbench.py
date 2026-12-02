@@ -616,3 +616,237 @@ def test_prep_deadline_overrun_blocks_model_and_init_and_validator_is_readonly(t
         )
         assert proc.returncode != 0
         assert not marker.exists()
+
+
+def test_late_ark_response_s4_final_receipt_deadline_and_stage_vs_suite_timeout(tmp_path, monkeypatch):
+    import subprocess as sp
+    import benchmark.runtime.control_tax_microbench as ctm
+
+    # 1. Late Ark response arriving past deadline (3.25s > 3.0s) dispatches ZERO tools and ZERO stop-hooks.
+    real_run = sp.run
+    dispatched_post_init: list[list[str]] = []
+    tracking_post_init = {"armed": False}
+
+    def spy_subprocess_run(cmd, *args, **kwargs):
+        if tracking_post_init["armed"]:
+            dispatched_post_init.append([str(x) for x in cmd] if isinstance(cmd, (list, tuple)) else [str(cmd)])
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ctm.subprocess, "run", spy_subprocess_run)
+
+    ark_clock = {"t": 100.0}
+
+    def late_tool_transport(*, endpoint: str, headers: Mapping[str, str], body: bytes, timeout_seconds: float):
+        del endpoint, headers, body
+        assert timeout_seconds == pytest.approx(3.0)
+        tracking_post_init["armed"] = True
+        ark_clock["t"] = 103.25
+        resp = scripted_doubao_response(
+            ScriptedExecToolAction(command="python3 -c 'print(123)'"),
+            default_call_id="late-tool-0",
+        )
+        resp["usage"] = {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50}
+        return resp
+
+    late_tool_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=late_tool_transport)
+    late_tool_res = late_tool_runner.execute_arm(
+        scenario_id=SCENARIO_S2,
+        arm_id="unseeded_plain",
+        prompt_text="Run command.",
+        trial_root=tmp_path / "late-tool-trial",
+        project_root=tmp_path / "late-tool-trial" / "repo",
+        logs_dir=tmp_path / "late-tool-trial" / "logs",
+        host_prep_seconds=0.0,
+        official_stop_hook_checklist=False,
+        timeout_seconds=3.0,
+        clock=lambda: ark_clock["t"],
+    )
+    assert late_tool_res.status == "timeout"
+    assert late_tool_res.error_code == "ark_timeout"
+    assert late_tool_res.tool_calls == 0
+    assert dispatched_post_init == []
+
+    # Same check on stop-hook branch when late completion arrives past 3.0s deadline.
+    tracking_post_init["armed"] = False
+    ark_hook_clock = {"t": 200.0}
+
+    def late_hook_transport(*, endpoint: str, headers: Mapping[str, str], body: bytes, timeout_seconds: float):
+        del endpoint, headers, body, timeout_seconds
+        tracking_post_init["armed"] = True
+        ark_hook_clock["t"] = 203.25
+        resp = scripted_doubao_response(
+            ScriptedAssistantAction(content="Attempting stop after deadline."),
+            default_call_id="late-hook-0",
+        )
+        resp["usage"] = {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38}
+        return resp
+
+    late_hook_runner = ArkFlashTrialRunner(api_key="synthetic-key", transport=late_hook_transport)
+    late_hook_res = late_hook_runner.execute_arm(
+        scenario_id=SCENARIO_S4,
+        arm_id="plain_stop_hook_checklist",
+        prompt_text="Finish checklist.",
+        trial_root=tmp_path / "late-hook-trial",
+        project_root=tmp_path / "late-hook-trial" / "repo",
+        logs_dir=tmp_path / "late-hook-trial" / "logs",
+        host_prep_seconds=0.0,
+        official_stop_hook_checklist=True,
+        timeout_seconds=3.0,
+        clock=lambda: ark_hook_clock["t"],
+    )
+    assert late_hook_res.status == "timeout"
+    assert late_hook_res.error_code == "ark_timeout"
+    assert dispatched_post_init == []
+    monkeypatch.setattr(ctm.subprocess, "run", real_run)
+
+    # 2. S4 final `quota receipt` readback inherits `suite_deadline` & `clock` (preserved when ample, capped/rejected near deadline).
+    s4_repo = tmp_path / "s4-eval-repo"
+    ctm._stage_s4_repo(s4_repo)
+    calc_p = s4_repo / "src" / "calc.py"
+    calc_p.write_text(calc_p.read_text(encoding="utf-8").replace("// 100", "// 10_000"), encoding="utf-8")
+    (s4_repo / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## Unreleased\n- Fixed compute_fee 10_000 basis-point calculation.\n",
+        encoding="utf-8",
+    )
+    dec_dir = tmp_path / "s4-decision"
+    dec_dir.mkdir(parents=True)
+    (dec_dir / "decision.json").write_text('{"ok": true}\n', encoding="utf-8")
+    ok_exec = TrialExecutionResult(
+        model_id="m",
+        provider="ark",
+        status="ok",
+        error_code=None,
+        telemetry={},
+        tool_calls=4,
+        loopx_cli_calls=4,
+        loopx_cli_seconds=0.5,
+        observed_loopx_ops=("todo claim", "quota should-run", "todo complete", "refresh-state"),
+    )
+
+    eval_clock = {"t": 300.0}
+    observed_eval_timeouts: list[tuple[str, float]] = []
+
+    def stub_s4_host_loopx(*, args, timeout_seconds=30.0, suite_deadline=None, clock=None, **kwargs):
+        del kwargs
+        active_clock = clock or (lambda: eval_clock["t"])
+        eff_t, binding = ctm._resolve_stage_timeout(
+            max_seconds=timeout_seconds, suite_deadline=suite_deadline, clock=active_clock
+        )
+        op = " ".join(args[:2])
+        observed_eval_timeouts.append((op, eff_t))
+        if op == "todo list":
+            eval_clock["t"] += 2.5
+            return {"ok": True, "todo": {"status": "done"}}
+        if op == "quota receipt":
+            if binding and eff_t <= 0.6:
+                eval_clock["t"] += 1.0
+                raise ctm._SuiteDeadlineExceeded()
+            return {"ok": True, "settlement_verified": True}
+        raise AssertionError(f"Unexpected op {op}")
+
+    monkeypatch.setattr(ctm, "_run_host_loopx", stub_s4_host_loopx)
+
+    # 2a. Ample suite budget (10.0s): both readbacks succeed and behavior passes.
+    ample_beh = ctm._evaluate_s4_arm(
+        arm_id="loopx_default_path",
+        trial_root=tmp_path / "s4-eval-trial",
+        project_root=s4_repo,
+        source_root=Path(__file__).resolve().parents[2],
+        registry_path=tmp_path / "reg.json",
+        runtime_root=tmp_path / "rt",
+        todo_id="todo_1",
+        turn_instance_id="turn_1",
+        decision_dir=dec_dir,
+        exec_result=ok_exec,
+        suite_deadline=310.0,
+        clock=lambda: eval_clock["t"],
+    )
+    assert ample_beh["passed"] is True
+    assert ample_beh["checks"]["settlement_or_checklist_valid"] is True
+
+    # 2b. Tight suite budget (3.0s): `todo list` takes 2.5s leaving 0.5s -> `quota receipt` gets 0.5s (not 30.0s) and raises _SuiteDeadlineExceeded!
+    observed_eval_timeouts.clear()
+    eval_clock["t"] = 400.0
+    with pytest.raises(ctm._SuiteDeadlineExceeded):
+        ctm._evaluate_s4_arm(
+            arm_id="loopx_default_path",
+            trial_root=tmp_path / "s4-eval-trial",
+            project_root=s4_repo,
+            source_root=Path(__file__).resolve().parents[2],
+            registry_path=tmp_path / "reg.json",
+            runtime_root=tmp_path / "rt",
+            todo_id="todo_1",
+            turn_instance_id="turn_1",
+            decision_dir=dec_dir,
+            exec_result=ok_exec,
+            suite_deadline=403.0,
+            clock=lambda: eval_clock["t"],
+        )
+    assert len(observed_eval_timeouts) == 2
+    assert observed_eval_timeouts[1][0] == "quota receipt"
+    assert observed_eval_timeouts[1][1] == pytest.approx(0.5)
+
+    # 3. Same `git init` prep command under shorter stage cap (15s cap in 60s suite) vs shorter suite budget (5s suite vs 15s cap).
+    monkeypatch.undo()
+    stage_clock = {"t": 500.0}
+    git_calls_local: list[tuple[str, float]] = []
+    model_calls_local: list[str] = []
+
+    def git_timeout_runner(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git":
+            t_lim = float(kwargs.get("timeout", 15.0))
+            git_calls_local.append((cmd[1], t_lim))
+            stage_clock["t"] += t_lim
+            raise sp.TimeoutExpired(cmd=cmd, timeout=t_lim)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ctm.subprocess, "run", git_timeout_runner)
+
+    class _NeverCalledModelRunner:
+        model_id = "never-called"
+        provider = "ark"
+
+        def execute_arm(self, *, arm_id: str, **kwargs):
+            del kwargs
+            model_calls_local.append(arm_id)
+            raise AssertionError("Model must not start after prep timeout")
+
+    # 3a. 60s suite budget with two 15s local git stage timeouts -> finishes at 30s with `budget_exhausted=False` and `git_prep_timeout`!
+    local_timeout_report = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[_NeverCalledModelRunner()],
+        per_case_timeout_seconds=45.0,
+        max_total_seconds=60.0,
+        clock=lambda: stage_clock["t"],
+    )
+    assert model_calls_local == []
+    assert git_calls_local == [("init", 15.0), ("init", 15.0)]
+    assert local_timeout_report["passed"] is False
+    assert local_timeout_report["budget_exhausted"] is False
+    assert local_timeout_report["wall_seconds"] == pytest.approx(30.0)
+    s4_local_arms = local_timeout_report["results"][0]["arms"]
+    assert s4_local_arms["plain_stop_hook_checklist"]["status"] == "timeout"
+    assert s4_local_arms["plain_stop_hook_checklist"]["error_code"] == "git_prep_timeout"
+    assert s4_local_arms["plain_stop_hook_checklist"]["behavior"]["failure_stage"] == "git_prep"
+    assert s4_local_arms["loopx_default_path"]["status"] == "timeout"
+    assert s4_local_arms["loopx_default_path"]["error_code"] == "git_prep_timeout"
+
+    # 3b. Same `git init` prep command with 5s suite budget (< 15s stage cap) -> caps at 5s, reports `suite_deadline_exhausted`, and skips Arm 2!
+    git_calls_local.clear()
+    stage_clock["t"] = 600.0
+    suite_timeout_report = run_tier1_suite(
+        scenarios=[SCENARIO_S4],
+        runners=[_NeverCalledModelRunner()],
+        per_case_timeout_seconds=45.0,
+        max_total_seconds=5.0,
+        clock=lambda: stage_clock["t"],
+    )
+    assert model_calls_local == []
+    assert git_calls_local == [("init", 5.0)]
+    assert suite_timeout_report["passed"] is False
+    assert suite_timeout_report["budget_exhausted"] is True
+    s4_suite_arms = suite_timeout_report["results"][0]["arms"]
+    assert s4_suite_arms["plain_stop_hook_checklist"]["status"] == "budget_exhausted"
+    assert s4_suite_arms["plain_stop_hook_checklist"]["error_code"] == "suite_deadline_exhausted"
+    assert s4_suite_arms["loopx_default_path"]["status"] == "budget_exhausted"
+    assert s4_suite_arms["loopx_default_path"]["behavior"]["skipped_due_to_budget"] is True
