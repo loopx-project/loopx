@@ -9,7 +9,7 @@ import argparse
 from collections.abc import Mapping
 from datetime import timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .steward_triage import (
     StewardFastPathError,
@@ -18,6 +18,13 @@ from .steward_triage import (
     parse_steward_fast_path_intent,
     resolve_all_registered_goal_ids,
 )
+
+class _GoalSourceController(Protocol):
+    @property
+    def registry_path(self) -> Path | None: ...
+
+    @property
+    def coordination_runtime_root(self) -> Path: ...
 
 
 class NativeStewardCommandError(ValueError):
@@ -73,6 +80,23 @@ def native_fast_path_triage(
     )
 
 
+def native_goal_source(controller: _GoalSourceController, goal_id: str) -> tuple[Path, Path]:
+    """Use the command owner's declared Goal source for native work."""
+    from ...control_plane.projects.registry_codec import load_project_registry
+    from ...control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+    from .project_context import goal_runtime_root_override
+
+    registry_path = controller.registry_path
+    if registry_path is None:
+        raise ValueError("the native Goal registry is unavailable")
+    registry = load_project_registry(registry_path)
+    route = resolve_goal_source_runtime_route(
+        registry_path=registry_path, goal_id=goal_id, registry=registry,
+        runtime_root_override=goal_runtime_root_override(registry, controller.coordination_runtime_root),
+    )
+    return Path(route["source_registry"]), Path(route["source_runtime_root"])
+
+
 def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
     if argv and argv[0] == "triage":
         try:
@@ -108,10 +132,15 @@ def native_command(controller: Any, argv: list[str]) -> dict[str, Any]:
     from ...cli_commands.task_lease import handle_task_lease_command
 
     args = _build_selected_parser(argv[0]).parse_args(["--format", "json", *argv])
+    goal_id = getattr(args, "goal_id", None)
+    if goal_id:
+        registry_path, runtime_root = native_goal_source(controller, goal_id)
+    else:
+        registry_path, runtime_root = controller.registry_path, controller.coordination_runtime_root
     code: int | None
     result: dict[str, Any] = {}
-    kwargs: dict[str, Any] = {"registry_path": controller.registry_path,
-        "runtime_root_arg": str(controller.coordination_runtime_root),
+    kwargs: dict[str, Any] = {"registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
         "print_payload": lambda payload, *_args: result.update(payload)}
     if args.command == "todo":
         code = handle_todo_command(args, **kwargs, format_name="json",
