@@ -5240,8 +5240,9 @@ def test_builtin_claim_preflight_refusal_preserves_lease_receipts_and_journal(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("resume_when", [None, "resume_at:2000-01-01T00:00:00Z"], ids=["no-wait", "due-timer"])
 def test_claim_ack_loss_before_journal_resumes_the_original_cadence_reservation(
-    tmp_path, monkeypatch, provider,
+    tmp_path, monkeypatch, provider, resume_when,
 ):
     from tests.test_loopx_turn_codex_cli import _fake_codex
     from loopx.control_plane.turn_driver import codex_execution_preparation
@@ -5249,7 +5250,10 @@ def test_claim_ack_loss_before_journal_resumes_the_original_cadence_reservation(
 
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, handoff_mode="hard_lease")
+    project, runtime, registry = _write_live_fixture(
+        tmp_path, provider=provider, handoff_mode="hard_lease",
+        todo_metadata_extra=f"resume_when={resume_when}" if resume_when else "",
+    )
     binary, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
     home = tmp_path / "codex-home"

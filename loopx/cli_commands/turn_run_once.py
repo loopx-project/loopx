@@ -802,6 +802,7 @@ def execute_turn_run_once(
                 goal_ref=goal_ref,
                 task_lease_proof=task_lease_proof,
                 task_lease_epoch=task_lease_epoch,
+                selected_todo_at_admission=decision.get("selected_todo"),
                 host_dispatch_turn_key=host_dispatch_turn_key,
             )
 
