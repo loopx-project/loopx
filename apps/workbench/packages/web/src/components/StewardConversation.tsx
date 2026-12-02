@@ -5,7 +5,7 @@ import remarkGfm from 'remark-gfm';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import brandIconLight from '../assets/loo-icon-paper.svg';
 import brandIconDark from '../assets/loo-icon-dark.svg';
-import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit } from '../api';
+import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult } from '../api';
 import { mentionAt } from '../mentions';
 import { IconChevron, IconChevronRight, IconSend, IconStop } from './icons';
 import {
@@ -92,6 +92,8 @@ export function StewardConversation({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState('');
   const [mentionHits, setMentionHits] = useState<StewardSessionFindHit[]>([]);
+  const [mentionSourceHealth, setMentionSourceHealth] = useState<StewardSessionsFindResult['sourceHealth'] | null>(null);
+  const [mentionFailed, setMentionFailed] = useState(false);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -211,6 +213,8 @@ export function StewardConversation({
       setMentionRange(null);
       setPickerOpen(false);
       setMentionHits([]);
+      setMentionSourceHealth(null);
+      setMentionFailed(false);
     }
   }, [canLookupSessions]);
 
@@ -226,17 +230,26 @@ export function StewardConversation({
       .then(res => {
         if (controller.signal.aborted) return;
         setMentionHits(res.hits);
+        setMentionSourceHealth(res.sourceHealth ?? null);
+        setMentionFailed(false);
         setMentionIndex(0);
         setMentionLoading(false);
       })
       .catch(() => {
         if (!controller.signal.aborted) {
           setMentionHits([]);
+          setMentionSourceHealth(null);
+          setMentionFailed(true);
           setMentionLoading(false);
         }
       });
     return () => controller.abort();
   }, [api, mentionActive, activeMentionQuery]);
+
+  const mentionIncomplete = mentionFailed || (
+    mentionSourceHealth !== null &&
+    (mentionSourceHealth.localSessions.status !== 'ok' || mentionSourceHealth.workbenchThreads.status !== 'ok')
+  );
 
   useEffect(() => {
     if (!mentionActive || typeof document === 'undefined') return;
@@ -566,6 +579,11 @@ export function StewardConversation({
                   ) : null}
                 </div>
                 <div className="steward-mention-list">
+                  {!mentionLoading && mentionIncomplete && mentionHits.length > 0 ? (
+                    <p className="steward-mention-notice" role="status">
+                      {t('loopx.stewardMentionIncompleteNotice')}
+                    </p>
+                  ) : null}
                   {mentionHits.length > 0 ? (
                     mentionHits.map((hit, idx) => (
                       <button
@@ -589,8 +607,12 @@ export function StewardConversation({
                       </button>
                     ))
                   ) : (
-                    <p className="steward-mention-empty">
-                      {mentionLoading ? t('common.loading') : t('loopx.stewardMentionEmpty')}
+                    <p className={mentionIncomplete && !mentionLoading ? 'steward-mention-notice' : 'steward-mention-empty'} role={mentionIncomplete && !mentionLoading ? 'status' : undefined}>
+                      {mentionLoading
+                        ? t('common.loading')
+                        : mentionIncomplete
+                          ? t('loopx.stewardMentionIncompleteEmpty')
+                          : t('loopx.stewardMentionEmpty')}
                     </p>
                   )}
                 </div>

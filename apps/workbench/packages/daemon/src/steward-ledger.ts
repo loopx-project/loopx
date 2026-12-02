@@ -9,6 +9,28 @@ import type { ExternalSession, LocalSessions } from './local-sessions.js';
 import type { Store } from './store.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 
+const EXTERNAL_HISTORY_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await fn(items[idx]!);
+      }
+    }),
+  );
+  return results;
+}
+
 export type StewardLedgerPhase = 'running' | 'needs_user' | 'blocked' | 'idle_open' | 'done_recent';
 
 export interface StewardSourceHealthEntry {
@@ -679,15 +701,30 @@ export class StewardLedgerService {
       };
     }
 
+    const matchesFilter = (cwd: string | null, agent: string): boolean => {
+      if (repoFilter && !(cwd ?? '').toLowerCase().includes(repoFilter)) return false;
+      if (agentFilter && agent.toLowerCase() !== agentFilter) return false;
+      return true;
+    };
+    const isScopedQuery = Boolean(repoFilter || agentFilter);
+
     const allThreads = [
       ...this.deps.manager.listThreads({ archived: false }),
       ...this.deps.manager.listThreads({ archived: true }),
     ].filter((t) => !this.isInternalThread(t));
     const folded = this.foldHandoverChains(allThreads);
-    const threadDocs = this.loadThreadDocs(folded);
+    const scopedFolded = isScopedQuery
+      ? folded.filter((entry) => matchesFilter(entry.active.cwd, entry.active.agent))
+      : folded;
+    const threadDocs = this.loadThreadDocs(scopedFolded);
     const { health: lsHealth, externalSessions } = this.computeLocalSessionsHealth(true);
-    const externalDocs = await Promise.all(
-      externalSessions.map(async (ext) => ({ ext, doc: await this.loadExternalDoc(ext) })),
+    const scopedExternalSessions = isScopedQuery
+      ? externalSessions.filter((ext) => matchesFilter(ext.cwd, ext.agent))
+      : externalSessions;
+    const externalDocs = await mapWithConcurrency(
+      scopedExternalSessions,
+      EXTERNAL_HISTORY_CONCURRENCY,
+      async (ext) => ({ ext, doc: await this.loadExternalDoc(ext) }),
     );
     const hasExternalHistoryFailure = externalDocs.some(({ doc }) => doc.historyReadFailed);
     const effectiveLocalHealth: StewardSourceHealthEntry =
@@ -710,10 +747,12 @@ export class StewardLedgerService {
         })),
     ];
 
-    if (!existsSync(this.gramIndex.searchDir)) {
-      this.gramIndex.rebuild(indexedInputs);
-    } else {
-      this.gramIndex.sync(indexedInputs);
+    if (!isScopedQuery) {
+      if (!existsSync(this.gramIndex.searchDir)) {
+        this.gramIndex.rebuild(indexedInputs);
+      } else {
+        this.gramIndex.sync(indexedInputs);
+      }
     }
 
     const { excluded } = rawQuery
@@ -729,18 +768,11 @@ export class StewardLedgerService {
       .split(/\s+/)
       .filter(Boolean);
 
-    const matchesFilter = (cwd: string | null, agent: string): boolean => {
-      if (repoFilter && !(cwd ?? '').toLowerCase().includes(repoFilter)) return false;
-      if (agentFilter && agent.toLowerCase() !== agentFilter) return false;
-      return true;
-    };
-
     const scored: Array<{ score: number; hit: StewardSessionFindHit }> = [];
 
     for (const d of threadDocs) {
       const docId = `thread:${d.thread.id}`;
       if (excluded.has(docId)) continue;
-      if (!matchesFilter(d.thread.cwd, d.thread.agent)) continue;
 
       const normDoc = d.docText.normalize('NFC').toLowerCase();
       if (queryTerms.length > 0 && !queryTerms.every((term) => normDoc.includes(term))) continue;
@@ -780,7 +812,6 @@ export class StewardLedgerService {
     for (const { ext, doc } of externalDocs) {
       const docId = `local:${ext.agent}:${ext.sessionId}`;
       if (excluded.has(docId)) continue;
-      if (!matchesFilter(ext.cwd, ext.agent)) continue;
 
       const normDoc = doc.text.normalize('NFC').toLowerCase();
       if (queryTerms.length > 0 && !queryTerms.every((term) => normDoc.includes(term))) continue;

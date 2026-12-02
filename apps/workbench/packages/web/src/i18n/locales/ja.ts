@@ -3142,6 +3142,8 @@ export const ja: Messages = {
   'loopx.stewardMentionTitle': 'ローカルセッションを探す',
   'loopx.stewardMentionPlaceholder': 'タイトル・フォルダ・内容で絞り込み…',
   'loopx.stewardMentionEmpty': '一致するセッションはありません',
+  'loopx.stewardMentionIncompleteEmpty': '一部のローカルセッションを読み取れなかったため、一致がないとは確定できません',
+  'loopx.stewardMentionIncompleteNotice': '一部のローカルセッションを読み取れなかったため、取得できた結果のみ表示しています',
   'loopx.stewardMentionPhase.running': '実行中',
   'loopx.stewardMentionPhase.needs_user': 'あなた待ち',
   'loopx.stewardMentionPhase.blocked': 'ブロック中',

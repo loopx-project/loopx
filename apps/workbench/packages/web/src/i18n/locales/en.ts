@@ -3146,6 +3146,8 @@ export const en: Messages = {
   'loopx.stewardMentionTitle': 'Locate a local session',
   'loopx.stewardMentionPlaceholder': 'Filter by title, folder or transcript…',
   'loopx.stewardMentionEmpty': 'No matching local sessions',
+  'loopx.stewardMentionIncompleteEmpty': 'Some local session sources could not be read completely; matches may be missing',
+  'loopx.stewardMentionIncompleteNotice': 'Some local session sources could not be read completely; showing partial results',
   'loopx.stewardMentionPhase.running': 'Running',
   'loopx.stewardMentionPhase.needs_user': 'Needs you',
   'loopx.stewardMentionPhase.blocked': 'Blocked',

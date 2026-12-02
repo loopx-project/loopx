@@ -109,6 +109,7 @@ function callUnixSocket(
 
 async function createHarness(opts: {
   localScanEnabled?: boolean;
+  extraExternalSessions?: (dir: string) => AgentSessionSummary[];
   historyLoader?: (sessionId: string, fallback: Record<string, HistoryTurn[]>) => Promise<HistoryTurn[]> | HistoryTurn[];
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-ledger-'));
@@ -132,6 +133,7 @@ async function createHarness(opts: {
       title: '四十天前未收尾的 CLI 迁移',
       updatedAt: fortyDaysAgo,
     },
+    ...(opts.extraExternalSessions ? opts.extraExternalSessions(dir) : []),
   ];
   const externalHistories: Record<string, HistoryTurn[]> = {
     'ext-cli-cat': [
@@ -487,8 +489,10 @@ test('warm HTTP search and session read observe equal-size external history rewr
       events: [{ type: 'message.delta', data: { text: '定位到 omega新词 缓存未释放，准备修 patch' } }],
     },
   ]);
+  const fixedSec = 1_760_000_000;
   assert.equal(Buffer.byteLength(rewrittenBody, 'utf8'), Buffer.byteLength(initialBody, 'utf8'));
   writeFileSync(transcriptPath, initialBody, 'utf8');
+  utimesSync(transcriptPath, fixedSec, fixedSec);
   const beforeStat = statSync(transcriptPath, { bigint: true });
 
   let failExternalRead = false;
@@ -517,12 +521,12 @@ test('warm HTTP search and session read observe equal-size external history rewr
     assert.equal(warmReadBefore.imported, false);
     assert.match(warmReadBefore.chunks[0].text, /alpha旧词/);
 
-    // 2. Rewrite the external transcript with identical byte length, path, mtime, updatedAt, and title.
+    // 2. Rewrite the external transcript with identical byte length, path, whole-second mtimeNs, updatedAt, and title.
     writeFileSync(transcriptPath, rewrittenBody, 'utf8');
-    utimesSync(transcriptPath, Number(beforeStat.atimeMs) / 1000, Number(beforeStat.mtimeMs) / 1000);
+    utimesSync(transcriptPath, fixedSec, fixedSec);
     const afterStat = statSync(transcriptPath, { bigint: true });
     assert.equal(afterStat.size, beforeStat.size);
-    assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
+    assert.equal(afterStat.mtimeNs, beforeStat.mtimeNs);
 
     // 3. On the SAME warm HTTP server: new term matches, old term no longer matches, detail reflects new body, 0 imports.
     const findNew = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=${encodeURIComponent('omega新词')}`, { headers }).then((r) => r.json());
@@ -564,5 +568,64 @@ test('warm HTTP search and session read observe equal-size external history rewr
   } finally {
     await h.close();
     rmSync(transcriptDir, { recursive: true, force: true });
+  }
+});
+
+test('sessions/find applies repo and agent scope before external history I/O and bounds in-scope concurrency', async () => {
+  const readIds: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const h = await createHarness({
+    extraExternalSessions: (dir) => {
+      const otherRepo = join(dir, 'repo-beta');
+      mkdirSync(otherRepo, { recursive: true });
+      const now = new Date().toISOString();
+      return Array.from({ length: 10 }, (_, idx) => ({
+        id: `ext-beta-${idx}`,
+        cwd: otherRepo,
+        title: `Beta task ${idx}`,
+        updatedAt: now,
+      }));
+    },
+    historyLoader: async (sessionId, fallback) => {
+      readIds.push(sessionId);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight -= 1;
+      return fallback[sessionId] ?? [
+        {
+          text: `history for ${sessionId}`,
+          images: [],
+          events: [{ type: 'message.delta', data: { text: `answer for ${sessionId}` } }],
+        },
+      ];
+    },
+  });
+
+  try {
+    const headers = { Authorization: 'Bearer owner-http-token-1234' };
+
+    // 1. Query filtered to a non-matching repo must trigger 0 external history reads across consecutive keystrokes.
+    const miss1 = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=alpha&repo=repo-gamma&limit=1`, { headers }).then((r) => r.json());
+    const miss2 = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=beta&repo=repo-gamma&limit=1`, { headers }).then((r) => r.json());
+    assert.equal(miss1.hits.length, 0);
+    assert.equal(miss2.hits.length, 0);
+    assert.deepEqual(readIds, [], 'out-of-scope repo queries must not start external history readers');
+
+    // 2. Query filtered to another agent must trigger 0 codex history reads.
+    const missAgent = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=beta&agent=claude-code&limit=1`, { headers }).then((r) => r.json());
+    assert.equal(missAgent.hits.length, 0);
+    assert.deepEqual(readIds, [], 'out-of-scope agent queries must not start codex history readers');
+
+    // 3. Query scoped to repo-beta reads ONLY repo-beta sessions (not repo-alpha) and bounds concurrency <= 4.
+    const betaHits = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=ext-beta-3&repo=repo-beta&limit=5`, { headers }).then((r) => r.json());
+    assert.equal(betaHits.hits.length, 1);
+    assert.equal(betaHits.hits[0].id, 'local:codex:ext-beta-3');
+    assert.ok(readIds.every((id) => id.startsWith('ext-beta-')), `unexpected out-of-scope reads: ${readIds.join(',')}`);
+    assert.ok(maxInFlight <= 4, `expected bounded concurrency <= 4, got ${maxInFlight}`);
+  } finally {
+    await h.close();
   }
 });

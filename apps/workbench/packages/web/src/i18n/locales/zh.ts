@@ -3144,6 +3144,8 @@ export const zh = {
   'loopx.stewardMentionTitle': '定位本机会话',
   'loopx.stewardMentionPlaceholder': '筛选标题、目录或对话内容…',
   'loopx.stewardMentionEmpty': '没有匹配的本机会话',
+  'loopx.stewardMentionIncompleteEmpty': '部分本机会话来源未完整读取，暂无法确认是否无匹配',
+  'loopx.stewardMentionIncompleteNotice': '部分本机会话来源未完整读取，以下为已读到的部分结果',
   'loopx.stewardMentionPhase.running': '在跑',
   'loopx.stewardMentionPhase.needs_user': '等你拍板',
   'loopx.stewardMentionPhase.blocked': '受阻',

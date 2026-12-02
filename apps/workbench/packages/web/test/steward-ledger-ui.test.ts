@@ -162,6 +162,119 @@ test('@ session mention searches local sessions and opens peek without sending a
   }
 });
 
+test('@ session mention distinguishes incomplete degraded sources from healthy empty results and keeps partial hits viewable', async () => {
+  const originalFetch = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+  let renderer: ReactTestRenderer | undefined;
+  let localStatus: 'ok' | 'stale' = 'ok';
+  let returnPartialHit = false;
+  const peeked: Array<{ target: StewardLedgerItem['jumpTarget']; title?: string }> = [];
+
+  globalThis.fetch = async (input) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'steward-session' });
+    if (path.endsWith('/sessions/steward-session')) return json({ messages: [] });
+    throw new Error(`unexpected fetch: ${path}`);
+  };
+
+  const partialHit: StewardSessionFindHit = {
+    id: 'thread:t-partial',
+    kind: 'workbench_thread',
+    title: '部分命中的工作台线程',
+    agent: 'codex',
+    cwd: '/workspace/pay-gateway',
+    updatedAt: '2026-11-24T01:00:00Z',
+    phase: 'running',
+    goalId: null,
+    snippet: 'partial hit snippet',
+    jumpTarget: { kind: 'thread', threadId: 't-partial' },
+  };
+
+  const fakeApi = {
+    async stewardFindSessions(query: string) {
+      return {
+        query,
+        revision: 'rev-degraded',
+        indexStatus: 'ready' as const,
+        sourceHealth: {
+          workbenchThreads: { status: 'ok' as const, itemCount: returnPartialHit ? 1 : 0 },
+          localSessions: {
+            status: localStatus,
+            reason: localStatus === 'stale' ? 'external_history_read_failed' : undefined,
+            itemCount: 1,
+          },
+        },
+        hits: returnPartialHit ? [partialHit] : [],
+      };
+    },
+  } as unknown as Api;
+
+  try {
+    await act(async () => {
+      renderer = create(
+        createElement(StewardConversation, {
+          token: 'tok',
+          failure: null,
+          api: fakeApi,
+          ledgerCapture: true,
+          onPeekSession: (target, title) => peeked.push({ target, title }),
+        }),
+        { createNodeMock: () => ({ scrollIntoView() {} }) },
+      );
+      await tick();
+    });
+
+    const textarea = renderer!.root.findByType('textarea');
+
+    // 1. Healthy zero-match query renders standard empty message (not incomplete notice).
+    localStatus = 'ok';
+    returnPartialHit = false;
+    await act(async () => {
+      textarea.props.onChange({ target: { value: '@不存在词', selectionStart: 5, selectionEnd: 5 } });
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-empty' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-notice' }).length, 0);
+
+    // 2. Degraded (stale) zero-match query surfaces incomplete-source status instead of healthy no-match.
+    localStatus = 'stale';
+    returnPartialHit = false;
+    await act(async () => {
+      textarea.props.onChange({ target: { value: '@黑猫', selectionStart: 3, selectionEnd: 3 } });
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-empty' }).length, 0);
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-notice' }).length, 1);
+
+    // 3. Degraded query with partial hits shows BOTH the incomplete notice AND clickable partial hits.
+    localStatus = 'stale';
+    returnPartialHit = true;
+    await act(async () => {
+      textarea.props.onChange({ target: { value: '@部分', selectionStart: 3, selectionEnd: 3 } });
+      await tick();
+      await tick();
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-notice' }).length, 1);
+    const options = renderer!.root.findAllByProps({ role: 'option' });
+    assert.equal(options.length, 1);
+    await act(async () => {
+      options[0]!.props.onClick();
+      await tick();
+    });
+    assert.deepEqual(peeked, [{ target: { kind: 'thread', threadId: 't-partial' }, title: '部分命中的工作台线程' }]);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = originalFetch;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  }
+});
+
 test('StewardOverview renders non-Goal local sessions, triggers peek on click, and surfaces LOOCHAT_LOCAL_SCAN=off gap', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   let renderer: ReactTestRenderer | undefined;

@@ -248,6 +248,15 @@
   color: var(--muted);
   font-size: 12.5px;
 }
+.steward-mention-notice {
+  margin: 4px 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, transparent);
+  color: var(--warn, #b45309);
+  font-size: 12px;
+  line-height: 1.4;
+}
 
 .steward-phase-tag {
   flex: none;
