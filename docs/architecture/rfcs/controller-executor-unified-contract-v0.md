@@ -1060,6 +1060,21 @@ an unsupported host stays explicit. Qualify installed behavior separately from
 packaged fixtures. Preserve the original-quota single-session gate, then measure
 the added interaction and presentation costs in the optional two-session arm.
 
+The source-built Workbench Goal launch and join paths were exercised against
+SQLite and Codex app-server 0.172.0 with scripted loopback inference. Two Goal
+conversations had distinct native IDs and histories. One answered while the
+other ran a native command. Workbench interrupted only the latter and recovered
+both IDs and their histories after a daemon restart. Joining with a higher
+permission was refused. This covers the conversation transport. Same-Turn role
+admission, generation fencing and artifact acceptance remain under C3/C4.
+
+At cold start, Workbench persists a new native Goal conversation's title
+before recording its native ID. When the provider exited before the first native
+Turn, the original path retained an ID that had no native rollout. The repaired
+path restarted the daemon, reopened that ID and returned the first result once.
+Providers without the naming RPC keep their historical startup behavior.
+[Codex adapter](../../../apps/workbench/packages/daemon/src/adapters/codex.ts)
+
 ### C1 baseline boundary and reuse inventory
 
 The complete field, consumer and qualification detail is in [the contract and context annex](controller-executor-unified-contract-v0/contract-and-context.md#c1-baseline-boundary-and-reuse-inventory).

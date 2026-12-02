@@ -622,6 +622,12 @@ rl.on('line', (line) => {
       if (typeof msg.params?.approvalPolicy === 'string') currentApproval = msg.params.approvalPolicy;
       if (typeof msg.params?.approvalsReviewer === 'string') currentApprovalsReviewer = msg.params.approvalsReviewer;
       return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params?.threadId ?? threadId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
+    case 'thread/name/set': {
+      const failure = process.env.FAKE_CODEX_NAME_ERROR;
+      return out({ jsonrpc: '2.0', id: msg.id, ...(failure
+        ? { error: { code: Number(failure), message: 'Could not persist thread name' } }
+        : { result: {} }) });
+    }
     case 'turn/start': {
       if (activeTurn) return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'ActiveTurnNotSteerable' } });
       applyTurnOverrides(msg.params ?? {});

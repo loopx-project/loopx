@@ -10,6 +10,33 @@ import type { EmittedEvent } from '../src/events.js';
 const here = dirname(fileURLToPath(import.meta.url));
 const command = [process.execPath, join(here, 'fixtures/fake-codex.mjs')];
 
+test('materializes only a new native Goal session before returning its id', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'loochat-codex-goal-start-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const log = join(cwd, 'rpc.jsonl');
+  const adapter = new CodexAppServerAdapter(command, { FAKE_CODEX_RPC_LOG: log });
+  const session = await adapter.start({ cwd, newSessionTitle: 'Goal recovery' });
+  const id = session.agentSessionId;
+  await session.close();
+  const resumed = await adapter.start({ cwd, resumeId: id, newSessionTitle: 'Changed hub title' });
+  assert.equal(resumed.agentSessionId, id);
+  await resumed.close();
+  const plain = await adapter.start({ cwd });
+  await plain.close();
+  const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(calls.filter(call => ['thread/start', 'thread/resume', 'thread/name/set'].includes(call.method))
+    .map(call => call.method), ['thread/start', 'thread/name/set', 'thread/resume', 'thread/start']);
+  assert.deepEqual(calls.find(call => call.method === 'thread/name/set').params, { threadId: id, name: 'Goal recovery' });
+});
+
+test('keeps the legacy start on an unsupported naming method and propagates persistence failure', async () => {
+  const old = new CodexAppServerAdapter(command, { FAKE_CODEX_NAME_ERROR: '-32601' });
+  const session = await old.start({ cwd: here, newSessionTitle: 'Goal recovery' });
+  await session.close();
+  const failed = new CodexAppServerAdapter(command, { FAKE_CODEX_NAME_ERROR: '-32000' });
+  await assert.rejects(failed.start({ cwd: here, newSessionTitle: 'Goal recovery' }), /Could not persist thread name/);
+});
+
 test('quota maps old and multi-bucket responses without double counting or inventing missing windows', () => {
   const primary = { usedPercent: 25, windowDurationMins: 300, resetsAt: 1791800000 };
   const legacy = { primary, secondary: { usedPercent: 80, windowDurationMins: 10080 } };
