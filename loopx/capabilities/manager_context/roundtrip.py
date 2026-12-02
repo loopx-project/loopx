@@ -131,7 +131,9 @@ def register(root, row, session, turn, *, scope=None, source_store=None):
 
 def _route(root, row, *, scope=None):
     path = _root(root) / "roundtrips" / (row["request_id"] + ".json")
-    if not path.exists():
+    try:
+        value = _read(path)
+    except FileNotFoundError:
         if scope is not None and scope.exact:
             raise ValueError("exact context return route unavailable")
         # Legacy opt-in only when the receiver actually publishes a reply. Recover
@@ -164,7 +166,7 @@ def _route(root, row, *, scope=None):
                 "original_route_unavailable", "original Chat return route unavailable or ambiguous"
             )
         register(root, row, *matches[0])
-    value = _read(path)
+        value = _read(path)
     if value.get("kind") == "peer" and (row.get("source_kind") != "peer" or value.get("source_agent_id") != row.get("source_agent_id")):
         raise ReturnResolutionBlocked("original_route_unavailable", "peer return route identity mismatch")
     if any(

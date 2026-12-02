@@ -47,11 +47,6 @@ def _addresses(owner: Path, sender: str, operation: str, row: dict):
             or _hash({**scope, "agent_id": row["source_agent_id"]}) != sender
             or _hash([row["source_id"], target]) != rid):
         raise ValueError("peer operation does not match its source and recipient")
-    route = _record(owner / "roundtrips" / (rid + ".json"))
-    if route.get("kind") != "peer" or route.get("channel_id") != "peer" or any(
-        route.get(k) != row.get(k) for k in ("request_id", "source_id", "source_agent_id", "agent_id", "goal_id", "goal_ref")
-    ):
-        raise ValueError("original peer return route is unavailable")
     return owner / "entries" / _hash(target) / (rid + ".json"), owner / "peer-operations" / sender / (operation + ".json")
 
 
@@ -66,6 +61,9 @@ def _import(owner: Path) -> tuple[int, int]:
         if "recipient" in row:  # Original conversation transport stays with its existing owner.
             continue
         entry_path, _ = _addresses(owner, path.parent.name, path.stem, row)
+        route_path = owner / "roundtrips" / (row["request_id"] + ".json")
+        if _record(route_path) != peer_mailbox.route_for_request(row):
+            raise ValueError("original peer return route is unavailable")
         entry = _record(entry_path)
         if any(entry.get(k) != row.get(k) for k in ("request_id", "source_id", "source_kind", "source_agent_id", "agent_id", "goal_id", "goal_ref")):
             raise ValueError("receiver entry identity conflict")
@@ -138,6 +136,7 @@ def _export(owner: Path) -> tuple[int, int]:
                 raise ValueError("SQLite receiver entry is unavailable")
             _project_peer_entry(entry_path, entry)
             _store(path, row)
+            _store(owner / "roundtrips" / (rid + ".json"), peer_mailbox.route_for_request(row))
             replies = owner / "replies" / rid
             for result_key in peer_mailbox.result_keys(replies):
                 result_path = replies / (result_key + ".json")

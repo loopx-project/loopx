@@ -176,9 +176,10 @@ function resultObservation(key: string, reply: JsonObject): JsonObject {
 }
 function receiptState(root: string, row: JsonObject): JsonObject {
   const id = requestId(row.request_id), folder = join(root, "replies", id);
+  const route = join(root, "roundtrips", id + ".json");
   const observation: JsonObject = {request: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref"]
     .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
-  route_present: present(join(root, "roundtrips", id + ".json")),
+  route_present: present(route) || (row.source_kind === "peer" && peerMessage(route) !== null),
   decision: observe(join(root, "decisions", id + ".json")), conclusion: observe(join(folder, "conclusion.json"))};
   if (Object.hasOwn(row, "request_control")) {
     observation.request = row;

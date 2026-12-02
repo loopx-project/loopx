@@ -107,6 +107,8 @@ def _decode(body: str) -> dict:
 
 
 def read_message(path: Path) -> dict | None:
+    if path.parent.name == "roundtrips" and path.parent.parent.name == "manager-context" and path.parent.parent.parent.name == ".local":
+        return return_route(path) if path.suffix == ".json" else None
     if (len(path.parents) < 4 or path.parents[2].name != "manager-context"
             or path.parents[3].name != ".local" or path.suffix != ".json"):
         return None
@@ -118,6 +120,18 @@ def read_message(path: Path) -> dict | None:
     if lane == "replies" and re.fullmatch(r"conclusion(?:-[0-9]{8})?", path.stem):
         return result(path)
     return None
+
+
+def route_for_request(request: dict) -> dict:
+    return {**{key: request[key] for key in _QUERIES["routeFields"] if key in request},
+            "kind": "peer", "channel_id": "peer"}
+
+
+def return_route(path: Path) -> dict | None:
+    if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+        return None
+    rows = _read(path.parents[1], _QUERIES["requestById"], (path.stem,))
+    return route_for_request(_decode(rows[0][0])) if rows else None
 
 
 def operation(path: Path) -> dict | None:

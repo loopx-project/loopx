@@ -485,25 +485,38 @@ def test_peer_request_recovers_original_guidance_after_upgrade(scenario, monkeyp
     assert {p.relative_to(_root(root)): p.read_bytes() for p in _root(root).rglob("*.json")} == settled
 
 
-def test_peer_request_requires_return_route_readback_before_publication(scenario, monkeypatch):
-    from loopx.control_plane.collaboration import peers
+def test_peer_request_rollback_leaves_no_route_or_receiver_entry(scenario, monkeypatch):
+    from contextlib import contextmanager
+    from loopx.control_plane.collaboration import peer_mailbox
 
     root, registry, brief, *_ = scenario
-    original_read = peers._read
+    owner = _root(root)
+    existing_routes = set((owner / "roundtrips").glob("*.json"))
+    connect = peer_mailbox._connection
 
-    def unreadable_route(path):
-        if path.parent.name == "roundtrips":
-            raise OSError("return readback unavailable")
-        return original_read(path)
+    @contextmanager
+    def interrupt_before_commit(*args, **kwargs):
+        with connect(*args, **kwargs) as database:
+            yield database
+            if kwargs.get("write"):
+                raise OSError("publication interrupted before commit")
 
     with monkeypatch.context() as failed:
-        failed.setattr(peers, "_read", unreadable_route)
-        with pytest.raises(OSError, match="return readback unavailable"):
+        failed.setattr(peer_mailbox, "_connection", interrupt_before_commit)
+        with pytest.raises(OSError, match="publication interrupted before commit"):
             request(root, registry, "delivery", "builder", "reviewer", "route-retry", brief)
     assert pending(root, "delivery", "reviewer")["items"] == []
+    assert set((owner / "roundtrips").glob("*.json")) == existing_routes
+
     recovered = request(root, registry, "delivery", "builder", "reviewer", "route-retry", brief)
+    rid = recovered["request_id"]
     assert recovered["replayed"] is False
-    assert [item["request_id"] for item in pending(root, "delivery", "reviewer")["items"]] == [recovered["request_id"]]
+    assert not (owner / "roundtrips" / (rid + ".json")).exists()
+    assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [rid]
+    cli(root, registry, "reviewer", "acknowledge", "--request-id", rid,
+        "--decision", "adopt", "--reason", "Review the request")
+    cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Review complete")
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
 
 
 def test_operation_replay_conflicts_and_independent_requests(scenario):
@@ -1266,10 +1279,19 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     read_inbox(root, registry, "delivery", "builder", turn_instance_id="first-turn")
     consume_return(root, "delivery", "builder", rid, turn_instance_id="first-turn", disposition="accepted")
     owner = _root(root)
+    route_projection = owner / "roundtrips" / (rid + ".json")
+    assert not route_projection.exists()
+    route_projection.write_text(json.dumps({"request_id": rid, "agent_id": "analyst"}))
+    blocked = owner.with_name("conflicting-file-export")
+    with pytest.raises(ValueError, match="conflicting file"):
+        convert(owner, blocked, "file")
+    assert not blocked.exists()
+    route_projection.unlink()
     original = owner.with_name("original")
     owner.rename(original)
     assert convert(original, owner, "file") == (1, 2)
     assert not (owner / DATABASE).exists()
+    assert json.loads(route_projection.read_text())["source_agent_id"] == "builder"
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
