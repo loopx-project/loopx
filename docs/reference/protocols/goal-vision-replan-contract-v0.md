@@ -850,6 +850,10 @@ candidate, result, evaluator and original comparison conditions. Reviews and Tod
 details return the measured value and the executed method. Ordinary work receives
 the newest settled verification since the question opened in
 `work_context.stride_meta_goal.latest_verification`, including a failing retest.
+If that result fails verification and another candidate's latest settled result
+still passes the original criterion, the same opening includes it as
+`work_context.stride_meta_goal.current_passing_verification`. Both results
+carry the exact settled evidence reference.
 The Todo detail shows the same result even after a review that carries the question
 forward without citing it. Its evidence reference opens the exact work record.
 This read works with Yardstick off. Within the six-row preview, the review
@@ -857,11 +861,13 @@ keeps the newest applicable verification since the question opened and, when
 available, the most recent candidate verification that still meets the
 threshold. The remaining slots show settled work since the last decision.
 To resolve the question, cite a candidate's latest settled verification under
-the original criterion that meets the threshold. A later settled verification
-of that candidate under the same criterion supersedes its earlier result across
-reviews. When every candidate fails, keep the question open. A question about
-*whether* any candidate qualifies may use a textual criterion that allows a
-negative conclusion.
+the original criterion that meets the threshold. Each candidate and result
+reference keeps the position and evidence reference of its first qualifying
+settled work. Repeated references remain in work history. A retest under the
+same criterion supersedes the earlier verification when it supplies a distinct
+candidate-bound result reference. When every candidate fails, keep the question
+open. A question about *whether* any candidate qualifies may use a textual
+criterion that allows a negative conclusion.
 
 有量化验收条件的问题可在 `meta_goal.measurement_basis.authoritative` 声明上述六项。
 已绑定复盘只在六项均吻合且 Yardstick 目标引用原问题的 `question_ref` 或双方明确声明的
@@ -874,11 +880,15 @@ negative conclusion.
 同时引用原问题或共享验收来源以及结果。执行记录把结果绑定到候选摘要，测量记录使用同一候选、
 结果、验证评估器和原工况。复盘和 Todo 详情可回读实测值和实际方法。普通工作轮通过
 `work_context.stride_meta_goal.latest_verification` 收到本次提问以来最近一次已结算核验，
-包括失败的复测。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
+包括失败的复测。若这次核验未通过，且另一候选的最近一次已结算核验仍符合原验收条件，
+首读会同时提供 `work_context.stride_meta_goal.current_passing_verification`，
+两条结果都带有原结算证据引用。中间复盘沿用问题但未再次引用核验时，Todo 详情仍显示同一结果，
 可用证据引用回读原工作记录。关闭 Yardstick 时同样交付。六条预览中保留本次提问以来最近
 一次适用核验，以及仍然达标的候选中最近的一次核验。其余位置展示上次决定后的已结算工作。
 收口须引用某个候选在原验收条件下最近一次已结算的达标核验。该候选在同一验收条件下
-后来结算的复测可跨复盘替代旧结果。所有候选都未达标时，问题保持未决。若问题允许以
+后来结算的复测提供独立的候选结果引用后，可跨复盘替代旧结果。每个候选和结果引用
+沿用首次满足条件的已结算工作顺序和证据引用；重复引用仍保留在工作历史中。
+所有候选都未达标时，问题保持未决。若问题允许以
 “没有候选达标”作结，可使用文字验收条件。
 
 Keep new questions brief. Put actions and probes in their existing Stride
