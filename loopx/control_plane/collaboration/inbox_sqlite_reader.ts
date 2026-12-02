@@ -5,11 +5,18 @@ import {statSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
-import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {EffectRuntimeRequestError, EffectRuntimeTransientIOError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
 const readers = new AsyncLocalStorage<{db: DatabaseSync; indexed: boolean} | null>();
+const SQLITE_BUSY = 5;
+
+export function isPeerMailboxBusy(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const {code, errcode} = error as {code?: unknown; errcode?: unknown};
+  return code === "ERR_SQLITE_ERROR" && typeof errcode === "number" && (errcode & 0xff) === SQLITE_BUSY;
+}
 
 export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
   const folder = join(root, "peer-mailbox-v1");
@@ -18,14 +25,21 @@ export async function withPeerMailbox<T>(root: string, writable: boolean, read: 
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return readers.run(null, read);
     throw err;
   }
-  const db = new DatabaseSync(join(folder, "messages.sqlite3"), {readOnly: !writable});
   try {
-    db.exec("PRAGMA busy_timeout=5000");
-    if (writable) db.exec("PRAGMA synchronous=FULL");
-    const indexed = Number(db.prepare("PRAGMA user_version").get()?.user_version) >= 1;
-    return await readers.run({db, indexed}, read);
+    const db = new DatabaseSync(join(folder, "messages.sqlite3"), {readOnly: !writable});
+    try {
+      // DatabaseSync waits on the shared Effect event loop. Surface contention
+      // to the caller so this mailbox cannot stall unrelated work.
+      db.exec("PRAGMA busy_timeout=0");
+      if (writable) db.exec("PRAGMA synchronous=FULL");
+      const indexed = Number(db.prepare("PRAGMA user_version").get()?.user_version) >= 1;
+      return await readers.run({db, indexed}, read);
+    }
+    finally { db.close(); }
+  } catch (error) {
+    if (!isPeerMailboxBusy(error)) throw error;
+    throw new EffectRuntimeTransientIOError("Peer mailbox database is busy (SQLITE_BUSY). Retry the same Inbox operation.", "io_busy");
   }
-  finally { db.close(); }
 }
 
 export function peerMessageNames(folder: string, resultsAfter?: string): string[] {

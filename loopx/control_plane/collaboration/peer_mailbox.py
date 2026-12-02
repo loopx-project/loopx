@@ -16,6 +16,9 @@ from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.document_io import fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
+# Callers may hold a Goal or request fence. Leave time for those other callers
+# when a different Goal owns the single SQLite writer.
+_LOCK_WAIT_SECONDS = 0.25
 _QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
 _SCHEMA = """
 CREATE TABLE requests (
@@ -105,7 +108,10 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
 def _connection(path: Path, *, write: bool = False, create: bool = False):
     mode = "rwc" if create else "rw" if write else "ro"
     try:
-        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True)) as db, db:
+        connection = sqlite3.connect(
+            f"{path.absolute().as_uri()}?mode={mode}", uri=True, timeout=_LOCK_WAIT_SECONDS,
+        )
+        with closing(connection) as db, db:
             if write or create:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")

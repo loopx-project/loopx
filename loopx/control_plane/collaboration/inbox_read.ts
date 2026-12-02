@@ -1,4 +1,4 @@
-import {peerInboxCandidates, peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {isPeerMailboxBusy, peerInboxCandidates, peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -45,6 +45,7 @@ function present(path: string): boolean {
   catch (error) { if (missing(error)) return false; throw error; }
 }
 function recordFailure(error: unknown): boolean {
+  if (isPeerMailboxBusy(error)) return false;
   return error instanceof EffectRuntimeRequestError || typeof (error as NodeJS.ErrnoException)?.code === "string";
 }
 function equal(left: unknown, right: unknown): boolean { return storageJson(left) === storageJson(right); }

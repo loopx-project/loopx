@@ -92,6 +92,8 @@ A disk-exhaustion rehearsal with installed Core put only the mailbox database on
 
 The same failure handling applies to the first request in an empty runtime. SQLite initializes the database in a staging directory. A schema write failure leaves no published database or visible request, and the caller receives the SQLite error name. A CLI regression exhausts the database page budget during initialization, restores it, and retries the original operation. The receiver sees one request with a stable ID.
 
+Under writer contention, Python mailbox connections wait at most 250 ms for each SQLite lock attempt. This bounds the time a competing writer holds the Goal and request fences while waiting for SQLite. The synchronous Inbox connection on the shared Effect runtime returns a retryable `io_busy` diagnostic with `SQLITE_BUSY` without waiting on the event loop. A contended Inbox request can be repeated after release. Request identity, the rollback journal and FULL synchronization still govern the commits.
+
 A paired CLI comparison kept 100 pending requests at the tail of the same settled history and verified identical first-page IDs before and after offline indexing. The table reports p50 and nearest-rank p95 in milliseconds across six warm reads per layout on one local temporary volume. Each call started a fresh CLI and reused a running Effect worker.
 
 | Settled requests before 100 pending | Without index p50 / p95 | With index p50 / p95 |

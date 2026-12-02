@@ -1299,6 +1299,29 @@ def test_first_mailbox_request_can_retry_after_schema_write_fails(scenario, monk
     assert [item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]] == [committed["request_id"]]
 
 
+def test_inbox_propagates_sqlite_contention_and_recovers(scenario):
+    import sqlite3
+    from contextlib import closing
+
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+
+    root, registry, brief, *_ = scenario
+    request_id = request(root, registry, "delivery", "builder", "reviewer", "busy-inbox", brief)["request_id"]
+    mailbox = _root(root)
+    receipt = mailbox / "reads" / f"{request_id}.json"
+
+    with closing(sqlite3.connect(mailbox / DATABASE)) as holder, holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        failure = cli(root, registry, "reviewer", "read", ok=False)
+        assert failure["ok"] is False and failure["error"].startswith("io_busy: ")
+        assert "SQLITE_BUSY" in failure["error"]
+        assert not receipt.exists()
+
+    recovered = cli(root, registry, "reviewer", "read")
+    assert [item["request_id"] for item in recovered["items"]] == [request_id]
+    assert receipt.is_file()
+
+
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
