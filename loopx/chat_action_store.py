@@ -204,6 +204,8 @@ class ChatActionStore:
                     raise ValueError(
                         "typed Chat action idempotency index is inconsistent"
                     )
+                if selected_kind == "operation.execute" and self.operation_delivery_journal is not None:
+                    self.operation_delivery_journal.bind_route()
                 return existing
 
             now = _utc_now()

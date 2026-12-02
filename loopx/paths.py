@@ -52,6 +52,16 @@ def operation_delivery_journal_root(runtime_root: Path) -> Path:
     return operation_delivery_journal_roots(runtime_root)[-1]
 
 
+def operation_delivery_route_directory(runtime_root: Path) -> Path:
+    """Locate the account's journal binding independently of the restored runtime."""
+    runtime = runtime_root.expanduser().resolve()
+    namespace = hashlib.sha256(os.fsencode(runtime)).hexdigest()
+    directory = Path.home().resolve() / ".loopx-operation-delivery-routes" / namespace
+    if directory.is_relative_to(runtime):
+        return runtime.parent / f".{runtime.name}-operation-delivery-route"
+    return directory
+
+
 class RuntimeRouteStatus(StrEnum):
     """Local filesystem discovery vocabulary; never persisted Goal authority."""
     FRESH = "fresh"

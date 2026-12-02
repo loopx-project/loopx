@@ -7,6 +7,7 @@ import html
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 from typing import Any
@@ -1543,31 +1544,63 @@ def test_cli_prepare_uses_writable_external_journal_when_runtime_parent_is_read_
     assert not old_root.exists()
 
 
-def test_cli_prepare_refuses_to_switch_away_from_existing_delivery_evidence(tmp_path, monkeypatch):
-    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
+@pytest.mark.parametrize("first_external", [False, True], ids=["default", "external"])
+def test_restored_runtime_reuses_original_card_only_after_complete_journal_move(tmp_path, monkeypatch, first_external):
+    from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV, operation_delivery_route_directory
 
-    store, registry, runtime, _, _ = _fixture(tmp_path)
-    initial_store = store.path.read_bytes()
+    if first_external:
+        monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "original-authority"))
+    store, registry, runtime, binding, target = _fixture(tmp_path)
     options = _cli_prepare_options(tmp_path, registry, runtime)
+    snapshot = tmp_path / "snapshot-before-preparation"
+    shutil.copytree(runtime, snapshot)
     first = _prepare_goal_channel_operation(**options, execute=True)
     previous = OperationDeliveryJournal(runtime).root
-    evidence, = (entry for entry in previous.glob("*.json") if len(entry.stem) == 64)
-    before = evidence.read_bytes()
-    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "retained-authority"))
-    another = {**options, "idempotency_key": "another-operation"}
+    receiver_cards = {}
+    calls = []
+    receiver = _runner(calls, receiver_cards)
+
+    def no_visible_history(args, cwd, timeout):
+        if "+chat-messages-list" in args:
+            return {"returncode": 0, "stdout": json.dumps({"ok": True, "has_more": False, "messages": []})}
+        return receiver(args, cwd, timeout)
+
+    def deliver(execute):
+        return deliver_goal_channel_operation_card(
+            proposal_id=first["receipt_id"], action_store_root=store.root, runtime_root=runtime,
+            binding_path=binding, target_path=target, execute=execute, runner=no_visible_history,
+            executor_binding_resolver=options["executor_binding_resolver"],
+        )
+
+    assert deliver(True)["external_write_performed"] is True
+    (original_message_id,) = receiver_cards
+    route = operation_delivery_route_directory(runtime)
+    assert route.is_relative_to(Path.home()) and not route.is_relative_to(runtime)
+    evidence, = previous.glob("*.json")
+    original_record = evidence.read_bytes()
+    monkeypatch.setenv(OPERATION_DELIVERY_JOURNAL_DIR_ENV, str(tmp_path / "replacement"))
     for execute in (False, True):
         with pytest.raises(OperationDeliveryJournalUnavailable, match="retain and move the existing"):
-            _prepare_goal_channel_operation(**another, execute=execute)
-    assert len(store.list()) == 1 and evidence.read_bytes() == before
+            deliver(execute)
+        with pytest.raises(OperationDeliveryJournalUnavailable, match="retain and move the existing"):
+            _prepare_goal_channel_operation(**options, execute=execute)
+
+    runtime.rename(tmp_path / "replaced-runtime")
+    snapshot.rename(runtime)
+    for execute in (False, True):
+        with pytest.raises(OperationDeliveryJournalUnavailable, match="retain and move the existing"):
+            _prepare_goal_channel_operation(**options, execute=execute)
     selected = OperationDeliveryJournal(runtime).root
-    assert not selected.exists()
+    assert not selected.exists() and store.list() == []
+    assert evidence.read_bytes() == original_record
 
     selected.parent.mkdir()
     previous.rename(selected)
-    store.path.write_bytes(initial_store)
     recovered = _prepare_goal_channel_operation(**options, execute=True)
     assert recovered["receipt_id"] == first["receipt_id"] and len(store.list()) == 1
-    assert (selected / evidence.name).read_bytes() == before
+    assert deliver(True)["external_write_performed"] is False
+    assert store.load(first["receipt_id"])["operation"]["delivery"]["message_id"] == original_message_id
+    assert len(receiver_cards) == 1 and sum("+messages-send" in args for args in calls) == 1
 
 
 @pytest.mark.parametrize("relative", [False, True], ids=["under-runtime", "relative"])

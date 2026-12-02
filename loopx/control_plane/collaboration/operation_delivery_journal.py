@@ -13,6 +13,7 @@ from uuid import uuid4
 from ...file_lock import exclusive_file_lock
 from ...paths import (
     OPERATION_DELIVERY_JOURNAL_DIR_ENV, _is_redirected_path, operation_delivery_journal_roots,
+    operation_delivery_route_directory,
 )
 from ..runtime.document_io import atomic_write_private_json, fsync_state_directory
 from .action_store_common import (
@@ -21,6 +22,7 @@ from .action_store_common import (
 
 _SCHEMA = "loopx_operation_delivery_journal_v0"
 _MAX_BYTES = 131_072
+_ROUTE_MISMATCH = "retain and move the existing operation delivery journal before changing its directory"
 _WRITE_UNAVAILABLE = (
     "operation delivery journal is not writable. "
     f"Set {OPERATION_DELIVERY_JOURNAL_DIR_ENV} to a writable persistent directory outside the runtime snapshot"
@@ -54,6 +56,7 @@ class OperationDeliveryJournal:
     def __init__(self, runtime_root: Path) -> None:
         self.runtime_root = runtime_root.expanduser().resolve()
         self._configured_directory = os.environ.get(OPERATION_DELIVERY_JOURNAL_DIR_ENV, "")
+        self._route_file = operation_delivery_route_directory(self.runtime_root) / "binding.json"
 
     @cached_property
     def _roots(self) -> tuple[Path, ...]:
@@ -62,6 +65,37 @@ class OperationDeliveryJournal:
     @property
     def root(self) -> Path:
         return self._roots[-1]
+
+    def _binding(self) -> tuple[Path, str] | None:
+        if self._route_file.resolve() != self._route_file:
+            raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+        bound = self._read_document(self._route_file)
+        if bound is None:
+            return None
+        original, identity = bound.get("root"), bound.get("journal_id")
+        if not isinstance(original, str) or not isinstance(identity, str) or not identity:
+            raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+        path = Path(original)
+        if not path.is_absolute() or path not in operation_delivery_journal_roots(
+            self.runtime_root, configured_directory=str(path.parent),
+        ):
+            raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+        return path, identity
+
+    def retained_roots(self) -> tuple[Path, ...]:
+        """Keep both the configured and last bound journal out of runtime backups."""
+        binding = self._binding()
+        roots = (*self._roots, self._route_file.parent)
+        return (*roots, binding[0]) if binding is not None else roots
+
+    def _journal_identity(self, root: Path) -> str | None:
+        marker = self._read_document(root / ".route-id")
+        if marker is None:
+            return None
+        identity = marker.get("journal_id")
+        if not isinstance(identity, str) or not identity or marker != {"journal_id": identity}:
+            raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+        return identity
 
     def _checked_root(self) -> Path:
         try:
@@ -75,9 +109,13 @@ class OperationDeliveryJournal:
                 except FileNotFoundError:
                     retained = False
                 if retained or _is_redirected_path(legacy):
-                    raise OperationDeliveryJournalUnavailable(
-                        "retain and move the existing operation delivery journal before changing its directory"
-                    )
+                    raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
+            binding = self._binding()
+            identity = self._journal_identity(root)
+            if binding is not None:
+                original, bound_identity = binding
+                if identity != bound_identity or (original != root and os.path.lexists(original)):
+                    raise OperationDeliveryJournalUnavailable(_ROUTE_MISMATCH)
             return root
         except OSError as exc:
             raise OperationDeliveryJournalUnavailable(_WRITE_UNAVAILABLE) from exc
@@ -85,13 +123,33 @@ class OperationDeliveryJournal:
     def preflight(self) -> None:
         """Check the actual journal route without creating any state."""
         _require_writable_directory(self._checked_root())
+        _require_writable_directory(self._route_file.parent)
+
+    def bind_route(self) -> None:
+        self.preflight()
+        self._route_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with exclusive_file_lock(self._route_file, operation="bind_operation_delivery_journal"):
+            root = self._checked_root()
+            binding = self._binding()
+            if binding is not None and binding[0] == root:
+                return
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            identity = self._journal_identity(root)
+            if identity is None:
+                identity = uuid4().hex
+                atomic_write_private_json(root / ".route-id", {"journal_id": identity})
+                fsync_state_directory(root)
+            atomic_write_private_json(self._route_file, {"root": str(root), "journal_id": identity})
+            fsync_state_directory(self._route_file.parent)
+            fsync_state_directory(self._route_file.parent.parent)
 
     def _path(self, proposal: Mapping[str, object]) -> Path:
         key = _opaque_id(proposal.get("idempotency_key"), field="operation idempotency key")
         digest = _canonical_digest({"idempotency_key": key}).removeprefix("sha256:")
         return self._checked_root() / f"{digest}.json"
 
-    def _read(self, path: Path) -> JsonDict | None:
+    @staticmethod
+    def _read_document(path: Path) -> JsonDict | None:
         if path.is_symlink():
             raise ValueError("operation delivery journal must be a regular file")
         try:
@@ -106,9 +164,16 @@ class OperationDeliveryJournal:
         if len(data) > _MAX_BYTES:
             raise ValueError("operation delivery journal exceeds its size limit")
         entry = json.loads(data)
+        if not is_str_dict(entry):
+            raise ValueError("operation delivery journal has an invalid record")
+        return entry
+
+    def _read(self, path: Path) -> JsonDict | None:
+        entry = self._read_document(path)
+        if entry is None:
+            return None
         if (
-            not is_str_dict(entry)
-            or entry.get("schema_version") != _SCHEMA
+            entry.get("schema_version") != _SCHEMA
             or not isinstance(entry.get("request_digest"), str)
             or not isinstance(entry.get("created_at"), str)
             or "dispatch" not in entry
@@ -130,9 +195,8 @@ class OperationDeliveryJournal:
     def enroll(self, proposal: Mapping[str, object]) -> tuple[str, str]:
         """Record a new acceptance or recover the same proposal identity."""
         path = self._path(proposal)
-        _require_writable_directory(path.parent)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.bind_route()
             with exclusive_file_lock(path, operation="enroll_operation_delivery"):
                 prior = self._read(path)
                 if prior is None:
@@ -162,6 +226,7 @@ class OperationDeliveryJournal:
             entry = self._read_bound(path, proposal)
             if entry is None:
                 raise ActionConflictError("operation delivery requires reconciliation")
+            self.bind_route()
             previous = entry["dispatch"]
             if is_str_dict(previous):
                 no_write = previous.get("no_write")

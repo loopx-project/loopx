@@ -537,7 +537,8 @@ def deliver_goal_channel_operation_card(
         "card_digest": card_digest,
     }
     prior_delivery = operation.get("delivery")
-    delivery_evidence = prior_delivery if prior_delivery is not None else store.operation_delivery_dispatch(proposal)
+    dispatch = store.operation_delivery_dispatch(proposal)
+    delivery_evidence = prior_delivery if prior_delivery is not None else dispatch
     prior_message_id = None
     if delivery_evidence is not None:
         prior_message_id = delivery_evidence.get("message_id") if isinstance(delivery_evidence, Mapping) else None
