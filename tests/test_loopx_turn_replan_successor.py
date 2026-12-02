@@ -2767,6 +2767,7 @@ def test_builtin_dsh_todoless_autonomous_replan_session_selection_and_restrictio
     rc_ordinary, plan_ordinary = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "plan", "--host", "dsh", "--execution-mode", "isolated-headless",
+        "--session-scope", "agent",
         "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
         "--turn-instance-id", f"dsh-ord-{provider}", "--include-transaction-detail",
     ])
