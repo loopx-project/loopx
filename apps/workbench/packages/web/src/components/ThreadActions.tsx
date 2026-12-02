@@ -3,8 +3,8 @@ import { ApiError, type AgentInfo, type Api, type HandoverTarget, type Section, 
 import { conversationPointer, copyText } from '../clipboard';
 import { referenceMachine, useReferenceMachine } from '../reference-input';
 import { folderName } from '../paths';
-import { Dialog } from './Dialog';
-import { ForkSubchatDialog } from './ForkSubchatDialog';
+import { Dialog, DialogSurface } from './Dialog';
+import { HandoffComposer, type HandoffChoice, type HandoffTarget } from './HandoffComposer';
 import { Menu, type MenuEntry } from './Menu';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
 import { IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
@@ -43,6 +43,8 @@ interface Deps {
   onArchived: (thread: Thread) => void;
   /** The whole conversation as Markdown, for the copy menu. */
   markdownOf: (thread: Thread) => Promise<string>;
+  /** Opens the inline handoff/fork composer in the active view when available. */
+  onOpenHandoff?: (target: HandoffTarget) => void;
   /** The auto-titles extension is installed and on: threads get "name it again". */
   autotitle?: boolean;
   /** The board extension is installed and on: threads can be placed in its columns. */
@@ -56,8 +58,8 @@ type DialogState =
   | { kind: 'delete'; thread: Thread }
   /** The worktree to be deleted holds work that exists nowhere else: asked once more, with the count. */
   | { kind: 'delete-worktree'; thread: Thread; agentSession: boolean; changes: number; commits: number }
-  /** Codex-style composer sheet for either new-session handoff (`handoff`) or native full-history fork (`fork`). */
-  | { kind: 'fork-subchat'; thread: Thread; mode: 'fork' | 'handoff'; worktreeAvailable: boolean; worktreeBranch: string | null }
+  /** Fallback floating handoff/fork composer when triggered from a menu without a local composer. */
+  | { kind: 'fork-subchat'; target: HandoffTarget }
   /** Edit the short purpose tag of a grouped forked sub-conversation. */
   | { kind: 'fork-tag'; thread: Thread }
   | { kind: 'new-section'; thread: Thread | null }
@@ -81,7 +83,7 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, autotitle, board } = deps;
+  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board } = deps;
   const machineId = useReferenceMachine(api?.demo ? null : api);
   const warmReferenceMachine = () => { if (api && !api.demo) void referenceMachine(api).catch(() => {}); };
   const copyReference = async (thread: Thread) => {
@@ -148,6 +150,33 @@ export function useThreadActions(deps: Deps) {
     }
   };
 
+  const submitHandoff = async (thread: Thread, choice: HandoffChoice) => {
+    if (!api) return;
+    onBusy({ threadId: thread.id, message: choice.worktree ? t('actions.forkingWorktree') : t('actions.forking') });
+    try {
+      const copy = await api.forkThread(thread.id, {
+        agent: choice.agent,
+        model: choice.model,
+        effort: choice.effort,
+        speed: choice.speed,
+        worktree: choice.worktree,
+        grouped: true,
+        lightweight: choice.lightweight,
+        continueFromSource: choice.continueFromSource,
+        forkKind: choice.forkKind,
+        firstMessage: choice.firstMessage || undefined,
+        images: choice.images.length ? choice.images : undefined,
+        references: choice.references.length ? choice.references : undefined,
+      });
+      onThreadOpen(copy);
+    } catch (e) {
+      onError(e);
+      throw e;
+    } finally {
+      onBusy(null);
+    }
+  };
+
   const openForkSheet = async (thread: Thread, mode: 'fork' | 'handoff') => {
     if (!api) return;
     const isHandoff = mode === 'handoff';
@@ -155,17 +184,19 @@ export function useThreadActions(deps: Deps) {
       api.forkOptions(thread.id, { lightweight: isHandoff }).catch(() => null),
       thread.agentSessionId ? Promise.resolve(thread) : api.thread(thread.id).catch(() => thread),
     ]);
-    const target = fresh.agentSessionId && !thread.agentSessionId
+    const resolved = fresh.agentSessionId && !thread.agentSessionId
       ? { ...fresh, status: thread.status }
       : thread;
-    const effectiveMode = !isHandoff && fullForkBlocked(target) ? 'handoff' : mode;
-    setDialog({
-      kind: 'fork-subchat',
-      thread: target,
+    const effectiveMode = !isHandoff && fullForkBlocked(resolved) ? 'handoff' : mode;
+    const target: HandoffTarget = {
+      thread: resolved,
       mode: effectiveMode,
       worktreeAvailable: Boolean(options?.worktree.available),
       worktreeBranch: options?.worktree.branch ?? null,
-    });
+      worktreeChanges: options?.worktree.changes ?? 0,
+    };
+    if (onOpenHandoff) onOpenHandoff(target);
+    else setDialog({ kind: 'fork-subchat', target });
   };
 
   /**
@@ -495,35 +526,24 @@ export function useThreadActions(deps: Deps) {
         />
       );
     } else if (dialog.kind === 'fork-subchat') {
-      const { thread, mode, worktreeAvailable, worktreeBranch } = dialog;
+      const { target } = dialog;
       dialogNode = (
-        <ForkSubchatDialog
-          api={api}
-          agents={agents}
-          thread={thread}
-          mode={mode}
-          worktreeAvailable={worktreeAvailable}
-          worktreeBranch={worktreeBranch}
-          onConfirm={({ agent, model, firstMessage, worktree, lightweight, continueFromSource, forkKind }) => {
-            close();
-            onBusy({ threadId: thread.id, message: worktree ? t('actions.forkingWorktree') : t('actions.forking') });
-            void api
-              .forkThread(thread.id, {
-                agent,
-                model,
-                worktree,
-                grouped: true,
-                lightweight,
-                continueFromSource,
-                forkKind,
-                firstMessage: firstMessage || undefined,
-              })
-              .then((copy) => onThreadOpen(copy))
-              .catch((e) => onError(e))
-              .finally(() => onBusy(null));
-          }}
-          onCancel={close}
-        />
+        <DialogSurface className="handoff-dialog-float" labelledBy="handoff-dialog-label" onClose={close}>
+          <span id="handoff-dialog-label" className="sr-only">
+            {target.mode === 'handoff' ? t('actions.handoffContinue') : t('sidebar.fork')}
+          </span>
+          <HandoffComposer
+            api={api}
+            agents={agents}
+            target={target}
+            onError={onError}
+            onConfirm={async (choice) => {
+              await submitHandoff(target.thread, choice);
+              close();
+            }}
+            onCancel={close}
+          />
+        </DialogSurface>
       );
     } else if (dialog.kind === 'fork-tag') {
       const { thread } = dialog;
@@ -623,10 +643,12 @@ export function useThreadActions(deps: Deps) {
     forkContinue,
     /** Codex-style 1-click native fork (or fallback handoff sheet while running / unsupported). */
     forkAt: (thread: Thread, turnId?: string) => void forkDirect(thread, turnId),
-    /** Opens the "Continue in new chat" composer sheet (0-token anchor + cross-Agent/Model switching). */
+    /** Opens the "Continue in new chat" composer (0-token anchor + cross-Agent/Model switching). */
     handoff: (thread: Thread) => void openForkSheet(thread, 'handoff'),
-    /** Alias for opening the new-session continuation sheet from sidebar / recovery controls. */
+    /** Alias for opening the new-session continuation composer from sidebar / recovery controls. */
     forkSubchat: (thread: Thread) => void openForkSheet(thread, 'handoff'),
+    /** Executes a confirmed handoff/fork choice against the daemon. */
+    submitHandoff,
     run,
     layer,
   };

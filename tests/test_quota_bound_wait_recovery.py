@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,7 @@ from control_plane.test_quota_settlement_cli import (
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
+from loopx.control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
 
 MONITOR_ID = "todo_causal_monitor"
 
@@ -129,14 +131,15 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
         state_path=state,
         provider=provider,
     )
-    binding = (
+    turn_id = f"causal-blocked-{kind}-{provider}"
+    actor_args = (
         "--agent-id",
         AGENT_ID,
-        "--todo-id",
-        TODO_ID,
         "--turn-instance-id",
-        f"causal-blocked-{kind}-{provider}",
+        turn_id,
     )
+    turn_args = ("--goal-id", GOAL_ID, *actor_args)
+    binding = (*actor_args, "--todo-id", TODO_ID)
     rc, guard = cli(
         "quota",
         "should-run",
@@ -169,12 +172,7 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
         "quota",
         "should-run",
         "--codex-app",
-        "--goal-id",
-        GOAL_ID,
-        "--agent-id",
-        AGENT_ID,
-        "--turn-instance-id",
-        f"causal-blocked-{kind}-{provider}",
+        *turn_args,
     )
     assert replay["effective_action"] == "unsettled_host_turn_recovery", replay
     assert replay["unsettled_host_turn_recovery"]["binding_id"] == TODO_ID
@@ -189,11 +187,47 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
         recovery["scope"] == "current_turn"
         and recovery["repair"] == "blocked_writeback"
     )
+    padded_turn_args = (*turn_args[:-1], f" {turn_id} ", "--todo-id", TODO_ID)
+    for original_turn_args in (turn_args, padded_turn_args):
+        rc, plan = cli(
+            "turn", "plan", "--host", "generic-cli", "--execution-mode",
+            "isolated-headless", *original_turn_args,
+        )
+        assert rc == 0, plan
+        route = plan["route"]
+        assert route["effective_action"] == replay["effective_action"]
+        assert route["would_invoke_host"] is False and route["selected_todo"] is None
+        assert not any(plan["effects"].values())
+    rc, conflict = cli(
+        "turn", "plan", "--host", "generic-cli", *turn_args,
+        "--todo-id", ALTERNATIVE_TODO_ID,
+    )
+    assert rc == 1 and conflict["error_code"] == "heartbeat_receipt_identity_conflict", conflict
+    assert conflict["error"] == "Turn heartbeat receipt belongs to another settlement identity"
+    assert not any(conflict["effects"].values())
+    marker = project / "unexpected-host-start"
+    rc, execution = cli(
+        "turn", "run-once", "--host", "generic-cli", "--project", str(project),
+        "--host-adapter-request-schema", COMPLETE_TURN_HOST_REQUEST_SCHEMA,
+        "--host-command-json", json.dumps([
+            sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()",
+        ]),
+        "--no-global-sync", "--execute", *turn_args,
+    )
+    assert rc == 1, execution
+    execution_recovery = execution["unsettled_host_turn_recovery"]
+    for field in ("scope", "turn_instance_id", "binding_kind", "binding_id", "repair"):
+        assert execution_recovery[field] == recovery[field]
+    assert execution_recovery["wait"]["resume_when"] == f"{kind}:{MONITOR_ID}"
+    assert not any(execution["effects"].values()) and not marker.exists()
+    assert _spend_run_count(runtime) == 0
+
     command = next(
         command
         for command in replay["interaction_contract"]["cli_channel"]["next_cli_actions"]
         if command.startswith("loopx ") and " refresh-state " in command
     )
+    assert command in execution["next_cli_actions"]
     command_args = shlex.split(command)
     assert command_args[command_args.index("--registry") + 1] == str(registry)
     assert command_args[command_args.index("--runtime-root") + 1] == str(runtime)
@@ -276,6 +310,11 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
     assert todo["status"] == "open" and todo["resume_ready"] is False
     assert todo["resume_when"] == f"{kind}:{MONITOR_ID}"
     assert todo["completion_validation_sha256"] == digest
+    rc, original_plan = cli(
+        "turn", "plan", "--host", "generic-cli", "--execution-mode",
+        "isolated-headless", *turn_args,
+    )
+    assert rc == 0 and original_plan["route"]["would_invoke_host"] is False, original_plan
     rc, next_turn = cli(
         "quota",
         "should-run",
@@ -291,5 +330,16 @@ def test_bound_wait_recovers_original_turn_before_selecting_successor(
     assert rc == 0, next_turn
     assert next_turn["effective_action"] != "unsettled_host_turn_recovery"
     assert next_turn["selected_todo"]["todo_id"] == ALTERNATIVE_TODO_ID
+    rc, successor_plan = cli(
+        "turn", "plan", "--host", "generic-cli", "--execution-mode", "isolated-headless",
+        "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--turn-instance-id", f"after-causal-plan-{provider}",
+        cwd=workspace,
+    )
+    assert rc == 0 and successor_plan["route"]["would_invoke_host"] is True, (
+        successor_plan.get("route"), successor_plan.get("error"),
+        successor_plan.get("work_contract", {}).get("execution_preparation"),
+    )
+    assert successor_plan["route"]["selected_todo"]["todo_id"] == ALTERNATIVE_TODO_ID
     # No continuous monitor poll was needed or forced by the advancement closeout.
     assert _classification_count(runtime, "quota_monitor_poll") == 0
