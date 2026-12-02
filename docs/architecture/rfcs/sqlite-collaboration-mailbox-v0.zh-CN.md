@@ -1,5 +1,10 @@
 # RFC 草案：用 SQLite 存储多 Agent 协作的 inbox 和 outbox
 
+- **RFC 状态：** 已接受
+- **替代 / 关闭：** 无
+- **交付成熟度：** 部分实现（Core peer mailbox 实现见 [#9880](https://github.com/loopx-project/loopx/pull/9880)；生产迁移与默认切换仍待完成）
+- **语言镜像：** 本文与 [English](sqlite-collaboration-mailbox-v0.md) 互为语义镜像。
+
 状态：提议，待维护者评审。本文的表结构、切换策略和性能门槛均为设计建议。
 
 ## 要解决的问题

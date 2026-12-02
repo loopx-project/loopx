@@ -543,6 +543,15 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** LoopX, IM, and OpenViking have adjacent
     implementations, but this three-owner collaboration contract has not
     shipped as an integrated path.
+- [SQLite-Backed Multi-Agent Collaboration Inbox and Outbox v0](sqlite-collaboration-mailbox-v0.md)
+  ([中文版](sqlite-collaboration-mailbox-v0.zh-CN.md))
+  - **Delivery on `main`:** Partial; Core peer mailbox SQLite storage,
+    offline bidirectional conversion, and bounded recovery/latency measurements
+    shipped via [#9880](https://github.com/loopx-project/loopx/pull/9880).
+  - **Current boundary:** Single-host Core peer requests and result returns
+    with rollback journaling and FULL synchronization; live admission fencing,
+    production-scale migration, WAL concurrency qualification, and default
+    promotion remain open.
 
 ## Operator Experience And Observability
 
