@@ -44,7 +44,7 @@ from .driver import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     selected_turn_todo, turn_host_lineage,
 )
-from .decision_capture import stage_turn_decision_capture
+from .decision_capture import StagedTurnDecisionCapture, stage_turn_decision_capture
 from .epoch_prefetch import (
     HostInputRenderer,
     UNSET_HOST_INPUT_RENDERER,
@@ -261,6 +261,34 @@ def _build_staged_dispatch_request(plan: Mapping[str, Any]) -> dict[str, Any]:
         # before admission or publication.
         return request
     return _complete_loopx_turn_host_request(request)
+
+
+def _prepare_host_dispatch(
+    request: dict[str, Any], plan: Mapping[str, Any], *, journal_path: Path,
+    journal: Mapping[str, Any] | None, decision: Mapping[str, Any] | None,
+    require_capture: bool, adapter_schema: str | None, generic: bool,
+) -> tuple[StagedTurnDecisionCapture | None, dict[str, Any], str | None]:
+    """Check the final request before reserving a start or publishing a capture."""
+    from ..quota.turn_envelope import complete_turn_host_source
+
+    capture = None
+    if require_capture:
+        capture = stage_turn_decision_capture(
+            journal["plan"] if journal is not None else plan, journal_path=journal_path,
+            decision=decision, existing_journal=journal is not None,
+        )
+        # Recovery revalidates the session and retry guidance for this attempt.
+        # Capture only owns the original work source.
+        prepared = _build_staged_dispatch_request({**capture.plan, "session": request["session"]})
+        if "retry_remediation" in request:
+            prepared["retry_remediation"] = request["retry_remediation"]
+        if generic and prepared["schema_version"] != request["schema_version"]:
+            reason = host_request_schema_mismatch(prepared["schema_version"], adapter_schema)
+            if reason is not None:
+                return capture, prepared, reason
+        request = prepared
+    complete_turn_host_source(request, operation="host_dispatch_context")
+    return capture, request, None
 
 
 def _bounded_public_evidence(
@@ -1750,36 +1778,18 @@ def run_loopx_turn_once(
             empty_effects=empty_effects, payload_builder=execution_payload, options=quiet_options,
         )) is not None:
             return quiet_skip_payload
-        capture = stage_turn_decision_capture(
-            journal["plan"] if journal is not None else plan, journal_path=journal_path,
-            decision=decision_capture_payload, existing_journal=journal is not None,
-        ) if require_decision_capture and needs_host else None
-        if capture is not None:
-            # Recovery can rebind the Host session and provide retry guidance.
-            # The capture owns the work source, not those per-attempt fields.
-            staged_plan = {**capture.plan, "session": request["session"]}
-            bound_request = _build_staged_dispatch_request(staged_plan)
-            if "retry_remediation" in request:
-                bound_request["retry_remediation"] = request["retry_remediation"]
-            if (argv is not None and bound_request["schema_version"] != request["schema_version"]
-                    and (reason := host_request_schema_mismatch(
-                        bound_request["schema_version"], host_adapter_request_schema,
-                    )) is not None):
-                return execution_payload(
-                    plan, {"status": "unavailable", "host": host_projection, "reason": reason},
-                    execute=True, replayed=False, effects=empty_effects,
-                )
-            request = bound_request
-        if needs_host:
-            from ..quota.turn_envelope import complete_turn_host_source
-
-            # Check the exact input selected for publication before reserving
-            # an automatic start or writing a new journal/capture. A refusal
-            # must not put otherwise eligible work into an interval wait.
-            # Saved typed results retain their original finalization path.
-            complete_turn_host_source(
-                request,
-                operation="host_dispatch_context",
+        capture, request, reason = (
+            _prepare_host_dispatch(
+                request, plan, journal_path=journal_path, journal=journal, decision=decision_capture_payload,
+                require_capture=require_decision_capture, adapter_schema=host_adapter_request_schema,
+                generic=argv is not None,
+            )
+            if needs_host else (None, request, None)
+        )
+        if reason is not None:
+            return execution_payload(
+                plan, {"status": "unavailable", "host": host_projection, "reason": reason},
+                execute=True, replayed=False, effects=empty_effects,
             )
         admission = None
         if needs_host and admit_start is not None:
