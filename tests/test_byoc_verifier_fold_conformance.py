@@ -74,13 +74,18 @@ def assert_marker_absent(marker: bytes, *public_outputs: bytes) -> None:
         raise AssertionError("private fixture marker reached a public output")
 
 
-def test_same_snapshot_verifier_branches_in_offline_namespace(public_source: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("requested_delta", [-1, 0, 1], ids=["below-capacity", "at-capacity", "over-capacity"])
+def test_same_snapshot_verifier_branches_in_offline_namespace(
+    public_source: Path, tmp_path: Path, requested_delta: int,
+) -> None:
     image = os.environ["LOOPX_BYOC_TEST_IMAGE"]
 
     marker = "order-" + secrets.token_hex(16)
     request = json.loads((public_source / EXAMPLE / "request.example.json").read_bytes())
     state = request["domain_state"]
     state["order"] = marker
+    state["requested"] = state["reserved"] + requested_delta
+    within_reservation = requested_delta <= 0
     candidate = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
     candidate_sha = "sha256:" + hashlib.sha256(candidate).hexdigest()
     packet = json.dumps(request)
@@ -104,8 +109,9 @@ def test_same_snapshot_verifier_branches_in_offline_namespace(public_source: Pat
     )
     covered = _covered_exploratory_digests(recorded_baseline=None, request=host_request, todo_id="allocation")
 
-    for accepted, store in ((False, "postgresql:" + "f" * 32), (True, state["store_identity"])):
-        branch, _ = provider.fork(snapshot.snapshot_id, child_id="pass" if accepted else "fail")
+    for store_matches, store in ((False, "postgresql:" + "f" * 32), (True, state["store_identity"])):
+        accepted = store_matches and within_reservation
+        branch, _ = provider.fork(snapshot.snapshot_id, child_id="matched-store" if store_matches else "other-store")
         run = subprocess.run([
             "docker", "run", "--pull", "never", "--rm", "-i", "--read-only", "--network", "none",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
@@ -127,14 +133,22 @@ def test_same_snapshot_verifier_branches_in_offline_namespace(public_source: Pat
         assert result["candidate_sha"] == candidate_sha
         assert result["accepted"] is accepted
         assert result["checks"] == {
-            "shape": "passed", "store_binding": "passed" if accepted else "failed", "allocation": "passed",
+            "shape": "passed",
+            "store_binding": "passed" if store_matches else "failed",
+            "allocation": "passed" if within_reservation else "failed",
         }
         fold = subprocess.run(["node", str(DRIVER), prefix_digest], input=json.dumps(result).encode(), capture_output=True, timeout=15)
         assert_marker_absent(marker.encode(), fold.stdout, fold.stderr)
         fold.check_returncode()
         decision = json.loads(fold.stdout)
         assert decision["fold"]["operator"] == ("FoldToReceipt" if accepted else "KeepRaw")
-        assert decision["counterexample"] == (None if accepted else "check:store_binding")
+        if accepted:
+            assert decision["counterexample"] is None
+        else:
+            kind, failed_checks = decision["counterexample"].split(":", 1)
+            assert kind == "check"
+            expected_failures = sorted(name for name, status in result["checks"].items() if status == "failed")
+            assert sorted(failed_checks.split(",")) == expected_failures
         assert decision["fold"]["preserves_prefix_kv"] is True
         latest_fold = {**decision["fold"], "covered_exploratory_digests": covered}
         for host in ("codex-cli", "generic-cli"):
