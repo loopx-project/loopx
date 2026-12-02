@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
 from typing import Any
 
+from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
+from ...runtime import validate_goal_id_path_segment
+from .decision_capture import stage_turn_decision_capture
+from .execution_readback import project_codex_role_observation
+from .journal_store import load_turn_journal, turn_journal_path
 from .replan_successor import is_todoless_autonomous_replan_plan
 from .session_recovery import (
     SessionBindingResolver,
@@ -85,6 +93,107 @@ def assess_existing_turn_recovery(
         request=resolved_request,
         error=resolved_error,
     )
+
+
+def assess_locked_turn_recovery(
+    journal: Mapping[str, Any], request: Mapping[str, Any], *,
+    goal_id: str, agent_id: str, turn_key: str, retry_failed: bool,
+    session_binding_resolver: SessionBindingResolver | None,
+    recover_original_result: Callable[[], bool],
+) -> tuple[TurnRecoveryAssessment, bool]:
+    """Reassess under the caller's journal lock after an original result is proven."""
+    assess = partial(assess_existing_turn_recovery, journal, request,
+        goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, retry_failed=retry_failed,
+        session_binding_resolver=session_binding_resolver)
+    assessment = assess()
+    if assessment.decision.get("reason") == "host_outcome_unknown" and recover_original_result():
+        return assess(), True
+    return assessment, False
+
+
+def inspect_loopx_turn_journal(
+    runtime_root: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+    turn_key: str,
+    retry_failed: bool = False,
+    session_binding_resolver: SessionBindingResolver | None = None,
+    require_decision_capture: bool = False,
+) -> dict[str, object]:
+    """Inspect one canonical Turn journal without granting execution authority."""
+
+    from .executor import build_loopx_turn_host_request
+
+    safe_goal_id = validate_goal_id_path_segment(goal_id)
+    if not agent_id or agent_id != agent_id.strip():
+        raise ValueError("agent_id must be a non-empty exact identity")
+    path = turn_journal_path(
+        runtime_root,
+        goal_id=safe_goal_id,
+        turn_key=turn_key,
+    )
+    try:
+        with exclusive_file_lock(path):
+            journal = load_turn_journal(path)
+            if journal is None:
+                raise ValueError("LoopX Turn journal does not exist")
+
+            request: dict[str, Any] = {}
+            session_check = None
+            recovery_error = None
+            assess_session = True
+            if retry_failed and journal.get("status") == "failed":
+                plan = journal.get("plan")
+                if isinstance(plan, Mapping):
+                    try:
+                        request = build_loopx_turn_host_request(plan)
+                    except (TypeError, ValueError) as exc:
+                        assess_session = False
+                        recovery_error = ValueError("failed-Turn Host request is invalid")
+                        session_check = {
+                            "kind": "host_session_binding",
+                            "outcome": "failed",
+                            "reason": "host_request_invalid",
+                        }
+                        recovery_error.__cause__ = exc
+
+            assessment = assess_existing_turn_recovery(
+                journal,
+                request,
+                goal_id=safe_goal_id,
+                agent_id=agent_id,
+                turn_key=turn_key,
+                retry_failed=retry_failed,
+                session_binding_resolver=session_binding_resolver,
+                assess_session=assess_session,
+                session_recovery_check=session_check,
+                recovery_error=recovery_error,
+            )
+            if (require_decision_capture
+                    and assessment.decision.get("action") == "continue"
+                    and assessment.decision.get("reinvoke_host") is True):
+                # Use dispatch's read-only check only when recovery needs Host
+                # input. Stored results and terminal replay need no new input.
+                try:
+                    stage_turn_decision_capture(
+                        journal["plan"], journal_path=path,
+                        decision=None, existing_journal=True,
+                    )
+                except json.JSONDecodeError:
+                    raise ValueError("Turn decision capture contains malformed JSON") from None
+                except OSError:
+                    raise ValueError("Turn decision capture could not be read") from None
+            inspected = assessment.inspection
+            if inspected.get("journal_consistent") is True:
+                return {**inspected, **project_codex_role_observation(journal, journal["plan"])}
+            return inspected
+    except json.JSONDecodeError:
+        raise ValueError("LoopX Turn journal contains malformed JSON") from None
+    except LockAcquireTimeoutError:
+        raise
+    except OSError:
+        raise ValueError("LoopX Turn journal could not be read") from None
 
 
 def require_turn_recovery_continuation(
