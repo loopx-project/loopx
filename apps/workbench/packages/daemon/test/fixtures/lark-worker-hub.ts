@@ -15,6 +15,11 @@ const personalDir = join(directory, 'personal');
 const wire = join(directory, 'worker-wire.jsonl');
 mkdirSync(personalDir, { recursive: true });
 process.env.FAKE_LARK_WORKER_WIRE = wire;
+const routerWire = join(directory, 'router-prompt.jsonl');
+if (phase === 'queue-cut-with-router-running') {
+  process.env.FAKE_PI_INBOUND_RECEIPTS = routerWire;
+  process.env.FAKE_PI_HOLD_INBOUND = '1';
+}
 const store = new Store(directory);
 const adapter = new PiRpcAdapter([process.execPath, resolve('test/fixtures/fake-pi.mjs')]);
 const manager = new ThreadManager(store, new Map([['pi', adapter]]), [directory], new AttachmentStore(directory));
@@ -85,7 +90,7 @@ if (['cut', 'fanout-cut', 'inflight-cut'].includes(phase)) {
   };
 }
 if (phase !== 'prepare') {
-  const busy = phase === 'queue-cut' || phase === 'withdraw';
+  const busy = phase === 'queue-cut' || phase === 'queue-cut-with-router-running' || phase === 'withdraw';
   if (busy) await manager.startTurn(workerOne, { text: 'slow' });
   const status = await channel.run();
   if (status.lastError) throw new Error(status.lastError);
@@ -97,6 +102,15 @@ if (phase !== 'prepare') {
   if (busy) {
     const queue = manager.threadView(workerOne).queued;
     assert.equal(queue.length, 1);
+    const router = store.routerSignals.read('lark-message:om_fixture_a');
+    assert.ok(router && router.state === 'started');
+    if (phase === 'queue-cut-with-router-running') {
+      await waitFor(() => existsSync(routerWire));
+      assert.equal(manager.activeTurnId(router.threadId), router.turnId);
+      process.exit(74);
+    }
+    await waitFor(() => store.listEvents(router.threadId).some(event =>
+      event.turnId === router.turnId && event.type === 'turn.done' && event.data.stopReason === 'end_turn'));
     if (phase === 'queue-cut') process.exit(74);
     manager.removeQueued(workerOne, queue[0].id);
     await manager.cancelTurn(workerOne, { keepQueue: true });

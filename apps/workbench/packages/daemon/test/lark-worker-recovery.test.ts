@@ -115,6 +115,32 @@ test('a queued Worker delivery is recovered with its original identity; manual w
   }
 });
 
+test('a queued Worker completes its original turn while an interrupted Router notice stays unconfirmed', t => {
+  const h = fixture(t);
+  const key = 'lark-message:' + a;
+  h.run('queue-cut-with-router-running', 74);
+  assert.deepEqual(h.receipts(), []);
+  const before = h.calls();
+  assert.equal(before.filter(call => !call.matter && call.lines.some(line => JSON.parse(line).delivered)).length, 1);
+  const queued = h.db(db => {
+    db.prepare('ATTACH DATABASE ? AS worker').run(join(h.root, 'lark-worker-receipts.db'));
+    return db.prepare("SELECT turn_id FROM worker.receipts WHERE signal_key=? AND thread_id=? AND state='queued'").get(key, workerOne);
+  });
+  assert.ok(queued);
+  h.run('replay');
+  assert.deepEqual(h.receipts(), ['worker-one/matter-one/' + a]);
+  assert.equal(h.calls().length, before.length + 1, 'only the originally queued Worker receives a prompt after restart');
+  h.db(db => {
+    assert.ok(db.prepare("SELECT 1 FROM events WHERE thread_id=? AND turn_id=? AND type='turn.done' AND json_extract(data,'$.stopReason')='end_turn'")
+      .get(workerOne, queued.turn_id));
+    const row = db.prepare('SELECT disposition FROM signals WHERE key=?').get(key)!;
+    const disposition = JSON.parse(String(row.disposition));
+    assert.deepEqual(disposition.deliveries, [{ matterId: 'matter-one', threadId: workerOne }]);
+    assert.equal(disposition.outcome, 'unconfirmed');
+    assert.equal(disposition.reason, 'router-turn-interrupted');
+  });
+});
+
 test('an interrupted attempt without a confirmed outcome never restarts on replay', t => {
   for (const [phase, code, effects] of [['intent-cut', 75, 0], ['inflight-cut', 73, 1]] as const) {
     const h = fixture(t);
