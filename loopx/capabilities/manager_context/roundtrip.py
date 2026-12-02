@@ -43,6 +43,7 @@ from ...presentation.public_safety import scan_public_boundary_text
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result
 
 from ...control_plane.collaboration.inbox import (
+    _read_peer_return_route,
     _request_lock,
     iter_result_paths,
     DELIVERY_STATUSES as DELIVERY_STATUSES,
@@ -132,7 +133,8 @@ def register(root, row, session, turn, *, scope=None, source_store=None):
 def _route(root, row, *, scope=None):
     path = _root(root) / "roundtrips" / (row["request_id"] + ".json")
     try:
-        value = _read(path)
+        value = (_read_peer_return_route(path) if row.get("source_kind") == "peer" and "recipient" not in row
+                 else _read(path))
     except FileNotFoundError:
         if scope is not None and scope.exact:
             raise ValueError("exact context return route unavailable")

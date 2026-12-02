@@ -44,13 +44,6 @@ export function peerMessage(path: string): JsonObject | null {
   const db = readers.getStore();
   if (!db) return null;
   const folder = dirname(path), lane = basename(dirname(folder)), key = basename(path, ".json");
-  if (basename(folder) === "roundtrips") {
-    const row = db.prepare(queries.requestById).get(key);
-    if (!row) return null;
-    const request = decodeMessage(row.body);
-    return {kind: "peer", channel_id: "peer", ...Object.fromEntries(
-      queries.routeFields.filter(field => Object.hasOwn(request, field)).map(field => [field, request[field]]))};
-  }
   const consumed = lane === "replies" && /^conclusion(?:-[0-9]{8})?\.consumed$/.test(key);
   const sql = lane === "entries" ? queries.receiver
     : consumed ? queries.consumption
@@ -62,6 +55,14 @@ export function peerMessage(path: string): JsonObject | null {
   if (!row) return null;
   const message = decodeMessage(row.body);
   return lane === "entries" && row.delivered_at != null ? {...message, delivered_at: row.delivered_at} : message;
+}
+
+export function peerReturnRoute(id: string): JsonObject | null {
+  const row = readers.getStore()?.prepare(queries.requestById).get(id);
+  if (!row) return null;
+  const request = decodeMessage(row.body);
+  return {kind: "peer", channel_id: "peer", ...Object.fromEntries(
+    queries.routeFields.filter(field => Object.hasOwn(request, field)).map(field => [field, request[field]]))};
 }
 
 function decodeMessage(body: unknown): JsonObject {

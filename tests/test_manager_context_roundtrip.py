@@ -382,6 +382,52 @@ def flow(tmp_path):
     return tmp_path, registry, store, create
 
 
+@pytest.mark.parametrize("peer_database", ["exclusive_writer", "unavailable"])
+def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_database):
+    from contextlib import closing
+    import sqlite3
+
+    from loopx.capabilities.manager_context.roundtrip import _route, register
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peers import request
+
+    root, registry, _, create = flow
+    session, turn, chat = create()
+    config = json.loads(registry.read_text())
+    config["goals"][0]["coordination"]["registered_agents"].append("reviewer")
+    registry.write_text(json.dumps(config))
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check an independent input",
+             "context": "Keep the original route", "constraints": [], "inputs": [],
+             "acceptance": ["Inspect the evidence"], "return_requirement": "Return the finding"}
+    peer = request(root, registry, "research", "worker", "reviewer", "independent-peer", brief)
+    assert peer["request_id"] != chat["request_id"]
+    path = _root(root) / "roundtrips" / (chat["request_id"] + ".json")
+    saved = path.read_bytes()
+    database = _root(root) / DATABASE
+
+    def original_readback():
+        register(root, chat, session, turn)
+        route = _route(root, chat)
+        assert route["session_id"] == session["session_id"]
+        assert route["client_turn_id"] == turn["client_turn_id"]
+        assert path.read_bytes() == saved
+
+    if peer_database == "exclusive_writer":
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            try:
+                original_readback()
+            finally:
+                writer.rollback()
+    else:
+        offline = database.with_suffix(".offline")
+        database.rename(offline)
+        try:
+            original_readback()
+        finally:
+            offline.rename(database)
+
+
 @pytest.mark.parametrize("external", [False, True], ids=["owner", "original-audience"])
 def test_handoff_reader_retains_partial_scope_after_delivery_and_later_results(flow, external):
     from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME

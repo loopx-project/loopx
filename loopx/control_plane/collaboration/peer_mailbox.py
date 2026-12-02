@@ -107,8 +107,6 @@ def _decode(body: str) -> dict:
 
 
 def read_message(path: Path) -> dict | None:
-    if path.parent.name == "roundtrips" and path.parent.parent.name == "manager-context" and path.parent.parent.parent.name == ".local":
-        return return_route(path) if path.suffix == ".json" else None
     if (len(path.parents) < 4 or path.parents[2].name != "manager-context"
             or path.parents[3].name != ".local" or path.suffix != ".json"):
         return None

@@ -123,6 +123,22 @@ def _read_file(path: Path) -> dict:
     return value
 
 
+def _read_peer_return_route(path: Path) -> dict:
+    """Resolve the route for a peer action, including older File peers."""
+    try:
+        prior = _read_file(path)
+    except FileNotFoundError:
+        stored = peer_mailbox.return_route(path)
+        if stored is None:
+            raise
+        return stored
+    if prior.get("kind") == "peer" and "recipient" not in prior:
+        stored = peer_mailbox.return_route(path)
+        if stored is not None and stored != prior:
+            raise ValueError("peer return route identity conflict")
+    return prior
+
+
 def _project_peer_entry(path: Path, entry: dict) -> None:
     """Repair a missing view or a prior state of the same controlled request."""
     try:

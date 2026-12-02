@@ -48,6 +48,8 @@ SQLite 的不可变请求已包含回程所需的原发送者、接收者和作�
 
 数据库事务内只做本地操作。worker 用短写事务领取到期工作并记录领取代次，提交后才调用渠道。旧 worker 凭过期代次无法提交本地结果，已发起的渠道调用仍可能在租约到期后生效。接手的 worker 按冻结路由核验原尝试。回读证实已投递时，将事实记在原投递义务上。回读为空或本地确认丢失等情况仍无法确定渠道结果，保留 `verification_required` 或既有的 `explicit_unverified` 状态。派发后，只有渠道明确证明原尝试在产生任何外部写入前被拒绝，才能重试同一投递。发送前复核作用域、授权与原路由。恢复不能触发模型重新执行。[投递契约](../../../loopx/control_plane/collaboration/return_delivery.ts) · [渠道回读行为](../../../loopx/capabilities/manager_context/README.md)
 
+原 Chat 的可信登记和原会话路由回读由文件 owner 提供。同一 runtime 中其他 peer 库被独占或文件缺失时，已有 Chat 路由仍可读。本机 peer 回传从原请求行解析路由，并拒绝与之冲突的旧文件副本。
+
 ## 故障验收
 
 | 注入点 | 重启后必须观察到 |

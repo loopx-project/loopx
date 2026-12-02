@@ -518,6 +518,16 @@ def test_peer_request_rollback_leaves_no_route_or_receiver_entry(scenario, monke
     cli(root, registry, "reviewer", "report", "--request-id", rid, "--reply-text", "Review complete")
     assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
 
+    copied_route = owner / "roundtrips" / (rid + ".json")
+    canonical = peer_mailbox.return_route(copied_route)
+    copied_route.write_text(json.dumps({**canonical, "source_agent_id": "analyst"}))
+    failed = cli(root, registry, "builder", "read", ok=False)
+    assert "peer return route identity conflict" in failed["error"]
+    with pytest.raises(ValueError, match="peer return route identity conflict"):
+        consume_return(root, "delivery", "builder", rid, turn_instance_id="turn-route", disposition="accepted")
+    copied_route.unlink()
+    assert [item["request_id"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == [rid]
+
 
 def test_operation_replay_conflicts_and_independent_requests(scenario):
     root, registry, brief, _, _, _, parent = scenario

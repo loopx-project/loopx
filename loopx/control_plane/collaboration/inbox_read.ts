@@ -1,4 +1,4 @@
-import {peerMessage, peerMessageNames, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
+import {peerMessage, peerMessageNames, peerReturnRoute, updatePeerReceiver, withPeerMailbox} from "./inbox_sqlite_reader.ts";
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
@@ -179,7 +179,7 @@ function receiptState(root: string, row: JsonObject): JsonObject {
   const route = join(root, "roundtrips", id + ".json");
   const observation: JsonObject = {request: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref"]
     .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
-  route_present: present(route) || (row.source_kind === "peer" && peerMessage(route) !== null),
+  route_present: present(route) || (row.source_kind === "peer" && row.recipient === undefined && peerReturnRoute(id) !== null),
   decision: observe(join(root, "decisions", id + ".json")), conclusion: observe(join(folder, "conclusion.json"))};
   if (Object.hasOwn(row, "request_control")) {
     observation.request = row;
@@ -379,7 +379,12 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
       const reply = readRecord(join(replies, key + ".json")), inspected = inspectResult(source.root, row, key, reply);
       if (["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "recipient", "requester"].some(field => Object.hasOwn(row, field) && !equal(reply[field], row[field]))
           || reply.phase !== "conclusion" || !inspected) fail("peer reply identity conflict");
-      const route = readRecord(join(source.root, "roundtrips", String(row.request_id) + ".json"));
+      const routePath = join(source.root, "roundtrips", String(row.request_id) + ".json");
+      const canonicalRoute = conversation ? null : peerReturnRoute(requestId(row.request_id));
+      const route = canonicalRoute ?? readRecord(routePath);
+      if (canonicalRoute && present(routePath) && !equal(readRecord(routePath), canonicalRoute)) {
+        fail("peer return route identity conflict");
+      }
       if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
       if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
           || returnConsumed(source.root, key, row, reply, source.agent)) continue;

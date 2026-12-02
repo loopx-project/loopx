@@ -25,6 +25,7 @@ from .inbox import (
     _now,
     _read,
     _read_file,
+    _read_peer_return_route,
     _project_peer_entry,
     _request_lock,
     _root,
@@ -513,7 +514,7 @@ def consume_return(
         raise ValueError("peer result acknowledgement requires the current Turn identity")
     if disposition not in {"accepted", "deferred", "rejected"}:
         raise ValueError("peer result acknowledgement requires accepted, deferred, or rejected disposition")
-    route = _read(_root(root) / "roundtrips" / (_request_id(request_id) + ".json"))
+    route = _read_peer_return_route(_root(root) / "roundtrips" / (_request_id(request_id) + ".json"))
     if "recipient" in route:
         return _consume_original_conversation_return(root, route, goal_id, agent_id, scope, result_key,
             turn_instance_id=turn_instance_id, disposition=disposition, read_token=read_token)
@@ -882,7 +883,7 @@ def return_result(
     row = _entry(root, goal_id, agent_id, request_id, scope=scope)
     if row.get("source_kind") != "peer":
         raise ValueError("peer result requires a peer return route")
-    route = _read(_root(root) / "roundtrips" / (request_id + ".json"))
+    route = _read_peer_return_route(_root(root) / "roundtrips" / (request_id + ".json"))
     if route.get("kind") != "peer" or any(
         route.get(k) != row.get(k)
         for k in (
