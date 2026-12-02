@@ -768,6 +768,29 @@ def test_receipt_reentry_keeps_the_selected_work_outside_the_global_context_wind
             graph = dict(expected["graph"])
             assert graph.pop("result_writeback_guidance") == shared
             expected = {**expected, "graph": {**graph, "result_writeback_guidance_ref": reference}}
+        elif view["graph"].get("result_writeback_guidance_summary_only") is True:
+            cold_command = view["graph"]["result_writeback_guidance_cold_read_command"]
+            argv = shlex.split(cold_command)
+            read_args = ["explore", "turn-context", *identity, "--todo-id", target]
+            assert argv[argv.index("--registry"):] == [
+                "--registry", str(path), "--runtime-root", str(runtime), "--format", "json", *read_args,
+            ]
+            cold = run(project, runtime, path, *read_args)
+            assert cold["todo_id"] == target
+            graph = dict(expected["graph"])
+            for key in (
+                "result_writeback_guidance",
+                "linked_question_attachment_template",
+                "path_delta_attachment_template",
+                "result_attachment_template",
+                "optional_execution_observation_example",
+                "optional_measurement_example",
+                "optional_question_evolution_example",
+            ):
+                assert cold["graph"][key] == graph.pop(key)
+            graph["result_writeback_guidance_summary_only"] = True
+            graph["result_writeback_guidance_cold_read_command"] = cold_command
+            expected = {**expected, "graph": graph}
         assert view == expected
     opening = starting_page(project, runtime, path, turn, saved, monkeypatch)["content"]
     assert ("/content/graph/work_measurements/0" in opening) is enabled
