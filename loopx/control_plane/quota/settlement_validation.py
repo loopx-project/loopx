@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..todos.completion_validation_projection import (
     pending_completion_validation_todo,
 )
@@ -25,11 +25,22 @@ def qualified_open_todo_semantic_checkpoint(
     turn_id = identity.get("turn_instance_id")
     if not isinstance(turn_id, str) or not turn_id.strip():
         return False
-    return effect_runtime_result("settlement.open_todo_semantic_checkpoint", {
-        "identity": {"goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id,
-                     "turn_instance_id": turn_id},
-        "writeback": delivery_run,
-    }) is True
+    with effect_runtime_request_scope():
+        return (
+            effect_runtime_result(
+                "settlement.open_todo_semantic_checkpoint",
+                {
+                    "identity": {
+                        "goal_id": goal_id,
+                        "agent_id": agent_id,
+                        "todo_id": todo_id,
+                        "turn_instance_id": turn_id,
+                    },
+                    "writeback": delivery_run,
+                },
+            )
+            is True
+        )
 
 
 def _is_qualified_semantic_replan_writeback(

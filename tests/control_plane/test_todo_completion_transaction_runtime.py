@@ -357,3 +357,32 @@ def test_python_adapter_preserves_typed_rejection(monkeypatch) -> None:
             requested_has_successor=False,
             dry_run=False,
         )
+
+
+def test_reduce_todo_completion_transaction_enters_effect_runtime_request_scope(
+    monkeypatch,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return _commit_result()
+
+    monkeypatch.setattr(completion_transaction, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    result = completion_transaction.reduce_todo_completion_transaction(
+        todo={"status": "open"},
+        projection_source="materialized",
+        goal_id="goal-example",
+        todo_id="todo_example001",
+        completion_turn_key=None,
+        completion_identity_source=None,
+        no_followup=False,
+        requested_has_successor=False,
+        dry_run=False,
+    )
+
+    assert result["decision"] == "commit"
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

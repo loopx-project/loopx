@@ -6,7 +6,11 @@ from typing import Any, cast
 
 from collections.abc import Mapping
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..effect_runtime import (
+    EffectRuntimeRejected,
+    effect_runtime_request_scope,
+    effect_runtime_result,
+)
 from .contract import normalize_todo_id_list
 from ..content_digest import BARE_SHA256_PATTERN
 
@@ -514,6 +518,7 @@ def _valid_result(
     return _valid_reject_result(result)
 
 
+@effect_runtime_request_scope()
 def reduce_todo_completion_transaction(
     *,
     todo: Mapping[str, Any],

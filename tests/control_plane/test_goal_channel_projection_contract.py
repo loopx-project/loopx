@@ -9,7 +9,9 @@ import types
 
 import pytest
 
+from loopx.control_plane import effect_runtime
 from loopx.control_plane.goals import (
+    coordination_observation,
     goal_channel_projection as gcp,
     goal_channel_projection_contracts as gcp_contracts,
 )
@@ -278,3 +280,26 @@ def test_paired_origin_main_behavioral_parity(tmp_path: Path, monkeypatch: pytes
             runtime_root=tmp_path,
         )
         assert head_out == base_out
+
+
+def test_observe_goal_coordination_enters_effect_runtime_request_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    entered: list[bool] = []
+
+    def stub(_method: str, _params: dict[str, object]) -> object:
+        entered.append(effect_runtime._REQUEST_RUNTIME_REVISION.get() is not None)
+        return {}
+
+    monkeypatch.setattr(coordination_observation, "effect_runtime_result", stub)
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+    result = coordination_observation.observe_goal_coordination(
+        runtime_root=tmp_path,
+        goal_id="goal-example",
+    )
+
+    assert result["status"] == "unavailable"
+    assert entered == [True]
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

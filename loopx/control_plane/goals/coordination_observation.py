@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any
 
 from ..coordination.local_authority import LOCAL_AUTHORITY_SOURCES
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
 from ..runtime.time import now_local_iso
 
 
@@ -29,6 +29,7 @@ def coordination_authority_transition(observation: dict[str, Any]) -> dict[str, 
     return {"state": state}
 
 
+@effect_runtime_request_scope()
 def observe_goal_coordination(*, runtime_root: Any, goal_id: str) -> dict[str, Any]:
     try:
         root = Path(runtime_root)
