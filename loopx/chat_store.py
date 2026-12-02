@@ -32,6 +32,7 @@ from .chat.ingress import (
     SESSION_QUEUE_MAX_PENDING as SESSION_QUEUE_MAX_PENDING,
     SESSION_QUEUE_TTL_SECONDS as SESSION_QUEUE_TTL_SECONDS,
 )
+from .chat.ingress_common import QueuedTurnAttachmentRecoveryError
 from .control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
@@ -1235,7 +1236,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     turn.get("goal_instance_id") != admitted_goal_instance_id
                 ):
                     raise ValueError("queued Turn Goal instance does not match its Session")
-                self._recover_queued_turn_input(session_id, turn)
+                try:
+                    self._recover_queued_turn_input(session_id, turn)
+                except QueuedTurnAttachmentRecoveryError as exc:
+                    self._fail_unrecoverable_queued_turn(
+                        session_id,
+                        turn_id,
+                        error_code="queued_turn_attachments_invalid",
+                        error=str(exc),
+                    )
+                    continue
                 if host_claim_id:
                     now_text = utc_now()
                     # Share the Turn write lock that `begin_turn_interrupt`

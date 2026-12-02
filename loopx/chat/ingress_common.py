@@ -15,6 +15,21 @@ NONTERMINAL_TURN_STATES: frozenset[str] = frozenset(
 )
 
 
+class QueuedTurnAttachmentRecoveryError(ValueError):
+    """Raised when an unrecovered queued Turn carries non-list/non-object attachments."""
+
+
+def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:
+    """Return valid recoverable attachments or raise ``QueuedTurnAttachmentRecoveryError``."""
+    if value is None:
+        return None
+    if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+        return cast(list[dict[str, object]], value)
+    raise QueuedTurnAttachmentRecoveryError(
+        "queued Turn attachments must be null or a list of objects"
+    )
+
+
 def as_mapping(value: object) -> Mapping[str, object]:
     """Narrow an arbitrary JSON object to a read-only string-keyed mapping."""
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}

@@ -19,6 +19,7 @@ from .ingress_common import ConversationBindingsProtocol, as_int
 from .ingress_queue import (
     complete_recovered_terminalization as _complete_recovered_terminalization,
     create_queued_turn as _create_queued_turn,
+    fail_unrecoverable_queued_turn as _fail_unrecoverable_queued_turn,
     matched_discovered_turn as _matched_discovered_turn,
     mutate_queued_input as _mutate_queued_input,
     queue_steering_lock as _queue_steering_lock,
@@ -295,6 +296,24 @@ class ChatIngressStore:
     def _recover_queued_turn_input(self, session_id: str, turn: Mapping[str, object]) -> None:
         """Finish interrupted input IO under the caller's Session fence."""
         _recover_queued_turn_input(self, session_id, turn)
+
+    def _fail_unrecoverable_queued_turn(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        error_code: str,
+        error: str,
+    ) -> dict[str, object] | None:
+        """Quarantine one unrecoverable queued Turn while preserving its raw payload."""
+        return _fail_unrecoverable_queued_turn(
+            self,
+            session_id,
+            turn_id,
+            error_code=error_code,
+            error=error,
+            lock_fn=exclusive_file_lock,
+        )
 
     def create_ingress_receipt(
         self,

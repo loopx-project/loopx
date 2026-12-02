@@ -24,6 +24,7 @@ from loopx.chat.ingress_common import (
     AdmissionStoreProtocol,
     ConversationBindingsProtocol,
     IngressStoreHostProtocol,
+    QueuedTurnAttachmentRecoveryError,
 )
 from loopx.chat_store import ChatSessionStore
 
@@ -311,8 +312,10 @@ def test_recover_queued_turn_input_preserves_valid_and_rejects_malformed_attachm
     assert store.release_active_turn(sid, valid_tid)
     store.update_turn(sid, valid_tid, status="completed")
 
-    # 2) Interrupted write with non-empty non-list or non-dict attachments fails closed BEFORE
-    # writing messages.jsonl or turn.queued, keeping the turn queued/pending recovery.
+    # 2) Pre-transcript interrupted turn with malformed non-list/non-dict attachments:
+    # direct recovery fails closed BEFORE writing messages.jsonl or turn.queued, while
+    # claim_next_queued_turn quarantines that turn to a readable failed state preserving
+    # the raw attachment payload without blocking subsequent claims.
     for idx, bad_att in enumerate(({"name": "legacy-att"}, "persisted.txt", ["bad-item"])):
         queued, _ = store.create_queued_turn(
             sid,
@@ -326,16 +329,37 @@ def test_recover_queued_turn_input_preserves_valid_and_rejects_malformed_attachm
         raw_turn["attachments"] = bad_att
         turn_path.write_text(json.dumps(raw_turn), encoding="utf-8")
         messages_path = store._session_dir(sid) / "messages.jsonl"
+        filtered_rows = [
+            row
+            for row in (
+                json.loads(line)
+                for line in messages_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+            if row.get("turn_id") != tid
+        ]
+        messages_path.write_text(
+            "".join(json.dumps(row) + "\n" for row in filtered_rows),
+            encoding="utf-8",
+        )
         prior_msgs = messages_path.read_text(encoding="utf-8")
         store._event_path(sid, tid).unlink()
-        with pytest.raises(ValueError, match="attachments"):
-            store.claim_next_queued_turn(sid, host_claim_id=f"claim-bad-{idx}")
+        with pytest.raises(QueuedTurnAttachmentRecoveryError, match="attachments"):
+            store._recover_queued_turn_input(sid, raw_turn)
         assert messages_path.read_text(encoding="utf-8") == prior_msgs
         assert not store._event_path(sid, tid).exists()
+        assert store.claim_next_queued_turn(sid, host_claim_id=f"claim-bad-{idx}") is None
+        assert messages_path.read_text(encoding="utf-8") == prior_msgs
         reloaded = store.load_turn(sid, tid)
-        assert reloaded is not None and reloaded["status"] == "queued"
-        # Clean up this bad turn so subsequent iterations inspect the next fixture cleanly.
-        store.update_turn(sid, tid, status="failed", error_code="test_cleanup")
+        assert reloaded is not None
+        assert reloaded["status"] == "failed"
+        assert reloaded["error_code"] == "queued_turn_attachments_invalid"
+        assert reloaded["attachments"] == bad_att
+        assert reloaded["completed_at"] is not None
+        events = store.events_after(sid, tid, None)
+        assert [e.get("kind") for e in events] == ["turn.failed"]
+        assert events[0]["payload"]["error_code"] == "queued_turn_attachments_invalid"
+        assert store.claim_next_queued_turn(sid, host_claim_id=f"claim-bad-retry-{idx}") is None
 
     # 3) Interrupted event flush when messages.jsonl already recorded the input replays cleanly.
     legacy_att: object = {"name": "legacy-att"}
@@ -373,3 +397,214 @@ def test_recover_queued_turn_input_preserves_valid_and_rejects_malformed_attachm
         store.queued_turns(sid, strict=True)
     failed_map = getattr(store, "_last_read_error_paths", None)
     assert isinstance(failed_map, dict) and failed_map.get(sid) == corrupt_path
+
+
+def _seed_dual_queued_turns_with_malformed_head(
+    runtime: Path,
+    *,
+    session_label: str,
+    legacy_attachment: dict[str, object],
+    remove_messages_file: bool = False,
+) -> tuple[str, str, str]:
+    store = ChatSessionStore(runtime, startup_maintenance=False)
+    session = store.create_session(
+        goal_id=f"g-{session_label}",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id=f"thread-{session_label}",
+    )
+    sid = str(session["session_id"])
+    first, _ = store.create_queued_turn(
+        sid,
+        client_turn_id=f"{session_label}-first",
+        message="legacy malformed head",
+        origin="web",
+    )
+    first_id = str(first["turn_id"])
+    second, _ = store.create_queued_turn(
+        sid,
+        client_turn_id=f"{session_label}-second",
+        message="valid follow-up",
+        origin="web",
+    )
+    second_id = str(second["turn_id"])
+
+    # Simulate pre-transcript interruption on the 1st turn with a legacy non-list attachment
+    # object and default no-expiry (expires_at=None).
+    first_path = store._turn_path(sid, first_id)
+    raw_first = json.loads(first_path.read_text(encoding="utf-8"))
+    raw_first["attachments"] = legacy_attachment
+    raw_first["created_at"] = "2026-11-27T10:00:00Z"
+    raw_first["expires_at"] = None
+    first_path.write_text(json.dumps(raw_first), encoding="utf-8")
+
+    second_path = store._turn_path(sid, second_id)
+    raw_second = json.loads(second_path.read_text(encoding="utf-8"))
+    raw_second["created_at"] = "2026-11-27T10:00:01Z"
+    second_path.write_text(json.dumps(raw_second), encoding="utf-8")
+
+    store._event_path(sid, first_id).unlink()
+    messages_path = store._session_dir(sid) / "messages.jsonl"
+    if remove_messages_file:
+        messages_path.unlink()
+    else:
+        kept = [
+            row
+            for row in (
+                json.loads(line)
+                for line in messages_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+            if row.get("turn_id") != first_id
+        ]
+        messages_path.write_text(
+            "".join(json.dumps(row) + "\n" for row in kept),
+            encoding="utf-8",
+        )
+    return sid, first_id, second_id
+
+
+@pytest.mark.parametrize("host_claim_id", [None, "claim-dual-host"])
+def test_malformed_legacy_head_quarantines_and_advances_next_valid_turn(
+    tmp_path: Path,
+    host_claim_id: str | None,
+) -> None:
+    runtime = tmp_path / "runtime"
+    legacy_att: dict[str, object] = {"name": "legacy-note.txt", "mime_type": "text/plain"}
+    sid, first_id, second_id = _seed_dual_queued_turns_with_malformed_head(
+        runtime,
+        session_label="dual-claim",
+        legacy_attachment=legacy_att,
+    )
+
+    reopened = ChatSessionStore(runtime, startup_maintenance=False)
+    claimed = reopened.claim_next_queued_turn(sid, host_claim_id=host_claim_id)
+    assert claimed is not None and str(claimed["turn_id"]) == second_id
+
+    quarantined = reopened.load_turn(sid, first_id)
+    assert quarantined is not None
+    assert quarantined["status"] == "failed"
+    assert quarantined["error_code"] == "queued_turn_attachments_invalid"
+    assert quarantined["error"] == "queued Turn attachments must be null or a list of objects"
+    assert quarantined["completed_at"] is not None
+    assert quarantined["attachments"] == legacy_att
+
+    first_events = reopened.events_after(sid, first_id, None)
+    assert [e.get("kind") for e in first_events] == ["turn.failed"]
+    assert first_events[0]["payload"] == {
+        "error_code": "queued_turn_attachments_invalid",
+        "message": "queued Turn attachments must be null or a list of objects",
+    }
+    user_messages = [m for m in reopened.messages(sid) if m.get("role") == "user"]
+    assert [m.get("turn_id") for m in user_messages] == [second_id]
+    assert reopened.queued_turns(sid) == []
+    session = reopened.load_session(sid)
+    assert session is not None and session.get("active_turn_id") == second_id
+
+    assert reopened.release_active_turn(sid, second_id)
+    reopened.update_turn(sid, second_id, status="completed")
+    assert reopened.claim_next_queued_turn(sid, host_claim_id=host_claim_id) is None
+
+
+def test_malformed_legacy_head_allows_cancel_receipt_and_unblocks_next_valid_turn(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    legacy_att: dict[str, object] = {"name": "legacy-cancel.txt", "id": "legacy-1"}
+    sid, first_id, second_id = _seed_dual_queued_turns_with_malformed_head(
+        runtime,
+        session_label="dual-cancel",
+        legacy_attachment=legacy_att,
+    )
+
+    reopened = ChatSessionStore(runtime, startup_maintenance=False)
+    # Editing an unrecoverable pre-transcript turn still fails closed without dropping attachments.
+    with pytest.raises(QueuedTurnAttachmentRecoveryError, match="attachments"):
+        reopened.mutate_queued_input(
+            sid,
+            first_id,
+            {
+                "action": "edit",
+                "expected_revision": 0,
+                "operation_id": "edit-bad-1",
+                "message": "edited text",
+            },
+        )
+    untouched = reopened.load_turn(sid, first_id)
+    assert untouched is not None and untouched["status"] == "queued"
+    assert untouched["attachments"] == legacy_att
+
+    cancel_req: dict[str, object] = {
+        "action": "cancel",
+        "expected_revision": 0,
+        "operation_id": "cancel-bad-1",
+    }
+    receipt = reopened.mutate_queued_input(sid, first_id, cancel_req)
+    assert receipt == {
+        "session_id": sid,
+        "queued_turn_id": first_id,
+        "operation_id": "cancel-bad-1",
+        "action": "cancel",
+        "input_revision": 1,
+        "status": "applied",
+    }
+    # Replaying the same cancellation identity is idempotent.
+    assert reopened.mutate_queued_input(sid, first_id, cancel_req) == receipt
+
+    cancelled = reopened.load_turn(sid, first_id)
+    assert cancelled is not None
+    assert cancelled["status"] == "interrupted"
+    assert cancelled["input_revision"] == 1
+    assert cancelled["completed_at"] is not None
+    assert cancelled["attachments"] == legacy_att
+    assert "_queue_mutation" not in cancelled
+    ops = cancelled.get("_queue_operations")
+    assert isinstance(ops, list) and len(ops) == 1 and ops[0]["operation_id"] == "cancel-bad-1"
+
+    first_events = reopened.events_after(sid, first_id, None)
+    assert [e.get("kind") for e in first_events] == ["turn.interrupted"]
+    assert first_events[0]["payload"] == {
+        "reason": "queued_input_cancelled",
+        "operation_id": "cancel-bad-1",
+    }
+    user_messages = [m for m in reopened.messages(sid) if m.get("role") == "user"]
+    assert [m.get("turn_id") for m in user_messages] == [second_id]
+    assert [t["turn_id"] for t in reopened.queued_turns(sid)] == [second_id]
+
+    claimed = reopened.claim_next_queued_turn(sid, host_claim_id="claim-after-cancel")
+    assert claimed is not None and str(claimed["turn_id"]) == second_id
+
+
+def test_malformed_legacy_head_cancel_recovers_pending_mutation_without_messages_file(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    legacy_att: dict[str, object] = {"name": "legacy-crash-retry.txt"}
+    sid, first_id, _second_id = _seed_dual_queued_turns_with_malformed_head(
+        runtime,
+        session_label="cancel-retry",
+        legacy_attachment=legacy_att,
+        remove_messages_file=True,
+    )
+    reopened = ChatSessionStore(runtime, startup_maintenance=False)
+    first_path = reopened._turn_path(sid, first_id)
+    pending = json.loads(first_path.read_text(encoding="utf-8"))
+    pending["_queue_mutation"] = {
+        "action": "cancel",
+        "expected_revision": 0,
+        "operation_id": "cancel-resume-1",
+        "input_revision": 1,
+    }
+    first_path.write_text(json.dumps(pending), encoding="utf-8")
+
+    receipt = reopened.mutate_queued_input(
+        sid,
+        first_id,
+        {"action": "cancel", "expected_revision": 0, "operation_id": "cancel-resume-1"},
+    )
+    assert receipt["status"] == "applied" and receipt["input_revision"] == 1
+    cancelled = reopened.load_turn(sid, first_id)
+    assert cancelled is not None
+    assert cancelled["status"] == "interrupted"
+    assert cancelled["attachments"] == legacy_att
+    assert not (reopened._session_dir(sid) / "messages.jsonl").exists()

@@ -16,10 +16,12 @@ from .ingress_common import (
     IngressStoreHostProtocol,
     LockFileFn,
     NONTERMINAL_TURN_STATES,
+    QueuedTurnAttachmentRecoveryError,
     as_dict,
     as_mapping,
     is_valid_turn_record,
     read_chat_json,
+    validate_recoverable_attachments,
 )
 
 
@@ -228,6 +230,7 @@ def _apply_queued_input_message_patch(
     receipt: Mapping[str, object],
     message_patch: Mapping[str, object],
     lock_fn: LockFileFn,
+    allow_missing_transcript: bool = False,
 ) -> None:
     from ..chat_store import _read_jsonl
     from ..file_lock import write_bytes_atomic
@@ -238,6 +241,8 @@ def _apply_queued_input_message_patch(
             _read_jsonl(messages_path, raise_on_error=True, strict=True),
         )
         matches = [r for r in rows if r.get("turn_id") == turn_id and r.get("role") == "user"]
+        if not matches and allow_missing_transcript:
+            return
         if len(matches) != 1:
             raise OSError("Original queued input is unavailable")
         row = matches[0]
@@ -289,8 +294,19 @@ def mutate_queued_input(
             raise RuntimeError(str(plan["error_code"]))
         receipt = as_dict(plan["receipt"])
         if plan["action"] == "apply":
+            allow_missing_transcript = False
             if turn.get("_queue_mutation") is None:
-                host._recover_queued_turn_input(session_id, turn)
+                try:
+                    host._recover_queued_turn_input(session_id, turn)
+                except QueuedTurnAttachmentRecoveryError:
+                    if receipt.get("action") != "cancel":
+                        raise
+                    allow_missing_transcript = True
+            elif receipt.get("action") == "cancel":
+                try:
+                    validate_recoverable_attachments(turn.get("attachments"))
+                except QueuedTurnAttachmentRecoveryError:
+                    allow_missing_transcript = True
             path = host._turn_path(session_id, turn_id)
             # The receipt precedes all other writes. A partial write stays
             # reserved, including across process death; only this identity
@@ -309,6 +325,7 @@ def mutate_queued_input(
                 receipt=receipt,
                 message_patch=as_mapping(plan["message_patch"]),
                 lock_fn=lock_fn,
+                allow_missing_transcript=allow_missing_transcript,
             )
             event = as_mapping(plan["event"])
             event_kind = str(event["kind"])
@@ -660,14 +677,7 @@ def recover_queued_turn_input(
             raise ValueError("queued Turn has ambiguous input messages")
         require_matching_message_replay(inputs[0], expected)
     else:
-        if expected_attachments is None:
-            attachments: list[dict[str, object]] | None = None
-        elif isinstance(expected_attachments, list) and all(
-            isinstance(item, dict) for item in expected_attachments
-        ):
-            attachments = cast(list[dict[str, object]], expected_attachments)
-        else:
-            raise ValueError("queued Turn attachments must be null or a list of objects")
+        attachments = validate_recoverable_attachments(expected_attachments)
         host.append_message(
             session_id,
             message_id="queue." + turn_id,
@@ -678,3 +688,38 @@ def recover_queued_turn_input(
             attachments=attachments,
         )
     host.append_event(session_id, turn_id, kind="turn.queued", payload={"delivery_mode": "session_queue"})
+
+
+def fail_unrecoverable_queued_turn(
+    host: IngressStoreHostProtocol,
+    session_id: str,
+    turn_id: str,
+    *,
+    error_code: str,
+    error: str,
+    lock_fn: LockFileFn,
+) -> dict[str, object] | None:
+    """Quarantine one unrecoverable queued Turn while preserving its raw payload."""
+    from ..chat_store import _atomic_write_json, utc_now
+
+    path = host._turn_path(session_id, turn_id)
+    with lock_fn(path, agent_id="loopx-chat", operation="fail_unrecoverable_queued_chat_turn"):
+        current = host.load_turn(session_id, turn_id)
+        if current is None or current.get("status") != "queued":
+            return None
+        completed = utc_now()
+        current.update({
+            "status": "failed",
+            "error_code": error_code,
+            "error": error,
+            "completed_at": completed,
+            "last_activity_at": completed,
+        })
+        _atomic_write_json(path, current, preserve_mode=True)
+        payload: dict[str, object] = {"error_code": error_code, "message": error}
+        if not any(
+            event.get("kind") == "turn.failed" and event.get("payload") == payload
+            for event in host.events_after(session_id, turn_id, None)
+        ):
+            host.append_event(session_id, turn_id, kind="turn.failed", payload=payload)
+        return current
