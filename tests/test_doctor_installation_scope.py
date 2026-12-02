@@ -643,6 +643,7 @@ def test_runtime_distribution_only_defers_for_matching_meta(
     ("requirement", "provided_extra", "constrained"),
     [
         (None, None, False),
+        (b"loopx-core==2.4.1\nSummary: \xff", None, True),
         ("loopx-core", None, False),
         ("loopx-core-tools==2.4.1", None, False),
         ("loopx-core==2.4.1", None, True),
@@ -657,7 +658,7 @@ def test_runtime_distribution_only_defers_for_matching_meta(
 def test_core_install_detects_reverse_dependency_from_installed_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    requirement: str | None,
+    requirement: str | bytes | None,
     provided_extra: str | None,
     constrained: bool,
 ) -> None:
@@ -669,11 +670,9 @@ def test_core_install_detects_reverse_dependency_from_installed_metadata(
         peer = tmp_path / "loopx_workspace-2.4.1.dist-info"
         peer.mkdir()
         optional_feature = f"Provides-Extra: {provided_extra}\n" if provided_extra else ""
-        (peer / "METADATA").write_text(
-            "Metadata-Version: 2.1\nName: loopx-workspace\nVersion: 2.4.1\n"
-            f"{optional_feature}Requires-Dist: {requirement}\n",
-            encoding="utf-8",
-        )
+        header = f"Metadata-Version: 2.1\nName: loopx-workspace\nVersion: 2.4.1\n{optional_feature}Requires-Dist: "
+        raw = requirement if isinstance(requirement, bytes) else requirement.encode("utf-8")
+        (peer / "METADATA").write_bytes(header.encode("utf-8") + raw + b"\n")
     monkeypatch.setattr(doctor, "_python_distribution_owning_module", lambda _: PathDistribution(core))
     monkeypatch.setattr(python_install_owner, "distributions", lambda: distributions(path=[str(tmp_path)]))
 
