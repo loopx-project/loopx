@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from loopx.canary import runner
 from loopx.canary.planner import REPO_ROOT
 from loopx.canary.premerge import _gate_status, _run_gate_check, downgrade_inherited_baseline_failures
 from loopx.canary.runner import run_canary_smoke_check
@@ -47,6 +48,41 @@ def test_timeout_retains_bounded_utf8_diagnostics(tmp_path: Path, entrypoint: st
     assert result["returncode"] is None
     assert result["stdout_tail"] == ("🔎" * 900 + "validation started\n")[-800:]
     assert result["stderr_tail"] == "正在校验\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group cleanup observation")
+def test_timeout_retains_evidence_when_group_exit_is_unconfirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = tmp_path / "examples" / "timeout.py"
+    script.parent.mkdir()
+    script.write_text(
+        "import time\n"
+        "print('validation started', flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_path))
+    terminate = runner.terminate_process_tree
+
+    def unconfirmed(process, grace_seconds):
+        # Retire the actual test process before simulating an unavailable
+        # observation, so the retained fixture is safe for pytest to remove.
+        terminate(process, grace_seconds)
+        raise TimeoutError("process group exit could not be confirmed")
+
+    monkeypatch.setattr(runner, "terminate_process_tree", unconfirmed)
+    result = run_canary_smoke_check(
+        {"command": "python3 examples/timeout.py"}, repo_root=tmp_path, timeout_seconds=2,
+    )
+
+    assert result["status"] == "timed_out"
+    assert result["ok"] is False and result["returncode"] is None
+    assert result["stdout_tail"] == "validation started\n"
+    fixture_root, = tmp_path.glob("loopx-smoke-*")
+    assert fixture_root.is_dir()
+    assert str(fixture_root) in result["reason"]
+    assert "process group exit could not be confirmed" in result["reason"]
 
 
 @pytest.mark.parametrize(

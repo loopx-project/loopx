@@ -496,6 +496,7 @@ def _run_check(
     started = time.monotonic()
     launch_error: OSError | None = None
     cleanup_error: str | None = None
+    retain_fixture = False
     root = Path(tempfile.mkdtemp(prefix="loopx-smoke-"))
     try:
         try:
@@ -534,25 +535,38 @@ def _run_check(
             except OSError as exc:
                 launch_error = exc
             else:
-                with process:
+                try:
+                    stdout, stderr = process.communicate(timeout=timeout_seconds)
+                except BaseException as interrupted:
+                    # A failed or interrupted shutdown leaves the fixture
+                    # available to any children whose exit is still uncertain.
+                    retain_fixture = True
                     try:
-                        stdout, stderr = process.communicate(timeout=timeout_seconds)
-                    except BaseException:
-                        # Deadline/cancellation must stop the owned children
-                        # before deleting their fixture, even after leader exit.
-                        # Reuse OS transport; keep the caller's existing budget.
                         terminate_process_tree(process, grace_seconds=0)
-                        raise
+                    except (OSError, RuntimeError) as error:
+                        cleanup_error = f"command cleanup failed; retained {root}: {error}"
+                        interrupted.add_note(cleanup_error)
+                    else:
+                        retain_fixture = False
+                    raise
+                else:
                     completed = subprocess.CompletedProcess(
                         normalized["argv"], process.returncode, stdout, stderr,
                     )
+                finally:
+                    # The Popen context manager also waits for the process.
+                    # After uncertain shutdown, a pipe reader can still own
+                    # its stream. Leave that stream to its process.
+                    if not retain_fixture:
+                        for pipe in (process.stdout, process.stderr):
+                            if pipe is not None:
+                                pipe.close()
         finally:
-            try:
-                _remove_fixture_root(root)
-            except (OSError, RuntimeError, ValueError) as error:
-                # Retain the owned namespace if shutdown cannot be proved.
-                # Do not mask the check with unconditional second deletion.
-                cleanup_error = f"fixture cleanup failed; retained {root}: {error}"
+            if not retain_fixture:
+                try:
+                    _remove_fixture_root(root)
+                except (OSError, RuntimeError, ValueError) as error:
+                    cleanup_error = f"fixture cleanup failed; retained {root}: {error}"
 
     except subprocess.TimeoutExpired as exc:
         result.update(
