@@ -5,6 +5,9 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+from ..control_plane.presentation.global_manager_contract import (
+    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
+)
 from ..goal_portfolio import build_goal_portfolio, render_goal_portfolio
 from ..global_risks import (
     build_global_risks,
@@ -29,7 +32,10 @@ from .global_lifecycle import (
     render_global_lifecycle_markdown,
 )
 
-from .summary_all_registration import register_summary_all_command as register_summary_all_command
+from .summary_all_registration import (
+    GLOBAL_LIFECYCLE_SUBCOMMAND,
+    register_summary_all_command as register_summary_all_command,
+)
 
 
 PrintPayload = Callable[
@@ -53,7 +59,7 @@ def handle_summary_all_command(
         "global-gates",
         "global-todos",
         "global-risks",
-        "global-lifecycle",
+        GLOBAL_LIFECYCLE_SUBCOMMAND,
     }:
         return None
     if args.command == "goal-portfolio":
@@ -85,7 +91,7 @@ def handle_summary_all_command(
             }
         print_payload(payload, output_format(args), render_goal_portfolio)
         return 0 if payload.get("ok") else 1
-    if args.command == "global-lifecycle":
+    if args.command == GLOBAL_LIFECYCLE_SUBCOMMAND:
         phases = list(getattr(args, "lifecycle_phases", None) or [])
         try:
             payload = build_global_lifecycle(
@@ -150,7 +156,7 @@ def handle_summary_all_command(
     except Exception as exc:
         payload = {
             "ok": False,
-            "schema_version": "global_manager_command_response_v0",
+            "schema_version": GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION,
             "request": {
                 "schema_version": "global_manager_command_request_v0",
                 "command": "/loopx-global-summary",

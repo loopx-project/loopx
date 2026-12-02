@@ -55,8 +55,12 @@ CHAT_SESSION_MODES = ("managed_runtime", "attached_host")
 CHAT_SESSION_MODE_MANAGED = CHAT_SESSION_MODES[0]
 CHAT_SESSION_MODE_ATTACHED = CHAT_SESSION_MODES[1]
 RESUMABLE_SESSION_STATES = {"ready", "busy", "stale", "resuming"}
-TERMINAL_TURN_STATES = {"completed", "interrupted", "timed_out", "failed"}
-TERMINAL_EVENT_KINDS = {"turn.completed", "turn.failed", "turn.interrupted"}
+TERMINAL_EVENT_BY_TURN_STATE = {
+    "completed": "turn.completed", "interrupted": "turn.interrupted",
+    "failed": "turn.failed", "timed_out": "turn.failed",
+}
+TERMINAL_TURN_STATES = set(TERMINAL_EVENT_BY_TURN_STATE)
+TERMINAL_EVENT_KINDS = set(TERMINAL_EVENT_BY_TURN_STATE.values())
 REPLAY_ONLY_EVENT_KINDS = {"answer.delta", "assistant.delta", "agent.phase", "turn.activity"}
 
 _SESSION_RELEASE_UNSET = object()
@@ -479,7 +483,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
     def update_session(self, session_id: str, *, expected_statuses: set[str] | None = None,
                        expected_upstream_thread_id: str | None = None, metadata_review: bool = False,
-                       quota_recovery: bool = False,
+                       quota_recovery: bool = False, preparation_recovery_attempt: int | None = None,
                        answer_review_admission: bool = False,
                        **changes: Any) -> dict[str, Any]:
         with self._locked_session_path(session_id, "update_chat_session") as path:
@@ -523,16 +527,21 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 active = self.load_turn(session_id, payload["active_turn_id"]) if payload.get("active_turn_id") else None
                 endpoint = changes.get("agent_id")
                 history = changes.get("upstream_context_history") or []
+                preparation_route = (
+                    type(preparation_recovery_attempt) is int and 1 <= preparation_recovery_attempt <= 3
+                    and payload.get("steward_context") is not None and active is not None
+                    and str(active.get("client_turn_id")).endswith(f"-preparation-{preparation_recovery_attempt}")
+                )
                 if (expected_upstream_thread_id is None or not _session_channel(payload).startswith("manager")
                         or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED or payload.get("managed_agent_id")
                         or payload.get("upstream_mode") not in {"default", "chat"}
                         or not active or active.get("status") != "queued" or active.get("upstream_turn_id")
                         or active.get("origin") == "native_loopx"
                         or answer_review_admission and changes.get("answer_review") is not True
-                        or ("-recovery-" in str(active.get("client_turn_id")) and not ((metadata_review or quota_recovery or answer_review_admission)
+                        or ("-recovery-" in str(active.get("client_turn_id")) and not preparation_route and not ((metadata_review or quota_recovery or answer_review_admission)
                             and payload.get("steward_context") is not None and endpoint == "codex"
                             and str(active.get("client_turn_id")).endswith(
-                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else "-quota-1")))
+                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else ("-quota-1", "-quota-2"))))
                         or allocation["selection_policy"] != "flexible"
                         or allocation["configured_endpoint"] not in {"antigravity", "codex"}
                         or set(allocation["eligible_endpoints"]) != {"antigravity", "codex"}
@@ -793,6 +802,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         origin: str | None = None,
         message_id: str | None = None,
         goal_draft: dict[str, Any] | None = None,
+        return_dispatch_provider: str | None = None,
     ) -> dict[str, Any]:
         """Append a message, or return an identical explicit-ID retry.
 
@@ -813,6 +823,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"origin": _opaque_id(origin, field="origin")} if origin else {}),
             **({"attachments": attachments} if attachments else {}),
             **({"goal_draft": goal_draft} if goal_draft and role == "agent" else {}),
+            # Provenance of the first insertion. An explicit-ID replay returns
+            # the original row, including the absence of this field on upgrade.
+            **({"return_dispatch_provider": _opaque_id(return_dispatch_provider, field="return_dispatch_provider")}
+               if return_dispatch_provider and origin == "manager_followup" and role == "agent" else {}),
             "created_at": utc_now(),
         }
         with exclusive_file_lock(path, agent_id="loopx-chat", operation="append_chat_message"):

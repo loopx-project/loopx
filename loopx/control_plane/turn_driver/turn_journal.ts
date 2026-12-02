@@ -274,6 +274,35 @@ function stringifyPhase(value: unknown): string {
   return String(value);
 }
 
+function nonEmptyString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function isTodolessAutonomousReplanJournal(journal: JsonObject): boolean {
+  const receipt = asObject(journal.receipt);
+  const lineage = asObject(receipt.lineage);
+  const plan = asObject(journal.plan);
+  const identity = asObject(asObject(asObject(plan.transaction).settlement_plan).identity);
+  const workContract = asObject(plan.work_contract);
+  const route = asObject(plan.route);
+  const envelopeAction = asObject(asObject(plan.turn_envelope).action);
+  if (
+    nonEmptyString(lineage.todo_id) ||
+    nonEmptyString(identity.todo_id) ||
+    Boolean(workContract.selected_todo) ||
+    Boolean(route.selected_todo) ||
+    Boolean(envelopeAction.selected_todo)
+  ) {
+    return false;
+  }
+  const obligation = asObject(workContract.autonomous_replan_obligation);
+  return Boolean(
+    nonEmptyString(lineage.replan_obligation_id) ||
+      (identity.binding_kind === "autonomous_replan" && nonEmptyString(identity.replan_obligation_id)) ||
+      nonEmptyString(obligation.obligation_id),
+  );
+}
+
 function recoveryResumePhase(
   journal: JsonObject,
   completedPhases: string[],
@@ -284,10 +313,13 @@ function recoveryResumePhase(
   const validationStage = typeof journal.validation_stage === "string"
     ? journal.validation_stage
     : "";
+  const taskValidation = asObject(journal.task_validation);
   if (
     journalStatus === "failed" &&
     failedPhase === "validation" &&
-    validationStage !== "task_postcondition"
+    (validationStage !== "task_postcondition" ||
+      (isTodolessAutonomousReplanJournal(journal) &&
+        taskValidation.status === "failed"))
   ) {
     return "host_execute";
   }

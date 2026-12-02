@@ -4,9 +4,11 @@ import argparse
 from collections.abc import Callable
 
 
+GLOBAL_LIFECYCLE_SUBCOMMAND = "global-lifecycle"
+
 GLOBAL_READ_COMMANDS = frozenset({
     "goal-portfolio", "global-summary", "global-gates", "global-todos", "global-risks",
-    "global-lifecycle",
+    GLOBAL_LIFECYCLE_SUBCOMMAND,
 })
 
 
@@ -117,7 +119,7 @@ def register_summary_all_command(
     )
 
     lifecycle_parser = subparsers.add_parser(
-        "global-lifecycle",
+        GLOBAL_LIFECYCLE_SUBCOMMAND,
         help=(
             "Read a public-safe cross-Goal lifecycle board (phases, milestones, "
             "blocking guards, next transition) from existing status projections."

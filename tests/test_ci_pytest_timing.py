@@ -669,6 +669,99 @@ def test_session_deadline_flushes_partial_junit_and_in_flight_diagnostics(
     assert report["finished_cases"] == 1
 
 
+def test_a_deadline_interrupted_case_is_not_published_as_a_weight(tmp_path):
+    """A case stopped mid-flight must not overwrite its own real cost.
+
+    The cooperative deadline ends the session while cases are still running.
+    Those cases have still delivered the phase reports they reached, and a
+    blocked case usually delivers only a sub-second `setup`. The merge replaces
+    an observed entry outright, so publishing that partial would replace a slow
+    case's measured cost with its setup time, and the next split would
+    under-weight it again on every run that gets interrupted.
+
+    The check follows the real path: run both cases under a short deadline,
+    then invoke the merge CLI the workflow uses and assert the long case keeps
+    its previous weight while the case that genuinely completed is updated.
+    """
+    import importlib.util
+
+    (tmp_path / "test_subject.py").write_text(
+        "import time\nfrom pathlib import Path\n"
+        "def test_quick():\n"
+        "    Path('quick.done').touch()\n"
+        "def test_slow():\n"
+        "    waited = 0.0\n"
+        "    while not Path('quick.done').exists() and waited < 5.0:\n"
+        "        time.sleep(0.02)\n"
+        "        waited += 0.02\n"
+        "    time.sleep(25)\n",
+        encoding="utf-8",
+    )
+    durations_out = tmp_path / "shard_durations.json"
+    log = tmp_path / "deadline.log"
+    with log.open("w") as output:
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", "-v", "-n", "2",
+                "-p", "scripts.ci.pytest_timing",
+                "--ci-session-deadline", "3",
+                "--ci-durations-out", str(durations_out),
+            ],
+            cwd=tmp_path,
+            env=environment(),
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            timeout=60,
+            check=False,
+        )
+    text = log.read_text()
+    assert result.returncode == 2, text
+    # The blocked case really was running when the deadline hit, or the test
+    # would pass without ever exercising the partial-phase path.
+    assert (tmp_path / "quick.done").exists(), text
+    assert durations_out.is_file(), "the shard must still publish what it did finish"
+
+    published = json.loads(durations_out.read_text(encoding="utf-8"))
+    interrupted = [key for key in published if key.endswith("::test_slow")]
+    assert not interrupted, (
+        "a case the deadline interrupted was published as a weight: "
+        f"{[(key, published[key]) for key in interrupted]}"
+    )
+    quick = [key for key in published if key.endswith("::test_quick")]
+    assert quick, published
+    assert 0 < published[quick[0]] < 5, published
+
+    # Feed the merge the artifact shape the workflow produces, with a previous
+    # estimate that already knows the slow case costs 20 seconds.
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(
+        json.dumps({"test_subject.py::test_slow": 20.0, "test_subject.py::test_quick": 99.0}),
+        encoding="utf-8",
+    )
+    merge_dir = tmp_path / "durations" / "python-durations-shard-1"
+    merge_dir.mkdir(parents=True)
+    (merge_dir / ".test_durations.shard").write_text(
+        durations_out.read_text(encoding="utf-8"), encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location(
+        "merge_test_durations", ROOT / "scripts/ci/merge_test_durations.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    merged_path = tmp_path / "merged.json"
+    assert module.main([
+        "--inputs-dir", str(tmp_path / "durations"),
+        "--previous", str(baseline),
+        "--output", str(merged_path),
+    ]) == 0
+
+    merged = json.loads(merged_path.read_text(encoding="utf-8"))
+    assert merged["test_subject.py::test_slow"] == 20.0, (
+        "the merge dropped the previous weight for an interrupted case: "
+        f"{merged.get('test_subject.py::test_slow')}"
+    )
+    assert merged["test_subject.py::test_quick"] < 5, merged
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descendant ps inspection")
 def test_stall_snapshot_reports_descendant_child_process_basename_without_argv(tmp_path):
     (tmp_path / "test_subject.py").write_text(

@@ -174,6 +174,17 @@ flowchart TD
 
 **方案 A 与 C1 上下文补读。** [方案 A](monorepo-distribution-split-v0.zh-CN.md#产品与-benchmark-执行) 将 Explore 编排、分支规划和回放放入同版 Research wheel。小内核负责既有的 `explore turn-context` 读取，包括有界证据投影、来源 Goal 与 Agent 校验及按修订版本分页。[C1](controller-executor-unified-contract-v0.zh-CN.md#9-验证与验收) 新 Turn 和已保存的 Turn 命令在安装、卸载和重装时共用此读者。Research wheel 未就绪时仍可读取原有范围内的证据并继续补读。可选规划、全量摘要和直接记录 Explore 结果由同版 Research 提供。续页仍校验结果修订版本，投影变化时从首页重读。原捕获、准入、授权结算及证据账本沿用各自的既有归属。
 
+**C9 租约生命周期请求。** [Python 生命周期适配器](../../../loopx/control_plane/work_items/task_lease_acquire_adapter.py) 发送续租、转移和释放请求。已迁移的 Goal 在 provider 不可用时仍选择原 Canonical provider。[TypeScript 生命周期归属](../../../loopx/control_plane/work_items/task_lease_lifecycle.ts) 继续重放原来源回执、释放精确匹配的存量租约，并关闭已验证的历史栅栏。这些操作保留原操作身份与租约代次。
+
+安装 Core 2.4.1 wheel 后，同一个隔离 Goal 通过 `task-lease` 和
+`authority-archive` 完成 File → SQLite → File 切换。转移、续租和释放在两个
+provider 上均能按原回执和租约代次重放。归档恢复到隔离目录后，通过历史与回执索引审计。
+活动租约和错误计划摘要会阻止迁移。租约版本不匹配或选中的 SQLite 存储缺失时，租约命令
+明确拒绝。恢复 SQLite 后可重新读回原释放回执。在 SQLite 新取得租约后记录的释放
+回执，切回 File 后仍能重放。历史回执重放、过期租约释放和已验证栅栏关闭通过既有检查。
+[验收所用源码](https://github.com/loopx-project/loopx/tree/66ab11110755cc3c5901b6a79025840232d1c956) ·
+[Provider 切换流程](../../reference/file-authority-state-log.md#reviewed-filesqlite-cutover)
+
 **遵守减法门禁。** 机制收敛遵循规范性的[减法门禁与反上下文重力规则](controller-executor-unified-contract-v0.zh-CN.md#subtraction-gate)（及其[小内核配套规则](monorepo-distribution-split-v0.zh-CN.md#subtraction-gate)）：只要统一门面仍与未退役的正常 producer、`raw_quota_turn_view` 类 `v0` 兼容适配器或永久关闭开关（`--context-delivery off`）并存，或验证通过组合式旧 × 新模式矩阵测试与数千行只增不减台账膨胀（如 `main@f15ebdd16b` 与 PR `#8266` 所测），收敛即未完成。每个过渡性适配器或 `legacy_fallback` 路径都必须写明活跃消费者与删除里程碑；每次重构切片都必须在删除被替代的 producer 及 Python/TS 重复包装的同时，完整保留 LoopX 的内核不变量（排他租约/围栏、默认拒绝的权限与 ACL 隔离、一次性幂等结算回执、同源反事实检查点）与失败反例测试集。
 
 ### 5.6 完整场景：预算改变，方法也应改变
@@ -227,7 +238,7 @@ flowchart TD
 | 场景 | 组合必须证明的结果 |
 | --- | --- |
 | 相同工作跨入口 | 普通、wait、replan、Stop、中断/重放保持原义务、身份、一次结算和无重复宿主执行；迁移后共同规则只改一处，native/plain 对照保留。 |
-| 从全局注册表链接的 Goal | 共享 runtime 与来源 runtime 分开时，普通 quota 在准入前解析 Goal 的来源。待处理恢复、执行准备和准确的回执读回均使用该来源。显式 runtime override 优先。来源缺失时，在启动受治理工作前拒绝。 |
+| 从全局注册表链接的 Goal | 共享 runtime 与来源 runtime 分开时，quota 准入与 Turn 命令先解析 Goal 来源。Stop 检查、执行准备、待处理恢复与原回执和日志读回均使用该来源。显式 runtime override 优先。来源缺失时，在启动受治理工作前拒绝。 |
 | 预算或证据改变 | 相同状态但剩余预算不同，选择与确认计划重新判断；关键预期被推翻时有真实工作响应，支持原路线时允许有据继续。 |
 | 多信号与可选能力 | 原触发/解除规则保留，完整复盘吸收局部证据；无新强制 Controller、全局 user gate 或逐工具反思。 |
 | 过时、矛盾、迟到与未知 | 拒绝错范围/版本关联；预测先于结果且修订留历史，迟到证据归原实验，pending 不填零，未来事实不回填。 |
@@ -236,6 +247,8 @@ flowchart TD
 | C1 工作中卸载 Research wheel | 在[共用实装回归](../../../tests/test_core_research_distribution.py)中，先用同版 Core 和 Research 在已启用 Goal 上记录证据。卸载后，在同一个 Goal 执行历史 Turn 的原补读命令和新 Turn 生成的补读命令，核对证据范围、分页版本、只读行为和仅 Research 提供的命令被拒绝。重装同版后验证原补读及 Research 正常工作流。该证据同时覆盖 C1 上下文连续性与小内核安装和回滚。 |
 | 关闭、故障、旧宿主与恢复 | 原合法工作和义务保持，无新增必需字段或评估调用；回放不重写旧预测、不双写/双扣；旧 context-applied 的方法采用仍未知。 |
 | 效用与过程发布 | 预测校准、经验采用、同预算策略收益分别报告；成功不自动等于 helpful，Skill 的验证/发布/安装/激活分别读回。 |
+
+对于已绑定 Todo 的 Turn，`turn plan`、`turn run-once` 和 `quota should-run` 通过同一个选择 owner 读取原心跳回执。依赖仍在等待时，原 Todo 的收尾命令继续可用，Host 启动被拦截。已准入的附着心跳尚无 Host 日志时，保留原 quota 恢复命令。显式指定其他 Todo 会返回 `heartbeat_receipt_identity_conflict`。收尾后原 Turn 保持关闭，新 Turn 可选择后继 Todo。[File 和 SQLite 回归](../../../tests/test_quota_bound_wait_recovery.py)
 
 App 和 Lark 返回原生报告或定时任务结果前，共用 Core 现有的 Turn 回执校验。成果回执须匹配原 Goal、Agent、Todo 和 Turn 的结算身份，涵盖同一份冻结报告从已保存候选稿恢复的路径。恢复若无需启动 Host 即可补齐剩余效果，从原 Turn 日志核对完整写回与扣额。App 日历的首次回复保留在原 Turn，待 Core 回执通过校验且唯一的原结果事件与回复一致后发布。回执暂时读不到时，日历配置仍可读。证明恢复后，由原 Turn 归档回复，沿用已经执行的 Host 结果。Chat 响应丢失后，Lark 可以从原事件读回已提交结果。发布仍校验冻结正文和原受众。
 
@@ -263,10 +276,272 @@ Host Turn，时限 180 秒。两种方法都通过 115/115 项独立产物检查
 Host 结果缺少必填的 `next_action` 字段。预算化规划结算 6/6 次。两组执行及验证耗时分别约 510 秒和
 651 秒，共用准备耗时约 26 秒。规划组的未缓存输入和输出 token 均更多。实际计费和共同人工成本未计量。
 
+复核原始 Host 事件后，规划组的原生执行多用约 143 秒。首次可见检查前约 51 秒，从首次检查到首次通过约
+22 秒，首次通过后约 70 秒。12 次执行都在首次检查前写下预测。5 次的方法描述超过收集器的 290 字符
+上限，这一上限没有写进共同任务。已冻结的预测分析仍排除这 5 次。
+
 沿用冻结的方法，两对留出任务中，两组分数分别都是 26/26 和 46/48。四个 Turn 均通过可见任务验证
-并结算，第二项的两组均未通过独立留出验收。首次运行受机器休眠影响，采用唤醒后复验的结果。复验中
-四组里有三组的事前预测可以核对。一条预测给出了全过概率 90%，实际有用例未通过。两次通过验收且可
+并结算，第二项的两组均未通过独立留出验收。验收输入使用 `successor-ready`。两组原产物都查找
+`successor_ready`，复跑时均在本应进入后继工作的两个用例返回等待。可见样例只覆盖了恢复原 Turn。
+诊断时只修正事件名，规划组产物通过 48 项检查。现行方法产物还要求证据行含 `successor` 字段，任务在
+请求中提供后继标识。再去掉这项额外字段检查后也通过 48 项。登记的验收采用两组原成绩 46/48。首次
+运行受机器休眠影响，采用唤醒后复验的结果。复验中四组里有三组的事前预测可以核对。一条预测给出了
+全过概率 90%，实际有用例未通过。两次通过验收且可
 对照事前耗时预测的执行，分别比预测少约 159 秒和 234 秒。校准稳定性、迁移改善和策略收益仍待验证。
+[复算分段计时、预测排除和冻结评估分数](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827)。
+
+下一轮本地对照拟保留现行方法作为对照组。在共同任务里明示预测长度限制和精确输入词表，冻结能区分
+可行动作的可见检查，单独保留留出验收。先预留最终验收预算，在新证据可能改变可行路径或能否验收时
+再比较方法。任务进入重规划时，沿用 Stride 的 `next_probe` 记录预测、决定性证据和成本上限。
+
+另行冻结的一对本机可行性试跑中，两组各运行一次原生 Codex Turn，时限均为 180 秒。现行方法固定先运行。
+两组均通过全部 26 项独立检查，并在原 Turn 结算。执行加独立验证分别耗时 86.927 秒和 92.409 秒，共用
+准备耗时 6.341 秒。按证据变化比较方法时，未缓存输入少 13,366 token，缓存输入多 14,720 token，
+输出多 378 token。该固定顺序单对记录用于判断本机可行性，完整成本和跨任务收益仍待验证。
+
+**选择性规划的新任务对照（2026-11-30）。** 沿用已冻结的选择性规划指令，在四个新任务上做配对对照。
+两个任务的初始方案已经正确，另两个分别有分页缺陷和漏留最终确认预算的问题。两组都使用隔离 SQLite、
+Codex CLI 0.172.0、中等推理强度的 GPT-5.6-Sol，每个任务各一次 Host Turn，时限 180 秒。同类型任务交替
+两组的运行先后。两组各通过 134 项独立检查、结算四个原 Turn，分别保留两个正确方案并修好两个缺陷。
+[LoopX 源码版本](https://github.com/loopx-project/loopx/tree/f2bd35df8ec4cd09119260bb8849db3d4c685f48)
+
+计入准备、执行和独立验证，现行方法耗时 281.981 秒，选择性规划耗时 313.480 秒。选择性规划显式运行
+六次可见检查，现行方法运行九次。选择性规划多用 27,056 个未缓存输入 token、87,168 个缓存输入 token
+和 1,852 个输出 token。八次预测均先于首个可见检查。两组耗时预测的平均绝对误差分别为 97.9 和
+68.6 秒。两组各有四次验收通过，样本缺少可用于校准的失败结果。两组运行期间均无外部人工介入，
+账单和试验设计耗时尚未测量。当前样本未证实选择性规划能改善结果或降低已测成本。
+[逐轮复算结算、独立检查、预测顺序及耗时误差](https://github.com/loopx-project/loopx/pull/9681#issuecomment-7292653898)。
+
+**已保存会话的逐请求用量。** 下列三组对照的 24 个会话均完成逐请求与原生累计计数的对账。
+请求按模型响应标识去重。已保存的轨迹中没有压缩请求，两种累计口径在这些会话中相同。
+
+| 登记的对照 | 已核对会话 | 现行方法请求数 | 规划组请求数 |
+| --- | ---: | ---: | ---: |
+| 六对从头对照 | 12/12 | 50 | 54 |
+| 两对留出任务 | 4/4 | 17 | 21 |
+| 四对选择性规划 | 8/8 | 27 | 30 |
+
+请求数计入从头对照中未结算的 Turn，也计入留出任务失败的两组。各组对照中，规划组记录的请求数均更多。
+计费和试验人力仍未测量。[逐会话对账回执](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001)和
+[逐请求对账契约](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage)。
+
+**预算与反证（2026-11-30）。** 两次原生 Codex Turn 使用同一合成任务和已验收产物作为起点，
+各用隔离 SQLite，Host 时限均为 180 秒。用例只调整剩余评估额度。剩余 3 个额度时，Host 保留原产物，
+未消耗评估额度。剩余 7 个额度时，探测发现 4 个尾部违规，反驳了初筛的零违规预测。Host 读到该结果后
+才修正候选，随后对这份产物确认了尾部值保真和普通行改进。探测和确认共消耗 6 个额度。
+
+两轮各在原 Turn 的任务后置检查通过 12 项独立验证，并各结算一次。重放均未再次执行 Host、写回或扣配额。
+这组固定顺序的结果验证了约束变化后的本地行为。策略收益仍需可比预算和完整成本证据。
+[LoopX 源码版本](https://github.com/loopx-project/loopx/tree/1af849a8a45aebe62fa447ae6f73accf21a4ed6c)
+[按原 Turn 核对预测、反证、产物与结算](https://github.com/loopx-project/loopx/pull/9683#issuecomment-7294469329).
+
+**Host 时限下交给独立验收（2026-12-01）。** 在两个预先冻结的本地任务中，对照现行提示和提前交验
+提示，两组使用同一个强制后置检查。两组均用隔离 SQLite、原生 Codex CLI 0.172.0 以及中等推理强度的
+GPT-5.6-Sol。每个任务每组只有一次 Host 尝试。表中同一任务的行顺序即两组的执行顺序。
+
+| 任务与 Host 时限 | 分配的提示 | 事前预测原 Turn 验收概率 | 原后置检查 | 扣额次数 |
+| --- | --- | --- | --- | --- |
+| 回执恢复，75 秒 | 现行方法 | 90% | Host 停止未确认，未执行 | 0 |
+| 回执恢复，75 秒 | 提前交验 | 88% | 80/80，已结算 | 1 |
+| Research 分页补读，120 秒 | 提前交验 | 92% | 51/51，已结算 | 1 |
+| Research 分页补读，120 秒 | 现行方法 | 97% | 51/51，已结算 | 1 |
+
+首轮没有持久化写回和扣额。终止后用摘要匹配的同一产物单独诊断，通过 80/80 项，原后置检查仍未执行。
+三个已结算 Turn 重放均未再次启动 Host、写回或扣额。在分页任务中，提前交验提示组在原生启动后 55.320 秒交验，现行提示组为 48.669 秒。
+计入准备到验收，两组分别用时 68.365 秒和 62.202 秒。失败轮缺最终模型用量，实际账单和试验设计耗时尚未测量。
+本次原 Turn 验收差异只出现在一对紧时限用例里。策略收益与预测校准仍需可比证据。
+[逐轮核对实际交验、原后置检查与重放](https://github.com/loopx-project/loopx/pull/9688#issuecomment-7296065904)。
+[LoopX 源码版本](https://github.com/loopx-project/loopx/tree/21c6ddf4782617b2eec4f733010bf8c79ed7e3d2)
+
+### C1 原生 Host 冷启动完整上下文对照
+
+2026-12-01，旧 quota packet 和当前 Complete Turn 在隔离 File 存储上执行同一个末尾 Todo，读取同一份不可变证据。
+两组均使用 Codex CLI 0.172.0、中等推理强度的 GPT-5.6-Sol 和一次 180 秒上限的冷启动尝试。
+旧 quota 组先跑。工具在限制联网的工作区内运行，并显式选择固定 checkout 的可执行文件。
+旧版仅在本地移植已发布的 stdio Effect 传输。原版 TCP 与移植版 stdio 生成的结算计划摘要一致。
+现有 12,000 和 64,000 字节的脚本化终结用例中，两者的请求字节数相同，扣额和终结状态也一致。
+先前原生尝试受工作区 TCP 限制，或因 shell 选到另一份已安装的 LoopX，均在准入前失败。
+[旧版源码](https://github.com/loopx-project/loopx/tree/513b6f168a405d5c071c79ae23fb18d2b4f5ae5d)
+[已发布的 stdio 传输](https://github.com/loopx-project/loopx/pull/9140)
+[当前源码](https://github.com/loopx-project/loopx/tree/1bdf851e9447bc7c22ab29d10948a674bf4687c4)
+
+| 契约 | 准入输出字节 | Host 工具调用 | 未缓存输入 token | 已缓存输入 token | 输出 token | 准备至回执复核 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 旧 quota packet | 55,307 | 11 | 47,345 | 499,072 | 4,332 | 119.957 秒 |
+| Complete Turn | 48,610 | 12 | 53,753 | 573,312 | 4,828 | 134.535 秒 |
+
+两组 Host 均读到原证据，原 Turn 各准入一次、扣额一次，且终结回执通过独立读回复核。
+Complete Turn 由运行时负责扣额，额外一次捕获内容补读返回了 52,018 字节。
+本对照中耗时和模型 token 均更高。实际账单和试验设计耗时尚未测量。
+
+脚本化 CLI 复演使用了同一个 Complete Turn 源码版本和原用例证据。指定
+`--context-delivery off` 时，内联 JSON 与原捕获解析为同一个对象，其中包含原结算计划。
+两组均校验原证据，各准入和扣额一次，并独立读回原终结回执。额外读完整捕获返回
+53,445 字节，工具调用从五次增加到六次。下一轮原生对照须记录工具输出截断和模型实际保留的
+上下文，据此判断额外读取的原因。
+
+[C1 默认采用](controller-executor-unified-contract-v0.zh-CN.md#默认采用与退役资格)
+使用下方中断恢复与热接续证据，各自以对应场景为限。
+
+[逐轮重算原生观测并复现旧版移植源码树](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474).
+
+### C1 原生中断后的恢复
+
+2026-12-01，另一组 File 对照在相同证据和完整投影下运行，使用 Codex 原生 App server 0.172.0
+和中等推理强度的 GPT-5.6-Sol。Complete Turn 先跑。每组只尝试一次，准入和恢复时限分别为 45 秒和 180 秒。
+原准入返回后，App server 立即中断原生 Turn。同一会话的第二个原生 Turn 补读原捕获并继续同一个 LoopX Turn。
+原捕获字节不变。两组都只准入一次，以零扣额进入中断，恢复后各扣额一次，且原终结回执经独立读回验证。
+每组恢复时各有一次补读遭拒，后续补读成功并继续结算。
+
+| 契约 | 恢复补读次数 | 未缓存输入 token | 已缓存输入 token | 输出 token | 准备至回执复核 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Complete Turn | 3 | 72,308 | 552,576 | 4,649 | 125.920 秒 |
+| 旧 quota packet | 6 | 81,232 | 767,488 | 5,495 | 148.501 秒 |
+
+这对恢复用例中，Complete Turn 的实测耗时和模型用量更低。上面的冷启动对照观测到更高耗时和用量。
+两对均为固定顺序。写回后中断仍需单独验证。
+[逐轮重算中断恢复、原回执与用量](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121)。
+
+### C1 同会话热接续
+
+四组 File 用例使用 Codex 原生 App server 0.172.0 和中等推理强度的 GPT-5.6-Sol。
+每次尝试都在同一会话内准入两个原始唤醒，每个限时 150 秒，各组同轮使用相同的合成输入。
+测试调用生产生命周期处理器，以实际 App 会话 ID 初始化状态。独立检查验证第二份产物
+使用第一份产物的标签，并逐一核对原 Turn 回执和扣额。补读统计成功读页调用返回的 UTF-8 字节。
+
+| 分组 | 第二个唤醒的交付 | 读页响应带校验摘要和 EOF 的唤醒 | 产物通过且已结算的原始唤醒 | 第二个唤醒的补读字节 | 第二个唤醒的原生耗时 |
+| --- | --- | --- | ---: | ---: | ---: |
+| 旧 quota packet | 内嵌 | 不适用 | 2/2 | 0 | 57.439 秒 |
+| Complete Turn，保留基线 | 增量 | 第二个 | 2/2 | 41,745 | 80.718 秒 |
+| Complete Turn，关闭增量 | 完整 | 均未观察到 | 2/2 | 25,836 | 69.875 秒 |
+| Complete Turn，删除基线（补跑） | 完整 | 第二个 | 2/2 | 31,693 | 83.894 秒 |
+
+缺基线组在第一次结算后删除已校验的渲染基线。首次尝试在第二次唤醒发出完整引用后，
+试验进程断开，停在仅有第一份产物和一次扣额的状态。单独补跑在第二次完整补读中观察到
+校验摘要和 EOF，两次原始唤醒均通过。所有跑完的组都保留原捕获和先前已验收的产物，
+每个原始唤醒各准入一次、扣额一次。
+
+三组 Complete Turn 都至少有一次唤醒未观察到指定摘要和 EOF，按预登记规则没有
+合格的完整读页对照。这轮固定顺序用例记录了实际补读、用量和结果。
+[绑定源码的计数与补跑读回](https://github.com/loopx-project/loopx/pull/9699#issuecomment-7300347733)。
+
+### C1 同会话约束变更
+
+另做一组固定顺序的配对。先跑 Complete Turn，再跑使用已验证历史 stdio 端口的原始
+quota。两组均使用 File、Codex App server 0.172.0 和中等推理强度的 GPT-5.6-Sol，
+两轮各限 140 秒。首轮结算后，通过权威 Todo 更新修改产物的必填值，下一轮的 prompt
+和输入文件均未给出该值。两组的第二份产物都采用了新值，首轮产物保持不变。每个原
+wake 均只准入并结算一次。
+[Complete Turn 源码](https://github.com/loopx-project/loopx/tree/8af533a8dca3b04ac5678d0cda18198ebf6ce6f8) ·
+[固定对照源码](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7298924474) ·
+[本次配对回执](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750427603)。
+
+Complete Turn 首轮通过两次捕获读取取得所需值。第二轮通过五次捕获取得新值，并从
+App 工具返回拼回 19,707 字节的指定 Delta，偏移连续且 SHA-256 一致。首轮验收覆盖
+写入产物所需的事实。
+
+| 对照组 | 未缓存输入 token | 缓存输入 token | 输出 token | 捕获读取次数 | 从准备到回执核验 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原始 quota packet | 72,420 | 1,055,104 | 5,250 | 0 | 159.555 秒 |
+| Complete Turn | 53,715 | 820,736 | 6,523 | 7 | 190.770 秒 |
+
+App 的单次与累计用量逐条对齐，原始 quota 有 24 次已观察更新，Complete Turn 有
+22 次。本组 Complete Turn 用了更少输入和更多输出，耗时更长。服务端请求覆盖、计费和
+试验人力仍未测量。默认采用和完整成本收益继续按原条件验收。
+
+### C1 原生 App 分阶段重规划
+
+先前的 File 用例显式指定捕获目录，开启 Progressive、关闭 Delta，走无会话状态的完整投影。
+CLI 诊断复现了该路径的三页首读。原生尝试在 180 秒上限前未完成持久写回，扣额为零。
+[原超时记录](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7300798469)。
+
+分阶段用例用实际 App 会话 ID 初始化生产生命周期处理器。Delta 已开启，会话没有前序基线，
+本次准入仍发出完整引用。File 和 SQLite 的 CLI 检查先读一页，再沿绑定原捕获的审阅和写回入口执行。
+两者均拒绝错误捕获摘要，通过合并命令完成原 Turn 的一次结算，重放返回同一结算。
+
+一例实际 File 用例使用 Codex App server 0.172.0 和中等推理强度的 GPT-5.6-Sol。
+模型读完分阶段审阅和写回要求，执行合并命令。试验程序观察到写回落盘和一次扣额后，
+通过 App server 主动发起中断。首段原生运行用时 119.958 秒。同会话的第二个原生 Turn
+通过测试包装调用类型化回执读者，
+在 13.427 秒读回原结算。原捕获和 Vision 保持不变，下一次 guard 返回 `monitor_quiet_skip`。
+这轮覆盖 File 上的直接重规划路径。配对完整成本和 DeepSeek 仍需验收。
+[分阶段命令与回执证据](https://github.com/loopx-project/loopx/pull/9702#issuecomment-7301065257)。
+
+### C1 DeepSeek 只读对照
+
+M1 报告在源码 `affb2967c1` 上用 Ark 的 `deepseek-v4-1-flash-260910` 跑了一组只读对照。
+关闭和开启分段投递时，两组均通过 12/12 项检查。输入 token 从 41,679 降到 20,223，
+其中未缓存输入从 20,943 降到 6,783。输出 token 从 279 增到 705，模型请求从两次增到三次，
+运行器用时从 2.859 秒增到 6.030 秒。
+[报告结果](https://github.com/loopx-project/loopx/pull/9508)。
+
+运行器向模型传入 CLI 预先生成的 packet，题面给出可执行和被阻塞的 Todo ID。
+评分器合用独立的确定性 CLI 检查与只读模型判定，即使模型未调用捕获读者也能通过。
+原始 quota 与 Complete Turn 仍需在声明的宿主和模型配置上比较普通准入、同会话约束变更、
+中断恢复、一次结算和完整成本。
+[M1 题面与评分器](https://github.com/loopx-project/loopx/blob/affb2967c16113ae0410364d1fcc38e151049248/benchmark/microbench/tier1.py#L71-L179)。
+
+### C1 DSH 跨进程会话续接
+
+SQLite 演练用两个独立的 `loopx turn run-once --host dsh` 进程执行同一个普通 Todo。
+首轮结算后通过权威 Todo 写入修改产物必填值。使用已发布的 SDK 和 runtime `0.1.5rc1`，
+第二轮 `resume` 沿用原生会话 ID，运行时以会话已存在拒绝启动，新增模型请求和扣额均为零。
+`fresh` 对照使用两个独立会话，两轮各结算一次。
+[LoopX 源码](https://github.com/loopx-project/loopx/tree/2d47ab9efad0654dc37dbb4994663bb08637b3df)。
+
+修复前的适配器仅换用 `0.2.2rc2` 仍会失败。演练在发出第二轮 prompt 前调用 SDK 的公开
+`resume_session`，固定响应的本地模型端收到首轮回复和新约束，两轮各结算一次。
+原捕获、日志和产物逐字节保持，重放没有再次启动 Host 或扣额。移走原生会话历史后，
+显式恢复在新增模型请求、替代会话和扣额之前拒绝。旧版演练走 Chat Completions，
+新版走 Messages。
+[已发布 SDK 文档](https://pypi.org/project/deepseek-harness-sdk/0.2.2rc2/)。
+
+用打包的 `0.2.2rc2` runtime 恢复 `0.1.5rc1` 会话时，原生持久化 worker 无法加载，恢复失败。
+原 v3 历史保留，新增模型调用和扣额均为零。同一个 SDK 在 macOS arm64 上以 Node 26.0.0
+运行官方 npm `0.2.2-rc.2` runtime，通过 `--dsh-runtime-bin` 选择该 runtime 后显式恢复旧会话。
+File 和 SQLite 都逐字节保留了原 v3 文件，为同一会话发布 v4，并在第二个请求传入首轮回复和新约束。
+两个原 Turn 各结算一次，重放没有再次启动 Host 或扣额。SQLite 负例移走 v3 后，第二个模型请求、
+v4 发布和第二次扣额均未发生。
+[DSH runtime 发行版本](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.2)。
+
+[内置恢复路径](https://github.com/loopx-project/loopx/pull/9730) 已合入 `main`。使用同版
+`0.2.2rc2` SDK 和打包 runtime 时，沿现有 Host Session 契约核对原 Goal、Agent、Todo 和启动配置。
+File 和 SQLite 上的独立 CLI 进程在同一原生会话收到首轮回复和新约束，普通绑定与 operation-tool
+绑定均可独立选择。已绑定会话在发送输入前的传输故障沿原 Turn 重试。已结算 Turn 重放的新增模型请求和扣额均为零。
+演练使用本地固定模型响应。
+
+在已合入源码上的另一项演练中，原生进程确认首轮会话 ID 后、收到首条输入前被终止。此时还没有写入历史
+或托管绑定。File 和 SQLite 都按原 Turn 显式重试，保留原捕获与原生 ID，初始化会话并结算一次。
+下一轮沿同一会话处理新约束。两个已结算 Turn 重放的新增模型请求和扣额均为零。
+
+内置 DSH 派发新 Todo 或自主重规划时，在执行通道内复核前序工作。提交输入前，把准确的 Turn journal
+关联到既有结算回执。File 和 SQLite 的安装版
+均在原生响应返回后、类型化结果落盘前中断，随后保留原 Turn、阻止新 Turn，新增模型请求和扣额均为零。
+原结果、校验和写回意图均已落盘时，恢复沿原 Turn 结算一次。被阻止的新 Turn 保留前序结算以供补读。
+旧计划在执行通道内被拒绝时，返回原实例供 `--resume-turn-instance-id` 使用，并报告本次没有启动 Host
+或扣额。已记录为类型化停止且没有结算效果的迭代可以重新决策。安装演练使用本地固定模型响应。
+缺少 journal 关联的旧派发回执沿用原准入行为。
+
+macOS arm64 的已发布 wheel 在单独的 SDK 演练中复现 v3 迁移 worker 加载失败。原 v3 文件逐字节保留，
+模型请求为零，没有发布 v4。同一 wheel 可在新进程打开已有 v4，打开过程不发模型请求。
+[上游修复](https://github.com/deepseek-ai/deepseek-harness/commit/bebb3fb7d3c7241aa635e50257ad1dd707e28ed9)
+让内嵌文件系统可解析迁移 worker 的路径，并增加 v3 恢复及打包进程重启回归。已发布的 `0.2.2rc2`
+wheel 早于该修复。LoopX 仍固定 `0.1.5rc1`。
+
+从 `main` 构建的 Core 2.4.1 安装版在 File 和 SQLite 上用 `0.1.5rc1` 执行首轮，留下了原生 v3
+历史，普通会话的启动配置绑定缺失。
+装入 `0.2.2rc2` 后，普通第二轮尝试使用原生 ID，因会话已存在而被拒绝。显式调用 SDK 恢复则遇到
+worker 加载失败。两条路径的 v3 历史和原日志都逐字节保留，新增模型请求和扣额均为零，已结算的
+首轮可按原回执重放，宿主启动次数为零。`0.2.2rc2` 同版对照在两个后端均沿同一原生会话续接，
+两轮各结算一次。演练的本地模型端使用固定响应。
+[受测 LoopX 源码](https://github.com/loopx-project/loopx/tree/250932eee1eafd0c926cd2d498f5a11870c78432)。
+
+默认切换需要同版 SDK 和 runtime 的发行包及安装版 v3 迁移证据。恢复前要沿权威记录核对旧会话的
+Goal、Agent、Todo 与原启动配置，再建立绑定。需用安装版 CLI 跨进程验证原日志保真和一次结算。
+实际模型配置下的普通准入、恢复、同输入验收成果和完整成本仍待对照。
+
+[公开 Runtime 版本往返](controller-executor-unified-contract-v0.zh-CN.md#runtime-release-roundtrip)
+在 File 和 SQLite 上验证了跨版本 CLI 读回与本地切换。
 
 ## 10. 成功标准
 
@@ -321,8 +596,31 @@ soft claim/hard lease 及历史反馈仅作上下文：保留独立验证的成�
 根据已释放证据记录前瞻比较，实际执行成本一路线，并在原完成验证缺失时
 拒绝终态收口。Reader 保持原结算身份且不扣额。固定基线与作者/组合源码中
 未变的 runtime 已支持该路径；迁移 reader 前失败的是过时测试消费者。
-这取得脚本式本地执行与调用方资格；实际模型采用、校准、同预算与跨任务
-收益仍未证明。
+这组脚本验证覆盖本地调用路径。
+
+**同一 Todo 的实装原生反馈（作者回读，2026-11-30）。** 两个 Turn 在 SQLite 上使用原生
+Codex CLI 0.172.0 和 GPT-6.2-Sol。[当时的源码版本](https://github.com/loopx-project/loopx/commit/d57f9a75243ba3c18dbc473eb52885bc2208569b)
+首轮六条记录通过独立验证后，发布了一条已确认的 Explore finding。第二轮 Host
+从内联输入收到它，先在决定中引用它并保留原分类程序，再处理七条新记录。程序
+字节与首轮写入一致。两个原 Turn 都已提交，各扣额一次。每轮五次模型请求均能
+和原生累计计数对上。
+
+离线复验时，原验收器拒绝了无关引用和被修改的输出。保留真实引用并改为相反
+判断的计划仍会通过。原生工具调用顺序证明了实际方法采用，验收器验证了产物结果。
+[运行回读与验收器复验](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
+
+**Codex App 原生路径的捕获反馈（作者运行记录）。** 复用前述路线比较用例，从隔离 SQLite 硬租约下
+已结算的首轮结果接续。两个 Turn 使用 Codex App server 0.172.0 和 GPT-5.6-Sol
+中档推理，各限 180 秒。首个 Host 沿已选 Turn 的捕获执行复盘、Explore 和写回读取，
+保存引用原 finding 及修订版本的决定，完成复盘结算并扣额一次。下个 Host 读取新 Turn
+的捕获，在同一 Todo 执行已保存的比较。原捕获和已发布结果均保留。独立验证枚举全部
+三条合法路线，验收成本为一的产物，并核对实际执行路线与事前决定一致。
+
+两个原生 Turn 分别用时 153.904 秒和 50.350 秒。第二个 Turn 在产物独立验收后结束，
+终态写回留待验证。这一个用例证实了该路径上的实际补读和续做。可比完整成本、配对收益、
+预测校准和跨任务迁移仍待验。
+[LoopX 源码版本](https://github.com/loopx-project/loopx/commit/27ff8373a06a6ecc07c25a5070025d2df7528205) ·
+[捕获、写回与验收顺序](https://github.com/loopx-project/loopx/pull/9810#issuecomment-7325640359)
 
 直接 `run-once` 恢复现经普通 writeback callback 及其 resolver 保留已提交的
 重放标记。经验证的原回执修复可在 Yardstick 关闭后完成，新 typed 捕获仍被拒绝。
@@ -336,7 +634,9 @@ Python 重试表及 worker 的成功／同会话／失败选择已退役。原�
 Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pending-intent witness
 仍归原适配器。Host 成功观测只确认传输，不代表 Turn 完成、ACK 或扣额许可。
 自动重试资格仍窄于显式修复后的重试；仅本次调用的查询标记不增加配置或启用，
-省略／false 保留原显式查询语义。[原 worker 检查](../../../tests/test_external_scheduler_worker.py)、
+省略／false 保留原显式查询语义。受保护的唤醒通过同一个 typed owner 校验 Host 回传的
+尝试标识。采纳会话或判定重试资格均要求标识匹配。标识缺失或不符时，原尝试保持待确认。
+[原 worker 检查](../../../tests/test_external_scheduler_worker.py)、
 [边界检查](../../../tests/control_plane/test_host_failure_policy_transport.py)及
 [File/SQLite managed CLI](../../../tests/test_loopx_turn_managed_step.py)保持原会话重试、
 未知／其他会话／损坏结果、拒绝优先级、丢失响应恢复和一次重放结算。改变重试

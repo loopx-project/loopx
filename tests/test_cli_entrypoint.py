@@ -942,6 +942,18 @@ def test_quota_accounting_routes_skip_should_run_composition(tmp_path, monkeypat
 		assert payload.get("appended") is not True
 
 
+def test_selected_handler_renders_usage_without_full_fallback(tmp_path: Path) -> None:
+	row_path = tmp_path / "row.json"
+	row_path.write_text("[]", encoding="utf-8")
+	arguments = ["benchmark", "experiment-board-upsert", "--goal-id", "fixture",
+		"--project", str(tmp_path), "--row-json", str(row_path), "--format", "json"]
+	selected = run_cli_main("loopx.entrypoint", arguments, forbidden_modules=("loopx.cli",))
+	full = run_cli_main("loopx.cli", arguments)
+	assert selected.returncode == full.returncode == 2, selected.stderr
+	assert "invalid benchmark experiment board input" in full.stderr
+	assert (selected.stdout, selected.stderr) == (full.stdout, full.stderr)
+
+
 def test_selected_parser_matches_full_help_and_diagnostics() -> None:
 	argv_cases = [
 		*[[command, flag] for command in ("bootstrap", "connect", "configure-goal")
@@ -2415,11 +2427,13 @@ def test_selected_explore_turn_context_and_heartbeat_prequota_match_full_cli_laz
     assert json.loads(selected_prequota.stdout) == json.loads(full_prequota.stdout)
 
 
-def test_standalone_core_excludes_explore_from_selected_commands_and_refuses_dispatch(monkeypatch, capsys):
+def test_standalone_core_keeps_explore_turn_context_and_refuses_research_workflows(tmp_path, monkeypatch, capsys):
     import builtins
     import loopx.cli_runtime as cli_runtime
+    from loopx.capabilities.deep_research import catalog_entry
 
     monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
+    monkeypatch.setattr(catalog_entry, "research_workflows_installed", lambda **kwargs: False)
     assert "explore" not in cli_runtime._available_selected_commands()
 
     real_import = builtins.__import__
@@ -2430,11 +2444,23 @@ def test_standalone_core_excludes_explore_from_selected_commands_and_refuses_dis
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", _missing_full_cli)
-    for argv in (["explore", "--help"], ["explore", "turn-context", "--goal-id", "g", "--agent-id", "a"]):
+    for argv in (["explore", "--help"], ["explore", "summary", "--goal-id", "g"]):
         with pytest.raises(SystemExit) as exc:
             cli_runtime.main(argv)
         assert exc.value.code == 2
-        assert "unavailable in the standalone core" in capsys.readouterr().err
+        error = capsys.readouterr().err
+        assert "unavailable in the standalone core" in error
+        assert "loopx-capability-research" in error
+
+    registry = tmp_path / "registry.json"
+    registry.write_text('{"goals": []}', encoding="utf-8")
+    assert cli_runtime.main([
+        "--registry", str(registry), "--runtime-root", str(tmp_path / "runtime"), "--format", "json",
+        "explore", "turn-context", "--goal-id", "g", "--agent-id", "a",
+    ]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema_version"] == "loopx_explore_error_v0"
+    assert payload["ok"] is False
 
 
 @pytest.mark.parametrize(

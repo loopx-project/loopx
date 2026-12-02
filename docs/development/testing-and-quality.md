@@ -1050,7 +1050,7 @@ queue 必须通过静态准入；纯前端仍保留明确的后端豁免。定�
 完整 collection 中。File authority、mypy 和 CLI 输出预算移到 `kernel-contracts`；
 两个 kernel 通道仍由既有 `checks` 汇总要求通过。
 
-The Linux suite uses six hosted runners with two xdist workers each.
+The Linux suite uses six hosted runners with three xdist workers each.
 `pytest-split` partitions the complete collection using `least_duration`;
 without a timing file, tests have equal weight and alternate between shards.
 Lint, type checks, and the CLI budget run separately. The required `pytest`
@@ -1087,7 +1087,7 @@ successfully; test jobs receive no Sonar secret. The trigger is the union of
 the former Python and Sonar paths. Client-only PRs use the exemption above;
 Sonar-configuration changes remain full, including on forks without a token.
 
-Linux 全套测试分到六台 hosted runner，每台保留两个 xdist worker。`pytest-split`
+Linux 全套测试分到六台 hosted runner，每台使用三个 xdist worker。`pytest-split`
 按完整 collection 分片；没有历史耗时时，等权测试交替分配。lint、类型检查和 CLI
 预算独立执行。必需的 `pytest` 汇总检查会拒绝失败／跳过的分片和缺失的 coverage，
 合并后再执行原有 19.6% 门槛；不要求单个分片达到全套覆盖率。coverage 使用相对路径，

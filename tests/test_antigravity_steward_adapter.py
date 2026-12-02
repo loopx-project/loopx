@@ -265,7 +265,7 @@ def adapter_for(tmp_path, **kwargs):
     return AntigravityAdapter.start(work_dir=tmp_path, objective="Act as LoopX Steward.", **kwargs)
 
 
-@pytest.mark.parametrize("fault", [None, "tool", "later-input", "cleared", "running", "wrong-anchor",
+@pytest.mark.parametrize("fault", [None, "account-credit", "wrong-credit-domain", "tool", "later-input", "cleared", "running", "wrong-anchor",
     "wrong-source", "wrong-code", "prose-only", "different-execution", "changed-during-read"])
 def test_native_quota_readback_proves_no_execution_without_model_or_control_calls(language_server, monkeypatch, fault):
     import hashlib
@@ -285,6 +285,11 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
                 "metadata": {"model": "gemini-4-argon-high"}})]}}}]
     anchor = {"thread_id": "synthetic-cascade", "start_step_index": 0,
               "input_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+    if fault in {"account-credit", "wrong-credit-domain"}:
+        detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"}
+        if fault == "wrong-credit-domain":
+            detail["domain"] = "foreign.example"
+        steps[1]["errorMessage"]["error"]["rpcErrorDetails"] = [json.dumps(detail)]
     if fault == "tool":
         steps[0]["runCommand"] = {"commandLine": "must never replay"}
     elif fault == "later-input":
@@ -312,7 +317,9 @@ def test_native_quota_readback_proves_no_execution_without_model_or_control_call
     proof = AntigravityAdapter.quota_failure_observation(cascade_id="synthetic-cascade",
         request_ref="foreign" if fault == "wrong-source" else ref, message="Original request",
         started_at="2026-01-01T00:00:00Z", completed_at="2026-01-01T00:00:10Z", input_anchor=anchor)
-    assert (proof is not None) == (fault is None)
+    assert (proof is not None) == (fault in (None, "account-credit"))
+    if fault == "account-credit":
+        assert proof["quota_scope"] == "account_credits" and "model_id" not in proof
     if proof:
         assert proof["pre_execution_quota_failure"] and proof["only_original_user_item"]
         assert proof["input_sha256"] == anchor["input_sha256"]

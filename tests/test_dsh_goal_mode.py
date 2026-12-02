@@ -285,7 +285,7 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
 ) -> None:
     captured: list[turn_host_adapter.DshHostConfig] = []
 
-    def capture(_request: object, *, config: turn_host_adapter.DshHostConfig) -> dict:
+    def capture(_request: object, *, config: turn_host_adapter.DshHostConfig, **_options: object) -> dict:
         captured.append(config)
         return {"ok": True}
 
@@ -305,6 +305,7 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
         args,
         workspace=tmp_path,
         environ=resolved,
+        runtime_root=tmp_path,
     )
 
     assert runner({}) == {"ok": True}

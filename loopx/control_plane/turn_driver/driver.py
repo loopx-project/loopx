@@ -10,6 +10,7 @@ from typing import Any
 from ..agent_context import envelope_agent_context
 from ..effect_program import SettlementIdentity
 from ..effect_runtime import EffectRuntimeRejected
+from ..quota.effective_action import EffectiveAction
 from .subagent_host_adapter import (
     project_child_context_adapter,
     supported_child_context_modes,
@@ -396,6 +397,118 @@ def _complete_plan_source_fields(
     return fields
 
 
+def is_signed_todoless_autonomous_replan_contract(
+    decision: Mapping[str, Any],
+    *,
+    expected_turn_instance_id: str | None = None,
+    expected_replan_obligation_id: str | None = None,
+) -> bool:
+    """Verify via the signed contract that this Turn is a Todo-less autonomous replan."""
+    if not isinstance(decision, Mapping):
+        return False
+    if decision.get("schema_version") != "loopx_turn_envelope_v1" and "contract_binding" not in decision:
+        return False
+    try:
+        projection = _turn_envelope_result(
+            "planning_facts",
+            payload=decision,
+            **({"turn_instance_id": expected_turn_instance_id} if expected_turn_instance_id is not None else {}),
+        )
+    except (ValueError, RuntimeError):
+        return False
+    if projection.get("route") != LoopXTurnRoute.REPLAN_REQUIRED.value:
+        return False
+    if projection.get("todo_id") or projection.get("scoped_identity_error"):
+        return False
+    selected = _mapping(_mapping(projection.get("action_signature")).get("action")).get("selected_todo")
+    if isinstance(selected, Mapping) and selected.get("todo_id"):
+        return False
+    raw_identity = projection.get("scoped_settlement_identity")
+    if not isinstance(raw_identity, Mapping):
+        return False
+    if (
+        raw_identity.get("binding_kind") != "autonomous_replan"
+        or raw_identity.get("todo_id")
+        or not isinstance(raw_identity.get("replan_obligation_id"), str)
+        or not raw_identity.get("replan_obligation_id")
+    ):
+        return False
+    if (
+        expected_replan_obligation_id is not None
+        and raw_identity.get("replan_obligation_id") != expected_replan_obligation_id
+    ):
+        return False
+    return decision.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
+
+
+def resolve_turn_session_scope(
+    *,
+    host: str,
+    requested_session_scope: str | None,
+    codex_operation_tools: bool = False,
+    dsh_operation_module: object = None,
+    dsh_runner: object = None,
+    delegated_request: bool = False,
+    decision: Mapping[str, Any] | None = None,
+    expected_turn_instance_id: str | None = None,
+    expected_replan_obligation_id: str | None = None,
+) -> str:
+    """Select conversation session scope shared between planning and launch recheck."""
+    if host in {"codex-cli", "codex-app-server"}:
+        if delegated_request:
+            return SessionBindingScope.AGENT.value
+        if not codex_operation_tools:
+            return (
+                requested_session_scope
+                if requested_session_scope is not None
+                else SessionBindingScope.AGENT.value
+            )
+        return SessionBindingScope.TODO.value
+    if (
+        host == "dsh"
+        and not dsh_operation_module
+        and not dsh_runner
+        and requested_session_scope != SessionBindingScope.TODO.value
+        and decision is not None
+        and is_signed_todoless_autonomous_replan_contract(
+            decision,
+            expected_turn_instance_id=expected_turn_instance_id,
+            expected_replan_obligation_id=expected_replan_obligation_id,
+        )
+    ):
+        return SessionBindingScope.AGENT.value
+    return SessionBindingScope.TODO.value
+
+
+def _validate_dsh_agent_session_scope(
+    *,
+    host: str,
+    session_scope: str,
+    current: bool,
+    projection: Mapping[str, Any],
+    contract_error: str | None,
+    selected_todo: Mapping[str, Any],
+    identity_error: str | None,
+    settlement_identity: SettlementIdentity | None,
+    envelope: Mapping[str, Any],
+) -> None:
+    if host != "dsh" or session_scope == "todo":
+        return
+    raw_route = LoopXTurnRoute(projection["route"]) if contract_error is None else LoopXTurnRoute.CONTRACT_ERROR
+    if not (
+        current
+        and raw_route is LoopXTurnRoute.REPLAN_REQUIRED
+        and not selected_todo
+        and identity_error is None
+        and settlement_identity is not None
+        and settlement_identity.binding_kind == "autonomous_replan"
+        and bool(settlement_identity.replan_obligation_id)
+        and not settlement_identity.todo_id
+        and envelope.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value
+    ):
+        raise ValueError("agent session scope requires a Codex conversation host")
+
+
 def build_loopx_turn_plan(
     turn_envelope: Mapping[str, Any],
     *,
@@ -429,7 +542,7 @@ def build_loopx_turn_plan(
     if session_scope is None:
         session_scope = "agent" if host in {"codex-cli", "codex-app-server"} else "todo"
     session_identity_fields(session_scope)
-    if session_scope != "todo" and host not in {"codex-cli", "codex-app-server"}:
+    if session_scope != "todo" and host not in {"codex-cli", "codex-app-server", "dsh"}:
         raise ValueError("agent session scope requires a Codex conversation host")
 
     execution_context = scheduler_execution_context_for_turn(
@@ -502,6 +615,17 @@ def build_loopx_turn_plan(
                 settlement_identity.request_subject is not None and iteration_context_policy == "fresh"
             )):
                 route = LoopXTurnRoute.BLOCKED
+    _validate_dsh_agent_session_scope(
+        host=host,
+        session_scope=session_scope,
+        current=current,
+        projection=projection,
+        contract_error=contract_error,
+        selected_todo=selected_todo,
+        identity_error=identity_error,
+        settlement_identity=settlement_identity,
+        envelope=envelope,
+    )
     lineage = _turn_lineage(envelope, work_contract=work_contract, projection=projection,
         settlement_identity=settlement_identity)
     session, session_error = _session_plan(

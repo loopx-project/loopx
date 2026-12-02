@@ -170,9 +170,7 @@ def execute_native_task_lease_acquire(
 def _native_lifecycle_failure(
     payload: dict[str, Any],
     *,
-    operation: str,
     authority: dict[str, Any] | None,
-    owner: str | None,
 ) -> None:
     error_payload = {
         key: value
@@ -191,13 +189,6 @@ def _native_lifecycle_failure(
     )
     if handoff_mode and "handoff_mode" not in error_payload:
         error_payload["handoff_mode"] = handoff_mode
-    if (
-        operation == "holder_verify"
-        and owner
-        and payload.get("error_code") == "handoff_mode_requires_lease"
-        and "actor_agent_id" not in error_payload
-    ):
-        error_payload["actor_agent_id"] = owner
     raise TaskLeaseError(
         str(payload.get("error") or "native task-lease lifecycle rejected"),
         code=str(payload.get("error_code") or "task_lease_lifecycle_rejected"),
@@ -279,27 +270,12 @@ def execute_native_task_lease_lifecycle(
     new_owner: str | None = None,
     new_idempotency_key: str | None = None,
     transfer_claim: bool = False,
-    todo: dict[str, Any] | None = None,
-    delegated_authority: bool = False,
-    allow_user_gate_auto_acquire: bool = False,
-    require_active_when_fence_supplied: bool = True,
-    lock_token: str | None = None,
-    committed: bool = False,
-    release_lease: bool = False,
-    fence_owner: str | None = None,
-    fence_idempotency_key: str | None = None,
-    fence_expected_version: int | None = None,
-    fence_expected_lease_epoch: int | None = None,
-    fence_operation_id: str | None = None,
-    owner_pid: int | None = None,
     _now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Call the native local task-lease lifecycle owner.
+    """Forward renew, transfer and release through the native lifecycle owner.
 
-    This adapter deliberately contains no lease decision or persistence rule.
-    It projects the current authority sources once, sends one versioned request
-    to the managed runtime, and translates the public v0 envelope back to the
-    Python compatibility surface.
+    The managed runtime also recognizes retained lifecycle and fence receipts
+    through its historical wire decoder.
     """
 
     normalized_operation = str(operation or "").strip()
@@ -314,6 +290,13 @@ def execute_native_task_lease_lifecycle(
             "separate source-backed lease verification is retired; use the canonical Todo transaction",
             code="task_lease_verification_retired",
         )
+    if normalized_operation not in {"renew", "transfer", "release"}:
+        raise TaskLeaseError("task-lease lifecycle operation is unsupported", code="invalid_operation")
+    from ..coordination.local_authority import (
+        local_authority_is_promoted,
+        raise_canonical_write_failure,
+        require_canonical_authority,
+    )
     from ..effect_runtime import (
         CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
         effect_runtime_request_scope,
@@ -324,20 +307,9 @@ def execute_native_task_lease_lifecycle(
     with effect_runtime_request_scope():
         for attempt in range(TASK_LEASE_AUTHORITY_SNAPSHOT_ATTEMPTS):
             authority: dict[str, Any] | None = None
-            canonical_lifecycle = False
-            if normalized_operation in {"renew", "transfer", "release"}:
-                from ..coordination.local_authority import local_authority_is_promoted
-
-                # Select the recorded authority. The
-                # retained typed lifecycle owner validates original source receipts
-                # before refusing new renew/transfer operations. A promoted Goal
-                # stays canonical even when its selected provider is unavailable.
-                canonical_lifecycle = local_authority_is_promoted(
-                    runtime_root=runtime_root, goal_id=goal_id
-                )
+            # A promoted Goal stays canonical when its selected provider is unavailable.
+            canonical_lifecycle = local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id)
             if transfer_claim and not canonical_lifecycle:
-                from ..coordination.local_authority import require_canonical_authority
-
                 require_canonical_authority(goal_id=goal_id, operation="task_lease_transfer")
             if registry_path is not None and needs_authority:
                 authority = _canonical_lease_authority_facts(registry_path, goal_id)
@@ -354,40 +326,18 @@ def execute_native_task_lease_lifecycle(
                 "idempotency_key": idempotency_key,
                 "expected_version": normalized_expected_version,
                 "ttl_seconds": ttl_seconds,
-                "new_owner": new_owner,
-                "new_idempotency_key": new_idempotency_key,
                 "authority": authority,
-                "delegated_authority": delegated_authority,
-                "allow_user_gate_auto_acquire": allow_user_gate_auto_acquire,
-                "require_active_when_fence_supplied": require_active_when_fence_supplied,
-                "lock_token": lock_token,
-                "committed": committed,
-                "release_lease": release_lease,
-                "fence_owner": fence_owner,
-                "fence_idempotency_key": fence_idempotency_key,
-                "fence_expected_version": fence_expected_version,
-                "fence_expected_lease_epoch": fence_expected_lease_epoch,
-                "fence_operation_id": fence_operation_id,
-                # A held fence outlives this one-shot managed-runtime request.  Its
-                # liveness owner is the Python caller, so a crashed caller can be
-                # reclaimed even though the shared Node server remains alive.
-                "owner_pid": owner_pid,
                 # The normal production path leaves the clock to the managed
                 # runtime.  A caller-provided instant is an internal deterministic
                 # test seam used by Python parity tests; it is never exposed as a
                 # CLI argument or persisted authority fact.
                 "current_time": _now.isoformat() if _now is not None else None,
             }
-            if canonical_lifecycle:
-                request = {key: request[key] for key in (
-                    "schema_version", "operation", "runtime_root", "goal_id", "todo_id",
-                    "owner", "idempotency_key", "expected_version", "ttl_seconds", "authority", "current_time",
-                )}
-                if normalized_operation == "transfer":
-                    request.update(new_owner=new_owner, new_idempotency_key=new_idempotency_key)
-                    if transfer_claim:
-                        request.update(schema_version=TASK_LEASE_CANONICAL_CLAIM_TRANSFER_REQUEST_SCHEMA,
-                                       transfer_claim=True)
+            if normalized_operation == "transfer":
+                request.update(new_owner=new_owner, new_idempotency_key=new_idempotency_key)
+            if transfer_claim:
+                request.update(schema_version=TASK_LEASE_CANONICAL_CLAIM_TRANSFER_REQUEST_SCHEMA,
+                               transfer_claim=True)
 
             payload = effect_runtime_result(
                 "task_lease.lifecycle.native",
@@ -397,8 +347,6 @@ def execute_native_task_lease_lifecycle(
             )
             if not isinstance(payload, dict):
                 raise RuntimeError("native task-lease lifecycle result shape mismatch")
-            from ..coordination.local_authority import raise_canonical_write_failure
-
             raise_canonical_write_failure(
                 payload,
                 goal_id=goal_id,
@@ -411,12 +359,7 @@ def execute_native_task_lease_lifecycle(
             if payload.get("error_code") == "authority_source_changed" and attempt + 1 < TASK_LEASE_AUTHORITY_SNAPSHOT_ATTEMPTS:
                 continue
             if payload.get("ok") is not True:
-                _native_lifecycle_failure(
-                    payload,
-                    operation=normalized_operation,
-                    authority=authority,
-                    owner=owner,
-                )
+                _native_lifecycle_failure(payload, authority=authority)
             result = dict(payload)
             if canonical_lifecycle and "source_authority" not in result:
                 raise RuntimeError("canonical lease lifecycle omitted provider evidence")
@@ -424,8 +367,6 @@ def execute_native_task_lease_lifecycle(
                 return _settle_canonical_lifecycle_result(result, request=request, registry_path=registry_path)
             if authority is not None and authority.get("handoff_mode") and "handoff_mode" not in result:
                 result["handoff_mode"] = authority["handoff_mode"]
-            # lock_token is an internal bridge value.  Callers that need a held
-            # fence read it from the nested native payload before redacting it.
             return result
     raise RuntimeError("native task-lease lifecycle exhausted source-CAS retries")
 
