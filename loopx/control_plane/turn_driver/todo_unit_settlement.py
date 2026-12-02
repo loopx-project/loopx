@@ -78,6 +78,23 @@ def _as_dict(value: object) -> dict[str, object]:
     return {str(k): v for k, v in value.items()} if isinstance(value, Mapping) else {}
 
 
+_NORMALIZED_FOLD_OPTION_KEYS = frozenset({
+    "enabled",
+    "tokenizer_encoding",
+    "replace_exploratory_context",
+    "quiescent_boundary",
+    "min_net_savings_tokens",
+    "cold_prefill_amortization_tokens",
+    "min_net_savings_bytes",
+    "anchor_step_index",
+    "now_step_index",
+    "host_id",
+    "iteration_context",
+    "forced_session_mode",
+    "surface_op",
+})
+
+
 def extract_semantic_unit_fold_option(
     options: Mapping[str, object] | None,
 ) -> dict[str, object] | None:
@@ -91,7 +108,14 @@ def extract_semantic_unit_fold_option(
     if decoded.get("active") is not True:
         return None
     cfg = decoded.get("config")
-    return _as_dict(cfg) if isinstance(cfg, Mapping) else None
+    if not isinstance(cfg, Mapping):
+        return None
+    # Preserve raw Python caller-owned payloads (e.g. parent_prefix, exploratory_context)
+    # without JS JSON float rounding (1.0 -> 1), while applying TS-normalized option fields.
+    normalized_overlay = {
+        str(k): v for k, v in cfg.items() if str(k) in _NORMALIZED_FOLD_OPTION_KEYS
+    }
+    return {**_as_dict(raw_fold), **normalized_overlay}
 
 
 def compute_turn_parent_prefix_digest(
@@ -277,7 +301,8 @@ def _apply_fold_to_next_request(
     planned_host = _as_dict(plan_map.get("host"))
     session = _as_dict(plan_map.get("session"))
     context_policy = _as_dict(session.get("context_policy"))
-    host_id = str(fold_cfg.get("host_id") or planned_host.get("kind") or options_host or "")
+    # Authoritative dispatch host & session context from the plan take precedence over fold_cfg requests.
+    host_id = str(planned_host.get("kind") or options_host or fold_cfg.get("host_id") or "")
     projection = plan_next_turn_semantic_unit_fold_projection(
         request=dict(request),
         latest_fold=dict(latest_fold),
@@ -288,7 +313,7 @@ def _apply_fold_to_next_request(
         conflict_reason=conflict_reason,
         host_id=host_id or None,
         supported_capabilities=planned_host.get("supported_capabilities"),
-        iteration_context=fold_cfg.get("iteration_context") or context_policy.get("mode"),
+        iteration_context=context_policy.get("mode") or fold_cfg.get("iteration_context"),
         session_action=session.get("action"),
         forced_session_mode=fold_cfg.get("forced_session_mode"),
         surface_op=fold_cfg.get("surface_op"),
@@ -301,7 +326,23 @@ def _apply_fold_to_next_request(
     projected_fold = _as_dict(projection.get("projected_fold"))
     candidate = dict(request)
     if projection.get("has_inline") is True:
-        candidate["exploratory_context"] = projection.get("next_exploratory_context")
+        removed_span = projection.get("removed_span")
+        fold_marker = projection.get("fold_marker")
+        orig_exp = request.get("exploratory_context")
+        if (
+            isinstance(removed_span, list)
+            and len(removed_span) == 2
+            and isinstance(removed_span[0], int)
+            and isinstance(removed_span[1], int)
+            and isinstance(orig_exp, list)
+            and isinstance(fold_marker, Mapping)
+        ):
+            start, end = removed_span[0], removed_span[1]
+            candidate["exploratory_context"] = [*orig_exp[:start], *orig_exp[end:], dict(fold_marker)]
+        elif removed_span == "single" and isinstance(fold_marker, Mapping):
+            candidate["exploratory_context"] = dict(fold_marker)
+        else:
+            candidate["exploratory_context"] = projection.get("next_exploratory_context")
     candidate["semantic_unit_fold"] = projected_fold
     if decision != "evaluate_prompt_gate":
         return projected_fold, candidate

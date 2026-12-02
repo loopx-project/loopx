@@ -1525,3 +1525,377 @@ def test_canonical_option_decoder_ignores_legacy_nested_paths_and_enforces_host_
     assert fold_out.get("fallback_reason") == "native_resume_retains_history"
     assert fold_out.get("net_savings_tokens") is None
     assert fold_out.get("amortized_net_savings_tokens") is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("float_location", ["prefix", "covered_exploratory"])
+def test_legacy_python_float_receipt_digest_parity_across_file_and_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, float_location: str,
+) -> None:
+    """Legacy receipts written with Python float JSON (1.0 / 1e-05) fold cleanly on upgrade while tamper still fails."""
+    import hashlib
+
+    from loopx.control_plane.turn_driver.todo_unit_settlement import (
+        SEMANTIC_UNIT_STORE_SCHEMA,
+        _save_store_state,
+        _store_paths,
+    )
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    agent_id = "codex-fixture"
+    context_epoch = f"epoch-legacy-float-{float_location}"
+
+    bloat_suffix = "legacy python float exploratory trace output for todo_fixture0001 " * 240
+    if float_location == "prefix":
+        parent_prefix: dict[str, object] = {
+            "goal_policy": "preserve legacy float Q verbatim",
+            "weight": 1.0,
+            "eps": 1e-5,
+        }
+        covered_a1: dict[str, object] = {
+            "todo_id": "todo_fixture0001",
+            "step": 1,
+            "output": bloat_suffix,
+        }
+    else:
+        parent_prefix = {"goal_policy": "ordinary parent prefix", "repo": "loopx"}
+        covered_a1 = {
+            "todo_id": "todo_fixture0001",
+            "step": 1.0,
+            "score": 1.0,
+            "output": bloat_suffix,
+        }
+
+    def legacy_stable_json(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def legacy_sha256(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    legacy_prefix_digest = legacy_sha256(
+        legacy_stable_json(
+            {
+                "goal_id": goal_id,
+                "agent_id": agent_id,
+                "context_epoch": context_epoch,
+                "parent_prefix": parent_prefix,
+                "retained_items": [],
+            }
+        )
+    )
+    legacy_covered_digests = [legacy_sha256(legacy_stable_json(covered_a1))]
+    source_ref = _write_source_file(tmp_path / f"legacy-src-{float_location}.json", '{"ok":true}\n')
+    legacy_receipt = {
+        "schema_version": "loopx_semantic_unit_fold_swap_v0",
+        "enabled": True,
+        "operator": "FoldToReceipt",
+        "status": "committed",
+        "fallback_reason": None,
+        "trust_level": "tool",
+        "preserves_raw_state": False,
+        "preserves_prefix_kv": True,
+        "todo_id": "todo_fixture0001",
+        "turn_instance_id": "turn-legacy-1",
+        "context_epoch": context_epoch,
+        "prefix_digest": legacy_prefix_digest,
+        "reclaim_range": [1, 2],
+        "receipt_mu": {
+            "trust_level": "tool",
+            "todo_id": "todo_fixture0001",
+            "completion_receipt_id": "ev-legacy-1",
+            "sha256": "c" * 64,
+            "turn_instance_id": "turn-legacy-1",
+            "context_epoch": context_epoch,
+            "prefix_digest": legacy_prefix_digest,
+            "reclaim_range": [1, 2],
+            "exit_code": 0,
+            "failure_facts": ["legacy failure fact"],
+            "open_obligations": ["legacy obligation"],
+            "source_ref": source_ref,
+        },
+        "obs_next_cmd": None,
+        "replacement_text": (
+            "[Semantic-Unit Fold Receipt mu | trust=tool]\n"
+            f"todo_id: todo_fixture0001\ncontext_epoch: {context_epoch}\n"
+            f"prefix_digest: {legacy_prefix_digest}"
+        ),
+        "preserved_failure_facts": ["legacy failure fact"],
+        "preserved_open_obligations": ["legacy obligation"],
+        "receipt_sha256": "d" * 64,
+        "min_net_savings_tokens": 64,
+        "covered_exploratory_digests": legacy_covered_digests,
+    }
+
+    # Persist the legacy-encoded committed fold directly into File & SQLite stores.
+    scope_key = f"turn_driver:{goal_id}:{agent_id}:{context_epoch}"
+    goal_state_root = runtime / "goals" / goal_id
+    file_path, sqlite_path = _store_paths(goal_state_root, scope_key)
+    _save_store_state(
+        file_path,
+        sqlite_path,
+        scope_key,
+        {
+            "schema_version": SEMANTIC_UNIT_STORE_SCHEMA,
+            "scope_key": scope_key,
+            "anchors": {},
+            "folds": {f"todo_fixture0001:turn-legacy-1:ev-legacy-1:{context_epoch}": legacy_receipt},
+            "latest_committed_fold": legacy_receipt,
+        },
+    )
+
+    added = add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        text="Verify Turn 2 folds legacy float receipt cleanly.",
+        priority="P1",
+    )
+    todo2_id = str(added["todo"]["todo_id"])
+    complete_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        todo_id="todo_fixture0001",
+        agent_id=agent_id,
+        evidence="Legacy Turn 1 completed.",
+    )
+
+    todo2_item = {"todo_id": todo2_id, "step": 0, "ratio": 1.0, "output": "keep todo2 float"}
+    seen_ok: list[dict] = []
+    res_ok = run_loopx_turn_once(
+        _plan_turn(route, "turn-legacy-upgrade-ok"),
+        project=project,
+        runtime_root=runtime,
+        goal_id=goal_id,
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": todo2_id,
+            "context_epoch": context_epoch,
+            "parent_prefix": parent_prefix,
+            "exploratory_context": [covered_a1, todo2_item],
+            "min_net_savings_tokens": 64,
+        },
+        **_completion_callbacks(todo2_id, seen_ok, result_kind="validated_progress"),
+    )
+    assert res_ok["ok"] is True
+    assert len(seen_ok) == 1
+    delivered_ok = seen_ok[0]
+    assert delivered_ok["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert delivered_ok["semantic_unit_fold"]["prefix_digest"] == legacy_prefix_digest
+    delivered_exp = delivered_ok["exploratory_context"]
+    assert all(not (isinstance(row, Mapping) and row.get("output") == bloat_suffix) for row in delivered_exp)
+    retained_todo2 = [row for row in delivered_exp if isinstance(row, Mapping) and row.get("todo_id") == todo2_id]
+    assert len(retained_todo2) == 1
+    assert type(retained_todo2[0]["ratio"]) is float
+
+    # Genuine tamper (changing float 1.0 -> 2.0 OR int 1) MUST still fail closed!
+    for tampered_val in (2.0, 1):
+        tampered_prefix = (
+            {**parent_prefix, "weight": tampered_val} if float_location == "prefix" else parent_prefix
+        )
+        tampered_a1 = (
+            {**covered_a1, "score": tampered_val}
+            if float_location == "covered_exploratory"
+            else covered_a1
+        )
+        seen_tamper: list[dict] = []
+        res_tamper = run_loopx_turn_once(
+            _plan_turn(route, f"turn-legacy-tamper-{type(tampered_val).__name__}-{tampered_val}"),
+            project=project,
+            runtime_root=runtime,
+            goal_id=goal_id,
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold={
+                "enabled": True,
+                "todo_id": todo2_id,
+                "context_epoch": context_epoch,
+                "parent_prefix": tampered_prefix,
+                "exploratory_context": [tampered_a1, todo2_item],
+                "min_net_savings_tokens": 64,
+            },
+            **_completion_callbacks(todo2_id, seen_tamper, result_kind="validated_progress"),
+        )
+        assert res_tamper["ok"] is True
+        fold_tamper = seen_tamper[0]["semantic_unit_fold"]
+        assert fold_tamper["operator"] == "KeepRaw"
+        expected_reason = (
+            "prefix_digest_mismatch" if float_location == "prefix" else "source_digest_mismatch"
+        )
+        assert fold_tamper["fallback_reason"] == expected_reason
+        assert seen_tamper[0]["exploratory_context"] == [tampered_a1, todo2_item]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Bound codex-cli resume dispatch must stay KeepRaw with 0 savings even if surface_op=replace is configured."""
+    from loopx.control_plane.turn_driver.codex_cli import _codex_command
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    route = ["--registry", str(registry), "--runtime-root", str(runtime)]
+    goal_id = "loopx-turn-fixture"
+    bloat = "verbose exploratory native resume payload " * 260
+    turn1_exp = [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat}]
+
+    # 1. Settlement probe under bound codex-cli resume with surface_op=replace (and spoofed config overrides):
+    #    MUST remain KeepRaw with zero phantom savings and NEVER emit in_session_surface_replace.
+    plan_resume_1 = _plan_turn(route, "turn-bound-resume-settle")
+    plan_resume_1["session"] = {
+        **dict(plan_resume_1.get("session") or {}),
+        "action": "resume",
+        "binding_status": "compatible",
+        "context_policy": {
+            **dict((plan_resume_1.get("session") or {}).get("context_policy") or {}),
+            "mode": "resume",
+        },
+    }
+    seen_resume_1: list[dict] = []
+    res_resume_1 = run_loopx_turn_once(
+        plan_resume_1,
+        project=project,
+        runtime_root=runtime,
+        goal_id=goal_id,
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-bound-resume-1",
+            "parent_prefix": {"goal_policy": "preserve"},
+            "exploratory_context": turn1_exp,
+            "baseline_text": bloat,
+            "surface_op": "replace",
+            "iteration_context": "fresh",
+            "host_id": "dsh",
+            "supported_capabilities": ["in_tree_span_fold"],
+        },
+        **_completion_callbacks("todo_fixture0001", seen_resume_1, result_kind="validated_completion"),
+    )
+    assert res_resume_1["ok"] is True
+    fold_resume_1 = res_resume_1["semantic_unit_fold"]
+    assert fold_resume_1["operator"] == "KeepRaw"
+    assert fold_resume_1["fallback_reason"] == "native_resume_retains_history"
+    assert fold_resume_1["history_erasure_mode"] == "retain_native_keep_raw"
+    assert fold_resume_1["net_savings_tokens"] is None
+    assert fold_resume_1["amortized_net_savings_tokens"] is None
+    assert fold_resume_1["bytes_saved"] == 0
+
+    # 2. Fresh start_new session on codex-cli commits FoldToReceipt as fresh_session_boundary
+    #    (never claiming in_session_surface_replace even if surface_op=replace is configured).
+    plan_fresh_1 = _plan_turn(route, "turn-fresh-commit-1")
+    assert plan_fresh_1["session"]["action"] == "start_new"
+    seen_fresh_1: list[dict] = []
+    res_fresh_1 = run_loopx_turn_once(
+        plan_fresh_1,
+        project=project,
+        runtime_root=runtime,
+        goal_id=goal_id,
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-bound-resume-2",
+            "parent_prefix": {"goal_policy": "preserve"},
+            "exploratory_context": turn1_exp,
+            "baseline_text": bloat,
+            "surface_op": "replace",
+            "min_net_savings_tokens": 64,
+        },
+        **_completion_callbacks("todo_fixture0001", seen_fresh_1, result_kind="validated_completion"),
+    )
+    assert res_fresh_1["ok"] is True
+    fold_fresh_1 = res_fresh_1["semantic_unit_fold"]
+    assert fold_fresh_1["operator"] == "FoldToReceipt"
+    assert fold_fresh_1["history_erasure_mode"] == "fresh_session_boundary"
+
+    added = add_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        text="Verify Turn 2 bound resume rejects surface_op=replace.",
+        priority="P1",
+    )
+    todo2_id = str(added["todo"]["todo_id"])
+    complete_goal_todo(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        todo_id="todo_fixture0001",
+        agent_id="codex-fixture",
+        evidence="Todo 1 committed via fresh session boundary.",
+    )
+
+    # 3. Turn 2 with a bound codex-cli resume plan + surface_op=replace (both without and with inline exploration):
+    #    MUST remain KeepRaw (native_resume_retains_history), matching actual `codex exec ... resume <session_id>`.
+    codex_argv = _codex_command(
+        codex_bin="codex",
+        project=project,
+        schema_path=None,
+        output_path=None,
+        sandbox="read-only",
+        model=None,
+        reasoning_effort=None,
+        session_id="sess-bound-resume-1",
+        mcp_server=None,
+        mcp_turn_environment={},
+    )
+    assert "resume" in codex_argv and "sess-bound-resume-1" in codex_argv
+
+    for case_label, exp_payload in (
+        ("no-inline", None),
+        ("with-inline", [*turn1_exp, {"todo_id": todo2_id, "step": 0, "output": "todo2 note"}]),
+    ):
+        plan_resume_2 = _plan_turn(route, f"turn-bound-resume-2-{case_label}")
+        plan_resume_2["session"] = {
+            **dict(plan_resume_2.get("session") or {}),
+            "action": "resume",
+            "binding_status": "compatible",
+            "context_policy": {
+                **dict((plan_resume_2.get("session") or {}).get("context_policy") or {}),
+                "mode": "resume",
+            },
+        }
+        seen_resume_2: list[dict] = []
+        fold_opt_2: dict[str, object] = {
+            "enabled": True,
+            "todo_id": todo2_id,
+            "context_epoch": "epoch-bound-resume-2",
+            "parent_prefix": {"goal_policy": "preserve"},
+            "surface_op": "replace",
+            "iteration_context": "fresh",
+            "host_id": "dsh",
+            "min_net_savings_tokens": 64,
+        }
+        if exp_payload is not None:
+            fold_opt_2["exploratory_context"] = exp_payload
+        res_resume_2 = run_loopx_turn_once(
+            plan_resume_2,
+            project=project,
+            runtime_root=runtime,
+            goal_id=goal_id,
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold=fold_opt_2,
+            **_completion_callbacks(todo2_id, seen_resume_2, result_kind="validated_progress"),
+        )
+        assert res_resume_2["ok"] is True
+        delivered_2 = seen_resume_2[0]
+        fold_2 = delivered_2["semantic_unit_fold"]
+        assert fold_2["operator"] == "KeepRaw"
+        assert fold_2["fallback_reason"] == "native_resume_retains_history"
+        assert fold_2.get("history_erasure_mode") != "in_session_surface_replace"
+        if exp_payload is not None:
+            assert delivered_2["exploratory_context"] == exp_payload

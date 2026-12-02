@@ -8,6 +8,7 @@ import {
   optionalNonEmptyString,
   requireBoolean,
   requireNonEmptyString,
+  sourceNumberTokens,
 } from "../runtime_decode.ts";
 import {
   SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION,
@@ -15,12 +16,14 @@ import {
   computeCoveredExploratoryDigests,
   computeTurnParentPrefixDigest,
   evaluateHostHistoryErasureSafety,
+  indexSourceNumberTokens,
   mergeSemanticUnitFactLists,
   partitionExploratoryContextForFold,
   partitionForCoveredFoldSpan,
   sha256Hex,
   stableJsonStringify,
   stripInternalSemanticUnitFoldAuditFields,
+  type SemanticUnitSourceNumbers,
 } from "./semantic_unit_fold_core.ts";
 
 const DEFAULT_TOKENIZER_ENCODING = "o200k_base";
@@ -65,6 +68,12 @@ function optionalSurfaceOp(value: unknown): "replace" | "append" | null {
   if (value === undefined || value === null || value === "") return null;
   if (value === "replace" || value === "append") return value;
   throw new EffectRuntimeRequestError(`unsupported surface_op: ${String(value)}`);
+}
+
+function resolveSourceNumbers(rawInput: JsonObject): SemanticUnitSourceNumbers | undefined {
+  if (rawInput.source_number_tokens === undefined) return undefined;
+  const validated = sourceNumberTokens(rawInput, rawInput.source_number_tokens);
+  return indexSourceNumberTokens(rawInput, validated);
 }
 
 export function resolveSemanticUnitSupportedCapabilities(
@@ -202,10 +211,12 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
   const sessionAction = optionalNonEmptyString(rawInput.session_action, "session_action");
 
   const foldedTodo = String(latestFold.todo_id ?? "");
+  const sourceNumbers = resolveSourceNumbers(rawInput);
   const partition = partitionForCoveredFoldSpan(
     request,
     foldedTodo,
     latestFold.covered_exploratory_digests,
+    sourceNumbers,
   );
   const failureFacts = cleanStringArray(latestFold.preserved_failure_facts);
   const openObligations = cleanStringArray(latestFold.preserved_open_obligations);
@@ -240,6 +251,7 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     contextEpoch,
     foldCfg,
     ignoreExploratoryTodoId: foldedTodo,
+    sourceNumbers,
   });
   if (livePrefix !== latestFold.prefix_digest) {
     return failKeepRaw("prefix_digest_mismatch");
@@ -318,6 +330,8 @@ export function planNextTurnSemanticUnitFoldProjection(rawInput: JsonObject): Js
     decision: partition.hasFoldedInline ? "evaluate_prompt_gate" : "committed",
     has_inline: partition.hasFoldedInline,
     next_exploratory_context: nextExploratoryContext,
+    removed_span: partition.removedRange,
+    fold_marker: partition.hasFoldedInline ? foldMarker : null,
     inline_baseline_present: partition.baselineInlineText.length > 0,
     projected_fold: {
       ...projectedFold,
@@ -426,6 +440,7 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
   const receiptId = requireNonEmptyString(rawInput.receipt_id, "receipt_id");
   const completionRecord = asJsonRecord(rawInput.completion_record);
   const recordedBaseline = rawInput.recorded_baseline ?? null;
+  const sourceNumbers = resolveSourceNumbers(rawInput);
 
   const failureFacts = mergeSemanticUnitFactLists(
     Array.isArray(foldCfg.failure_facts) ? foldCfg.failure_facts : [],
@@ -444,7 +459,7 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
       todo_id: todoId,
       completion_receipt_id: receiptId,
       exit_code: 0,
-      sha256: sha256Hex(stableJsonStringify(completionRecord)),
+      sha256: sha256Hex(stableJsonStringify(completionRecord, sourceNumbers)),
       failure_facts: failureFacts,
       open_obligations: openObligations,
       source_ref: sourceRef,
@@ -453,13 +468,16 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
 
   let baselineText = typeof foldCfg.baseline_text === "string" ? foldCfg.baseline_text : null;
   if (baselineText === null) {
-    baselineText = stableJsonStringify({
-      anchored_baseline: typeof recordedBaseline === "string" ? recordedBaseline : "",
-      summary: result.summary ?? "",
-      work_evidence: result.work_evidence ?? [],
-      validation_evidence: result.validation_evidence ?? [],
-      exploratory_suffix: foldCfg.exploratory_suffix ?? "",
-    });
+    baselineText = stableJsonStringify(
+      {
+        anchored_baseline: typeof recordedBaseline === "string" ? recordedBaseline : "",
+        summary: result.summary ?? "",
+        work_evidence: result.work_evidence ?? [],
+        validation_evidence: result.validation_evidence ?? [],
+        exploratory_suffix: foldCfg.exploratory_suffix ?? "",
+      },
+      sourceNumbers,
+    );
   }
 
   const rawAnchorStep = anchor?.anchor_step_index;
@@ -483,6 +501,7 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
           contextEpoch,
           foldCfg,
           ignoreExploratoryTodoId: todoId,
+          sourceNumbers,
         });
 
   const quiescent =
@@ -490,19 +509,30 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
     && !Boolean(foldCfg.tool_in_flight)
     && !Boolean(foldCfg.unpaired_tool_calls);
 
+  // Authoritative host & session dispatch facts from the plan take precedence over foldCfg requests.
   const hostId =
-    optionalNonEmptyString(foldCfg.host_id, "fold_cfg.host_id")
+    optionalNonEmptyString(plannedHost.kind, "plan.host.kind")
     ?? optionalNonEmptyString(rawInput.host_id, "host_id")
-    ?? optionalNonEmptyString(plannedHost.kind, "plan.host.kind");
+    ?? optionalNonEmptyString(foldCfg.host_id, "fold_cfg.host_id");
+  const supportedCapabilities = resolveSemanticUnitSupportedCapabilities(
+    hostId,
+    plannedHost.supported_capabilities,
+  );
   const iterationContext =
-    optionalHostIterationContext(foldCfg.iteration_context)
-    ?? optionalHostIterationContext(contextPolicy.mode);
+    optionalHostIterationContext(contextPolicy.mode)
+    ?? optionalHostIterationContext(foldCfg.iteration_context);
   const sessionAction = optionalNonEmptyString(session.action, "plan.session.action");
   const forcedSessionMode = optionalForcedSessionMode(foldCfg.forced_session_mode);
   const surfaceOp = optionalSurfaceOp(foldCfg.surface_op);
 
+  const sanitizedFoldCfg: JsonObject = {...foldCfg};
+  delete sanitizedFoldCfg.host_id;
+  delete sanitizedFoldCfg.supported_capabilities;
+  delete sanitizedFoldCfg.iteration_context;
+  delete sanitizedFoldCfg.session_action;
+
   const foldEvalReq: JsonObject = {
-    ...foldCfg,
+    ...sanitizedFoldCfg,
     todo_id: todoId,
     turn_instance_id: turnInstanceId,
     prefix_digest: prefixDigest,
@@ -510,6 +540,7 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
     baseline_text: baselineText,
     completion_receipt: completionReceipt,
     ...(hostId !== null ? {host_id: hostId} : {}),
+    ...(supportedCapabilities.length > 0 ? {supported_capabilities: [...supportedCapabilities]} : {}),
     ...(iterationContext !== null ? {iteration_context: iterationContext} : {}),
     ...(sessionAction !== null ? {session_action: sessionAction} : {}),
     ...(forcedSessionMode !== null ? {forced_session_mode: forcedSessionMode} : {}),
@@ -520,6 +551,7 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
     recordedBaseline,
     request: journalRequest,
     todoId,
+    sourceNumbers,
   });
 
   return {
@@ -530,6 +562,7 @@ export function buildSettlementFoldEvalRequest(rawInput: JsonObject): JsonObject
 }
 
 export function semanticUnitPrefixDigestOp(rawInput: JsonObject): JsonObject {
+  const sourceNumbers = resolveSourceNumbers(rawInput);
   const digest = computeTurnParentPrefixDigest({
     request: asJsonRecord(rawInput.request),
     goalId: requireNonEmptyString(rawInput.goal_id, "goal_id"),
@@ -537,14 +570,17 @@ export function semanticUnitPrefixDigestOp(rawInput: JsonObject): JsonObject {
     contextEpoch: requireNonEmptyString(rawInput.context_epoch, "context_epoch"),
     foldCfg: jsonObject(rawInput.fold_cfg),
     ignoreExploratoryTodoId: optionalNonEmptyString(rawInput.ignore_exploratory_todo_id, "ignore_exploratory_todo_id"),
+    sourceNumbers,
   });
   return {prefix_digest: digest};
 }
 
 export function semanticUnitPartitionExploratoryOp(rawInput: JsonObject): JsonObject {
+  const sourceNumbers = resolveSourceNumbers(rawInput);
   const part = partitionExploratoryContextForFold(
     asJsonRecord(rawInput.request),
     optionalNonEmptyString(rawInput.todo_id, "todo_id") ?? "",
+    sourceNumbers,
   );
   return {
     has_folded_inline: part.hasFoldedInline,
@@ -563,10 +599,12 @@ export function semanticUnitWireStripOp(rawInput: JsonObject): JsonObject {
 }
 
 export function semanticUnitCoveredDigestsOp(rawInput: JsonObject): JsonObject {
+  const sourceNumbers = resolveSourceNumbers(rawInput);
   const digests = computeCoveredExploratoryDigests({
     recordedBaseline: rawInput.recorded_baseline ?? null,
     request: asJsonRecord(rawInput.request),
     todoId: optionalNonEmptyString(rawInput.todo_id, "todo_id") ?? "",
+    sourceNumbers,
   });
   return {covered_exploratory_digests: digests};
 }

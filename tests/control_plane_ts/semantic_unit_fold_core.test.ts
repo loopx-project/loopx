@@ -13,13 +13,16 @@ import {
   evaluateObsNextCommand,
   evaluateSemanticUnitTokenBudget,
   exceedsSemanticUnitFactBudget,
+  indexSourceNumberTokens,
   mergeSemanticUnitFactLists,
   partitionForCoveredFoldSpan,
   sha256Hex,
+  stableJsonStringify,
   stripInternalSemanticUnitFoldAuditFields,
   validateReadOnlyObsCommand,
 } from "../../loopx/control_plane/turn_driver/semantic_unit_fold_core.ts";
 import {
+  buildSettlementFoldEvalRequest,
   decodeSemanticUnitFoldOption,
   planNextTurnSemanticUnitFoldProjection,
 } from "../../loopx/control_plane/turn_driver/semantic_unit_fold_settlement.ts";
@@ -192,11 +195,55 @@ test("HostCapabilities native-history-erasure gate distinguishes DSH/hooks/fresh
 
   const dshReplaceSafety = evaluateHostHistoryErasureSafety({
     hostId: "dsh",
-    supportedCapabilities: ["local_file_pointer_read", "session_identity_binding"],
+    supportedCapabilities: ["local_file_pointer_read", "session_identity_binding", "in_tree_span_fold"],
     surfaceOp: "replace",
   });
   assert.equal(dshReplaceSafety.erasesNativeHistory, true);
   assert.equal(dshReplaceSafety.executionMode, "in_session_surface_replace");
+
+  // Config surfaceOp=replace MUST NOT override a bound codex-cli resume or fabricate in_session_surface_replace.
+  const codexResumeSurfaceReplaceDenied = evaluateHostHistoryErasureSafety({
+    hostId: "codex-cli",
+    supportedCapabilities: ["epoch_reset", "quiet_turn", "managed_thread_resume"],
+    iterationContext: "resume",
+    sessionAction: "resume",
+    surfaceOp: "replace",
+  });
+  assert.equal(codexResumeSurfaceReplaceDenied.erasesNativeHistory, false);
+  assert.equal(codexResumeSurfaceReplaceDenied.executionMode, "retain_native_keep_raw");
+  assert.equal(codexResumeSurfaceReplaceDenied.fallbackReason, "native_resume_retains_history");
+
+  // Bound resume takes precedence even if config also claims iterationContext=fresh and surfaceOp=replace.
+  const boundResumeOverridesConfigFresh = evaluateHostHistoryErasureSafety({
+    hostId: "codex-cli",
+    supportedCapabilities: ["epoch_reset", "managed_thread_resume"],
+    iterationContext: "fresh",
+    sessionAction: "resume",
+    surfaceOp: "replace",
+  });
+  assert.equal(boundResumeOverridesConfigFresh.erasesNativeHistory, false);
+  assert.equal(boundResumeOverridesConfigFresh.executionMode, "retain_native_keep_raw");
+
+  // Fresh codex-cli dispatch with surfaceOp=replace stays fresh_session_boundary, never in_session_surface_replace.
+  const codexFreshWithSurfaceReq = evaluateHostHistoryErasureSafety({
+    hostId: "codex-cli",
+    supportedCapabilities: ["epoch_reset", "managed_thread_resume"],
+    iterationContext: "resume",
+    sessionAction: "start_new",
+    surfaceOp: "replace",
+  });
+  assert.equal(codexFreshWithSurfaceReq.erasesNativeHistory, true);
+  assert.equal(codexFreshWithSurfaceReq.executionMode, "fresh_session_boundary");
+
+  // Outer DSH without in_tree_span_fold cannot claim in_session_surface_replace via config surfaceOp=replace.
+  const outerDshResumeDenied = evaluateHostHistoryErasureSafety({
+    hostId: "dsh",
+    supportedCapabilities: ["local_file_pointer_read", "session_identity_binding"],
+    sessionAction: "resume",
+    surfaceOp: "replace",
+  });
+  assert.equal(outerDshResumeDenied.erasesNativeHistory, false);
+  assert.equal(outerDshResumeDenied.executionMode, "retain_native_keep_raw");
 
   const sourceRef = {path: "receipts/receipt.json", sha256: sha256Hex("receipt")};
   const anchor = recordSemanticUnitAnchor({
@@ -271,14 +318,147 @@ test("HostCapabilities native-history-erasure gate distinguishes DSH/hooks/fresh
         todoId: "todo_host_1",
       }),
     },
-    fold_cfg: {enabled: true},
+    fold_cfg: {enabled: true, surface_op: "replace"},
     goal_id: "goal-h",
     agent_id: "agent-h",
     context_epoch: "epoch-host-1",
     host_id: "codex-cli",
     iteration_context: "resume",
     session_action: "resume",
+    surface_op: "replace",
   });
   assert.equal(projDenied.decision, "keep_raw");
   assert.equal((projDenied.fold_payload as Record<string, unknown>).fallback_reason, "native_resume_retains_history");
+
+  // Settlement eval prep uses actual plan host/session dispatch, ignoring spoofed fold_cfg host/capability overrides.
+  const settlementPrep = buildSettlementFoldEvalRequest({
+    fold_cfg: {
+      enabled: true,
+      host_id: "dsh",
+      supported_capabilities: ["in_tree_span_fold"],
+      iteration_context: "fresh",
+      session_action: "start_new",
+      surface_op: "replace",
+    },
+    plan: {
+      host: {kind: "codex-cli"},
+      session: {action: "resume", context_policy: {mode: "resume"}},
+    },
+    result: {summary: "done"},
+    journal: {request: req},
+    anchor,
+    source_ref: sourceRef,
+    goal_id: "goal-h",
+    agent_id: "agent-h",
+    todo_id: "todo_host_1",
+    turn_instance_id: "turn_host_1",
+    context_epoch: "epoch-host-1",
+    receipt_id: "rec-1",
+    completion_record: {todo_id: "todo_host_1"},
+    recorded_baseline: null,
+    host_id: "codex-cli",
+  });
+  const evalReq = settlementPrep.fold_eval_req as Record<string, unknown>;
+  assert.equal(evalReq.host_id, "codex-cli");
+  assert.equal(evalReq.session_action, "resume");
+  assert.equal(evalReq.iteration_context, "resume");
+  assert.equal(
+    (evalReq.supported_capabilities as string[]).includes("in_tree_span_fold"),
+    false,
+  );
+  const deniedWithSurfaceReplace = buildSemanticUnitFoldSwap({
+    ...baseSwapArgs,
+    host_id: evalReq.host_id as string,
+    supported_capabilities: evalReq.supported_capabilities as string[],
+    iteration_context: evalReq.iteration_context as string,
+    session_action: evalReq.session_action as string,
+    surface_op: "replace",
+  });
+  assert.equal(deniedWithSurfaceReplace.operator, "KeepRaw");
+  assert.equal(deniedWithSurfaceReplace.fallback_reason, "native_resume_retains_history");
+  assert.equal(deniedWithSurfaceReplace.net_savings_tokens, null);
+  assert.equal(deniedWithSurfaceReplace.amortized_net_savings_tokens, null);
+  assert.equal(deniedWithSurfaceReplace.bytes_saved, 0);
+});
+
+test("legacy Python float canonical encoding (1.0 / 1e-05) preserves v0 prefix and covered digests while rejecting tamper", () => {
+  const legacyPrefixJson =
+    '{"agent_id":"agent-1","context_epoch":"epoch-1","goal_id":"goal-1","parent_prefix":{"eps":1e-05,"version":1.0},"retained_items":[]}';
+  const expectedLegacyPrefixDigest = sha256Hex(legacyPrefixJson);
+
+  const reqWithFloatPrefix = {
+    parent_prefix: {version: 1, eps: 0.00001},
+    exploratory_context: [
+      {todo_id: "todo_1", score: 1, output: "bloat"},
+    ],
+  };
+  const root = {request: reqWithFloatPrefix};
+  const sourceNumbers = indexSourceNumberTokens(root, [
+    {path: ["request", "parent_prefix", "version"], token: "1.0"},
+    {path: ["request", "parent_prefix", "eps"], token: "1e-05"},
+    {path: ["request", "exploratory_context", 0, "score"], token: "1.0"},
+  ]);
+  const livePrefix = computeTurnParentPrefixDigest({
+    request: reqWithFloatPrefix,
+    goalId: "goal-1",
+    agentId: "agent-1",
+    contextEpoch: "epoch-1",
+    ignoreExploratoryTodoId: "todo_1",
+    sourceNumbers,
+  });
+  assert.equal(livePrefix, expectedLegacyPrefixDigest);
+
+  // Without the 1.0 float token (genuine int 1 vs legacy float 1.0), digest MUST NOT spuriously match.
+  const intOnlyPrefix = computeTurnParentPrefixDigest({
+    request: reqWithFloatPrefix,
+    goalId: "goal-1",
+    agentId: "agent-1",
+    contextEpoch: "epoch-1",
+    ignoreExploratoryTodoId: "todo_1",
+  });
+  assert.notEqual(intOnlyPrefix, expectedLegacyPrefixDigest);
+
+  // Legacy recordedBaseline string containing `1.0` produces exact legacy per-item digest.
+  const legacyItemJson = '{"output":"bloat","score":1.0,"todo_id":"todo_1"}';
+  const expectedLegacyItemDigest = sha256Hex(legacyItemJson);
+  const coveredFromBaseline = computeCoveredExploratoryDigests({
+    recordedBaseline: `[${legacyItemJson}]`,
+    request: {},
+    todoId: "todo_1",
+  });
+  assert.deepEqual(coveredFromBaseline, [expectedLegacyItemDigest]);
+
+  const coveredFromLive = computeCoveredExploratoryDigests({
+    recordedBaseline: null,
+    request: reqWithFloatPrefix,
+    todoId: "todo_1",
+    sourceNumbers,
+  });
+  assert.deepEqual(coveredFromLive, [expectedLegacyItemDigest]);
+
+  // Partitioning with matching sourceNumbers verifies legacy digest; tampering still fails closed.
+  const matchedSpan = partitionForCoveredFoldSpan(
+    reqWithFloatPrefix,
+    "todo_1",
+    [expectedLegacyItemDigest],
+    sourceNumbers,
+  );
+  assert.equal(matchedSpan.scopeMismatch, false);
+  assert.deepEqual(matchedSpan.removedRange, [0, 1]);
+  assert.equal(matchedSpan.baselineInlineText, `[${legacyItemJson}]`);
+  assert.equal(stableJsonStringify(reqWithFloatPrefix.exploratory_context[0], sourceNumbers), legacyItemJson);
+
+  const tamperedSpan = partitionForCoveredFoldSpan(
+    {
+      ...reqWithFloatPrefix,
+      exploratory_context: [{todo_id: "todo_1", score: 2, output: "bloat"}],
+    },
+    "todo_1",
+    [expectedLegacyItemDigest],
+    indexSourceNumberTokens(
+      {request: {exploratory_context: [{todo_id: "todo_1", score: 2, output: "bloat"}]}},
+      [{path: ["request", "exploratory_context", 0, "score"], token: "2.0"}],
+    ),
+  );
+  assert.equal(tamperedSpan.scopeMismatch, true);
 });

@@ -1683,7 +1683,7 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
       expect(invalidPrecedence.operator).toBe('KeepRaw')
       expect(invalidPrecedence.fallbackReason).toBe('invalid_completion_sha256')
 
-      // HostCapabilities guard rejects non-replacing native resume while preserving DSH in-place replace.
+      // HostCapabilities guard rejects non-replacing native resume (even with surfaceOp='replace') while preserving DSH in-place replace.
       const nativeResumeBlocked = await driver.onTodoUnitSettled(harnessOver.agent, {
         todoId: VALID_RECEIPT.todoId,
         turnInstanceId: 'turn-resume-blocked',
@@ -1692,6 +1692,8 @@ describe('dsh-loopx-plugin Todo semantic-unit FoldAndPrefetch', () => {
         completionReceipt: { ...VALID_RECEIPT, completionReceiptId: 'cqr-resume-blocked', failureFacts: [] },
         hostId: 'codex-cli',
         iterationContext: 'resume',
+        sessionAction: 'resume',
+        surfaceOp: 'replace',
         obsNextCmd: { command: ['git', 'status', '--short'] as const },
       })
       expect(runnerSpy).not.toHaveBeenCalled()

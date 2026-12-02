@@ -1237,6 +1237,7 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   const hasHostErasureSignal =
     hostId !== null
     || iterationContext !== null
+    || sessionAction !== null
     || forcedSessionMode !== null
     || surfaceOp !== null
     || Array.isArray(rawRequest.supported_capabilities);

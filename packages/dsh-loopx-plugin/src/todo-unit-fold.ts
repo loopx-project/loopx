@@ -139,6 +139,7 @@ export interface TodoUnitFoldRequest {
   readonly supportedCapabilities?: readonly string[] | undefined
   readonly surfaceOp?: 'replace' | 'append' | undefined
   readonly iterationContext?: 'resume' | 'fresh' | undefined
+  readonly sessionAction?: string | undefined
   readonly forcedSessionMode?: 'dynamic' | 'resume_locked' | 'fresh_only' | undefined
 }
 
@@ -448,6 +449,7 @@ export function preflightTodoUnitFoldForObs(
     supportedCapabilities: request.supportedCapabilities ?? DEFAULT_CAPABILITIES_BY_HOST[effectiveHostId] ?? [],
     surfaceOp: effectiveSurfaceOp,
     iterationContext: request.iterationContext,
+    sessionAction: request.sessionAction,
     forcedSessionMode: request.forcedSessionMode,
   })
   if (!erasureSafety.erasesNativeHistory) {

@@ -6,6 +6,7 @@ import base64
 from collections.abc import Mapping
 from copy import deepcopy
 import json
+import math
 from pathlib import Path
 from typing import Any, cast
 import zlib
@@ -89,6 +90,38 @@ def pack_turn_source(
     return None
 
 
+_SEMANTIC_UNIT_DIGEST_OPERATIONS = frozenset({
+    "semantic_unit_fold_plan_projection",
+    "semantic_unit_fold_build_settlement",
+    "semantic_unit_fold_prefix_digest",
+    "semantic_unit_fold_partition_exploratory",
+    "semantic_unit_fold_covered_digests",
+})
+
+
+def _semantic_unit_source_number_tokens(value: object) -> list[list[object]]:
+    """Capture Python JSON number spellings that differ from JS JSON.stringify (1.0, -0.0, 1e-05, >2^53)."""
+    tokens: list[list[object]] = []
+
+    def visit(item: object, path: list[object]) -> None:
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("Context source numbers must be finite")
+            if item.is_integer() or (0.0 < abs(item) < 1e-4) or abs(item) >= 1e16:
+                tokens.append([path, json.dumps(item, allow_nan=False)])
+        elif type(item) is int and abs(item) > 2**53 - 1:
+            tokens.append([path, json.dumps(item, allow_nan=False)])
+        elif isinstance(item, Mapping):
+            for key, child in item.items():
+                visit(child, [*path, key])
+        elif isinstance(item, (list, tuple)):
+            for index, child in enumerate(item):
+                visit(child, [*path, index])
+
+    visit(value, [])
+    return tokens
+
+
 def _turn_envelope_result(
     operation: str,
     **params: object,
@@ -113,6 +146,10 @@ def _turn_envelope_result(
             request["source_number_tokens"] = tokens
     elif operation in {"context_delivery", "context_recovery", "progressive_context_delivery", "context_read_sections"}:
         tokens = source_number_tokens(params)
+        if tokens:
+            request["source_number_tokens"] = tokens
+    elif operation in _SEMANTIC_UNIT_DIGEST_OPERATIONS:
+        tokens = _semantic_unit_source_number_tokens(params)
         if tokens:
             request["source_number_tokens"] = tokens
     if operation == "attach_complete_turn_context" and isinstance(params.get("context_additions"), Mapping):

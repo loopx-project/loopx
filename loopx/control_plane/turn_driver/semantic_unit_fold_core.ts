@@ -89,14 +89,112 @@ export interface HostHistoryErasureSafetyDecision {
   readonly fallbackReason: string | null;
 }
 
+export type SemanticUnitSourceNumbers = WeakMap<object, Map<string, string>>;
+
+export interface SemanticUnitSourceNumberToken {
+  readonly path: readonly (string | number)[];
+  readonly token: string;
+}
+
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+function unicodeCodePointCompare(left: string, right: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    const a = left.codePointAt(i)!;
+    const b = right.codePointAt(j)!;
+    if (a !== b) return a < b ? -1 : 1;
+    i += a > 0xffff ? 2 : 1;
+    j += b > 0xffff ? 2 : 1;
+  }
+  return left.length - right.length;
+}
+
 /**
- * Deterministic compact JSON encoding matching Python `json.dumps(..., sort_keys=True, separators=(",", ":"))`.
+ * Index validated path-based source number spellings onto their parent containers so
+ * canonical JSON digests preserve Python v0 float/large-int formatting (e.g. `1.0`, `-0.0`, `1e-05`).
  */
-export function stableJsonStringify(value: unknown): string {
+export function indexSourceNumberTokens(
+  root: unknown,
+  tokens?: readonly SemanticUnitSourceNumberToken[] | null,
+): SemanticUnitSourceNumbers | undefined {
+  if (!tokens || tokens.length === 0 || root === null || typeof root !== "object") {
+    return undefined;
+  }
+  const map: SemanticUnitSourceNumbers = new WeakMap();
+  for (const entry of tokens) {
+    const {path, token} = entry;
+    if (!path.length) continue;
+    let parent: unknown = root;
+    let reachable = true;
+    for (let i = 0; i < path.length - 1; i++) {
+      if (parent === null || typeof parent !== "object") {
+        reachable = false;
+        break;
+      }
+      const key = path[i]!;
+      parent = (parent as Record<string | number, unknown>)[key];
+    }
+    if (!reachable || parent === null || typeof parent !== "object") continue;
+    const leafKey = String(path[path.length - 1]!);
+    let containerMap = map.get(parent);
+    if (!containerMap) {
+      containerMap = new Map<string, string>();
+      map.set(parent, containerMap);
+    }
+    containerMap.set(leafKey, token);
+  }
+  return map;
+}
+
+/**
+ * Parse a JSON string while preserving raw numeric tokens that differ from JS `JSON.stringify`
+ * (such as `1.0`, `-0.0`, `1e-05`, or >2^53 integers) via ES2024 JSON.parse `context.source`.
+ */
+export function parseJsonWithSourceNumbers(encoded: string): {
+  readonly value: unknown;
+  readonly numbers: SemanticUnitSourceNumbers;
+} {
+  const numbers: SemanticUnitSourceNumbers = new WeakMap();
+  const value: unknown = JSON.parse(
+    encoded,
+    function (
+      this: unknown,
+      key: string,
+      item: unknown,
+      context?: {readonly source?: string},
+    ) {
+      if (
+        typeof item === "number"
+        && Number.isFinite(item)
+        && context?.source !== undefined
+        && context.source !== JSON.stringify(item)
+        && this !== null
+        && typeof this === "object"
+      ) {
+        let fields = numbers.get(this);
+        if (!fields) {
+          fields = new Map<string, string>();
+          numbers.set(this, fields);
+        }
+        fields.set(key, context.source);
+      }
+      return item;
+    },
+  );
+  return {value, numbers};
+}
+
+/**
+ * Deterministic compact JSON encoding matching Python `json.dumps(..., ensure_ascii=False, sort_keys=True, separators=(",", ":"))`.
+ */
+export function stableJsonStringify(
+  value: unknown,
+  sourceNumbers?: SemanticUnitSourceNumbers,
+): string {
   if (value === null || value === undefined) {
     return "null";
   }
@@ -107,17 +205,32 @@ export function stableJsonStringify(value: unknown): string {
     return Number.isFinite(value) ? JSON.stringify(value) : "null";
   }
   if (Array.isArray(value)) {
-    const encodedItems = value.map((item) => stableJsonStringify(item));
+    const containerNumbers = sourceNumbers?.get(value);
+    const encodedItems = value.map((item, idx) => {
+      if (typeof item === "number" && Number.isFinite(item)) {
+        const token = containerNumbers?.get(String(idx));
+        if (token !== undefined) return token;
+      }
+      return stableJsonStringify(item, sourceNumbers);
+    });
     return `[${encodedItems.join(",")}]`;
   }
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const containerNumbers = sourceNumbers?.get(record);
+    const keys = Object.keys(record).sort(unicodeCodePointCompare);
     const entries: string[] = [];
     for (const key of keys) {
       const prop = record[key];
       if (prop === undefined) continue;
-      entries.push(`${JSON.stringify(key)}:${stableJsonStringify(prop)}`);
+      let encodedProp: string;
+      if (typeof prop === "number" && Number.isFinite(prop)) {
+        const token = containerNumbers?.get(key);
+        encodedProp = token !== undefined ? token : JSON.stringify(prop);
+      } else {
+        encodedProp = stableJsonStringify(prop, sourceNumbers);
+      }
+      entries.push(`${JSON.stringify(key)}:${encodedProp}`);
     }
     return `{${entries.join(",")}}`;
   }
@@ -237,64 +350,30 @@ export function evaluateSemanticUnitTokenBudget(params: {
 
 /**
  * Enforce real native-history-erasure semantics aligned with HostCapabilities (#9711/#9864).
+ * Actual dispatch (`sessionAction`) and verified host capabilities take precedence over
+ * config requests (`surfaceOp=replace` only requests in-session replacement when the host
+ * actually advertises `in_tree_span_fold`).
  */
 export function evaluateHostHistoryErasureSafety(
   input: HostHistoryErasureSafetyInput,
 ): HostHistoryErasureSafetyDecision {
   const caps = new Set<string>(input.supportedCapabilities ?? []);
-  const supportsSpanFold =
-    caps.has("fold_and_prefetch") || caps.has("in_tree_span_fold");
+  const supportsInTreeSurfaceReplace = caps.has("in_tree_span_fold");
+  const supportsHookSpanFold = caps.has("fold_and_prefetch");
+  const supportsSpanFold = supportsInTreeSurfaceReplace || supportsHookSpanFold;
   const retainsNativeResumeHistory =
     caps.has("managed_thread_resume") && !supportsSpanFold;
   const forcedMode = input.forcedSessionMode ?? null;
   const iterCtx = input.iterationContext ?? null;
   const sessionAction = input.sessionAction ?? null;
+  const isResumingSession =
+    sessionAction === "resume" || sessionAction === "reuse";
+  const isFreshSessionDispatch = sessionAction === "start_new";
 
-  if (forcedMode === "resume_locked" && !supportsSpanFold && input.surfaceOp !== "replace") {
-    return {
-      erasesNativeHistory: false,
-      executionMode: "retain_native_keep_raw",
-      fallbackReason: "native_resume_retains_history",
-    };
-  }
-  if (forcedMode === "resume_locked" && input.surfaceOp === "append") {
-    return {
-      erasesNativeHistory: false,
-      executionMode: "retain_native_keep_raw",
-      fallbackReason: "native_resume_retains_history",
-    };
-  }
-  if (input.surfaceOp === "replace") {
-    return {
-      erasesNativeHistory: true,
-      executionMode: "in_session_surface_replace",
-      fallbackReason: null,
-    };
-  }
-  if (input.surfaceOp === "append" && iterCtx !== "fresh") {
-    return {
-      erasesNativeHistory: false,
-      executionMode: "retain_native_keep_raw",
-      fallbackReason: "native_resume_retains_history",
-    };
-  }
-  if (supportsSpanFold) {
-    return {
-      erasesNativeHistory: true,
-      executionMode: "hook_span_fold",
-      fallbackReason: null,
-    };
-  }
-  if (sessionAction === "start_new" || iterCtx === "fresh") {
-    return {
-      erasesNativeHistory: true,
-      executionMode: "fresh_session_boundary",
-      fallbackReason: null,
-    };
-  }
   if (
-    retainsNativeResumeHistory
-    && (iterCtx === "resume" || sessionAction === "resume" || sessionAction === "reuse")
+    input.surfaceOp === "append"
+    && !isFreshSessionDispatch
+    && (forcedMode === "resume_locked" || iterCtx !== "fresh")
   ) {
     return {
       erasesNativeHistory: false,
@@ -302,7 +381,77 @@ export function evaluateHostHistoryErasureSafety(
       fallbackReason: "native_resume_retains_history",
     };
   }
-  if (iterCtx === "resume" && input.hostId && input.hostId !== "dsh") {
+  if (forcedMode === "resume_locked" && !supportsSpanFold) {
+    return {
+      erasesNativeHistory: false,
+      executionMode: "retain_native_keep_raw",
+      fallbackReason: "native_resume_retains_history",
+    };
+  }
+  if (isResumingSession) {
+    if (supportsInTreeSurfaceReplace && input.surfaceOp === "replace") {
+      return {
+        erasesNativeHistory: true,
+        executionMode: "in_session_surface_replace",
+        fallbackReason: null,
+      };
+    }
+    if (supportsHookSpanFold) {
+      return {
+        erasesNativeHistory: true,
+        executionMode: "hook_span_fold",
+        fallbackReason: null,
+      };
+    }
+    if (supportsInTreeSurfaceReplace) {
+      return {
+        erasesNativeHistory: true,
+        executionMode: "in_session_surface_replace",
+        fallbackReason: null,
+      };
+    }
+    return {
+      erasesNativeHistory: false,
+      executionMode: "retain_native_keep_raw",
+      fallbackReason: "native_resume_retains_history",
+    };
+  }
+  if (supportsInTreeSurfaceReplace && input.surfaceOp === "replace") {
+    return {
+      erasesNativeHistory: true,
+      executionMode: "in_session_surface_replace",
+      fallbackReason: null,
+    };
+  }
+  if (supportsHookSpanFold) {
+    return {
+      erasesNativeHistory: true,
+      executionMode: "hook_span_fold",
+      fallbackReason: null,
+    };
+  }
+  if (supportsInTreeSurfaceReplace) {
+    return {
+      erasesNativeHistory: true,
+      executionMode: "in_session_surface_replace",
+      fallbackReason: null,
+    };
+  }
+  if (isFreshSessionDispatch || iterCtx === "fresh") {
+    return {
+      erasesNativeHistory: true,
+      executionMode: "fresh_session_boundary",
+      fallbackReason: null,
+    };
+  }
+  if (retainsNativeResumeHistory && iterCtx === "resume") {
+    return {
+      erasesNativeHistory: false,
+      executionMode: "retain_native_keep_raw",
+      fallbackReason: "native_resume_retains_history",
+    };
+  }
+  if (iterCtx === "resume" && input.hostId) {
     return {
       erasesNativeHistory: false,
       executionMode: "retain_native_keep_raw",
@@ -361,6 +510,7 @@ export function computeTurnParentPrefixDigest(params: {
   readonly contextEpoch: string;
   readonly foldCfg?: Record<string, unknown> | null | undefined;
   readonly ignoreExploratoryTodoId?: string | null | undefined;
+  readonly sourceNumbers?: SemanticUnitSourceNumbers | undefined;
 }): string {
   const cfg = params.foldCfg ?? null;
   if (cfg && typeof cfg.prefix_digest === "string") {
@@ -369,15 +519,24 @@ export function computeTurnParentPrefixDigest(params: {
       return candidate;
     }
   }
-  const parentPrefix =
-    cfg && Object.hasOwn(cfg, "parent_prefix")
-      ? (cfg.parent_prefix ?? null)
-      : (params.request.parent_prefix ?? null);
+  const hasFoldParentPrefix = Boolean(cfg && Object.hasOwn(cfg, "parent_prefix"));
+  const parentPrefix = hasFoldParentPrefix
+    ? (cfg!.parent_prefix ?? null)
+    : (params.request.parent_prefix ?? null);
+  const parentPrefixToken =
+    typeof parentPrefix === "number"
+      ? (hasFoldParentPrefix
+          ? params.sourceNumbers?.get(cfg!)?.get("parent_prefix")
+          : params.sourceNumbers?.get(params.request)?.get("parent_prefix"))
+      : undefined;
   const retainedItems: unknown[] = [];
+  let retainedItemNumbers: Map<string, string> | undefined;
   const rawExp = params.request.exploratory_context;
+  const rawExpNumbers = Array.isArray(rawExp) ? params.sourceNumbers?.get(rawExp) : undefined;
   const ignoreTodo = params.ignoreExploratoryTodoId ?? null;
   if (Array.isArray(rawExp)) {
-    for (const item of rawExp) {
+    for (let idx = 0; idx < rawExp.length; idx++) {
+      const item = rawExp[idx];
       const obj = asPlainRecord(item);
       if (obj) {
         const itemTodo = typeof obj.todo_id === "string" ? obj.todo_id.trim() : "";
@@ -385,23 +544,39 @@ export function computeTurnParentPrefixDigest(params: {
           break;
         }
       }
+      const nextIdx = retainedItems.length;
       retainedItems.push(item);
+      const itemToken = rawExpNumbers?.get(String(idx));
+      if (itemToken !== undefined) {
+        retainedItemNumbers ??= new Map<string, string>();
+        retainedItemNumbers.set(String(nextIdx), itemToken);
+      }
     }
   }
-  return sha256Hex(
-    stableJsonStringify({
-      goal_id: params.goalId,
-      agent_id: params.agentId,
-      context_epoch: params.contextEpoch,
-      parent_prefix: parentPrefix,
-      retained_items: retainedItems,
-    }),
-  );
+  const digestEnvelope = {
+    goal_id: params.goalId,
+    agent_id: params.agentId,
+    context_epoch: params.contextEpoch,
+    parent_prefix: parentPrefix,
+    retained_items: retainedItems,
+  };
+  let effectiveNumbers = params.sourceNumbers;
+  if (parentPrefixToken !== undefined || retainedItemNumbers !== undefined) {
+    effectiveNumbers ??= new WeakMap();
+    if (parentPrefixToken !== undefined) {
+      effectiveNumbers.set(digestEnvelope, new Map([["parent_prefix", parentPrefixToken]]));
+    }
+    if (retainedItemNumbers !== undefined) {
+      effectiveNumbers.set(retainedItems, retainedItemNumbers);
+    }
+  }
+  return sha256Hex(stableJsonStringify(digestEnvelope, effectiveNumbers));
 }
 
 export function partitionExploratoryContextForFold(
   request: Record<string, unknown>,
   foldedTodoId: string,
+  sourceNumbers?: SemanticUnitSourceNumbers,
 ): {
   readonly hasFoldedInline: boolean;
   readonly retainedExploratoryContext: unknown;
@@ -435,7 +610,7 @@ export function partitionExploratoryContextForFold(
     return {
       hasFoldedInline: true,
       retainedExploratoryContext: retainedItems,
-      baselineInlineText: stableJsonStringify(foldedItems),
+      baselineInlineText: stableJsonStringify(foldedItems, sourceNumbers),
     };
   }
   if (asPlainRecord(rawExp) !== null) {
@@ -443,7 +618,7 @@ export function partitionExploratoryContextForFold(
       return {
         hasFoldedInline: true,
         retainedExploratoryContext: null,
-        baselineInlineText: stableJsonStringify(rawExp),
+        baselineInlineText: stableJsonStringify(rawExp, sourceNumbers),
       };
     }
     return {
@@ -463,29 +638,37 @@ export function computeCoveredExploratoryDigests(params: {
   readonly recordedBaseline: unknown;
   readonly request: Record<string, unknown>;
   readonly todoId: string;
+  readonly sourceNumbers?: SemanticUnitSourceNumbers | undefined;
 }): string[] {
   let sourceJson =
     typeof params.recordedBaseline === "string" && params.recordedBaseline.length > 0
       ? params.recordedBaseline
       : "";
   if (!sourceJson) {
-    const part = partitionExploratoryContextForFold(params.request, params.todoId);
+    const part = partitionExploratoryContextForFold(
+      params.request,
+      params.todoId,
+      params.sourceNumbers,
+    );
     if (!part.hasFoldedInline || !part.baselineInlineText) {
       return [];
     }
     sourceJson = part.baselineInlineText;
   }
   let parsed: unknown;
+  let parsedNumbers: SemanticUnitSourceNumbers;
   try {
-    parsed = JSON.parse(sourceJson);
+    const decoded = parseJsonWithSourceNumbers(sourceJson);
+    parsed = decoded.value;
+    parsedNumbers = decoded.numbers;
   } catch {
     return [];
   }
   if (Array.isArray(parsed)) {
-    return parsed.map((item) => sha256Hex(stableJsonStringify(item)));
+    return parsed.map((item) => sha256Hex(stableJsonStringify(item, parsedNumbers)));
   }
   if (asPlainRecord(parsed) !== null) {
-    return [sha256Hex(stableJsonStringify(parsed))];
+    return [sha256Hex(stableJsonStringify(parsed, parsedNumbers))];
   }
   return [];
 }
@@ -494,11 +677,13 @@ export function partitionForCoveredFoldSpan(
   request: Record<string, unknown>,
   foldedTodoId: string,
   coveredDigestsRaw: unknown,
+  sourceNumbers?: SemanticUnitSourceNumbers,
 ): {
   readonly hasFoldedInline: boolean;
   readonly retainedExploratoryContext: unknown;
   readonly baselineInlineText: string;
   readonly scopeMismatch: boolean;
+  readonly removedRange: readonly [number, number] | "single" | null;
 } {
   if (!Object.hasOwn(request, "exploratory_context")) {
     return {
@@ -506,6 +691,7 @@ export function partitionForCoveredFoldSpan(
       retainedExploratoryContext: null,
       baselineInlineText: "",
       scopeMismatch: false,
+      removedRange: null,
     };
   }
   const rawExp = request.exploratory_context ?? null;
@@ -515,6 +701,7 @@ export function partitionForCoveredFoldSpan(
       retainedExploratoryContext: rawExp,
       baselineInlineText: "",
       scopeMismatch: false,
+      removedRange: null,
     };
   }
   let coveredDigests: string[] | null = Array.isArray(coveredDigestsRaw)
@@ -542,6 +729,7 @@ export function partitionForCoveredFoldSpan(
         retainedExploratoryContext: rawExp,
         baselineInlineText: "",
         scopeMismatch: false,
+        removedRange: null,
       };
     }
     if (!coveredDigests || coveredDigests.length === 0) {
@@ -550,6 +738,7 @@ export function partitionForCoveredFoldSpan(
         retainedExploratoryContext: rawExp,
         baselineInlineText: "",
         scopeMismatch: true,
+        removedRange: null,
       };
     }
     const start = boundPositions[0]!;
@@ -560,6 +749,7 @@ export function partitionForCoveredFoldSpan(
         retainedExploratoryContext: rawExp,
         baselineInlineText: "",
         scopeMismatch: true,
+        removedRange: null,
       };
     }
     for (let i = start; i < end; i++) {
@@ -569,25 +759,28 @@ export function partitionForCoveredFoldSpan(
           retainedExploratoryContext: rawExp,
           baselineInlineText: "",
           scopeMismatch: true,
+          removedRange: null,
         };
       }
     }
     const spanItems = rawExp.slice(start, end);
-    const spanDigests = spanItems.map((item) => sha256Hex(stableJsonStringify(item)));
+    const spanDigests = spanItems.map((item) => sha256Hex(stableJsonStringify(item, sourceNumbers)));
     if (spanDigests.some((digest, idx) => digest !== coveredDigests![idx])) {
       return {
         hasFoldedInline: true,
         retainedExploratoryContext: rawExp,
         baselineInlineText: "",
         scopeMismatch: true,
+        removedRange: null,
       };
     }
     const retainedItems = [...rawExp.slice(0, start), ...rawExp.slice(end)];
     return {
       hasFoldedInline: true,
       retainedExploratoryContext: retainedItems,
-      baselineInlineText: stableJsonStringify(spanItems),
+      baselineInlineText: stableJsonStringify(spanItems, sourceNumbers),
       scopeMismatch: false,
+      removedRange: [start, end],
     };
   }
   if (asPlainRecord(rawExp) !== null) {
@@ -597,18 +790,20 @@ export function partitionForCoveredFoldSpan(
         retainedExploratoryContext: rawExp,
         baselineInlineText: "",
         scopeMismatch: false,
+        removedRange: null,
       };
     }
     if (
       coveredDigests !== null
       && coveredDigests.length === 1
-      && sha256Hex(stableJsonStringify(rawExp)) === coveredDigests[0]
+      && sha256Hex(stableJsonStringify(rawExp, sourceNumbers)) === coveredDigests[0]
     ) {
       return {
         hasFoldedInline: true,
         retainedExploratoryContext: null,
-        baselineInlineText: stableJsonStringify(rawExp),
+        baselineInlineText: stableJsonStringify(rawExp, sourceNumbers),
         scopeMismatch: false,
+        removedRange: "single",
       };
     }
     return {
@@ -616,6 +811,7 @@ export function partitionForCoveredFoldSpan(
       retainedExploratoryContext: rawExp,
       baselineInlineText: "",
       scopeMismatch: true,
+      removedRange: null,
     };
   }
   return {
@@ -623,5 +819,6 @@ export function partitionForCoveredFoldSpan(
     retainedExploratoryContext: rawExp,
     baselineInlineText: "",
     scopeMismatch: false,
+    removedRange: null,
   };
 }
