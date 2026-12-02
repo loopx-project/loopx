@@ -4,7 +4,7 @@
 
 - **RFC 状态：** 已接受，适用于既有契约。Router、绑定单元及会话发现/共享环境扩展待评审。
 - **替代 / 关闭：** 无
-- **交付成熟度：** 单 Worker 的 EdgeBench 入口已合入。#8484 在 C1 上验收通用双角色 Turn；跨准入延续、多题效果与成本、对话产品接入待验证。
+- **交付成熟度：** 单 Worker 的 EdgeBench 入口已合入。[已关闭的双角色原型](https://github.com/loopx-project/loopx/pull/8484#issuecomment-7077914928)在旧 C1 分支上运行。[产品 CLI（`6760bd90c3`）](https://github.com/loopx-project/loopx/blob/6760bd90c3037ae0ff6fa4407d404789be7f1dac/loopx/cli_commands/turn_registration.py)尚无 Controller/Worker 拓扑选择参数。跨准入延续、多题效果与成本、对话产品接入待验证。
 - **作者 / 负责人：** LoopX 维护者、控制面与运行时 owner
 - **创建日期：** 2026-10-27
 - **最近规范性修订：** 2026-11-17
@@ -888,10 +888,7 @@ flowchart TB
 ```
 
 **首个调用方与对照。** 先用 EdgeBench 调用公开 Turn provider，保留标准
-`heartbeat-resume` 及其常规 quota 决策作对照。在同一 benchmark 入口的新准入上用
-`--turn-topology single-worker` 或 `controller-worker` 选择拓扑。独立产品入口为
-`loopx turn run-once --host codex-cli --execution-mode isolated-headless --topology controller-worker`。
-默认使用单 Worker。Turn 提供执行与恢复能力，benchmark 适配器传入拓扑、任务验证器和 judge 设置。
+`heartbeat-resume` 及其常规 quota 决策作对照。旧原型在准入时选择拓扑，当时的 benchmark 与产品 CLI 参数属于该次实验。可用 `loopx turn run-once --help` 核对产品支持的选项。默认使用单 Worker。Turn 提供执行与恢复能力，benchmark 适配器传入拓扑、任务验证器和 judge 设置。
 [单 Worker 接入](https://github.com/loopx-project/loopx/pull/8480) ·
 [产品 provider 与实验对照](https://github.com/loopx-project/loopx/pull/8484)
 

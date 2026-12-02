@@ -239,6 +239,13 @@ Turn request/result objects and that CLI's prompt, session, and output model.
 Raw transcript text, process exit zero, and the host's own completion claim are
 never sufficient validation.
 
+For Claude Code, use the native `/loop` path for an attached session. For
+headless `turn run-once`, select `generic-cli` and supply a Claude adapter that
+implements the typed stdin/stdout contract above.
+
+Claude Code 的附着会话通过原生 `/loop` 运行。用 `turn run-once` 无头执行时，
+选择 `generic-cli`，并提供实现上述标准输入输出契约的 Claude 适配器。
+
 The TraeX reference adapter (`traex exec`) renders the checked complete
 request and accepts the shared typed result fields. LoopX owns Goal and Todo
 authority, independent validation, writeback and quota. For the public TRAE
@@ -259,6 +266,29 @@ A recorded v0 Turn keeps its original wire version. If recovery still needs
 the adapter, use a v0-compatible adapter and omit the declaration or pass
 `loopx_turn_host_request_v0`. Recovery with a saved typed result continues
 without launching an adapter.
+
+New generic and built-in Codex CLI v1 Turns on POSIX bind the original
+capture's byte digest in
+`detail_ref.captured_decision.sha256`. The shared model renderer exposes
+`detail_ref.context_read` for details needed during the Turn. Add one
+`--select '<pointer>'` per known field in the same command. If a pointer is
+rejected, use `recovery_command` to locate it in the same capture and correct
+the selection. Follow `next_command` through the remaining pages when needed.
+In a restricted built-in Codex CLI session, the shell uses the existing local
+stdio transport for the reader and its continuation commands.
+The reader checks the digest on every read. If the capture is missing or its
+digest differs, restore the original before dependent work. The v1 adapter
+still receives its complete inline `work_contract`, and
+`detail_ref.full_decision` still returns the original JSON for existing readers.
+
+POSIX 上新建的 generic 与内置 Codex CLI v1 Turn 会在 `detail_ref.captured_decision.sha256` 里
+绑定原始快照的字节摘要。共享模型呈现通过 `detail_ref.context_read` 补读本轮所需
+细节。在同一命令中为每个已知字段加一个 `--select '<pointer>'`。路径定位失败时，
+按 `recovery_command` 在同一份捕获中查找并修正选择。必要时沿 `next_command`
+读取余页。受沙箱限制的内置 Codex CLI shell 用现有的本地 stdio 传输运行读命令和续读命令。
+读入口逐页校验摘要。快照丢失或摘要不符时，先恢复原始快照，再推进依赖它的工作。
+v1 适配器继续接收完整的内联 `work_contract`，现有调用方也可通过
+`detail_ref.full_decision` 读取原始 JSON。
 
 A DeepSeek Harness adapter lives in the `loopx.hosts.dsh` subpackage
 (run with `python -m loopx.hosts.dsh`; the legacy

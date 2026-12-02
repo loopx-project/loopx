@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
+from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.turn_driver.codex_sessions import (
     _lineage,
@@ -100,7 +101,7 @@ def _prepare_dsh_session(
     if action == "resume":
         original = select_codex_cli_session(
             runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
-            goal_admission=goal_admission, ordinary_dsh=True,
+            goal_admission=goal_admission, session_file=DSH_SDK_SESSION_FILE,
         )
         if original is None:
             if profile_digest is None:
@@ -111,7 +112,9 @@ def _prepare_dsh_session(
             raise BuiltInHostError("dsh_session_binding_changed", failure_kind="contract_rejected")
         return DshSession(resume_existing=True)
 
-    binding_path = _session_path(runtime_root, lineage, session_scope=session_scope, ordinary_dsh=True)
+    binding_path = _session_path(
+        runtime_root, lineage, session_scope=session_scope, session_file=DSH_SDK_SESSION_FILE,
+    )
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
@@ -120,7 +123,7 @@ def _prepare_dsh_session(
             _store_codex_cli_session(
                 runtime_root, lineage=lineage, session_scope=session_scope, host="dsh",
                 session_id=native_id, goal_ref=request.get("goal_ref"),
-                session_profile_digest=profile_digest, ordinary_dsh=True, require_absent=True,
+                session_profile_digest=profile_digest, session_file=DSH_SDK_SESSION_FILE, require_absent=True,
             )
 
         if goal_admission is None:
