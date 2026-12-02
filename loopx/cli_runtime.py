@@ -998,6 +998,15 @@ def dispatch_common_command(
 
 
 def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
+	if args.command not in _WORKSPACE_COMMANDS and args.command != "workbench":
+		from .control_plane.effect_runtime import effect_runtime_request_scope
+
+		with effect_runtime_request_scope():
+			return _dispatch_selected_body(args, raw_argv)
+	return _dispatch_selected_body(args, raw_argv)
+
+
+def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> int:
 	from .usage_ping import select_operation
 	select_operation(args)
 	args.format = resolve_global_output_format(args)

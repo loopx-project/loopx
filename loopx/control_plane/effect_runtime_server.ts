@@ -4,7 +4,7 @@ import { realpath } from "node:fs/promises";
 
 import { createEffectRuntimeHandlers } from "./effect_runtime_handlers.ts";
 import {
-  exchangeEffectRuntimeRequest,
+  exchangeEffectRuntimeFrame,
   MAX_REQUEST_BYTES,
   oversizedEffectRuntimeRequest,
 } from "./effect_runtime_exchange.ts";
@@ -113,14 +113,18 @@ function resetIdleTimer(server: ReturnType<typeof createServer>): void {
 
 const sockets = new Set<Socket>();
 const pendingDispatchSockets = new Set<Socket>();
+const activeSockets = new Set<Socket>();
 
 async function dispatchSocketRequest(
   server: ReturnType<typeof createServer>,
   socket: Socket,
   requestLine: string,
+  onReadyForNext: (keepAlive: boolean) => void,
 ): Promise<void> {
   let line: string | undefined = requestLine;
+  let persist = false;
   pendingRequests += 1;
+  activeSockets.add(socket);
   clearTimeout(idleTimer);
   idleTimer = undefined;
   try {
@@ -130,17 +134,24 @@ async function dispatchSocketRequest(
     await publicationReady;
     const input = line;
     line = undefined;
-    const frame = await exchangeEffectRuntimeRequest(input, token, handlers);
-    if (frame === null || socket.destroyed || !socket.writable) socket.destroy();
-    else {
+    const outcome = await exchangeEffectRuntimeFrame(input, token, handlers);
+    persist = outcome.keepAlive && !shutdownRequested && !socket.destroyed && socket.writable;
+    if (outcome.frame === null || socket.destroyed || !socket.writable) {
+      persist = false;
+      socket.destroy();
+    } else if (persist) {
+      socket.write(outcome.frame);
+    } else {
       socket.setTimeout(idleMs);
-      socket.end(frame);
+      socket.end(outcome.frame);
     }
   } catch {
+    persist = false;
     socket.destroy();
   } finally {
     line = undefined;
     pendingRequests -= 1;
+    activeSockets.delete(socket);
     if (pendingRequests === 0) {
       resolveDrain?.();
       resolveDrain = undefined;
@@ -148,30 +159,67 @@ async function dispatchSocketRequest(
     // Stop accepting new work immediately on shutdown, but drain every
     // already accepted handler, including those whose caller disconnected.
     if (shutdownRequested) {
+      persist = false;
       if (server.listening) server.close();
-      for (const idleSocket of pendingDispatchSockets) idleSocket.destroy();
+      for (const idleSocket of sockets) {
+        if (idleSocket !== socket && !activeSockets.has(idleSocket)) idleSocket.destroy();
+      }
     }
+    onReadyForNext(persist);
     resetIdleTimer(server);
   }
 }
 
 const server = createServer((socket) => {
+  socket.setNoDelay(true);
   sockets.add(socket);
   pendingDispatchSockets.add(socket);
   resetIdleTimer(server);
   socket.setEncoding("utf8");
   let raw = "";
   let receivedBytes = 0;
-  let dispatched = false;
+  let inFlight = false;
+  let closedByPeer = false;
   const clearIncomingBuffer = (): void => {
     raw = "";
     receivedBytes = 0;
     socket.removeAllListeners("data");
   };
+  const consumeNextLine = (): void => {
+    if (inFlight || socket.destroyed || shutdownRequested) return;
+    const newline = raw.indexOf("\n");
+    if (newline < 0) return;
+    inFlight = true;
+    const line = raw.slice(0, newline);
+    raw = raw.slice(newline + 1);
+    receivedBytes = Buffer.byteLength(raw, "utf8");
+    pendingDispatchSockets.delete(socket);
+    socket.setTimeout(0);
+    socket.pause();
+    void dispatchSocketRequest(server, socket, line, (keepAlive) => {
+      if (!keepAlive || closedByPeer || socket.destroyed || !socket.writable || shutdownRequested) {
+        clearIncomingBuffer();
+        pendingDispatchSockets.delete(socket);
+        if (keepAlive && (closedByPeer || shutdownRequested) && !socket.destroyed) {
+          socket.end();
+        }
+        return;
+      }
+      inFlight = false;
+      pendingDispatchSockets.add(socket);
+      socket.setTimeout(idleMs);
+      if (raw.includes("\n")) {
+        consumeNextLine();
+      } else {
+        socket.resume();
+      }
+    });
+  };
   socket.setTimeout(idleMs);
   socket.on("timeout", () => {
-    if (!dispatched || socket.writableFinished) {
+    if (!inFlight || socket.writableFinished) {
       clearIncomingBuffer();
+      pendingDispatchSockets.delete(socket);
       socket.destroy();
     }
   });
@@ -185,9 +233,11 @@ const server = createServer((socket) => {
     socket.destroy();
   });
   socket.on("end", () => {
-    if (!dispatched) {
+    closedByPeer = true;
+    if (!inFlight) {
       clearIncomingBuffer();
       pendingDispatchSockets.delete(socket);
+      socket.end();
     }
   });
   socket.on("close", () => {
@@ -198,7 +248,7 @@ const server = createServer((socket) => {
   socket.on("data", (chunk: string) => {
     receivedBytes += Buffer.byteLength(chunk, "utf8");
     if (receivedBytes > MAX_REQUEST_BYTES) {
-      dispatched = true;
+      inFlight = true;
       clearIncomingBuffer();
       pendingDispatchSockets.delete(socket);
       socket.pause();
@@ -210,13 +260,7 @@ const server = createServer((socket) => {
     // Earlier chunks had no delimiter. Scanning the accumulated string on each
     // chunk repeatedly flattens it; only the newly received chunk can finish it.
     if (!chunk.includes("\n")) return;
-    dispatched = true;
-    const line = raw.slice(0, raw.indexOf("\n"));
-    clearIncomingBuffer();
-    pendingDispatchSockets.delete(socket);
-    socket.setTimeout(0);
-    socket.pause();
-    void dispatchSocketRequest(server, socket, line);
+    consumeNextLine();
   });
 });
 
