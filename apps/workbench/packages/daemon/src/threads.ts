@@ -755,12 +755,16 @@ export class ThreadManager {
       worktree?: boolean;
       agent?: string;
       model?: string | null;
+      effort?: string | null;
+      speed?: string | null;
       grouped?: boolean;
       lightweight?: boolean;
       continueFromSource?: boolean;
       forkKind?: ForkKind | null;
       forkTag?: string | null;
       firstMessage?: string;
+      images?: unknown[];
+      references?: string[];
       /** Claim the source thread's collaboration seat (lead or member) atomically on the opening turn. */
       claimCollaboration?: boolean;
       /** Explicit failed turn id to carry over (defaults to the source's last turn when it ended in turn.error). */
@@ -816,6 +820,18 @@ export class ThreadManager {
     } else {
       copyModel = thread.model;
     }
+    const sameModel = !across && copyModel === thread.model;
+    const copyEffort: string | null = opts.effort !== undefined
+      ? (opts.effort ? await this.validateEffort(targetAgent, copyModel, opts.effort) : null)
+      : (sameModel ? (thread.effort ?? null) : null);
+    const copySpeed: string | null = opts.speed !== undefined
+      ? (opts.speed ? await this.validateSpeed(targetAgent, copyModel, opts.speed) : null)
+      : (sameModel ? (thread.speed ?? null) : null);
+    const explicitImages = Array.isArray(opts.images) ? opts.images : [];
+    const explicitReferences = Array.isArray(opts.references)
+      ? opts.references.filter((r): r is string => typeof r === 'string' && r.length > 0)
+      : [];
+    if (explicitImages.length) await this.checkImages(targetAgent, copyModel, explicitImages);
 
     const copyId = randomUUID();
     // Where the copy runs. In place, it shares whatever worktree its source stands in.
@@ -851,19 +867,19 @@ export class ThreadManager {
     }
 
     if (!lightweight) this.attachments.copyThread(thread.id, copyId);
-    const sameModel = !across && copyModel === thread.model;
     const forkTag = grouped && rawTag ? rawTag : null;
     const forkGroup = grouped ? this.forkGroupRoot(thread) : null;
     const forkKind: ForkKind | null = grouped
       ? (opts.forkKind ?? (lightweight ? 'handoff' : 'fork'))
       : (opts.forkKind ?? null);
     const explicitMessage = typeof opts.firstMessage === 'string' ? opts.firstMessage.trim() : '';
+    const hasExplicitInput = Boolean(explicitMessage || explicitImages.length);
     const continueFromSource = opts.continueFromSource === true;
     const claimCollaboration = opts.claimCollaboration === true && Boolean(this.coordination?.metadata(id));
     // When continuing a thread whose last turn ended with an error (e.g. plan_exhausted), carry
     // over the interrupted user ask and its attachments so the user does not have to retype it.
     let failedStart: StoredEvent | undefined;
-    if (lightweight && continueFromSource && !explicitMessage) {
+    if (lightweight && continueFromSource && !hasExplicitInput) {
       const targetTurnId = opts.failedTurnId ?? this.store.listTurns(thread.id).at(-1)?.turnId ?? null;
       if (targetTurnId) {
         const targetEvents = this.store.listTurnEvents(thread.id, targetTurnId);
@@ -873,11 +889,11 @@ export class ThreadManager {
       }
     }
     const failedAsk = failedStart ? askedText(String(failedStart.data.displayText ?? failedStart.data.text ?? '')).trim() : '';
-    const firstMessage = explicitMessage || (continueFromSource ? (failedAsk || '接着上面的事情继续做') : '');
+    const firstMessage = explicitMessage || (continueFromSource && !explicitImages.length ? (failedAsk || '接着上面的事情继续做') : '');
     const copyTitle = claimCollaboration
       ? thread.title
       : grouped
-        ? (explicitMessage ? explicitMessage.slice(0, 40) : forkTag || (continueFromSource ? `${thread.title}（继续）` : `${thread.title}（分叉）`))
+        ? (explicitMessage ? explicitMessage.slice(0, 40) : forkTag || (continueFromSource || forkKind === 'handoff' ? `${thread.title}（继续）` : `${thread.title}（分叉）`))
         : `${thread.title}（分叉）`;
     const permissionMode = across
       ? (targetAdapter.capabilities.permissionModes.length === 0
@@ -899,9 +915,9 @@ export class ThreadManager {
           title: copyTitle,
           permissionMode,
           workMode,
-          speed: sameModel ? thread.speed : null,
+          speed: copySpeed,
           model: copyModel,
-          effort: sameModel ? thread.effort : null,
+          effort: copyEffort,
           forkedFrom: thread.id,
           forkGroup,
           forkKind,
@@ -923,10 +939,10 @@ export class ThreadManager {
       this.personal.inherit(id, copyId);
       this.references.inherit(id, copyId);
     }
-    if (firstMessage) {
-      let carriedImages: Array<{ mimeType: string; data: string }> = [];
+    if (firstMessage || explicitImages.length) {
+      let carriedImages: unknown[] = explicitImages;
       let carriedVideos: string[] = [];
-      if (failedStart) {
+      if (failedStart && !explicitImages.length) {
         this.attachments.copyThread(thread.id, copyId);
         carriedImages = ((failedStart.data.images ?? []) as Array<{ id: string }>).flatMap((img) => {
           const file = this.attachments.find(thread.id, img.id);
@@ -947,6 +963,7 @@ export class ThreadManager {
           ...(failedStart?.data.channel ? { channel: failedStart.data.channel as TurnChannel } : {}),
           ...(carriedImages.length ? { images: carriedImages } : {}),
           ...(carriedVideos.length ? { videos: carriedVideos } : {}),
+          ...(explicitReferences.length ? { references: explicitReferences } : {}),
           ...(claimCollaboration ? { handoverFrom: id } : { fromUser: true }),
         },
         claimCollaboration && turnId
@@ -2998,12 +3015,13 @@ export class ThreadManager {
     // Writing mode's way of working for its stage; an edit the person made is mentioned once.
     const writing = !slashCommand && rawText ? thread.writing : null;
     const written = writing ? writingInstructions(discoverable, writing) : discoverable;
-    const forkBlock = !bare && !slashCommand && Boolean(rawText) ? this.forkDirectoryBlock(thread) : null;
-    const withForks = forkBlock && gate('forks', forkBlock) ? `${written}\n\n${forkBlock}` : written;
+    const hasUserContent = Boolean(rawText || rawImages.length);
+    const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread) : null;
+    const withForks = forkBlock && gate('forks', forkBlock) ? (written ? `${written}\n\n${forkBlock}` : forkBlock) : written;
     // On a lightweight fork's first turn (no copied history, no native session yet), attach a
     // 0-token paired Q&A progress anchor from the source thread so the incoming agent/model can
     // continue seamlessly without LLM summarization or full-history replay.
-    const isFreshLightFork = !bare && !slashCommand && Boolean(rawText)
+    const isFreshLightFork = !bare && !slashCommand && hasUserContent
       && Boolean(thread.forkedFrom) && !thread.agentSessionId
       && this.store.listEventsOfType(threadId, 'turn.started').length === 0;
     const forkSource = isFreshLightFork ? this.store.getThread(thread.forkedFrom!) : null;
@@ -3013,7 +3031,7 @@ export class ThreadManager {
           this.store.listEvents(forkSource.id, 0, -1),
         )
       : null;
-    const withAnchor = anchorBlock && gate('fork-anchor', anchorBlock) ? `${withForks}\n\n${anchorBlock}` : withForks;
+    const withAnchor = anchorBlock && gate('fork-anchor', anchorBlock) ? (withForks ? `${withForks}\n\n${anchorBlock}` : anchorBlock) : withForks;
     const followupContextText = interruptedContext
       ? [interruptedContext, displayText].filter(Boolean).join('\n\n').slice(-FOLLOWUP_CONTEXT_LIMIT)
       : null;

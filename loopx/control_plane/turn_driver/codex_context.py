@@ -27,7 +27,7 @@ from .decision_capture import (
 from .native_context_profile import (
     NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES, NATIVE_CONTEXT_PAGE_OUTPUT_BYTES,
     NATIVE_CONTEXT_LARGE_OUTPUT_BYTES, NATIVE_CONTEXT_HISTORY_TOKENS, NATIVE_CONTEXT_OUTPUT_ENV,
-    native_context_page_budget,
+    native_context_page_budget, private_capture_supported,
 )
 from ..content_digest import BARE_SHA256_PATTERN
 from .codex_execution_preparation import compact_execution_preparation_request, native_preparation_workspace
@@ -282,6 +282,89 @@ def read_codex_context_reference(directory: str, *, goal_id: str | None, agent_i
     return path, digest
 
 
+def native_inbox_read_turn(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    requested_turn_id: str | None,
+    context_directory: str | None = None,
+    context_root: str | None = None,
+) -> str | None:
+    """Resolve the live Codex App work Turn for an ordinary Inbox read."""
+    session = os.environ.get("CODEX_THREAD_ID")
+    if not session or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off" or not private_capture_supported():
+        return None
+
+    from ...thread_agent_binding import resolve_registry_thread_agent_binding
+    from ..quota.execution_preparation import active_task_lease_matches_prepared_receipt
+    from ..quota.settlement import read_heartbeat_settlement
+
+    if context_directory is None and context_root is None:
+        context_root = str(runtime_root / "context-delivery")
+    try:
+        directory = codex_context_directory(directory=context_directory, root=context_root, session=session)
+        if directory is None:
+            return None
+        state = _state(_private_root(directory))
+        recovery = state.get("recovery")
+        if (
+            state.get("session_id") != session
+            or not isinstance(recovery, dict)
+            or recovery.get("goal_id") != goal_id
+            or recovery.get("agent_id") != agent_id
+            or recovery.get("inbox_workspace") != native_preparation_workspace(Path.cwd())
+        ):
+            return None
+        _, _, guard = read_context_capture_file(recovery["path"], recovery["sha256"], private=True)
+        receipt = guard.get("heartbeat_receipt")
+        preparation = guard.get("execution_preparation")
+        if (
+            guard.get("registry") != str(registry_path)
+            or guard.get("runtime_root") != str(runtime_root)
+            or guard.get("goal_id") != goal_id
+            or guard.get("normal_delivery_allowed") is not True
+            or not isinstance(receipt, dict)
+            or not isinstance(preparation, dict)
+            or preparation.get("agent_id") != agent_id
+            or preparation.get("state") != "ready"
+        ):
+            return None
+        turn_id, todo_id = receipt.get("turn_instance_id"), preparation.get("todo_id")
+        if not isinstance(turn_id, str) or not turn_id or not isinstance(todo_id, str) or not todo_id:
+            return None
+        if requested_turn_id is not None and requested_turn_id != turn_id:
+            return None
+        binding = resolve_registry_thread_agent_binding(
+            registry_path=registry_path, host_surface="codex-app", thread_id=session,
+        )
+        if (binding.get("status"), binding.get("goal_id"), binding.get("agent_id")) != (
+            "bound", goal_id, agent_id,
+        ):
+            return None
+        readback = read_heartbeat_settlement(
+            runtime_root, registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
+            todo_id=todo_id, turn_instance_id=turn_id, include_record_bodies=False,
+        )
+        if (
+            readback is None
+            or (readback.progress or {}).get("state") != "writeback_required"
+            or (readback.heartbeat_receipt or {}).get("event_id") != receipt.get("event_id")
+        ):
+            return None
+        if (readback.prepared_lease_required or readback.prepared_lease is not None) and not (
+            active_task_lease_matches_prepared_receipt(
+                runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id,
+                agent_id=agent_id, prepared_lease=readback.prepared_lease,
+            )
+        ):
+            return None
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    return turn_id
+
+
 def _context_continuation_instructions(command: str) -> str:
     """Separate transport continuity from the lifetime of the admitted work.
 
@@ -387,7 +470,9 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
     Known invalidation/IO failures cannot leave a usable stale baseline.
     """
     from ..quota.turn_envelope import update_native_context_lifecycle
-    from ..effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
+    from ..effect_runtime import (
+        EffectRuntimeRemoteError, EffectRuntimeStartupError, effect_runtime_request_scope,
+    )
     from .codex_context_history import (
         checkpoint_native_read, checkpoint_native_selection, native_resume_sections, native_resume_verified,
         observe_completed_native_reread, observe_native_read,
@@ -409,65 +494,66 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
     state: dict[str, Any] = {}
     recovery = None
     semantic_unit_output: dict[str, Any] | None = None
-    try:
-        with _locked(directory) as root:
-            try:
-                state = _state(root)
-                read_state = state
-                same_session = state.get("session_id") == session
-                same = same_session and state.get("cwd") == event.get("cwd")
-                if same:
-                    recovery = state.get("recovery")
-                    if name == "PostToolUse":
-                        pages = _verified_context_pages(state, pages)
-                        read_state = observe_native_read(state, event,
-                            [page for page in pages if "read_sections" not in page])
-                elif same_session and name == "PostToolUse":
-                    # Tool workdirs are not host lifecycle transitions. Keep
-                    # only byte-verified selections from the current capture.
-                    pages = _verified_context_pages(state, pages, selected_only=True)
-                    if not pages or not isinstance(event.get("cwd"), str) or not event["cwd"]:
-                        return {}
-                resume_verified = name == "SessionStart" and native_resume_verified(state, event)
-                updated = update_native_context_lifecycle(read_state, event,
-                    new_epoch=uuid.uuid4().hex, pages=pages, pages_verified=True,
-                    resume_verified=resume_verified,
-                    resume_sections=native_resume_sections(state, event) if name == "SessionStart" and not resume_verified else None)
-                if name == "PostToolUse" and same:
-                    full_pages = [page for page in pages if "read_sections" not in page]
-                    checkpoint_native_read(read_state, updated, event, full_pages)
-                    observe_completed_native_reread(read_state, updated, event, full_pages)
-                    checkpoint_native_selection(state, updated, event, raw_pages, pages)
-                    _mark_ready_read_observed(updated, pages)
-                if updated != state:
-                    _save(root, updated)
-                before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
-                semantic_unit_output = run_locked_semantic_unit_hook(
-                    hook_name=name, session=session,
-                    state=state, updated=updated, event=event,
-                )
-                if (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds")) != before_semantic_state:
-                    _save(root, updated)
-                saved = updated.get("recovery")
-                current_file_epoch = (isinstance(saved, dict)
-                    and saved.get("continuity_basis") == "captured_file"
-                    and isinstance(saved.get("target"), dict)
-                    and saved["target"].get("context_epoch") == updated.get("context_epoch"))
-                recovery_needed = same and not updated.get("candidate") and not current_file_epoch
-            except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
-                # A transient read/reduction failure can miss invalidation just
-                # as a failed write can. While holding the same lock, retire
-                # this journal before IO recovery can revive its old candidate.
-                # Immutable full captures and explicit references stay intact.
-                _discard_recovery(root)
-                raise
-    except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
-        recovery_needed = True
-    return _resolve_codex_context_hook_output(
-        directory=directory, name=name, state=state, event=event,
-        recovery=recovery, recovery_needed=recovery_needed,
-        semantic_unit_output=semantic_unit_output,
-    )
+    with effect_runtime_request_scope():
+        try:
+            with _locked(directory) as root:
+                try:
+                    state = _state(root)
+                    read_state = state
+                    same_session = state.get("session_id") == session
+                    same = same_session and state.get("cwd") == event.get("cwd")
+                    if same:
+                        recovery = state.get("recovery")
+                        if name == "PostToolUse":
+                            pages = _verified_context_pages(state, pages)
+                            read_state = observe_native_read(state, event,
+                                [page for page in pages if "read_sections" not in page])
+                    elif same_session and name == "PostToolUse":
+                        # Tool workdirs are not host lifecycle transitions. Keep
+                        # only byte-verified selections from the current capture.
+                        pages = _verified_context_pages(state, pages, selected_only=True)
+                        if not pages or not isinstance(event.get("cwd"), str) or not event["cwd"]:
+                            return {}
+                    resume_verified = name == "SessionStart" and native_resume_verified(state, event)
+                    updated = update_native_context_lifecycle(read_state, event,
+                        new_epoch=uuid.uuid4().hex, pages=pages, pages_verified=True,
+                        resume_verified=resume_verified,
+                        resume_sections=native_resume_sections(state, event) if name == "SessionStart" and not resume_verified else None)
+                    if name == "PostToolUse" and same:
+                        full_pages = [page for page in pages if "read_sections" not in page]
+                        checkpoint_native_read(read_state, updated, event, full_pages)
+                        observe_completed_native_reread(read_state, updated, event, full_pages)
+                        checkpoint_native_selection(state, updated, event, raw_pages, pages)
+                        _mark_ready_read_observed(updated, pages)
+                    if updated != state:
+                        _save(root, updated)
+                    before_semantic_state = (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds"))
+                    semantic_unit_output = run_locked_semantic_unit_hook(
+                        hook_name=name, session=session,
+                        state=state, updated=updated, event=event,
+                    )
+                    if (updated.get("semantic_unit_anchors"), updated.get("semantic_unit_folds")) != before_semantic_state:
+                        _save(root, updated)
+                    saved = updated.get("recovery")
+                    current_file_epoch = (isinstance(saved, dict)
+                        and saved.get("continuity_basis") == "captured_file"
+                        and isinstance(saved.get("target"), dict)
+                        and saved["target"].get("context_epoch") == updated.get("context_epoch"))
+                    recovery_needed = same and not updated.get("candidate") and not current_file_epoch
+                except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+                    # A transient read/reduction failure can miss invalidation just
+                    # as a failed write can. While holding the same lock, retire
+                    # this journal before IO recovery can revive its old candidate.
+                    # Immutable full captures and explicit references stay intact.
+                    _discard_recovery(root)
+                    raise
+        except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
+            recovery_needed = True
+        return _resolve_codex_context_hook_output(
+            directory=directory, name=name, state=state, event=event,
+            recovery=recovery, recovery_needed=recovery_needed,
+            semantic_unit_output=semantic_unit_output,
+        )
 
 
 def _mark_ready_read_observed(updated: dict[str, Any], pages: list[dict[str, Any]]) -> None:
@@ -950,6 +1036,11 @@ def _commit_native_context_recovery(
         "goal_id": scope["goal_id"], "agent_id": scope["agent_id"],
         "total_bytes": Path(reference["path"]).stat().st_size,
         **({"execution_preparation": preparation} if preparation else {})}
+    if not saved_capture and payload.get("normal_delivery_allowed") is True:
+        try:
+            state["recovery"]["inbox_workspace"] = native_preparation_workspace(Path.cwd())
+        except (OSError, ValueError):
+            pass  # An unavailable worktree witness leaves Inbox reads in preview.
     state["pending"] = {"path": reference["path"], "sha256": reference["sha256"],
         "total_bytes": state["recovery"]["total_bytes"], "ranges": {}}
     if isinstance(prepared := state.get("host_execution_preparation"), dict):

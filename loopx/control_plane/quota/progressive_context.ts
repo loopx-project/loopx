@@ -1290,6 +1290,9 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   const requiredReadsPath = ["interaction_contract", "agent_channel", "required_reads"];
   if (!attentionSources.length) include(...requiredReadsPath);
   include(...work, "instruction");
+  if (normalWork && object(channel?.work_context)?.stride_meta_goal) {
+    include(...work, "stride_meta_goal");
+  }
   if (deferredReentry) {
     // Surface the owner's reopen and same-Turn guard before the long read.
     for (const field of admissionFields) include("interaction_contract", "cli_channel", field);

@@ -98,6 +98,33 @@ def _user_context(
         "todos": inventory["todos"]}
 
 
+def _attach_stride_meta_goal_context(
+    payload: dict[str, Any], *, runtime_root: Path,
+) -> None:
+    if not payload.get("should_run") or not payload.get("normal_delivery_allowed"):
+        return
+    selected = payload.get("selected_todo")
+    agent = (payload.get("agent_identity") or {}).get("agent_id")
+    goal_id = payload.get("goal_id")
+    channel = (payload.get("interaction_contract") or {}).get("agent_channel") or {}
+    context = channel.get("work_context")
+    if not agent or not goal_id or not isinstance(context, dict) or not isinstance(selected, dict):
+        return
+    todo_id = selected.get("todo_id")
+    if not isinstance(todo_id, str):
+        return
+    from .replan_context_codec import read_todo_stride_meta_goal
+
+    try:
+        record = read_todo_stride_meta_goal(runtime_root=runtime_root, goal_id=goal_id,
+            todo_id=todo_id, agent_id=agent, goal_ref=payload.get("goal_ref"))
+    except (ValueError, OSError, RuntimeError):
+        context["stride_meta_goal"] = {"unavailable": True}
+        return
+    if record is not None and not record["meta_goal"].get("resolution"):
+        context["stride_meta_goal"] = record
+
+
 def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
                         runtime_root: Path, hook_dispatch: dict[str, Any] | None,
                         context_navigation: bool = False,
@@ -151,22 +178,63 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
                 goal_id=goal_id, agent_id=agent_id)
         except (OSError, ValueError, RuntimeError):
             users = {"error_code": "context_source_unavailable"}
-    projected = effect_runtime_result("work_item.context.project", {
+    project_request = {
         "required_reads": reads, "source_results": results,
         "selected_todo": plan.get("selected_todo"), "user_todos": users,
         "hook_dispatch": hook_dispatch,
         "source_context": {"runtime_root": str(runtime_root.expanduser().resolve(strict=False)), "goal_id": goal_id},
         **({"require_full_goal_source": True} if inline_goal_source else {}),
-    }, large_local_snapshot=True, timeout=(
+    }
+    project_timeout = (
         LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS
         if any(read.get("source") == "selected_todo" for read in reads)
         else DEFAULT_REQUEST_TIMEOUT_SECONDS
-    ))
+    )
+    projected = effect_runtime_result(
+        "work_item.context.project", project_request, large_local_snapshot=True, timeout=project_timeout,
+    )
+    if (
+        not projected["work_context"]["complete"]
+        and registry_path is not None
+        and isinstance(plan.get("selected_todo"), dict)
+        and any(
+            isinstance(failure, dict) and failure.get("source") == "selected_todo"
+            for failure in (projected["work_context"].get("failures") or [])
+        )
+    ):
+        from ..turn_driver.replan_successor_publication import (
+            projected_settled_unpublished_selected_todo_context_result,
+        )
+
+        projected_selected = projected_settled_unpublished_selected_todo_context_result(
+            registry_path=registry_path,
+            runtime_root=runtime_root.expanduser().resolve(strict=False),
+            goal_id=goal_id,
+            todo_id=str(plan["selected_todo"].get("todo_id") or ""),
+        )
+        if projected_selected is not None:
+            reprojected_results = [
+                *results,
+                *[
+                    {"command": read["command"], "content": projected_selected}
+                    for read in reads
+                    if read.get("source") == "selected_todo"
+                ],
+            ]
+            reprojected_request = {k: v for k, v in project_request.items() if k != "source_context"}
+            reprojected_request["source_results"] = reprojected_results
+            projected = effect_runtime_result(
+                "work_item.context.project",
+                reprojected_request,
+                large_local_snapshot=True,
+                timeout=project_timeout,
+            )
     # An older runtime must not silently ignore the requested delivery profile.
     profile = projected.pop("source_delivery_profile", None)
     if inline_goal_source and profile != "complete_goal_v1":
         raise RuntimeError("Complete Goal source delivery is unsupported by this runtime")
     channel.update(projected)
+    _attach_stride_meta_goal_context(payload, runtime_root=runtime_root)
     selected_todo = payload.get("selected_todo")
     if isinstance(selected_todo, dict):
         selected_todo.pop("content_revision", None)

@@ -1851,18 +1851,24 @@ export class Api {
       worktree?: boolean;
       agent?: string;
       model?: string | null;
+      effort?: string | null;
+      speed?: string | null;
       grouped?: boolean;
       lightweight?: boolean;
       continueFromSource?: boolean;
       forkKind?: 'fork' | 'handoff' | 'ask' | null;
       forkTag?: string | null;
       firstMessage?: string;
+      images?: OutgoingImage[];
+      references?: string[];
     } = {},
   ): Promise<Thread> {
     const body = {
       ...(opts.turnId ? { turnId: opts.turnId } : {}),
       ...(opts.agent ? { agent: opts.agent } : {}),
       ...(opts.model !== undefined ? { model: opts.model } : {}),
+      ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
+      ...(opts.speed !== undefined ? { speed: opts.speed } : {}),
       ...(opts.worktree ? { worktree: true } : {}),
       ...(opts.grouped ? { grouped: true } : {}),
       ...(opts.lightweight ? { lightweight: true } : {}),
@@ -1870,6 +1876,8 @@ export class Api {
       ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
+      ...(opts.images?.length ? { images: opts.images } : {}),
+      ...(opts.references?.length ? { references: opts.references } : {}),
     };
     return this.request('POST', `/api/threads/${threadId}/fork`, Object.keys(body).length ? body : undefined);
   }

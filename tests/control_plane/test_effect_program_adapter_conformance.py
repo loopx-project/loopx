@@ -470,3 +470,46 @@ def test_scheduler_remains_outside_each_adapter_settlement(
         not receipt.step_kind.value.startswith("scheduler_")
         for receipt in observation.result.receipts
     )
+
+
+def test_settlement_result_bind_reuses_effect_runtime_request_scope(monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.effect_program import SettlementReceipt, SettlementResult
+
+    fingerprints: list[str] = []
+    original = effect_runtime._runtime_fingerprint
+
+    def count_fingerprint(*args, **kwargs):
+        value = original(*args, **kwargs)
+        fingerprints.append(value)
+        return value
+
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint", count_fingerprint)
+    start = SettlementResult(
+        value="validated",
+        receipts=(
+            SettlementReceipt(
+                step_kind=SettlementStepKind.VALIDATION,
+                status="recorded",
+                effect_id="bind-scope-validation",
+            ),
+        ),
+    )
+    bound = start.bind(
+        lambda _value: SettlementResult(
+            value="written",
+            receipts=(
+                SettlementReceipt(
+                    step_kind=SettlementStepKind.DURABLE_WRITEBACK,
+                    status="recorded",
+                    effect_id="bind-scope-writeback",
+                ),
+            ),
+        )
+    )
+    assert bound.failure is None and bound.value == "written"
+    assert [r.step_kind for r in bound.receipts] == [
+        SettlementStepKind.VALIDATION,
+        SettlementStepKind.DURABLE_WRITEBACK,
+    ]
+    assert len(fingerprints) == 1

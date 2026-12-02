@@ -79,8 +79,7 @@ Against the current SDK config surface the home maps to `dsh_home`, the runtime
 binary maps to `dsh_bin`, and a cordis file rides as one `patches` entry.
 Home precedence is explicit CLI value, then `DSH_HOME`, then
 `<workspace>/.local/.dsh-sessions`; LoopX creates the selected local directory
-before SDK launch. Session persistence still belongs to the selected dsh
-composition, so this mode does not promise cross-turn dsh session continuity.
+before SDK launch. Session persistence belongs to the selected dsh composition.
 The generic-cli subprocess preserves its legacy contract: an exception-free
 terminal SDK error produces a typed `wait` result, while the in-process host
 turns the same outcome into a retry-aware host failure. Hermetic verification:
@@ -90,6 +89,32 @@ The SDK derives `finish_reason` from the last `turn/end.reason.kind`; the
 adapter rejects contradictory or malformed runner outcomes as
 `contract_rejected`. Result parsing and shaping failures use the same typed
 contract failure instead of collapsing into `unknown`.
+
+### Read the original Turn through DSH / 通过 DSH 读取原始 Turn
+
+Add `--dsh-context-pages` to an ordinary `loopx turn run-once --host dsh`
+invocation to read saved context with DSH's native `read` tool. The host supplies
+the shared first-read selection and the full original in a private, line-addressed
+view. Read the range needed for the current task. The view is available for the
+attempt and carries the original Turn identity. Explicit recovery of the original
+Turn or a later opted-in attempt reclaims abandoned page directories in bounded
+batches while other attached attempts retain their pages. Cleanup is limited to
+these temporary copies. A missing or unverifiable view leaves the checked
+inline task and existing recovery reference available. Omit
+the flag to return to the existing reader. The original contract governs Turn
+and tool authority.
+
+With native pages enabled, EpochReset selects KeepRaw because the admitted
+attempt creates its page reference after the preflight measurement.
+
+在普通的 `loopx turn run-once --host dsh` 调用中加入
+`--dsh-context-pages`，可通过 DSH 的原生 `read` 逐行读取共享的首读选段
+和完整的原始观察，按当前任务选择所需段落。分页文件为本次执行临时生成，
+引用绑定原 Turn。显式恢复原 Turn 或后续启用分页时，会分批回收已中断尝试的分页
+目录，保留仍在运行的尝试所用分页。清理范围仅限临时副本。分页不可用时，仍可使用
+已校验的内联任务和原有恢复引用。
+省略开关即可恢复原读取方式。读取只提供证据，执行权限仍由原契约约束。
+原生分页在预检计量之后才创建引用。同时启用 EpochReset 时会选择 KeepRaw。
 
 ### Output budget semantics / 输出预算语义
 
@@ -153,10 +178,12 @@ its own work. A valid final response with no typed JSON candidate becomes a
 conservative `wait`; an invalid runner/result shape is a typed
 `contract_rejected` host failure. Neither path may spend quota.
 
-The adapter derives a stable owner-local session id, but LoopX does not yet
-project or validate a DSH Host Session Binding. The built-in surface therefore
-does not claim managed supervisor recovery, outer wake/timer ownership, or a
-cross-process resume guarantee.
+The built-in host records and restores a session created with the bundled
+`0.2.2rc2` SDK and runtime through the existing Host Session store. It checks
+the original identity and profile before sending input. The ordinary and
+operation-tool bindings occupy separate records for the same Todo. See the
+[connector guide](../../../docs/integrations/deepseek-harness-connector.md#run-one-governed-turn-in-process---host-dsh)
+for the supported route and failure behavior.
 
 See `docs/integrations/deepseek-harness-connector.md` for the full connector
 walkthrough, `tests/test_dsh_goal_mode.py` for the adapter contract, and

@@ -86,7 +86,7 @@ Frontstage Pages 只验收并发布公共网站和 projection demo，保留构�
 
 ## Six complete Python shards
 
-Full Python qualification uses six shard jobs with two xdist workers each:
+Full Python qualification uses six shard jobs with three xdist workers each:
 `--splits 6 --group N --splitting-algorithm least_duration`. It still partitions
 the whole collection, excluding only the separately executed Stage2c marker.
 No tests are removed. Without timing history the splitter uses equal weights;
@@ -104,7 +104,7 @@ The downstream jobs retain explicit cancellation predicates so GitHub's implicit
 `success()` does not discard requested diagnostics after a failed ancestor.
 
 Python shards start after the admitted bundle, alongside TypeScript and browser
-qualification. The six repository-wide slots and two workers per shard remain.
+qualification, with six repository-wide slots and three workers per shard.
 File-authority tests, mypy and CLI output budgets move to `kernel-contracts` and
 remain required by `checks`, as does the static lane. The existing `pytest` and
 `merge-gate` still reject any required failure, skip or missing coverage. This
@@ -121,8 +121,8 @@ of a failing revision. Older queued workflow versions keep their own policy.
 均不放行。下游显式保留取消条件，避免 GitHub 隐含的 `success()` 因祖先失败丢弃
 本次请求的诊断。
 
-Python 分片在已准入的 bundle 完成后即可与 TypeScript／浏览器并行，仍受六个
-仓库级槽位、每片两个 worker 限制。File authority、mypy 与 CLI 输出预算移到
+Python 分片在已准入的 bundle 完成后即可与 TypeScript／浏览器并行，使用六个
+仓库级槽位，每片三个 worker。File authority、mypy 与 CLI 输出预算移到
 `kernel-contracts`，与静态通道一起继续作为 `checks` 必过项。既有 `pytest` 和
 `merge-gate` 仍拒绝必需项失败、跳过或 coverage 缺失。这样缩短 Python 等待全套
 前端／TS 的关键路径，但最多六个已有上限的 Python job 会与这些通道重叠；稍后
@@ -201,7 +201,7 @@ exist before combining them. The existing full-suite coverage floor remains.
 No Python or backend TypeScript coverage artifact or Sonar run is manufactured
 when those lanes are exempt. Dashboard coverage remains scoped to the frontend.
 
-全量 Python 采用 6 个分片，每片仍为 2 个 worker，不提高单机进程争抢。
+全量 Python 使用 6 个分片，每片 3 个 xdist worker。
 各分片号在 workflow 之间共享队列，不替换其他当前 head 的待执行资格。
 真实 pytest-split/xdist/coverage 回归覆盖分片集合互斥、并集完整、六份报告合并以及
 缺失任意报告时拒绝通过。分片增加会增加安装开销与同时占用的 runner；应看实际

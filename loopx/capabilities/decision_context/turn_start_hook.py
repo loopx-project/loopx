@@ -9,6 +9,8 @@ from pathlib import Path
 import shlex
 from typing import Any, overload
 
+from ...control_plane.effect_runtime import effect_runtime_request_scope
+
 DECISION_CONTEXT_TURN_HOOK_ID = "decision_context.turn_context"
 DECISION_CONTEXT_HOOK_CAPABILITY_ID = "decision-context"
 DECISION_CONTEXT_HOOK_BINDINGS_DIRNAME = Path("decision-context") / "agent-bindings"
@@ -409,6 +411,7 @@ def _collect_public_safe_observation(
     }
 
 
+@effect_runtime_request_scope()
 def read_decision_context_turn_context(
     *,
     registry_path: Path,

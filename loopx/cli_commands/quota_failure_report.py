@@ -608,6 +608,7 @@ def quota_validation_failure_payload(
     *,
     registry_path: Path,
     runtime_root_arg: str | None,
+    max_output_bytes: int | None = None,
 ) -> dict[str, object]:
     command = args.quota_command
     if command not in QUOTA_EVENT_KINDS:
@@ -627,7 +628,7 @@ def quota_validation_failure_payload(
             "groups": {},
             "health_items": [],
         }
-    return {
+    failure: dict[str, object] = {
         "ok": False,
         "mode": command,
         "goal_id": args.goal_id,
@@ -641,6 +642,9 @@ def quota_validation_failure_payload(
         "source": "quota",
         "recommended_action": "fix the command arguments before retrying",
     }
+    if max_output_bytes is not None and _failure_output_size(failure) > max_output_bytes:
+        return _quota_budget_failure_payload(str(exc), max_output_bytes)
+    return failure
 
 
 

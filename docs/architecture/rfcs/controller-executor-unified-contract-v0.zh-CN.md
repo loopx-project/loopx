@@ -1103,12 +1103,25 @@ owner。列明后续切换消费者；不能添加无人使用的基础设施或
 
 公开分发隔离现在复用 runtime 制品元数据 owner：runtime 资格检查观察已安装的普通
 writer，桌面打包观察归档 writer，发布要求声明的支持契约与观察一致。已发布的
-`v2.4.0` 标签保留 quota-packet writer。发布器和桌面更新器都支持观测到的契约后，
+`v2.4.0` 标签仍为未声明宿主的 JSON 调用方写 quota packet。该版的 File 用例显式走
+Codex App guard 时已发出 Complete Turn。发布器和桌面更新器都支持观测到的契约后，
 C1 制品才具备发布条件。通过工程资格检查的 main 制品可从不可变预发布版本取得，供按版本
 验证。v2.4.1 切换后，Runtime 和 Desktop 的 main 与 stable 更新渠道都要求同一
 Complete Turn 契约。回退使用本机已安装的上一版本或 App 备份。记录真实安装和采用证据，
 并按第 9 节验证成果和完整成本。
 详见[发布边界](../../product/release-readiness.md)。
+
+<a id="runtime-release-roundtrip"></a>
+
+按发布清单校验两份 Runtime 归档后，在隔离的 File 和 SQLite Goal 上安装并验证。
+普通 JSON `quota should-run` 使用内联投递时，v2.4.0 写 quota packet，v2.4.1 写
+Complete Turn。升级后，两个后端都读回了旧捕获和原结算回执。执行
+`loopx update --rollback previous` 后，v2.4.0 读回两种捕获，也从当前 provider 读到
+v2.4.1 新增的 Todo。重试两种格式的原 Turn 扣额均未新增扣额。随后每个后端都准入并结算一个
+新 Turn。切回已安装的 v2.4.1 后，两份新结算仍可读回。本轮 CLI 验证覆盖发行版切换，
+复用了既有权威数据与恢复检查。宿主采用与配对完整成本继续按第 9 节验收。
+[v2.4.0 发行版](https://github.com/loopx-project/loopx/releases/tag/v2.4.0) ·
+[v2.4.1 发行版](https://github.com/loopx-project/loopx/releases/tag/v2.4.1)。
 
 原生启动重查只从原 `SettlementIdentity` 取得 Todo/obligation 绑定。
 `codex-cli` 和 `codex-app-server` 都调用既有

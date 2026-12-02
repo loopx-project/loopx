@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
+import stat
 from contextlib import nullcontext
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -33,6 +36,7 @@ from .control_plane.projects.registry_codec import (
     load_registry as load_registry,
 )
 from .control_plane.runtime.run_artifacts import (
+    create_exclusive_markdown,
     next_run_artifact_paths,
     reserve_run_artifact_paths,
     run_file_stem,
@@ -265,13 +269,105 @@ def reserve_unique_run_paths(runs_dir: Path, generated_at: str) -> tuple[Path, P
     return reserve_run_artifact_paths(runs_dir, run_file_stem(generated_at))
 
 
+_EXCLUSIVE_INDEX_MESSAGE = "run index must be an exclusive regular file"
+_REPARSE_POINT = 0x400
+
+
+def _is_reparse_point(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+def _exclusive_index_status(path: Path) -> os.stat_result | None:
+    """Return ``lstat`` of an exclusive regular file, or None when it is absent.
+
+    A symlink or other reparse point raises before ``open`` so a missing name
+    is the only case that may create a file. Hard links fail the same way:
+    ``st_nlink == 1`` is the exclusive inode this writer may append to.
+    """
+
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or _is_reparse_point(info):
+        raise OSError(errno.ELOOP, _EXCLUSIVE_INDEX_MESSAGE, str(path))
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError(errno.EINVAL, _EXCLUSIVE_INDEX_MESSAGE, str(path))
+    return info
+
+
+def _require_opened_exclusive_index(
+    path: Path,
+    descriptor: int,
+    before: os.stat_result | None,
+) -> None:
+    opened = os.fstat(descriptor)
+    current = os.lstat(path)
+    if stat.S_ISLNK(current.st_mode) or _is_reparse_point(current):
+        raise OSError(errno.ELOOP, _EXCLUSIVE_INDEX_MESSAGE, str(path))
+    same_file = (
+        stat.S_ISREG(opened.st_mode)
+        and stat.S_ISREG(current.st_mode)
+        and opened.st_nlink == 1
+        and current.st_nlink == 1
+        and opened.st_dev == current.st_dev
+        and opened.st_ino == current.st_ino
+    )
+    if before is not None:
+        same_file = (
+            same_file
+            and opened.st_dev == before.st_dev
+            and opened.st_ino == before.st_ino
+        )
+    if not same_file:
+        raise OSError(errno.EINVAL, _EXCLUSIVE_INDEX_MESSAGE, str(path))
+
+
+def _open_exclusive_run_index(path: Path) -> int:
+    """Open an exclusive index for append, or create one at mode 0o600.
+
+    ``O_NOFOLLOW`` refuses a final-component symlink on hosts that define it.
+    The descriptor is checked with ``fstat`` so a hard link that appears
+    between ``lstat`` and ``open`` is closed without a write.
+    """
+
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    last_exists: FileExistsError | None = None
+    for _attempt in range(2):
+        before = _exclusive_index_status(path)
+        flags = os.O_RDWR | os.O_APPEND | no_follow
+        if before is None:
+            flags |= os.O_CREAT | os.O_EXCL
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except FileExistsError as exc:
+            last_exists = exc
+            continue
+        try:
+            _require_opened_exclusive_index(path, descriptor, before)
+            if before is None and os.name != "nt":
+                os.fchmod(descriptor, 0o600)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        return descriptor
+    if last_exists is not None:
+        raise last_exists
+    raise OSError(errno.EEXIST, _EXCLUSIVE_INDEX_MESSAGE, str(path))
+
+
 def append_run_index_record(
     index_path: Path,
     record: Mapping[str, object],
     *,
     allow_nan: bool = True,
 ) -> None:
-    """Append one readable JSONL record after any unterminated final row."""
+    """Append one readable JSONL record after any unterminated final row.
+
+    A missing path is created as one private regular file. A symlink, hard
+    link, or other non-exclusive file raises ``OSError`` before any byte is
+    written.
+    """
 
     encoded = (
         json.dumps(
@@ -281,10 +377,10 @@ def append_run_index_record(
         ).encode("utf-8")
         + b"\n"
     )
-    with index_path.open("a+b") as handle:
-        handle.seek(0, 2)
+    with os.fdopen(_open_exclusive_run_index(index_path), "r+b") as handle:
+        handle.seek(0, os.SEEK_END)
         if handle.tell() > 0:
-            handle.seek(-1, 2)
+            handle.seek(-1, os.SEEK_END)
             if handle.read(1) != b"\n":
                 handle.write(b"\n")
         handle.write(encoded)
@@ -327,7 +423,7 @@ def write_reserved_run_artifacts(
             json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
             encoding="utf-8",
         )
-        markdown_path.write_text(render_markdown(payload) + "\n", encoding="utf-8")
+        create_exclusive_markdown(markdown_path, render_markdown(payload) + "\n")
         append_run_index_record(index_path, index_record, allow_nan=False)
 
 

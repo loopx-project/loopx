@@ -304,3 +304,58 @@ def test_parse_agent_response_rejects_memory_override_and_review_blocks_memory_p
     assert "memory_preferences" not in bad
     assert bad["gate"] and bad["gate"]["kind"] == "response_metadata_invalid"
     assert isinstance(ChatExternalConversations, type)
+
+
+def test_commit_steward_memory_after_turn_shares_single_effect_runtime_request_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.capabilities.steward_memory.runtime as sm_runtime
+    from loopx.control_plane import effect_runtime
+
+    revisions: list[str | None] = []
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+    _enable_steward_memory(tmp_path)
+    _write_steward_credentials(tmp_path)
+    orig_effect = sm_runtime.effect_runtime_result
+
+    def spy_plan_turn(*_args: object, **_kwargs: object) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return {
+            "eligible": True,
+            "binding_id": "b1",
+            "user_space": "u1",
+            "actor_peer_id": "actor-1",
+            "speaker_directory": "owner",
+            "speaker_preferences_uri": "viking://owner/prefs",
+            "events_uri": "viking://events",
+        }
+
+    def spy_effect(method: str, params: dict[str, object]) -> dict[str, object]:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return orig_effect(method, params)
+
+    def spy_write_ov(*_args: object, **_kwargs: object) -> bool:
+        revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
+        return True
+
+    monkeypatch.setattr(sm_runtime, "_plan_turn", spy_plan_turn)
+    monkeypatch.setattr(sm_runtime, "effect_runtime_result", spy_effect)
+    monkeypatch.setattr(sm_runtime, "_write_ov_file", spy_write_ov)
+
+    receipt = commit_steward_memory_after_turn(
+        runtime_root=tmp_path,
+        session={"session_id": "s1", "channel_id": "manager.external.native", "steward_context": STEWARD_CTX},
+        scope=PRIVATE_SCOPE,
+        turn={"origin": "external"},
+        turn_id="turn_scope_1",
+        user_message="remember preference",
+        response={
+            "message": "saved",
+            "memory_preferences": [{"operation": "upsert", "topic": "style", "content": "concise"}],
+        },
+    )
+    assert receipt is not None and receipt["preferences_applied"] == 1
+    assert len(revisions) >= 3
+    assert revisions[0] is not None and len(set(revisions)) == 1
+    assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None

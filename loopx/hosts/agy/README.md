@@ -88,11 +88,14 @@ OS reboot or Antigravity Language Server restart clears in-memory timers.
 `loopx.hosts.agy.host_runtime` provides two guarded subcommands for
 surviving restarts without disturbing healthy `swarm_wait` or `schedule` sleeps:
 
-- `heartbeat-tick`: discovers the running Antigravity Language Server, reads
-  `trajectorySummaries[<conversation-id>]` (`status` and `lastModifiedTime`)
-  and `ps -o lstart= -p <ls_pid>`, checks Core admission (`quota should-run --scheduler-observation`)
-  only when eligible, acquires an exclusive file lock before sending
-  `SendUserCascadeMessage`, and wakes **only** when `status == "CASCADE_RUN_STATUS_IDLE"` and either:
+- `heartbeat-tick`: discovers the running Antigravity Language Server, queries
+  lightweight `product.v1.ConversationService/GetConversation` (`state.runState`
+  and `state.updateTime`) first so large multi-day trajectories never hit
+  summary timeouts (falling back to `GetAllCascadeTrajectories` on older builds),
+  checks `ps -o lstart= -p <ls_pid>`, checks Core admission
+  (`quota should-run --scheduler-observation`) only when eligible, acquires an
+  exclusive file lock before sending `SendUserCascadeMessage`, and wakes
+  **only** when `status == "CASCADE_RUN_STATUS_IDLE"` and either:
   1. `ls_start_epoch > last_modified_epoch + 5.0` (proven OS reboot or LS restart
      since the last turn, deduped once per `last_woken_ls_pid`), **or**
   2. `now - last_modified_epoch >= long_idle_seconds` (default `2400`s / 40m
@@ -104,9 +107,16 @@ surviving restarts without disturbing healthy `swarm_wait` or `schedule` sleeps:
   `--uninstall --execute`, verifying via `launchctl print` that the job is
   unloaded or absent before removing the plist).
 
+For multi-session resident setups, `bind-agent-thread` and
+`unbind-agent-thread` support `--with-agy-hooks --with-agy-watchdog --execute`:
+`hooks.json` merges/upgrades per `--conversation-id` inside `loopx["Stop"]`
+without clobbering sibling sessions, and each session gets its own
+deterministic `com.loopx.agy-watchdog.<digest>` LaunchAgent.
+
 ```bash
-python3 -E -P -m loopx.hosts.agy.host_runtime install-launchd \
-  --goal-id <goal-id> --agent-id <agent-id> --conversation-id <conversation-id> --execute
+loopx bind-agent-thread --goal-id <goal-id> --thread-id <conversation-id> \
+  --host-surface agy --agent-id <agent-id> \
+  --with-agy-hooks --with-agy-watchdog --execute
 ```
 
 ## Layout

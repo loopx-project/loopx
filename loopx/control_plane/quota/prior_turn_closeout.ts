@@ -7,12 +7,14 @@
  * the current Turn's guard could not bind because of it. Candidate selection
  * and the missing-receipt rule live here so both readers name the same Turn.
  */
-import type { JsonObject } from "../effect_program.ts";
+import { settlementIdentity, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject } from "../runtime_decode.ts";
+import { readDispatchJournalEvidence } from "../turn_driver/turn_journal_query.ts";
 import {
   admitsAutonomousReplan,
   heartbeatReceiptBinding,
+  heartbeatReceiptDetails,
   heartbeatReceiptFactFromEvent,
   selectEffectiveHeartbeatReceipt,
   type HeartbeatReceiptBinding,
@@ -30,6 +32,8 @@ export interface PriorHostTurnCloseoutCandidate extends JsonObject {
   /** The Todo id or autonomous replan obligation id, per `binding_kind`. */
   binding_id: string;
   settlement_effect_id: string | null;
+  /** An exact dispatch journal was verified for this original Turn. */
+  resume_turn_instance_id?: string;
   /** The effective guard admitted an autonomous replan under this binding. */
   admitted_replan?: true;
   /** The effective guard admitted a replan under this Todo's settlement identity. */
@@ -39,6 +43,7 @@ export interface PriorHostTurnCloseoutCandidate extends JsonObject {
 interface CloseoutCandidateCheck {
   candidate: PriorHostTurnCloseoutCandidate;
   requireWritebackForRecovery: boolean;
+  dispatchJournal?: { turnKey: string; goalRef: unknown };
 }
 
 function candidate(
@@ -83,6 +88,7 @@ export function selectCloseoutCandidates(
 ): { candidates: CloseoutCandidateCheck[]; turnsValidated: number } {
   const perTurn = new Map<string, { fact: HeartbeatReceiptFact; value: JsonObject }[]>();
   const firstRecorded = new Map<string, number>();
+  let currentHasSettlementBinding = false;
   for (const event of receipts) {
     const fact = heartbeatReceiptFactFromEvent(event);
     const turnInstanceId = fact.run_id;
@@ -90,7 +96,10 @@ export function selectCloseoutCandidates(
     if (!firstRecorded.has(turnInstanceId)) {
       firstRecorded.set(turnInstanceId, firstRecorded.size);
     }
-    if (turnInstanceId === excludeTurnInstanceId) continue;
+    if (turnInstanceId === excludeTurnInstanceId) {
+      currentHasSettlementBinding ||= heartbeatReceiptBinding(goalId, agentId, fact) !== null;
+      continue;
+    }
     const entry = { fact, value: event };
     const existing = perTurn.get(turnInstanceId);
     if (existing) {
@@ -110,23 +119,44 @@ export function selectCloseoutCandidates(
     ? undefined : firstRecorded.get(excludeTurnInstanceId);
   let validated = 0;
   for (const turnInstanceId of [...perTurn.keys()].reverse()) {
-    const effective = selectEffectiveHeartbeatReceipt(goalId, agentId, perTurn.get(turnInstanceId)!);
+    const entries = perTurn.get(turnInstanceId)!;
+    const effective = selectEffectiveHeartbeatReceipt(goalId, agentId, entries);
     validated += 1;
     if (effective === null) continue;
     // Validate identities even outside the causal candidate set: filtering
     // must not conceal a conflicting persisted settlement binding.
-    if (currentPosition !== undefined && firstRecorded.get(turnInstanceId)! >= currentPosition) continue;
     const fact = heartbeatReceiptFactFromEvent(effective);
     const binding = heartbeatReceiptBinding(goalId, agentId, fact);
     if (binding === null) continue;
     const admittedReplan = admitsAutonomousReplan(effective, fact);
     const admittedTodoReplan = admittedReplan && binding.binding_kind === "todo";
-    if (!fact.closeout_required && !admittedReplan &&
-        !(includeUnwrittenReplans && admittedReplan)) continue;
+    let dispatchJournal: CloseoutCandidateCheck["dispatchJournal"];
+    if ((binding.binding_kind === "todo" || binding.binding_kind === "autonomous_replan") &&
+        !fact.closeout_required) {
+      // Later same-Turn guard observations may omit this dispatch fact. Only
+      // a receipt bound to the same settlement can publish its locator.
+      for (const entry of entries) {
+        const details = heartbeatReceiptDetails(entry.value);
+        if (!Object.hasOwn(details, "host_dispatch_turn_key")) continue;
+        const recordedBinding = heartbeatReceiptBinding(goalId, agentId, entry.fact);
+        if (recordedBinding?.identity_key !== binding.identity_key) continue;
+        const key = details.host_dispatch_turn_key;
+        if (typeof key !== "string" || (dispatchJournal !== undefined && dispatchJournal.turnKey !== key)) {
+          throw new EffectRuntimeRequestError("prior Host dispatch has a conflicting Turn journal locator");
+        }
+        dispatchJournal = { turnKey: key, goalRef: entry.value.goal_ref };
+      }
+    }
+    // An identity-less observation has no prepared execution to replay. A
+    // later direct dispatch can still require closeout before its new work.
+    if (currentPosition !== undefined && firstRecorded.get(turnInstanceId)! >= currentPosition &&
+        (currentHasSettlementBinding || dispatchJournal === undefined)) continue;
+    if (!fact.closeout_required && !admittedReplan && dispatchJournal === undefined) continue;
     candidates.push({candidate: candidate(
       binding, turnInstanceId, fact, admittedReplan, admittedTodoReplan,
     ),
-      requireWritebackForRecovery: !fact.closeout_required && !includeUnwrittenReplans});
+      requireWritebackForRecovery: !fact.closeout_required && dispatchJournal === undefined && !includeUnwrittenReplans,
+      ...(dispatchJournal === undefined ? {} : { dispatchJournal })});
   }
   return {candidates, turnsValidated: validated};
 }
@@ -158,24 +188,43 @@ function bundleFailed(readback: JsonObject, step: string): boolean {
 
 /**
  * The closeout receipts a candidate's settlement readback still lacks, or
- * null when the Turn's settlement validates, or undefined when a candidate
- * without a closeout marker has no verified writeback.
+ * null when the Turn's settlement validates, or undefined when there is no
+ * recoverable closeout debt. Check optional journal evidence at the same read
+ * boundary used to recognize a typed stop.
  */
-export function missingCloseoutReceipts(
-  readback: JsonObject, requireWriteback: boolean,
-): string[] | null | undefined {
+export function assessCloseoutReceipts(
+  readback: JsonObject, check: CloseoutCandidateCheck,
+  scope: { runtimeRoot: string; goalId: string; agentId: string },
+  { confirmResumeJournal = false } = {},
+): { missingReceipts: string[]; resumeJournalConfirmed: boolean } | null | undefined {
   if (readback.found === true && !bundleFailed(readback, "settlement")) {
     return null;
   }
   const missingReceipts: string[] = [];
   if (readback.found !== true || bundleFailed(readback, "writeback")) {
-    if (requireWriteback) return undefined;
+    if (check.requireWritebackForRecovery) return undefined;
     missingReceipts.push(WRITEBACK_RECEIPT);
   }
   if (readback.found !== true || bundleFailed(readback, "spend")) {
     missingReceipts.push(SPEND_RECEIPT);
   }
-  return missingReceipts;
+  const couldBeTypedStop = missingReceipts.length === 2 &&
+      readback.writeback_run == null && readback.writeback_event == null &&
+      readback.spend_run == null && readback.spend_event == null &&
+      readback.completion_event == null && readback.supersede_event == null;
+  let resumeJournalConfirmed = false;
+  if (check.dispatchJournal !== undefined && (couldBeTypedStop || confirmResumeJournal)) {
+    const identity = settlementIdentity({
+      goal_id: scope.goalId, agent_id: scope.agentId, ...candidateReadbackBinding(check.candidate),
+    });
+    if (identity.binding_kind === "todo" || identity.binding_kind === "autonomous_replan") {
+      const journal = readDispatchJournalEvidence(scope.runtimeRoot, check.dispatchJournal.turnKey,
+        identity, check.dispatchJournal.goalRef);
+      if (couldBeTypedStop && journal?.stopped) return undefined;
+      resumeJournalConfirmed = journal !== null && !journal.stopped;
+    }
+  }
+  return { missingReceipts, resumeJournalConfirmed };
 }
 
 /** Only an exact writeback can leave the original debit as the sole debt. */

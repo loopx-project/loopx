@@ -178,6 +178,49 @@ export function buildSidebar(threads: Thread[], sections: Section[], search: str
   };
 }
 
+/** Where the currently viewed thread lives in the project/section sidebar so leaving activity view can reveal it. */
+export interface SidebarLocation {
+  /** Collapsible group key (`pinned`, `section:<id>`, `project:<key>`, `scratch`), or null when in `done`. */
+  groupKey: string | null;
+  /** Parent lead thread id when the viewed thread is a forked sub-conversation or team member nested under it. */
+  parallelParentId: string | null;
+  /** True when the viewed thread (or its parent lead) lives inside the floating "done" drawer. */
+  inDone: boolean;
+}
+
+export function locateThreadInSidebar(
+  model: SidebarModel,
+  selectedId: string | null,
+  members?: Map<string, Thread[]>,
+  forks?: Map<string, ForkSubchatItem[]>,
+): SidebarLocation | null {
+  if (!selectedId) return null;
+  const matchIn = (list: Thread[]): { parallelParentId: string | null } | null => {
+    for (const thread of list) {
+      if (thread.id === selectedId) return { parallelParentId: null };
+      const inTeam = members?.get(thread.id)?.some((m) => m.id === selectedId) ?? false;
+      const inFork = forks?.get(thread.id)?.some((f) => f.thread.id === selectedId) ?? false;
+      if (inTeam || inFork) return { parallelParentId: thread.id };
+    }
+    return null;
+  };
+  const pinned = matchIn(model.pinned);
+  if (pinned) return { groupKey: 'pinned', ...pinned, inDone: false };
+  for (const { section, threads } of model.sections) {
+    const found = matchIn(threads);
+    if (found) return { groupKey: `section:${section.id}`, ...found, inDone: false };
+  }
+  for (const project of model.projects) {
+    const found = matchIn(project.threads);
+    if (found) return { groupKey: `project:${project.key}`, ...found, inDone: false };
+  }
+  const scratch = matchIn(model.scratch);
+  if (scratch) return { groupKey: 'scratch', ...scratch, inDone: false };
+  const done = matchIn(model.done);
+  if (done) return { groupKey: null, ...done, inDone: true };
+  return null;
+}
+
 export interface ActivityModel {
   /** In the order shown; a group with nothing in it is left out. */
   groups: Array<{ key: string; label: string; threads: Thread[] }>;
