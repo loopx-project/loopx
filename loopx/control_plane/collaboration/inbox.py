@@ -20,6 +20,7 @@ from ...file_lock import (
     try_exclusive_file_lock,
     write_bytes_atomic,
 )
+from . import peer_mailbox
 from ..runtime.file_paths import windows_extended_path
 from ..content_digest import BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN
 from ..effect_runtime import effect_runtime_request_scope
@@ -88,6 +89,13 @@ def _root(runtime_root: Path) -> Path:
 
 
 def _write(path: Path, value: dict) -> None:
+    if (len(path.parents) >= 4 and path.parents[1].name == "entries"
+            and path.parents[2].name == "manager-context" and path.parents[3].name == ".local"):
+        peer_mailbox.update_receiver(path, value)
+    _write_file(path, value)
+
+
+def _write_file(path: Path, value: dict) -> None:
     # A concurrent status reader on Windows can briefly deny replacement.
     # Retry only the atomic publication, inside the caller's existing fence.
     write_bytes_atomic(
@@ -99,12 +107,26 @@ def _write(path: Path, value: dict) -> None:
 
 
 def _read(path: Path) -> dict:
-    if path.stat().st_size > 128_000:
+    stored = peer_mailbox.read_message(path)
+    if stored is not None:
+        return stored
+    size = path.stat().st_size
+    if size > 128_000:
         raise ValueError("manager context record too large")
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("invalid manager context record")
     return value
+
+
+def entry_paths(runtime_root: Path, request_id: str | None = None) -> list[Path]:
+    if request_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", request_id):
+        return []
+    owner = _root(runtime_root)
+    paths = set((owner / "entries").glob("*/" + (request_id or "*") + ".json"))
+    for receiver, rid in peer_mailbox.addresses(owner, request_id):
+        paths.add(owner / "entries" / receiver / (rid + ".json"))
+    return sorted(paths)
 
 
 def _target(
@@ -493,7 +515,9 @@ def record_result(
             raise ValueError(str(exc)) from exc
         path = folder / (plan["result_key"] + ".json")
         if not plan["replay"]:
-            _write(path, plan["value"] | {"created_at": _now()})
+            value = plan["value"] | {"created_at": _now()}
+            if phase != "conclusion" or row.get("source_kind") != "peer" or not peer_mailbox.publish_result(path, value):
+                _write(path, value)
     return {
         "ok": True, "request_id": request_id, "phase": phase, "delivered": False,
         **({"result_key": plan["result_key"]} if update_id is not None or "request_revision" in plan else {}),
@@ -501,11 +525,13 @@ def record_result(
     }
 
 
-def result_paths(folder: Path):
+def result_paths(folder: Path, *, include_peer: bool = True):
     """Enumerate the result-store layout, excluding delivery and lock sidecars."""
-    paths = [path for path in folder.glob("*.json")
+    paths = {path for path in folder.glob("*.json")
              if path.stem in {"decision", "conclusion"}
-             or re.fullmatch(r"(?:conclusion|decision)-[0-9]{8}", path.stem)]
+             or re.fullmatch(r"(?:conclusion|decision)-[0-9]{8}", path.stem)}
+    if include_peer:
+        paths.update(folder / (key + ".json") for key in peer_mailbox.result_keys(folder))
     return sorted(paths, key=lambda path: (path.stem not in {"decision", "conclusion"},
                                           path.stem != "decision", path.stem))
 
@@ -557,7 +583,8 @@ def _result_observation(key, value):
 def iter_result_paths(folder: Path):
     for request_folder in sorted(folder.glob("*")):
         if request_folder.is_dir():
-            yield from result_paths(request_folder)
+            # The external return pump never sends peer-to-peer results.
+            yield from result_paths(request_folder, include_peer=False)
 
 
 # Retained public re-exports share the native delivery contract.

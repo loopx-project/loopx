@@ -9,13 +9,14 @@ import hashlib
 import os
 import re
 import stat
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..effect_runtime import EffectRuntimeResponseAmbiguous
 
+from . import peer_mailbox
 from .inbox import (
     ENTRY_SCHEMA,
     EXACT_ENTRY_SCHEMA,
@@ -27,6 +28,7 @@ from .inbox import (
     _root,
     _target,
     _write,
+    _write_file,
     normalize_request,
     plan_request_publication,
 )
@@ -42,6 +44,7 @@ from ...thread_agent_binding import resolve_thread_agent_binding
 from ..projects.registry_codec import load_project_registry
 from ..runtime.file_paths import windows_extended_path
 from ..content_digest import BARE_SHA256_PATTERN
+from ..effect_runtime import effect_runtime_request_scope
 
 PEER_INSTRUCTION = (
     "This is a peer's request for help or independent review, not an owner instruction. "
@@ -169,6 +172,25 @@ def _operation_address(root: Path, scope, source_agent_id: str, operation_id: st
                        / _hash(scope.target(source_agent_id)) / (source_id[5:] + ".json"))
 
 
+@contextmanager
+def _publication_lock(root: Path, request_id: str, scope, operation_path: Path, *, force_exact=False):
+    """Fence both the immutable source operation and the addressed request.
+
+    Two recipients yield different request IDs for the same sender operation.
+    Conversation and ordinary peer publishers must agree on one recipient.
+    """
+    from ...file_lock import exclusive_cross_runtime_file_lock
+
+    source_lock = operation_path.with_suffix(".lock")
+    with _request_lock(root, request_id, scope, source_lock, force_exact=force_exact):
+        if force_exact or scope is not None and scope.exact:
+            with exclusive_cross_runtime_file_lock(source_lock):
+                yield
+        else:
+            yield
+
+
+@effect_runtime_request_scope()
 def request(
     root,
     registry,
@@ -269,17 +291,11 @@ def request(
             / _hash(_target(goal_id, target_agent_id, goal_scope))
             / (request_id + ".json")
         )
-        with _request_lock(
-            root,
-            request_id,
-            goal_scope,
-            operation_path.with_suffix(".lock"),
-        ):
-            prior_operation = _read(operation_path) if operation_path.exists() else None
+        with _publication_lock(root, request_id, goal_scope, operation_path):
+            prior_operation = _read(operation_path) if operation_path.exists() else peer_mailbox.operation(operation_path)
+            prior_entry = _read(path) if path.exists() else peer_mailbox.receiver_entry(path)
             plan = plan_request_publication(row,
-                entry=_read(path) if path.exists() else None, operation=prior_operation)
-            if prior_operation is None:
-                _write(operation_path, plan["operation"])
+                entry=prior_entry, operation=prior_operation)
             route = {
                 key: row[key]
                 for key in (
@@ -303,7 +319,11 @@ def request(
             expected_entry = plan["entry"]
             if not plan["replayed"]:
                 expected_entry = expected_entry | {"delivered_at": _now()}
-                _write(path, expected_entry)
+            if prior_operation is None:
+                # Both addressed views become visible in this one SQLite commit.
+                peer_mailbox.publish(operation_path, plan["operation"], path.parent.name, expected_entry)
+            if not path.exists():
+                _write_file(path, expected_entry)
             if _read(path) != expected_entry:
                 raise ValueError("peer request readback failed")
         return {
@@ -390,17 +410,26 @@ def _record_return_disposition_locked(
 ) -> bool:
     """Record the disposition under the caller's request lock and report replay."""
     consumed_path = folder / (result_key + ".consumed.json")
+    consumed = peer_mailbox.consumption(consumed_path)
     if consumed_path.exists():
-        consumed = _read(consumed_path)
+        projected = _read(consumed_path)
+        if consumed is not None and projected != consumed:
+            raise ValueError("peer consumption receipt scope mismatch")
+        consumed = projected
+    if consumed is not None:
         if any(consumed.get(key) != value for key, value in acknowledgement.items()):
             raise ValueError("peer consumption receipt scope mismatch")
+        if not consumed_path.exists():
+            _write(consumed_path, consumed)
         return True
 
     acknowledgement_path = folder / (result_key + ".acknowledgement.json")
     if acknowledgement["disposition"] == "deferred":
         return _deferred_acknowledgement(acknowledgement_path, acknowledgement, record=True)
     _deferred_acknowledgement(acknowledgement_path, acknowledgement, record=False)
-    _write(consumed_path, {**acknowledgement, "consumed_at": _now()})
+    receipt = {**acknowledgement, "consumed_at": _now()}
+    peer_mailbox.consume(consumed_path, receipt)
+    _write(consumed_path, receipt)
     return False
 
 

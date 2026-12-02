@@ -1,0 +1,74 @@
+/** Read the same immutable peer messages that the publication adapter committed. */
+import {AsyncLocalStorage} from "node:async_hooks";
+import {statSync} from "node:fs";
+import {basename, dirname, join} from "node:path";
+import {DatabaseSync} from "node:sqlite";
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {requireJsonObject} from "../runtime_decode.ts";
+import type {JsonObject} from "../effect_program.ts";
+
+const readers = new AsyncLocalStorage<DatabaseSync | null>();
+
+export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
+  const folder = join(root, "peer-mailbox-v1");
+  try { statSync(folder); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return readers.run(null, read);
+    throw err;
+  }
+  const db = new DatabaseSync(join(folder, "messages.sqlite3"), {readOnly: !writable});
+  try {
+    db.exec("PRAGMA busy_timeout=5000");
+    if (writable) db.exec("PRAGMA synchronous=FULL");
+    return await readers.run(db, read);
+  }
+  finally { db.close(); }
+}
+
+export function peerMessageNames(folder: string, resultsAfter?: string): string[] {
+  const db = readers.getStore();
+  if (!db) return [];
+  const lane = basename(dirname(folder));
+  if (resultsAfter !== undefined && lane === "peer-operations") {
+    return db.prepare("SELECT DISTINCT operation FROM results WHERE recipient_scope=? AND operation>=? AND consumed IS NULL ORDER BY operation")
+      .all(basename(folder), resultsAfter).map(row => String(row.operation) + ".json");
+  }
+  const sql = lane === "entries" ? "SELECT request_id AS id FROM requests WHERE receiver_scope=?"
+    : lane === "peer-operations" ? "SELECT operation AS id FROM requests WHERE sender_scope=?"
+    : lane === "replies" ? "SELECT result_key AS id FROM results WHERE request_id=?" : null;
+  return sql ? db.prepare(sql).all(basename(folder)).map(row => String(row.id) + ".json") : [];
+}
+
+export function peerMessage(path: string): JsonObject | null {
+  const db = readers.getStore();
+  if (!db) return null;
+  const folder = dirname(path), lane = basename(dirname(folder)), key = basename(path, ".json");
+  const consumed = lane === "replies" && /^conclusion(?:-[0-9]{8})?\.consumed$/.test(key);
+  const sql = lane === "entries" ? "SELECT COALESCE(receiver_override, body) AS body, CASE WHEN receiver_override IS NULL THEN delivered_at END AS delivered_at FROM requests WHERE receiver_scope=? AND request_id=?"
+    : consumed ? "SELECT consumed AS body FROM results WHERE request_id=? AND result_key=? AND consumed IS NOT NULL"
+    : lane === "peer-operations" ? "SELECT body FROM requests WHERE sender_scope=? AND operation=?"
+    : lane === "replies" && /^conclusion(?:-[0-9]{8})?$/.test(key)
+      ? "SELECT body FROM results WHERE request_id=? AND result_key=?" : null;
+  if (!sql) return null;
+  const row = db.prepare(sql).get(basename(folder), consumed ? key.slice(0, -".consumed".length) : key);
+  if (!row) return null;
+  if (typeof row.body !== "string" || Buffer.byteLength(row.body) > 128000) throw new EffectRuntimeRequestError("invalid peer message body");
+  let value: unknown;
+  try {
+    value = JSON.parse(row.body, (_, field) => {
+      if (typeof field === "number" && !Number.isFinite(field)) throw new SyntaxError();
+      return field;
+    });
+  } catch { throw new EffectRuntimeRequestError("invalid peer message body"); }
+  const message = requireJsonObject(value, "peer message");
+  return lane === "entries" && row.delivered_at != null ? {...message, delivered_at: row.delivered_at} : message;
+}
+
+export function updatePeerReceiver(path: string, entry: JsonObject): void {
+  const reader = readers.getStore();
+  if (!reader) return;
+  const folder = dirname(path), receiver = basename(folder), id = basename(path, ".json");
+  if (!reader.prepare("SELECT 1 FROM requests WHERE receiver_scope=? AND request_id=?").get(receiver, id)) return;
+  reader.prepare("UPDATE requests SET receiver_override=? WHERE receiver_scope=? AND request_id=?")
+    .run(JSON.stringify(entry), receiver, id);
+}

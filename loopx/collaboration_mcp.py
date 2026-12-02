@@ -1636,7 +1636,10 @@ class Delegations:
                     self._bound(row, require_active=True, policy_locked=source_request_id is not None)
                     delegation_results.require_dependencies(self, binding, delegation_results.operation_brief(self, row))
                 row["artifacts"] = self._accepted(binding)["artifacts"]
-                if not (_root(self.root) / "replies" / request_id / "conclusion.json").exists():
+                conclusion = _root(self.root) / "replies" / request_id / "conclusion.json"
+                try:
+                    _read(conclusion)
+                except FileNotFoundError:
                     return_result(
                         self.root, self.goal_id, binding["agent_id"], request_id,
                         json.dumps({

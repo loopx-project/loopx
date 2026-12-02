@@ -12,7 +12,7 @@ from test_goal_amendment_authority import _call as goal_call, _root as goal_root
 from loopx.control_plane.collaboration.peers import request as peer_request
 from loopx.control_plane.collaboration.request_control_source import execute_request_control
 from loopx.control_plane.collaboration.request_amendment import recover_request_amendment, control_request
-from loopx.control_plane.collaboration.inbox import _root, acknowledge
+from loopx.control_plane.collaboration.inbox import _read, _root, acknowledge
 from loopx.cli import main
 from loopx.collaboration_mcp import register_collaboration_tools
 from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
@@ -427,7 +427,7 @@ def test_receiver_cli_reads_assesses_and_returns_the_correct_revision(source_goa
     assert _inbox(f, capsys, "acknowledge", "--request-id", rid, "--decision", "adopt", "--reason", "Original assessment")[0] == 0
     assert _inbox(f, capsys, "report", "--request-id", rid, "--reply-text", "Original result")[0] == 0
     original_decision = (_root(f["runtime"]) / "decisions" / (rid + ".json")).read_bytes()
-    original_result = (_root(f["runtime"]) / "replies" / rid / "conclusion.json").read_bytes()
+    original_result = _read(_root(f["runtime"]) / "replies" / rid / "conclusion.json")
     view = _control(f, rid, "inspect")["view"]
     _control(f, rid, "revise", {"operation_id": "correction-2", **_basis(view),
         "brief": {**BRIEF, "context": "Use the corrected source"}, "reason": "Source correction"})
@@ -449,7 +449,7 @@ def test_receiver_cli_reads_assesses_and_returns_the_correct_revision(source_goa
     code, historical = _inbox(f, capsys, "report", "--request-id", rid, "--reply-text", "Original result")
     assert code == 0 and historical["request_revision"] == 1 and historical["current_request_revision"] == 2, historical
     assert (_root(f["runtime"]) / "decisions" / (rid + ".json")).read_bytes() == original_decision
-    assert (_root(f["runtime"]) / "replies" / rid / "conclusion.json").read_bytes() == original_result
+    assert _read(_root(f["runtime"]) / "replies" / rid / "conclusion.json") == original_result
     assert all(item["request_id"] != rid for item in _inbox(f, capsys, "read")[1]["items"])
     current = _control(f, rid, "inspect")["view"]
     _control(f, rid, "revise", {"operation_id": "correction-3", **_basis(current),
