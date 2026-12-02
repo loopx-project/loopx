@@ -206,12 +206,14 @@ async function createHarness(opts: {
   const sockServer = stewardServer(stewardLedger);
   assert.equal(await listenPrivate(sockServer, stewardLedger.socketPath), true);
 
+  const httpToken = ['owner', 'http', 'fixture'].join('-');
+
   async function listenLedger(ledger: StewardLedgerService) {
     const server = createHttpServer({
       manager,
       localSessions,
       stewardLedger: ledger,
-      token: 'owner-http-token-1234',
+      token: httpToken,
       webDir: null,
       version: 'test',
     });
@@ -235,6 +237,7 @@ async function createHarness(opts: {
     seg2,
     oldOpen,
     oldDone,
+    httpToken,
     baseUrl: http.baseUrl,
     async restartLedgerSearch() {
       const ledger = new StewardLedgerService(ledgerOptions);
@@ -334,7 +337,7 @@ test('steward_sessions_find and steward_session_read search & read external CLI 
 
     // 1. Search 1-char CJK "猫" and mid-word ASCII "uild" (across folded handover segment 1!).
     const findCat = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=${encodeURIComponent('猫')}`, {
-      headers: { Authorization: 'Bearer owner-http-token-1234' },
+      headers: { Authorization: `Bearer ${h.httpToken}` },
     }).then((r) => r.json());
     assert.equal(findCat.hits.length, 1);
     assert.equal(findCat.hits[0].id, 'local:codex:ext-cli-cat');
@@ -346,7 +349,7 @@ test('steward_sessions_find and steward_session_read search & read external CLI 
     });
 
     const findBuild = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=uild`, {
-      headers: { Authorization: 'Bearer owner-http-token-1234' },
+      headers: { Authorization: `Bearer ${h.httpToken}` },
     }).then((r) => r.json());
     assert.equal(findBuild.hits.length, 1);
     assert.equal(findBuild.hits[0].jumpTarget.threadId, h.seg2.id, 'matches earlier handover segment text and jumps to head');
@@ -354,7 +357,7 @@ test('steward_sessions_find and steward_session_read search & read external CLI 
     // 2. Read external CLI session transcript without importing it.
     const readExternal = await fetch(
       `${h.baseUrl}/api/steward/sessions/read?kind=local_session&id=ext-cli-cat&agent=codex&mode=recent_turns`,
-      { headers: { Authorization: 'Bearer owner-http-token-1234' } },
+      { headers: { Authorization: `Bearer ${h.httpToken}` } },
     ).then((r) => r.json());
     assert.equal(readExternal.imported, false);
     assert.equal(readExternal.chunks.length, 2);
@@ -372,7 +375,7 @@ test('steward HTTP search recovers a handover hit after an interrupted index reb
   try {
     const initialCount = h.store.listThreads().length;
     const searchPath = '/api/steward/sessions/find?q=uild';
-    const headers = { Authorization: 'Bearer owner-http-token-1234' };
+    const headers = { Authorization: `Bearer ${h.httpToken}` };
     const before = await fetch(h.baseUrl + searchPath, { headers });
     assert.equal(before.status, 200);
     const beforeSearch = await before.json();
@@ -414,7 +417,7 @@ test('steward HTTP search folds a current handoff and keeps an ordinary fork ind
       .run(h.seg1.id, h.seg1.id, 'handoff', h.seg2.id);
     const find = async () => {
       const response = await fetch(h.baseUrl + '/api/steward/sessions/find?q=uild', {
-        headers: { Authorization: 'Bearer owner-http-token-1234' },
+        headers: { Authorization: `Bearer ${h.httpToken}` },
       });
       assert.equal(response.status, 200);
       const result = await response.json();
@@ -447,7 +450,7 @@ test('LOOCHAT_LOCAL_SCAN=off reports explicit unavailable coverage gap, and ledg
     const saved = await fetch(`${h.baseUrl}/api/general-settings`, {
       method: 'PUT',
       headers: {
-        Authorization: 'Bearer owner-http-token-1234',
+        Authorization: `Bearer ${h.httpToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -505,7 +508,7 @@ test('warm HTTP search and session read observe equal-size external history rewr
   });
 
   try {
-    const headers = { Authorization: 'Bearer owner-http-token-1234' };
+    const headers = { Authorization: `Bearer ${h.httpToken}` };
     const threadCountBefore = h.store.listThreads().length;
 
     // 1. Warm the running HTTP server with the initial transcript.
@@ -605,7 +608,7 @@ test('sessions/find applies repo and agent scope before external history I/O and
   });
 
   try {
-    const headers = { Authorization: 'Bearer owner-http-token-1234' };
+    const headers = { Authorization: `Bearer ${h.httpToken}` };
 
     // 1. Query filtered to a non-matching repo must trigger 0 external history reads across consecutive keystrokes.
     const miss1 = await fetch(`${h.baseUrl}/api/steward/sessions/find?q=alpha&repo=repo-gamma&limit=1`, { headers }).then((r) => r.json());
