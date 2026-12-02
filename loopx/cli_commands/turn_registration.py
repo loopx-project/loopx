@@ -23,6 +23,20 @@ RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "generic-cli"]
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
 
+def turn_cli_execution_mode(host: str, requested: str | None) -> str:
+    """Resolve the mode from the selected public host before planning."""
+    if requested is None:
+        return "isolated-headless" if host in (MANAGED_TURN_HOST, "generic-cli") else "interactive-visible"
+    if (requested == "isolated-headless" and host in PLANNED_TURN_HOST_CHOICES
+            and host not in RUN_ONCE_TURN_HOST_CHOICES):
+        raise ValueError(
+            f"Use --execution-mode interactive-visible for {host}. "
+            "For isolated-headless execution, select --host generic-cli and "
+            "supply a typed --host-adapter-command-json to turn run-once."
+        )
+    return requested
+
+
 def register_turn_commands(
     subparsers: argparse._SubParsersAction,
     add_subcommand_format: AddFormat,
@@ -69,26 +83,17 @@ def register_turn_commands(
         help="Build one typed read-only host decision without launching or writing.",
     )
     add_subcommand_format(plan)
-    # The default host and the default execution mode are one decision: the
-    # selected managed host runs bounded headless Turns, so pairing it with a
-    # visible interactive mode would produce a default plan that cannot be
-    # scheduled. The mode follows the *selected* host, whatever resolved it.
     resolved_default_host = resolve_default_turn_host(operator_provider_environ())
-    resolved_default_execution_mode = (
-        "isolated-headless"
-        if resolved_default_host == MANAGED_TURN_HOST
-        else "interactive-visible"
-    )
     _add_turn_decision_arguments(
         plan,
         default_host=resolved_default_host,
         host_choices=list(PLANNED_TURN_HOST_CHOICES),
-        default_execution_mode=resolved_default_execution_mode,
+        default_execution_mode=None,
     )
     plan.add_argument(
         "--include-transaction-detail",
         action="store_true",
-        help="Include session binding and transaction receipt planning detail.",
+        help="Include session binding, registered host capabilities, and transaction receipt planning detail.",
     )
     plan.add_argument("--limit", type=int, default=5)
 
@@ -392,7 +397,7 @@ def _add_turn_decision_arguments(
     default_host: str,
     host_choices: list[str] | None = None,
     execution_mode_choices: list[str] | None = None,
-    default_execution_mode: str = "interactive-visible",
+    default_execution_mode: str | None = "interactive-visible",
     allow_todo_selection: bool = True,
 ) -> None:
     parser.add_argument("--goal-id", required=True)
