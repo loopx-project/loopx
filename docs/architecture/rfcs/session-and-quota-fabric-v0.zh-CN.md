@@ -1,13 +1,15 @@
 # RFC：面向单一工作台收敛的 L0 会话与额度底座（v0）
 
-- **RFC 状态：** 已接受
+- **RFC 状态：** 已被替代
 - **替代 / 关闭：** 无
-- **交付成熟度：** Partial（M0 L0 契约增量）。本 RFC 改动前基线（`45c015ffd9`）已包含 `ssh_host_catalog_v0`、`CHAT_SESSION_MODES`（`managed_runtime`、`attached_host`）与 `GoalAgentWorkPage`；本次 M0 增量引入 `session_quota_fabric_contract.ts`、`session_quota_fabric.ts`、`effect_runtime_handlers.ts` 处理器注册、可选 `ssh_host_catalog_v0` 观测透传及 `vocabulary_v0.json` 词表登记。宿主运行时适配器（M1）与主工作台 UI 嵌入（M2）保留为后续分阶段切片。
+- **被替代为：** [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) — P0-1 单栈工作台收敛
+- **交付成熟度：** Partial；M0 阶段 L0 契约增量已合入并保留复用，前端收敛方向已被 Issue #9852 P0-1 单栈收敛替代。
 - **作者 / 负责人：** 架构收敛工作组；控制面归属、包边界及合并授权归属 LoopX 维护者
 - **创建日期：** 2026-11-17
-- **最近规范性修订：** 2026-11-24
-- **实现基线：** `45c015ffd9`（引入本 M0 L0 契约增量前已审计的基线提交）
+- **最近规范性修订：** 2026-12-02
+- **实现基线：** 已合入 M0 L0 契约增量基线为 `45c015ffd9`；本次 P0-1 替代修订基线为 `a49c9a084`
 - **相关契约：**
+  [管家统一入口](steward-unified-entry-v0.zh-CN.md)、
   [Agent 会话执行模式](agent-session-execution-modes-v0.zh-CN.md)、
   [桌面执行前端](desktop-execution-frontends-v0.zh-CN.md)、
   [单属主本地守护进程](single-owner-local-daemon-v0.md)、
@@ -20,27 +22,42 @@
 
 ## 文档地图与维护契约
 
-第 1–10 节定义稳定的设计与验收契约，第 11 节定义规范性交付计划，第 12 节记录待决问题（推荐方案在获维护者批准前不具备约束力）。附录之前不允许出现带日期的交付标题；历史检查点统一记入 [`ledger/`](ledger/README.zh-CN.md)。本中文版与 [英文原版](./session-and-quota-fabric-v0.md) 针对全部规范性条款保持严格语义镜像。
+本 RFC 状态为**已被替代**，由 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1 单栈收敛替代。下文“替代说明与 P0-1 单栈收敛范围”界定保留复用的 L0 契约边界、已被替代的前端收敛条款以及 P0-1 分期范围与 V1 验收标准。第 1–10 节保留仍在生效的 L0 契约与安全不变量，并标注不再适用的原前端壳层条款；第 11–12 节保留历史里程碑与待决记录。附录之前不允许出现带日期的交付标题；历史检查点统一记入 [`ledger/`](ledger/README.zh-CN.md)。本中文版与 [英文原版](./session-and-quota-fabric-v0.md) 针对全部规范性条款保持严格语义镜像。
+
+## 替代说明与 P0-1 单栈收敛范围
+
+### 替代边界与保留复用的 L0 契约
+
+1. **被替代的前端收敛方向。** 本 RFC 原先确立的“以 `apps/presentation/dashboard` 为唯一前端入口并否决 `apps/workbench`”的前端收敛方向，已被 **[Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1 单栈收敛**替代。P0-1 确立 `apps/workbench` 常驻 TypeScript Daemon 与统一 React Web 前端作为唯一的本地交互与控制面宿主。
+2. **保留复用的 L0 契约与安全不变量。** M0 阶段已落地的 L0 控制面原语与安全边界全部保留并在 `apps/workbench` 体系下继续复用：
+   - **L0 契约模块：** [`session_quota_fabric_contract.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric_contract.ts) 与 [`session_quota_fabric.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric.ts) 中的类型化编解码、目录投影与交接评估逻辑，以及 `effect_runtime_handlers.ts` 注册项、可选 `ssh_host_catalog_v0` 观测透传与 `vocabulary_v0.json` 词表登记。
+   - **I1 — Core 单写者权威与 fail-closed SSH 目录校验：** 针对权威 `ssh_host_catalog_v0` 别名的 fail-closed SSH 目录校验，以及 `loopx-core` 对 Goal、Todo、claim、lease、quota、Turn 与 Gate 状态的唯一写入权。
+   - **I2 — 不透明 `profile_id` 隐私边界：** 不透明 `profile_id` 标识及 `assertPublicSafeFabricText` 公开安全文本校验。
+   - **I3–I5 — 共享 Gate、Turn/租约围栏与关闭态对等：** 共享 Gate 确认机制、禁止隐式切换 `attached_host` 与 `managed_runtime` 执行模式的 Turn 与租约围栏，以及关闭态逐字节对等与 `unknown` 额度保护。
+
+### P0-1 单栈收敛分期范围与 V1 验收标准
+
+| 阶段 | 优先级 | 收敛范围 |
+| --- | --- | --- |
+| **V1 地基必融** | P0 | 1. **Todo 完整读写与治理：** 完整覆盖创建、认领、修改与阻断恢复、Todo Inspector、已完成历史搜索及 `DeliveryWorkMap`。<br>2. **全量 `TypedActions` 统一审批卡：** 将全部 15 类 `TypedActions` 接入单栏 `StewardInlineCards`，并支持 HTTP `409` 过期版本重生成。<br>3. **控制面通信、生命周期与建目标放开：** 打通代理端口与 `status_server` 4 组独占接口，实现 `loopx workbench start` 与 Core 生命周期联动，移除 `ext-loopx` 中硬编码的 `1.4.2` 版本锁，放开创建 Goal 时的 `--scan-path` 与 4-agent 限制。<br>4. **双轨账本统一展示与单属主升级：** 在 Steward S1–S3 之上统一展示 `steward_tasks` 与 Core `Goals/Todos` 双轨账本，并提供单向显式升级能力，严格对齐 [`steward-unified-entry-v0.zh-CN.md` §5.6](steward-unified-entry-v0.zh-CN.md#56-渐进升级到-loopx-长期目标推进) 的单属主围栏。 |
+| **二期** | P1 | Research、Explore 与轨迹深挖；交付审阅与定期汇报；Goal 级治理设置；Lark 三套通道收口。 |
+| **后续** | P2 | Benchmark 与 Frontstage 工具；C2 退役 4 个 Python `ThreadingHTTPServer`；C4 瘦身 Tauri Desktop。 |
+
+**V1 验收标准：** 仅开启 `apps/workbench` 即可完成日常 Goal 的建、看、批、改闭环。
 
 ---
 
 ## 1. 决策摘要
 
-1. **新增或收敛的权威边界。** 将多主机 SSH 就绪观测（`session_fabric_ssh_observation_v0`）、不透明 profile 额度窗口观测（`session_quota_window_observation_v0`）及围栏约束的交接评估（`governed_session_handover_proposal_v0`）抽离为独立的 L0 控制面契约（实现位于 [`session_quota_fabric.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric.ts)），无需等待新建整套前端即可独立交付。
-2. **保持不变的边界。** `loopx-core` 继续唯一拥有 Goal、Todo、claim、lease、quota、Turn 与 Gate 状态写入权；`ssh_host_catalog_v0` 继续是权威 SSH 主机别名目录；`apps/presentation/dashboard` 中的单一 Goal 工作台继续是官方前端入口。
+1. **新增或收敛的权威边界。** 将多主机 SSH 就绪观测（`session_fabric_ssh_observation_v0`）、不透明 profile 额度窗口观测（`session_quota_window_observation_v0`）及围栏约束的交接评估（`governed_session_handover_proposal_v0`）抽离为独立的 L0 控制面契约，实现位于 [`session_quota_fabric.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric.ts)，可跨宿主独立复用。
+2. **保持不变的边界。** `loopx-core` 继续唯一拥有 Goal、Todo、claim、lease、quota、Turn 与 Gate 状态写入权；`ssh_host_catalog_v0` 继续是权威 SSH 主机别名目录。原先将 `apps/presentation/dashboard` 指定为唯一官方前端入口的条款已被 Issue #9852 P0-1 单栈收敛替代，前端入口收敛至 `apps/workbench`。
 3. **默认与开启边界。** 未启用 L0 观测时保持逐字节对等：`ssh_host_catalog_v0` 仍仅输出 `{ alias }`；额度状态为 `unknown`、或未通过 Turn/租约围栏及共享 Gate 确认时绝不自动切换执行者。
-4. **核心安全与前端收敛约束。** 阻止平行引入 4 万–19.2 万行规模的第二套前端应用（`apps/presentation/calli-workbench/`、`apps/workbench/`）及平行守护进程任务表；所有会话、机器、额度与分诊能力统一嵌入既有单一 Goal 工作台视图。
-5. **本 RFC 暂未批准的事项。** 不批准自动迁移凭据、隐式切换 `attached_host` <-> `managed_runtime` 模式、独立 Node Todo 守护进程表或未知额度状态触发扣额/切换。
+4. **核心安全与前端收敛约束。** 原先否决 `apps/workbench`、要求全部嵌入 `apps/presentation/dashboard` 的前端壳层约束已被 Issue #9852 P0-1 单栈收敛替代，本地交互与控制面统一收敛至 `apps/workbench` 常驻 TypeScript Daemon 与统一 React Web 前端。单写者权威约束继续生效：任何守护进程均不得复制 Core 的 Goal/Todo 写入权，`steward_tasks` 向 Core `Goals/Todos` 的单向升级严格遵守 [`steward-unified-entry-v0.zh-CN.md` §5.6](steward-unified-entry-v0.zh-CN.md#56-渐进升级到-loopx-长期目标推进) 的单属主围栏。
+5. **本 RFC 暂未批准的事项。** 不批准自动迁移凭据、隐式切换 `attached_host` <-> `managed_runtime` 模式、与 Core 并行的 Node Todo 写入权威，或未知/失败额度窗口触发自动扣额与切换。
 
 ## 2. 问题与动机
 
-Calli/LooChat 系列 PR（#8778、#8782–#8784、#8843）反映出统一接入本地与 SSH 远端多 CLI 会话及额度感知切换的真实需求。但通过独立 4 万行乃至 19.2 万行（#8843 共 881 个文件）的新前端与独立 Node 守护进程（`apps/presentation/calli-workbench/`、`apps/workbench/`）推进，会直接造成产品与状态面分裂：
-
-- 用户被割裂在官方 Goal 工作台（`apps/presentation/dashboard`）与第二套互不连通的壳层界面之间，代理、CSS 变量与路由各自维护。
-- 主干既有的 `configured_ssh_host_aliases`（`ssh_host_catalog_v0`）、`/api/chat/codex-attached` 与 `GoalAgentWorkPage` 被重复造轮子，而非增量演进。
-- 守护进程自带的任务表、定时调度器与局部撤销逻辑会与 Core 的单写者租约及 Turn 围栏产生双权威竞态。
-
-将 L0 主机/会话/额度底座与上层前端解耦，使 LoopX 可以先落地可独立测试的控制面契约，再将最小交互面板直接嵌入现有单一 Goal 工作台。
+Calli/LooChat 系列 PR（#8778、#8782–#8784、#8843）反映出统一接入本地与 SSH 远端多 CLI 会话及额度感知切换的真实需求。M0 切片先行将 L0 主机、会话与额度底座与上层前端解耦，使可独立测试的控制面契约得以在前端壳层定型前先合入主干。原动机部分中以 `apps/presentation/dashboard` 作为唯一前端壳层的结论已被 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1 单栈收敛替代，以下五条 L0 不变量在 `apps/workbench` 与 Core 体系下继续有效。
 
 ### 不变量
 
@@ -54,13 +71,13 @@ Calli/LooChat 系列 PR（#8778、#8782–#8784、#8843）反映出统一接入�
 
 ### 范围内
 
-- 在 `loopx/control_plane/collaboration/session_quota_fabric.ts` 落地零 I/O 的 TypeScript L0 类型化编解码、投影与交接评估契约。
-- 确立复用 `apps/presentation/dashboard` 单一 Goal 工作台、拒绝平行第二前端的架构收敛路线。
+- 保留：在 `loopx/control_plane/collaboration/session_quota_fabric.ts` 落地零 I/O 的 TypeScript L0 类型化编解码、投影与交接评估契约。
+- 已替代：原先将多主机、会话与分诊界面限定嵌入 `apps/presentation/dashboard` 的前端收敛规则，已被 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1 单栈收敛替代，前端入口统一收敛至 `apps/workbench`。
 
 ### 非目标
 
-- 不引入独立的 `apps/workbench/`、`apps/presentation/calli-workbench/` 目录、Node SQLite 守护进程或第二套前端构建链。
-- 本 RFC 切片暂不直接修改 `loopx/presentation/codex_attached_api.py` 或在包内孵化常驻 OpenSSH 子进程监督器。
+- 已替代：原先排斥 `apps/workbench/` 的条目已被 Issue #9852 P0-1 单栈收敛替代；P0-1 确立 `apps/workbench` 为唯一本地交互与控制面宿主，同时保持 Core 对 `Goals/Todos` 的单写者权威。
+- 保留：在 M0 L0 契约切片内绕过 `loopx/presentation/codex_attached_api.py` 所有权边界或直接内置常驻 OpenSSH 子进程监督器，继续不属于本切片范围。
 
 ## 4. 现行系统契约（基线 `45c015ffd9`）与 M0 增量
 
@@ -82,7 +99,7 @@ Calli/LooChat 系列 PR（#8778、#8782–#8784、#8843）反映出统一接入�
 | L0 SSH 与额度观测 | 实现 `session_quota_fabric.ts` 的可选宿主 Provider | 产出 `session_fabric_ssh_observation_v0` 与 `session_quota_window_observation_v0` |
 | L1 任务、额度与交接围栏 | `loopx-core`（`control_plane/collaboration/`、`quota/`） | 通过 `evaluateGovernedSessionHandover` 校验并结合租约/Turn 围栏执行 |
 | L1/L2 挂接接口泛化 | [`codex_attached_api.py`](../../../loopx/presentation/codex_attached_api.py) 后续切片 | 按已注册 `host_surface` 能力泛化，替代硬编码 `"codex-app"` |
-| L3 单一 Goal 工作台 | `apps/presentation/dashboard` | 在既有 Goal 视图中嵌入机器切换、会话时间线、额度指示与 Gate 分诊抽屉 |
+| L3 单栈工作台宿主 | Issue #9852 P0-1 下的 `apps/workbench`，替代原 `apps/presentation/dashboard` | 常驻 TypeScript Daemon 与统一 React Web 前端，承接机器切换、会话时间线、额度指示、`StewardInlineCards` 与 Todo/Goal 治理界面 |
 
 ### 状态模型与 Schema
 
@@ -92,13 +109,13 @@ Calli/LooChat 系列 PR（#8778、#8782–#8784、#8843）反映出统一接入�
 
 ## 6. 备选方案与架构取舍
 
-直接回应 #8778、#8782–#8784 与 #8843 收敛评审中的路线抉择：
+以下记录 #8778、#8782–#8784 与 #8843 阶段的历史方案评估及 P0-1 替代后的现行处置：
 
-| 方案 | 结论 | 架构权衡 |
-| --- | --- | --- |
-| A. 仅在既有视图零散打补丁 | 拒绝 | SSH 错误码与额度阈值逻辑散落在各钩子中，缺乏统一契约 |
-| B. **先交付独立 L0 会话与额度底座 + 嵌入既有单一 Goal 工作台** | **选定** | 不等待前端大改即可先行交付可测核心契约；避免第二套前端与守护进程裂变，单次 PR 可控在数百行内 |
-| C. 平行引入 4 万–19.2 万行新前端与守护进程（`calli-workbench` / `apps/workbench`） | 拒绝 | 造成导航、样式、代理边界与状态归属分裂；重复既有 `ssh-host-catalog.ts` 与 `GoalAgentWorkPage` 且评审面失控 |
+| 方案 | 历史 M0 结论 | 现行处置 | 架构权衡 |
+| --- | --- | --- | --- |
+| A. 仅在既有视图零散打补丁 | 拒绝 | 保持拒绝 | SSH 错误码与额度阈值逻辑散落在各钩子中，缺乏统一契约 |
+| B. 独立 L0 会话与额度底座 + 嵌入 `apps/presentation/dashboard` | 选定 | 保留 L0 底座；嵌入 `apps/presentation/dashboard` 的方向已被 Issue #9852 P0-1 替代 | 可先行交付可测的核心控制面契约，并跨宿主持续复用 |
+| C. 收敛至 `apps/workbench` 常驻 TypeScript Daemon 与统一 React Web 前端 | M0 拒绝 | 在 Issue #9852 P0-1 下采纳，同时保持 Core 单写者权威 | 将日常 Goal 与会话操作收口至单一本地宿主，同时严守 Core Goal/Todo 写入权与 `steward-unified-entry-v0` §5.6 单属主升级围栏 |
 
 ## 7. 安全性、隐私与兼容性
 
@@ -108,7 +125,7 @@ Calli/LooChat 系列 PR（#8778、#8782–#8784、#8843）反映出统一接入�
 
 ## 8. 迁移与回滚
 
-既有 `apps/presentation/dashboard` 流程零破坏。每个 L0 切片（`session_quota_fabric.ts`、可选后端路由、可选工作台抽屉）均属纯增量改动，无持久化迁移依赖，直接 `git revert` 即可完整回滚。
+各个 L0 契约切片，包括 `session_quota_fabric.ts` 与可选 `ssh_host_catalog_v0` 观测透传，均为纯增量改动，无持久化迁移依赖，直接 `git revert` 即可完整回滚。前端收敛与旧服务退役按 [Issue #9852](https://github.com/loopx-project/loopx/issues/9852) P0-1 的 V1 P0、P1、P2 分期路线推进，不再向 `apps/presentation/dashboard` 新增面板。
 
 ## 9. 验证与验收
 
@@ -125,15 +142,17 @@ SSH 或额度状态未知时绝不提升权限或触发后台切换；所有状�
 
 ## 11. 规范性交付计划
 
-| 里程碑 | 交付内容 | 进入门禁 | 退出证据 | 回滚方式 |
+历史 M0–M2 计划及与 P0-1 单栈收敛的替代对应关系如下：
+
+| 里程碑 | 交付内容与现行状态 | 进入门禁 | 退出证据 | 回滚方式 |
 | --- | --- | --- | --- | --- |
-| **M0 收敛 RFC + L0 契约底座** | 双语 RFC（`session-and-quota-fabric-v0`）+ `session_quota_fabric_contract.ts` / `session_quota_fabric.ts` + `effect_runtime_handlers.ts` 接入 + `ssh_host_catalog.py` / `ssh-host-catalog.ts` 透传 + `vocabulary_v0.json` 词表登记 | 已接受 M0 RFC + 改动前基线 `45c015ffd9` | `session_quota_fabric.test.ts`、`status-source-catalog-smoke.ts`、`test_status_server_ssh_hosts.py`、`docs-governance-smoke.py`、`test_semantic_vocabulary_drift.py` | 回滚 RFC、登记与 L0 处理器 |
-| **M1 挂接 API 泛化与主机 Provider** | 将 `codex_attached_api.py` `host_surface` 路由能力化并可选接入 `ssh_host_catalog_v0` 探活 | M0 合入 | 关闭态对等测试 + 7 种 SSH 失败码夹具测试 | 关闭 Provider 开关 |
-| **M2 单一工作台 UI 嵌入与交接联调** | 在 `apps/presentation/dashboard` `GoalAgentWorkPage` 嵌入主机状态、额度徽标与 Gate 交接入口 | M1 合入 | Playwright 桌面/窄屏冒烟、视觉截图及 Turn 围栏交接集成测试 | 回滚 UI 面板切片 |
+| **M0 收敛 RFC + L0 契约底座** | 已合入并保留：双语 RFC（`session-and-quota-fabric-v0`）+ `session_quota_fabric_contract.ts` / `session_quota_fabric.ts` + `effect_runtime_handlers.ts` 接入 + `ssh_host_catalog.py` / `ssh-host-catalog.ts` 透传 + `vocabulary_v0.json` 词表登记 | 已接受 M0 RFC + 改动前基线 `45c015ffd9` | `session_quota_fabric.test.ts`、`status-source-catalog-smoke.ts`、`test_status_server_ssh_hosts.py`、`docs-governance-smoke.py`、`test_semantic_vocabulary_drift.py` | 回滚登记与 L0 处理器 |
+| **M1 挂接 API 泛化与主机 Provider** | 保留并复用 L0 契约：将 `codex_attached_api.py` `host_surface` 路由能力化并可选接入 `ssh_host_catalog_v0` 探活 | M0 合入 | 关闭态对等测试 + 7 种 SSH 失败码夹具测试 | 关闭 Provider 开关 |
+| **M2 前端收敛与交接联调** | 已被 Issue #9852 P0-1 单栈收敛替代：原 `apps/presentation/dashboard` 嵌入方案由前文定义的 `apps/workbench` V1 P0 地基必融、二期 P1 与后续 P2 切片取代 | Issue #9852 P0-1 V1 P0 范围 | 仅开启 `apps/workbench` 即可完成日常 Goal 的建、看、批、改闭环 | 按单个 P0-1 切片回滚 |
 
 ## 12. 待决问题
 
 | 编号 | 问题 | 负责人 | 推荐方案 | 依赖里程碑 |
 | --- | --- | --- | --- | --- |
 | D1 | `codex_attached_api.py` 对非 Codex `host_surface` 列表的泛化方式 | 维护者 | 从 Goal 已注册 `agent_capabilities` 的宿主面集合动态解析 | M1 |
-| D2 | 额度交接 `ask_before_switch` 的默认策略 | 维护者 | 默认 `true`（走共享 Gate `user_gate_required`），经用户显式授权才开启围栏自动切换 | M2 |
+| D2 | 额度交接 `ask_before_switch` 的默认策略 | 维护者 | 默认 `true`，经共享 Gate 与 `StewardInlineCards` 路由至 `user_gate_required`，经用户显式授权才开启围栏自动切换 | Issue #9852 P0-1 后续切片 |
