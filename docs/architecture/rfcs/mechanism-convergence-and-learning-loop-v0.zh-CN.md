@@ -732,7 +732,8 @@ Mapping 拒绝顺序、精确整数 IO、会话 ID 解码、轮询时钟及 pend
 Goal 来源。[File/SQLite worker 回归](../../../tests/control_plane/test_worker_observation_recovery_cli.py)
 覆盖双向切换后保留原未知尝试、来源缺失或变更时保持暂停，以及遵守 Core Stop。
 [原回执检查](../../../tests/control_plane/test_external_worker_replan_cli.py)
-验证精确的原结算和仅一次扣额后，才允许执行新准入的工作。
+验证精确的原结算和仅一次扣额后，才允许执行新准入的工作。结算完成后，Worker 读取原身份
+和已验证的结算结果。恢复期间由结算读取器提供原记录正文。
 
 停止写入且无活动租约时，File/SQLite 双向切换均能保留已准备的 C1 捕获。在隔离的
 软认领 Goal 中，经全局链接运行的 C4 worker 和 Turn 适配器读回原未结算操作的标识，
