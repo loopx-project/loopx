@@ -36,6 +36,11 @@ import {
 } from "../../loopx/control_plane/quota/unsettled_host_turn_recovery.ts";
 import { requireJsonObject } from "../../loopx/control_plane/runtime_decode.ts";
 import {
+  readGoalRolloutEventSnapshot,
+  type GoalRolloutEventSnapshot,
+} from "../../loopx/control_plane/rollout_receipt_log.ts";
+import { isDeeplyFrozenReceiptLogRecords } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
+import {
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
   AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION,
@@ -2849,5 +2854,129 @@ test("default verified writeback without boundary or completion enters settlemen
         await rm(runtimeRoot, {recursive: true, force: true});
       }
     });
+  }
+});
+
+test("readQuotaSettlementSnapshot reuses frozen index maps and rebuilds after append", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-settlement-index-"));
+  try {
+    const goalRoot = join(root, "goals", goalId);
+    const runsDir = join(goalRoot, "runs");
+    await mkdir(runsDir, { recursive: true });
+    const rolloutPath = join(goalRoot, "rollout-event-log.jsonl");
+    const runsPath = join(runsDir, "index.jsonl");
+    await writeFile(
+      rolloutPath,
+      JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        goal_id: goalId,
+        agent_id: agentId,
+        run_id: turnId,
+        event_kind: "quota_should_run",
+        details: { todo_id: todoId },
+      }) + "\n",
+    );
+    await writeFile(
+      runsPath,
+      JSON.stringify({
+        goal_id: goalId,
+        agent_id: agentId,
+        turn_instance_id: turnId,
+        effect_ref: identity.effect_id,
+      }) + "\n",
+    );
+    const first = await readQuotaSettlementSnapshot(root, goalId);
+    const second = await readQuotaSettlementSnapshot(root, goalId);
+    assert.equal(second.eventsByTurn, first.eventsByTurn);
+    assert.equal(second.runsByTurn, first.runsByTurn);
+    assert.equal(second.runsByEffectRef, first.runsByEffectRef);
+    assert.equal(second.runPositions, first.runPositions);
+    assert.ok(Object.isFrozen(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`)));
+
+    await appendFile(
+      runsPath,
+      JSON.stringify({
+        goal_id: goalId,
+        agent_id: agentId,
+        turn_instance_id: "turn-settlement-2",
+        effect_ref: "effect-2",
+      }) + "\n",
+    );
+    const updated = await readQuotaSettlementSnapshot(root, goalId);
+    assert.notEqual(updated.runsByTurn, first.runsByTurn);
+    assert.equal(updated.runs.length, 2);
+    assert.equal(updated.eventsByTurn, first.eventsByTurn);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("shallow-frozen synthetic rolloutSnapshot does not cache stale eventsByTurn across mutation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-settlement-shallow-freeze-"));
+  try {
+    const goalRoot = join(root, "goals", goalId);
+    const runsDir = join(goalRoot, "runs");
+    await mkdir(runsDir, { recursive: true });
+    await writeFile(
+      join(goalRoot, "rollout-event-log.jsonl"),
+      JSON.stringify({
+        schema_version: "loopx_rollout_event_v0",
+        goal_id: goalId,
+        agent_id: agentId,
+        run_id: turnId,
+        event_kind: "quota_should_run",
+        details: { todo_id: todoId },
+      }) + "\n",
+    );
+    await writeFile(
+      join(runsDir, "index.jsonl"),
+      JSON.stringify({
+        goal_id: goalId,
+        agent_id: agentId,
+        turn_instance_id: turnId,
+        effect_ref: identity.effect_id,
+      }) + "\n",
+    );
+
+    const mutableEvent: Record<string, unknown> = {
+      schema_version: "loopx_rollout_event_v0",
+      goal_id: goalId,
+      agent_id: agentId,
+      run_id: turnId,
+      event_kind: "quota_should_run",
+      details: { todo_id: todoId },
+    };
+    const syntheticSnapshot: GoalRolloutEventSnapshot = {
+      runtimeRoot: root,
+      goalId,
+      events: Object.freeze([mutableEvent]),
+      eventLines: Object.freeze([1]),
+      malformedLines: Object.freeze([]),
+      firstStrictErrorLine: null,
+      unterminatedRecordLine: null,
+    };
+    assert.equal(isDeeplyFrozenReceiptLogRecords(syntheticSnapshot.events), false);
+
+    const first = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
+    assert.deepEqual(first.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), [mutableEvent]);
+
+    mutableEvent.run_id = "turn-settlement-mutated";
+    const second = await readQuotaSettlementSnapshot(root, goalId, syntheticSnapshot);
+    assert.notEqual(second.eventsByTurn, first.eventsByTurn);
+    assert.equal(second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`), undefined);
+    assert.deepEqual(
+      second.eventsByTurn.get(`${goalId}\u0000${agentId}\u0000turn-settlement-mutated`),
+      [mutableEvent],
+    );
+
+    // Real disk snapshot passed explicitly still reuses the WeakMap index.
+    const diskSnapshot = (await readGoalRolloutEventSnapshot(root, goalId))!;
+    assert.equal(isDeeplyFrozenReceiptLogRecords(diskSnapshot.events), true);
+    const diskFirst = await readQuotaSettlementSnapshot(root, goalId, diskSnapshot);
+    const diskSecond = await readQuotaSettlementSnapshot(root, goalId, diskSnapshot);
+    assert.equal(diskSecond.eventsByTurn, diskFirst.eventsByTurn);
+    assert.equal(diskSecond.runsByTurn, diskFirst.runsByTurn);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
