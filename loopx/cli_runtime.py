@@ -1168,6 +1168,12 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
 			args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
 			runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
 		)
+	elif args.command == "worker-bridge":
+		from .cli_commands.worker_bridge import handle_worker_bridge_command
+
+		result = handle_worker_bridge_command(
+			args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,
+		)
 	elif args.command in _WORKSPACE_COMMANDS:
 		from .cli_commands.support_control import handle_support_control_command
 
@@ -1289,6 +1295,21 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
 
 def _workspace_installed() -> bool:
 	return bool(inspect_workspace_distribution(builtin_cli_present=False)["ready"])
+
+
+def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
+	from .worker_bridge import ATTACHED_SESSION_BRIDGE_COMMANDS
+
+	subcommand = _command_argv(raw_argv)[1:2]
+	if subcommand and subcommand[0] in ATTACHED_SESSION_BRIDGE_COMMANDS:
+		return True
+	if subcommand not in ([], ["-h"], ["--help"]):
+		return False
+
+	# A complete CLI keeps its full Worker Bridge help and legacy commands.
+	from importlib.util import find_spec
+
+	return find_spec("loopx.cli") is None
 
 
 def _run_full_cli(raw_argv: list[str]) -> int:
@@ -1421,16 +1442,24 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
 
 			register_external_evidence_commands(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
-	if command in _WORKSPACE_COMMANDS and _standalone_core():
+	attached_worker_bridge = (
+		command == "worker-bridge" and _standalone_core() and _wants_attached_worker_bridge(raw_argv)
+	)
+	if attached_worker_bridge or (command in _WORKSPACE_COMMANDS and _standalone_core()):
 		parser, subparsers = build_cli_parser()
 		if not _workspace_installed():
 			parser.error(
 				"this command is unavailable in the standalone core; "
 				"install the matching loopx-workspace wheel in this environment"
 			)
-		from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+		if attached_worker_bridge:
+			from .cli_commands.worker_bridge import register_worker_bridge_commands
 
-		register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
+			register_worker_bridge_commands(subparsers, add_subcommand_format, attached_only=True)
+		else:
+			from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
+
+			register_chat_and_dashboard_commands(subparsers, add_subcommand_format)
 		return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
 	if command == "version":
 		version_exports = sys.modules.get("loopx.cli_commands")

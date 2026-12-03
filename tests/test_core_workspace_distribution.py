@@ -237,6 +237,81 @@ def _running_workspace(python, cwd, arguments, log_path, port):
                     process.kill()
 
 
+
+def test_workspace_attached_session_broker_uses_core_entrypoint(core_python, task, wheels):
+    workspace, runtime, registry, _ = task
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    bridge = [*prefix, "worker-bridge"]
+    selection = ["--goal-id", GOAL, "--agent-id", AGENT]
+
+    absent = _run(core_python, [*bridge, "attached-session-list", *selection], workspace, expected=2)
+    assert "install the matching loopx-workspace wheel" in absent.stderr
+
+    subprocess.run(["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
+                   check=True, timeout=45)
+    help_text = _run(core_python, [*bridge, "--help"], workspace).stdout
+    assert "attached-session-bind" in help_text and "active-user-contract" not in help_text
+    workspace_help = _run(core_python, [*prefix, "--help"], workspace).stdout
+    assert "loopx worker-bridge --help" in workspace_help
+
+    host_surface, thread = "codex-app-ssh", "broker-fixture-thread"
+    _run(core_python, [*prefix, "bind-agent-thread", *selection, "--host-surface", host_surface,
+                       "--thread-id", thread, "--execute"], workspace)
+    host = ["--host-surface", host_surface, "--host-session-id", thread]
+    bound = json.loads(_run(core_python, [*bridge, "attached-session-bind", *selection, *host,
+        "--executor-endpoint-id", "codex", "--execute"], workspace).stdout)
+    assert bound["ok"] and "upstream_thread_id" not in bound["session"]
+    session_id = bound["session"]["session_id"]
+
+    queued = _python_json(core_python, workspace, f"""import importlib.util
+import json
+from pathlib import Path
+from loopx.attached_session import enqueue_attached_agent_turn
+from loopx.chat_store import ChatSessionStore
+assert importlib.util.find_spec("loopx.cli") is None
+turn, created = enqueue_attached_agent_turn(
+    store=ChatSessionStore(Path({str(runtime)!r})), registry_path=Path({str(registry)!r}),
+    session_id={session_id!r}, client_turn_id="original-attached-request",
+    message="Check the fixture total.", origin="web")
+assert created
+print(json.dumps(turn["turn_id"]))
+""")
+
+    claim = [*bridge, "attached-session-claim", "--session-id", session_id,
+             "--claim-id", "workspace-fixture-claim"]
+    denied = json.loads(_run(core_python, [*claim, "--host-surface", host_surface,
+        "--host-session-id", "other-thread"], workspace, expected=1).stdout)
+    assert not denied["ok"]
+    observed = json.loads(_run(core_python, [*claim, *host], workspace).stdout)
+    assert observed["claimed"] and observed["turn"]["turn_id"] == queued
+    assert observed["turn"]["message"] == "Check the fixture total."
+    assert json.loads(_run(core_python, [*claim, *host], workspace).stdout) == observed
+
+    response = workspace / "attached-response.json"
+    response.write_text(json.dumps({"message": "The checked total is 35."}), encoding="utf-8")
+    complete = [*bridge, "attached-session-complete", "--session-id", session_id, "--turn-id", queued,
+        *host, "--claim-id", "workspace-fixture-claim", "--completion-id", "workspace-fixture-completion",
+        "--response-json", str(response)]
+    first = json.loads(_run(core_python, complete, workspace).stdout)
+    replay = json.loads(_run(core_python, complete, workspace).stdout)
+    assert first["ok"] and first["created"]
+    assert replay["ok"] and not replay["created"]
+    sessions = json.loads(_run(core_python, [*bridge, "attached-session-list", *selection], workspace).stdout)
+    assert [session["session_id"] for session in sessions["sessions"]] == [session_id]
+    status = _python_json(core_python, workspace, f"""import json
+from pathlib import Path
+from loopx.chat_store import ChatSessionStore
+turn = ChatSessionStore(Path({str(runtime)!r})).load_turn({session_id!r}, {queued!r})
+print(json.dumps(turn["status"]))
+""")
+    assert status == "completed"
+
+    subprocess.run(["uv", "pip", "uninstall", "--python", core_python, "loopx-workspace"],
+                   check=True, timeout=45)
+    absent = _run(core_python, [*bridge, "attached-session-list", *selection], workspace, expected=2)
+    assert "install the matching loopx-workspace wheel" in absent.stderr
+
+
 def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_python, task, wheels, tmp_path):
     workspace, runtime, registry, arguments = task
 
