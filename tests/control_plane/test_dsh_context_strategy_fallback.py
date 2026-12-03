@@ -17,22 +17,7 @@ from tests.control_plane.test_dsh_operation_sdk import _sdk_response_stream
 from tests.test_loopx_turn_driver import _write_live_fixture
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_staged_reset_allows_ordinary_turn_without_sdk_restore(
-    tmp_path, monkeypatch, provider
-):
-    sdk = pytest.importorskip("deepseek_harness")
-    if callable(getattr(sdk.DeepSeekHarness, "resume_session", None)):
-        pytest.skip("this case exercises the SDK without native session restore")
-
-    smoke = runpy.run_path(
-        str(
-            Path(__file__).resolve().parents[2]
-            / "examples/loopx-turn-dsh-real-e2e-smoke.py"
-        )
-    )
-    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
-    goal, agent, todo = "loopx-turn-fixture", "codex-fixture", "todo_fixture0001"
+def _stage_reset(runtime, project, goal, agent, todo):
     prior = "sha256:" + "2" * 64
     obligation = "verify the earlier receipt before compaction"
     projected = evaluate_and_commit_turn_context_strategy(
@@ -64,6 +49,26 @@ def test_staged_reset_allows_ordinary_turn_without_sdk_restore(
         project=project,
     )
     assert projected["core_adoption"]["adopted_operator"] == "EpochReset"
+    return obligation
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_staged_reset_allows_ordinary_turn_without_sdk_restore(
+    tmp_path, monkeypatch, provider
+):
+    sdk = pytest.importorskip("deepseek_harness")
+    if callable(getattr(sdk.DeepSeekHarness, "resume_session", None)):
+        pytest.skip("this case exercises the SDK without native session restore")
+
+    smoke = runpy.run_path(
+        str(
+            Path(__file__).resolve().parents[2]
+            / "examples/loopx-turn-dsh-real-e2e-smoke.py"
+        )
+    )
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    goal, agent, todo = "loopx-turn-fixture", "codex-fixture", "todo_fixture0001"
+    obligation = _stage_reset(runtime, project, goal, agent, todo)
 
     requests = []
     marker = project / smoke["MARKER_NAME"]
@@ -148,8 +153,59 @@ def test_runtime_override_cannot_claim_native_reset(monkeypatch):
     for options, expected in [
         ({}, ["epoch_reset"]),
         ({"dsh_runtime_bin": "custom-dsh"}, []),
+        ({"dsh_runner": "custom.py"}, []),
     ]:
         resolved = resolve_context_strategy_config(
             cli_json=config, host_id="dsh", host_options=options
         )
         assert resolved["supported_capabilities_override"] == expected
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_custom_runner_keeps_ordinary_session_across_staged_reset(
+    tmp_path, monkeypatch, provider
+):
+    from loopx.hosts.dsh import session_profile
+    from loopx import paths
+    from loopx.entrypoint import main
+
+    # The bundled SDK qualifies, but this command selects the separate runner interface.
+    monkeypatch.setattr(
+        session_profile, "restorable_sdk_versions", lambda: {"sdk": "qualified"}
+    )
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    goal, agent, todo = "loopx-turn-fixture", "codex-fixture", "todo_fixture0001"
+    runner = tmp_path / "runner.py"
+    runner.write_text(
+        "import json\n"
+        "def run_dsh_turn(**args):\n"
+        '    with (args["workspace"] / "runner.jsonl").open("a") as stream:\n'
+        '        print(json.dumps([args["session_id"], args["prompt"]]), file=stream)\n'
+        '    return json.dumps({"result_kind":"wait","classification":"runner_wait",'
+        '"summary":"Await the next fixture input","next_action":"Wait for input."})\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", tmp_path / "machine")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", tmp_path / "legacy")
+    monkeypatch.chdir(project)
+
+    def run(instance, strategy, iteration="resume"):
+        return main([
+            "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
+            "turn", "run-once", "--goal-id", goal, "--agent-id", agent, "--host", "dsh",
+            "--execution-mode", "isolated-headless", "--project", str(project),
+            "--dsh-runner", str(runner), "--dsh-home", str(tmp_path / "dsh-home"),
+            "--session-scope", "todo", "--iteration-context", iteration,
+            "--context-strategy-mode", strategy, "--turn-instance-id", instance,
+            "--no-global-sync", "--execute",
+        ])
+
+    assert run("ordinary-before", "off") == 0
+    obligation = _stage_reset(runtime, project, goal, agent, todo)
+    assert run("ordinary-after", "auto") == 0
+    assert run("explicit-fresh", "auto", "fresh") == 0
+    earlier, later, fresh = [
+        json.loads(row) for row in (project / "runner.jsonl").read_text().splitlines()
+    ]
+    assert later[0] == earlier[0] and fresh[0] != earlier[0]
+    assert obligation not in later[1] and obligation not in fresh[1]

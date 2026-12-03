@@ -16,9 +16,12 @@ DSH_SDK_SESSION_FILE = NativeSessionFile(".dsh-sdk.json", profile_host="dsh")
 
 
 def _supports_epoch_reset(options: Mapping[str, object]) -> bool:
+    # A custom runner owns its session independently of the installed SDK.
+    if options.get("dsh_runner") or options.get("dsh_runtime_bin"):
+        return False
     from .dsh.session_profile import restorable_sdk_versions
 
-    return not options.get("dsh_runtime_bin") and restorable_sdk_versions() is not None
+    return restorable_sdk_versions() is not None
 
 
 DSH_HOST_CAPABILITIES: HostHarnessCapabilities = _register_builtin_host_capabilities(
