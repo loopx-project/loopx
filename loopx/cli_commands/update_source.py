@@ -7,6 +7,7 @@ existing self_update owner and does not add Goal lifecycle vocabulary.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import re
 import subprocess
@@ -72,6 +73,46 @@ def pin_pip_update_target(
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError(unverified) from None
     return f"loopx @ {url}#sha256={digest}"
+
+
+def install_python_package(
+    payload: dict[str, Any], command: list[str], *, installed_version: object,
+    timeout_seconds: int, progress: Callable[[str], None],
+) -> subprocess.CompletedProcess[str] | dict[str, Any]:
+    """Apply the owning package manager command after validating a pip target."""
+    install_command = command
+    artifact_url = ""
+    if payload["install_lifecycle"]["execution_driver"] == "python_pip":
+        progress("Checking the Python package selected by pip")
+        try:
+            requirement = pin_pip_update_target(command, installed_version=installed_version, timeout_seconds=timeout_seconds)
+        except ValueError as exc:
+            reason = str(exc)
+            return {
+                **payload, "ok": False, "changes_applied": False, "execution": None,
+                "error": reason, "recommended_action": reason,
+                "plan": {**payload.get("plan", {}), "apply_supported": False,
+                         "blocked_reason": reason, "mutates_release_install": False},
+                "next_action": {"kind": "review_update_target", "command": None,
+                                "mutating": False, "requires_explicit_approval": False, "reason": reason},
+            }
+        install_command = [*command[:-1], requirement]
+        artifact_url = requirement.partition(" @ ")[2].partition("#")[0]
+    progress("Updating CLI through its Python package manager")
+    try:
+        result = subprocess.run(
+            install_command, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if artifact_url:
+            raise subprocess.TimeoutExpired(command, exc.timeout) from None
+        raise
+    if artifact_url:
+        # The retained worker output must not expose a signed artifact URL.
+        result.stdout = result.stdout.replace(artifact_url, "<verified LoopX package>")
+        result.stderr = result.stderr.replace(artifact_url, "<verified LoopX package>")
+    return result
 
 
 def prepare_target(payload: dict[str, Any], *, freshness: dict, resolve_remote: bool,

@@ -158,7 +158,7 @@ def update_with_prompts(payload: dict, *, registry: Path, runtime_root: str | No
     # Do not strand managed prompts after a successful install + core doctor,
     # but preserve the failed aggregate result and its original repair action.
     runtime_ready = bool(updated.get("ok"))
-    execution = updated.get("execution", {})
+    execution = updated.get("execution") or {}
     installed = runtime_ready or ((updated.get("changes_applied") is True
         or execution.get("package_identity_verified") is True)
         and execution.get("install_returncode") == 0

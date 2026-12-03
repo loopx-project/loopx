@@ -377,7 +377,8 @@ def test_failed_install_never_attempts_prompt_writes(tmp_path, monkeypatch):
         raise AssertionError("failed installer must not invoke prompt writer")
     monkeypatch.setattr(lifecycle.subprocess, "run", forbidden)
     result = lifecycle.update_with_prompts({}, registry=registry, runtime_root=None,
-        timeout_seconds=1, runtime_update=lambda payload, **_: {"ok": False})
+        timeout_seconds=1,
+        runtime_update=lambda payload, **_: {"ok": False, "changes_applied": False, "execution": None})
     assert result["automation_prompt_upgrade"]["status"] == "skipped_runtime_update_failed"
     assert path.read_bytes() == original
 
