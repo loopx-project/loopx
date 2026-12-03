@@ -24,6 +24,7 @@ from ..control_plane.turn_driver import (
     load_loopx_turn_plan_from_journal,
     resolve_turn_session_scope,
 )
+from .turn_dsh_options import validate_dsh_turn_options
 from .turn_inspection import handle_turn_journal_inspection
 from .turn_registration import register_turn_commands as register_turn_commands
 from .turn_registration import turn_cli_execution_mode
@@ -248,18 +249,7 @@ def _handle_turn_command_scoped(
         strict_goal_admission = goal_admission if goal_admission.enabled else None
         if getattr(args, "codex_operation_tools", False) and args.host != "codex-cli":
             raise ValueError("--codex-operation-tools requires the codex-cli host")
-        dsh_operation_module = getattr(args, "dsh_operation_module", None)
-        builtin_dsh_session = (
-            args.host == "dsh" and not dsh_operation_module and not getattr(args, "dsh_runner", None)
-        )
-        if getattr(args, "dsh_context_pages", False) and not builtin_dsh_session:
-            raise ValueError("--dsh-context-pages requires the ordinary DSH SDK host")
-        if dsh_operation_module and (
-            args.host != "dsh" or getattr(args, "dsh_runner", None)
-        ):
-            raise ValueError("--dsh-operation-module requires the dsh SDK host without --dsh-runner")
-        if dsh_operation_module and not Path(dsh_operation_module).is_absolute():
-            raise ValueError("--dsh-operation-module must be an absolute compiled module path")
+        dsh_operation_module, builtin_dsh_session = validate_dsh_turn_options(args)
         operation_tools = bool(getattr(args, "codex_operation_tools", False) or dsh_operation_module)
         request_file = getattr(args, "operation_request_file", None)
         request_sha256 = getattr(args, "operation_request_sha256", None)
