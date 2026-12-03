@@ -202,14 +202,14 @@ The RFCs track three integration paths with separate implementation checkpoints:
 1. [Current-use checks for explicit delegation ancestry](rfcs/shared-goal-alignment-and-governed-amendment-v0.md#38-invalid-evidence-and-affected-consumers):
    refuse new dependent use when its declared basis is unavailable, preserving
    historical completion and bounding traversal/verification cost.
-2. [Original-task repair and revalidation](rfcs/composable-state-machines-recovery-verification-v0.md#source-grounded-implementation-sequence):
+2. [Original-task repair and revalidation](rfcs/verify-tree-v0.md#source-grounded-implementation-sequence):
    carry independent failure evidence to an actionable recovery path, recheck
    the current criterion and reconcile the original effects.
 3. [Criterion-bound shadow assessment](rfcs/optional-semantic-assistance-jev-v0.md#detection-result-and-handoff-to-the-owning-rule):
    expose actual evidence coverage, missing basis and separate judgment
    dimensions, without promoting a non-triggering signal to correctness.
 
-The [composable recovery RFC](rfcs/composable-state-machines-recovery-verification-v0.md)
+The [composable recovery RFC](rfcs/verify-tree-v0.md)
 retains the open full M2 recovery boundary. The
 [reliability diagnostics RFC](rfcs/long-running-agent-reliability-diagnostics-governed-delivery-v0.md)
 owns observer qualification and governed intervention. The

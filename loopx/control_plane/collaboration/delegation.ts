@@ -4,6 +4,7 @@ import {executionRequestSubject, type JsonObject} from "../effect_program.ts";
 import {requireInteger, requireJsonObject, requireStringArray} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
+import {acceptanceCriterionFailure} from "../goals/acceptance_contract.ts";
 import {canonicalTaskValidationPlan} from "../goals/task_validation_plan.ts";
 import {normalizeTodoCompletionValidationDeclaration} from "../todos/completion_validation_declaration.ts";
 import {readTurnSelectionRejection, turnSelectionRejectionState} from "../turn_driver/selection_rejection.ts";
@@ -78,6 +79,12 @@ function currentOracleChecks(basis: JsonObject, effects: JsonObject[]): JsonObje
       && result?.oracle_evidence ? [{criterion_id: criterion.id, ...result.oracle_evidence as JsonObject}] : [];
   });
   return {oracle_checks: checks};
+}
+
+export function delegationValidationFailure(params: JsonObject): JsonObject | null {
+  const failure = acceptanceCriterionFailure(params.receipts);
+  return failure === null ? null : {...failure,
+    next_action: "Inspect the configured validator, then recheck the original delegation."};
 }
 
 /** Fresh host check observation.

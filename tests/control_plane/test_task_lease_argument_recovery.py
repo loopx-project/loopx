@@ -1,26 +1,63 @@
 """Execute CLI grammar repairs against disposable real lease authorities."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from loopx.cli import main as loopx_cli_main
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import close_stale_cleanup_sweeps, restart_effect_runtime
 from loopx.global_registry import sync_project_registry_to_global
 
 ROOT = Path(__file__).resolve().parents[2]
 GOAL, TODO = "lease-recovery", "todo_lease_recovery"
 
 
+def _invoke_loopx_cli(
+    arguments: list[str],
+    *,
+    expected_exit: int | None = None,
+) -> tuple[int, dict[str, Any]]:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    previous_cwd = Path.cwd()
+    os.chdir(ROOT)
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                exit_code = int(loopx_cli_main(arguments))
+            except SystemExit as exc:
+                exit_code = (
+                    exc.code
+                    if isinstance(exc.code, int)
+                    else (0 if exc.code is None else 1)
+                )
+    finally:
+        os.chdir(previous_cwd)
+    out, err = stdout.getvalue(), stderr.getvalue()
+    if expected_exit is not None:
+        assert exit_code == expected_exit, out + err
+    return exit_code, json.loads(out)
+
+
+def _teardown_sqlite_runtime() -> None:
+    restart_effect_runtime(wait_for_exit=True)
+    close_stale_cleanup_sweeps()
+
+
 @pytest.fixture(params=["file", "sqlite"])
 def lease_cli(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if request.param == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime = tmp_path / "project with spaces", tmp_path / "runtime"
     project.mkdir()
     state, registry = project / "state.md", tmp_path / "registry.json"
@@ -41,21 +78,20 @@ def lease_cli(tmp_path, monkeypatch, request):
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
 
     def run(args, code=0):
-        result = subprocess.run([sys.executable, "-m", "loopx.cli", *args], cwd=ROOT,
-                                capture_output=True, text=True, timeout=90)
-        assert result.returncode == code, result.stdout + result.stderr
-        return json.loads(result.stdout)
+        _, payload = _invoke_loopx_cli(list(args), expected_exit=code)
+        return payload
 
     def action(name, *flags):
         return [*prefix, "task-lease", name, "--goal-id", GOAL, "--todo-id", TODO, *flags]
 
-    acquired = run(action("acquire", "--owner", "peer-a", "--idempotency-key", "original",
-                          "--write-scope", "src/**", "--expected-version", "0"))
-    assert acquired["lease"]["version"] == 1
-    yield run, action, prefix, runtime
-    subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; "
-                    "effect_runtime_result('runtime.shutdown', {}, retry_safe=False)"],
-                   cwd=ROOT, capture_output=True, text=True, timeout=30, check=True)
+    try:
+        acquired = run(action("acquire", "--owner", "peer-a", "--idempotency-key", "original",
+                              "--write-scope", "src/**", "--expected-version", "0"))
+        assert acquired["lease"]["version"] == 1
+        yield run, action, prefix, runtime
+    finally:
+        if request.param == "sqlite":
+            _teardown_sqlite_runtime()
 
 
 def test_inspect_repair_removes_zero_cas_and_never_changes_lease(lease_cli):
@@ -392,9 +428,7 @@ def _retained_lifecycle_cli(tmp_path: Path, operation: str):
             args += ["--new-owner", request["new_owner"], "--new-idempotency-key", request["new_idempotency_key"]]
         if request.get("transfer_claim") is True:
             args += ["--transfer-claim"]
-        completed = subprocess.run([sys.executable, "-m", "loopx.cli", *args], cwd=ROOT,
-                                   capture_output=True, text=True, timeout=90)
-        return completed.returncode, json.loads(completed.stdout)
+        return _invoke_loopx_cli(args)
 
     return run, runtime, state, registry, lease, receipt, history
 
@@ -470,7 +504,8 @@ def test_retained_transfer_cli_cannot_change_the_receiver_or_add_claim_authority
 @pytest.mark.parametrize("operation", ["renew", "transfer"])
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_retained_lifecycle_cli_never_falls_back_after_selected_provider_loss(tmp_path, monkeypatch, operation, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
     run, runtime, state, registry, lease, receipt, _history = _retained_lifecycle_cli(tmp_path, operation)
     initialize_canonical_authority(runtime, "goal-a", build_todo_runtime_shadow_projection(
         goal_id="goal-a", todos=[], leases=[], handoff_mode="hard_lease"), state_path=state, provider=provider)
@@ -486,6 +521,8 @@ def test_retained_lifecycle_cli_never_falls_back_after_selected_provider_loss(tm
         assert not backend.exists()
     finally:
         offline.rename(backend)
+        if provider == "sqlite":
+            _teardown_sqlite_runtime()
 
 
 def test_retained_expired_lease_public_release_still_settles_once(tmp_path):

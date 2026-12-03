@@ -911,7 +911,7 @@ def test_native_submission_history_read_allows_input_and_rejects_changed_binding
     entered, release, quota_checked = Event(), Event(), Event()
     params = {}
     if report:
-        window = {"window_id": "fixture-window", "subscription_revision": 1}
+        window = {"window_id": "fixture-window", "subscription_revision": 1, "goal_id": actor["goal_id"]}
         operation = "report." + window["window_id"]
         params = {"work_kind": "report", "report_window": window}
     else:

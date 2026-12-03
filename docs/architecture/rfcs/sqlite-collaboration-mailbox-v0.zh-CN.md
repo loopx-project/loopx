@@ -44,6 +44,10 @@ A 的 outbox 与 B 的 inbox 共享一条请求，B 的 outbox 与 A 的 inbox �
 
 数据库事务内只做本地操作。worker 用短写事务领取到期工作并记录领取代次，提交后才调用渠道。旧 worker 凭过期代次无法提交本地结果，已发起的渠道调用仍可能在租约到期后生效。接手的 worker 按冻结路由核验原尝试。回读证实已投递时，将事实记在原投递义务上。回读为空或本地确认丢失等情况仍无法确定渠道结果，保留 `verification_required` 或既有的 `explicit_unverified` 状态。派发后，只有渠道明确证明原尝试在产生任何外部写入前被拒绝，才能重试同一投递。发送前复核作用域、授权与原路由。恢复不能触发模型重新执行。[投递契约](../../../loopx/control_plane/collaboration/return_delivery.ts) · [渠道回读行为](../../../loopx/capabilities/manager_context/README.md)
 
+### Peer 租约接管
+
+已采纳请求在关联 Todo 换人后仍保留原接收者和 Todo 引用。读回时在已确认交接的 Todo ID 上区分仍开放和已完成的工作，保护后继执行人身份与 Todo 正文。若原接收者还有开放的关联工作，先用带剩余工作的部分结果报告交接。证据不可用时仍提示恢复。最终结论提交前保留原回传义务。当前接手者可接受一条重新寻址、关联同一 Todo 的请求。过期接管由 Todo 权威完成，拒绝旧租约提交。新接手者提交完成前校验实际制品，发起者在消费前独立检查返回结果。[File 与 SQLite Goal 回归](../../../tests/control_plane/test_peer_lease_handoff.py)
+
 ## 故障验收
 
 | 注入点 | 重启后必须观察到 |

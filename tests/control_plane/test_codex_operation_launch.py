@@ -483,14 +483,16 @@ def test_native_turn_dispatch_failure_drains_before_stop_writer_is_released(
     runtime, registry, _, turns, arguments = _fixture(tmp_path, monkeypatch, provider)
     release = tmp_path / "release-native-input"
     executable = Path(arguments[arguments.index("--codex-bin") + 1])
-    ready_response = '        emit({"id": row["id"], "result": {"thread": {"id": thread}, "model": "test-model", "reasoningEffort": "xhigh"}})'
-    executable.write_text(executable.read_text().replace(
-        ready_response,
-        ready_response + "\n        import time\n"
-        f"        while not pathlib.Path({str(release)!r}).exists(): time.sleep(.01)",
-        1,
-    ))
-    arguments[arguments.index("--timeout-seconds") + 1] = "1"
+    # Acknowledge thread/name/set before stopping reads at turn/start.
+    named_reply = '            emit({"id": row["id"], "result": {}})\n'
+    turn_start = '    elif method == "turn/start":'
+    stall_reads = (
+        "            import time\n"
+        f"            while not pathlib.Path({str(release)!r}).exists(): time.sleep(.01)\n"
+    )
+    source = executable.read_text()
+    assert source.count(named_reply + turn_start) == 1
+    executable.write_text(source.replace(named_reply + turn_start, named_reply + stall_reads + turn_start, 1))
     original_input = codex_operation_host.prepare_codex_cli_input
 
     def oversized_input(request):
@@ -505,6 +507,8 @@ def test_native_turn_dispatch_failure_drains_before_stop_writer_is_released(
 
     def start(**kwargs):
         session = original_start(**kwargs)
+        # Apply the short Turn deadline after the normal startup handshake.
+        session.hard_timeout_sec = 1
         sessions.append(session)
         return session
 
