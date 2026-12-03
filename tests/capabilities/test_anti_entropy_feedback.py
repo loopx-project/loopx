@@ -859,9 +859,11 @@ def test_shared_turn_context_composition_still_injects_explicit_task(
         "retirement_basis": {"target_symbols": ["old_api"]},
         "workspace": str(tmp_path),
     }
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"common_runtime_root": str(tmp_path / "runtime"), "goals": []}), encoding="utf-8")
     attach_turn_context(
         payload,
-        registry_path=tmp_path,
+        registry_path=registry,
         goal_id="g1",
         agent_id="a1",
         decision={},
