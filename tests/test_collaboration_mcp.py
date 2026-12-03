@@ -24,7 +24,8 @@ def test_serving_mcp_still_requires_an_explicit_workspace(tmp_path):
     assert "--workspace is required when serving MCP" in result.stderr
 
 
-def test_stdio_lost_read_response_preserves_original_page_and_result_receipts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("page_committed", [False, True], ids=["partial-commit", "committed-page"])
+def test_stdio_lost_read_response_preserves_original_page_and_result_receipts(tmp_path, monkeypatch, page_committed):
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from loopx.control_plane.collaboration.inbox import _receipt, _root, acknowledge, pending
     from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
@@ -50,12 +51,14 @@ def test_stdio_lost_read_response_preserves_original_page_and_result_receipts(tm
     # Only the transport reply is faulted: this launches the real stdio server,
     # with its native request/receipt owner and existing tool registration.
     launcher = tmp_path / "lost_response.py"
-    launcher.write_text('''from loopx.control_plane.collaboration import inbox
+    launcher.write_text('''import os
+from loopx.control_plane.collaboration import inbox
 from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 from loopx.collaboration_mcp import main
 transport = inbox.read_inbox_transaction
 records = 0
 lost_peer_read = False
+page_committed = os.environ["TEST_INBOX_PAGE_COMMITTED"] == "1"
 def interrupted(root, query, **kwargs):
     global records, lost_peer_read
     if query["operation"] == "returns" and not lost_peer_read:
@@ -65,8 +68,10 @@ def interrupted(root, query, **kwargs):
     if query["operation"] == "record_read":
         records += 1
         if records == 2:
-            transport(root, {**query, "items": query["items"][:1], "deliveries": [],
-                "work_observations": query["work_observations"][:1], "include_context": False}, **kwargs)
+            if not page_committed:
+                query = {**query, "items": query["items"][:1], "deliveries": [],
+                    "work_observations": query["work_observations"][:1], "include_context": False}
+            transport(root, query, **kwargs)
             raise EffectRuntimeResponseAmbiguous("collaboration.inbox.read", timeout=10)
     return transport(root, query, **kwargs)
 inbox.read_inbox_transaction = interrupted
@@ -78,6 +83,7 @@ main()
         params = StdioServerParameters(command=sys.executable, args=[str(launcher),
             "--runtime-root", str(tmp_path), "--registry", str(registry), "--goal-id", "delivery",
             "--agent-id", "worker", "--workspace", str(tmp_path)], env={**os.environ,
+                "TEST_INBOX_PAGE_COMMITTED": "1" if page_committed else "0",
                 "LOOPX_TURN_KEY": turn_key, "LOOPX_TURN_GOAL_ID": "delivery",
                 "LOOPX_TURN_AGENT_ID": "worker", "LOOPX_TURN_WORKSPACE": str(tmp_path.resolve())})
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
@@ -111,17 +117,28 @@ main()
             assert "instruction" not in error and str(tmp_path) not in str(error)
             before = {path: path.read_bytes() for path in _root(tmp_path).rglob("*.json")}
             receipts = [_receipt(tmp_path, "reads", row)[0] for row in tail]
-            assert sum(bool(row) for row in receipts) == 1
-            assert {path: path.read_bytes() for path in before} == before
-            assert not (_root(tmp_path) / "replies" / rid / "conclusion.delivery.json").exists()
+            assert sum(bool(row) for row in receipts) == (2 if page_committed else 1)
+            delivery = _root(tmp_path) / "replies" / rid / "conclusion.delivery.json"
+            committed_receipt = delivery_receipt(delivery)
             disposition = {"request_id": rid, "disposition": "accepted"}
             refused = await session.call_tool("consume_peer_result", disposition)
-            assert refused.isError and "read the peer conclusion" in refused.content[0].text
+            assert refused.isError
+            if page_committed:
+                assert "read_token" in refused.content[0].text
+                committed_token = committed_receipt["model_turn"]["read_token"]
+                assert committed_token not in failed.content[0].text
+                reread = await session.call_tool("read_context", {"cursor": cursor})
+                assert not reread.isError
+                item, = json.loads(reread.content[0].text)["peer_returns"]["items"]
+                assert item["request_id"] == rid and item["read_token"] == committed_token
+                assert delivery_receipt(delivery) == committed_receipt
+            else:
+                assert committed_receipt is None
+                assert "read the peer conclusion" in refused.content[0].text
 
             failed_peer_read = await session.call_tool("read_peer_returns", {})
             assert failed_peer_read.isError and "Repeat the same peer result read in this work Turn" in failed_peer_read.content[0].text
             assert "Private peer conclusion" not in failed_peer_read.content[0].text
-            delivery = _root(tmp_path) / "replies" / rid / "conclusion.delivery.json"
             receipt = delivery_receipt(delivery)
             assert receipt["model_turn"]["turn_instance_id"] == turn_key
             refused = await session.call_tool("consume_peer_result", disposition)
