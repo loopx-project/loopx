@@ -53,6 +53,7 @@ def test_sidecars(case_mktemp):
     operation.write_text(body, encoding="utf-8")
     database.unlink()
     database.parent.rmdir()
+    (store / "peer-mailbox-v1.initialized").unlink()
 
     for record in (entry, operation):
         sidecar = record.with_name(f"{record.stem}.lock.lock.holder.json")

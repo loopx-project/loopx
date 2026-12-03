@@ -58,6 +58,7 @@ def _addresses(owner: Path, sender: str, operation: str, row: dict):
 def _import(owner: Path) -> tuple[int, int]:
     from loopx.control_plane.collaboration.inbox import result_identity_matches, result_paths
 
+    peer_mailbox._database(owner)  # Reject a snapshot missing its initialized authority.
     count = results = 0
     for path in sorted((owner / "peer-operations").glob("*/*.json")):
         if not BARE_SHA256_PATTERN.fullmatch(path.stem):
@@ -121,8 +122,8 @@ def _import(owner: Path) -> tuple[int, int]:
 
 
 def _export(owner: Path) -> tuple[int, int]:
-    database = owner / peer_mailbox.DATABASE
-    if not database.parent.exists():
+    database = peer_mailbox._database(owner)
+    if database is None:
         return 0, 0
     count = results = 0
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
@@ -153,6 +154,7 @@ def _export(owner: Path) -> tuple[int, int]:
             count += 1
     database.unlink()
     database.parent.rmdir()  # Unexpected files block publication of the staging copy.
+    (owner / peer_mailbox.INITIALIZED).unlink(missing_ok=True)
     return count, results
 
 

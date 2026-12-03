@@ -40,6 +40,7 @@ def exchange(tmp_path):
             _write(store / "replies" / request_id / (key + ".json"), json.loads(body))
     database.unlink()
     database.parent.rmdir()
+    (store / "peer-mailbox-v1.initialized").unlink()
     return tmp_path, registry, rid, healthy
 
 

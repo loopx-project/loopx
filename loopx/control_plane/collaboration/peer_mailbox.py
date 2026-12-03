@@ -5,6 +5,7 @@ Scope checks and turn-bound read authorization remain with collaboration.
 """
 from __future__ import annotations
 
+import errno
 import json
 import re
 import sqlite3
@@ -12,10 +13,12 @@ import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from ...file_lock import write_bytes_atomic
 from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.document_io import fsync_state_directory
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
+INITIALIZED = "peer-mailbox-v1.initialized"
 _QUERIES = json.loads(Path(__file__).with_name("peer_message_queries.json").read_text(encoding="utf-8"))
 _SCHEMA = """
 CREATE TABLE requests (
@@ -43,12 +46,21 @@ CREATE INDEX result_inbox ON results(recipient_scope, operation, result_key) WHE
 """
 
 
+def _refuse_missing_database(root: Path) -> None:
+    try:
+        (root / INITIALIZED).lstat()
+    except FileNotFoundError:
+        return
+    raise FileNotFoundError(errno.ENOENT, "peer mailbox database is missing")
+
+
 def _database(root: Path, *, create: bool = False) -> Path | None:
     path = root / DATABASE
     if path.parent.exists():
         if not path.is_file():
-            raise OSError("peer mailbox database is missing")
+            raise FileNotFoundError(errno.ENOENT, "peer mailbox database is missing")
         return path
+    _refuse_missing_database(root)
     if not create:
         return None
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -61,6 +73,8 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
         with closing(sqlite3.connect(database)) as db:
             db.executescript(_SCHEMA)
         fsync_state_directory(database)
+        if not path.parent.exists():
+            _refuse_missing_database(root)
         try:
             staging.rename(path.parent)
         except OSError:
@@ -76,6 +90,11 @@ def _connection(path: Path, *, write: bool = False):
     try:
         with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True)) as db, db:
             if write:
+                # Keep evidence of SQLite authority outside the database directory.
+                # Existing stores gain this protection on their next write.
+                marker = path.parents[1] / INITIALIZED
+                if not marker.exists():
+                    write_bytes_atomic(marker, b"sqlite\n", fsync_directory=True)
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
             yield db

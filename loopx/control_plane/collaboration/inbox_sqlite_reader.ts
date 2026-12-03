@@ -1,23 +1,36 @@
 /** Read the same immutable peer messages that the publication adapter committed. */
 import queries from "./peer_message_queries.json" with {type: "json"};
 import {AsyncLocalStorage} from "node:async_hooks";
-import {statSync} from "node:fs";
+import {lstatSync, statSync} from "node:fs";
 import {basename, dirname, join} from "node:path";
 import {DatabaseSync} from "node:sqlite";
+import {pathToFileURL} from "node:url";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import type {JsonObject} from "../effect_program.ts";
 
 const readers = new AsyncLocalStorage<DatabaseSync | null>();
 
-export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
-  const folder = join(root, "peer-mailbox-v1");
-  try { statSync(folder); }
+function present(path: string): boolean {
+  try { lstatSync(path); return true; }
   catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return readers.run(null, read);
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw err;
   }
-  const db = new DatabaseSync(join(folder, "messages.sqlite3"), {readOnly: !writable});
+}
+
+export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
+  const folder = join(root, "peer-mailbox-v1");
+  const path = join(folder, "messages.sqlite3");
+  try { statSync(path); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT" ||
+        present(folder) || present(join(root, "peer-mailbox-v1.initialized"))) throw err;
+    return readers.run(null, read);
+  }
+  const database = pathToFileURL(path);
+  database.searchParams.set("mode", writable ? "rw" : "ro");
+  const db = new DatabaseSync(database, {readOnly: !writable});
   try {
     db.exec("PRAGMA busy_timeout=5000");
     if (writable) db.exec("PRAGMA synchronous=FULL");

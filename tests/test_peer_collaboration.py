@@ -850,6 +850,41 @@ def test_unrelated_damaged_return_route_does_not_break_legacy_inbox(scenario):
     assert pending(root, "delivery", "builder")["items"][0]["request_id"] == parent
 
 
+@pytest.mark.parametrize("missing", ["database", "directory"])
+def test_missing_mailbox_does_not_create_an_empty_replacement(scenario, missing):
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE, INITIALIZED
+    from scripts.convert_peer_mailbox import convert
+
+    root, registry, brief, _, _, _, parent = scenario
+    first = request(root, registry, "delivery", "builder", "reviewer", "original", brief, parent)
+    rid = first["request_id"]
+    store = _root(root)
+    assert (store / INITIALIZED).is_file()
+    database = store / DATABASE
+    target = database if missing == "database" else database.parent
+    quarantined = root / "quarantined-mailbox"
+    target.rename(quarantined)
+
+    failure = cli(root, registry, "reviewer", "read", ok=False)
+    assert failure["ok"] is False and "io_not_found" in failure["error"]
+    with pytest.raises(FileNotFoundError, match="peer mailbox database is missing"):
+        request(root, registry, "delivery", "builder", "reviewer", "while-missing", brief, parent)
+    assert not database.exists()
+    for backend in ("file", "sqlite"):
+        output = root / f"blocked-{backend}"
+        with pytest.raises(FileNotFoundError, match="peer mailbox database is missing"):
+            convert(store, output, backend)
+        assert not output.exists()
+
+    quarantined.rename(target)
+    assert rid in {item["request_id"] for item in cli(root, registry, "reviewer", "read")["items"]}
+    retried = request(root, registry, "delivery", "builder", "reviewer", "while-missing", brief, parent)
+    replay = request(root, registry, "delivery", "builder", "reviewer", "while-missing", brief, parent)
+    assert retried["replayed"] is False
+    assert replay["replayed"] is True
+    assert replay["request_id"] == retried["request_id"]
+
+
 def test_consumption_rejects_corrupt_reply_and_receipt(scenario):
     from loopx.capabilities.manager_context import _root
 
@@ -1292,7 +1327,7 @@ def test_peer_result_outbox_and_inbox_share_one_message_after_lost_ack(scenario,
 def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario):
     from loopx.control_plane.collaboration.inbox import acknowledge
     from loopx.control_plane.collaboration.peers import return_result
-    from loopx.control_plane.collaboration.peer_mailbox import DATABASE
+    from loopx.control_plane.collaboration.peer_mailbox import DATABASE, INITIALIZED
     from scripts.convert_peer_mailbox import convert
 
     root, registry, brief, *_ = scenario
@@ -1306,7 +1341,8 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     original = owner.with_name("original")
     owner.rename(original)
     assert convert(original, owner, "file") == (1, 2)
-    assert not (owner / DATABASE).exists()
+    assert not (owner / DATABASE).exists() and not (owner / INITIALIZED).exists()
+    assert (original / INITIALIZED).is_file()
     assert [item["text"] for item in returns(root, "delivery", "builder")["items"]] == ["Updated result"]
     legacy = owner.with_name("legacy")
     owner.rename(legacy)
@@ -1318,7 +1354,7 @@ def test_cold_peer_snapshot_roundtrip_with_consumed_and_pending_results(scenario
     assert convert(legacy, owner, "sqlite") == (1, 2)
     assert lock.exists() and not (owner / lock.relative_to(legacy)).exists()
     assert (owner / other.relative_to(legacy)).exists()
-    assert (owner / DATABASE).is_file()
+    assert (owner / DATABASE).is_file() and (owner / INITIALIZED).is_file()
     assert [item["text"] for item in cli(root, registry, "builder", "read")["peer_returns"]["items"]] == ["Updated result"]
     route = legacy / "roundtrips" / (rid + ".json")
     route.write_text("{}")
