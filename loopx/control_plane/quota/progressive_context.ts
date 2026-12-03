@@ -17,6 +17,7 @@ import {quotaSummaryReferences, contextSourceIdentity, contextProjectionChanges,
 import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
   SUPPORTING_INDEX_HEADER_FIELDS} from "./context_delivery.ts";
 import {capturedContextSelection} from "./context_selection.ts";
+import {COMPLETE_TURN_DECISION_VERSION} from "./turn_envelope_codec.ts";
 import {SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
@@ -1193,9 +1194,19 @@ function boundReplanReview(decision: JsonObject) {
   const todo = selectedWorkTodoId(decision);
   const agent = decision.agent_id ?? jsonObject(decision.agent_identity)?.agent_id;
   if (!review || typeof packet?.obligation_id !== "string" || packet.obligation_id !== review.obligation_id
-      || packet.settlement_only === true || todo === null || cli?.selection_required === true || identity?.todo_id !== todo
-      || typeof decision.goal_id !== "string" || identity.goal_id !== decision.goal_id
-      || typeof agent !== "string" || identity.agent_id !== agent) return undefined;
+      || packet.settlement_only === true || todo === null || cli?.selection_required === true
+      || typeof decision.goal_id !== "string" || typeof agent !== "string") return undefined;
+  if (identity) {
+    if (identity.todo_id !== todo || identity.goal_id !== decision.goal_id || identity.agent_id !== agent) {
+      return undefined;
+    }
+  } else {
+    // The managed capture retains the selected Todo's receipt binding for this read.
+    const selected = jsonObject(decision.selected_todo);
+    if (cli?.settlement_plan !== undefined || decision.schema_version !== COMPLETE_TURN_DECISION_VERSION
+        || decision.ok !== true || decision.should_run !== true || selected?.todo_id !== todo
+        || selected.selection_binding !== "heartbeat_receipt") return undefined;
+  }
   return {todo, review};
 }
 

@@ -511,6 +511,45 @@ def test_replan_reader_refuses_invalid_complete_contract_even_with_matching_file
         _turn_envelope_result("replan_view", payload=contract, source_hash=digest, stage="review")
 
 
+@pytest.mark.parametrize(("binding", "conflicting_plan", "shows_measurements"), [
+    ("heartbeat_receipt", False, True),
+    ("pending_action_selection", False, False),
+    ("heartbeat_receipt", True, False),
+])
+def test_staged_replan_keeps_measurements_for_the_receipt_bound_todo(binding, conflicting_plan, shows_measurements):
+    from tests.control_plane.test_replan_host_context_projection import _quota_payload
+
+    source = _quota_payload()
+    todo = "todo_measured_build"
+    other_todo = "todo_other_build"
+    source["selected_todo"] = {"todo_id": todo, "selection_binding": binding}
+    cli = source["interaction_contract"]["cli_channel"]
+    cli.pop("settlement_plan", None)
+    if conflicting_plan:
+        cli["settlement_plan"] = {"identity": {
+            "todo_id": other_todo, "goal_id": source["goal_id"], "agent_id": source["agent_identity"]["agent_id"],
+        }}
+    context = source["autonomous_replan_obligation"]["replan_context"]
+    evidence = [
+        {"evidence_ref": "proof:latest", "verification_result": {"value": 114}},
+        {"evidence_ref": "proof:passing", "verification_result": {"value": 95}},
+    ]
+    context["todo_meta_goals"] = [
+        {"meta_goal": {"todo_id": todo}, "evidence": evidence},
+        {"meta_goal": {"todo_id": other_todo}, "evidence": [
+            {"evidence_ref": "proof:other", "verification_result": {"value": 88}},
+        ]},
+    ]
+    contract = compose_turn_decision(source)
+
+    view = _turn_envelope_result("replan_view", payload=contract, source_hash=_source_digest(contract), stage="review")
+
+    selected, unrelated = view["todo_meta_goals"]
+    expected = evidence if shows_measurements else [{"evidence_ref": row["evidence_ref"]} for row in evidence]
+    assert selected["evidence"] == expected
+    assert unrelated["evidence"] == [{"evidence_ref": "proof:other"}]
+
+
 @pytest.mark.parametrize("successor", [False, True])
 def test_complete_replan_carries_original_turn_successor_binding_before_capture(successor):
     from tests.control_plane.test_replan_host_context_projection import _quota_payload
